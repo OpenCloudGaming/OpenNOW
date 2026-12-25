@@ -22,6 +22,8 @@ Port of `opennow-streamer-core`.
 | `webrtc/protocol.blood` | the messages and sign-in URL in `webrtc/signaling.rs` |
 | `webrtc/signaling.blood` | the connection in `webrtc/signaling.rs` |
 | `webrtc/input.blood` | `InputState` from `webrtc/input.rs` |
+| `webrtc/worker.blood`, `webrtc/telemetry.blood` | `OwnedSession`, `Worker` and `Telemetry` from `webrtc/mod.rs`, and `send_and_flush` from `webrtc/input.rs` |
+| `start_webrtc.blood` | `start_webrtc` from `webrtc/mod.rs` |
 | `webrtc/answer.blood`, `webrtc/progress.blood` | `webrtc/sdp.rs`, and `Progress` from `webrtc/mod.rs` |
 | `session/session.blood`, `receive.blood`, `feedback.blood`, `captured.blood`, `input_packets.blood` | the NVST event loop in `lib.rs`: transport events, decoder reports and telemetry, captured input and its packets |
 | `session/scope.blood`, `lifecycle.blood`, `link.blood` | `Lifecycle`, the terminal events and `NvstSessionResources` from `lib.rs` |
@@ -30,8 +32,6 @@ Port of `opennow-streamer-core`.
 | `uri.blood` | the `http` crate's URI rules |
 | `time.blood` | `Instant` arithmetic |
 | `parity/` | runs the ported code and the Rust source on the same generated inputs. `parity/rust/run.sh` covers parsing and message building with extracted Rust code. `parity/rust/run_loop.sh` covers the session loop's handlers, input packets, context checks and the engine's commands with the whole Rust crate |
-
-Not ported yet: the WebRTC session worker. `start` with `transportMode` `webrtc` fails with `webrtc-start-failed`.
 
 `Engine` commands and its start need `std.sys.Env` next to `engine.Host`. A thread cannot hold it, so run the engine
 where a root provides it.
@@ -57,12 +57,13 @@ where a root provides it.
 - `QueueDropReports.new` takes the time, and `media_telemetry` returns an `Object` the caller adds to.
 - `nvst_answer` takes an `AnswerStream` with the five values it reads from `MediaStreamConfig`.
 - `Progress.observe_timings` and `presented` replace `observe_feedback`.
-- `RemoteCandidate` stands in for the transport crate's `IceCandidate`.
+- `RemoteCandidate` stands in for the transport crate's `IceCandidate` in signaling messages. The session's thread copies one into the other.
 - `prepare_owned_nvst` takes the reserved ports with their ICE and DTLS identity as a `LocalBundle`, the TLS
   settings, and `route`, which gives our address towards the media peer and the video packet size.
 - `RtspClient`, `NvstControlPing`, `PreparedNvstRtspSession` and `ActiveNvstRtspSession` are linear. Where Rust
   drops them, call `release`, or `shutdown` for the active session.
-- `Signaling.connect` takes the TLS settings, and `cancelled` as a function. Release the `Signaling` when done.
+- `Signaling.connect` takes the TLS settings, `cancelled` as a function, and `loopback`. Rust's tests may sign in over a
+  plain connection to this machine through `cfg!(test)`; here `Engine.loopback_signaling` allows it, and only tests set it. Release the `Signaling` when done.
 - The event loop reaches the transport, decoder and recorder through the service `session.SessionLink`, which
   replaces the trait `NvstSessionResources` and the loop's `MediaRuntime`. The thread that calls
   `SessionScope.run` provides a layer of it. `SessionScope` holds the event sender, lifecycle and generation.

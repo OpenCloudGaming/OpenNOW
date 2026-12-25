@@ -15,7 +15,7 @@ priv fn member(value: Option<view std.json.Value>, key: str) -> Option<view std.
 priv fn flag(value: Option<view std.json.Value>) -> Option<bool> { match value { .Some(v) => v.as_bool(), .None => .None } }
 
 /// The accepted profile's text for `key`, else the setting's.
-priv fn chosen_text(context: protocol.SessionContext, key: str) -> Option<str> {
+fn chosen_text(context: protocol.SessionContext, key: str) -> Option<str> {
     if member(accepted_profile(context), key) is .Some(value) {
         if value.as_str() is .Some(s) { return .Some(s.clone()) }
     }

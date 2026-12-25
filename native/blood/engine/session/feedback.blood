@@ -163,14 +163,11 @@ fn FeedbackState.flush_telemetry(mut st: FeedbackState, s: SessionScope) needs {
     )
     let network = SessionLink.network_metrics()
     let (jitter, loss): (Option<f64>, Option<f64>) = match network { .Some(m) => (.Some(m.jitter_ms), .Some(m.loss_percent)), .None => (.None, .None) }
-    let (call, residence): (Option<f64>, Option<f64>) = match st.decode_timings { .Some(t) => (median_ms(t.call), median_ms(t.residence)), .None => (.None, .None) }
     out.set("pingMs", measured(SessionLink.ping_ms()))
     out.set("jitterMs", measured(jitter))
     out.set("packetLossPercent", measured(loss))
     out.set("frameStageTimings", frame_stage_timings(SessionLink.frame_stage_timings()))
-    out.set("decodeTimeMs", measured(call))
-    out.set("decoderResidenceMs", measured(residence))
-    out.set("decodeTimings", match st.decode_timings { .Some(t) => decode_timings(t), .None => .Null })
+    add_decode_timings(mut out, st.decode_timings)
     out.set_str("decodeProgressStage", match st.decode_progress.stage() {
         .Tracking => "tracking"
         .KeyframePending => "keyframe-pending"
@@ -185,7 +182,7 @@ fn FeedbackState.flush_telemetry(mut st: FeedbackState, s: SessionScope) needs {
 }
 
 /// Null when nothing measured it, which is not the same as zero.
-priv fn measured(value: Option<f64>) -> std.json.Value { match value { .Some(n) => std.json.Value.from_f64(n), .None => .Null } }
+fn measured(value: Option<f64>) -> std.json.Value { match value { .Some(n) => std.json.Value.from_f64(n), .None => .Null } }
 
 priv fn median_ms(stage: Option<platform.DecodeStageTimings>) -> Option<f64> {
     match stage { .Some(s) => .Some(s.p50_us.to_f64() / 1000.0), .None => .None }
@@ -217,6 +214,13 @@ fn frame_stage_timings(timings: Option<transport.FrameStageTimings>) -> std.json
     out.set_u64("unmatchedDeliveries", t.unmatched_deliveries)
     out.set_u64("unmatchedAdmissions", t.unmatched_admissions)
     out.finish()
+}
+
+fn add_decode_timings(mut out: engine.json.Object, timings: Option<platform.DecodeTimingsReport>) {
+    let (call, residence): (Option<f64>, Option<f64>) = match timings { .Some(t) => (median_ms(t.call), median_ms(t.residence)), .None => (.None, .None) }
+    out.set("decodeTimeMs", measured(call))
+    out.set("decoderResidenceMs", measured(residence))
+    out.set("decodeTimings", match timings { .Some(t) => decode_timings(t), .None => .Null })
 }
 
 fn decode_timings(t: platform.DecodeTimingsReport) -> std.json.Value {

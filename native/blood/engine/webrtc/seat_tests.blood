@@ -1,0 +1,281 @@
+/// A GeForce NOW server for one WebRTC session, stepped by the test. From `PeerFixture` in `webrtc/tests.rs`.
+namespace engine.webrtc
+
+const H264_PICTURE: [u8; 8] = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]
+const OPUS: [u8; 3] = [0xf8, 0xff, 0xfe]
+const SECOND_NS: u64 = 1_000_000_000
+
+/// Parameter sets and a keyframe too large for one packet.
+fn hevc_picture() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for kind in [32u8, 33, 34, 20] {
+        out.push_bytes([0u8, 0, 0, 1, kind << 1, 1])
+        let size: u64 = if kind == 20 { 3000 } else { 20 }
+        for i in 0..size { out.push((i % 200 + 5).to_u8()) }
+    }
+    out
+}
+
+fn stream_of(codec: platform.MediaVideoCodec, quality: platform.MediaColorQuality, width: u32, height: u32, fps: u32) -> platform.MediaStreamConfig {
+    let stream = platform.MediaStreamConfig.new()
+    stream.codec = codec
+    stream.color_quality = quality
+    stream.width = width
+    stream.height = height
+    stream.fps = fps
+    stream
+}
+
+fn small_stream(fps: u32) -> platform.MediaStreamConfig { stream_of(.H264, .EightBit420, 64, 64, fps) }
+
+linear struct Seat {
+    server: base.fixture.Server
+    stream: Option<base.net.Stream> = .None
+    data: std.bytes.Bytes
+    rtc: webrtc.Rtc
+    socket: std.os.Fd
+    address: std.sys.SocketAddr
+    offer: str
+    pending: Option<webrtc.change.SdpPendingOffer>
+    microphone: webrtc.media.Mid
+    video: webrtc.media.Mid
+    audio: webrtc.media.Mid
+    profile: platform.MediaStreamConfig
+    /// Whether it sends the start of a message after our answer, and never the rest.
+    cuts_message: bool = false
+    answered: bool = false
+    connected: bool = false
+    inputs: Vec<Vec<u8>> = []
+    next_media: u64 = 0
+    timestamp: u64 = 900_123
+}
+
+fn Seat.new(profile: platform.MediaStreamConfig) -> Seat needs { engine.Host } fails { std.sys.IoError, webrtc.RtcError } {
+    let config = webrtc.RtcConfig.new().clear_codecs().enable_opus(true)
+    if profile.codec == .H265 {
+        config.codec_config.add_h265(webrtc.media.Pt.new(96), .Some(webrtc.media.Pt.new(97)), if profile.color_quality == .TenBit420 { 2 } else { 1 }, 0, 153)
+    } else { config = config.enable_h264(true) }
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let _ = try std.sys.Net.set_nonblocking(socket, true)
+    let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(socket) ?? 0)
+    let rtc = config.build(std.perf.now_ns()) catch { e => { std.sys.Net.close_quiet(move socket); fail e } }
+    let host: Option<webrtc.Candidate> = (try webrtc.Candidate.host(address, .Udp)).ok()
+    if move host is .Some(candidate) { let _ = rtc.add_local_candidate(move candidate) }
+    let changes = webrtc.change.SdpChange.new()
+    let microphone = rtc.add_media(mut changes, .Audio, .RecvOnly, .None, .None)
+    let video = rtc.add_media(mut changes, .Video, .SendOnly, .None, .None)
+    let audio = rtc.add_media(mut changes, .Audio, .SendOnly, .None, .None)
+    let _ = rtc.add_channel(mut changes, webrtc.channel.ChannelConfig { label: "server-bootstrap" })
+    let (text, pending): (str, Option<webrtc.change.SdpPendingOffer>) = match move rtc.apply(move changes) {
+        .Some((offer, waiting)) => (offer.to_sdp_string(), .Some(move waiting))
+        .None => ("", .None)
+    }
+    match move try base.fixture.Server.new() {
+        .Ok(server) => Seat {
+            server: move server, data: std.bytes.Bytes.new(), rtc: move rtc, socket: move socket, address, offer: text, pending: move pending, microphone, video, audio, profile: profile.clone()
+        }
+        .Err(e) => {
+            rtc.free()
+            std.sys.Net.close_quiet(move socket)
+            fail e
+        }
+    }
+}
+
+fn Seat.release(move s: Seat) needs { engine.Host } {
+    let Seat { server, stream, rtc, socket, .. } = move s
+    match move stream { .Some(open) => base.net.Stream.close(move open), .None => () }
+    base.fixture.Server.release(move server)
+    rtc.free()
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// The `start` command for a session on this seat. `more` is added to the session.
+fn Seat.start_command(s: Seat, id: str, more: str) -> protocol.Command fails { std.json.Bad } {
+    let p = s.profile
+    let codec = if p.codec == .H265 { "H265" } else { "H264" }
+    protocol.Command.parse("{\"id\":\"$id\",\"type\":\"start\",\"context\":{\"session\":{\"sessionId\":\"fixture-seat\",\"serverIp\":\"127.0.0.1\",\"signalingUrl\":\"ws://127.0.0.1:${s.server.port}/nvst/\",\"mediaConnectionInfo\":{\"ip\":\"127.0.0.1\",\"port\":${s.address.port()},\"usage\":15}$more},\"settings\":{\"transportMode\":\"webrtc\",\"codec\":\"$codec\",\"colorQuality\":\"${p.color_quality.protocol_name()}\",\"resolution\":\"${p.width}x${p.height}\",\"fps\":${p.fps},\"maxBitrateMbps\":10},\"shortcuts\":{}}}")?
+}
+
+priv fn Seat.tell(mut s: Seat, first: u8, text: str) needs { engine.Host } {
+    let payload = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    if payload.len() < 126 { out.push_byte(payload.len().to_u8()) } else {
+        out.push_byte(127)
+        out.push_u64_be(payload.len())
+    }
+    out.push_bytes(payload)
+    let .Some(stream) = std.mem.replace(mut s.stream, .None) else { return }
+    let sent = try stream.write_all(out, soon(), never)
+    s.keep(move stream)
+    assert sent.is_ok()
+}
+
+priv fn Seat.keep(mut s: Seat, move stream: base.net.Stream) needs { engine.Host } {
+    match move std.mem.replace(mut s.stream, .Some(move stream)) { .Some(old) => base.net.Stream.close(move old), .None => () }
+}
+
+/// The next whole message the client sent, if it is here.
+priv fn Seat.message(mut s: Seat) -> Option<(u8, Vec<u8>)> needs { engine.Host } {
+    if move std.mem.replace(mut s.stream, .None) is .Some(stream) {
+        let _ = try stream.read(mut s.data, 65_536, base.net.Deadline.after(std.time.nanos(0)), never)
+        s.keep(move stream)
+    }
+    if s.data.len() < 2 { return .None }
+    let short = (s.data.byte(1) & 0x7f).to_u64()
+    let (extra, size): (u64, u64) = if short == 126 { (2u64, 0u64) } else if short == 127 { (8u64, 0u64) } else { (0u64, short) }
+    if s.data.len() < 6 + extra { return .None }
+    for i in 0..extra { size = size << 8 | s.data.byte(2 + i).to_u64() }
+    let at = 6 + extra
+    if s.data.len() < at + size { return .None }
+    let opcode = s.data.byte(0) & 0x0f
+    let payload: Vec<u8> = []
+    for i in 0..size { payload.push(s.data.byte(at + i) ^ s.data.byte(at - 4 + i % 4)) }
+    s.data.consume(at + size)
+    .Some((opcode, payload))
+}
+
+/// Takes the client's connection, checks how it signs in, and offers the session.
+fn Seat.attend(mut s: Seat) needs { engine.Host } fails { base.net.Error, std.json.Bad } {
+    let stream = s.server.accept()?
+    let head = upgrade(mut stream)
+    s.keep(move stream)
+    assert head.starts_with("GET /nvst/sign_in?peer_id=peer-") && head.contains("version=3.0&peer_role=1&pairing_id=fixture-seat")
+    assert head.contains("\r\nOrigin: https://play.geforcenow.com\r\n") && head.contains("\r\nSec-WebSocket-Protocol: x-nv-sessionid.fixture-seat\r\n")
+    let limit = std.perf.now_ns() + 2 * SECOND_NS
+    let first = s.message()
+    while first.is_none() {
+        assert std.perf.now_ns() < limit
+        std.sys.Clock.sleep(std.time.millis(1))
+        first = s.message()
+    }
+    let (_, bytes) = first ?? (0u8, Vec<u8>.new())
+    let info = protocol.parse_value(bytes)?.get_view("peer_info") ?? std.json.Value.Null
+    assert engine.json.str_at(info, "resolution") == .Some("${s.profile.width}x${s.profile.height}")
+    assert engine.json.u64_at(info, "version") == .Some(3) && engine.json.str_at(info, "signalingVersion") == .Some("3.0")
+    assert engine.json.u64_at(info, "peer_role") == .Some(1) && engine.json.str_at(info, "browserVersion") == .Some("131.0.0.0") && info.get_view("peerRole").is_none()
+    s.tell(0x81, "{\"peer_info\":{\"name\":\"${engine.json.str_at(info, "name") ?? ""}\",\"id\":7},\"ackid\":1}")
+    let offer = engine.json.Object.new()
+    offer.set_str("type", "offer")
+    offer.set_str("sdp", s.offer)
+    let message = engine.json.Object.new()
+    message.set_u64("from", 9)
+    message.set_u64("to", 7)
+    message.set_str("msg", std.json.encode(offer.finish()))
+    let packet = engine.json.Object.new()
+    packet.set("peer_msg", message.finish())
+    packet.set_u64("ackid", 2)
+    s.tell(0x81, std.json.encode(packet.finish()))
+}
+
+priv fn Seat.accept_answer(mut s: Seat, packet: std.json.Value, answer: std.json.Value) needs { engine.Host } {
+    let outer = packet.get_view("peer_msg") ?? std.json.Value.Null
+    assert engine.json.u64_at(outer, "from") == .Some(7) && engine.json.u64_at(outer, "to") == .Some(9)
+    let sdp = engine.json.str_at(answer, "sdp") ?? ""
+    let attributes = "\n${engine.json.str_at(answer, "nvstSdp") ?? ""}"
+    let (fragment, sections) = ("", 0u64)
+    for line in std.text.lines(sdp) {
+        if fragment.is_empty() { fragment = engine.text.strip_prefix(line, "a=ice-ufrag:") ?? "" }
+        if line.starts_with("m=") { sections += 1 }
+    }
+    assert sections == 4 && !fragment.is_empty() && attributes.contains("a=general.iceUserNameFragment:$fragment")
+    let p = s.profile
+    for expected in [
+        "a=video.clientViewportWd:${p.width}", "a=video.clientViewportHt:${p.height}", "a=video.maxFPS:${p.fps}"
+        "a=video.bitDepth:${p.color_quality.bit_depth()}", "a=video.dynamicRangeMode:0"
+    ] { assert "$attributes\n".contains("\n$expected\n") }
+    match (move std.mem.replace(mut s.pending, .None), move try webrtc.change.SdpAnswer.from_sdp_string(sdp)) {
+        (.Some(waiting), .Ok(parsed)) => { assert (try s.rtc.accept_answer(move waiting, move parsed)) is .Ok(_) }
+        (_, _) => { assert false }
+    }
+    let line = s.rtc.media(s.microphone)
+    assert line is .Some(info) && info.direction == .Inactive
+    s.answered = true
+    // The first byte of a text message, with more to come.
+    if s.cuts_message { s.tell(0x01, "{") }
+}
+
+priv fn Seat.take_messages(mut s: Seat) needs { engine.Host } {
+    while s.message() is .Some((opcode, payload)) {
+        if opcode != 1 { continue }
+        let packet = (try protocol.parse_value(payload)).ok() ?? std.json.Value.Null
+        let nested = engine.json.str_at(packet.get_view("peer_msg") ?? std.json.Value.Null, "msg") ?? ""
+        let message = (try protocol.parse_value(nested)).ok() ?? std.json.Value.Null
+        if engine.json.str_at(message, "type") == .Some("answer") { s.accept_answer(packet, message) }
+    }
+}
+
+priv fn Seat.take_datagrams(mut s: Seat) needs { engine.Host } fails { webrtc.RtcError } {
+    loop {
+        let data = std.bytes.Bytes.new()
+        let .Ok(from) = try std.sys.Net.recv_from(s.socket, mut data, 65_536) else { return }
+        s.rtc.handle_receive(std.perf.now_ns(), webrtc.net.Receive { proto: .Udp, source: from.addr, destination: s.address, contents: data.view_of().to_vec() })?
+    }
+}
+
+priv fn Seat.write(mut s: Seat, mid: webrtc.media.Mid, time: webrtc.media.MediaTime, data: [u8]) needs { engine.Host } fails { webrtc.RtcError } {
+    let chosen: Option<webrtc.media.Pt> = .None
+    for params in s.rtc.writer_params(mid) ?? [] { if chosen.is_none() && params.spec.codec is .H264 | .H265 | .Opus { chosen = .Some(params.pt) } }
+    let .Some(pt) = chosen else { return }
+    s.rtc.write_media(mid, .None, pt, std.perf.now_ns(), time, data.to_vec())?
+}
+
+fn Seat.tick(mut s: Seat) needs { engine.Host } fails { webrtc.RtcError } {
+    s.take_messages()
+    s.rtc.handle_timeout(std.perf.now_ns())?
+    loop {
+        match move s.rtc.poll_output()? {
+            .Timeout(_) => break
+            .Transmit(packet) => { let _ = try std.sys.Net.send_to(s.socket, packet.destination, packet.contents) }
+            .Event(event) => match move event {
+                .Connected => s.connected = true
+                .ChannelOpen { id, label } => if label == "input_channel_v1" { assert s.rtc.channel_write(id, true, [0x0e, 0x02, 3, 0])? }
+                .ChannelData(data) => s.inputs.push(std.mem.replace(mut data.data, []))
+                _ => {}
+            }
+        }
+    }
+    s.take_datagrams()?
+    let now = std.perf.now_ns()
+    if s.connected && now >= s.next_media {
+        let picture = if s.profile.codec == .H265 { hevc_picture() } else { H264_PICTURE.to_vec() }
+        s.write(s.video, webrtc.media.MediaTime.from_90khz(s.timestamp), picture)?
+        s.write(s.audio, webrtc.media.MediaTime.new(48_321, webrtc.media.Frequency.FORTY_EIGHT_KHZ), OPUS)?
+        s.timestamp += 9_000
+        s.next_media = now + SECOND_NS / 10
+    }
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+/// Steps until `done`. False when that takes longer than `seconds`.
+fn Seat.until(mut s: Seat, seconds: u64, done: |mut Seat| -> bool) -> bool needs { engine.Host } fails { webrtc.RtcError } {
+    let limit = std.perf.now_ns() + seconds * SECOND_NS
+    while !done(mut s) {
+        if std.perf.now_ns() >= limit { return false }
+        s.tick()?
+    }
+    true
+}
+
+/// The inputs that arrived, without the server's envelope and the time in it.
+fn Seat.bodies(s: Seat) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for packet in s.inputs {
+        if packet.len() < 10 || packet[0] != 0x23 { continue }
+        let start: u64 = if packet[9] == 0x22 { 10 } else { 12 }
+        out.push(packet[start..packet.len()].to_vec())
+    }
+    out
+}
+
+/// Waits for inputs of these kinds, in this order, and nothing else.
+fn Seat.expect(mut s: Seat, kinds: [u32]) -> Vec<Vec<u8>> needs { engine.Host } fails { webrtc.RtcError } {
+    assert s.until(2, { mut seat => seat.bodies().len() >= kinds.len() })?
+    let bodies = s.bodies()
+    s.inputs = []
+    let seen: Vec<u32> = []
+    for body in bodies { seen.push(std.bytes.load_u32_le(body, 0)) }
+    assert seen == kinds
+    bodies
+}

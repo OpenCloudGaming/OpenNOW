@@ -10,7 +10,7 @@ priv fn start_with(id: str, settings: str, session: str, handoff: str) -> protoc
     protocol.Command.parse(std.bytes.of_str(text))?
 }
 
-priv linear struct Stand {
+linear struct Stand {
     engine: Engine
     events: std.sync.Channel<std.json.Value>
     runtime: platform.MediaRuntime
@@ -19,7 +19,7 @@ priv linear struct Stand {
     peer: std.os.Fd
 }
 
-priv fn Stand.new() -> Stand needs { Host, std.sys.Env } fails { std.sys.IoError } {
+fn Stand.new() -> Stand needs { Host, std.sys.Env } fails { std.sys.IoError } {
     let peer = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
     let (host, runtime) = platform.create_test_runtime()
     let events = std.sync.Channel.unbounded<std.json.Value>()
@@ -27,7 +27,7 @@ priv fn Stand.new() -> Stand needs { Host, std.sys.Env } fails { std.sys.IoError
     Stand { engine: move made, events: move events, runtime: move runtime, host: move host, peer: move peer }
 }
 
-priv fn Stand.release(move b: Stand) needs { Host } {
+fn Stand.release(move b: Stand) needs { Host } {
     let Stand { engine: made, events, runtime, host, peer } = move b
     made.release()
     runtime.shutdown()
@@ -37,23 +37,23 @@ priv fn Stand.release(move b: Stand) needs { Host } {
     std.sys.Net.close_quiet(move peer)
 }
 
-priv fn Stand.ask(mut b: Stand, command: protocol.Command) -> std.json.Value needs { Host, std.sys.Env } {
+fn Stand.ask(mut b: Stand, command: protocol.Command) -> std.json.Value needs { Host, std.sys.Env } {
     let handled = b.engine.handle(command)
     assert handled.running && handled.replies.len() == 1
     handled.replies[0].clone()
 }
 
-priv fn Stand.send(mut b: Stand, text: str) -> std.json.Value needs { Host, std.sys.Env } fails { std.json.Bad } { b.ask(protocol.Command.parse(std.bytes.of_str(text))?) }
+fn Stand.send(mut b: Stand, text: str) -> std.json.Value needs { Host, std.sys.Env } fails { std.json.Bad } { b.ask(protocol.Command.parse(std.bytes.of_str(text))?) }
 
 /// What the server hands over, with our port and the peer's.
-priv fn Stand.handoff(b: Stand, more: str) -> str needs { Host } fails { std.sys.IoError, transport.UdpError } {
+fn Stand.handoff(b: Stand, more: str) -> str needs { Host } fails { std.sys.IoError, transport.UdpError } {
     let ours = transport.bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0))?
     let port = try ours.local_port()
     ours.release()
     "{\"clientUdpPort\":${port?},\"videoPeerIp\":\"127.0.0.1\",\"videoPeerPort\":${std.sys.Net.local_port(b.peer)?},$KEYS$more}"
 }
 
-priv fn Stand.events_seen(b: Stand) -> Vec<std.json.Value> {
+fn Stand.events_seen(b: Stand) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     while b.events.try_recv() is .Ok(value) { out.push(move value) }
     out
@@ -105,7 +105,7 @@ test "a session that cannot start leaves nothing behind" {
         defer b.release()
         for (settings, handoff, code) in [
             ("{}", r#"{"clientUdpPort":0,"codec":"H264"}"#, "invalid-nvst-handoff"), ("{}", "", "nvst-handoff-required")
-            (r#"{"transportMode":"nvst"}"#, "", "missing-rtsps-endpoint"), (r#"{"transportMode":"webrtc"}"#, "", "webrtc-start-failed")
+            (r#"{"transportMode":"nvst"}"#, "", "missing-rtsps-endpoint"), (r#"{"transportMode":"webrtc"}"#, "", "webrtc-signaling-failed")
         ] {
             assert said(b.ask(start_with("bad", settings, "", handoff)?), "code") == code
             assert b.engine.state() == .Idle && b.engine.transports.bundle.is_none() && b.engine.transports.reserved.is_none()

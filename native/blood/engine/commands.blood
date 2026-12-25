@@ -18,6 +18,10 @@ pub linear struct Engine {
     media_feedback: Option<std.sync.Channel<platform.MediaFeedback>> = .None
     event_loop: Option<std.sys.Thread<engine.session.PendingMediaFeedback>> = .None
     transports: Transports
+    /// Set in place of `transports` when the session runs over WebRTC. It may have ended by itself.
+    webrtc: Option<engine.webrtc.OwnedSession> = .None
+    /// Lets signaling go over a plain connection to this machine. Only tests set it.
+    loopback_signaling: bool = false
     microphone: Option<MicrophoneController> = .None
     recorder: Recorder
     presentation: transport.PresentationTimingState
@@ -56,8 +60,9 @@ pub fn Engine.set_hid_runtime(mut e: Engine, move runtime: hid.HidRuntime) { std
 
 pub fn Engine.release(move e: Engine) needs { Host } {
     let _ = e.stop("process closed")
-    let Engine { cancellation, lifecycle, events, runtime, media, consumer, media_feedback, event_loop, transports, microphone, recorder, presentation, hid: controllers } = move e
+    let Engine { cancellation, lifecycle, events, runtime, media, consumer, media_feedback, event_loop, transports, webrtc: compatible, microphone, recorder, presentation, hid: controllers, .. } = move e
     match move microphone { .Some(controller) => controller.release(), .None => () }
+    match move compatible { .Some(session) => session.stop(), .None => () }
     transports.release()
     presentation.release()
     controllers.release()
@@ -127,7 +132,11 @@ priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken
         "anti-afk-pulse" => {
             let state = e.state()
             if state != .Connected { fail invalid_state(id, "anti-afk-pulse", state, "Connected with an initialized input channel") }
-            for pressed in [true, false] { e.press_nothing(id, pressed)? }
+            if e.webrtc is .Some(session) {
+                webrtc_input(id, session.anti_afk())?
+            } else {
+                for pressed in [true, false] { e.press_nothing(id, pressed)? }
+            }
             [protocol.response(id, "ok")]
         }
         "recording-start" => {
@@ -253,7 +262,14 @@ priv fn Engine.audio_devices(e: Engine, id: str) -> std.json.Value fails { Refus
     reply
 }
 
+priv fn webrtc_input(id: str, result: Result<(), str>) fails { Refused } { if result is .Err(why) { fail refused(id, "webrtc-input-unavailable", why) } }
+
 priv fn Engine.set_paused(e: Engine, command: protocol.Command) -> std.json.Value needs { Host } fails { Refused } {
+    if e.webrtc is .Some(session) {
+        let paused = command.paused ?? fail refused(command.id, "missing-paused", "Pause command does not include paused state")
+        webrtc_input(command.id, session.set_paused(paused))?
+        return protocol.response(command.id, "ok")
+    }
     let .Some(runtime) = e.runtime else { fail refused(command.id, "unsupported-command", "Native streamer has no media runtime for input-paused") }
     let paused = command.paused ?? fail refused(command.id, "missing-paused", "Pause command does not include paused state")
     runtime.set_paused(paused)
@@ -302,6 +318,7 @@ fn Engine.stop(mut e: Engine, reason: str) -> std.json.Value needs { Host } {
         current.state = .Idle
         active
     })
+    e.stop_webrtc()
     e.transports.stop_receivers()
     e.transports.release_reservation()
     e.stop_recording()

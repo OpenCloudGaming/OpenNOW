@@ -1,0 +1,257 @@
+/// From `webrtc/tests.rs`: the session's thread against a local server, and what it tells the shell.
+namespace engine.webrtc
+
+priv fn seen(events: std.sync.Channel<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    while events.try_recv() is .Ok(event) { out.push(move event) }
+    out
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str { engine.json.str_at(value, key) ?? "" }
+priv fn number_of(value: std.json.Value, key: str) -> Option<f64> { match value.get_view(key) { .Some(v) => v.as_f64(), .None => .None } }
+priv fn is_null(value: std.json.Value, key: str) -> bool { value.get_view(key) is .Some(.Null) }
+
+/// A worker of generation 1 that has no session, and the state it reads.
+priv linear struct Idle { worker: Worker, lifecycle: engine.session.SharedLifecycle, events: std.sync.Channel<std.json.Value> }
+
+priv fn Idle.new() -> Idle fails { std.json.Bad } {
+    let context = protocol.SessionContext.parse(std.bytes.of_str(r#"{"session":{"sessionId":"fixture","serverIp":"127.0.0.1"},"settings":{},"shortcuts":{}}"#))?
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    let lifecycle = engine.session.SharedLifecycle.new(engine.session.Lifecycle { state: .Connected, context: .Some(context.clone()), generation: 1 })
+    let worker = Worker {
+        plan: Plan { start_id: "fixture", context, stream: platform.MediaStreamConfig.new(), codec: .H264, tuning: engine.session.InputTuning {} }
+        scope: engine.session.SessionScope.new(engine.EventSender.new(events.sink()), lifecycle.share(), 1)
+        cancelled: Shared.new_atomic<bool>(false), input_ready: Shared.new_atomic<bool>(false), commands: std.sync.Channel.new<SessionCommand>(4)
+        consumer: .None, feedback: .None, captured: .None, media: .None, runtime: .None
+    }
+    Idle { worker: move worker, lifecycle: move lifecycle, events: move events }
+}
+
+priv fn Idle.release(move i: Idle) needs { platform.MediaHost } {
+    let Idle { worker, lifecycle, events } = move i
+    worker.release()
+    lifecycle.release()
+    events.release()
+}
+
+priv fn streaming() -> engine.json.Object {
+    let out = engine.json.Object.new()
+    out.set_str("status", "streaming")
+    out
+}
+
+test "a replaced session says nothing and ends nothing" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let i = Idle.new()?
+        defer i.release()
+        i.lifecycle.with { mut current => current.generation = 2 }
+        i.worker.emit("status", streaming())
+        i.worker.terminal(Failure.signaling("late failure"))
+        assert seen(i.events).is_empty() && i.lifecycle.with({ mut current => current.state }) == .Connected
+    } }
+}
+
+test "a stopped session says nothing" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let i = Idle.new()?
+        defer i.release()
+        i.worker.cancelled.with({ flag => flag.store(true, .Release) })
+        i.worker.emit("status", streaming())
+        i.worker.terminal(Failure.signaling("late failure"))
+        assert seen(i.events).is_empty()
+    } }
+}
+
+test "a failure is reported once" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let i = Idle.new()?
+        defer i.release()
+        i.worker.terminal(Failure.signaling("failed"))
+        i.worker.terminal(Failure.signaling("duplicate"))
+        let said = seen(i.events)
+        let termination = r#""startId":"fixture","termination":{"code":"webrtc-signaling-failed","resumable":null,"source":"webrtc-transport"},"transport":"webrtc""#
+        assert said.len() == 2 && i.lifecycle.with({ mut current => current.state }) == .Idle
+        assert std.json.encode(said[0]) == "{\"code\":\"webrtc-signaling-failed\",\"message\":\"failed\",$termination,\"type\":\"error\"}"
+        assert std.json.encode(said[1]) == "{\"message\":\"failed\",\"startId\":\"fixture\",\"status\":\"stopped\",${engine.text.strip_prefix(termination, "\"startId\":\"fixture\",") ?? ""},\"type\":\"status\"}"
+    } }
+}
+
+priv fn second(n: u64) -> std.time.Instant { std.time.Instant { ns: n * SECOND_NS } }
+
+test "accepted frames become telemetry, and the transport's numbers may be missing" {
+    let t = Telemetry.new(second(10))
+    for _ in 0..60 { t.accepted(100_000) }
+    assert t.sample(std.time.Instant { ns: 10_999_000_000 }) is .None
+    let first = (t.sample(second(11)) ?? engine.json.Object.new()).finish()
+    assert number_of(first, "framesPerSecond") == .Some(60.0) && number_of(first, "bitrateMbps") == .Some(48.0) && number_of(first, "peakBitrateMbps") == .Some(48.0)
+    for key in ["receiveBitrateMbps", "pingMs", "jitterMs", "packetLossPercent", "decodeTimings", "decodeTimeMs", "decoderResidenceMs"] { assert is_null(first, key) }
+    t.transport = transport.peer.TransportStats { socket_receive_bytes: .Some(1_000_000), ping_ms: .Some(12.0), jitter_ms: .Some(2.5), packet_loss_percent: .Some(0.5) }
+    t.decode_timings = .Some(platform.DecodeTimingsReport {
+        epoch: 7, outputs_total: 60, call: .Some(platform.DecodeStageTimings { p50_us: 1_500, p95_us: 1_500, max_us: 1_500 })
+        residence: .Some(platform.DecodeStageTimings { p50_us: 2_000, p95_us: 2_000, max_us: 2_000 }), call_window_samples: 60, residence_window_samples: 60
+        submissions_total: 60, output_calls_total: 60, last_submission_at: .Some(second(11)), last_output_at: .Some(second(11)), in_flight: 0
+        oldest_in_flight_at: .None, epoch_started_at: .Some(second(11)), unmatched_outputs: 0, unmatched_submissions: 0
+    })
+    let next = (t.sample(second(12)) ?? engine.json.Object.new()).finish()
+    for (key, value) in [
+        ("framesPerSecond", 0.0f64), ("bitrateMbps", 0.0), ("peakBitrateMbps", 48.0), ("receiveBitrateMbps", 8.0), ("pingMs", 12.0), ("jitterMs", 2.5)
+        ("packetLossPercent", 0.5), ("decodeTimeMs", 1.5), ("decoderResidenceMs", 2.0)
+    ] { assert number_of(next, key) == .Some(value) }
+    let .Some(timings) = next.get_view("decodeTimings") else { fail NotFound {} }
+    assert engine.json.u64_at(timings, "epoch") == .Some(7) && engine.json.u64_at(timings, "outputsTotal") == .Some(60)
+    t.transport.socket_receive_bytes = .Some(1_500_000)
+    assert number_of((t.sample(second(13)) ?? engine.json.Object.new()).finish(), "receiveBitrateMbps") == .Some(4.0)
+    t.transport = transport.peer.TransportStats {}
+    let missing = (t.sample(second(14)) ?? engine.json.Object.new()).finish()
+    for key in ["receiveBitrateMbps", "pingMs", "jitterMs", "packetLossPercent"] { assert is_null(missing, key) }
+}
+
+/// A session on a seat, with the test in place of the decoder.
+priv linear struct Run {
+    seat: Seat
+    session: OwnedSession
+    frames: std.sync.Channel<transport.EncodedMediaFrame>
+    feedback: std.sync.Sink<platform.MediaFeedback>
+    events: std.sync.Channel<std.json.Value>
+    lifecycle: engine.session.SharedLifecycle
+    got: Vec<transport.EncodedMediaFrame> = []
+    said: Vec<std.json.Value> = []
+}
+
+priv fn Run.start(move seat: Seat, codec: transport.peer.NegotiatedVideoCodec) -> Run needs { engine.Host } fails { std.json.Bad, NotFound } {
+    let command = match try seat.start_command("seat-test", "") { .Ok(c) => c.clone(), .Err(e) => { seat.release(); fail e.clone() } }
+    let context = match try engine.parse_context(command.context.clone(), "seat-test") { .Ok(c) => c.clone(), .Err(_) => { seat.release(); fail NotFound {} } }
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    let frames = std.sync.Channel.new<transport.EncodedMediaFrame>(8)
+    let reports = std.sync.Channel.unbounded<platform.MediaFeedback>()
+    let feedback = reports.sink()
+    let lifecycle = engine.session.SharedLifecycle.new(engine.session.Lifecycle { state: .Connected, context: .Some(context.clone()), generation: 1 })
+    let scope = engine.session.SessionScope.new(engine.EventSender.new(events.sink()), lifecycle.share(), 1)
+    let plan = Plan { start_id: "seat-test", context, stream: seat.profile.clone(), codec, tuning: engine.session.InputTuning {}, loopback: true }
+    match move OwnedSession.start(plan, move scope, Supplies.new(frames.sink(), .Some(move reports), .None, .None, .None)) {
+        .Ok(session) => {
+            let r = Run { seat: move seat, session: move session, frames: move frames, feedback: move feedback, events: move events, lifecycle: move lifecycle }
+            let signed_in: Option<()> = try r.seat.attend()
+            if signed_in.is_some() { return r }
+            let _ = r.finish()
+            fail NotFound {}
+        }
+        .Err(_) => {
+            seat.release()
+            events.release()
+            std.sync.Channel.release(move frames)
+            std.sync.Sink.release(move feedback)
+            lifecycle.release()
+            fail NotFound {}
+        }
+    }
+}
+
+/// Stops the session and says how long that took and what it said since [[Run.until]] last looked.
+priv fn Run.finish(move r: Run) -> (u64, Vec<std.json.Value>) needs { engine.Host } {
+    let Run { seat, session, frames, feedback, events, lifecycle, .. } = move r
+    let before = std.perf.now_ns()
+    session.stop()
+    let took = std.perf.now_ns() - before
+    let said = seen(events)
+    seat.release()
+    std.sync.Channel.release(move frames)
+    std.sync.Sink.release(move feedback)
+    events.release()
+    lifecycle.release()
+    (took, said)
+}
+
+/// Steps the seat and collects frames and events until `done`.
+priv fn Run.until(mut r: Run, seconds: u64, done: |mut Run| -> bool) -> bool needs { engine.Host } fails { webrtc.RtcError } {
+    let limit = std.perf.now_ns() + seconds * SECOND_NS
+    loop {
+        while r.frames.try_recv() is .Ok(frame) {
+            let _ = r.feedback.try_send(.VideoFrameAccepted {
+                frame_index: frame.frame_index, timestamp: frame.rtp_timestamp, clock_rate_hz: frame.clock_rate_hz, accepted_at: engine.time.now(), bytes: frame.payload.len().to_u32(), keyframe: frame.keyframe
+            })
+            r.got.push(move frame)
+        }
+        for event in seen(r.events) { r.said.push(event.clone()) }
+        if done(mut r) { return true }
+        if std.perf.now_ns() >= limit { return false }
+        r.seat.tick()?
+    }
+}
+
+test "a main10 session reaches the decoder, and its telemetry names every number" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let r = Run.start(Seat.new(stream_of(.H265, .TenBit420, 2560, 1600, 60))?, .H265Main10)?
+        defer { let _ = r.finish() }
+        assert r.until(8, { mut run => run.got.any({ frame => frame.codec == "H265" }) })?
+        let .Some(at) = r.got.find_index({ frame => frame.codec == "H265" }) else { fail NotFound {} }
+        let picture = r.got[at].clone()
+        assert picture.keyframe && picture.clock_rate_hz == 90_000 && picture.ssrc.is_some() && picture.frame_index.is_none()
+        assert picture.payload == hevc_picture()
+        assert r.until(6, { mut run => run.said.any({ e =>
+            text_of(e, "type") == "telemetry" && (number_of(e, "framesPerSecond") ?? 0.0) > 0.0 && (number_of(e, "receiveBitrateMbps") ?? 0.0) > 0.0
+                && number_of(e, "pingMs").is_some() && number_of(e, "jitterMs").is_some() && number_of(e, "packetLossPercent") == .Some(0.0)
+                && text_of(e, "transport") == "webrtc" && text_of(e, "startId") == "seat-test" && (number_of(e, "bitrateMbps") ?? 0.0) > 0.0
+        }) })?
+        assert !r.said.any({ e => text_of(e, "status") == "streaming" || text_of(e, "type") == "error" })
+    } }
+}
+
+test "a session delivers h264 and opus, takes a pulse and stops at once, twice" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        for _ in 0..2 {
+            let r = Run.start(Seat.new(small_stream(60))?, .H264)?
+            assert r.session.anti_afk() == .Err("WebRTC input handshake is not ready")
+            let played = try r.until(8, { mut run => run.got.any({ f => f.codec == "H264" }) && run.got.any({ f => f.codec == "Opus" }) })
+            let right = r.got.all({ f => f.ssrc.is_some() && f.frame_index.is_none() && (if f.codec == "Opus" { f.payload == OPUS && f.clock_rate_hz == 48_000 } else { f.payload == H264_PICTURE && f.clock_rate_hz == 90_000 }) })
+            let early = r.said.any({ e => text_of(e, "status") == "streaming" })
+            let _ = r.feedback.try_send(.PlaybackStarted { backend: "fixture-decoder" })
+            let shown = try r.until(2, { mut run => run.said.any({ e => text_of(e, "status") == "streaming" && text_of(e, "startId") == "seat-test" && text_of(e, "backend") == "fixture-decoder" }) })
+            let ready = try r.until(2, { mut run => is_set(run.session.input_ready) })
+            let pulsed = r.session.anti_afk()
+            let arrived = try r.until(2, { mut run => run.seat.bodies().len() >= 2 })
+            let bodies = r.seat.bodies()
+            let (took, _) = r.finish()
+            assert played == .Ok(true) && right && !early && shown == .Ok(true) && ready == .Ok(true) && pulsed == .Ok(()) && arrived == .Ok(true)
+            assert bodies.len() == 2 && std.bytes.load_u32_le(bodies[0], 0) == 3 && std.bytes.load_u32_le(bodies[1], 0) == 4
+            assert std.bytes.load_u16_be(bodies[0], 4) == 0x7c && took < SECOND_NS
+        }
+    } }
+}
+
+test "half a signaling message holds up neither media, input nor a stop" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let seat = Seat.new(small_stream(60))?
+        seat.cuts_message = true
+        let r = Run.start(move seat, .H264)?
+        let ready = try r.until(4, { mut run => run.seat.answered && is_set(run.session.input_ready) })
+        let pulsed = r.session.anti_afk()
+        let arrived = try r.until(2, { mut run => run.seat.bodies().len() >= 2 })
+        let already = r.got.len()
+        let played = try r.until(2, { mut run =>
+            let times = std.BTreeSet.new<u64>()
+            for i in already..run.got.len() { if run.got[i].codec == "H264" { let _ = times.insert(run.got[i].rtp_timestamp) } }
+            times.len() >= 3 && run.got.any({ f => f.codec == "Opus" })
+        })
+        let quiet = !r.said.any({ e => text_of(e, "type") == "error" })
+        let (took, rest) = r.finish()
+        assert ready == .Ok(true) && pulsed == .Ok(()) && arrived == .Ok(true) && played == .Ok(true) && took < SECOND_NS
+        assert quiet && !rest.any({ e => text_of(e, "type") == "error" })
+    } }
+}
+
+test "a decoder that breaks ends the session, and one that errs gets a keyframe" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let r = Run.start(Seat.new(small_stream(60))?, .H264)?
+        let played = try r.until(8, { mut run => !run.got.is_empty() })
+        let _ = r.feedback.try_send(.DecoderError { codec: "h264", message: "bad picture" })
+        let warned = try r.until(2, { mut run => run.said.any({ e => text_of(e, "type") == "log" && text_of(e, "level") == "warn" && text_of(e, "message") == "bad picture" }) })
+        let _ = r.feedback.try_send(.OutputError { message: "no more pictures" })
+        let ended = try r.until(2, { mut run => run.said.any({ e => text_of(e, "status") == "stopped" }) })
+        let codes: Vec<str> = []
+        for e in r.said { if text_of(e, "type") == "error" { codes.push(text_of(e, "code")) } }
+        let state = r.lifecycle.with({ mut current => current.state })
+        let _ = r.finish()
+        assert played == .Ok(true) && warned == .Ok(true) && ended == .Ok(true) && codes == ["media-output-error"] && state == .Idle
+    } }
+}

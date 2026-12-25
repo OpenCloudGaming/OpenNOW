@@ -1,0 +1,167 @@
+/// From `webrtc/tests.rs`: the commands of a WebRTC session, against a local server.
+namespace engine
+
+priv fn webrtc_start(settings: str, session: str) -> protocol.Command fails { std.json.Bad } {
+    protocol.Command.parse("{\"id\":\"profile\",\"type\":\"start\",\"context\":{\"session\":{\"sessionId\":\"fixture\",\"serverIp\":\"127.0.0.1\",\"signalingUrl\":\"wss://127.0.0.1/nvst/\"$session},\"settings\":{\"transportMode\":\"webrtc\"$settings},\"shortcuts\":{}}}")?
+}
+
+test "a stream WebRTC cannot carry is refused before anything is contacted" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        for (codec, color) in [("H265", "8bit_444"), ("H265", "10bit_444"), ("H264", "10bit_420"), ("AV1", "8bit_420")] {
+            assert said(b.ask(webrtc_start(",\"codec\":\"$codec\",\"colorQuality\":\"$color\"", "")?), "code") == "webrtc-profile-unsupported"
+        }
+        let codec = r#""codec":"H265","colorQuality":"10bit_420""#
+        for profile in [
+            r#""resolution":"5120x2880","fps":60"#, r#""resolution":"7680x4320","fps":60"#, r#""resolution":"1920x1200","fps":1000"#, r#""resolution":"1920x1200","fps":0"#
+            r#""resolution":"1920x1200","fps":"60""#, r#""resolution":"invalid","fps":60"#
+        ] {
+            assert said(b.ask(webrtc_start(",$codec,$profile", "")?), "code") == "webrtc-profile-unsupported"
+            assert said(b.ask(webrtc_start(",$codec", ",\"negotiatedStreamProfile\":{$codec,$profile}")?), "code") == "webrtc-profile-unsupported"
+        }
+        let hdr = r#""resolution":"1920x1200","fps":60,"enableHdr":true"#
+        assert said(b.ask(webrtc_start(",$codec", ",\"negotiatedStreamProfile\":{$codec,$hdr}")?), "code") == "webrtc-profile-unsupported"
+        assert b.engine.webrtc.is_none() && b.engine.media.is_none() && b.engine.state() == .Idle
+    } }
+}
+
+test "WebRTC needs a safe signaling address and somewhere to show the video" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let plain = start_with("plain", r#"{"transportMode":"webrtc"}"#, r#","signalingUrl":"ws://127.0.0.1/nvst/""#, "")?
+        assert said(b.ask(plain), "code") == "webrtc-signaling-failed" && b.engine.webrtc.is_none()
+        let events = std.sync.Channel.unbounded<std.json.Value>()
+        defer events.release()
+        let e = Engine.new(EventSender.new(events.sink()))
+        defer e.release()
+        assert said(e.handle(webrtc_start("", "")?).replies[0], "code") == "media-consumer-unavailable" && e.state() == .Idle
+    } }
+}
+
+/// Starts a session on `seat` through the engine and signs it in.
+priv fn Stand.join_seat(mut b: Stand, mut seat: engine.webrtc.Seat, more: str) -> std.json.Value needs { Host, std.sys.Env } fails { base.net.Error, std.json.Bad } {
+    b.engine.loopback_signaling = true
+    let started = b.ask(seat.start_command("joined", more)?)
+    assert said(started, "type") == "ok"
+    seat.attend()?
+    started
+}
+
+priv fn Stand.takes_input(b: Stand) -> bool { b.engine.webrtc is .Some(session) && engine.webrtc.is_set(session.input_ready) }
+
+test "an accepted profile without a frame rate leaves the one that was asked for" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        for fps in [30u32, 60, 120] {
+            for absent in ["", ",\"fps\":null"] {
+                let seat = engine.webrtc.Seat.new(engine.webrtc.small_stream(fps))?
+                defer seat.release()
+                let started = b.join_seat(mut seat, ",\"negotiatedStreamProfile\":{\"codec\":\"H264\",\"colorQuality\":\"8bit_420\",\"resolution\":null,\"enableHdr\":false$absent}")?
+                assert said(started, "transport") == "webrtc"
+                // The seat checks that our answer names this frame rate.
+                assert seat.until(8, { mut s => s.answered && s.connected })?
+                assert said(b.send(r#"{"id":"stop","type":"stop"}"#)?, "type") == "ok"
+            }
+        }
+    } }
+}
+
+test "a stop does not wait for a server that never answers the sign-in" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let seat = engine.webrtc.Seat.new(engine.webrtc.small_stream(60))?
+        defer seat.release()
+        b.engine.loopback_signaling = true
+        let started = b.ask(seat.start_command("silent", "")?)
+        let capabilities = started.get_view("capabilities") ?? std.json.Value.Null
+        assert said(started, "transport") == "webrtc" && std.json.encode(capabilities) == r#"{"supportsAudioDecode":true,"supportsAudioOutput":true,"supportsInput":true,"supportsMicrophone":false}"#
+        let stream = seat.server.accept()?
+        defer base.net.Stream.close(move stream)
+        assert said(b.send(r#"{"id":"pulse","type":"anti-afk-pulse"}"#)?, "code") == "webrtc-input-unavailable"
+        let before = std.perf.now_ns()
+        assert said(b.send(r#"{"id":"stop","type":"stop"}"#)?, "type") == "ok"
+        assert std.perf.now_ns() - before < 500_000_000 && b.engine.state() == .Idle && b.engine.webrtc.is_none()
+        assert !b.events_seen().any({ e => said(e, "type") == "error" || said(e, "status") == "streaming" })
+    } }
+}
+
+priv fn held(bitmap: u16) -> platform.CapturedInput {
+    .Gamepad { controller_id: 0, bitmap, buttons: 0xffff, left_trigger: 255, right_trigger: 255, left_stick_x: 32767, left_stick_y: 32767, right_stick_x: 32767, right_stick_y: 32767 }
+}
+
+/// Whether the decoder still gets frames.
+priv fn Stand.is_fed(b: Stand, mut seat: engine.webrtc.Seat) -> bool needs { Host } fails { platform.RecordingError } {
+    let .Some(media) = b.engine.control() else { return false }
+    defer media.release()
+    let (_, receiver) = media.subscribe_recording()?
+    let arrived = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move arrived)
+    let watch = Watch { receiver: move receiver, arrived: arrived.sink() }
+    match move std.sys.Thread.spawn(move watch, { move w => w.run() }) {
+        .Ok(thread) => {
+            let fed = try seat.until(2, { mut _ => arrived.len() > 0 })
+            media.unsubscribe_recording()
+            thread.join()
+            fed == .Ok(true) && arrived.try_recv() == .Ok(true)
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            false
+        }
+    }
+}
+
+priv linear struct Watch { receiver: platform.RecordingReceiver, arrived: std.sync.Sink<bool> }
+
+priv fn Watch.run(move w: Watch) {
+    let _ = w.arrived.try_send((try w.receiver.recv()).is_ok())
+    w.release()
+}
+
+priv fn Watch.release(move w: Watch) {
+    let Watch { receiver, arrived } = move w
+    receiver.release()
+    std.sync.Sink.release(move arrived)
+}
+
+test "a pause lets go of the controls and keeps the video, and so does a stop" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let seat = engine.webrtc.Seat.new(engine.webrtc.small_stream(60))?
+        defer seat.release()
+        let _ = b.join_seat(mut seat, "")?
+        assert seat.until(5, { mut _ => b.takes_input() })?
+        let input = b.runtime.captured_input()
+        defer platform.CapturedInputQueue.release(move input)
+        input.push(.Key { virtual_key: 65, modifiers: 0, pressed: true }, engine.time.now())
+        input.push(.MouseButton { button: 1, pressed: true }, engine.time.now())
+        input.push(held(0x0101), engine.time.now())
+        let _ = seat.expect([3, 8, 12])?
+        assert said(b.send(r#"{"id":"p","type":"input-paused","paused":true}"#)?, "type") == "ok"
+        let released = seat.expect([4, 9, 12])?
+        assert released[2][12..24] == [0u8; 12]
+        assert b.is_fed(mut seat)?
+        // Thrown away: the seat gets the pulse alone.
+        input.push(.Key { virtual_key: 66, modifiers: 0, pressed: true }, engine.time.now())
+        assert said(b.send(r#"{"id":"r","type":"input-paused","paused":false}"#)?, "type") == "ok"
+        assert said(b.send(r#"{"id":"a","type":"anti-afk-pulse"}"#)?, "type") == "ok"
+        for body in seat.expect([3, 4])? { assert std.bytes.load_u16_be(body, 4) == 0x7c }
+        assert said(b.send(r#"{"id":"m","type":"input-paused"}"#)?, "code") == "missing-paused"
+        input.push(.Key { virtual_key: 67, modifiers: 0, pressed: true }, engine.time.now())
+        input.push(.MouseButton { button: 2, pressed: true }, engine.time.now())
+        input.push(held(0x0101), engine.time.now())
+        let _ = seat.expect([3, 8, 12])?
+        let before = std.perf.now_ns()
+        assert said(b.send(r#"{"id":"stop","type":"stop"}"#)?, "type") == "ok"
+        assert std.perf.now_ns() - before < 1_000_000_000
+        let left = seat.expect([4, 9, 12])?
+        assert std.bytes.load_u16_be(left[0], 4) == 67 && left[2][12..24] == [0u8; 12]
+        assert !b.events_seen().any({ e => said(e, "type") == "error" })
+    } }
+}

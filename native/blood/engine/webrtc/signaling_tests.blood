@@ -28,16 +28,20 @@ priv fn exchange(move h: Host) -> Vec<str> needs { base.net.Online } {
     seen
 }
 
-priv fn upgrade(mut stream: base.net.Stream) -> str needs { base.net.Online } {
+/// Takes the client's request, accepts the protocol it asks for and returns the request.
+fn upgrade(mut stream: base.net.Stream) -> str needs { base.net.Online } {
     let data = std.bytes.Bytes.new()
     let head = ""
     while !head.contains("\r\n\r\n") {
         if !((try stream.read(mut data, 4096, soon(), never)) is .Ok(.Data(_))) { return head }
         head = std.text.from_utf8_lossy(data)
     }
-    let key = ""
-    for line in head.split("\r\n") { if engine.text.strip_prefix(line, "Sec-WebSocket-Key: ") is .Some(k) { key = k.clone() } }
-    let answer = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${base.ws.accept_key(key)}\r\nsec-websocket-protocol: x-nv-sessionid.provider-seat\r\n\r\n"
+    let (key, wanted) = ("", "")
+    for line in head.split("\r\n") {
+        if engine.text.strip_prefix(line, "Sec-WebSocket-Key: ") is .Some(k) { key = k.clone() }
+        if engine.text.strip_prefix(line, "Sec-WebSocket-Protocol: ") is .Some(p) { wanted = p.clone() }
+    }
+    let answer = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${base.ws.accept_key(key)}\r\nsec-websocket-protocol: $wanted\r\n\r\n"
     let _ = try stream.write_all(answer, soon(), never)
     head
 }

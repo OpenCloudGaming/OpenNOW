@@ -101,10 +101,11 @@ fn Engine.start(mut e: Engine, command: protocol.Command, token: StartupToken) -
     }
     let state = e.state()
     if state != .Idle { fail invalid_state(id, "start", state, "Idle") }
+    e.stop_webrtc()
     let scoped = e.events.for_session(id)
     std.mem.replace(mut e.events, move scoped).release()
     let mode = engine.json.str_at(context.settings, "transportMode") ?? ""
-    if mode == "webrtc" { fail refused(id, "webrtc-start-failed", "the Blood backend cannot start WebRTC sessions yet") }
+    if mode == "webrtc" { return e.start_webrtc(id, move context, device)? }
     let negotiates = std.text.ascii_lower_str(mode) == "nvst" && context.nvst_video.is_none()
     let prepared: Option<engine.rtsp.PreparedNvstRtspSession> = if negotiates { .Some(e.negotiate(id, context, token)?) } else { .None }
     if prepared is .Some(session) { context.nvst_video = .Some(session.handoff.clone()) }
@@ -179,7 +180,12 @@ priv fn Engine.run_session(
     e.transports.stop_receivers()
     e.stop_media_resources()
     let stream = if prepared is .Some(p) { p.media_config } else { media_stream_config(context) }
-    e.open_media(id, context, device, stream, has_audio, has_bundle)?
+    if e.runtime.is_some() {
+        let codec = match stream.codec { .H264 => "H264", .H265 => "H265", .Av1 => "Av1" }
+        let color = match stream.color_quality { .EightBit420 => "EightBit420", .EightBit444 => "EightBit444", .TenBit420 => "TenBit420", .TenBit444 => "TenBit444" }
+        protocol.log.log_line("INFO", "media-config", "codec=$codec color=$color width=${stream.width} height=${stream.height} fps=${stream.fps} bitrate_bps=${stream.bitrate_bps} audio_negotiated=$has_audio dtls_bundle=$has_bundle")
+    }
+    e.open_media(id, context, device, stream)?
 
     if announce(mut prepared) is .Some(why) {
         e.stop_media_resources()
@@ -228,13 +234,8 @@ priv fn announce(mut prepared: Option<engine.rtsp.PreparedNvstRtspSession>) -> O
 priv fn release_gate(move gate: Option<std.sync.Sink<()>>) { match move gate { .Some(sink) => std.sync.Sink.release(move sink), .None => () } }
 
 /// Starts the decoder and the thread that feeds it. Without a runtime there is nothing to start.
-priv fn Engine.open_media(
-    mut e: Engine, id: str, context: protocol.SessionContext, device: protocol.AudioOutputDevice, stream: platform.MediaStreamConfig, has_audio: bool, has_bundle: bool,
-) needs { Host } fails { Refused } {
+fn Engine.open_media(mut e: Engine, id: str, context: protocol.SessionContext, device: protocol.AudioOutputDevice, stream: platform.MediaStreamConfig) needs { Host } fails { Refused } {
     let .Some(runtime) = e.runtime else { return }
-    let codec = match stream.codec { .H264 => "H264", .H265 => "H265", .Av1 => "Av1" }
-    let color = match stream.color_quality { .EightBit420 => "EightBit420", .EightBit444 => "EightBit444", .TenBit420 => "TenBit420", .TenBit444 => "TenBit444" }
-    protocol.log.log_line("INFO", "media-config", "codec=$codec color=$color width=${stream.width} height=${stream.height} fps=${stream.fps} bitrate_bps=${stream.bitrate_bps} audio_negotiated=$has_audio dtls_bundle=$has_bundle")
     let feedback = std.sync.Channel.unbounded<platform.MediaFeedback>()
     let to_feedback = feedback.sink()
     let opened = try runtime.start_with_audio_device(to_feedback, stream, video_backend(context), device)

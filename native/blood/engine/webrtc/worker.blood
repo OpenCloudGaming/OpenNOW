@@ -1,0 +1,537 @@
+/// One WebRTC session on its own thread, from sign-in to the last key it lets go of.
+namespace engine.webrtc
+
+const MAX_PENDING_CANDIDATES: u64 = 64
+const EVENT_CAPACITY: u64 = 64
+const EVENTS_PER_TURN: u64 = 64
+const REPORTS_PER_TURN: u64 = 128
+const INPUTS_PER_TURN: u64 = 128
+const COMMAND_CAPACITY: u64 = 4
+const TURN: std.time.Duration = std.time.millis(1)
+const FLUSH_TIMEOUT_NS: u64 = 150_000_000
+
+bundle Working = { platform.MediaHost, transport.Receiving, base.net.Online }
+
+@derive(Copy, Eq)
+enum SessionCommand { AntiAfk, Pause { paused: bool } }
+
+/// What a session is asked to do, settled before its thread starts.
+struct Plan {
+    start_id: str
+    context: protocol.SessionContext
+    stream: platform.MediaStreamConfig
+    codec: transport.peer.NegotiatedVideoCodec
+    tuning: engine.session.InputTuning
+    /// Whether signaling may be a plain connection to this machine. Only tests set it.
+    loopback: bool = false
+}
+
+/// The engine's hold on a session. Ending it with [[OwnedSession.stop]] waits for the thread.
+linear struct OwnedSession {
+    cancelled: Shared<std.sync.Atomic<bool>>
+    input_ready: Shared<std.sync.Atomic<bool>>
+    commands: std.sync.Sink<SessionCommand>
+    thread: std.sys.Thread<()>
+}
+
+linear struct Worker {
+    plan: Plan
+    scope: engine.session.SessionScope
+    cancelled: Shared<std.sync.Atomic<bool>>
+    input_ready: Shared<std.sync.Atomic<bool>>
+    commands: std.sync.Channel<SessionCommand>
+    /// Where the video and sound go. The transport takes it.
+    consumer: Option<std.sync.Sink<transport.EncodedMediaFrame>>
+    feedback: Option<std.sync.Channel<platform.MediaFeedback>>
+    captured: Option<platform.CapturedInputQueue>
+    media: Option<platform.MediaControl>
+    runtime: Option<platform.MediaRuntime>
+}
+
+/// What the thread takes over from the engine.
+linear struct Supplies {
+    consumer: std.sync.Sink<transport.EncodedMediaFrame>
+    feedback: Option<std.sync.Channel<platform.MediaFeedback>>
+    captured: Option<platform.CapturedInputQueue>
+    media: Option<platform.MediaControl>
+    runtime: Option<platform.MediaRuntime>
+}
+
+fn Supplies.new(
+    move consumer: std.sync.Sink<transport.EncodedMediaFrame>, move feedback: Option<std.sync.Channel<platform.MediaFeedback>>,
+    move captured: Option<platform.CapturedInputQueue>, move media: Option<platform.MediaControl>, move runtime: Option<platform.MediaRuntime>,
+) -> Supplies {
+    Supplies { consumer: move consumer, feedback: move feedback, captured: move captured, media: move media, runtime: move runtime }
+}
+
+fn is_set(flag: Shared<std.sync.Atomic<bool>>) -> bool { flag.with({ f => f.load(.Acquire) }) }
+
+priv fn set(flag: Shared<std.sync.Atomic<bool>>, value: bool) { flag.with({ f => f.store(value, .Release) }) }
+
+/// Fails with the system's reason for refusing a thread.
+fn OwnedSession.start(plan: Plan, move scope: engine.session.SessionScope, move supplies: Supplies) -> Result<OwnedSession, str> needs { Working } {
+    let commands = std.sync.Channel.new<SessionCommand>(COMMAND_CAPACITY)
+    let into = commands.sink()
+    let cancelled = Shared.new_atomic<bool>(false)
+    let input_ready = Shared.new_atomic<bool>(false)
+    let Supplies { consumer, feedback, captured, media, runtime } = move supplies
+    let worker = Worker {
+        plan: plan.clone(), scope: move scope, cancelled: cancelled.share(), input_ready: input_ready.share(), commands: move commands
+        consumer: .Some(move consumer), feedback: move feedback, captured: move captured, media: move media, runtime: move runtime
+    }
+    match move std.sys.Thread.spawn(move worker, std.sys.Thread.Options { name: .Some("opennow-webrtc-session") }, { move w => w.live() }) {
+        .Ok(thread) => .Ok(OwnedSession { cancelled: move cancelled, input_ready: move input_ready, commands: move into, thread: move thread })
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            std.sync.Sink.release(move into)
+            Shared.release_atomic(move cancelled)
+            Shared.release_atomic(move input_ready)
+            .Err("$error")
+        }
+    }
+}
+
+fn OwnedSession.stop(move s: OwnedSession) {
+    let OwnedSession { cancelled, input_ready, commands, thread } = move s
+    set(cancelled, true)
+    thread.join()
+    std.sync.Sink.release(move commands)
+    Shared.release_atomic(move cancelled)
+    Shared.release_atomic(move input_ready)
+}
+
+/// Presses and releases a key no game uses. Fails with the reason it could not.
+fn OwnedSession.anti_afk(s: OwnedSession) -> Result<(), str> {
+    if !is_set(s.input_ready) || is_set(s.cancelled) { return .Err("WebRTC input handshake is not ready") }
+    if s.commands.try_send(.AntiAfk).is_ok() { .Ok(()) } else { .Err("WebRTC input command queue unavailable") }
+}
+
+fn OwnedSession.set_paused(s: OwnedSession, paused: bool) -> Result<(), str> {
+    if s.commands.try_send(.Pause { paused }).is_ok() { .Ok(()) } else { .Err("WebRTC input pause queue unavailable") }
+}
+
+fn Worker.release(move w: Worker) needs { platform.MediaHost } {
+    let Worker { scope, cancelled, input_ready, commands, consumer, feedback, captured, media, runtime, .. } = move w
+    scope.release()
+    Shared.release_atomic(move cancelled)
+    Shared.release_atomic(move input_ready)
+    std.sync.Channel.release(move commands)
+    match move consumer { .Some(sink) => std.sync.Sink.release(move sink), .None => () }
+    match move feedback { .Some(channel) => std.sync.Channel.release(move channel), .None => () }
+    match move captured { .Some(queue) => queue.release(), .None => () }
+    match move media { .Some(control) => control.release(), .None => () }
+    match move runtime { .Some(r) => r.release(), .None => () }
+}
+
+priv fn Worker.live(move w: Worker) needs { Working } {
+    if (try w.run()) is .Err(why) { w.terminal(why) }
+    set(w.input_ready, false)
+    w.forget_input()
+    if w.media is .Some(media) { media.stop() }
+    w.release()
+}
+
+priv fn Worker.active(w: Worker) -> bool { !is_set(w.cancelled) && w.scope.is_current() }
+
+priv fn Worker.published(w: Worker) -> Option<u64> { match w.runtime { .Some(runtime) => runtime.published_video_frames(), .None => .None } }
+
+priv fn Worker.forget_input(w: Worker) {
+    if w.captured is .Some(queue) {
+        queue.set_text_ready(w.scope.generation, false)
+        queue.clear()
+    }
+}
+
+/// Tells the shell, unless the session has ended or was stopped.
+fn Worker.emit(w: Worker, kind: str, move fields: engine.json.Object) {
+    fields.set_str("startId", w.plan.start_id)
+    fields.set_str("transport", "webrtc")
+    let _ = w.scope.tell_connected(protocol.event(kind, fields.finish()), { => !is_set(w.cancelled) })
+}
+
+fn Worker.log(w: Worker, level: str, message: str) {
+    let out = engine.json.Object.new()
+    out.set_str("level", level)
+    out.set_str("message", message)
+    w.emit("log", move out)
+}
+
+/// Ends the session once. A session that was stopped or replaced says nothing.
+fn Worker.terminal(w: Worker, why: Failure) {
+    let termination = engine.json.Object.new()
+    termination.set_str("source", "webrtc-transport")
+    termination.set_str("code", why.code)
+    termination.set("resumable", .Null)
+    let reason = termination.finish()
+    let ending: Vec<std.json.Value> = []
+    for (kind, key, value) in [("error", "code", why.code.clone()), ("status", "status", "stopped")] {
+        let out = engine.json.Object.new()
+        out.set_str(key, value)
+        out.set_str("message", why.message)
+        out.set("termination", reason.clone())
+        out.set_str("startId", w.plan.start_id)
+        out.set_str("transport", "webrtc")
+        ending.push(protocol.event(kind, out.finish()))
+    }
+    w.scope.lifecycle.with { mut current =>
+        if current.generation == w.scope.generation && current.state != .Idle && !is_set(w.cancelled) {
+            current.context = .None
+            current.state = .Idle
+            for event in ending { let _ = w.scope.output.send(event.clone()) }
+        }
+    }
+}
+
+priv fn transport_failure(e: transport.peer.TransportError) -> Failure { Failure { code: e.code(), message: "$e" } }
+
+priv fn Worker.run(mut w: Worker) needs { Working } fails { Failure } {
+    let published = w.published()
+    w.forget_input()
+    let connecting = engine.json.Object.new()
+    connecting.set_str("status", "connecting")
+    connecting.set_str("message", "Connecting WebRTC compatibility transport")
+    w.emit("status", move connecting)
+    let microphone = engine.json.Object.new()
+    microphone.set_str("state", "unavailable")
+    microphone.set_bool("enabled", false)
+    microphone.set_str("message", "WebRTC compatibility does not support microphone audio")
+    w.emit("microphone-state", move microphone)
+    let signaling = w.sign_in()?
+    let result = try w.negotiate(mut signaling, published)
+    signaling.release()
+    result?
+}
+
+priv fn Worker.sign_in(w: Worker) -> Signaling needs { Working } fails { Failure } {
+    let tls = base.tls.Config.client(.System) catch { e => fail Failure.signaling("Could not load the system's TLS certificates: $e") }
+    defer base.tls.Config.release(move tls)
+    Signaling.connect(w.plan.context.session, tls, w.plan.loopback, { => is_set(w.cancelled) })?
+}
+
+/// `None` when the session was stopped before the offer came.
+priv fn Worker.wait_for_offer(w: Worker, mut signaling: Signaling, mut candidates: Vec<RemoteCandidate>) -> Option<str> needs { Working } fails { Failure } {
+    let deadline = engine.time.after(engine.time.now(), STARTUP_TIMEOUT)
+    loop {
+        if !w.active() { return .None }
+        if engine.time.now() >= deadline {
+            protocol.log.log_line("WARN", "webrtc-signaling", "WebSocket opened but no server offer arrived before the startup deadline")
+            fail Failure.signaling("Timed out waiting for the WebRTC offer")
+        }
+        match signaling.poll()? {
+            .Some(.Offer { sdp }) => return .Some(sdp.clone())
+            .Some(.Candidate { candidate }) => {
+                if candidates.len() >= MAX_PENDING_CANDIDATES { fail Failure.signaling("Too many queued ICE candidates") }
+                candidates.push(candidate.clone())
+            }
+            .Some(.Closed { detail }) => fail Failure.signaling("Signaling peer closed before the offer ($detail)")
+            .None => std.sys.Clock.sleep(TURN)
+        }
+    }
+}
+
+/// The session with its media address resolved, IPv4 when there is a choice.
+priv fn Worker.resolved_session(w: Worker) -> protocol.Session needs { Working } fails { Failure } {
+    let session = w.plan.context.session.clone()
+    let host = match session.media_connection_info { .Some(endpoint) => endpoint.ip.clone(), .None => session.server_ip.clone() }
+    if (try std.sys.SocketAddr.parse_ip(host, 443)) is .Ok(_) { return session }
+    let found = match try base.net.resolve(host, 443, base.net.Deadline.after(CONNECT_TIMEOUT), { => is_set(w.cancelled) }) {
+        .Ok(addresses) => addresses.clone()
+        .Err(_) => fail Failure.signaling("WebRTC DNS failed, cancelled or timed out")
+    }
+    let address = found.find({ a => a.is_v4() }) ?? found[0]
+    let ip = address.ip().text()
+    if session.media_connection_info is .Some(endpoint) {
+        let known = endpoint.clone()
+        known.ip = ip
+        session.media_connection_info = .Some(move known)
+    } else { session.server_ip = ip }
+    session
+}
+
+priv fn Worker.negotiate(mut w: Worker, mut signaling: Signaling, published: Option<u64>) needs { Working } fails { Failure } {
+    if !w.active() { return }
+    let info = signaling.protocol.peer_info(w.plan.stream.width, w.plan.stream.height)
+    signaling.send(info)?
+    protocol.log.log_line("INFO", "webrtc-signaling", "WebSocket upgraded; awaiting server offer")
+    let candidates: Vec<RemoteCandidate> = []
+    let .Some(offer) = w.wait_for_offer(mut signaling, mut candidates)? else { return }
+    let threshold = partial_reliability(offer)?
+    let session = w.resolved_session()?
+    if !w.active() { return }
+    let .Some(consumer) = std.mem.replace(mut w.consumer, .None) else { return }
+    let events = std.sync.Channel.new<transport.peer.TransportEvent>(EVENT_CAPACITY)
+    let agreed = match move try transport.peer.negotiate(offer, session, w.plan.codec, threshold, events.sink(), move consumer) {
+        .Ok(found) => move found
+        .Err(e) => {
+            std.sync.Channel.release(move events)
+            fail transport_failure(e)
+        }
+    }
+    let video_mid = "${agreed.video_mid}"
+    let (running, answer, candidate) = agreed.into_parts()
+    let link = Connection { control: running.control(), session: move running, events: move events, video_mid }
+    let result = try w.stream(mut signaling, link, offer, answer, candidate, candidates, published)
+    link.stop()
+    result?
+}
+
+/// A running transport and what it reports.
+linear struct Connection {
+    session: transport.peer.TransportSession
+    control: transport.peer.TransportControl
+    events: std.sync.Channel<transport.peer.TransportEvent>
+    video_mid: str
+}
+
+priv fn Connection.stop(move l: Connection) {
+    let Connection { session, control, events, .. } = move l
+    session.stop()
+    control.release()
+    std.sync.Channel.release(move events)
+}
+
+priv fn Connection.request_keyframe(l: Connection, mid: str) fails { Failure } {
+    if (try l.control.request_keyframe(mid)) is .Err(e) { fail transport_failure(e) }
+}
+
+priv fn Connection.add_candidate(l: Connection, c: RemoteCandidate) needs { protocol.log.LogSink } fails { Failure } {
+    let candidate = transport.peer.IceCandidate {
+        candidate: c.candidate.clone(), sdp_mid: c.sdp_mid.clone(), sdp_m_line_index: c.sdp_m_line_index, username_fragment: c.username_fragment.clone()
+    }
+    if (try l.session.add_remote_candidate(candidate)) is .Err(e) { fail transport_failure(e) }
+}
+
+priv fn local_candidate(c: transport.peer.IceCandidate) -> std.json.Value {
+    let out = engine.json.Object.new()
+    out.set_str("candidate", c.candidate)
+    out.set("sdpMid", match c.sdp_mid { .Some(mid) => engine.json.text(mid), .None => .Null })
+    out.set("sdpMLineIndex", match c.sdp_m_line_index { .Some(n) => std.json.Value.from_u64(n.to_u64()), .None => .Null })
+    out.set("usernameFragment", match c.username_fragment { .Some(fragment) => engine.json.text(fragment), .None => .Null })
+    out.finish()
+}
+
+/// Sends our answer, then runs the session until it ends.
+priv fn Worker.stream(
+    w: Worker, mut signaling: Signaling, link: Connection, offer: str, answer: str, candidate: transport.peer.IceCandidate, waiting: Vec<RemoteCandidate>, published: Option<u64>,
+) needs { Working } fails { Failure } {
+    if !w.active() { return }
+    let stream = w.plan.stream
+    let attributes = nvst_answer(offer, answer, AnswerStream { width: stream.width, height: stream.height, fps: stream.fps, bitrate_bps: stream.bitrate_bps, bit_depth: stream.color_quality.bit_depth() })?
+    let reply = engine.json.Object.new()
+    reply.set_str("type", "answer")
+    reply.set_str("sdp", answer)
+    reply.set_str("nvstSdp", attributes)
+    signaling.send_peer(reply.finish())?
+    signaling.send_peer(local_candidate(candidate))?
+    for early in waiting { link.add_candidate(early)? }
+    let now = engine.time.now()
+    let st = Playing {
+        progress: Progress.new(now, published), input: InputState.new(), input_origin: now
+        drops: engine.QueueDropReports.new(now), telemetry: Telemetry.new(now)
+    }
+    let result = try w.play(mut st, mut signaling, link)
+    // Whatever ended the session, the seat must not keep a key held down.
+    let neutral = st.input.set_paused(true)
+    if is_set(w.input_ready) { let _ = try send_and_flush(link.control, neutral, micros_since(st.input_origin, engine.time.now()), w.plan.tuning) }
+    result?
+}
+
+/// What the session remembers between turns.
+struct Playing {
+    progress: Progress
+    input: InputState
+    /// Input times are counted from the moment the server took input.
+    input_origin: std.time.Instant
+    drops: engine.QueueDropReports
+    telemetry: Telemetry
+}
+
+priv fn micros_since(origin: std.time.Instant, at: std.time.Instant) -> u64 { engine.time.since(origin, at).ns.to_u64() / 1000 }
+
+priv fn Worker.play(w: Worker, mut st: Playing, mut signaling: Signaling, link: Connection) needs { Working } fails { Failure } {
+    while w.active() {
+        let begun = engine.time.now()
+        w.take_events(mut st, link)?
+        if w.feedback is .Some(feedback) {
+            for _ in 0..REPORTS_PER_TURN {
+                let .Ok(report) = feedback.try_recv() else { break }
+                w.receive(mut st, link, report)?
+            }
+        }
+        if st.telemetry.sample(engine.time.now()) is .Some(sample) { w.emit("telemetry", sample) }
+        st.progress.observe_published(w.published(), engine.time.now())
+        if st.progress.poll(engine.time.now())? { link.request_keyframe(link.video_mid)? }
+        if !w.scope.is_current() { return }
+        st.drops.flush(w.scope.output, engine.time.now(), false)
+        if w.captured is .Some(queue) { w.send_captured(mut st, link, queue)? }
+        for _ in 0..COMMAND_CAPACITY {
+            let .Ok(command) = w.commands.try_recv() else { break }
+            w.obey(mut st, link, command)?
+        }
+        match signaling.poll()? {
+            .Some(.Candidate { candidate }) => link.add_candidate(candidate)?
+            .Some(.Offer { .. }) => fail Failure.signaling("WebRTC renegotiation requires a fresh session start")
+            .Some(.Closed { detail }) => fail Failure.signaling("Signaling peer closed ($detail)")
+            .None => {}
+        }
+        let spent = engine.time.since(begun, engine.time.now())
+        if spent.ns < TURN.ns { std.sys.Clock.sleep(std.time.nanos((TURN.ns - spent.ns).to_u64())) }
+    }
+}
+
+priv fn Worker.take_events(w: Worker, mut st: Playing, link: Connection) needs { std.sys.Clock } fails { Failure } {
+    for _ in 0..EVENTS_PER_TURN {
+        let .Ok(event) = link.events.try_recv() else { return }
+        match event {
+            .Connected => w.log("info", "WebRTC transport connected; waiting for decoded media")
+            .Disconnected(message) => fail Failure { code: "webrtc-disconnected", message: message.clone() }
+            .InputReady(version) => {
+                if !is_set(w.input_ready) { st.input_origin = engine.time.now() }
+                set(w.input_ready, true)
+                let out = engine.json.Object.new()
+                out.set_u64("protocolVersion", version.to_u64())
+                w.emit("input-ready", move out)
+            }
+            .InputUnavailable(message) => fail Failure { code: "webrtc-input-unavailable", message: message.clone() }
+            .Log(message) => w.log("info", message)
+            .Stats(stats) => st.telemetry.transport = stats
+        }
+    }
+}
+
+/// Handles one report from the media pipeline.
+priv fn Worker.receive(w: Worker, mut st: Playing, link: Connection, report: platform.MediaFeedback) needs { std.sys.Clock } fails { Failure } {
+    let out = engine.json.Object.new()
+    match report {
+        .VideoFrameAccepted { bytes, .. } => st.telemetry.accepted(bytes)
+        .DecodeTimings(timings) => {
+            st.progress.observe_timings(timings.last_output_at)
+            st.telemetry.decode_timings = .Some(timings.clone())
+        }
+        .PlaybackStarted { backend } => {
+            st.progress.presented(engine.time.now())
+            out.set_str("event", "first-frame")
+            out.set_str("backend", backend)
+            out.set_str("status", "streaming")
+            out.set_str("message", "WebRTC presented the first video frame")
+            w.emit("status", move out)
+        }
+        .RequestKeyframe { mid, .. } => link.request_keyframe(mid)?
+        .DecoderError { message, .. } => {
+            w.log("warn", message)
+            link.request_keyframe(link.video_mid)?
+        }
+        .OutputError { message } => fail Failure { code: "media-output-error", message: message.clone() }
+        .AudioDecoderError { message, consecutive } => {
+            out.set_str("level", "warn")
+            out.set_str("message", message)
+            out.set_u64("consecutive", consecutive.to_u64())
+            w.emit("log", move out)
+        }
+        .AudioUnavailable { backend, reason, rejected } => {
+            out.set_str("level", "warn")
+            out.set_str("backend", backend)
+            out.set_str("message", reason)
+            out.set_u64("rejected", rejected)
+            w.emit("log", move out)
+        }
+        .BackendFallback { from, to, reason } => {
+            out.set_str("event", "backend-fallback")
+            out.set_str("fromBackend", from)
+            out.set_str("toBackend", to)
+            out.set_str("reason", reason)
+            w.emit("log", move out)
+        }
+        .ColorFormatChanged { requested, actual } => w.log("warn", "Color format changed from ${quality_name(requested)} to ${quality_name(actual)}")
+        .DeviceLost { subsystem, recovered, message } => {
+            out.set_str("event", "device-state")
+            out.set_str("subsystem", subsystem)
+            out.set_bool("recovered", recovered)
+            out.set("message", match message { .Some(text) => engine.json.text(text), .None => .Null })
+            w.emit("log", move out)
+            if recovered { link.request_keyframe(link.video_mid)? }
+        }
+        .QueueDropped { media, count } => st.drops.record(media, count)
+    }
+}
+
+priv fn quality_name(q: platform.MediaColorQuality) -> str {
+    match q { .EightBit420 => "EightBit420", .EightBit444 => "EightBit444", .TenBit420 => "TenBit420", .TenBit444 => "TenBit444" }
+}
+
+/// Sends what the player did since the last turn. Before the server takes input it is thrown away.
+priv fn Worker.send_captured(w: Worker, mut st: Playing, link: Connection, queue: platform.CapturedInputQueue) fails { Failure } {
+    if !is_set(w.input_ready) { queue.clear() } else if queue.take_overflowed() {
+        fail Failure { code: "webrtc-input-overflow", message: "Captured input queue overflowed; stopping to prevent stuck controls" }
+    }
+    for _ in 0..INPUTS_PER_TURN {
+        let .Some(sample) = queue.take_sample() else { return }
+        match sample.input {
+            .Guide => w.request("overlay-request", "gamepad")
+            .Screenshot => w.request("screenshot-request", "keyboard")
+            .RecordingToggle => w.request("recording-toggle-request", "keyboard")
+            .Shortcut(action) => if w.active() { w.shortcut(action) }
+            .Text { .. } => fail Failure { code: "webrtc-text-unavailable", message: "WebRTC text submission is unavailable" }
+            _ => if is_set(w.input_ready) && !st.input.paused {
+                st.input.sent(sample.input)?
+                let packet = engine.session.captured_input_packet(sample.input, micros_since(st.input_origin, sample.captured_at), w.plan.tuning)
+                if (try link.control.send_input(std.bytes.Bytes.into_vec(move packet), false)) is .Err(e) { fail transport_failure(e) }
+            }
+        }
+    }
+}
+
+priv fn Worker.request(w: Worker, kind: str, source: str) {
+    let out = engine.json.Object.new()
+    out.set_str("source", source)
+    w.emit(kind, move out)
+}
+
+/// Only a window of our own locks the pointer itself.
+priv fn Worker.shortcut(w: Worker, action: platform.StreamShortcutAction) {
+    if action == .TogglePointerLock {
+        match w.runtime {
+            .Some(runtime) => if !runtime.is_embedded() { return }
+            .None => {
+                let out = engine.json.Object.new()
+                out.set_str("level", "warn")
+                out.set_str("message", "Shortcut ${action.protocol_name()} failed: native media runtime is unavailable")
+                let _ = w.scope.output.send(protocol.event("log", out.finish()))
+                return
+            }
+        }
+    }
+    let _ = w.scope.output.send(engine.session.shortcut_event(action))
+}
+
+priv fn Worker.obey(w: Worker, mut st: Playing, link: Connection, command: SessionCommand) needs { std.sys.Clock } fails { Failure } {
+    let inputs: Vec<platform.CapturedInput> = []
+    match command {
+        .Pause { paused } => {
+            if w.captured is .Some(queue) { queue.clear() }
+            inputs = st.input.set_paused(paused)
+        }
+        .AntiAfk => if !st.input.paused { for pressed in [true, false] { inputs.push(.Key { virtual_key: 0x7c, modifiers: 0, pressed }) } }
+    }
+    if !is_set(w.input_ready) { return }
+    if (try send_and_flush(link.control, inputs, micros_since(st.input_origin, engine.time.now()), w.plan.tuning)) is .Err(e) { fail transport_failure(e) }
+}
+
+/// Sends inputs that must arrive, waiting up to 150 ms for room and for the system to take them.
+fn send_and_flush(control: transport.peer.TransportControl, inputs: Vec<platform.CapturedInput>, at: u64, tuning: engine.session.InputTuning) needs { std.sys.Clock } fails { transport.peer.TransportError } {
+    if inputs.is_empty() { return }
+    let deadline = std.sys.Clock.now() + FLUSH_TIMEOUT_NS
+    for input in inputs {
+        let packet = std.bytes.Bytes.into_vec(engine.session.captured_input_packet(input, at, tuning))
+        loop {
+            if std.sys.Clock.now() >= deadline { fail .Backpressured }
+            match try control.send_input(packet.clone(), false) {
+                .Ok(_) => break
+                .Err(.Backpressured) => control.flush_input(deadline.saturating_sub(std.sys.Clock.now()))?
+                .Err(e) => fail e.clone()
+            }
+        }
+    }
+    control.flush_input(deadline.saturating_sub(std.sys.Clock.now()))?
+}

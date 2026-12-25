@@ -26,10 +26,10 @@ fn socket_options(headers: Vec<base.http.Header>) -> base.ws.Options {
     base.ws.Options { headers: headers.clone(), max_message: MAX_SIGNALING_BYTES, max_queue: MAX_SIGNALING_BYTES * 2 }
 }
 
-/// Signs in within five seconds, under a random peer name.
-pub fn Signaling.connect(session: protocol.Session, tls: base.tls.Config, cancelled: () -> bool) -> Signaling needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+/// Signs in within five seconds, under a random peer name. Only a test passes `loopback`.
+pub fn Signaling.connect(session: protocol.Session, tls: base.tls.Config, loopback: bool, cancelled: () -> bool) -> Signaling needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
     let peer = new_peer()
-    Signaling.open(sign_in_url(session, peer)?, session.session_id, peer, tls, cancelled)?
+    Signaling.open(signed_in_url(session, peer, loopback)?, session.session_id, peer, tls, cancelled)?
 }
 
 priv fn new_peer() -> str needs { base.crypto.Native } {

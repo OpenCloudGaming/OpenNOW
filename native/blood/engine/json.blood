@@ -75,6 +75,17 @@ pub fn str_at(value: std.json.Value, key: str) -> Option<str> {
     }
 }
 
+/// The object without `key`.
+pub fn without(value: std.json.Value, key: str) -> std.json.Value {
+    let out = Object.new()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.set(keys[i], values[i].clone()) }
+        }
+    }
+    out.finish()
+}
+
 /// `value[key] = member` on an object whose keys are sorted.
 pub fn with_member(move value: std.json.Value, key: str, move member: std.json.Value) -> std.json.Value {
     let out = Object.new()

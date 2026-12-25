@@ -90,10 +90,14 @@ fn SessionScope.shortcut(s: SessionScope, action: platform.StreamShortcutAction)
             }
         }
     }
+    let _ = s.output.send(shortcut_event(action))
+}
+
+fn shortcut_event(action: platform.StreamShortcutAction) -> std.json.Value {
     let out = engine.json.Object.new()
     out.set_str("action", action.protocol_name())
     out.set_str("source", "keyboard")
-    let _ = s.send("shortcut-action", move out)
+    protocol.event("shortcut-action", out.finish())
 }
 
 /// Sends one input under the time the OS captured it, so that a late queue does not make old input
