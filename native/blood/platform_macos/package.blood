@@ -1,7 +1,40 @@
 /// Port of opennow-streamer-platform-macos.
 Package {
     name: "platform_macos"
-    deps: [
-        Dep { name: "protocol" }
-    ]
+    caps: []
+    test_caps: [.Stdio]
+    ffi: Ffi {
+        symbols: [
+            "objc_*"
+            "sel_*"
+            "_Block_*"
+            "blood_objc_*"
+            "class_*"
+            "ivar_getOffset"
+            "object_getClass"
+            "protocol_getName"
+            "memmove"
+            "CF*"
+            "kCF*"
+            "CM*"
+            "kCM*"
+            "CV*"
+            "kCV*"
+            "VT*"
+            "kVT*"
+            "MTLCreateSystemDefaultDevice"
+            "opennow_blood_macos_*"
+            "name"
+            "UTF8String"
+            "newCommandQueue"
+            "commandBuffer"
+            "commit"
+            "status"
+            "waitUntilCompleted"
+            "addCompletedHandler:"
+        ]
+        macos: Link {
+            frameworks: ["CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox", "Metal", "Foundation"]
+        }
+    }
 }

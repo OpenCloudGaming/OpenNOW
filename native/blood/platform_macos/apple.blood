@@ -1,0 +1,69 @@
+/// CoreFoundation, CoreMedia, CoreVideo, VideoToolbox and Metal entry points, bound directly.
+namespace platform_macos
+
+/// A borrowed CoreFoundation or Objective-C object reference. Ownership is explicit at each call
+/// site: whoever creates or retains one releases it.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Ref { priv raw: u64 }
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CmTime {
+    pub value: i64
+    pub timescale: i32
+    pub flags: u32
+    pub epoch: i64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CmSampleTiming {
+    pub duration: CmTime
+    pub presentation: CmTime
+    pub decode: CmTime
+}
+
+@derive(Copy)
+@repr(C)
+pub struct DecompressionCallbackRecord {
+    pub callback: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, CmTime, CmTime) -> ()>
+    pub refcon: std.ffi.Ptr<u8>
+}
+
+@target(os: "macos")
+pub shareable extern service Cf {
+    fn retain(value: Ref) -> Option<Ref> = "CFRetain";
+    fn release(value: Ref) = "CFRelease";
+    fn dictionary(allocator: Option<Ref>, @ptr keys: [Ref], @ptr values: [Ref], count: i64, key_callbacks: std.ffi.Ptr<u8>, value_callbacks: std.ffi.Ptr<u8>) -> Option<Ref> = "CFDictionaryCreate";
+    fn number(allocator: Option<Ref>, kind: i64, @ptr value: [i32]) -> Option<Ref> = "CFNumberCreate";
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") fn key_callbacks() -> std.ffi.Ptr<u8>;
+    @c_symbol("kCFTypeDictionaryValueCallBacks") fn value_callbacks() -> std.ffi.Ptr<u8>;
+    @c_symbol("kCFBooleanTrue") fn true_value() -> std.ffi.Ptr<Ref>;
+}
+
+@target(os: "macos")
+pub shareable extern service Media {
+    /// The address of borrowed bytes, for a C table of pointers. The caller keeps the bytes alive.
+    fn address(@ptr bytes: [u8], @ptr same: [u8], length: u64) -> std.ffi.Ptr<u8> = "memmove";
+    fn h264_description(allocator: Option<Ref>, count: u64, @ptr sets: [std.ffi.Ptr<u8>], @ptr sizes: [u64], nal_header_length: i32, mut description: Option<Ref>) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets";
+    fn block_buffer(allocator: Option<Ref>, memory: Option<std.ffi.Ptr<u8>>, length: u64, block_allocator: Option<Ref>, source: Option<std.ffi.Ptr<u8>>, offset: u64, data_length: u64, flags: u32, mut block: Option<Ref>) -> i32 = "CMBlockBufferCreateWithMemoryBlock";
+    fn replace_bytes(@ptr source: [u8], block: Ref, offset: u64, length: u64) -> i32 = "CMBlockBufferReplaceDataBytes";
+    fn sample_ready(allocator: Option<Ref>, block: Ref, description: Ref, samples: i64, timings: i64, timing: CmSampleTiming, sizes: i64, @ptr sample_sizes: [u64], mut sample: Option<Ref>) -> i32 = "CMSampleBufferCreateReady";
+    @c_symbol("kCVPixelBufferPixelFormatTypeKey") fn pixel_format_key() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVPixelBufferMetalCompatibilityKey") fn metal_key() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVPixelBufferIOSurfacePropertiesKey") fn surface_key() -> std.ffi.Ptr<Ref>;
+    fn pixel_format(image: Ref) -> u32 = "CVPixelBufferGetPixelFormatType";
+    fn plane_width(image: Ref, plane: u64) -> u64 = "CVPixelBufferGetWidthOfPlane";
+    fn plane_height(image: Ref, plane: u64) -> u64 = "CVPixelBufferGetHeightOfPlane";
+    fn surface(image: Ref) -> Option<Ref> = "CVPixelBufferGetIOSurface";
+}
+
+@target(os: "macos")
+pub shareable extern service Toolbox {
+    fn hardware_supported(codec: u32) -> u8 = "VTIsHardwareDecodeSupported";
+    fn create(allocator: Option<Ref>, description: Ref, decoder: Option<Ref>, destination: Option<Ref>, callback: DecompressionCallbackRecord, mut session: Option<Ref>) -> i32 = "VTDecompressionSessionCreate";
+    fn decode(session: Ref, sample: Ref, flags: u32, frame: Option<std.ffi.Ptr<u8>>, info: Option<std.ffi.Ptr<u32>>) -> i32 = "VTDecompressionSessionDecodeFrame";
+    fn wait(session: Ref) -> i32 = "VTDecompressionSessionWaitForAsynchronousFrames";
+    fn invalidate(session: Ref) = "VTDecompressionSessionInvalidate";
+    @c_symbol("kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder") fn require_hardware_key() -> std.ffi.Ptr<Ref>;
+}

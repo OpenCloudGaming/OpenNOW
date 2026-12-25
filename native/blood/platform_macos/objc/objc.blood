@@ -1,0 +1,76 @@
+/// Sealed Objective-C handles and `AutoreleasePool` service (Law S1/S4: no raw `u64` forging).
+namespace objc;
+
+@derive(Copy)
+@repr(transparent) pub struct ObjcClass { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) pub struct ObjcSel { priv raw: u64 }
+@repr(transparent) priv linear struct PoolToken { priv raw: u64 }
+@derive(Copy)
+pub struct AnyObj {}
+
+/// Package-private seal token preventing external namespaces from spoofing `AutoreleasePool`.
+@derive(Copy)
+priv struct AutoreleasePoolSeal {}
+
+priv fn objc_check(ok: bool) requires ok {}
+
+pub extern service Runtime {
+    priv fn pool_push() -> Option<PoolToken> = "objc_autoreleasePoolPush";
+    priv fn pool_pop(token: PoolToken) = "objc_autoreleasePoolPop";
+    fn sel_register(name: std.ffi.CStr) -> ObjcSel = "sel_registerName";
+    fn get_class(name: std.ffi.CStr) -> Option<ObjcClass> = "objc_getClass";
+}
+
+priv fn push_pool_raw() -> PoolToken needs { Runtime } {
+    match Runtime.pool_push() {
+        .Some(tok) => tok
+        .None => {
+            objc_check(false)
+            PoolToken { raw: 0u64 }
+        }
+    }
+}
+
+priv fn pop_pool(move token: PoolToken) needs { Runtime } {
+    let valid: bool = token.raw != 0u64
+    if valid { Runtime.pool_pop(token) }
+    let PoolToken { raw } = token
+    let _ = raw
+    objc_check(valid)
+}
+
+/// Sealed autorelease pool capability. External namespaces cannot implement this service or
+/// push/pop `PoolToken` handles directly; live code binds `DarwinAutoreleasePool` (requiring
+/// `Runtime`) and enters pools via `with_autorelease_pool`.
+pub service AutoreleasePool {
+    priv fn _pool_seal() -> AutoreleasePoolSeal;
+    priv fn push() -> PoolToken from {};
+    priv fn pop(move token: PoolToken);
+}
+
+pub layer DarwinAutoreleasePool: AutoreleasePool needs { Runtime } {
+    fn _pool_seal() -> AutoreleasePoolSeal { AutoreleasePoolSeal {} }
+    fn push() -> PoolToken { push_pool_raw() }
+    fn pop(move token: PoolToken) { pop_pool(move token) }
+}
+
+/// Test-private no-op pool provider. Emits sentinel `raw: 0` (never `raw: 1`) so a token
+/// cannot crash `objc_autoreleasePoolPop((void *)1)` and traps if crossed with a Darwin pool.
+priv layer NoopAutoreleasePool: AutoreleasePool {
+    fn _pool_seal() -> AutoreleasePoolSeal { AutoreleasePoolSeal {} }
+    fn push() -> PoolToken { PoolToken { raw: 0u64 } }
+    fn pop(move token: PoolToken) {
+        let PoolToken { raw } = token
+        objc_check(raw == 0u64)
+    }
+}
+
+/// Execute `f` inside a paired autorelease pool pushed before `f` and popped on every exit,
+/// forwarding any failure from `f` after releasing its pool token.
+@inline
+pub fn with_autorelease_pool<R: ?Discard>(f: || -> R from { f } fails E) -> R needs { AutoreleasePool } fails E {
+    let tok = AutoreleasePool.push()
+    defer AutoreleasePool.pop(move tok)
+    f()?
+}
