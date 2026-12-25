@@ -1,7 +1,8 @@
 namespace webrtc
 
 /// One connection. Give it time and datagrams, then poll it until it answers [[Output.Timeout]].
-pub struct Rtc { priv last_now: u64 }
+/// It owns OpenSSL state, so the compiler makes its owner call [[Rtc.free]].
+pub linear struct Rtc { priv last_now: u64 }
 
 /// What [[Rtc.media]] reports about one media section.
 @derive(Eq)
@@ -16,6 +17,9 @@ pub struct MediaInfo {
 
 pub fn RtcConfig.new() -> RtcConfig { not_ported("RtcConfig.new") }
 pub fn RtcConfig.build(move _c: RtcConfig, _now: u64) -> Rtc needs { Native } fails { RtcError } { not_ported("RtcConfig.build") }
+
+/// Releases the connection. It tells the peer nothing; see [[Rtc.close]] for that.
+pub fn Rtc.free(move r: Rtc) needs { Native } { let Rtc { last_now: _ } = move r }
 
 pub fn Rtc.is_alive(_r: Rtc) -> bool { not_ported("Rtc.is_alive") }
 pub fn Rtc.is_connected(_r: Rtc) -> bool { not_ported("Rtc.is_connected") }

@@ -1,7 +1,7 @@
 namespace webrtc
 
 /// Stops the process at a part of this package that is declared but not written yet.
-pub fn not_ported<T>(what: str) -> T {
+pub fn not_ported<T: ?Discard>(what: str) -> T {
     assert what == "is ported"
     not_ported(what)
 }

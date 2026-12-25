@@ -6,6 +6,7 @@ You feed it datagrams and the time, and poll it for datagrams, events and the ne
 
 ```blood
 let rtc = webrtc.RtcConfig.new().set_rtp_mode(true).build(now)?
+defer rtc.free()
 let _ = rtc.add_local_candidate(webrtc.Candidate.host(addr, .Udp)?)
 rtc.start_dtls(true)?
 loop {
@@ -43,6 +44,7 @@ Everything that reaches OpenSSL says `needs { webrtc.Native }`. Provide it once 
 | `*ssrc`, `*pt`, `*seq` | `.value` | same |
 | `SdpOffer: Deref<Target = Sdp>` | `offer.sdp` | same |
 | `media.attrs.push(direction.into())` | `line.set_direction(direction)` | no `Into` |
+| dropping `Rtc` | `rtc.free()`, enforced by the compiler | Blood has no destructor for C memory |
 | `install_process_default()` | nothing | OpenSSL is the only provider |
 
 ## Left out

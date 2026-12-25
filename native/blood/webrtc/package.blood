@@ -2,7 +2,13 @@
 Package {
     name: "webrtc"
     ffi: Ffi {
-        symbols: ["RAND_bytes"]
+        symbols: [
+            "RAND_bytes"
+            "SHA1"
+            "SHA256"
+            "HMAC"
+            "EVP_*"
+        ]
         linux: Link { libs: ["ssl", "crypto"] }
         macos: Link { libs: ["ssl", "crypto"] }
         windows: Link { libs: ["libssl", "libcrypto"] }
