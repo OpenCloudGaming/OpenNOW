@@ -138,7 +138,7 @@ priv fn play(case: core_app.json.Value) -> Vec<str> needs { base.net.Online, std
         let steps = items_of(case, "steps")
         for i in 0..steps.len() {
             let step = steps[i].clone()
-            let auth = core_gfn.gfn.AuthSession.from_value(step.index("auth").to_value()) ?? test_auth("UNREADABLE")
+            let auth = (try core_app.credential_vault.session_from(step.index("auth"))).ok() ?? test_auth("UNREADABLE")
             desk.with { mut d => { d.replies = step.index("replies").to_value(); d.asked.clear(); d.seen.clear() } }
             if step.index("op").is_str("restart") {
                 let next = kept_service(rig, kept)
