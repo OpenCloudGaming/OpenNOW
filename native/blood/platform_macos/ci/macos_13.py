@@ -81,30 +81,43 @@ def tell(*commands):
             time.sleep(0.15)
 
 
-def picture(work):
-    tell(f"screendump {work}/screen.ppm")
-    time.sleep(1.5)
-    subprocess.run(["sips", "-s", "format", "png", work / "screen.ppm", "--out", work / "screen.png"], stdout=subprocess.DEVNULL)
+class Screen:
+    def __init__(self, work):
+        file = work / "screen.ppm"
+        tell(f"screendump {file}")
+        time.sleep(1.5)
+        header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data := file.read_bytes())
+        self.width, self.pixels = int(header.group(1)), data[header.end():]
+        subprocess.run(["sips", "-s", "format", "png", file, "--out", file.with_suffix(".png")], stdout=subprocess.DEVNULL)
+
+    def is_gray(self, level, *points):
+        """Whether these places of the 1280 by 800 screen have this shade of gray."""
+        return all(self.pixels[(y * self.width + x) * 3:][:3] == bytes([level] * 3) for x, y in points)
 
 
 def drive(machine, work):
-    """Picks macOS in the boot menu, then asks for a Terminal until the machine powers itself off."""
+    """Presses the keys that lead from the boot menu to a Terminal running run.sh, until the machine powers off."""
     begin = time.time()
-    time.sleep(45)
-    tell("sendkey 2")
-    time.sleep(3)
-    tell("sendkey ret")
-    time.sleep(240)
     while time.time() - begin < 30 * 60:
-        picture(work)
-        tell("sendkey shift-meta_l-t")
-        time.sleep(25)
-        tell(*(f"sendkey {KEYS.get(letter, letter if letter.islower() else f'shift-{letter.lower()}')}" for letter in "bash /Volumes/TEST/run.sh"), "sendkey ret")
-        for _ in range(12):
-            time.sleep(5)
-            if machine.poll() is not None:
-                print(f"macOS 13 finished after {time.time() - begin:.0f} s")
-                return True
+        time.sleep(5)
+        try:
+            screen = Screen(work)
+            if screen.is_gray(128, (500, 325)):  # The boot menu, with the loader's own disk selected.
+                tell("sendkey 2")
+            elif screen.is_gray(128, (652, 325)):  # The boot menu, with macOS selected.
+                tell("sendkey ret")
+            elif screen.is_gray(32, (700, 5), (1240, 20)):  # The menu bar of recovery.
+                tell("sendkey shift-meta_l-t")
+                time.sleep(25)
+                tell(*(f"sendkey {KEYS.get(letter, letter if letter.islower() else f'shift-{letter.lower()}')}" for letter in "bash /Volumes/TEST/run.sh"), "sendkey ret")
+                machine.wait(120)
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:  # The machine is gone, or not up yet.
+            time.sleep(3)
+        if machine.poll() is not None:
+            print(f"macOS 13 finished after {time.time() - begin:.0f} s")
+            return True
     machine.kill()
     return False
 
