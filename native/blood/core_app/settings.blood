@@ -87,7 +87,7 @@ priv fn load_with_policy(data_dir: str, policy: LoadPolicy) -> SettingsStore nee
         store.values.put("switchToConsoleOnPad", core_app.json.bool(false))
         store.passthrough.put(CONSOLE_POLICY_VERSION, move one)
     }
-    let steam_deck_identity_applied = store.apply_steam_deck_identity_default(on_steam_deck())
+    let steam_deck_identity_applied = apply_steam_deck_identity_default(mut store, on_steam_deck())
     let codec = store.values.index("codec").to_value()
     let fallback = store.values.index("fallbackCodec").to_value()
     normalize_values(mut store.values)
@@ -96,7 +96,7 @@ priv fn load_with_policy(data_dir: str, policy: LoadPolicy) -> SettingsStore nee
     let codec_color_healed = !(store.values.get("codec") == .Some(codec)) || !(store.values.get("fallbackCodec") == .Some(fallback))
     let migrated = migrate_console_policy || migrate_onboarding || codec_color_healed || steam_deck_identity_applied
     if recovered_backup || (migrated && core_app.files.exists(path)) {
-        try { store.save()? } catch { SaveError { message } => fail core_app.Failure { message } }
+        try { save(store)? } catch { SaveError { message } => fail core_app.Failure { message } }
     }
     store
 }
@@ -282,7 +282,7 @@ priv fn object_or_empty(at: core_app.json.Ref) -> core_app.json.Object {
 
 /// Saves, or puts `previous` back and fails with `context` before the cause.
 priv fn SettingsStore.save_or_restore(mut store: SettingsStore, move previous: core_app.json.Object, context: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
-    match try store.save() {
+    match try save(store) {
         .Ok(_) => ()
         .Err(e) => {
             store.values = move previous
@@ -301,7 +301,7 @@ priv fn SettingsStore.migrate_native_fullscreen_shortcut(mut store: SettingsStor
     }
 }
 
-priv fn SettingsStore.apply_steam_deck_identity_default(mut store: SettingsStore, on_steam_deck: bool) -> bool {
+priv fn apply_steam_deck_identity_default(mut store: SettingsStore, on_steam_deck: bool) -> bool {
     if !on_steam_deck || store.passthrough.contains_key(STEAM_DECK_IDENTITY_POLICY) { return false }
     store.values.put("identifyAsSteamDeck", core_app.json.bool(true))
     store.passthrough.put(STEAM_DECK_IDENTITY_POLICY, core_app.json.bool(true))
@@ -314,9 +314,9 @@ priv struct SaveError {
 
 /// Writes a new file beside the old one and swaps it in, keeping the last readable version as
 /// `settings.json.bak`.
-priv fn SettingsStore.save(store: SettingsStore) -> () needs { std.sys.Fs } fails { SaveError } {
+priv fn save(store: SettingsStore) -> () needs { std.sys.Fs } fails { SaveError } {
     try { store.write_files()? } catch {
-        std.sys.IoError { path, kind } => fail SaveError { message: core_app.io_text(std.sys.IoError { path, kind }) }
+        std.sys.IoError { path: failed, kind } => fail SaveError { message: core_app.io_text(std.sys.IoError { path: failed, kind }) }
         core_app.Failure { message } => fail SaveError { message }
     }
 }
@@ -371,7 +371,7 @@ priv fn tighten_settings_files(path: str) -> () needs { std.sys.Fs } fails { cor
             tighten_settings_permissions(fd)?
         } catch {
             std.sys.IoError { kind: .NotFound, .. } => ()
-            std.sys.IoError { path, kind } => fail core_app.Failure { message: core_app.io_text(std.sys.IoError { path, kind }) }
+            std.sys.IoError { path: failed, kind } => fail core_app.Failure { message: core_app.io_text(std.sys.IoError { path: failed, kind }) }
             _ => ?
         }
     }
@@ -414,7 +414,7 @@ priv fn read_settings_data(path: str, policy: LoadPolicy) -> std.bytes.Bytes nee
         defer std.sys.Fs.close_quiet(move fd)
         core_app.files.read_to_limit(fd, limit)?
     } catch {
-        std.sys.IoError { path, kind } => fail core_app.Failure { message: core_app.io_text(std.sys.IoError { path, kind }) }
+        std.sys.IoError { path: failed, kind } => fail core_app.Failure { message: core_app.io_text(std.sys.IoError { path: failed, kind }) }
         _ => ?
     }
     match move data {

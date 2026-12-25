@@ -11,7 +11,10 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
+            "chmod"
             "kill"
+            "symlink"
+            "umask"
         ]
     }
 }

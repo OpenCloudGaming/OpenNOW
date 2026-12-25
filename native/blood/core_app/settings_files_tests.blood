@@ -1,0 +1,343 @@
+/// The settings files on disk: permissions, links, backups and recovery.
+namespace core_app.settings
+
+@target(os: "linux", os: "macos")
+priv extern service TestLinks {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn symlink(target: std.ffi.CStr, link: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
+    fn umask(mask: u32) -> u32 = "umask"
+}
+
+priv fn scratch() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+}
+
+priv fn discard(dir: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove_tree(dir) { .Ok(_) | .Err(_) => () }
+}
+
+priv fn j(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+/// Sets `key` and reports whether the value that took effect is `want`.
+priv fn sets(mut store: SettingsStore, key: str, input: str, want: str) -> bool needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    store.set(key, j(input))? == j(want)
+}
+
+priv fn refuses(mut store: SettingsStore, key: str, input: str) -> bool needs { std.sys.Fs, base.crypto.Native } {
+    (try store.set(key, j(input))).is_err()
+}
+
+priv fn holds(store: SettingsStore, key: str, want: str) -> bool {
+    store.values.contains_key(key) && store.values.index(key).to_value() == j(want)
+}
+
+/// Whether a fresh load of `dir` has `want` under `key`.
+priv fn saved(dir: str, key: str, want: str) -> bool needs { std.sys.Fs } fails { core_app.Failure } {
+    holds(SettingsStore.load(dir)?, key, want)
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn chmod(path: str, mode: u32) needs { TestLinks } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } { let _ = TestLinks.chmod(std.ffi.CStr.from_str(path)?, mode)? }
+}
+
+priv fn symlink(target: str, link: str) needs { TestLinks } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } { let _ = TestLinks.symlink(std.ffi.CStr.from_str(target)?, std.ffi.CStr.from_str(link)?)? }
+}
+
+priv fn mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.mode & 0o777 }
+
+test "settings files are private under umask 022" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
+        let dir = scratch()?
+        defer discard(dir)
+        let _ = TestLinks.umask(0o022)
+        let path: str = "$dir/settings.json"
+        let store = SettingsStore.load(dir)?
+        store.set("sessionProxyUrl", j(r#""http://fixture:synthetic@localhost:8080""#))?
+        assert mode(path)? == 0o600
+        for width in ["1600", "1800", "1920"] {
+            let previous = std.sys.Fs.read(path)?
+            store.set("windowWidth", j(width))?
+            assert mode(path)? == 0o600
+            assert mode("$path.bak")? == 0o600
+            assert std.sys.Fs.read("$path.bak")? == previous
+        }
+    }
+}
+
+test "a writable load tightens every existing copy but a read-only load does not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
+        let dir = scratch()?
+        defer discard(dir)
+        let path: str = "$dir/settings.json"
+        let store = SettingsStore.load(dir)?
+        store.set("windowsGpuDeviceId", j(r#""fixture-gpu""#))?
+        let bytes = std.sys.Fs.read(path)?
+        let copies: Vec<str> = [path.clone(), "$path.bak", "$path.tmp", "$path.corrupt"]
+        for copy in copies {
+            std.sys.Fs.write(copy, bytes)?
+            chmod(copy, 0o644)?
+        }
+        assert windows_gpu_device_id_read_only(dir)? == "fixture-gpu"
+        for copy in copies {
+            assert mode(copy)? == 0o644
+            assert std.sys.Fs.read(copy)? == bytes
+        }
+        store = SettingsStore.load(dir)?
+        for copy in copies {
+            assert mode(copy)? == 0o600
+            assert std.sys.Fs.read(copy)? == bytes
+        }
+        chmod("$path.tmp", 0o666)?
+        chmod("$path.bak", 0o666)?
+        store.set("windowWidth", j("1600"))?
+        assert mode(path)? == 0o600
+        assert mode("$path.bak")? == 0o600
+    }
+}
+
+test "recovering from a backup tightens insecure files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
+        for corrupt in [false, true] {
+            let dir = scratch()?
+            defer discard(dir)
+            let path: str = "$dir/settings.json"
+            let backup: str = "$path.bak"
+            let store = SettingsStore.load(dir)?
+            store.set("windowWidth", j("1600"))?
+            let bytes = std.sys.Fs.read(path)?
+            std.sys.Fs.rename(path, backup)?
+            chmod(backup, 0o644)?
+            if corrupt {
+                write(path, "{")?
+                chmod(path, 0o644)?
+            }
+            let _ = windows_gpu_device_id_read_only(dir)?
+            assert mode(backup)? == 0o644
+            assert std.sys.Fs.read(backup)? == bytes
+            if corrupt {
+                assert mode(path)? == 0o644
+                assert std.sys.Fs.read_text(path)? == "{"
+            } else {
+                assert !std.sys.Fs.exists(path)?
+            }
+            assert saved(dir, "windowWidth", "1600")?
+            assert mode(path)? == 0o600
+            assert mode(backup)? == 0o600
+            assert std.sys.Fs.read(backup)? == bytes
+        }
+    }
+}
+
+test "symlinks and hard links are refused without touching their targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
+        for suffix in ["", ".tmp", ".bak", ".corrupt"] {
+            for hard_link in [false, true] {
+                let dir = scratch()?
+                defer discard(dir)
+                let store = SettingsStore.load(dir)?
+                store.set("windowWidth", j("1600"))?
+                let target: str = "$dir/unrelated"
+                write(target, "unrelated data")?
+                chmod(target, 0o644)?
+                let destination: str = "$dir/settings.json$suffix"
+                if std.sys.Fs.exists(destination)? { std.sys.Fs.remove(destination)? }
+                if hard_link {
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(destination))?
+                } else {
+                    symlink(target, destination)?
+                }
+                let before = store.all()
+                assert refuses(mut store, "windowWidth", "1800")
+                assert store.all() == before
+                assert (try SettingsStore.load(dir)).is_err()
+                assert std.sys.Fs.read_text(target)? == "unrelated data"
+                assert mode(target)? == 0o644
+            }
+        }
+    }
+}
+
+test "dangling symlinks are refused and their targets never created" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
+        for suffix in ["", ".tmp", ".bak"] {
+            let dir = scratch()?
+            defer discard(dir)
+            let store = SettingsStore.load(dir)?
+            store.set("windowWidth", j("1600"))?
+            let target: str = "$dir/must-not-be-created"
+            let destination: str = "$dir/settings.json$suffix"
+            if std.sys.Fs.exists(destination)? { std.sys.Fs.remove(destination)? }
+            symlink(target, destination)?
+            assert refuses(mut store, "windowWidth", "1800")
+            assert (try SettingsStore.load(dir)).is_err()
+            assert !std.sys.Fs.exists(target)?
+        }
+    }
+}
+
+test "a permission error while tightening does not replace the primary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, TestLinks } {
+        let dir = scratch()?
+        defer discard(dir)
+        let path: str = "$dir/settings.json"
+        let backup: str = "$path.bak"
+        let store = SettingsStore.load(dir)?
+        store.set("windowWidth", j("1600"))?
+        let before = store.all()
+        let bytes = std.sys.Fs.read(path)?
+        std.sys.Fs.write(backup, bytes)?
+        chmod(backup, 0)?
+        if (try std.sys.Fs.read(backup)).is_ok() { return }
+        match try SettingsStore.load(dir) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("Permission denied")
+        }
+        assert refuses(mut store, "windowWidth", "1800")
+        assert store.all() == before
+        assert std.sys.Fs.read(path)? == bytes
+        chmod(backup, 0o600)?
+        assert std.sys.Fs.read(backup)? == bytes
+    }
+}
+
+test "a backup replaces a missing or corrupt primary, and the bootstrap read writes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        for corrupt in [false, true] {
+            let dir = scratch()?
+            defer discard(dir)
+            let path: str = "$dir/settings.json"
+            let store = SettingsStore.load(dir)?
+            store.set("windowsGpuDeviceId", j(r#""fixture-gpu""#))?
+            store.set("windowWidth", j("1600"))?
+            let expected = store.all()
+            let bytes = std.sys.Fs.read(path)?
+            std.sys.Fs.rename(path, "$path.bak")?
+            write("$path.tmp", "interrupted write")?
+            if corrupt { write(path, "{")? }
+            assert windows_gpu_device_id_read_only(dir)? == "fixture-gpu"
+            assert std.sys.Fs.read("$path.bak")? == bytes
+            assert std.sys.Fs.read_text("$path.tmp")? == "interrupted write"
+            assert !std.sys.Fs.exists("$path.corrupt")?
+            if corrupt { assert std.sys.Fs.read_text(path)? == "{" } else { assert !std.sys.Fs.exists(path)? }
+            assert SettingsStore.load(dir)?.all() == expected
+            assert std.sys.Fs.read("$path.bak")? == bytes
+            assert SettingsStore.load(dir)?.all() == expected
+        }
+    }
+}
+
+test "a failed recovery keeps the valid backup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let path: str = "$dir/settings.json"
+        let store = SettingsStore.load(dir)?
+        store.set("windowWidth", j("1600"))?
+        let bytes = std.sys.Fs.read(path)?
+        std.sys.Fs.rename(path, "$path.bak")?
+        std.sys.Fs.make_dir_all("$path.tmp")?
+        assert (try SettingsStore.load(dir)).is_err()
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read("$path.bak")? == bytes
+    }
+}
+
+test "a failed backup leaves the primary and memory unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let path: str = "$dir/settings.json"
+        let store = SettingsStore.load(dir)?
+        store.set("windowWidth", j("1600"))?
+        let expected = store.all()
+        let bytes = std.sys.Fs.read(path)?
+        std.sys.Fs.make_dir_all("$path.bak")?
+        assert refuses(mut store, "windowWidth", "1800")
+        assert store.all() == expected
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+test "the bootstrap read ignores invalid and oversized backups" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = scratch()?
+        defer discard(dir)
+        let backup: str = "$dir/settings.json.bak"
+        for text in ["{", std.text.repeat(" ", MAXIMUM_BOOTSTRAP_SETTINGS_BYTES + 1)] {
+            write(backup, text)?
+            assert windows_gpu_device_id_read_only(dir)? == ""
+            assert std.sys.Fs.read_text(backup)? == text
+            assert !std.sys.Fs.exists("$dir/settings.json")?
+        }
+    }
+}
+
+test "the bootstrap read never migrates or renames settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = scratch()?
+        defer discard(dir)
+        let path: str = "$dir/settings.json"
+        let legacy = r#"{"windowsGpuDeviceId":"legacy-device","mouseAcceleration":true,"gameCollections":[{"invalid":true}]}"#
+        write(path, legacy)?
+        assert windows_gpu_device_id_read_only(dir)? == "legacy-device"
+        assert std.sys.Fs.read_text(path)? == legacy
+        assert !std.sys.Fs.exists("$path.bak")? && !std.sys.Fs.exists("$path.tmp")?
+        for text in ["{", std.text.repeat(" ", MAXIMUM_BOOTSTRAP_SETTINGS_BYTES + 1)] {
+            write(path, text)?
+            assert windows_gpu_device_id_read_only(dir)? == ""
+            assert std.sys.Fs.read_text(path)? == text
+            assert !std.sys.Fs.exists("$path.corrupt")?
+        }
+    }
+}
+
+test "an existing legacy profile wins only when the primary is absent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = scratch()?
+        defer discard(root)
+        let primary: str = "$root/OpenNOW"
+        let legacy: str = "$root/legacy-opennow"
+        std.sys.Fs.make_dir_all(legacy)?
+        assert select_existing_data_dir(primary, [legacy.clone()]) == legacy
+        std.sys.Fs.make_dir_all(primary)?
+        assert select_existing_data_dir(primary, [legacy.clone()]) == primary
+    }
+}
+
+test "the historical profile spelling follows the file system's case rules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = scratch()?
+        defer discard(root)
+        let primary: str = "$root/OpenNOW"
+        let legacy: str = "$root/opennow"
+        std.sys.Fs.make_dir_all(legacy)?
+        write("$legacy/settings.json", "{}")?
+        let expected: str = if std.sys.Fs.exists(primary)? { primary.clone() } else { legacy.clone() }
+        let selected = select_existing_data_dir(primary, [legacy.clone()])
+        assert selected == expected
+        assert std.sys.Fs.read_text("$selected/settings.json")? == "{}"
+    }
+}
+
+test "Steam Deck hardware is recognised from DMI" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dmi = scratch()?
+        defer discard(dmi)
+        assert !is_steam_deck(dmi)
+        for (vendor, product, deck) in [
+            ("Valve\n", "Jupiter\n", true)
+            ("Valve\n", "Galileo\n", true)
+            ("Valve\n", "Index\n", false)
+            ("LENOVO\n", "Jupiter\n", false)
+        ] {
+            write("$dmi/board_vendor", vendor)?
+            write("$dmi/product_name", product)?
+            assert is_steam_deck(dmi) == deck
+        }
+    }
+}

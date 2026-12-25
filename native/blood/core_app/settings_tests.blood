@@ -1,0 +1,1206 @@
+/// What each setting accepts, how it is repaired, and what older files migrate to. Helpers are in
+/// `settings_files_tests.blood`.
+namespace core_app.settings
+
+/// A profile directory whose settings file holds `text`.
+priv fn profile(text: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = scratch()?
+    write("$dir/settings.json", text)?
+    dir
+}
+
+priv fn saved_object(dir: str) -> core_app.json.Value needs { std.sys.Fs } fails { std.sys.IoError, core_app.json.Error } {
+    core_app.json.parse(std.sys.Fs.read("$dir/settings.json")?)?
+}
+
+/// Checks a boolean setting: its default, that a change persists, that anything but a boolean
+/// returns it to the default, and that a reset does too.
+priv fn check_flag(key: str, default: bool) needs { std.sys.Fs, std.sys.Env, base.crypto.Native } fails { std.sys.IoError, core_app.Failure } {
+    let dir = scratch()?
+    defer discard(dir)
+    let (usual, other) = if default { ("true", "false") } else { ("false", "true") }
+    let store = SettingsStore.load(dir)?
+    assert holds(store, key, usual)
+    assert sets(mut store, key, other, other)?
+    assert saved(dir, key, other)?
+    for invalid in [r#""true""#, r#""false""#, "0", "1", "null", "[]", "{}"] { assert sets(mut store, key, invalid, usual)? }
+    store.set(key, j(other))?
+    assert store.reset()?.index(key).to_value() == j(usual)
+    assert holds(store, key, usual)
+    assert saved(dir, key, usual)?
+}
+
+test "AWDL suppression is opt in, boolean and persisted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } { check_flag("suppressAwdlWhileStreaming", false)? }
+}
+
+test "flight control forwarding defaults on and persists boolean choices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } { check_flag("forwardFlightControls", true)? }
+}
+
+test "the queue selector preference is typed, persisted and resettable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } { check_flag("hideQueueSelector", false)? }
+}
+
+test "background stream preferences are opt in and persisted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        check_flag("muteWhenOutOfFocus", false)?
+        check_flag("backgroundStreamReminder", false)?
+    }
+}
+
+test "the ten bit warning opt out is typed, persisted and resettable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } { check_flag("suppressTenBitWarning", false)? }
+}
+
+test "macOS pointer lock defaults on and persists an explicit choice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } { check_flag("macPointerLockEnabled", true)? }
+}
+
+test "HDR notice history keeps the newest two hundred distinct ids" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, HDR_NOTICE_SHOWN, "[]")
+        let ids: Vec<core_app.json.Value> = []
+        for i in 0..205u64 { ids.push(core_app.json.string("$i")) }
+        ids.push(core_app.json.string("7"))
+        ids.push(core_app.json.string(""))
+        ids.push(core_app.json.u64(42))
+        ids.push(core_app.json.string(std.text.repeat("x", 257)))
+        let kept = store.set(HDR_NOTICE_SHOWN, core_app.json.array(move ids))?
+        assert kept.len() == MAXIMUM_HDR_NOTICE_SHOWN
+        assert kept.index_at(0).is_str("5")
+        assert kept.index_at(199).is_str("7")
+        let sevens: u64 = 0
+        for i in 0..kept.len() {
+            assert !kept.index_at(i).is_str("4")
+            if kept.index_at(i).is_str("7") { sevens += 1 }
+        }
+        assert sevens == 1
+        assert SettingsStore.load(dir)?.values.index(HDR_NOTICE_SHOWN).to_value() == kept
+    }
+}
+
+test "the window position persists across monitors and rejects non integers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "windowX", "null") && holds(store, "windowY", "null")
+        assert sets(mut store, "windowX", "-1920", "-1920")?
+        assert sets(mut store, "windowY", "99999", "32767")?
+        assert saved(dir, "windowX", "-1920")? && saved(dir, "windowY", "32767")?
+        assert sets(mut store, "windowX", r#""left""#, "null")?
+    }
+}
+
+test "language preferences are independent and refused writes change nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        store.set("appLanguage", j(r#""ja""#))?
+        store.set("gameLanguage", j(r#""es_419""#))?
+        store.set("keyboardLayout", j(r#""ja-JP""#))?
+        let before = store.all()
+        for (key, value) in [
+            ("gameLanguage", r#""auto""#)
+            ("gameLanguage", r#""system""#)
+            ("gameLanguage", r#""en\nUS""#)
+            ("keyboardLayout", r#""en_US""#)
+            ("keyboardLayout", r#""m-us""#)
+        ] {
+            assert refuses(mut store, key, value)
+            assert store.all() == before
+        }
+        assert SettingsStore.load(dir)?.all() == before
+        store.set("appLanguage", j(r#""de""#))?
+        assert holds(store, "gameLanguage", r#""es_419""#) && holds(store, "keyboardLayout", r#""ja-JP""#)
+        store.set("gameLanguage", j(r#""future_001""#))?
+        assert holds(store, "appLanguage", r#""de""#) && holds(store, "keyboardLayout", r#""ja-JP""#)
+        std.sys.Fs.make_dir_all("$dir/settings.json.tmp")?
+        let kept = store.all()
+        assert refuses(mut store, "gameLanguage", r#""pt_BR""#)
+        assert store.all() == kept
+    }
+}
+
+test "restored language ids are kept but corrupt values never reach requests" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = profile(r#"{"gameLanguage":"auto","keyboardLayout":"unknown","appLanguage":"fr","onboardingCompleted":true,"qtConsoleModePolicyVersion":1}"#)?
+        defer discard(dir)
+        let settings = SettingsStore.load(dir)?.all()
+        assert settings.index("gameLanguage").is_str("auto")
+        assert settings.index("keyboardLayout").is_str("unknown")
+        let url = std.url.parse("https://fixture.invalid/")?
+        core_app.language.append_session_preferences(mut url, settings)
+        assert url.query is .Some("keyboardLayout=en-US&languageCode=en_US")
+    }
+}
+
+test "the alliance WebRTC setting defaults off and ignores the legacy transport mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "allianceWebrtcCompatibility", "false")
+        store.set("transportMode", j(r#""webrtc""#))?
+        assert holds(store, "transportMode", r#""nvst""#) && holds(store, "allianceWebrtcCompatibility", "false")
+        assert sets(mut store, "allianceWebrtcCompatibility", r#""true""#, "false")?
+        store.set("allianceWebrtcCompatibility", j("true"))?
+        assert saved(dir, "allianceWebrtcCompatibility", "true")? && saved(dir, "transportMode", r#""nvst""#)?
+    }
+}
+
+test "automatic WebRTC mode keeps manual overrides and migrates the old opt in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "webrtcCompatibilityMode", r#""auto""#)
+        for (mode, alliance) in [(r#""off""#, "false"), (r#""on""#, "true"), (r#""auto""#, "false")] {
+            assert sets(mut store, "webrtcCompatibilityMode", mode, mode)?
+            assert saved(dir, "webrtcCompatibilityMode", mode)?
+            assert saved(dir, "allianceWebrtcCompatibility", alliance)?
+        }
+        for invalid in ["true", r#""unexpected""#, "null"] { assert sets(mut store, "webrtcCompatibilityMode", invalid, r#""auto""#)? }
+        for (legacy, expected) in [("true", r#""on""#), ("false", r#""auto""#)] {
+            write("$dir/settings.json", "{\"allianceWebrtcCompatibility\":$legacy,\"onboardingCompleted\":true,\"qtConsoleModePolicyVersion\":1}")?
+            let restored = SettingsStore.load(dir)?
+            assert holds(restored, "webrtcCompatibilityMode", expected)
+            restored.set("webrtcCompatibilityMode", j(r#""off""#))?
+            assert saved(dir, "webrtcCompatibilityMode", r#""off""#)?
+        }
+    }
+}
+
+test "provider region preferences are atomic, isolated and persisted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        store.set_provider_region("nvidia", j(r#""https://nvidia-region.nvidiagrid.net/""#))?
+        store.set_provider_region("alliance", j(r#""https://alliance-region.nvidiagrid.net/""#))?
+        let restored = SettingsStore.load(dir)?.all()
+        assert restored.index("providerRegions").index("nvidia").is_str("https://nvidia-region.nvidiagrid.net/")
+        assert restored.index("providerRegions").index("alliance").is_str("https://alliance-region.nvidiagrid.net/")
+        assert restored.index("region").is_str("https://alliance-region.nvidiagrid.net/")
+        assert restored.index("regionProviderIdpId").is_str("alliance")
+        assert refuses(mut store, "providerRegions", "{}")
+        assert (try store.set_provider_region("alliance", core_app.json.string(std.text.repeat("x", 257)))).is_err()
+        assert store.all() == restored
+        std.sys.Fs.make_dir_all("$dir/settings.json.tmp")?
+        assert (try store.set_provider_region("nvidia", j(r#""changed""#))).is_err()
+        assert store.all() == restored
+    }
+}
+
+test "updater preferences are independent and preserved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "autoDownloadUpdates", "false")
+        assert store.index("updateChannel").is_str(core_app.version.update_channel(core_app.version.APPLICATION_VERSION))
+        store.set("autoCheckForUpdates", j("false"))?
+        store.set("autoDownloadUpdates", j("true"))?
+        store.set("updateChannel", j(r#""stable""#))?
+        assert saved(dir, "autoCheckForUpdates", "false")? && saved(dir, "autoDownloadUpdates", "true")?
+        assert saved(dir, "updateChannel", r#""stable""#)?
+    }
+}
+
+test "a new profile's onboarding stays incomplete across unrelated writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "onboardingCompleted", "false")
+        assert !std.sys.Fs.exists("$dir/settings.json")?
+        for (key, value) in [("launchInConsoleMode", "true"), ("windowWidth", "1600"), ("windowHeight", "1000")] {
+            store.set(key, j(value))?
+            store = SettingsStore.load(dir)?
+            assert holds(store, "onboardingCompleted", "false")
+        }
+        store.set("onboardingCompleted", j("true"))?
+        assert saved(dir, "onboardingCompleted", "true")?
+    }
+}
+
+test "existing profiles migrate to finished onboarding and keep it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for text in ["{}", r#"{"qtConsoleModePolicyVersion":1,"switchToConsoleOnPad":true}"#] {
+            let dir = profile(text)?
+            defer discard(dir)
+            let store = SettingsStore.load(dir)?
+            assert holds(store, "onboardingCompleted", "true")
+            if text != "{}" { assert holds(store, "switchToConsoleOnPad", "true") }
+            assert saved_object(dir)?.index("onboardingCompleted").is_true()
+            assert saved(dir, "onboardingCompleted", "true")?
+        }
+    }
+}
+
+test "explicit onboarding values survive migration and reset" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        for completed in ["false", "true"] {
+            let dir = profile("{\"onboardingCompleted\":$completed}")?
+            defer discard(dir)
+            let store = SettingsStore.load(dir)?
+            assert holds(store, "onboardingCompleted", completed)
+            store.set("windowWidth", j("1600"))?
+            store.set("launchInConsoleMode", j("true"))?
+            store = SettingsStore.load(dir)?
+            assert holds(store, "onboardingCompleted", completed)
+            let reset = store.reset()?
+            assert holds(store, "onboardingCompleted", completed)
+            assert holds(store, "windowWidth", "1400") && holds(store, "launchInConsoleMode", "false")
+            assert SettingsStore.load(dir)?.all() == reset
+        }
+    }
+}
+
+test "malformed files are set aside and start a new profile" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        for text in ["{", "null", "[]", "true"] {
+            let dir = profile(text)?
+            defer discard(dir)
+            let store = SettingsStore.load(dir)?
+            assert holds(store, "onboardingCompleted", "false")
+            assert std.sys.Fs.read_text("$dir/settings.json.corrupt")? == text
+            store.set("windowWidth", j("1600"))?
+            assert saved(dir, "onboardingCompleted", "false")?
+        }
+    }
+}
+
+test "onboarding requires a boolean" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        for invalid in [r#""true""#, "1", "null", "[]", "{}"] {
+            let dir = profile("{\"onboardingCompleted\":$invalid}")?
+            defer discard(dir)
+            let store = SettingsStore.load(dir)?
+            assert holds(store, "onboardingCompleted", "false")
+            store.set("onboardingCompleted", j("true"))?
+            assert sets(mut store, "onboardingCompleted", invalid, "false")?
+            assert saved(dir, "onboardingCompleted", "false")?
+        }
+    }
+}
+
+test "failed saves and resets keep the previous state" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        for (completed, opposite) in [("false", "true"), ("true", "false")] {
+            let dir = scratch()?
+            defer discard(dir)
+            let store = SettingsStore.load(dir)?
+            store.set("onboardingCompleted", j(completed))?
+            store.set("windowWidth", j("1600"))?
+            let original = store.all()
+            let persisted = std.sys.Fs.read("$dir/settings.json")?
+            std.sys.Fs.make_dir_all("$dir/settings.json.tmp")?
+            assert refuses(mut store, "onboardingCompleted", opposite)
+            assert store.all() == original
+            assert (try store.reset()).is_err()
+            assert store.all() == original
+            assert std.sys.Fs.read("$dir/settings.json")? == persisted
+            assert SettingsStore.load(dir)?.all() == original
+        }
+    }
+}
+
+test "a failed migration leaves the existing file intact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let text = r#"{"qtConsoleModePolicyVersion":1}"#
+        let dir = profile(text)?
+        defer discard(dir)
+        std.sys.Fs.make_dir_all("$dir/settings.json.tmp")?
+        assert (try SettingsStore.load(dir)).is_err()
+        assert std.sys.Fs.read_text("$dir/settings.json")? == text
+        std.sys.Fs.remove_tree("$dir/settings.json.tmp")?
+        assert saved(dir, "onboardingCompleted", "true")?
+    }
+}
+
+priv fn binds(mut store: SettingsStore, move bindings: core_app.json.Value) -> core_app.json.Object needs { std.sys.Fs } fails { core_app.Failure } {
+    let params = core_app.json.Object.new().with("bindings", move bindings).into_value()
+    store.set_shortcuts(params.index("bindings"))?
+}
+
+test "a shortcut change moves chords as one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        let applied = binds(mut store, j(r#"{"shortcutToggleStats":"Ctrl+F11","shortcutScreenshot":""}"#))?
+        assert applied.into_value() == j(r#"{"shortcutToggleStats":"Ctrl+F11","shortcutScreenshot":""}"#)
+        assert saved(dir, "shortcutToggleStats", r#""Ctrl+F11""#)? && saved(dir, "shortcutScreenshot", r#""""#)?
+        let before = store.all()
+        let rejected: Vec<str> = [
+            r#"{"shortcutToggleFullscreen":"ctrl + f11"}"#
+            r#"{"shortcutToggleFullscreen":"Ctrl+G"}"#
+            r#"{"shortcutSaveClip":"Shift+F3"}"#
+            r#"{"shortcutToggleStats":"F1","appTheme":"light"}"#
+            r#"{"shortcutToggleStats":7}"#
+            "{\"shortcutToggleStats\":\"${std.text.repeat("x", 81)}\"}"
+            "{}"
+            "[]"
+        ]
+        for text in rejected {
+            assert (try binds(mut store, j(text))).is_err()
+            assert store.all() == before
+        }
+        store.set("shortcutToggleRecording", j(r#""F8""#))?
+        // A duplicate that is already saved must not block unrelated shortcut edits.
+        binds(mut store, j(r#"{"shortcutSaveClip":"Alt+F12"}"#))?
+        assert (try binds(mut store, j(r#"{"shortcutToggleRecording":"F8"}"#))).is_err()
+        let usual = defaults()
+        let reset = core_app.json.Object.new()
+        for key in SHORTCUT_KEYS { reset.put(key, usual.index(key).to_value()) }
+        binds(mut store, reset.into_value())?
+        for key in SHORTCUT_KEYS { assert store.values.index(key).to_value() == usual.index(key).to_value() }
+    }
+}
+
+test "replay is opt in, bounded and persisted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for (key, want) in [
+            ("replayBufferEnabled", "false")
+            ("replayBufferSeconds", "30")
+            ("replayBufferMemoryMiB", "256")
+            ("shortcutToggleRecording", r#""F12""#)
+            ("shortcutSaveClip", r#""Ctrl+F12""#)
+        ] { assert holds(store, key, want) }
+        for (key, value, want) in [
+            ("replayBufferEnabled", "true", "true")
+            ("replayBufferSeconds", "999", "120")
+            ("replayBufferMemoryMiB", "1", "64")
+            ("shortcutSaveClip", r#""Alt+F12""#, r#""Alt+F12""#)
+            ("shortcutToggleRecording", r#""""#, r#""""#)
+        ] {
+            store.set(key, j(value))?
+            assert saved(dir, key, want)?
+        }
+        assert sets(mut store, "replayBufferSeconds", "-1", "15")?
+        assert sets(mut store, "replayBufferMemoryMiB", "9999", "512")?
+    }
+}
+
+test "the microphone is opt in and open mode survives a reload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        store.set("audioOutputDevice", j(r#""Selected headphones""#))?
+        assert holds(store, "microphoneMode", r#""disabled""#)
+        store.set("microphoneDeviceId", j(r#""old-device-id""#))?
+        assert saved(dir, "microphoneDeviceId", r#""old-device-id""#)?
+        assert sets(mut store, "microphoneMode", r#""voice-activity""#, r#""voice-activity""#)?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "microphoneMode", r#""voice-activity""#)
+        assert holds(store, "microphoneDeviceId", r#""""#)
+        assert holds(store, "audioOutputDevice", r#""Selected headphones""#)
+        assert sets(mut store, "microphoneMode", r#""push-to-talk""#, r#""disabled""#)?
+        assert sets(mut store, "microphoneMode", r#""invalid""#, r#""disabled""#)?
+    }
+}
+
+test "the automatic bug report choice starts unset and rejects unknown values" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "automaticBugReports", r#""unset""#)
+        assert sets(mut store, "automaticBugReports", r#""disabled""#, r#""disabled""#)?
+        assert saved(dir, "automaticBugReports", r#""disabled""#)?
+        assert sets(mut store, "automaticBugReports", r#""always""#, r#""unset""#)?
+    }
+}
+
+test "denied crash reports migrate to disabled bug reports" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for (legacy, choice, expected) in [("denied", "unset", "disabled"), ("denied", "enabled", "enabled"), ("granted", "unset", "unset")] {
+            let dir = profile("{\"errorReportingConsent\":\"$legacy\",\"automaticBugReports\":\"$choice\"}")?
+            defer discard(dir)
+            assert saved(dir, "automaticBugReports", "\"$expected\"")?
+        }
+    }
+}
+
+test "the audio output device is persisted and validated" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "audioOutputDevice", r#""""#)
+        let name = r#""USB Headphones – Audio""#
+        assert sets(mut store, "audioOutputDevice", name, name)?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "audioOutputDevice", name)
+        for invalid in ["42", "null", r#""speaker\u0000other""#, "\"${std.text.repeat("é", 513)}\""] {
+            assert refuses(mut store, "audioOutputDevice", invalid)
+            assert holds(store, "audioOutputDevice", name)
+        }
+        store.set("audioOutputDevice", j(r#""""#))?
+        assert saved(dir, "audioOutputDevice", r#""""#)?
+        let persisted = saved_object(dir)?
+        persisted.set("audioOutputDevice", j(r#""bad\u0000device""#))
+        write("$dir/settings.json", persisted.to_text())?
+        assert saved(dir, "audioOutputDevice", r#""""#)?
+    }
+}
+
+test "theme packs and accent overrides change together and persist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for pack in ["nocturne", "aurora", "kraft", "phosphor", "bone", "cobalt", "hibiscus", "chapel"] {
+            store.set("appAccentColor", j(r#""rose""#))?
+            assert holds(store, "themeAccentOverride", "true")
+            store.set("themePack", j("\"$pack\""))?
+            let loaded = SettingsStore.load(dir)?
+            assert loaded.index("themePack").is_str(pack)
+            assert holds(loaded, "themeAccentOverride", "false")
+            assert loaded.index("appTheme").is_str(if pack == "bone" || pack == "cobalt" { "light" } else { "dark" })
+            loaded.set("appTheme", j(r#""auto""#))?
+            loaded.set("appAccentColor", j(r#""violet""#))?
+            store = SettingsStore.load(dir)?
+            assert holds(store, "appTheme", r#""auto""#) && store.index("themePack").is_str(pack)
+            assert holds(store, "themeAccentOverride", "true") && holds(store, "appAccentColor", r#""violet""#)
+        }
+        let temporary: str = "$dir/settings.json.tmp"
+        for (key, value) in [("themePack", r#""bone""#), ("appAccentColor", r#""green""#)] {
+            store.set("themeAccentOverride", j("false"))?
+            let before = store.all()
+            std.sys.Fs.make_dir_all(temporary)?
+            assert refuses(mut store, key, value)
+            assert store.all() == before
+            std.sys.Fs.remove_tree(temporary)?
+        }
+    }
+}
+
+test "keeping in-game settings survives a restart and resets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let key = "enablePersistingInGameSettings"
+        let dir = scratch()?
+        defer discard(dir)
+        assert saved(dir, key, "true")?
+        write("$dir/settings.json", r#"{"fps":120}"#)?
+        let store = SettingsStore.load(dir)?
+        assert holds(store, key, "true")
+        for enabled in ["true", "false", "true"] {
+            store.set(key, j(enabled))?
+            store = SettingsStore.load(dir)?
+            assert holds(store, key, enabled)
+            store.set("fps", j("120"))?
+            store = SettingsStore.load(dir)?
+            assert holds(store, key, enabled)
+        }
+        std.sys.Fs.make_dir_all("$dir/settings.json.tmp")?
+        assert refuses(mut store, key, "false")
+        assert holds(store, key, "true") && saved(dir, key, "true")?
+        std.sys.Fs.remove_tree("$dir/settings.json.tmp")?
+        store.set(key, j("false"))?
+        store.reset()?
+        assert saved(dir, key, "true")?
+    }
+}
+
+test "Steam Big Picture is opt in and persists on its own" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let key = "steamBigPictureMode"
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, key, "false")
+        store.set("launchInConsoleMode", j("true"))?
+        store.set("controllerMode", j("true"))?
+        store = SettingsStore.load(dir)?
+        assert holds(store, key, "false")
+        store.set(key, j("true"))?
+        store = SettingsStore.load(dir)?
+        assert holds(store, key, "true")
+        store.set("launchInConsoleMode", j("false"))?
+        store.set("controllerMode", j("false"))?
+        assert holds(store, key, "true")
+        store.set(key, j("false"))?
+        assert saved(dir, key, "false")?
+        store.set(key, j("true"))?
+        store.reset()?
+        assert holds(store, key, "false")
+    }
+}
+
+test "starting as the last used account persists and migrates the console picker toggle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "startAsLastUsedAccount", "false")
+        assert store.all().get("consoleProfilePickerOnLaunch").is_none()
+        store.set("startAsLastUsedAccount", j("true"))?
+        assert saved(dir, "startAsLastUsedAccount", "true")?
+        for (legacy, expected) in [("false", "true"), ("true", "false")] {
+            let old = profile("{\"onboardingCompleted\":true,\"consoleProfilePickerOnLaunch\":$legacy}")?
+            defer discard(old)
+            assert saved(old, "startAsLastUsedAccount", expected)?
+        }
+    }
+}
+
+test "interface sounds default on and persist on their own" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "uiSoundsEnabled", "true")
+        store.set("uiSoundsEnabled", j("false"))?
+        store.set("reducedMotion", j("true"))?
+        store.set("launchInConsoleMode", j("true"))?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "uiSoundsEnabled", "false") && holds(store, "reducedMotion", "true")
+        store.reset()?
+        assert holds(store, "uiSoundsEnabled", "true")
+    }
+}
+
+test "game collections persist and survive unrelated changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "gameCollections", "[]")
+        let given = r#"[{"id":"stable-b","name":"  Favorites  ","gameIds":["game-b","game-a"]},{"id":"stable-a","name":"Favorites","gameIds":["game-a"]},{"id":"empty","name":"Empty","gameIds":[]}]"#
+        let expected = r#"[{"id":"stable-b","name":"Favorites","gameIds":["game-b","game-a"]},{"id":"stable-a","name":"Favorites","gameIds":["game-a"]},{"id":"empty","name":"Empty","gameIds":[]}]"#
+        let renamed = r#"[{"id":"stable-b","name":"Renamed","gameIds":["game-b","game-a"]},{"id":"stable-a","name":"Favorites","gameIds":["game-a"]},{"id":"empty","name":"Empty","gameIds":[]}]"#
+        assert sets(mut store, "gameCollections", given, expected)?
+        store.set("fps", j("120"))?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "gameCollections", expected)
+        let persisted = saved_object(dir)?
+        persisted.set("gameCollections", j(given))
+        write("$dir/settings.json", persisted.to_text())?
+        assert saved(dir, "gameCollections", expected)?
+        store.set("gameCollections", j(renamed))?
+        assert saved(dir, "gameCollections", renamed)?
+        store.reset()?
+        assert holds(store, "gameCollections", "[]") && saved(dir, "gameCollections", "[]")?
+    }
+}
+
+/// A JSON array of `count` items made by `item`.
+priv fn list(count: u64, item: (u64) -> str) -> str {
+    let items: Vec<str> = []
+    for i in 0..count { items.push(item(i)) }
+    "[${std.text.join(items, ",")}]"
+}
+
+test "invalid game collections are refused without losing data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        let collection = r#"{"id":"stable","name":"Keep","gameIds":["game-a"]}"#
+        store.set("gameCollections", j("[$collection]"))?
+        let original = store.all()
+        let persisted = std.sys.Fs.read("$dir/settings.json")?
+        let invalid: Vec<str> = [
+            "null", "{}", "\"wrong\"", "true", "[null]", "[[]]", "[$collection,$collection]"
+            r#"[{"id":"stable","name":"Keep","gameIds":[],"unexpected":true}]"#
+        ]
+        let long: str = "\"${std.text.repeat("x", 129)}\""
+        let bad_ids: Vec<str> = ["null", "42", r#""""#, r#"" \t""#, long.clone()]
+        let bad_names: Vec<str> = ["null", "false", r#""""#, r#"" \n""#, "\"${std.text.repeat("界", 81)}\""]
+        let bad_games: Vec<str> = [
+            "null", "{}", "[null]", "[1]", r#"[""]"#, r#"[" \t"]"#, "[$long]", r#"["game-a","game-a"]"#
+            list(10_001, |i| "\"game-$i\"")
+        ]
+        for (key, values) in [("id", bad_ids), ("name", bad_names), ("gameIds", bad_games)] {
+            let missing = j(collection)
+            let _ = missing.remove(key)
+            invalid.push("[${missing.to_text()}]")
+            for value in values {
+                let malformed = j(collection)
+                malformed.set(key, j(value))
+                invalid.push("[${malformed.to_text()}]")
+            }
+        }
+        invalid.push(list(101, |i| "{\"id\":\"collection-$i\",\"name\":\"Name\",\"gameIds\":[]}"))
+        assert invalid.len() == 31
+        for value in invalid {
+            match try store.set("gameCollections", j(value)) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.contains("gameCollections")
+            }
+            assert store.all() == original
+            assert std.sys.Fs.read("$dir/settings.json")? == persisted
+        }
+    }
+}
+
+test "game collections accept the largest allowed Unicode names and counts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        let wide: str = std.text.repeat("界", 128)
+        let games = list(10_000, |i| if i == 9_999 { "\"$wide\"" } else { "\"game-$i\"" })
+        let first: str = "{\"id\":\"$wide\",\"name\":\"${std.text.repeat("界", 80)}\",\"gameIds\":$games}"
+        let expected = list(100, |i| if i == 0 { first.clone() } else { "{\"id\":\"collection-$i\",\"name\":\"Same name\",\"gameIds\":[]}" })
+        assert sets(mut store, "gameCollections", expected, expected)?
+        assert saved(dir, "gameCollections", expected)?
+    }
+}
+
+test "failed collection saves and resets restore the previous values" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        store.set("gameCollections", j(r#"[{"id":"stable","name":"Keep","gameIds":["game-a"]}]"#))?
+        let original = store.all()
+        let persisted = std.sys.Fs.read("$dir/settings.json")?
+        std.sys.Fs.make_dir_all("$dir/settings.json.tmp")?
+        match try store.set("gameCollections", j("[]")) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("Could not save settings")
+        }
+        assert store.all() == original
+        match try store.reset() {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("Could not reset settings")
+        }
+        assert store.all() == original
+        assert std.sys.Fs.read("$dir/settings.json")? == persisted
+        assert SettingsStore.load(dir)?.all() == original
+    }
+}
+
+test "invalid saved collections stop the load and are not rewritten" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for collections in ["null", r#"[{"id":"stable","name":"Keep","gameIds":["game-a","game-a"]}]"#] {
+            let text: str = "{\"gameCollections\":$collections}"
+            let dir = profile(text)?
+            defer discard(dir)
+            match try SettingsStore.load(dir) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.contains("gameCollections")
+            }
+            assert std.sys.Fs.read_text("$dir/settings.json")? == text
+            assert !std.sys.Fs.exists("$dir/settings.json.bak")?
+        }
+    }
+}
+
+test "console switching is opt in and a manual desktop choice survives a reload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = profile(r#"{"launchInConsoleMode":true,"switchToConsoleOnPad":true,"unrelatedLegacySetting":"preserve"}"#)?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "switchToConsoleOnPad", "false") && holds(store, "launchInConsoleMode", "true")
+        store.set("switchToConsoleOnPad", j("true"))?
+        store = SettingsStore.load(dir)?
+        // A new opt-in is not migrated twice.
+        assert holds(store, "switchToConsoleOnPad", "true")
+        std.sys.Fs.make_dir_all("$dir/settings.json.tmp")?
+        assert refuses(mut store, "launchInConsoleMode", "false")
+        assert holds(store, "launchInConsoleMode", "true") && holds(store, "switchToConsoleOnPad", "true")
+        std.sys.Fs.remove_tree("$dir/settings.json.tmp")?
+        store.set("launchInConsoleMode", j("false"))?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "launchInConsoleMode", "false") && holds(store, "switchToConsoleOnPad", "false")
+        store.set("launchInConsoleMode", j("true"))?
+        assert holds(store, "switchToConsoleOnPad", "false")
+        assert saved_object(dir)?.index("unrelatedLegacySetting").is_str("preserve")
+    }
+}
+
+test "the HDR opt in persists but what the display can do does not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let display = r#"{"minimumNits":0.005,"maximumNits":620,"maximumFullFrameNits":400,"redX":0.64,"redY":0.33,"greenX":0.30,"greenY":0.60,"blueX":0.15,"blueY":0.06,"whiteX":0.3127,"whiteY":0.329}"#
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "enableHdr", "false")
+        assert refuses(mut store, "nativeHdrSupported", "true") && refuses(mut store, "nativeHdrDisplay", display)
+        assert sets(mut store, "enableHdr", "true", "true")?
+        assert saved(dir, "enableHdr", "true")?
+        let persisted = saved_object(dir)?
+        persisted.set("nativeHdrSupported", j("true"))
+        persisted.set("nativeHdrDisplay", j(display))
+        write("$dir/settings.json", persisted.to_text())?
+        store = SettingsStore.load(dir)?
+        for key in ["nativeHdrSupported", "nativeHdrDisplay"] { assert !store.values.contains_key(key) }
+        store.set("enableHdr", j("true"))?
+        for key in ["nativeHdrSupported", "nativeHdrDisplay"] { assert saved_object(dir)?.get(key).is_none() }
+    }
+}
+
+test "custom background preferences are bounded and persisted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "desktopBackgroundImage", r#""""#) && holds(store, "desktopBackgroundOpacity", "30")
+        assert sets(mut store, "desktopBackground", r#""custom""#, r#""custom""#)?
+        let image: str = if std.os.windows() { r#""file:///C:/%E5%86%99%E7%9C%9F%20%231.png""# } else { "\"file://$dir/%E5%86%99%E7%9C%9F%20%231.png\"" }
+        assert sets(mut store, "desktopBackgroundImage", image, image)?
+        for (input, want) in [("-10", "0"), ("110", "100"), ("0", "0"), ("65", "65"), ("null", "30"), (r#""50""#, "30")] {
+            assert sets(mut store, "desktopBackgroundOpacity", input, want)?
+        }
+        store.set("desktopBackgroundOpacity", j("65"))?
+        assert saved(dir, "desktopBackground", r#""custom""#)? && saved(dir, "desktopBackgroundImage", image)?
+        assert saved(dir, "desktopBackgroundOpacity", "65")?
+        for invalid in [
+            r#""https://example.com/image.png""#
+            r#""qrc:/image.png""#
+            r#""relative.png""#
+            r#""file:///image.png?download=1""#
+            r#""file:///image.png#fragment""#
+            "\"${std.text.repeat("x", 8193)}\""
+        ] { assert sets(mut store, "desktopBackgroundImage", invalid, r#""""#)? }
+        store.reset()?
+        assert holds(store, "desktopBackground", r#""art""#) && holds(store, "desktopBackgroundImage", r#""""#)
+        assert holds(store, "desktopBackgroundOpacity", "30")
+    }
+}
+
+test "automatic fullscreen defaults on and keeps an opt out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "autoFullScreen", "true")
+        store.set("autoFullScreen", j("false"))?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "autoFullScreen", "false")
+        store.reset()?
+        assert holds(store, "autoFullScreen", "true")
+        write("$dir/settings.json", r#"{"fps":60}"#)?
+        assert saved(dir, "autoFullScreen", "true")?
+    }
+}
+
+test "the Windows GPU preference round trips and resets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, WINDOWS_GPU_DEVICE_ID, r#""""#)
+        let longest: str = "\"${std.text.repeat("é", MAXIMUM_WINDOWS_GPU_DEVICE_ID_BYTES / 2)}\""
+        assert longest.len() == MAXIMUM_WINDOWS_GPU_DEVICE_ID_BYTES + 2
+        assert sets(mut store, WINDOWS_GPU_DEVICE_ID, longest, longest)?
+        assert saved(dir, WINDOWS_GPU_DEVICE_ID, longest)?
+        store.reset()?
+        assert holds(store, WINDOWS_GPU_DEVICE_ID, r#""""#) && saved(dir, WINDOWS_GPU_DEVICE_ID, r#""""#)?
+    }
+}
+
+test "the Windows GPU preference refuses invalid values" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        store.set(WINDOWS_GPU_DEVICE_ID, j(r#""valid-device""#))?
+        for invalid in [
+            "null", "false", "42", r#"["device"]"#, r#"{"device":"id"}"#, r#""device\u0000id""#
+            "\"${std.text.repeat("x", MAXIMUM_WINDOWS_GPU_DEVICE_ID_BYTES + 1)}\""
+        ] {
+            assert refuses(mut store, WINDOWS_GPU_DEVICE_ID, invalid)
+            assert holds(store, WINDOWS_GPU_DEVICE_ID, r#""valid-device""#)
+        }
+        assert saved(dir, WINDOWS_GPU_DEVICE_ID, r#""valid-device""#)?
+    }
+}
+
+test "invalid saved Windows GPU preferences are cleared" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for invalid in ["null", "123", r#""device\u0000id""#, "\"${std.text.repeat("x", MAXIMUM_WINDOWS_GPU_DEVICE_ID_BYTES + 1)}\""] {
+            let dir = profile("{\"windowsGpuDeviceId\":$invalid}")?
+            defer discard(dir)
+            assert saved(dir, WINDOWS_GPU_DEVICE_ID, r#""""#)?
+        }
+    }
+}
+
+test "the Steam Deck identity turns on once and respects opting out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        let _ = store.passthrough.remove(STEAM_DECK_IDENTITY_POLICY)
+        store.set("identifyAsSteamDeck", j("false"))?
+        assert !apply_steam_deck_identity_default(mut store, false)
+        assert holds(store, "identifyAsSteamDeck", "false")
+        assert apply_steam_deck_identity_default(mut store, true)
+        assert holds(store, "identifyAsSteamDeck", "true")
+        save(store)?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "identifyAsSteamDeck", "true")
+        store.set("identifyAsSteamDeck", j("false"))?
+        store = SettingsStore.load(dir)?
+        assert !apply_steam_deck_identity_default(mut store, true)
+        assert holds(store, "identifyAsSteamDeck", "false")
+    }
+}
+
+test "settings have the expected defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for (key, want) in [
+            ("launchInConsoleMode", "false"), ("transportMode", r#""nvst""#), ("desktopRailCollapsed", "true")
+            ("desktopSidebarHover", "true"), ("confirmQuitWhenIdle", "true"), ("desktopBackground", r#""art""#)
+            ("switchToConsoleOnPad", "false"), ("leaveConsoleOnPointer", "true"), ("shortcutToggleFullscreen", r#""F11""#)
+            ("shortcutScreenshot", r#""Ctrl+F11""#), ("statsOverlayPosition", r#""top-right""#)
+        ] { assert holds(store, key, want) }
+    }
+}
+
+test "settings are normalized as they are set, and persist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for key in [
+            "statsShowFps", "statsShowRegion", "statsShowPing", "statsShowBitrate", "statsShowJitter", "statsShowDrops"
+            "statsShowPacketLoss", "statsShowDecode", "statsShowLatency", "statsShowVideo", "statsShowClock", "statsShowGraphs"
+        ] {
+            assert holds(store, key, "true")
+            assert sets(mut store, key, "false", "false")?
+        }
+        for (key, input, want) in [
+            ("confirmQuitWhenIdle", "false", "false")
+            ("desktopBackground", r#""gradient""#, r#""gradient""#)
+            ("desktopBackground", r#""invalid""#, r#""art""#)
+            ("desktopSidebarHover", "false", "false")
+            ("statsOverlayScale", "99", "1.5")
+            ("statsOverlayOpacity", "0", "40.0")
+            ("desktopUiScale", "0", "0.85")
+        ] { assert sets(mut store, key, input, want)? }
+        for (key, want) in [
+            ("desktopSidebarHover", "false"), ("confirmQuitWhenIdle", "false"), ("statsShowFps", "false")
+            ("statsShowRegion", "false"), ("statsOverlayScale", "1.5")
+        ] { assert saved(dir, key, want)? }
+        for (key, input, want) in [
+            ("fps", "999", "360"), ("fps", "360", "360"), ("fps", "240", "240")
+            ("maxBitrateMbps", "200", "200"), ("maxBitrateMbps", "0.22", "0.22"), ("maxBitrateMbps", "0.1", "0.22")
+            ("maxBitrateMbps", "27", "27"), ("maxBitrateMbps", "200", "200")
+            ("launchInConsoleMode", "false", "false"), ("reducedMotion", "true", "true")
+            ("saveBandwidth", "true", "true"), ("saveBandwidth", r#""yes""#, "false"), ("saveBandwidth", "true", "true")
+        ] { assert sets(mut store, key, input, want)? }
+        for (key, want) in [
+            ("fps", "240"), ("maxBitrateMbps", "200"), ("saveBandwidth", "true"), ("launchInConsoleMode", "false"), ("reducedMotion", "true")
+        ] { assert saved(dir, key, want)? }
+        assert refuses(mut store, "notASetting", "true")
+        for (key, input, want) in [
+            ("codec", r#""invalid""#, r#""auto""#)
+            ("resolution", r#""3440x1440""#, r#""3440x1440""#)
+            ("resolution", r#""3640x1080""#, r#""3640x1080""#)
+            ("resolution", r#""99999x1""#, r#""1920x1080""#)
+            ("controllerMode", r#""yes""#, "true")
+            ("mouseSensitivity", "99", "3.0")
+            ("frameInterpolation", r#"{"enabled":true,"factor":99}"#, r#"{"enabled":true,"factor":4,"quality":480}"#)
+            ("themePack", r#""chapel""#, r#""chapel""#)
+            ("themePack", r#""unknown""#, r#""nocturne""#)
+            ("appLanguage", r#""de""#, r#""de""#)
+            ("appLanguage", r#""unsupported""#, r#""system""#)
+        ] { assert sets(mut store, key, input, want)? }
+        assert refuses(mut store, "sessionProxyEnabled", "true")
+        for (key, input, want) in [
+            ("sessionProxyUrl", r#""proxy.example:8080""#, r#""http://proxy.example:8080/""#)
+            ("sessionProxyEnabled", "true", "true")
+            ("homeTileSizes", r#"{"game-a":"wide","game-b":"giant","":"square"}"#, r#"{"game-a":"wide"}"#)
+            ("hiddenGameIds", r#"["game-a","","game-b"]"#, r#"["game-a","game-b"]"#)
+        ] { assert sets(mut store, key, input, want)? }
+    }
+}
+
+test "frame generation accepts known factors only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for (key, want) in [("frameGeneration", r#""off""#), ("frameGenerationTargetFps", "0"), ("frameGenerationDisplayHz", "0")] {
+            assert holds(store, key, want)
+        }
+        for (key, input, want) in [
+            ("frameGeneration", r#""2x""#, r#""2x""#), ("frameGeneration", r#""3x""#, r#""3x""#), ("frameGeneration", r#""4x""#, r#""4x""#)
+            ("frameGeneration", r#""5x""#, r#""off""#), ("frameGeneration", "true", r#""off""#)
+            ("frameGenerationTargetFps", "240", "240"), ("frameGenerationTargetFps", "-5", "0"), ("frameGenerationTargetFps", "5000", "1000")
+            ("frameGenerationDisplayHz", "239", "239"), ("frameGenerationDisplayHz", r#""fast""#, "0")
+            ("frameGeneration", r#""off""#, r#""off""#), ("frameGenerationMode", r#""off""#, r#""off""#)
+            ("frameGenerationMode", r#""display""#, r#""display""#), ("frameGenerationMode", r#""bogus""#, r#""off""#)
+        ] { assert sets(mut store, key, input, want)? }
+        // A saved level without a mode means multiplier mode.
+        store.set("frameGeneration", j(r#""2x""#))?
+        assert holds(store, "frameGenerationMode", r#""multiplier""#)
+        store.set("frameGenerationMode", j(r#""target""#))?
+        assert holds(store, "frameGenerationMode", r#""target""#)
+        write("$dir/settings.json", r#"{"frameGeneration":"invalid"}"#)?
+        assert saved(dir, "frameGeneration", r#""off""#)?
+    }
+}
+
+test "frame generation profiles are typed and bounded" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, FRAME_GENERATION_PROFILES, "{}")
+        let stored = store.set(FRAME_GENERATION_PROFILES, j(r#"{
+            "motion|RTX|1920x1080|60": {
+                "engine": "motion", "gpu": "RTX", "width": 1920, "height": 1080, "fps": 60,
+                "refreshHz": 239.0, "p50Ms": 1.5, "p95Ms": 2.25, "maxMs": 4.0, "frames": 180,
+                "gpuTimed": true, "allowed": [4, 2, 2, 7, "x"], "testedAt": "2026-10-23T20:00:00Z",
+                "version": 1, "unexpected": "dropped"
+            },
+            "no-size": {"engine": "motion", "fps": 60},
+            "": {"width": 1920, "height": 1080},
+            "not-an-object": 3,
+            "clamped": {"width": 1920, "height": 1080, "fps": 9999, "p95Ms": -5, "refreshHz": 1e9}
+        }"#))?
+        assert stored.len() == 2
+        let profile = stored.index("motion|RTX|1920x1080|60")
+        for (key, want) in [("allowed", "[2,4]"), ("p95Ms", "2.25"), ("frames", "180"), ("engineMaxFactor", "2")] {
+            assert profile.index(key).to_value() == j(want)
+        }
+        assert profile.index("unexpected").get().is_none()
+        let clamped = stored.index("clamped")
+        for (key, want) in [("fps", "360"), ("p95Ms", "0.0"), ("refreshHz", "1000.0"), ("allowed", "[]")] {
+            assert clamped.index(key).to_value() == j(want)
+        }
+        let many = core_app.json.Object.new()
+        for i in 100..200u64 { many.put("profile-$i", j(r#"{"width":1280,"height":720,"fps":60}"#)) }
+        assert store.set(FRAME_GENERATION_PROFILES, many.into_value())?.len() == MAXIMUM_FRAME_GENERATION_PROFILES
+        assert sets(mut store, FRAME_GENERATION_PROFILES, r#""invalid""#, "{}")?
+    }
+}
+
+test "upscaling defaults off and persists only supported choices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "upscaling", r#""off""#)
+        assert sets(mut store, "upscaling", r#""metalfx""#, r#""metalfx""#)?
+        assert saved(dir, "upscaling", r#""metalfx""#)?
+        for value in [r#""off""#, r#""unknown""#, "true", "null"] { assert sets(mut store, "upscaling", value, r#""off""#)? }
+        write("$dir/settings.json", r#"{"upscaling":"invalid"}"#)?
+        assert saved(dir, "upscaling", r#""off""#)?
+    }
+}
+
+test "FSR upscaling persists without changing stream or MetalFX preferences" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        let fps = store.index("fps").to_value()
+        let resolution = store.index("resolution").to_value()
+        store.set("upscalingDenoise", j("7"))?
+        assert sets(mut store, "upscaling", r#""fsr1""#, r#""fsr1""#)?
+        store = SettingsStore.load(dir)?
+        assert holds(store, "upscaling", r#""fsr1""#) && holds(store, "upscalingDenoise", "7")
+        assert store.index("fps").to_value() == fps && store.index("resolution").to_value() == resolution
+        store.set("upscaling", j(r#""off""#))?
+        assert saved(dir, "upscaling", r#""off""#)?
+    }
+}
+
+test "upscaling sharpness and denoise have defaults and bounds, and persist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for (key, above, maximum, fallback) in [("upscalingSharpness", "16", "15", "10"), ("upscalingDenoise", "21", "20", "0")] {
+            assert holds(store, key, fallback)
+            assert sets(mut store, key, "-1", "0")? && sets(mut store, key, above, maximum)?
+            for invalid in [r#""7""#, "true", "null", "1.5"] { assert sets(mut store, key, invalid, fallback)? }
+            assert sets(mut store, key, "7", "7")?
+        }
+        assert saved(dir, "upscalingSharpness", "7")? && saved(dir, "upscalingDenoise", "7")?
+        write("$dir/settings.json", r#"{"upscalingSharpness":100,"upscalingDenoise":-2}"#)?
+        assert saved(dir, "upscalingSharpness", "15")? && saved(dir, "upscalingDenoise", "0")?
+    }
+}
+
+test "the legacy F10 and F11 pair migrates to native F11 fullscreen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = profile(r#"{"shortcutToggleFullscreen":"F10","shortcutScreenshot":"F11"}"#)?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "shortcutToggleFullscreen", r#""F11""#) && holds(store, "shortcutScreenshot", r#""Ctrl+F11""#)
+        assert holds(store, "statsOverlayPosition", r#""top-right""#)
+    }
+}
+
+test "Electron settings migrate and keep the fields a rollback needs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = profile(r#"{"fps":120,"mouseAcceleration":true,"transportMode":"webrtc","sessionTimeRemainingDisplay":"both","futureElectronSetting":{"enabled":true}}"#)?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for (key, want) in [("fps", "120"), ("mouseAcceleration", "100"), ("transportMode", r#""nvst""#), ("showSessionTimeRemainingInStatsOverlay", "true")] {
+            assert holds(store, key, want)
+        }
+        assert store.all().get("futureElectronSetting").is_none()
+        store.set("codec", j(r#""h264""#))?
+        let persisted = saved_object(dir)?
+        for (key, want) in [
+            ("futureElectronSetting", r#"{"enabled":true}"#), ("transportMode", r#""nvst""#), ("sessionTimeRemainingDisplay", r#""both""#)
+            ("mouseAcceleration", "100"), ("codec", r#""h264""#)
+        ] { assert persisted.index(key).to_value() == j(want) }
+    }
+}
+
+test "every legacy transport selector becomes NVST and persists" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        for legacy in [r#""webrtc""#, r#""browser""#, r#""auto""#, "null"] { assert sets(mut store, "transportMode", legacy, r#""nvst""#)? }
+        assert saved_object(dir)?.index("transportMode").is_str("nvst")
+    }
+}
+
+test "controller tuning is bounded and persisted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "swapControllerAB", "false")
+        assert sets(mut store, "swapControllerAB", "true", "true")? && saved(dir, "swapControllerAB", "true")?
+        for (key, fallback, maximum) in [
+            ("controllerLeftStickDeadzone", "5", "50")
+            ("controllerRightStickDeadzone", "5", "50")
+            ("controllerVibrationIntensity", "100", "100")
+        ] {
+            assert holds(store, key, fallback)
+            assert sets(mut store, key, "-1", "0")? && sets(mut store, key, "101", maximum)?
+            for invalid in [r#""bad""#, "null", "false", "0.5"] { assert sets(mut store, key, invalid, fallback)? }
+            store.set(key, j("12"))?
+            assert saved(dir, key, "12")?
+        }
+    }
+}
+
+test "controller profiles keep optional fields and fall back to the globals" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "controllerProfiles", "{}")
+        store.set("controllerLeftStickDeadzone", j("9"))?
+        let want = r#"{
+            "serial:054c:0ce6:abc": {"name": "DualSense", "leftStickDeadzone": 12, "lastSeen": 20},
+            "guid:030000005e040000e002000000006800": {"vibrationIntensity": 100, "rightStickDeadzone": 0, "lastSeen": 0}
+        }"#
+        assert sets(mut store, "controllerProfiles", r#"{
+            "serial:054c:0ce6:abc": {"name": "  DualSense  ", "leftStickDeadzone": 12, "lastSeen": 20},
+            "guid:030000005e040000e002000000006800": {"vibrationIntensity": 140, "rightStickDeadzone": -3},
+            "guid:only-a-name": {"name": "No tuning"},
+            "": {"leftStickDeadzone": 1},
+            "guid:bad": "not an object",
+            "guid:wrong-type": {"leftStickDeadzone": "high", "vibrationIntensity": 0.5}
+        }"#, want)?
+        assert holds(store, "controllerLeftStickDeadzone", "9") && holds(store, "controllerRightStickDeadzone", "5")
+        assert holds(store, "controllerVibrationIntensity", "100")
+        assert saved(dir, "controllerProfiles", want)?
+        for invalid in ["null", "[]", r#""profiles""#, "7"] { assert sets(mut store, "controllerProfiles", invalid, "{}")? }
+        assert holds(store, "controllerLeftStickDeadzone", "9")
+    }
+}
+
+test "controller profiles are bounded by most recent use" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        let profiles = core_app.json.Object.new()
+        for i in 10..50u64 { profiles.put("guid:$i", j("{\"leftStickDeadzone\":10,\"lastSeen\":$i}")) }
+        let long = std.text.repeat("k", MAXIMUM_CONTROLLER_PROFILE_KEY_CHARS + 1)
+        let with_long = profiles.clone()
+        with_long.put(long, j(r#"{"leftStickDeadzone":1,"lastSeen":99}"#))
+        let kept = store.set("controllerProfiles", with_long.into_value())?
+        assert kept.len() == MAXIMUM_CONTROLLER_PROFILES
+        assert kept.get(long).is_none()
+        assert kept.get("guid:49").is_some() && kept.get("guid:18").is_some() && kept.get("guid:17").is_none()
+        let persisted = saved_object(dir)?
+        persisted.set("controllerProfiles", profiles.into_value())
+        write("$dir/settings.json", persisted.to_text())?
+        assert SettingsStore.load(dir)?.index("controllerProfiles").len() == MAXIMUM_CONTROLLER_PROFILES
+        store.reset()?
+        assert holds(store, "controllerProfiles", "{}")
+    }
+}
+
+test "settings saved before controller profiles existed load with none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = profile(r#"{"controllerLeftStickDeadzone":17,"controllerVibrationIntensity":40}"#)?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "controllerLeftStickDeadzone", "17") && holds(store, "controllerVibrationIntensity", "40")
+        assert holds(store, "controllerProfiles", "{}")
+    }
+}
+
+test "a saved codec that cannot carry the color mode heals to Auto on first launch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = profile(r#"{"codec":"av1","fallbackCodec":"h264","colorQuality":"10bit_444"}"#)?
+        defer discard(dir)
+        for _ in 0..2u64 {
+            let store = SettingsStore.load(dir)?
+            assert holds(store, "colorQuality", r#""10bit_444""#)
+            assert holds(store, "codec", r#""auto""#) && holds(store, "fallbackCodec", r#""auto""#)
+        }
+        assert saved_object(dir)?.index("codec").is_str("auto")
+    }
+}
+
+test "a compatible saved codec and color mode survive a reload unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = profile(r#"{"codec":"h265","fallbackCodec":"auto","colorQuality":"10bit_444"}"#)?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        assert holds(store, "codec", r#""h265""#) && holds(store, "fallbackCodec", r#""auto""#)
+        assert holds(store, "colorQuality", r#""10bit_444""#)
+    }
+}
+
+test "a color change heals an incompatible explicit codec" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        store.set("codec", j(r#""av1""#))?
+        store.set("colorQuality", j(r#""10bit_444""#))?
+        assert holds(store, "colorQuality", r#""10bit_444""#) && holds(store, "codec", r#""auto""#)
+    }
+}
+
+test "choosing a codec the color mode cannot use is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer discard(dir)
+        let store = SettingsStore.load(dir)?
+        store.set("colorQuality", j(r#""10bit_444""#))?
+        for (key, codec) in [("codec", "av1"), ("codec", "h264"), ("fallbackCodec", "h264")] {
+            match try store.set(key, core_app.json.string(codec)) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.contains(codec)
+            }
+            assert holds(store, key, r#""auto""#)
+        }
+        for codec in [r#""auto""#, r#""h265""#] { assert sets(mut store, "codec", codec, codec)? }
+        store.set("colorQuality", j(r#""8bit_420""#))?
+        assert sets(mut store, "codec", r#""h264""#, r#""h264""#)? && sets(mut store, "fallbackCodec", r#""h264""#, r#""h264""#)?
+    }
+}
