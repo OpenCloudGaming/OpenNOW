@@ -1,0 +1,55 @@
+namespace core_app.update_apply
+
+/// What `path` names once links are followed. Unlike `Fs.resolve` it must exist.
+priv fn canonical(path: str) -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        std.sys.Fs.resolve(path)?
+    } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}
+
+/// Whether anything is there once links are followed, as Rust's `Path::exists`.
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(stat) && stat.kind is .Dir
+}
+
+priv fn create_dir(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    std.sys.Fs.create_dir(path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}
+
+/// Rust's `create_dir_all`, which reports what the deepest failing `mkdir` said.
+priv fn create_dir_all(path: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    match try std.sys.Fs.create_dir(path) {
+        .Ok(_) => return
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                if is_directory(path) { return }
+                fail core_app.Failure.new(core_app.io_text(e))
+            }
+        }
+    }
+    create_dir_all(parent(path, "failed to create whole tree")?)?
+    match try std.sys.Fs.create_dir(path) {
+        .Ok(_) => ()
+        .Err(e) => if !is_directory(path) { fail core_app.Failure.new(core_app.io_text(e)) }
+    }
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// The whole file as a read-only view. An empty file has nothing to map.
+priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { core_app.Failure } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.size(fd)? == 0 { std.ReadMap.empty() } else { std.sys.Fs.mmap_ro_fd(fd)? }
+    } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}
+
+priv fn unmap(move data: std.ReadMap) { let _ = try std.ReadMap.close(move data) }

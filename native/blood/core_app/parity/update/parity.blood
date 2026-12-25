@@ -7,9 +7,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, base.crypto.Native } fails { std.sys.IoError } {
     let arguments = std.os.args()
-    if arguments.len() < 2 || arguments[0] != "manifest" { return 2 }
+    if arguments.len() < 2 { return 2 }
     let bytes = std.sys.Fs.read(arguments[1])?
-    std.sys.Stdio.write_out(manifests(bytes))?
+    match arguments[0] {
+        "manifest" => std.sys.Stdio.write_out(manifests(bytes))?
+        "case" => std.sys.Stdio.write_out(cases())?
+        "archive" => std.sys.Stdio.write_out(archives(bytes, arguments[2])?)?
+        _ => return 2
+    }
     0
 }
 
@@ -39,4 +44,65 @@ priv fn manifest(encoded_key: str, bytes: [u8]) -> str needs { base.crypto.Nativ
     let manifest = core_app.update_apply.parse_manifest(bytes) catch { e => return "parse: $e" }
     core_app.update_apply.verify_manifest(manifest, key) catch { e => return "verify: $e" }
     "ok: ${core_app.update_apply.signature_payload(manifest)}"
+}
+
+priv fn cases() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for block in 0..0x1100u32 {
+        out.push_str("$block")
+        for low in 0..256u32 {
+            let code = block * 256 + low
+            if code >= 0xd800 && code <= 0xdfff { continue }
+            let letter = ""
+            letter.push_char(std.text.Char(code))
+            let key = core_app.update_apply.path_key(letter)
+            if key != letter { out.push_str(" $letter$key") }
+        }
+        out.push_str("\n")
+    }
+    out
+}
+
+priv fn archives(bytes: [u8], work: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let index: u64 = 0
+    while at < bytes.len() {
+        let links = next_record(bytes, mut at)
+        let data = next_record(bytes, mut at)
+        let result = archive(work, links[0] == '1', move data)?
+        out.push_str("$index ${result.replace("\n", "\\n")}\n")
+        index += 1
+    }
+    out
+}
+
+priv fn archive(work: str, links: bool, move data: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let package = "$work/blood.zip"
+    let destination = "$work/blood-tree"
+    std.sys.Fs.write_atomic(package, data)?
+    if (try core_app.update_apply.extract_zip(package, destination, links)) is .Err(e) {
+        return "refused${if std.sys.Fs.exists(destination)? { " with leftovers" } else { "" }}: $e"
+    }
+    let out = "ok:"
+    tree(destination, "", mut out)?
+    std.sys.Fs.remove_tree(destination)?
+    out
+}
+
+priv fn tree(root: str, prefix: str, mut out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(root)? {
+        let path = "$root/${entry.name}"
+        let shown = "$prefix${entry.name}"
+        let stat = std.sys.Fs.stat(path)?
+        let mode = stat.mode & 0o7777
+        match stat.kind {
+            .Symlink => out.push(" $shown -> ${std.sys.Fs.read_link(path)?}")
+            .Dir => {
+                out.push(" $shown/ $mode")
+                tree(path, "$shown/", mut out)?
+            }
+            _ => out.push(" $shown $mode ${stat.len} ${std.hash.crc32(std.sys.Fs.read(path)?)}")
+        }
+    }
 }

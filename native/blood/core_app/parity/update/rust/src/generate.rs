@@ -33,6 +33,7 @@ pub fn put(out: &mut Vec<u8>, record: &[u8]) {
 pub fn all(directory: &Path) {
     std::fs::create_dir_all(directory).unwrap();
     std::fs::write(directory.join("manifests.bin"), manifests()).unwrap();
+    std::fs::write(directory.join("archives.bin"), crate::archives::archives()).unwrap();
 }
 
 fn signed(random: &mut Random, key: &SigningKey) -> UpdateManifest {

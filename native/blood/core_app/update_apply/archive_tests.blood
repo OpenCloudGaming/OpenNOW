@@ -1,0 +1,122 @@
+namespace core_app.update_apply
+
+priv fn zip_bytes(entries: [(str, str, u32)], method: zip.Method) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for (name, text, _) in entries { archive.put(name, text, method)? }
+    let out = zip.Archive.new()
+    let index: u64 = 0
+    for item in archive.entries() {
+        let mode = entries[index].2
+        index += 1
+        out.put_entry(zip.Entry {
+            path: item.path.clone()
+            method
+            crc32: item.crc32
+            uncompressed_size: item.uncompressed_size
+            raw_compressed: item.raw_compressed.clone()
+            version_made_by: 0x0314
+            external_attrs: mode << 16
+        })?
+    }
+    out.to_bytes()
+}
+
+priv const FILE: u32 = 0o100644
+priv const LINK: u32 = 0o120777
+
+/// What `extract_zip` says about these bytes, and that a refusal leaves nothing behind.
+priv fn extraction(root: str, bytes: [u8], allow_links: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let package = join(root, "update.zip")
+    let destination = join(root, "extracted")
+    std.sys.Fs.write(package, bytes.to_vec())?
+    match try extract_zip(package, destination, allow_links) {
+        .Ok(_) => "ok"
+        .Err(e) => {
+            assert !std.sys.Fs.exists(destination)?
+            e.message.clone()
+        }
+    }
+}
+
+test "archive extracts deflated package entries" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("archive")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let text = "candidate executable".repeat(1024)
+        assert extraction(directory.path(), zip_bytes([("bin/app", text.clone(), 0o100755)], .Deflated)?, false)? == "ok"
+        let app = join(directory.path(), "extracted/bin/app")
+        assert std.sys.Fs.read_text(app)? == text
+        assert std.sys.Fs.stat(app)?.mode & 0o777 == 0o755
+    }
+}
+
+test "archive rejects traversal, case aliases and device names without a partial tree" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("archive")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let cases: Vec<(str, str, str)> = [
+            ("safe.txt", "../escaped", "Unsafe update archive component")
+            ("Bin/app", "bin/App", "Update archive contains duplicate paths")
+            ("\u{3a3}\u{3a3}", "\u{3c3}\u{3c2}", "Update archive contains duplicate paths")
+            ("safe.txt", "C:/evil", "Unsafe update archive path")
+            ("safe.txt", "dir/CON.txt", "Unsafe update archive component")
+            ("safe.txt", "dir/lpt9", "Unsafe update archive component")
+            ("safe.txt", "/evil", "Unsafe update archive path")
+            ("safe.txt", "a\\b", "Unsafe update archive path")
+            ("safe.txt", "a/./b", "Unsafe update archive component")
+            ("safe.txt", "a//b", "Unsafe update archive component")
+            ("safe.txt", "a /b", "Unsafe update archive component")
+        ]
+        for (first, second, message) in cases {
+            let bytes = zip_bytes([(first.clone(), "first", FILE), (second.clone(), "evil", FILE)], .Stored)?
+            assert extraction(directory.path(), bytes, false)? == message
+        }
+        assert !std.sys.Fs.exists(join(directory.path(), "escaped"))?
+    }
+}
+
+test "archive rejects corruption without leaving a partial tree" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("archive")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let bytes = zip_bytes([("bin/app", "candidate executable", FILE)], .Stored)?
+        bytes[30 + 7] = bytes[30 + 7] ^ 1
+        assert extraction(directory.path(), bytes, false)? == "Invalid checksum"
+    }
+}
+
+test "archive keeps framework links and rejects links that escape" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("archive")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let framework = zip_bytes([
+            ("Contents/Frameworks/Qt/Versions/A/Qt", "framework", FILE)
+            ("Contents/Frameworks/Qt/Versions/Current", "A", LINK)
+            ("Contents/Frameworks/Qt/Qt", "Versions/Current/Qt", LINK)
+        ], .Stored)?
+        assert extraction(directory.path(), framework, false)? == "Unsupported update archive symlink"
+        let escape = zip_bytes([("escape", "../outside", LINK)], .Stored)?
+        assert extraction(directory.path(), escape, true)? == "Update symlink escapes the package"
+        let absolute = zip_bytes([("escape", "/etc/passwd", LINK)], .Stored)?
+        assert extraction(directory.path(), absolute, true)? == "Unsafe update symlink target"
+        let dangling = zip_bytes([("link", "missing", LINK)], .Stored)?
+        assert extraction(directory.path(), dangling, true)?.starts_with("Invalid update symlink: ")
+        let device = zip_bytes([("device", "", 0o020644)], .Stored)?
+        assert extraction(directory.path(), device, true)? == "Update archive contains a special file"
+        assert extraction(directory.path(), framework, true)? == "ok"
+        assert std.sys.Fs.read_text(join(directory.path(), "extracted/Contents/Frameworks/Qt/Qt"))? == "framework"
+    }
+}
+
+test "archive rejects a declared size the data does not reach and an empty file" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("archive")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let bytes = zip_bytes([("a", "x", FILE)], .Stored)?
+        let central: u64 = 30 + 1 + 1
+        for i in 0..4u64 { bytes[central + 24 + i] = 0xff }
+        assert extraction(directory.path(), bytes, false)? == "Update ZIP entry has an invalid expanded size"
+        assert extraction(directory.path(), [], false)? == "Invalid update ZIP: invalid Zip archive: Could not find EOCD"
+    }
+}
