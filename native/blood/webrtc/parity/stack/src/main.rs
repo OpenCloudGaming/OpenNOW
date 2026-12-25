@@ -197,7 +197,7 @@ fn main() {
     let mut buf = vec![0; 4096];
     let (mut videos, mut audios, mut messages, mut looses) =
         (Tally::default(), Tally::default(), Tally::default(), Tally::default());
-    let (mut connected, mut closed, mut changed, mut reported, mut keyframes) = (false, false, false, false, 0);
+    let (mut connected, mut closed, mut changed, mut reported, mut keyframes, mut rtts) = (false, false, false, false, 0, 0);
     let (mut sent_media, mut sent_messages, mut step) = (0, 0, 0);
     let mut began: Option<Instant> = None;
     let mut ended: Option<Instant> = None;
@@ -246,7 +246,10 @@ fn main() {
                             && p.header.timestamp == n as u32 * 900 && p.header.marker == (n % 3 == 0));
                     }
                     Event::KeyframeRequest(k) => keyframes += (k.mid == video_mid) as u32,
-                    Event::MediaEgressStats(s) => reported |= s.mid == video_mid && s.remote.is_some() && s.rtt.is_some(),
+                    Event::MediaEgressStats(s) if s.mid == video_mid => {
+                        reported |= s.remote.is_some();
+                        rtts += s.rtt.is_some() as u32;
+                    }
                     Event::Closed => closed = true,
                     _ => {}
                 },
@@ -354,5 +357,5 @@ fn main() {
     audios.print("audio");
     messages.print("ordered");
     looses.print("loose");
-    println!("connected {connected} reported {reported} keyframes {keyframes} changed {changed} closed {closed} step {step} took {took}");
+    println!("connected {connected} reported {reported} keyframes {keyframes} changed {changed} closed {closed} step {step} rtts {rtts} took {took}");
 }

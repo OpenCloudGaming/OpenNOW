@@ -106,7 +106,7 @@ fn main() {
         if connected && sent < 200 {
             dtls.send_application_data(&vec![sent as u8; 1000]).unwrap();
             sent += 1;
-        } else if sent == 200 && !closing && started.elapsed() > Duration::from_secs(1) && echoes > 0 {
+        } else if sent == 200 && !closing && started.elapsed() > Duration::from_secs(1) && echoes >= if loss == 0 { 200 } else { 1 } {
             closing = true;
             in_link.loss = 0;
             out_link.loss = 0;

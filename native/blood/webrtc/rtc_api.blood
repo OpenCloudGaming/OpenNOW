@@ -70,7 +70,7 @@ pub fn RtcConfig.build(move c: RtcConfig, now: u64) -> Rtc needs { Native } fail
 /// Everything that takes OpenSSL's randomness. The DTLS state comes last, so that nothing after it fails.
 priv fn RtcConfig.secrets(mut c: RtcConfig) -> (u64, IceCreds, webrtc.sctp.RtcSctp, Dtls) needs { Native } fails { webrtc.crypto.DtlsError } {
     let raw: [u8; 8] = [0; 8]
-    random_bytes(mut raw)?
+    base.crypto.random(mut raw)
     let seed = c.rng_seed ?? std.bytes.load_u64_be(raw, 0)
     let given = std.mem.take(mut c.local_ice_credentials)
     let creds = match move given { .Some(x) => move x, .None => IceCreds.new()? }

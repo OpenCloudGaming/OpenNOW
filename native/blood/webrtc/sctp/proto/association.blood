@@ -42,7 +42,7 @@ pub struct Secrets { pub tag: u32, pub initial_tsn: u32, pub cookie: Vec<u8> }
 /// Draws them from OpenSSL. The tag and the TSN are never zero.
 pub fn Secrets.random() -> Secrets needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
     let raw: [u8; 40] = [0; 40]
-    webrtc.random_bytes(mut raw)?
+    base.crypto.random(mut raw)
     let bytes: [u8] = raw
     let tag = std.bytes.load_u32_be(bytes, 0)
     let tsn = std.bytes.load_u32_be(bytes, 4)

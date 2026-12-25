@@ -198,8 +198,7 @@ pub fn StunMessage.verify(m: StunMessage, password: [u8]) -> bool needs { webrtc
     if m.integrity.len() < HEADER_LEN { return false }
     let covered = m.integrity.to_vec()
     std.bytes.store_u16_be_slice(mut covered, 2, m.integrity_len)
-    let .Ok(computed) = try webrtc.hmac_sha1(password, covered) else { return false }
-    webrtc.secure_eq(computed, received)
+    base.crypto.constant_time_eq(base.crypto.hmac(.Sha1, password, covered), received)
 }
 
 priv fn pad(len: u64) -> u64 { (4 - len % 4) % 4 }
@@ -252,7 +251,7 @@ pub fn StunMessage.to_bytes(m: StunMessage, password: Option<[u8]>, mut out: [u8
     put_u16(mut out, mut at, FINGERPRINT_LEN.to_u16())?
     put_u32(mut out, mut at, 0)?
     if password is .Some(key) {
-        let mac = webrtc.hmac_sha1(key, out[..covered]) catch { _ => fail StunError.Io("HMAC failed") }
+        let mac = base.crypto.hmac(.Sha1, key, out[..covered])
         let value = covered + TLV_LEN
         put(mut out, mut value, mac)?
     }

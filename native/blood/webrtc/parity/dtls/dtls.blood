@@ -35,7 +35,7 @@ priv fn echo(socket: std.os.Fd, peer: std.sys.SocketAddr, active: bool) needs { 
         while dtls.poll_event() is .Some(e) {
             match e {
                 .PeerFingerprint(digest) => { say("remote ${webrtc.crypto.Fingerprint { hash_func: "sha-256", bytes: digest[..].to_vec() }}")? }
-                .KeyingMaterial { material, profile } => { say("keys ${webrtc.crypto.Fingerprint { hash_func: "$profile", bytes: webrtc.sha256(material)[..].to_vec() }}")? }
+                .KeyingMaterial { material, profile } => { say("keys ${webrtc.crypto.Fingerprint { hash_func: "$profile", bytes: base.crypto.sha256(material)[..].to_vec() }}")? }
                 .Connected => { say("connected")? }
                 .ApplicationData(data) => {
                     let _ = dtls.send(data)?

@@ -14,8 +14,9 @@ here = pathlib.Path(__file__).resolve().parent
 root = here.parents[2]
 out = here / "out"
 out.mkdir(exist_ok=True)
+exe = ".exe" if sys.platform == "win32" else ""
 subprocess.run(["cargo", "build", "--release", "--locked", "-q"], cwd=here, check=True)
-subprocess.run(["blood", "build", "webrtc.parity.main", "-o", str(out / "parity")], cwd=root, check=True)
+subprocess.run(["blood", "build", "webrtc.parity.main", "-o", str(out / f"parity{exe}")], cwd=root, check=True)
 
 
 def finish(process):
@@ -60,8 +61,8 @@ def compare(case):
     with tempfile.TemporaryDirectory() as shared:
         def run(kind, place, own, peer, drops):
             args = [mode, place, shared, str(own), str(peer)]
-            command = [out / "parity", "stack", *args] if kind == "blood" else [
-                here / "target/release/webrtc-stack-parity", *args, str(loss if drops else 0), str(seed)]
+            command = [out / f"parity{exe}", "stack", *args] if kind == "blood" else [
+                here / f"target/release/webrtc-stack-parity{exe}", *args, str(loss if drops else 0), str(seed)]
             return subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         a = run(first, "first", port, port + 1, True)
         b = run(second, "second", port + 1, port, first == "blood")

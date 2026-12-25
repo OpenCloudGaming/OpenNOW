@@ -179,6 +179,8 @@ priv struct Seen {
     loose: Option<webrtc.channel.ChannelId> = .None
     connected: bool = false
     reported: bool = false
+    /// Statistics that had a round-trip time. As in Rust, one too short to measure is left out.
+    rtts: u64 = 0
     keyframes: u64 = 0
     changed: bool = false
     closed: bool = false
@@ -216,7 +218,10 @@ priv fn Seen.take(mut s: Seen, e: webrtc.Event) {
             s.videos.add(n, good && p.header.timestamp == n.to_u32() * 900 && p.header.marker == (n % 3 == 0))
         }
         .KeyframeRequest(k) => { if k.mid == s.mids.video { s.keyframes += 1 } }
-        .MediaEgressStats(m) => { if m.mid == s.mids.video && m.remote.is_some() && m.rtt.is_some() { s.reported = true } }
+        .MediaEgressStats(m) => { if m.mid == s.mids.video {
+            if m.remote.is_some() { s.reported = true }
+            if m.rtt.is_some() { s.rtts += 1 }
+        } }
         .Closed => { s.closed = true }
         _ => {}
     }
@@ -254,7 +259,7 @@ priv fn exchange(mut rtc: webrtc.Rtc, s: Side, socket: std.os.Fd, mids: Mids) ne
     seen.audios.print("audio")?
     seen.messages.print("ordered")?
     seen.looses.print("loose")?
-    say("connected ${seen.connected} reported ${seen.reported} keyframes ${seen.keyframes} changed ${seen.changed} closed ${seen.closed} step $step took ${seen.took}")?
+    say("connected ${seen.connected} reported ${seen.reported} keyframes ${seen.keyframes} changed ${seen.changed} closed ${seen.closed} step $step rtts ${seen.rtts} took ${seen.took}")?
 }
 
 /// Sends and receives until both ends are done, changes one direction, and closes.

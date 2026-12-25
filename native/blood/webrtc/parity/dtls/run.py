@@ -9,8 +9,9 @@ here = pathlib.Path(__file__).resolve().parent
 root = here.parents[2]
 out = here / "out"
 out.mkdir(exist_ok=True)
+exe = ".exe" if sys.platform == "win32" else ""
 subprocess.run(["cargo", "build", "--release", "-q"], cwd=here, check=True)
-subprocess.run(["blood", "build", "webrtc.parity.main", "-o", str(out / "parity")], cwd=root, check=True)
+subprocess.run(["blood", "build", "webrtc.parity.main", "-o", str(out / f"parity{exe}")], cwd=root, check=True)
 
 
 
@@ -18,9 +19,9 @@ def compare(case):
     port, blood_role, loss, seed = case
     rust_role = "server" if blood_role == "client" else "client"
     rust = subprocess.Popen(
-        [here / "target/release/webrtc-dtls-parity", rust_role, str(port), str(port + 1), str(loss), str(seed)],
+        [here / f"target/release/webrtc-dtls-parity{exe}", rust_role, str(port), str(port + 1), str(loss), str(seed)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    blood = subprocess.Popen([out / "parity", "dtls", blood_role, str(port + 1), str(port)],
+    blood = subprocess.Popen([out / f"parity{exe}", "dtls", blood_role, str(port + 1), str(port)],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     rust_text = rust.communicate(timeout=90)[0]
     try:

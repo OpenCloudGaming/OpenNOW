@@ -24,9 +24,9 @@ priv fn SrtpProfile.salt_len(p: SrtpProfile) -> u64 { if p is .Aes128CmSha1_80 {
 pub fn SrtpProfile.keying_material_len(p: SrtpProfile) -> u64 { (p.key_len() + p.salt_len()) * 2 }
 
 /// The most that protecting adds to an RTP packet, for any profile.
-pub const SRTP_OVERHEAD: u64 = webrtc.GCM_TAG
+pub const SRTP_OVERHEAD: u64 = base.crypto.GCM_TAG
 /// The most that protecting adds to an RTCP datagram, for any profile.
-pub const SRTCP_OVERHEAD: u64 = webrtc.GCM_TAG + SRTCP_INDEX_LEN
+pub const SRTCP_OVERHEAD: u64 = base.crypto.GCM_TAG + SRTCP_INDEX_LEN
 
 priv const SRTCP_INDEX_LEN: u64 = 4
 priv const HMAC_TAG_LEN: u64 = 10
@@ -39,10 +39,11 @@ priv const SCRATCH_CAPACITY: u64 = 2000
 pub linear struct SrtpKeys {
     /// Only the first 12 bytes count with GCM.
     salt: [u8; 14]
-    /// Unused with GCM.
-    auth: webrtc.HmacSha1
-    enc: webrtc.Cipher
-    dec: webrtc.Cipher
+    /// AES-CM uses `ctr` and `auth`, and GCM `gcm`. All three are set up, for want of a linear enum whose
+    /// contents can be changed.
+    ctr: base.crypto.AesCtr
+    auth: base.crypto.Hmac
+    gcm: base.crypto.AesGcm
 }
 
 pub fn SrtpKeys.new(profile: SrtpProfile, master: [u8], master_salt: [u8], first_label: u8) -> SrtpKeys
@@ -59,19 +60,35 @@ pub fn SrtpKeys.new(profile: SrtpProfile, master: [u8], master_salt: [u8], first
 
 pub fn SrtpKeys.from_session(profile: SrtpProfile, key: [u8], salt: [u8; 14], auth: [u8; 20]) -> SrtpKeys
     needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
-    let kind: webrtc.CipherKind = match profile { .Aes128CmSha1_80 => .Aes128Ctr, .AeadAes128Gcm => .Aes128Gcm, .AeadAes256Gcm => .Aes256Gcm }
-    let enc = webrtc.Cipher.new(kind.clone(), key, true)?
-    errdefer enc.free()
-    let dec = webrtc.Cipher.new(kind, key, false)?
-    errdefer dec.free()
-    SrtpKeys { salt, auth: webrtc.HmacSha1.new(auth)?, enc, dec }
+    if key.len() != profile.key_len() { fail .Crypto("SRTP key has the wrong length") }
+    try {
+        let ctr = base.crypto.AesCtr.new(key)?
+        errdefer ctr.release()
+        SrtpKeys { salt, gcm: base.crypto.AesGcm.new(key)?, ctr, auth: base.crypto.Hmac.new(.Sha1, auth) }
+    } catch { base.crypto.InvalidKey {} => fail .Crypto("SRTP key has the wrong length") }
 }
 
 pub fn SrtpKeys.free(move k: SrtpKeys) needs { webrtc.Native } {
-    let SrtpKeys { salt: _, auth, enc, dec } = move k
-    auth.free()
-    enc.free()
-    dec.free()
+    let SrtpKeys { salt: _, ctr, auth, gcm } = move k
+    ctr.release()
+    auth.release()
+    gcm.release()
+}
+
+/// The tag of `a` followed by `b`, of which SRTP sends the first 10 bytes.
+priv fn SrtpKeys.tag(mut k: SrtpKeys, a: [u8], b: [u8]) -> [u8; 20] needs { webrtc.Native } {
+    let tag: [u8; 20] = [0; 20]
+    k.auth.update(a)
+    if !b.is_empty() { k.auth.update(b) }
+    k.auth.finish_into(mut tag)
+    tag
+}
+
+/// Encrypts `plain` into `out`, which has room for the tag behind it.
+priv fn SrtpKeys.seal(mut k: SrtpKeys, iv: [u8; 12], aad: [u8], plain: [u8], mut out: [u8]) needs { webrtc.Native } {
+    let tag: [u8; 16] = [0; 16]
+    k.gcm.seal_into(iv, aad, plain, mut out[..plain.len()], mut tag)
+    for i in 0..16 { out[plain.len() + i] = tag[i] }
 }
 
 /// RFC 3711 key derivation with a zero derivation rate.
@@ -79,10 +96,12 @@ priv fn derive_key(master: [u8], salt: [u8], label: u8, mut out: [u8]) needs { w
     let input: [u8; 16] = [0; 16]
     for i in 0..salt.len() { input[i] = salt[i] }
     input[7] ^= label
+    let aes = base.crypto.AesBlock.new(master) catch { base.crypto.InvalidKey {} => fail .Crypto("SRTP key has the wrong length") }
+    defer aes.release()
     let done: u64 = 0
     while done < out.len() {
         input[15] = (done / 16).to_u8()
-        let block = webrtc.aes_ecb_block(master, input)?
+        let block = aes.encrypt(input)
         for i in 0..std.num.min(out.len() - done, 16) { out[done + i] = block[i] }
         done += 16
     }
@@ -159,15 +178,15 @@ pub fn SrtpContext.protect_rtp(mut c: SrtpContext, buf: [u8], header: RtpHeader,
         let out: Vec<u8> = Vec.with_capacity(n + HMAC_TAG_LEN)
         out.push_bytes(buf[..hlen])
         out.resize_u8(n + HMAC_TAG_LEN, 0)
-        c.rtp.enc.ctr(cm_iv(c.rtp.salt, header.ssrc.value, index), buf[hlen..], mut out[hlen..])?
-        let tag = c.rtp.auth.tag(out[..n], roc_bytes(roc))?
+        c.rtp.ctr.apply(cm_iv(c.rtp.salt, header.ssrc.value, index), buf[hlen..], mut out[hlen..n])
+        let tag = c.rtp.tag(out[..n], roc_bytes(roc))
         for i in 0..HMAC_TAG_LEN { out[n + i] = tag[i] }
         return out
     }
-    let out: Vec<u8> = Vec.with_capacity(n + webrtc.GCM_TAG)
+    let out: Vec<u8> = Vec.with_capacity(n + base.crypto.GCM_TAG)
     out.push_bytes(buf[..hlen])
-    out.resize_u8(n + webrtc.GCM_TAG, 0)
-    c.rtp.enc.seal(gcm_rtp_iv(c.rtp.salt, header.ssrc.value, roc, header.sequence_number), buf[..hlen], buf[hlen..], mut out[hlen..])?
+    out.resize_u8(n + base.crypto.GCM_TAG, 0)
+    c.rtp.seal(gcm_rtp_iv(c.rtp.salt, header.ssrc.value, roc, header.sequence_number), buf[..hlen], buf[hlen..], mut out[hlen..])
     out
 }
 
@@ -176,20 +195,20 @@ pub fn SrtpContext.protect_rtp(mut c: SrtpContext, buf: [u8], header: RtpHeader,
 pub fn SrtpContext.unprotect_rtp(mut c: SrtpContext, buf: [u8], header: RtpHeader, index: u64) -> bool needs { webrtc.Native } {
     c.plain_len = 0
     let hlen = header.header_len
-    let tag_len: u64 = if c.profile is .Aes128CmSha1_80 { HMAC_TAG_LEN } else { webrtc.GCM_TAG }
+    let tag_len: u64 = if c.profile is .Aes128CmSha1_80 { HMAC_TAG_LEN } else { base.crypto.GCM_TAG }
     // Rust subtracts these without looking and panics on a packet that is all header.
     if buf.len() < hlen + tag_len { return false }
     let end = buf.len() - tag_len
     let roc = (index >> 16).to_u32()
     if c.profile is .Aes128CmSha1_80 {
-        let .Some(tag) = (try c.rtp.auth.tag(buf[..end], roc_bytes(roc))).ok() else { return false }
-        if !webrtc.secure_eq(tag[..HMAC_TAG_LEN], buf[end..]) { return false }
+        let tag = c.rtp.tag(buf[..end], roc_bytes(roc))
+        if !base.crypto.constant_time_eq(tag[..HMAC_TAG_LEN], buf[end..]) { return false }
         c.scratch.resize_u8(end - hlen, 0)
-        if (try c.rtp.dec.ctr(cm_iv(c.rtp.salt, header.ssrc.value, index), buf[hlen..end], mut c.scratch)).is_err() { return false }
+        c.rtp.ctr.apply(cm_iv(c.rtp.salt, header.ssrc.value, index), buf[hlen..end], mut c.scratch)
     } else {
         c.scratch.resize_u8(end - hlen, 0)
         let iv = gcm_rtp_iv(c.rtp.salt, header.ssrc.value, roc, header.sequence_number)
-        if (try c.rtp.dec.open(iv, buf[..hlen], b"", buf[hlen..], mut c.scratch)).is_err() { return false }
+        if (try c.rtp.gcm.open_into(iv, buf[..hlen], buf[hlen..end], buf[end..], mut c.scratch)).is_err() { return false }
     }
     c.plain_len = end - hlen
     true
@@ -210,9 +229,9 @@ pub fn SrtpContext.protect_rtcp(mut c: SrtpContext, buf: [u8]) -> Vec<u8> needs 
         let out: Vec<u8> = Vec.with_capacity(n + SRTCP_INDEX_LEN + HMAC_TAG_LEN)
         out.push_bytes(buf[..SRTCP_CLEAR_LEN])
         out.resize_u8(n + SRTCP_INDEX_LEN + HMAC_TAG_LEN, 0)
-        c.rtcp.enc.ctr(cm_iv(c.rtcp.salt, ssrc, index.to_u64()), buf[SRTCP_CLEAR_LEN..], mut out[SRTCP_CLEAR_LEN..])?
+        c.rtcp.ctr.apply(cm_iv(c.rtcp.salt, ssrc, index.to_u64()), buf[SRTCP_CLEAR_LEN..], mut out[SRTCP_CLEAR_LEN..n])
         put_u32(mut out, n, flagged)
-        let tag = c.rtcp.auth.tag(out[..n + SRTCP_INDEX_LEN], b"")?
+        let tag = c.rtcp.tag(out[..n + SRTCP_INDEX_LEN], b"")
         for i in 0..HMAC_TAG_LEN { out[n + SRTCP_INDEX_LEN + i] = tag[i] }
         return out
     }
@@ -220,8 +239,8 @@ pub fn SrtpContext.protect_rtcp(mut c: SrtpContext, buf: [u8]) -> Vec<u8> needs 
     let out: Vec<u8> = Vec.with_capacity(n + SRTCP_OVERHEAD)
     out.push_bytes(buf[..SRTCP_CLEAR_LEN])
     out.resize_u8(n + SRTCP_OVERHEAD, 0)
-    c.rtcp.enc.seal(gcm_rtcp_iv(c.rtcp.salt, ssrc, index), aad, buf[SRTCP_CLEAR_LEN..], mut out[SRTCP_CLEAR_LEN..])?
-    put_u32(mut out, n + webrtc.GCM_TAG, flagged)
+    c.rtcp.seal(gcm_rtcp_iv(c.rtcp.salt, ssrc, index), aad, buf[SRTCP_CLEAR_LEN..], mut out[SRTCP_CLEAR_LEN..])
+    put_u32(mut out, n + base.crypto.GCM_TAG, flagged)
     out
 }
 
@@ -235,15 +254,15 @@ priv fn srtcp_aad(buf: [u8], flagged: u32) -> [u8; 12] {
 /// Checks and opens an SRTCP datagram. `.None` means drop it.
 pub fn SrtpContext.unprotect_rtcp(mut c: SrtpContext, buf: [u8]) -> Option<Vec<u8>> needs { webrtc.Native } {
     let cm = c.profile is .Aes128CmSha1_80
-    let trailer = SRTCP_INDEX_LEN + if cm { HMAC_TAG_LEN } else { webrtc.GCM_TAG }
+    let trailer = SRTCP_INDEX_LEN + if cm { HMAC_TAG_LEN } else { base.crypto.GCM_TAG }
     // Rust panics on a packet that has the trailer but not the 8 clear bytes.
     if buf.len() < SRTCP_CLEAR_LEN + trailer { return .None }
     let n = buf.len() - trailer
     let ssrc = get_u32(buf, 4)
     if cm {
         let flagged = get_u32(buf, n)
-        let .Some(tag) = (try c.rtcp.auth.tag(buf[..n + SRTCP_INDEX_LEN], b"")).ok() else { return .None }
-        if !webrtc.secure_eq(tag[..HMAC_TAG_LEN], buf[n + SRTCP_INDEX_LEN..]) { return .None }
+        let tag = c.rtcp.tag(buf[..n + SRTCP_INDEX_LEN], b"")
+        if !base.crypto.constant_time_eq(tag[..HMAC_TAG_LEN], buf[n + SRTCP_INDEX_LEN..]) { return .None }
         let out: Vec<u8> = Vec.with_capacity(n)
         if flagged >> 31 == 0 {
             out.push_bytes(buf[..n])
@@ -252,21 +271,23 @@ pub fn SrtpContext.unprotect_rtcp(mut c: SrtpContext, buf: [u8]) -> Option<Vec<u
         out.push_bytes(buf[..SRTCP_CLEAR_LEN])
         out.resize_u8(n, 0)
         let iv = cm_iv(c.rtcp.salt, ssrc, (flagged & 0x7FFF_FFFF).to_u64())
-        if (try c.rtcp.dec.ctr(iv, buf[SRTCP_CLEAR_LEN..n], mut out[SRTCP_CLEAR_LEN..])).is_err() { return .None }
+        c.rtcp.ctr.apply(iv, buf[SRTCP_CLEAR_LEN..n], mut out[SRTCP_CLEAR_LEN..])
         return .Some(out)
     }
-    let index_at = n + webrtc.GCM_TAG
+    let index_at = n + base.crypto.GCM_TAG
     let flagged = get_u32(buf, index_at)
     let iv = gcm_rtcp_iv(c.rtcp.salt, ssrc, flagged & 0x7FFF_FFFF)
     let out: Vec<u8> = Vec.with_capacity(n)
     if flagged >> 31 == 0 {
         // Sent in the clear, and everything before the tag is only authenticated.
-        if (try c.rtcp.dec.open(iv, buf[..n], buf[index_at..], buf[n..index_at], mut out)).is_err() { return .None }
+        let aad = buf[..n].to_vec()
+        aad.push_bytes(buf[index_at..])
+        if (try c.rtcp.gcm.open_into(iv, aad, b"", buf[n..index_at], mut out)).is_err() { return .None }
         out.push_bytes(buf[..n])
         return .Some(out)
     }
     out.push_bytes(buf[..SRTCP_CLEAR_LEN])
     out.resize_u8(n, 0)
-    if (try c.rtcp.dec.open(iv, srtcp_aad(buf, flagged), b"", buf[SRTCP_CLEAR_LEN..index_at], mut out[SRTCP_CLEAR_LEN..])).is_err() { return .None }
+    if (try c.rtcp.gcm.open_into(iv, srtcp_aad(buf, flagged), buf[SRTCP_CLEAR_LEN..n], buf[n..index_at], mut out[SRTCP_CLEAR_LEN..])).is_err() { return .None }
     .Some(out)
 }
