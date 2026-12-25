@@ -8,10 +8,24 @@ Package {
             "SHA256"
             "HMAC"
             "EVP_*"
+            "opennow_dtls_*"
         ]
-        linux: Link { libs: ["ssl", "crypto"] }
-        macos: Link { libs: ["ssl", "crypto"] }
-        windows: Link { libs: ["libssl", "libcrypto"] }
+        linux: Link {
+            c_sources: ["crypto/dtls_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["ssl", "crypto"]
+        }
+        macos: Link {
+            c_sources: ["crypto/dtls_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["ssl", "crypto"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+        windows: Link {
+            c_sources: ["crypto/dtls_shim.c"]
+            c_flags: ["-std=c11", "-O2"]
+            libs: ["libssl", "libcrypto"]
+        }
     }
     deps: [
         Dep { name: "base", allow_ffi: true }

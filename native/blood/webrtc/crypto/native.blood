@@ -22,6 +22,23 @@ pub shareable extern service Native {
     priv fn cipher_update(ctx: std.ffi.MutPtr<u8>, @ptr mut out: [u8], mut out_len: i32, @ptr input: [u8], len: i32) -> i32 = "EVP_CipherUpdate"
     priv fn cipher_aad(ctx: std.ffi.MutPtr<u8>, out: Option<std.ffi.MutPtr<u8>>, mut out_len: i32, @ptr input: [u8], len: i32) -> i32 = "EVP_CipherUpdate"
     priv fn cipher_final(ctx: std.ffi.MutPtr<u8>, @ptr mut out: [u8], mut out_len: i32) -> i32 = "EVP_CipherFinal_ex"
+
+    priv fn dtls_new(mtu: u32, @ptr mut fingerprint: [u8]) -> Option<std.ffi.MutPtr<u8>> = "opennow_dtls_new"
+    priv fn dtls_free(d: std.ffi.MutPtr<u8>) = "opennow_dtls_free"
+    priv fn dtls_start(d: std.ffi.MutPtr<u8>, active: i32, profiles: std.ffi.CStr) -> i32 = "opennow_dtls_start"
+    priv fn dtls_handshake(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_handshake"
+    priv fn dtls_has_extended_master_secret(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_has_extended_master_secret"
+    priv fn dtls_input(d: std.ffi.MutPtr<u8>, @ptr data: [u8], len: i32) -> i32 = "opennow_dtls_input"
+    priv fn dtls_read(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8], cap: i32) -> i32 = "opennow_dtls_read"
+    priv fn dtls_write(d: std.ffi.MutPtr<u8>, @ptr data: [u8], len: i32) -> i32 = "opennow_dtls_write"
+    priv fn dtls_output(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8], cap: i32) -> i32 = "opennow_dtls_output"
+    priv fn dtls_timeout(d: std.ffi.MutPtr<u8>) -> i64 = "opennow_dtls_timeout"
+    priv fn dtls_handle_timeout(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_handle_timeout"
+    priv fn dtls_srtp_profile(d: std.ffi.MutPtr<u8>) -> u32 = "opennow_dtls_srtp_profile"
+    priv fn dtls_export_srtp(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8], len: i32) -> i32 = "opennow_dtls_export_srtp"
+    priv fn dtls_peer_fingerprint(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8]) -> i32 = "opennow_dtls_peer_fingerprint"
+    priv fn dtls_shutdown(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_shutdown"
+    priv fn dtls_error(@ptr mut out: [u8], cap: i32) -> i32 = "opennow_dtls_error"
 }
 
 /// Fills `out` from OpenSSL's random generator.
