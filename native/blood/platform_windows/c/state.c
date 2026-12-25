@@ -4,9 +4,9 @@
 #include <string.h>
 #include <windows.h>
 
-enum { SLOTS = 3 };
+enum { SLOTS = 4 };
 
-static SRWLOCK locks[SLOTS] = {SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT};
+static SRWLOCK locks[SLOTS] = {SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT, SRWLOCK_INIT};
 static uint8_t *values[SLOTS];
 static uint64_t lengths[SLOTS];
 static volatile LONG workers;

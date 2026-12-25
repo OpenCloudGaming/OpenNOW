@@ -11,6 +11,8 @@ pub shareable extern service Kernel {
     ) -> u32 = "FormatMessageW";
     fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
     fn current_thread() -> u64 = "GetCurrentThread";
+    fn yield_thread() -> i32 = "SwitchToThread";
+    fn current_thread_id() -> u32 = "GetCurrentThreadId";
     fn set_thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
     fn time_begin_period(milliseconds: u32) -> u32 = "timeBeginPeriod";
     fn time_end_period(milliseconds: u32) -> u32 = "timeEndPeriod";

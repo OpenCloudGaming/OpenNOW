@@ -177,7 +177,7 @@ fn output_color_format(media_type: win.Com<win.IMFMediaType>, fallback: VideoFor
     if range is .Some(raw) { descriptors.range = range_descriptor(raw) }
     if siting is .Some(raw) { descriptors.chroma_siting = siting_descriptor(raw) }
     for (bit, text) in descriptors.unsupported(fallback) {
-        if win.State.report_once(bit) != 0 { protocol.log.LogSink.stderr("$text\n") }
+        if win.State.report_once(bit) != 0 { protocol.log.LogSink.stderr(text) }
     }
     let format = descriptors.resolve(fallback)
     format.validate_color() catch {

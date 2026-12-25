@@ -16,6 +16,8 @@ pub shareable extern service State {
 pub const ADAPTER_SLOT: u32 = 0
 /// The first of two slots: D3D11 devices, then D3D11-on-12 devices.
 pub const FORMAT_SLOT: u32 = 1
+/// Decoder threads that were told to stop and have not been joined yet.
+pub const THREAD_SLOT: u32 = 3
 
 /// What the slot holds, or empty text. The caller holds the slot's lock.
 pub fn load_state(slot: u32) -> str needs { State } {

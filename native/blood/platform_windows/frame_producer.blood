@@ -1,0 +1,164 @@
+/// Decoded video for Qt's scene graph: no window, swap chain or present call of its own.
+namespace platform_windows
+
+/// Accepts compressed video from the transport thread.
+pub linear struct D3d11FrameSubmitter {
+    priv encoded: BoundedQueue<EncodedVideoFrame>
+    priv events: BoundedQueue<BackendEvent>
+}
+
+pub fn D3d11FrameSubmitter.submit_video(s: D3d11FrameSubmitter, move frame: EncodedVideoFrame) -> PushOutcome
+    fails { BackendError } {
+    frame.validate()?
+    let key_frame = frame.key_frame
+    let pushed = s.encoded.push_or_clear_on_overflow(move frame, key_frame, { queued => queued.key_frame })
+    let .Some(outcome) = pushed else { fail .WorkerDisconnected }
+    // The caller handles DroppedOldest at once. A KeyFrameRequired event could arrive after the
+    // recovery keyframe and make it drop that healthy chain.
+    if outcome == .DroppedOldest { let _ = s.events.push(.QueueOverflow { subsystem: .VideoDecode }) }
+    outcome
+}
+
+pub fn D3d11FrameSubmitter.holds_keyframe(s: D3d11FrameSubmitter) -> bool { s.encoded.any({ queued => queued.key_frame }) }
+
+pub fn D3d11FrameSubmitter.release(move s: D3d11FrameSubmitter) {
+    let D3d11FrameSubmitter { encoded, events } = move s
+    BoundedQueue.release(move encoded)
+    BoundedQueue.release(move events)
+}
+
+linear struct Pipeline {
+    owner_thread: u32
+    resources: AdoptedResources
+    link: DecodeLink
+    worker: std.sys.Thread<()>
+    runtime: MediaRuntime
+    presented_generation: u64 = 0
+    sequence: u64 = 0
+}
+
+fn Pipeline.release(move p: Pipeline) needs { Host } {
+    let Pipeline { resources, link, worker, runtime, .. } = move p
+    link.stop()
+    link.discard_decoded()
+    retire_thread(move worker)
+    AdoptedResources.release(move resources)
+    DecodeLink.release(move link)
+    MediaRuntime.stop(move runtime)
+}
+
+fn Pipeline.ensure_render_thread(p: Pipeline) needs { Host } fails { BackendError } {
+    if win.Kernel.current_thread_id() != p.owner_thread {
+        fail .InvalidConfig { message: "embedded D3D11 frame production must stay on Qt's render thread" }
+    }
+}
+
+fn release_pipeline(move state: std.sync.Shared<std.sync.Mutex<Pipeline>>) needs { Host } {
+    std.sync.Shared.release_mutex_with(move state) { move last => Pipeline.release(move last) }
+}
+
+/// Decodes on Qt's D3D11 device. Everything but `try_event` stays on the render thread that made it.
+pub linear struct D3d11FrameProducer { priv state: std.sync.Shared<std.sync.Mutex<Pipeline>> }
+
+/// `adopted` must hold live addresses. `frame_ready` gets a message after each decoded frame, and when
+/// the decoder fails to start. A full channel is fine: one waiting message is enough.
+pub fn D3d11FrameProducer.new(
+    adopted: AdoptedD3d11Context, format: VideoFormat, decoder_mode: WindowsDecoderMode,
+    move frame_ready: std.sync.Sink<()>,
+) -> (D3d11FrameProducer, D3d11FrameSubmitter) needs { Host } fails { BackendError } {
+    errdefer std.sync.Sink.release(move frame_ready)
+    format.validate()?
+    reap_threads()
+    acquire_decoder_worker()?
+    errdefer win.State.release_worker()
+    let runtime = MediaRuntime.start()?
+    errdefer MediaRuntime.stop(move runtime)
+    let resources = AdoptedResources.new(runtime.media(), adopted, format) catch {
+        win.WinError { message } => fail .Startup { message }
+    }
+    errdefer AdoptedResources.release(move resources)
+    let adapter_luid = resources.adapter_luid() catch { win.WinError { message } => fail .Startup { message } }
+    let worker_runtime = MediaRuntime.start()?
+    let link = DecodeLink.new()
+    errdefer DecodeLink.release(move link)
+    let worker = DecodeWorker.start(DecodeWorker {
+        link: link.share(), runtime: move worker_runtime, manager: resources.manager.share(), adapter_luid, format
+        mode: decoder_mode, frame_ready: frame_ready.share()
+    })?
+    std.sync.Sink.release(move frame_ready)
+    let submitter = D3d11FrameSubmitter { encoded: link.encoded.share(), events: link.events.share() }
+    let state = std.sync.Shared.new_mutex(Pipeline {
+        owner_thread: win.Kernel.current_thread_id(), resources, link, worker, runtime
+    })
+    (D3d11FrameProducer { state }, submitter)
+}
+
+/// The newest decoded frame, or None. Older ones are dropped.
+pub fn D3d11FrameProducer.acquire_latest(p: D3d11FrameProducer) -> Option<D3d11Frame> needs { Host } fails { BackendError } {
+    let (newest, stale, sequence) = p.state.with_mutex { mut state => state.take_latest()? }
+    DecodedFrames.release(move stale)
+    let .Some(frame) = move newest else { return .None }
+    .Some(D3d11Frame { frame, state: p.state.share(), sequence })
+}
+
+fn Pipeline.take_latest(mut p: Pipeline) -> (Option<DecodedVideoFrame>, DecodedFrames, u64)
+    needs { Host } fails { BackendError } {
+    p.ensure_render_thread()?
+    if !p.link.poll_startup(p.worker.is_finished())? { return (.None, DecodedFrames.new(), 0) }
+    let frames = p.link.take_decoded()
+    let .Some(newest) = frames.pop_newest() else { return (.None, move frames, 0) }
+    if frames.len() != 0 { let _ = p.link.events.push(.QueueOverflow { subsystem: .VideoPresentation }) }
+    if newest.decoder_generation != p.presented_generation {
+        p.resources.reset_decoder_views()
+        p.presented_generation = newest.decoder_generation
+    }
+    p.sequence += 1
+    (.Some(move newest), move frames, p.sequence)
+}
+
+pub fn D3d11FrameProducer.try_event(p: D3d11FrameProducer) -> Option<BackendEvent> {
+    p.state.with_mutex { mut state => state.link.events.try_pop() }
+}
+
+/// Stops decoding without waiting for the driver. Frames still held stay valid until they are released.
+pub fn D3d11FrameProducer.release(move p: D3d11FrameProducer) needs { Host } {
+    let D3d11FrameProducer { state } = move p
+    release_pipeline(move state)
+}
+
+/// A decoded surface, held out of the decoder's pool until it is released.
+pub linear struct D3d11Frame {
+    priv frame: DecodedVideoFrame
+    priv state: std.sync.Shared<std.sync.Mutex<Pipeline>>
+    priv sequence: u64
+}
+
+pub fn D3d11Frame.format(f: D3d11Frame) -> VideoFormat { f.frame.format }
+pub fn D3d11Frame.width(f: D3d11Frame) -> u32 { f.frame.aperture.width }
+pub fn D3d11Frame.height(f: D3d11Frame) -> u32 { f.frame.aperture.height }
+pub fn D3d11Frame.sequence(f: D3d11Frame) -> u64 { f.sequence }
+pub fn D3d11Frame.presentation_time_ns(f: D3d11Frame) -> u64 { f.frame.presentation_time_ns() }
+
+/// Converts this surface to RGB in the texture for `frame_slot`, on the render thread. `adopted` must be
+/// the device and context the producer was made with.
+pub fn D3d11Frame.record(f: D3d11Frame, adopted: AdoptedD3d11Context, frame_slot: u32) -> D3d11RecordedFrame
+    needs { Host } fails { BackendError } {
+    f.state.with_mutex { mut state => state.record_frame(f.frame, adopted, frame_slot)? }
+}
+
+fn Pipeline.record_frame(mut p: Pipeline, frame: DecodedVideoFrame, adopted: AdoptedD3d11Context, frame_slot: u32)
+    -> D3d11RecordedFrame needs { Host } fails { BackendError } {
+    p.ensure_render_thread()?
+    p.resources.validate_adopted_context(adopted) catch {
+        win.WinError { message } => fail .DeviceLost { subsystem: .VideoPresentation, message }
+    }
+    p.resources.record(frame_slot, frame) catch {
+        win.WinError { message } => fail .DeviceLost { subsystem: .VideoPresentation, message }
+    }
+}
+
+pub fn D3d11Frame.release(move f: D3d11Frame) needs { Host } {
+    let D3d11Frame { frame, state, .. } = move f
+    DecodedVideoFrame.release(move frame)
+    release_pipeline(move state)
+}

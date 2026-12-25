@@ -1,0 +1,141 @@
+namespace platform_windows
+
+fn encoded_frame(sequence: i64, key_frame: bool) -> EncodedVideoFrame {
+    EncodedVideoFrame {
+        codec: .H264, data: [0, 0, 0, 1, if key_frame { 0x65 } else { 0x41 }]
+        timestamp_100ns: sequence * 166_667, duration_100ns: 166_667, key_frame, reset_decoder: key_frame
+    }
+}
+
+fn test_submitter(encoded: BoundedQueue<EncodedVideoFrame>, events: BoundedQueue<BackendEvent>) -> D3d11FrameSubmitter {
+    D3d11FrameSubmitter { encoded: encoded.share(), events: events.share() }
+}
+
+test "a full decode queue keeps an incoming recovery keyframe" {
+    let encoded = BoundedQueue.new<EncodedVideoFrame>(2)
+    defer BoundedQueue.release(move encoded)
+    let events = BoundedQueue.new<BackendEvent>(8)
+    defer BoundedQueue.release(move events)
+    let submitter = test_submitter(encoded, events)
+    defer D3d11FrameSubmitter.release(move submitter)
+    assert submitter.submit_video(encoded_frame(0, false))? == .Queued
+    assert submitter.submit_video(encoded_frame(1, false))? == .Queued
+    assert !submitter.holds_keyframe()
+    assert submitter.submit_video(encoded_frame(2, true))? == .DroppedOldest
+    assert submitter.holds_keyframe()
+    assert encoded.len() == 1
+    assert events.try_pop() == .Some(.QueueOverflow { subsystem: .VideoDecode })
+    assert events.try_pop() is .None
+}
+
+test "a full decode queue reports loss at once and asks for no second keyframe" {
+    let encoded = BoundedQueue.new<EncodedVideoFrame>(2)
+    defer BoundedQueue.release(move encoded)
+    let events = BoundedQueue.new<BackendEvent>(8)
+    defer BoundedQueue.release(move events)
+    let submitter = test_submitter(encoded, events)
+    defer D3d11FrameSubmitter.release(move submitter)
+    for i in 0i64..2 { assert submitter.submit_video(encoded_frame(i, false))? == .Queued }
+    assert submitter.submit_video(encoded_frame(2, false))? == .DroppedOldest
+    assert encoded.len() == 0
+    assert events.try_pop() == .Some(.QueueOverflow { subsystem: .VideoDecode })
+    assert events.try_pop() is .None
+    encoded.close()
+    assert (try submitter.submit_video(encoded_frame(3, true))) == .Err(BackendError.WorkerDisconnected)
+}
+
+test "a decoder reset keeps the keyframe and its queued descendants in order" {
+    let encoded = BoundedQueue.new<EncodedVideoFrame>(2)
+    defer BoundedQueue.release(move encoded)
+    let pending: Option<EncodedVideoFrame> = .Some(encoded_frame(10, true))
+    let _ = encoded.push(encoded_frame(11, false))
+    let _ = encoded.push(encoded_frame(12, false))
+    for sequence in 10i64..13 {
+        let frame = next_encoded_frame(mut pending, encoded).get()?
+        assert frame.timestamp_100ns == sequence * 166_667
+        assert frame.key_frame == (sequence == 10)
+    }
+    assert next_encoded_frame(mut pending, encoded) is .None
+}
+
+test "decoder startup does not block and reports a failure once" {
+    let pending = Startup.Pending
+    assert take_startup(mut pending, false) == .Pending
+    assert take_startup(mut pending, true) == .Pending
+    assert take_startup(mut pending, true) == .Ready
+    let failed = Startup.Failed { message: "driver refused codec" }
+    assert take_startup(mut failed, false) == .Failed { message: "driver refused codec" }
+    assert take_startup(mut failed, false) == .Ready
+}
+
+test "a decoder subresource keeps its array slice" {
+    assert decoder_array_slice(0, 1, 8)? == 0
+    assert decoder_array_slice(5, 1, 8)? == 5
+    assert decoder_array_slice(7, 1, 8)? == 7
+    assert decoder_array_slice(6, 3, 4)? == 2
+    assert (try decoder_array_slice(12, 3, 4)) is .Err(_)
+}
+
+test "decoder surfaces convert to render targets Qt can sample" {
+    let desc = frame_slot_description(1920, 1080, win.DXGI_FORMAT_R8G8B8A8_UNORM)
+    assert desc.width == 1920 && desc.height == 1080 && desc.format == win.DXGI_FORMAT_R8G8B8A8_UNORM
+    assert desc.bind_flags & win.D3D11_BIND_SHADER_RESOURCE != 0
+    assert desc.bind_flags & win.D3D11_BIND_RENDER_TARGET != 0
+    for pixel_format in PIXEL_FORMATS {
+        assert pixel_format_from_dxgi(decoder_surface_format(pixel_format)) == .Some(pixel_format)
+    }
+    assert pixel_format_from_dxgi(win.DXGI_FORMAT_R8G8B8A8_UNORM) is .None
+}
+
+fn sdr_ten_bit() -> VideoFormat {
+    VideoFormat { pixel_format: .P010, width: 1920, height: 1080, ..sdr_stream(.H265) }
+}
+
+test "4:4:4 conversion ignores chroma siting" {
+    for pixel_format in [VideoPixelFormat.Ayuv, VideoPixelFormat.Y410] {
+        for full_range in [false, true] {
+            let format = VideoFormat { pixel_format, chroma_format: .Cs444, full_range, ..sdr_ten_bit() }
+            assert input_color_space(format)? == input_color_space(VideoFormat { chroma_siting: .TopLeft, ..format })?
+        }
+    }
+    assert (try input_color_space(VideoFormat { chroma_siting: .TopLeft, ..sdr_ten_bit() })) is .Err(_)
+}
+
+test "HDR keeps its transfer function, range and ten bits" {
+    let pq = hdr_stream()
+    let hlg = VideoFormat { transfer_function: .Hlg, chroma_siting: .TopLeft, ..pq }
+    for format in [pq, hlg] {
+        assert output_dxgi_format(format) == win.DXGI_FORMAT_R10G10B10A2_UNORM
+        assert output_color_space(format.transfer_function) == win.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    }
+    assert input_color_space(pq)? == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+    assert input_color_space(VideoFormat { chroma_siting: .TopLeft, ..pq })?
+        == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020
+    assert (try input_color_space(VideoFormat { full_range: true, ..pq })) is .Err(_)
+    assert (try input_color_space(VideoFormat { chroma_siting: .Left, ..hlg })) is .Err(_)
+    assert input_color_space(hlg)? == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
+    assert input_color_space(VideoFormat { full_range: true, ..hlg })?
+        == win.DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+    assert (try input_color_space(VideoFormat { pixel_format: .Nv12, ..pq })) is .Err(_)
+}
+
+test "SDR conversion keeps decoder precision and expands only limited range" {
+    let cases: [(VideoPixelFormat, u32); 4] = [
+        (.Nv12, win.DXGI_FORMAT_R8G8B8A8_UNORM), (.Ayuv, win.DXGI_FORMAT_R8G8B8A8_UNORM)
+        (.P010, win.DXGI_FORMAT_R10G10B10A2_UNORM), (.Y410, win.DXGI_FORMAT_R10G10B10A2_UNORM)
+    ]
+    for (pixel_format, output) in cases {
+        let limited = VideoFormat { pixel_format, chroma_format: chroma_format(pixel_format), ..sdr_ten_bit() }
+        assert output_dxgi_format(limited) == output
+        assert output_color_space(.Sdr) == win.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        assert input_color_space(limited)? == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+        assert input_color_space(VideoFormat { full_range: true, ..limited })?
+            == win.DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+    }
+}
+
+test "vendor numbers print like the Rust log" {
+    assert hex4(0x10DE) == "10de"
+    assert hex4(0x2) == "0002"
+    assert hex4(0x12345) == "12345"
+}

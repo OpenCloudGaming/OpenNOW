@@ -17,6 +17,8 @@ Package {
             "FormatMessageW"
             "WaitForSingleObject"
             "GetCurrentThread"
+            "GetCurrentThreadId"
+            "SwitchToThread"
             "SetThreadPriority"
             "timeBeginPeriod"
             "timeEndPeriod"

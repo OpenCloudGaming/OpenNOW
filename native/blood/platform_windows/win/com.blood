@@ -30,8 +30,15 @@ pub shareable extern service Memory {
     fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
     fn copy_out_u16(@ptr mut to: [u16], from: u64, bytes: u64) -> u64 = "memcpy";
     fn copy_in(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy";
+    /// With 0 bytes, only the address of `to`.
+    fn address_f32(@ptr mut to: [f32], from: u64, bytes: u64) -> u64 = "memcpy";
     fn copy_in_f32(to: u64, @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
 }
+
+/// Blood frees a buffer after its last use and does not see raw addresses taken from it. Borrow it
+/// here once Windows is done with the address.
+@inline(never)
+pub fn keep_alive<T>(values: Vec<T>) {}
 
 /// The calls every COM reference needs.
 pub bundle Calls = { Memory, Methods, Unknown }

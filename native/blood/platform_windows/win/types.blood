@@ -45,7 +45,7 @@ pub struct ShaderResourceViewDesc {
     pub dimension: u32 = 0
     pub most_detailed_mip: u32 = 0
     pub mip_levels: u32 = 0
-    priv unused: [u32; 2] = [0, 0]
+    pub unused: [u32; 2] = [0, 0]
 }
 
 @derive(Copy) @repr(C)
@@ -76,7 +76,7 @@ pub struct Viewport {
 pub struct InputViewDesc { pub four_cc: u32 = 0, pub dimension: u32 = 0, pub mip_slice: u32 = 0, pub array_slice: u32 = 0 }
 
 @derive(Copy) @repr(C)
-pub struct OutputViewDesc { pub dimension: u32 = 0, pub mip_slice: u32 = 0, priv unused: [u32; 2] = [0, 0] }
+pub struct OutputViewDesc { pub dimension: u32 = 0, pub mip_slice: u32 = 0, pub unused: [u32; 2] = [0, 0] }
 
 @derive(Copy) @repr(C)
 pub struct VideoContentDesc {

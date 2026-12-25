@@ -12,6 +12,8 @@ linear struct DecodedVideoFrame {
     subresource: u32
     timestamp_100ns: i64
     duration_100ns: i64
+    /// Counts the decoders a stream has used. A new decoder may reuse the addresses of old textures.
+    decoder_generation: u64 = 0
     priv sample: win.Com<win.IMFSample>
 }
 
@@ -71,21 +73,15 @@ fn DecodedFrames.pop_front(mut q: DecodedFrames) -> Option<DecodedVideoFrame> {
     match try q.frames.remove(0) { .Ok(frame) => .Some(move frame), .Err(_) => .None }
 }
 
-/// Adds a frame and says whether the oldest one had to go to make room.
-fn DecodedFrames.push(mut q: DecodedFrames, move frame: DecodedVideoFrame) -> bool needs { Host } {
-    let dropped = false
-    if q.frames.len() >= ADAPTIVE_VIDEO_QUEUE_CAPACITY {
-        if q.pop_front() is .Some(oldest) {
-            oldest.release()
-            dropped = true
-        }
-    }
-    q.frames.push(move frame)
-    dropped
+fn DecodedFrames.pop_newest(mut q: DecodedFrames) -> Option<DecodedVideoFrame> {
+    match try q.frames.pop() { .Ok(frame) => .Some(move frame), .Err(_) => .None }
 }
 
-fn DecodedFrames.clear(mut q: DecodedFrames) needs { Host } {
-    Vec.drain_with(std.mem.take(mut q.frames)) { move frame => frame.release() }
+/// Adds a frame and returns the oldest one when that had to go to make room.
+fn DecodedFrames.admit(mut q: DecodedFrames, move frame: DecodedVideoFrame) -> Option<DecodedVideoFrame> {
+    let oldest = if q.frames.len() >= ADAPTIVE_VIDEO_QUEUE_CAPACITY { q.pop_front() } else { .None }
+    q.frames.push(move frame)
+    oldest
 }
 
 fn DecodedFrames.release(move q: DecodedFrames) needs { Host } {
@@ -307,7 +303,10 @@ fn Decoder.process_output(mut d: Decoder, mut frames: DecodedFrames, notices: Bo
         _ => fail win.WinError { message: "hardware decoder reported output without a sample" }
     }
     let frame = d.accept_sample(move sample)?
-    if frames.push(move frame) { let _ = notices.push(.QueueOverflow { subsystem: .VideoPresentation }) }
+    if frames.admit(move frame) is .Some(oldest) {
+        DecodedVideoFrame.release(move oldest)
+        let _ = notices.push(.QueueOverflow { subsystem: .VideoPresentation })
+    }
     .Produced
 }
 

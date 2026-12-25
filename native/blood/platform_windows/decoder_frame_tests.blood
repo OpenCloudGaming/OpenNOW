@@ -1,4 +1,4 @@
-/// Decodes a real frame with the software decoder, on whatever D3D11 device the machine has.
+/// Decodes and converts real frames with the software decoder, on whatever D3D11 device the machine has.
 namespace platform_windows
 
 /// One H.264 keyframe, 320x192: Y=50 on the left half and Y=200 on the right, with Cb=90 and Cr=160.
@@ -20,34 +20,147 @@ const TWO_TONE_H264: [u8; 251] = [
     215, 93, 117, 215, 93, 117, 215, 93, 117, 215, 128
 ]
 
+/// Runs a check that needs Media Foundation and a D3D11 device with video interfaces. Windows without a
+/// GPU may offer D3D11 without them; only that is a skip.
+fn with_video_device(name: str, check: (win.MediaFoundation, AdoptedD3d11Context) -> str) needs { Host } {
+    let problem = ""
+    try {
+        let runtime = MediaRuntime.start() catch { e => fail win.WinError { message: e.message() } }
+        defer MediaRuntime.stop(move runtime)
+        let (device, context) = win.create_video_device(0) catch { e => fail e.at("create device") }
+        defer win.Com.release(move device)
+        defer win.Com.release(move context)
+        match try win.Com.query<win.ID3D11Device, win.ID3D11VideoDevice>(device, win.IID_ID3D11VIDEODEVICE) {
+            .Ok(video) => {
+                win.Com.release(move video)
+                problem = check(runtime.media(), AdoptedD3d11Context { device: device.raw(), immediate_context: context.raw() })
+            }
+            .Err(e) => protocol.log.LogSink.stderr("SKIP $name: no D3D11 video interface (${e.text()})")
+        }
+    } catch { win.WinError { message } => { problem = message.clone() } }
+    if !problem.is_empty() { protocol.log.LogSink.stderr("$name: $problem") }
+    assert problem.is_empty()
+}
+
 test "the software decoder writes an H.264 frame to a D3D11 texture" {
     if !(std.os.target() is .Windows) { return }
     provide { std.Unsafe } { provide { Host } {
-        let runtime = MediaRuntime.start()?
-        defer runtime.stop()
-        let media = runtime.media()
-        let (device, context) = win.create_video_device(0)?
-        defer win.Com.release(move device)
-        defer win.Com.release(move context)
-        let lock = win.Com.query<win.ID3D11Device, win.ID3D10Multithread>(device, win.IID_ID3D10MULTITHREAD)?
-        let _ = win.set_multithread_protected(lock, true)
-        win.Com.release(move lock)
-        let (manager, token) = media.device_manager()?
-        defer win.Com.release(move manager)
-        win.reset_device(manager, device, token)?
-
-        let format = VideoFormat { width: 320, height: 192, ..sdr_stream(.H264) }
-        let decoder = Decoder.new(media, DecoderTarget { manager: manager.raw(), adapter_luid: 0 }, format, .Software)?
-        defer Decoder.release(move decoder)
-        for _ in 0..2 {
-            let frame = decoder.probe_frame(TWO_TONE_H264)?
-            defer DecodedVideoFrame.release(move frame)
-            assert frame.format.pixel_format == .Nv12
-            assert frame.aperture == VideoAperture { x: 0, y: 0, width: 320, height: 192 }
-            assert nv12_corners(device, context, frame)? == [50, 200, 90, 160]
-            decoder.flush()?
-        }
+        with_video_device("software decode", { media, adopted => failure(try decode_two_tone(media, adopted)) })
     } }
+}
+
+fn decode_two_tone(media: win.MediaFoundation, adopted: AdoptedD3d11Context) needs { Host } fails { win.WinError } {
+    let format = VideoFormat { width: 320, height: 192, ..sdr_stream(.H264) }
+    let resources = AdoptedResources.new(media, adopted, format)?
+    defer AdoptedResources.release(move resources)
+    let target = DecoderTarget { manager: resources.manager.raw(), adapter_luid: resources.adapter_luid()? }
+    let decoder = Decoder.new(media, target, format, .Software)?
+    defer Decoder.release(move decoder)
+    for _ in 0..2 {
+        let frame = decoder.probe_frame(TWO_TONE_H264)?
+        defer DecodedVideoFrame.release(move frame)
+        let corners = nv12_corners(resources.device, resources.context, frame) catch { e => fail e.at("read back") }
+        if frame.format.pixel_format != .Nv12 || corners != [50, 200, 90, 160]
+            || frame.aperture != (VideoAperture { x: 0, y: 0, width: 320, height: 192 }) {
+            fail win.WinError { message: "wrong picture: $corners ${frame.format} ${frame.aperture}" }
+        }
+        decoder.flush()?
+    }
+}
+
+test "the producer decodes on its own thread and converts to RGB" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        // The fifth worker is refused until one ends.
+        for _ in 0..4 { acquire_decoder_worker()? }
+        assert (try acquire_decoder_worker()) is .Err(_)
+        for _ in 0..4 { win.State.release_worker() }
+        with_video_device("frame producer", { _, adopted =>
+            match try produce_two_tone(adopted) { .Ok(_) => "", .Err(e) => e.message() }
+        })
+    } }
+}
+
+fn produce_two_tone(adopted: AdoptedD3d11Context) needs { Host } fails { BackendError } {
+    let format = VideoFormat { width: 320, height: 192, ..sdr_stream(.H264) }
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let (producer, submitter) = D3d11FrameProducer.new(adopted, format, .Software, ready.sink())?
+    defer D3d11FrameProducer.release(move producer)
+    defer D3d11FrameSubmitter.release(move submitter)
+    for round in 1u64..3 {
+        // The software decoder holds a frame back until more input arrives, so send a few.
+        for i in 0i64..4 {
+            let _ = submitter.submit_video(EncodedVideoFrame {
+                codec: .H264, data: TWO_TONE_H264.to_vec(), timestamp_100ns: i * 166_667, duration_100ns: 166_667
+                key_frame: true, reset_decoder: i == 0
+            })?
+        }
+        let frame = wait_for_frame(producer)?
+        defer D3d11Frame.release(move frame)
+        let recorded = frame.record(adopted, 0)?
+        let again = frame.record(adopted, 0)?
+        if frame.sequence() != round || recorded.texture != again.texture || again.generation <= recorded.generation
+            || recorded.texture_format != .Rgba8 || recorded.color_space != .Sdr709
+            || (recorded.width, recorded.height) != (320, 192) {
+            fail .Startup { message: "wrong record: $recorded" }
+        }
+        let corners = rgba_corners(adopted, recorded.texture) catch { e => fail .Startup { message: e.text() } }
+        let expected: [i32; 6] = [97, 31, 0, 255, 205, 134]
+        for i in 0u64..6 {
+            if (corners[i].to_i32() - expected[i]).abs() > 3 { fail .Startup { message: "wrong colour: $corners" } }
+        }
+    }
+}
+
+fn wait_for_frame(producer: D3d11FrameProducer) -> D3d11Frame needs { Host } fails { BackendError } {
+    for _ in 0..3000 {
+        if producer.acquire_latest()? is .Some(frame) { return move frame }
+        std.time.sleep(std.time.millis(1))
+    }
+    let events = ""
+    while producer.try_event() is .Some(event) { events.push("$event ") }
+    fail .Startup { message: "no frame in 3 seconds: $events" }
+}
+
+test "the Y410 shader compiles" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let vertex = compile_shader(c"vertex_main", c"vs_5_0")?
+        win.Com.release(move vertex)
+        let pixel = compile_shader(c"pixel_main", c"ps_5_0")?
+        win.Com.release(move pixel)
+        assert failure_text(try compile_shader(c"missing", c"ps_5_0")).contains("missing")
+    } }
+}
+
+fn failure_text(move result: Result<win.Com<win.ID3DBlob>, win.WinError>) -> str needs { Host } {
+    match move result {
+        .Ok(blob) => {
+            win.Com.release(move blob)
+            ""
+        }
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// Red, green and blue at the left and right edge of the first row.
+fn rgba_corners(adopted: AdoptedD3d11Context, texture: u64) -> Vec<u8> needs { Host } fails { win.ComError } {
+    let device = win.Com.borrow_from<win.ID3D11Device>(adopted.device)?
+    defer win.Com.release(move device)
+    let context = win.Com.borrow_from<win.ID3D11DeviceContext>(adopted.immediate_context)?
+    defer win.Com.release(move context)
+    let source = win.Com.borrow_from<win.ID3D11Texture2D>(texture)?
+    defer win.Com.release(move source)
+    let desc = win.Texture2dDesc { usage: 3, cpu_access: 0x20000, bind_flags: 0, ..win.texture_desc(source) }
+    let staging = win.create_texture_2d(device, desc, 0)?
+    defer win.Com.release(move staging)
+    win.copy_resource(context, staging, source)
+    let mapped = win.map_resource(context, staging, 0, 1, 0)?
+    defer win.unmap_resource(context, staging, 0)
+    let row: Vec<u8> = Vec.filled(1280, 0)
+    let _ = win.Memory.copy_out(mut row.view_of_mut(), mapped.data, 1280)
+    [row[0], row[1], row[2], row[1276], row[1277], row[1278]]
 }
 
 /// Luma at the left and right edge of the first row, then the first Cb and Cr.

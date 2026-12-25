@@ -1,0 +1,233 @@
+/// The thread that feeds the decoder and hands its surfaces to the render thread.
+namespace platform_windows
+
+/// Media Foundation gives asynchronous decoders no handle to wait on. One millisecond keeps decoding
+/// independent of Qt's frame rate, and drains the last output when no more video arrives.
+const DECODER_POLL_NS: u64 = 1_000_000
+const PROGRESS_LOG_NS: u64 = 10_000_000_000
+/// A broken driver may never return. The render thread must not wait for it, and retries must not pile
+/// up threads.
+const MAX_DECODER_WORKERS: i32 = 4
+
+linear struct DecodeWorker {
+    link: DecodeLink
+    runtime: MediaRuntime
+    manager: win.Com<win.IMFDXGIDeviceManager>
+    adapter_luid: u64
+    format: VideoFormat
+    mode: WindowsDecoderMode
+    frame_ready: std.sync.Sink<()>
+}
+
+fn DecodeWorker.release(move w: DecodeWorker) needs { Host } {
+    let DecodeWorker { link, runtime, manager, frame_ready, .. } = move w
+    win.Com.release(move manager)
+    MediaRuntime.stop(move runtime)
+    DecodeLink.release(move link)
+    std.sync.Sink.release(move frame_ready)
+}
+
+fn DecodeWorker.notify(w: DecodeWorker) { let _ = w.frame_ready.try_send(()) }
+
+fn DecodeWorker.open_decoder(w: DecodeWorker) -> Decoder needs { Host } fails { win.WinError } {
+    let target = DecoderTarget { manager: w.manager.raw(), adapter_luid: w.adapter_luid }
+    Decoder.new(w.runtime.media(), target, w.format, w.mode)?
+}
+
+fn acquire_decoder_worker() needs { Host } fails { BackendError } {
+    if win.State.acquire_worker(MAX_DECODER_WORKERS) == 0 {
+        fail .Startup { message: "Previous decoder workers are still stopping; restart OpenNOW before retrying" }
+    }
+}
+
+/// Starts the thread. The caller holds a worker place, which the thread gives back when it ends.
+fn DecodeWorker.start(move w: DecodeWorker) -> std.sys.Thread<()> needs { Host } fails { BackendError } {
+    let options = std.sys.Thread.Options { name: .Some("opennow-mf-video-decode") }
+    match move std.sys.Thread.spawn(move w, options, { move worker => run_decode_worker(move worker) }) {
+        .Ok(thread) => move thread
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            DecodeWorker.release(move arg)
+            fail .Startup { message: "start embedded decoder worker: $error" }
+        }
+    }
+}
+
+fn run_decode_worker(move worker: DecodeWorker) needs { Host } {
+    let _ = win.Kernel.set_thread_priority(win.Kernel.current_thread(), win.THREAD_PRIORITY_ABOVE_NORMAL.to_i32())
+    match move try worker.open_decoder() {
+        .Ok(decoder) => {
+            worker.link.finish_startup(.Ready)
+            protocol.log.diagnostic("INFO", "decode", "Embedded D3D11 decoder worker started codec=${worker.format.codec.label()} pollMs=1")
+            let state = DecodeState { decoder: move decoder }
+            state.run(worker)
+            let DecodeState { decoder: last, .. } = move state
+            Decoder.release(move last)
+            video_log("Embedded D3D11 decoder worker stopped")
+        }
+        .Err(e) => {
+            video_log("Embedded D3D11 decoder initialization failed: ${e.message}")
+            worker.link.finish_startup(.Failed { message: e.message.clone() })
+        }
+    }
+    // The render thread must wake to see a failed start.
+    if !worker.link.is_stopping() { worker.notify() }
+    DecodeWorker.release(move worker)
+    win.State.release_worker()
+}
+
+linear struct DecodeState {
+    decoder: Decoder
+    submitted_any: bool = false
+    /// A keyframe that waits for a flushed or new decoder to ask for input. The frames that depend on
+    /// it stay queued in order.
+    pending: Option<EncodedVideoFrame> = .None
+    generation: u64 = 1
+    submitted: u64 = 0
+    produced: u64 = 0
+}
+
+fn DecodeState.run(mut s: DecodeState, w: DecodeWorker) needs { Host } {
+    let logged = std.sys.Clock.now()
+    while !w.link.is_stopping() {
+        let progress = match try s.collect_output(w) {
+            .Ok(produced) => produced
+            .Err(e) => {
+                w.link.encoded.clear()
+                s.generation += 1
+                s.recover(w, "Embedded D3D11 decoder failed", e.message)
+                continue
+            }
+        }
+        if s.feed(w) { progress = true }
+        if std.sys.Clock.now() - logged >= PROGRESS_LOG_NS {
+            let ready = w.link.decoded.with_mutex { mut frames => frames.len() }
+            protocol.log.diagnostic("INFO", "decode", "Embedded D3D11 decoder progress codec=${w.format.codec.label()} submitted=${s.submitted} produced=${s.produced} encodedQueued=${w.link.encoded.len()} decodedReady=$ready generation=${s.generation}")
+            logged = std.sys.Clock.now()
+        }
+        if progress {
+            let _ = win.Kernel.yield_thread()
+        } else {
+            let _ = w.link.encoded.wait_for_decoder(DECODER_POLL_NS, s.decoder.wants_input())
+        }
+    }
+}
+
+/// Moves what the decoder has finished to the render thread, and says whether there was anything.
+fn DecodeState.collect_output(mut s: DecodeState, w: DecodeWorker) -> bool needs { Host } fails { win.WinError } {
+    let output = DecodedFrames.new()
+    defer DecodedFrames.release(move output)
+    let produced = s.decoder.poll_output(mut output, w.link.events)?
+    if produced == 0 { return false }
+    s.produced += produced
+    loop {
+        let .Some(frame) = output.pop_front() else { break }
+        frame.decoder_generation = s.generation
+        let oldest = w.link.admit(move frame)
+        if move oldest is .Some(oldest) {
+            DecodedVideoFrame.release(move oldest)
+            let _ = w.link.events.push(.QueueOverflow { subsystem: .VideoPresentation })
+        }
+    }
+    w.notify()
+    true
+}
+
+/// Gives the decoder as much input as it asks for, and says whether anything happened.
+fn DecodeState.feed(mut s: DecodeState, w: DecodeWorker) -> bool needs { Host } {
+    let progress = false
+    while s.decoder.wants_input() {
+        let .Some(frame) = next_encoded_frame(mut s.pending, w.link.encoded) else { break }
+        progress = true
+        if frame.reset_decoder && s.submitted_any {
+            w.link.discard_decoded()
+            match try s.decoder.flush() {
+                .Ok(_) => {
+                    // The queued frames follow this keyframe. Clearing them would break the next
+                    // frame's references.
+                    s.submitted_any = false
+                    s.pending = .Some(move frame)
+                }
+                .Err(e) => s.recover(w, "Embedded D3D11 decoder reset failed", e.message)
+            }
+            break
+        }
+        if (try s.decoder.submit(frame)) is .Err(e) {
+            w.link.encoded.clear()
+            s.generation += 1
+            s.recover(w, "Embedded D3D11 decoder input failed", e.message)
+            break
+        }
+        s.submitted_any = true
+        s.submitted += 1
+    }
+    progress
+}
+
+fn next_encoded_frame(mut pending: Option<EncodedVideoFrame>, encoded: BoundedQueue<EncodedVideoFrame>) -> Option<EncodedVideoFrame> {
+    let kept = pending.take()
+    if kept is .Some(_) { kept } else { encoded.try_pop() }
+}
+
+/// Reports the failure, then waits for a keyframe that a new decoder accepts.
+fn DecodeState.recover(mut s: DecodeState, w: DecodeWorker, what: str, message: str) needs { Host } {
+    w.link.discard_decoded()
+    s.decoder.stop()
+    s.pending = .None
+    w.report_loss(what, message)
+    while !w.link.is_stopping() {
+        let .Some(frame) = w.link.encoded.pop_timeout(DECODER_POLL_NS) else { continue }
+        if !frame.key_frame { continue }
+        match move try w.open_decoder() {
+            .Ok(replacement) => {
+                let old = std.mem.replace(mut s.decoder, move replacement)
+                Decoder.release(move old)
+                s.submitted_any = false
+                w.link.discard_decoded()
+                s.generation += 1
+                let _ = w.link.events.push(.DeviceRecovered { subsystem: .VideoDecode })
+                w.notify()
+                s.pending = .Some(move frame)
+                return
+            }
+            .Err(e) => w.report_loss("Embedded D3D11 decoder recovery failed", e.message)
+        }
+    }
+}
+
+fn DecodeWorker.report_loss(w: DecodeWorker, what: str, message: str) needs { Host } {
+    protocol.log.diagnostic("WARN", "decode", "$what: $message")
+    let _ = w.link.events.push(.DeviceLost { subsystem: .VideoDecode, message: message.clone() })
+    let _ = w.link.events.push(.KeyFrameRequired)
+    w.notify()
+}
+
+/// Keeps a stopping thread to be joined later, because a broken driver may never let it finish and the
+/// render thread must not wait.
+fn retire_thread(move thread: std.sys.Thread<()>) needs { Host } {
+    if thread.is_finished() {
+        std.sys.Thread.join(move thread)
+        return
+    }
+    match move std.hot.try_box_new_shared<std.sys.Thread<()>>(move thread) {
+        .Ok(address) => {
+            win.State.lock(win.THREAD_SLOT)
+            defer win.State.unlock(win.THREAD_SLOT)
+            let waiting = std.json.decode<Vec<u64>>(win.load_state(win.THREAD_SLOT)) ?? []
+            waiting.push(address)
+            win.store_state(win.THREAD_SLOT, std.json.encode(waiting))
+        }
+        .Err(refused) => std.sys.Thread.join(move refused)
+    }
+}
+
+/// Joins retired threads that have ended.
+fn reap_threads() needs { Host } {
+    win.State.lock(win.THREAD_SLOT)
+    let waiting = std.json.decode<Vec<u64>>(win.load_state(win.THREAD_SLOT)) ?? []
+    win.store_state(win.THREAD_SLOT, "")
+    win.State.unlock(win.THREAD_SLOT)
+    for address in waiting {
+        if std.hot.try_box_into_inner<std.sys.Thread<()>>(address) is .Some(thread) { retire_thread(move thread) }
+    }
+}
