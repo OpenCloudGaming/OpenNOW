@@ -7,9 +7,6 @@ endif()
 if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Windows)$")
     message(FATAL_ERROR "Blood does not support ${CMAKE_SYSTEM_NAME}; build with OPENNOW_BLOOD_BACKEND=OFF")
 endif()
-if(NO_SOFT_RENDERING)
-    message(FATAL_ERROR "NO_SOFT_RENDERING is not available with OPENNOW_BLOOD_BACKEND yet")
-endif()
 find_program(BLOOD_EXECUTABLE blood REQUIRED HINTS "$ENV{HOME}/.blood/bin")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 get_filename_component(OPENNOW_BLOOD_BIN_DIR "${BLOOD_EXECUTABLE}" DIRECTORY)
@@ -45,6 +42,7 @@ add_custom_target(opennow-blood-build
             --arch "${OPENNOW_BLOOD_ARCH}"
             --version "${OPENNOW_BUILD_VERSION}"
             "--public-key=${OPENNOW_UPDATE_ED25519_PUBLIC_KEY}"
+            $<$<BOOL:${NO_SOFT_RENDERING}>:--hardware-only>
     BYPRODUCTS ${OPENNOW_BLOOD_LIBRARIES}
     COMMENT "Building the OpenNOW Blood backend"
     COMMAND_EXPAND_LISTS

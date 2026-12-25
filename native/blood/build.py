@@ -3,7 +3,7 @@
 
 It works in a copy of the workspace, because the version and the update key are part of the source, and
 builds everything for the oldest processors we support."""
-import argparse, os, pathlib, platform, shutil, subprocess, sys
+import argparse, os, pathlib, platform, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROGRAMS = {
@@ -55,6 +55,7 @@ def main():
     parser.add_argument("--work", type=pathlib.Path, required=True, help="folder for the workspace copy")
     parser.add_argument("--version", required=True)
     parser.add_argument("--public-key", default="")
+    parser.add_argument("--hardware-only", action="store_true", help="refuse software video decoding on Linux")
     parser.add_argument("--arch", type=architecture, default=architecture(platform.machine()))
     options = parser.parse_args()
     out, work = options.out.resolve(), options.work.resolve() / "workspace"
@@ -62,6 +63,12 @@ def main():
 
     mirror(HERE, work)
     run(sys.executable, work / "core_app/tools/stamp.py", work, "--version", options.version, "--public-key", options.public_key)
+    if options.hardware_only:
+        switch = work / "platform_linux/build_options.blood"
+        source, count = re.subn(r"(HARDWARE_ONLY: bool = )false", r"\1true", switch.read_text())
+        if count != 1:
+            sys.exit(f"build.py: no HARDWARE_ONLY switch in {switch}")
+        switch.write_text(source)
 
     env = {**os.environ, "BLOOD_CPU": "generic", "ARCH": options.arch, "CPATH": str(work / "base/vendor/include")}
     if SYSTEM == "Darwin":
