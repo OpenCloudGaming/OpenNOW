@@ -3,8 +3,11 @@
 
 usage: vault_fuzz.py RUST_PROGRAM BLOOD_PROGRAM WORK_DIR [CASES] [SEED]
 
-Run it inside a private session bus with an unlocked keyring, as keyring_compare.py describes. Each
-case starts from random, partly damaged files. Afterwards each build also reads what the other left.
+On Linux run it inside a private session bus with an unlocked keyring, as keyring_compare.py describes.
+On macOS prepare as keyring_items.py describes. Only a session bus can be pointed elsewhere, so the cases
+with an unreachable store run on Linux alone.
+
+Each case starts from random, partly damaged files. Afterwards each build also reads what the other left.
 """
 import base64, hashlib, json, os, random, shutil, subprocess, sys
 
@@ -132,13 +135,14 @@ def left(start):
             path = os.path.join(where, name)
             state = os.stat(path)
             data = "" if name in folders else open(path, "rb").read()
-            sealed = name.endswith(".bin") and data != start.get(os.path.relpath(path, DATA))
-            found[os.path.relpath(path, DATA)] = (oct(state.st_mode), len(data) if sealed else data)
+            relative = os.path.relpath(path, DATA).replace(os.sep, "/")
+            sealed = name.endswith(".bin") and data != start.get(relative)
+            found[relative] = (oct(state.st_mode), len(data) if sealed else data)
     return found
 
 
 def run(program, requests, environment):
-    done = subprocess.run([program, "vault"], input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True, text=True, env=environment, timeout=60)
+    done = subprocess.run([program, "vault"], input="".join(json.dumps(r) + "\n" for r in requests), capture_output=True, encoding="utf-8", env=environment, timeout=60)
     if done.returncode != 0:
         raise SystemExit(f"{program} failed: {done.stderr}")
     # "\x85" and the like may appear inside an answer, so split on "\n" alone.
@@ -171,7 +175,7 @@ for case in range(CASES):
         user = rng.choice(USERS)
         op = rng.choice(["save", "save", "load", "load", "active", "set_active", "sign_in", "remove", "remove_all", "migrate", "migrate", "list", "state", "device"])
         steps.append(dict(op=op, dir=DATA, user=user, session=session(user), legacy="a" * 64))
-    unavailable = rng.random() < 0.25
+    unavailable = rng.random() < 0.25 and sys.platform == "linux"
     reads = [dict(op="load", dir=DATA, user=user) for user in USERS] + [dict(op="list", dir=DATA)]
     clear = [item("delete", service, user) for service in (SESSIONS, KEYS) for user in USERS]
     fill = [item("set", service, user, secret=secret) for (service, user), secret in items.items()]

@@ -81,7 +81,7 @@ fn parity_vault(line: &str) -> String {
 fn parity_keyring(line: &str) -> String {
     let request: Value = serde_json::from_str(line).unwrap();
     let text = |key: &str| request[key].as_str().unwrap_or_default().to_owned();
-    let entry = keyring::Entry::new(&text("service"), &text("account")).unwrap();
+    let Ok(entry) = keyring::Entry::new(&text("service"), &text("account")) else { return "err failed".into() };
     let answer = match request["op"].as_str().unwrap() {
         "get" => entry.get_password().map(|secret| json!(secret)),
         "set" => entry.set_password(&text("secret")).map(|()| Value::Null),
