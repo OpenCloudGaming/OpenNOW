@@ -38,7 +38,11 @@ fn main(){
   show("away", c.get(format!("{base}/away")).bearer_auth("t"));
   show("noloc", c.get(format!("{base}/noloc")));
   show("scheme", c.get(format!("{base}/scheme")));
-  for k in ["chunked","close","short","chunkshort","badchunk","dupsame","dupdiff","tegzip","http10te","garbage","empty","status204","badlen","lf","fold","space","one00","slowbody","slowhead","neglen","pluslen","http2ver","nophrase","biglen","status099","teident","gzipchunk","chunkext","chunklf","nocolon","latin1"]{ show(k, c.get(format!("{base}/raw/{k}"))); }
+  for k in ["chunked","close","short","chunkshort","badchunk","dupsame","dupdiff","tegzip","http10te","garbage","empty","status204","badlen","lf","fold","space","one00","slowbody","slowhead","neglen","pluslen","http2ver","nophrase","biglen","status099","teident","gzipchunk","chunkext","chunklf","nocolon","latin1"]{
+    show(k, c.get(format!("{base}/raw/{k}")));
+    // The server closes each of these connections; reqwest fails if it reuses one before it has noticed.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+  }
   show("head", c.head(format!("{base}/raw/head")));
   show("scheme-in", c.get("ftp://a/")); show("bad", c.get("nonsense")); show("crlf", c.get(&base).header("a","b\r\nc")); show("hname", c.get(&base).header("a b","c"));
   show("refused", c.get("http://127.0.0.1:1/")); show("dns", c.get("http://does-not-exist.invalid/"));
