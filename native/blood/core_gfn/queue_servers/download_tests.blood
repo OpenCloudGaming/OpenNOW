@@ -195,11 +195,15 @@ test "a cancellation ends a stalled download at once" {
 
 test "zones are measured 32 at a time" {
     provide { Machine } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 512 })?
-        defer std.sys.Net.close_quiet(move listener)
-        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        // Nothing accepts the three connections per zone, and macOS and Windows queue fewer than 291.
+        let listeners: Vec<std.os.Fd> = []
+        defer Vec.drain_with(move listeners) { move listener => std.sys.Net.close_quiet(move listener) }
         let urls: Vec<str> = []
-        for _ in 0..97u64 { urls.push(url.clone()) }
+        for _ in 0..97u64 {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            urls.push("http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}/")
+            listeners.push_linear(move listener)
+        }
         let request = core_app.requests.Cancellation.new()
         defer request.release()
         // Each measurement pauses for 50 ms, so four batches take at least 200 and one by one takes 4850.

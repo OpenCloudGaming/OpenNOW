@@ -1,5 +1,6 @@
 /// The child streamer: handshake, commands, failures, and that no process is left behind.
-/// Every child here is a small shell script.
+/// Every child here is a small shell script. Windows has no scripts that start by their path, so there,
+/// as in the Rust tests, only those handed to a shell run.
 namespace core_gfn.streamer
 
 priv const READY: str = r#"printf '{"id":"hello","type":"ready","processId":%s,"capabilities":{"protocolVersion":8,"supportsOwnedNvstNegotiation":true,"videoBackends":[{"backend":"software","available":true,"codecs":[{"codec":"h264","available":true},{"codec":"av1","available":false,"reason":"not built"}]}]}}\n' $$
@@ -68,7 +69,7 @@ priv fn or_null(outcome: Result<core_app.json.Value, StreamerError>) -> core_app
 priv fn seconds_since(started: u64) -> u64 { (std.perf.now_ns() - started) / 1_000_000_000 }
 
 priv fn start_script(text: str, label: str) -> StreamerChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let command = std.sys.command("/bin/sh")
+    let command = std.sys.command(if std.os.windows() { "C:/Program Files/Git/usr/bin/sh.exe" } else { "/bin/sh" })
     std.sys.arg(mut command, "-c")
     std.sys.arg(mut command, text)
     spawn_child(command, label)?
@@ -123,7 +124,7 @@ test "crashed_child_is_reported_as_a_typed_streamer_failure" {
         assert outcome is .Err(_)
         let .Err(failure) = outcome else { return }
         assert failure.code == "streamer_exited"
-        assert failure.message == "Native streamer exited unexpectedly (exit status: 23)"
+        assert failure.message == "Native streamer exited unexpectedly (${exit_text(.Code { code: 23 })})"
     }
 }
 
@@ -140,6 +141,7 @@ test "closed_child_protocol_is_not_misreported_as_a_timeout" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "streamer_service_contains_a_crashing_child_and_publishes_error_state" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
         with_script("read -r _line\n${READY}exit 23\n", { path =>
@@ -155,6 +157,7 @@ test "streamer_service_contains_a_crashing_child_and_publishes_error_state" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "detect_performs_a_protocol_handshake_and_reports_real_codecs" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let script = "read -r _hello\n${READY}read -r _shutdown\nprintf '%s\\n' '{\"id\":\"shutdown\",\"type\":\"ok\"}'\n"
@@ -169,6 +172,7 @@ test "detect_performs_a_protocol_handshake_and_reports_real_codecs" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "a session outlives the call that started it, obeys commands, and leaves no process" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
         with_script("read -r _hello\n$READY$OBEY", { path =>
@@ -215,6 +219,7 @@ test "a session outlives the call that started it, obeys commands, and leaves no
     }
 }
 
+@target(os: "linux", os: "macos")
 test "release kills a child that ignores shutdown" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
         with_script("trap '' TERM\nread -r _hello\n${READY}read -r _start\nprintf '%s\\n' '{\"id\":\"start\",\"type\":\"ok\"}'\nwhile :; do read -r _ || exec sleep 60; done\n", { path =>
@@ -231,6 +236,7 @@ test "release kills a child that ignores shutdown" {
     }
 }
 
+@target(os: "linux", os: "macos")
 test "a grandchild holding the pipes open does not hold up shutdown" {
     provide { std.sys.SystemProcess, std.sys.SystemStdio } {
         let child = start_script("sleep 30 & printf '{\"id\":\"pid\",\"pid\":%s}\\n' $!; read -r _", "grandchild fixture")?
@@ -279,9 +285,11 @@ test "a child that stops reading is given up on" {
 }
 
 test "exits and settings read as Rust prints them" {
-    assert exit_text(.Code { code: 23 }) == "exit status: 23"
-    assert exit_text(.Signal { number: 9 }) == "signal: 9 (SIGKILL)"
-    assert exit_text(.Signal { number: 40 }) == "signal: 40"
+    assert exit_text(.Code { code: 23 }) == if std.os.windows() { "exit code: 23" } else { "exit status: 23" }
+    if !std.os.windows() {
+        assert exit_text(.Signal { number: 9 }) == "signal: 9 (SIGKILL)"
+        assert exit_text(.Signal { number: 40 }) == "signal: 40"
+    }
     assert plain_number(1.0) == "1"
     assert plain_number(150.0) == "150"
     assert plain_number(0.1) == "0.1"
@@ -289,9 +297,11 @@ test "exits and settings read as Rust prints them" {
 }
 
 test "recordings need an absolute mkv path" {
-    assert is_recording_path("/clips/one.mkv")
+    let root = if std.os.windows() { "C:" } else { "" }
+    assert is_recording_path("$root/clips/one.mkv")
     assert !is_recording_path("clips/one.mkv")
-    assert !is_recording_path("/clips/one.mp4")
-    assert !is_recording_path("/clips/one.MKV")
-    assert !is_recording_path("/clips/.mkv")
+    assert !is_recording_path("$root/clips/one.mp4")
+    assert !is_recording_path("$root/clips/one.MKV")
+    assert !is_recording_path("$root/clips/.mkv")
+    assert is_recording_path("/clips/one.mkv") != std.os.windows()
 }

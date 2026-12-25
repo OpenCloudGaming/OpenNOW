@@ -36,6 +36,8 @@ test "network errors name the failed transport stage without the host" {
                 match move (try plaintext.accept()) {
                     .Ok(accepted) => {
                         let stream = move accepted
+                        let hello = std.bytes.Bytes.new()
+                        let _ = try stream.read(mut hello, 16 * 1024, base.net.Deadline.after(std.time.seconds(10)), { => false })
                         let reply: [u8] = "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"
                         let _ = try stream.write_all(reply, base.net.Deadline.never(), { => false })
                         base.net.Stream.close(move stream)

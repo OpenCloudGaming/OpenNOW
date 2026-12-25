@@ -11,7 +11,7 @@ test "every catalog service call matches the recorded rust one" {
     provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
         let seen: u64 = 0
         let bad: u64 = 0
-        for line in std.sys.Fs.read_text(path)?.split("\n") {
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
             if line.is_empty() { continue }
             seen += 1
             let got = replayed(js(line))?

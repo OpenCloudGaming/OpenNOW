@@ -60,12 +60,13 @@ test "conflict handoff expires and is scoped to the account" {
         assert capture_session_conflict(s, 400, conflict_payload("seat.nvidiagrid.net"), server, auth).is_some()
         assert take_conflict_sessions(s, other).is_none() && take_conflict_sessions(s, auth).is_none()
         for (age, kept) in [(29_000u64, true), (31_000, false)] {
-            let now = std.sys.Clock.now()
-            assert now > age * MILLISECOND
-            let received = now - age * MILLISECOND
-            s.conflict.with { mut held => { held = .Some(SessionConflict { owner: owner_of(auth), received, sessions: [] }) } }
-            assert take_conflict_sessions(s, auth).is_some() == kept
-            assert take_conflict_sessions(s, auth).is_none()
+            provide { std.sys.Clock.Test } {
+                let received = std.sys.Clock.now()
+                s.conflict.with { mut held => { held = .Some(SessionConflict { owner: owner_of(auth), received, sessions: [] }) } }
+                std.sys.Clock.Test.advance(std.time.millis(age.to_i64()))
+                assert take_conflict_sessions(s, auth).is_some() == kept
+                assert take_conflict_sessions(s, auth).is_none()
+            }
         }
     }
 }

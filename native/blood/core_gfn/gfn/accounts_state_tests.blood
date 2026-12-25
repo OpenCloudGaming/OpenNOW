@@ -74,6 +74,14 @@ priv fn put_attempt(a: Accounts, id: str, session: Option<AuthSession>) needs { 
     a.state.with { s => s.attempt = .Some(attempt.clone()) }
 }
 
+/// "set", or why the PIN 1234 could not be set.
+priv fn pin_set(a: Accounts, user_id: str) -> str needs { AccountWork } {
+    match try a.profiles.set_pin(user_id, "1234", .None) {
+        .Ok(answer) => if answer.index("ok").is_true() { "set" } else { answer.to_text() }
+        .Err(e) => e.message.clone()
+    }
+}
+
 priv fn put_session(a: Accounts, session: AuthSession) { a.state.with { s => s.session = .Some(session.clone()) } }
 
 priv fn has_attempt(a: Accounts) -> bool { a.state.with { s => s.attempt.is_some() } }
@@ -278,7 +286,7 @@ test "automatic account restoration requires profile pin after signing out" {
         defer Accounts.release(move a)
         a.vault.save(auth_fixture("protected"))?
         a.vault.save(auth_fixture("current"))?
-        let _ = a.profiles.set_pin("protected", "1234", .None)?
+        assert pin_set(a, "protected") == "set"
         put_session(a, auth_fixture("current"))
         a.state.with { s => s.restore_attempted = true }
         assert code_of(try a.switch_account(js("{\"userId\":\"protected\"}"))) == "profile_pin_required"
@@ -310,7 +318,7 @@ test "automatic account restoration requires profile pin after removing the acco
         defer Accounts.release(move a)
         a.vault.save(auth_fixture("protected"))?
         a.vault.save(auth_fixture("current"))?
-        let _ = a.profiles.set_pin("protected", "1234", .None)?
+        assert pin_set(a, "protected") == "set"
         put_session(a, auth_fixture("current"))
         a.state.with { s => s.restore_attempted = true }
         assert code_of(try a.switch_account(js("{\"userId\":\"protected\"}"))) == "profile_pin_required"
@@ -904,7 +912,7 @@ test "successful pin protected restore is not retried" {
         let dir = temp.path().clone()
         let a = open_accounts(NOWHERE, dir)?
         defer Accounts.release(move a)
-        assert a.profiles.set_pin("saved", "1234", .None)?.index("ok").is_true()
+        assert pin_set(a, "saved") == "set"
         let now = std.sys.Clock.now()
         fail_restore(a, now)
         assert restores(a, now + SECOND_NS, "saved")
