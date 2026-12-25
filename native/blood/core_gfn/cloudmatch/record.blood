@@ -109,7 +109,7 @@ priv fn has_owner(record: core_app.json.Value) -> bool {
 
 /// A stored record; `None` when it is absent, larger than a record can be, or not JSON.
 priv fn read_record(path: str) -> Option<core_app.json.Value> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CLEANUP_RECORD_BYTES) catch { _ => return .None }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CLEANUP_RECORD_BYTES) catch { std.sys.IoError { .. } => return .None }
     (try core_app.json.parse(bytes)).ok()
 }
 

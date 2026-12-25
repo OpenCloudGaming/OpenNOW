@@ -1,0 +1,262 @@
+/// Seats the service must not lose: allocations with an unknown outcome, cleanups that failed, and
+/// WebRTC seats whose transport a restart has to remember. Each is on disk before it matters.
+namespace core_gfn.cloudmatch
+
+/// Whether this account, on this device, made the allocation.
+priv fn record_matches(r: UnresolvedAllocation, auth: core_gfn.gfn.AuthSession, device_id: str) -> bool needs { std.sys.Dns, std.sys.Stdio } {
+    r.owner == owner_of(auth) && r.provider_code == auth.provider.code && r.device_id == device_id
+        && r.provider_base == core_gfn.gfn.effective_provider_url(auth.provider)
+}
+
+/// Refuses to touch a seat another account allocated.
+priv fn check_allocation_owner(s: CloudMatchService, session_id: str, auth: core_gfn.gfn.AuthSession) -> () fails { core_gfn.gfn.ServiceError } {
+    let foreign = s.unresolved.with { mut unresolved =>
+        match unresolved { .Some(record) => is_session(record, session_id) && record.owner != owner_of(auth), .None => false }
+    }
+    if foreign { fail unresolved_allocation() }
+}
+
+priv fn is_session(record: UnresolvedAllocation, session_id: str) -> bool {
+    match record.session_id { .Some(id) => id == session_id, .None => false }
+}
+
+/// Forgets the unresolved allocation, or only the one for `session_id` when given.
+priv fn clear_allocation_record(s: CloudMatchService, session_id: Option<str>) -> () needs { std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let forgotten = s.unresolved.with { mut unresolved => try forget_allocation(s.cleanup_path, mut unresolved, session_id) }
+    forgotten?
+}
+
+priv fn forget_allocation(cleanup_path: Option<str>, mut unresolved: Option<UnresolvedAllocation>, session_id: Option<str>) -> () needs { std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    if session_id is .Some(id) {
+        let ours = match unresolved { .Some(record) => is_session(record, id), .None => false }
+        if !ours { return }
+    }
+    if cleanup_path is .Some(path) { remove_record(sibling(path, UNRESOLVED_FILE)) catch { _ => fail unresolved_allocation() } }
+    unresolved = .None
+}
+
+priv fn clear_cleanup(s: CloudMatchService, session_id: str) -> () needs { std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let forgotten = s.retained_cleanup.with { mut retained => try forget_cleanup(s.cleanup_path, mut retained, session_id) }
+    forgotten?
+}
+
+priv fn forget_cleanup(cleanup_path: Option<str>, mut retained: Option<core_app.json.Value>, session_id: str) -> () needs { std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let ours = match retained { .Some(record) => record.index("sessionId").is_str(session_id), .None => false }
+    if !ours { return }
+    if cleanup_path is .Some(path) {
+        remove_record(path) catch { _ => fail error("session_cleanup_pending", "The completed cleanup record could not be removed. Retry cleanup.") }
+    }
+    retained = .None
+}
+
+/// This account's seat that still has to be ended, without its owner. An endpoint the account's
+/// provider does not vouch for is left out, so that no token can go there.
+priv fn pending_cleanup(s: CloudMatchService, auth: core_gfn.gfn.AuthSession) -> Option<core_app.json.Value> needs { std.sys.Dns, std.sys.Stdio } {
+    let .Some(provider_base) = trusted_base(core_gfn.gfn.effective_provider_url(auth.provider)) else { return .None }
+    let .Some(record) = s.retained_cleanup.with { mut retained => retained.clone() } else { return .None }
+    if copy_of(record, "owner") != owner_json(owner_of(auth)) { return .None }
+    let verified = match trusted_base(record.index("streamingBaseUrl").str_or("")) {
+        .Some(server) => server.text == provider_base.text
+            || (auth.provider.code.eq_ignore_ascii_case("NVIDIA") && server.host.ends_with(".cloudmatchbeta.nvidiagrid.net"))
+        .None => false
+    }
+    if !verified {
+        record.set("streamingBaseUrl", .Null)
+        record.set("cleanupEndpointUnverified", core_app.json.bool(true))
+    }
+    let _ = record.remove("owner")
+    .Some(record)
+}
+
+/// Saves which profile a WebRTC seat was allocated with, so that a restart can resume it as such.
+priv fn remember_webrtc_allocation(s: CloudMatchService, info: core_app.json.Value, auth: core_gfn.gfn.AuthSession) -> () needs { std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    if !info.index("transportMode").is_str("webrtc") || number_is(info.index("status"), 7) { return }
+    let record = core_app.json.empty_object()
+    record.set("sessionId", copy_of(info, "sessionId"))
+    record.set("transportMode", core_app.json.string("webrtc"))
+    record.set("owner", owner_json(owner_of(auth)))
+    record.set("negotiatedStreamProfile", copy_of(info, "negotiatedStreamProfile"))
+    let known = s.webrtc_allocation.with { mut held => match held { .Some(held_record) => held_record == record, .None => false } }
+    if known { return }
+    if s.cleanup_path is .Some(path) {
+        save_record(sibling(path, WEBRTC_FILE), record.to_text()) catch {
+            _ => fail error("session_provenance_unavailable", "The WebRTC session is retained, but its resume profile could not be saved.")
+        }
+    }
+    s.webrtc_allocation.with { mut held => { held = .Some(record.clone()) } }
+}
+
+priv fn retained_webrtc_allocation(s: CloudMatchService, session_id: str, auth: core_gfn.gfn.AuthSession) -> Option<core_app.json.Value> {
+    let .Some(record) = s.webrtc_allocation.with { mut held => held.clone() } else { return .None }
+    if record.index("sessionId").is_str(session_id) && copy_of(record, "owner") == owner_json(owner_of(auth)) { .Some(record) } else { .None }
+}
+
+/// Settles a new allocation: keeps it when the shell accepted it, else ends the seat. A seat that
+/// could not be ended is remembered, on disk too, until a later cleanup succeeds.
+pub fn CloudMatchService.finish_create(s: CloudMatchService, expected_session_id: str, accepted: bool) -> () needs { Online } fails { core_gfn.gfn.ServiceError } {
+    match move s.fresh.with({ mut fresh => try settle_fresh(s, mut fresh, expected_session_id, accepted) }) {
+        .Ok(done) => drop_fresh(move done)
+        .Err(e) => fail e
+    }
+}
+
+priv fn settle_fresh(s: CloudMatchService, mut fresh: Option<FreshAllocation>, expected_session_id: str, accepted: bool) -> Option<FreshAllocation> needs { Online } fails { core_gfn.gfn.ServiceError } {
+    if fresh is .None {
+        if s.unresolved.with({ mut unresolved => unresolved.is_some() }) { fail unresolved_allocation() }
+        return .None
+    }
+    if fresh is .Some(allocation) {
+        let .Some(id) = allocation.info.index("sessionId").as_str() else { fail upstream("Allocated session has no ID") }
+        let session_id = id.to_owned()
+        if session_id != expected_session_id { return .None }
+        if !accepted {
+            let url = target(s, session_url(allocation.server, session_id, "Invalid allocation cleanup URL")?)
+            let ended = try delete_session(allocation.client, url, allocation.headers)
+            clear_active(s, session_id)
+            if ended is .Err(cause) {
+                let pending = allocation.info.clone()
+                pending.set("cleanupPending", core_app.json.bool(true))
+                pending.set("cleanupErrorCode", core_app.json.string(cause.code))
+                s.discovered.with { mut known => { known.insert(session_id.clone(), pending.clone()) } }
+                retain_cleanup(s, cleanup_record(pending, allocation.server, allocation.owner))
+                mark_pending(mut fresh, pending)
+                fail error("session_cleanup_pending", "The cancelled cloud session could not be closed. End it before starting another game.")
+            }
+            s.discovered.with { mut known => { let _ = known.remove(session_id) } }
+            clear_cleanup(s, session_id)?
+            clear_allocation_record(s, .Some(session_id))?
+        }
+    }
+    std.mem.replace(mut fresh, .None)
+}
+
+priv fn mark_pending(mut fresh: Option<FreshAllocation>, info: core_app.json.Value) {
+    let old = move fresh
+    fresh = match move old {
+        .Some(allocation) => {
+            let FreshAllocation { server, client, headers, owner, .. } = move allocation
+            .Some(FreshAllocation { info: info.clone(), server, client: move client, headers, owner })
+        }
+        .None => .None
+    }
+}
+
+priv fn cleanup_record(info: core_app.json.Value, server: std.url.Url, owner: Owner) -> core_app.json.Value {
+    let record = core_app.json.empty_object()
+    for key in ["sessionId", "appId", "status", "phase", "cleanupPending", "cleanupErrorCode"] { record.set(key, copy_of(info, key)) }
+    record.set("streamingBaseUrl", core_app.json.string(server.origin()))
+    record.set("owner", owner_json(owner))
+    record
+}
+
+priv fn retain_cleanup(s: CloudMatchService, record: core_app.json.Value) needs { std.sys.Fs, std.sys.Stdio } {
+    s.retained_cleanup.with { mut retained => { retained = .Some(record.clone()) } }
+    if s.cleanup_path is .Some(path) {
+        if (try save_record(path, record.to_text())).is_err() { std.sys.Stdio.eprintln("CloudMatch could not persist pending allocation cleanup") }
+    }
+}
+
+/// Forgets an ended session everywhere, its records on disk first.
+priv fn complete_stop(s: CloudMatchService, session_id: str) -> core_app.json.Value needs { base.net.Online, std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    clear_cleanup(s, session_id)?
+    clear_allocation_record(s, .Some(session_id.clone()))?
+    clear_active(s, session_id)
+    let ended: Option<FreshAllocation> = s.fresh.with { mut fresh =>
+        let ours = match fresh { .Some(allocation) => allocation.info.index("sessionId").is_str(session_id), .None => false }
+        if ours { std.mem.replace(mut fresh, .None) } else { .None }
+    }
+    drop_fresh(move ended)
+    s.discovered.with { mut known => { let _ = known.remove(session_id) } }
+    s.conflict.with { mut conflict =>
+        if conflict is .Some(known) {
+            let sessions = known.sessions.clone()
+            sessions.retain { session => !session.index("sessionId").is_str(session_id) }
+            conflict = .Some(SessionConflict { owner: known.owner.clone(), received: known.received, sessions })
+        }
+    }
+    let result = s.active()
+    result.set("stopped", core_app.json.bool(true))
+    result.set("sessionId", core_app.json.string(session_id))
+    result
+}
+
+/// The streamer saw the session end, so there is nothing left to ask CloudMatch.
+pub fn CloudMatchService.acknowledge_native_session_end(s: CloudMatchService, session_id: str) -> () needs { base.net.Online, std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let _ = complete_stop(s, session_id)?
+}
+
+/// Ends a session: the named one, or the active one. A seat pending cleanup is only ended once a
+/// discovery has seen it again under its original account, and only where that account's requests
+/// may go.
+pub fn CloudMatchService.stop(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let named = params.index("sessionId").as_str()
+    let (active, active_client) = current_session(s)
+    defer base.http.Client.release(move active_client)
+    let current: Option<SessionState> = match active { .Some(state) => if named is .None || named == .Some(state.session_id) { .Some(state) } else { .None }, .None => .None }
+    let session_id = params.index("sessionId").str_or("")
+    if session_id.is_empty() {
+        let .Some(state) = current else {
+            let nothing = session_result(.Null)
+            nothing.set("stopped", core_app.json.bool(false))
+            return nothing
+        }
+        session_id = state.session_id.clone()
+    }
+    check_allocation_owner(s, session_id, auth)?
+    if s.retained_cleanup.with({ mut retained => retained.clone() }) is .Some(record) {
+        if record.index("sessionId").is_str(session_id) {
+            let ended = s.verified_cleanup.with { mut verified => try stop_verified(s, verified, record, session_id, auth, device_id) }
+            return ended?
+        }
+    }
+    let known = s.discovered_session(session_id)
+    let client = if current.is_some() { active_client.share() } else { stop_client(s, session_id, settings)? }
+    defer base.http.Client.release(move client)
+    let server = trusted_cloudmatch_base(stop_endpoint(current, known)?)?
+    let url = target(s, session_url(server, session_id, "Invalid CloudMatch stop URL")?)
+    stop_at(s, session_id, client, url, cloudmatch_headers(session_token(auth), device_id)?)?
+}
+
+/// The client a new allocation was made with, else one for the current settings.
+priv fn stop_client(s: CloudMatchService, session_id: str, settings: core_app.json.Value) -> base.http.Client needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let used: Option<base.http.Client> = s.fresh.with { mut fresh =>
+        match fresh { .Some(allocation) => if allocation.info.index("sessionId").is_str(session_id) { .Some(allocation.client.share()) } else { .None }, .None => .None }
+    }
+    match move used { .Some(client) => move client, .None => settings_client(s, settings)? }
+}
+
+priv fn stop_endpoint(current: Option<SessionState>, known: Option<core_app.json.Value>) -> str fails { core_gfn.gfn.ServiceError } {
+    if current is .Some(state) { return state.control_base.clone() }
+    if known is .Some(session) {
+        if trusted_learned_server_base(session.index("serverIp").str_or("")) is .Some(server) { return server.origin() }
+        if session.index("streamingBaseUrl").as_str() is .Some(url) { return url.to_owned() }
+    }
+    fail invalid("No active session control endpoint")
+}
+
+priv fn stop_verified(s: CloudMatchService, verified: Option<VerifiedCleanup>, record: core_app.json.Value, session_id: str, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let unverified = error("session_cleanup_pending", "Rediscover the pending session with its original account before retrying cleanup.")
+    let .Some(seen) = verified else { fail unverified }
+    if seen.owner != owner_of(auth) || copy_of(record, "owner") != owner_json(seen.owner) || !seen.info.index("sessionId").is_str(session_id) || !valid_session_id(session_id) { fail unverified }
+    let zone_base = trusted_cloudmatch_base(seen.info.index("streamingBaseUrl").str_or(""))?
+    let headers = cloudmatch_headers(session_token(auth), device_id)?
+    match move (try get_session_near(s, seen.client, claim_lookup_base(.Some(seen.info), zone_base), zone_base, session_id, headers)) {
+        .Err(e) => {
+            if e.code != "session_not_found" { fail e }
+            complete_stop(s, session_id)?
+        }
+        .Ok(found) => {
+            let (payload, server) = found
+            if !payload.index("session").index("sessionId").is_str(session_id) { fail upstream("CloudMatch returned a different session ID") }
+            let info = session_info(payload, server, "", "", device_id)?
+            let control = trusted_cloudmatch_base(info.index("streamingBaseUrl").str_or(""))?
+            stop_at(s, session_id, seen.client, target(s, session_url(control, session_id, "Invalid CloudMatch stop URL")?), headers)?
+        }
+    }
+}
+
+priv fn stop_at(s: CloudMatchService, session_id: str, client: base.http.Client, url: std.url.Url, headers: Vec<(str, str)>) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let response = client.send(request_to("DELETE", url, headers)) catch { e => fail unanswered("Session stop failed", url, e) }
+    validate_delete_response("Session stop failed", move response)?
+    complete_stop(s, session_id)?
+}

@@ -59,3 +59,14 @@ priv fn preserved(move next: core_app.json.Value, previous: core_app.json.Value)
     preserve_session_profile(mut next, previous)
     next
 }
+
+/// Sends every request of `s` to a local server from now on.
+pub fn CloudMatchService.set_test_control_base(mut s: CloudMatchService, url: str) fails { std.Malformed } { s.test_control_base = .Some(std.url.parse(url)?) }
+
+/// Makes `info` the active session.
+pub fn CloudMatchService.seed_owned_session(s: CloudMatchService, info: core_app.json.Value) needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let stored = info.clone()
+    store_active(s, mut stored, trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?, "", "fixture", s.client)?
+}
+
+pub fn CloudMatchService.seed_discovered_sessions(s: CloudMatchService, sessions: [core_app.json.Value]) { store_discovered(s, sessions) }

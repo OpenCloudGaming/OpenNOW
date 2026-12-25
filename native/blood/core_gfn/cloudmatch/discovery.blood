@@ -14,7 +14,7 @@ const DISCOVERY_RETRY_REQUEST_TIMEOUT_NS: u64 = 1_500 * MILLISECOND
 
 /// How a failed discovery request bears on its retry.
 @derive(Copy, Eq, Show)
-priv enum FailureKind {
+pub enum FailureKind {
     /// Waited out its timeout, so a retry of it alone needs no pause.
     Timeout
     /// A transient HTTP status or another transport failure, such as a body cut short.
@@ -28,17 +28,17 @@ priv fn is_transient(kind: FailureKind) -> bool { kind != .Final }
 priv fn http_failure_kind(status: u16) -> FailureKind { if is_transient_status(status) { .Transient } else { .Final } }
 
 /// A failed regional request: the error for the caller and whether it may be retried.
-priv struct RegionFailure {
+pub struct RegionFailure {
     error: core_gfn.gfn.ServiceError
     kind: FailureKind
 }
 
 priv fn final_failure(move error: core_gfn.gfn.ServiceError) -> RegionFailure { RegionFailure { error: move error, kind: .Final } }
 
-/// Where a search asks one region for its sessions. A service, because Blood's worker threads cannot
-/// call a closure their caller was given.
-priv shareable service Regions {
-    fn fetch(base: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure>
+/// Asks one region for its sessions. The program provides [[Regions.Live]]; tests script the answers.
+/// It is a service because Blood's worker threads cannot call a closure their caller was given.
+pub shareable service Regions {
+    fn fetch(link: RegionLink, server: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure>
 }
 
 /// What a search looks for, which decides whether finding nothing is worth a retry.
@@ -82,6 +82,7 @@ priv fn retry_delay(kinds: [FailureKind]) -> u64 {
 /// Asks every region, then once more the ones that failed in passing if nothing was found. Answers
 /// the sessions, each ID once, and whether every region was checked.
 priv fn discover_sessions_with_status(
+    link: RegionLink
     bases: [std.url.Url]
     deadline: u64
     already_incomplete: bool
@@ -89,7 +90,7 @@ priv fn discover_sessions_with_status(
 ) -> (Vec<core_app.json.Value>, bool) needs { Regions, core_app.requests.Current, std.sys.Clock, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
     let every: Vec<u64> = []
     for i in 0..bases.len() { every.push(i) }
-    let results = fetch_regions(bases, every, deadline, DISCOVERY_REQUEST_TIMEOUT_NS)
+    let results = fetch_regions(link, bases, every, deadline, DISCOVERY_REQUEST_TIMEOUT_NS)
     core_app.requests.check()?
     let found = false
     let transient: Vec<u64> = []
@@ -109,7 +110,7 @@ priv fn discover_sessions_with_status(
     let delay = retry_delay(kinds)
     if retry != .Disabled && !found && !transient.is_empty() && has_retry_budget(deadline, delay) {
         core_app.requests.sleep(delay)?
-        let retried = fetch_regions(bases, transient, deadline, DISCOVERY_RETRY_REQUEST_TIMEOUT_NS)
+        let retried = fetch_regions(link, bases, transient, deadline, DISCOVERY_RETRY_REQUEST_TIMEOUT_NS)
         core_app.requests.check()?
         let position: u64 = 0
         for result in move retried {
@@ -141,6 +142,7 @@ priv fn lists_session(sessions: [core_app.json.Value], session: core_app.json.Va
 /// Fetches `bases[index]` for each of `indices` with bounded concurrency, each request limited to
 /// `request_timeout` and the deadline. Results are in the order of `indices`.
 priv fn fetch_regions(
+    link: RegionLink
     bases: [std.url.Url]
     indices: [u64]
     deadline: u64
@@ -151,7 +153,7 @@ priv fn fetch_regions(
         let remaining = time_left(deadline)
         match move (try request.check()) {
             .Err(error) => .Err(final_failure(move error))
-            .Ok(_) => if remaining == 0 { .Err(final_failure(discovery_failed())) } else { Regions.fetch(bases[indices[position]], std.num.min(remaining, request_timeout)) }
+            .Ok(_) => if remaining == 0 { .Err(final_failure(discovery_failed())) } else { Regions.fetch(link, bases[indices[position]], std.num.min(remaining, request_timeout)) }
         }
     }
     core_app.requests.Cancellation.release(move request)

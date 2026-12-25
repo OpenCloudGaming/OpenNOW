@@ -1,0 +1,112 @@
+/// The optional network test before an allocation: it measures the largest datagram the path carries.
+namespace core_gfn.cloudmatch
+
+const NETWORK_TEST_REQUEST_TIMEOUT_NS: u64 = 8_000 * MILLISECOND
+const MAXIMUM_NETWORK_TEST_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
+
+priv fn requests_network_test(params: core_app.json.Value, settings: core_app.json.Value) -> bool {
+    params.index("networkTest").as_bool() ?? settings.index("networkTest").as_bool() ?? false
+}
+
+priv fn json_status(status: str) -> core_app.json.Value {
+    let result = core_app.json.empty_object()
+    result.set("status", core_app.json.string(status))
+    result
+}
+
+/// The test's outcome. A test that fails never stops the allocation; the outcome says why.
+priv fn acquire_network_test_session(client: base.http.Client, server: std.url.Url, token: str, device_id: str, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } {
+    match move (try try_network_test_session(client, server, token, device_id, params, settings)) {
+        .Ok(outcome) => outcome
+        .Err(e) => {
+            let result = json_status("unavailable")
+            result.set("code", core_app.json.string(e.code))
+            result.set("error", core_app.json.string(e.message))
+            result
+        }
+    }
+}
+
+priv fn network_test_display_profile(settings: core_app.json.Value, params: core_app.json.Value) -> core_app.network_test.DisplayProfile {
+    let (width, height) = parse_resolution(setting_string(settings, "resolution", "1920x1080"))
+    core_app.network_test.DisplayProfile {
+        width: u32_or(width, 1920)
+        height: u32_or(height, 1080)
+        fps: u32_or(core_gfn.frame_rate.request_frame_rate(settings, params, width, height), 60)
+    }
+}
+
+priv fn u32_or(value: i64, fallback: u32) -> u32 { if value < 0 || value > std.u32.MAX.to_i64() { fallback } else { value.to_u32() } }
+
+priv fn too_large() -> core_gfn.gfn.ServiceError { error("network-test-rejected", "Network test session response exceeded the size limit") }
+
+priv fn try_network_test_session(client: base.http.Client, server: std.url.Url, token: str, device_id: str, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    let context = "Network test session failed"
+    let url = core_app.network_test.nettest_url(server)?
+    let body = core_app.network_test.allocation_body("GFN-PC", network_test_display_profile(settings, params))
+    let headers = cloudmatch_headers(token, device_id)?
+    set_header(mut headers, "content-type", "application/json")
+    core_app.requests.check()?
+    let request = request_to("POST", url, headers)
+    request.timeout(timed(NETWORK_TEST_REQUEST_TIMEOUT_NS))
+    request.json(body.to_text())
+    let response = client.send(request) catch { e => fail unanswered(context, url, e) }
+    let status = response.status
+    if (response.content_length() ?? 0) > MAXIMUM_NETWORK_TEST_RESPONSE_BYTES {
+        base.http.Response.release(move response)
+        fail too_large()
+    }
+    let read = base.http.Response.bytes_within(move response, MAXIMUM_NETWORK_TEST_RESPONSE_BYTES) catch { e => fail network(context, e.message()) }
+    let .Some(bytes) = read else { fail too_large() }
+    let parsed = try core_app.json.parse(bytes)
+    if !is_success(status) {
+        let detail = match parsed { .Ok(payload) => status_description(payload), .Err(_) => "" }
+        let code = if status == 401 || status == 403 { "network-test-unauthorized" } else { "network-test-rejected" }
+        fail error(code, "Network test session returned HTTP $status $detail")
+    }
+    let .Ok(payload) = parsed else { fail invalid("Network test session returned invalid JSON") }
+    let session = core_app.network_test.parse_allocation(payload)?
+    let .Some(key) = session.hmac_key else {
+        fail error("network-test-key-unavailable", "The session did not provision a network test HMAC key; refusing to probe without verified key material")
+    }
+    core_app.requests.check()?
+    let outcome = probe_network_test_path(session, key)?
+    core_app.requests.check()?
+    let .Some(measured) = outcome.measured_datagram_bytes else {
+        let result = json_status("unmeasured")
+        result.set("probes", core_app.json.u64(outcome.probes))
+        result.set("error", core_app.json.string("No probe datagram was confirmed on the measured path"))
+        return result
+    }
+    let result = json_status("measured")
+    result.set("sessionId", core_app.json.string(session.session_id))
+    result.set("serverId", core_app.json.string(session.server_id))
+    result.set("zone", core_app.json.string(server.host))
+    result.set("address", core_app.json.string("${session.address}"))
+    result.set("port", core_app.json.u64(session.port.to_u64()))
+    result.set("secure", core_app.json.bool(session.secure))
+    result.set("measuredDatagramBytes", core_app.json.u64(measured.to_u64()))
+    result.set("probes", core_app.json.u64(outcome.probes))
+    result.set("thresholds", thresholds_json(session.thresholds))
+    result
+}
+
+priv fn probe_network_test_path(session: core_app.network_test.NetworkTestSession, key: [u8]) -> core_app.network_test.ProbeOutcome needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let peer = std.sys.SocketAddr.from_ip(session.address, session.port)
+    let local = if peer.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let socket = std.sys.bind_udp(local) catch { _ => fail invalid("Network test probe could not bind a UDP socket") }
+    defer std.sys.Net.close_quiet(move socket)
+    let id: [u8] = session.session_id
+    core_app.network_test.probe_mtu(socket, peer, key, id, core_app.network_test.PROBE_FLOOR_BYTES, core_app.network_test.PROBE_CEILING_BYTES)?
+}
+
+priv fn thresholds_json(t: core_app.network_test.NetworkTestThresholds) -> core_app.json.Value {
+    let result = core_app.json.empty_object()
+    result.set("bandwidthRecommendedMbps", core_app.json.f64(t.bandwidth_recommended_mbps))
+    result.set("bandwidthLimitMbps", core_app.json.f64(t.bandwidth_limit_mbps))
+    result.set("latencyRecommendedMs", core_app.json.f64(t.latency_recommended_ms))
+    result.set("latencyLimitMs", core_app.json.f64(t.latency_limit_ms))
+    result.set("packetLossRecommendedPct", core_app.json.f64(t.packet_loss_recommended_pct))
+    result.set("packetLossLimitPct", core_app.json.f64(t.packet_loss_limit_pct))
+    result
+}

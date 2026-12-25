@@ -28,7 +28,7 @@ priv fn release_script(move script: Shared<Mutex<Script>>) { Shared.release_mute
 
 priv layer Scripted(move script: Shared<Mutex<Script>>): Regions {
     defer release_script(move script)
-    fn fetch(base: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure> {
+    fn fetch(link: RegionLink, base: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure> {
         let (answer, hold) = Shared.with_mutex(script, { mut s =>
             let place: u64 = 0
             for i in 0..s.bases.len() { if s.bases[i] == base.text { place = i; break } }
@@ -73,10 +73,18 @@ priv fn denied(code: str, status: u16) -> Result<Vec<core_app.json.Value>, Regio
     .Err(RegionFailure { error: error(code, "Expired credentials"), kind: http_failure_kind(status) })
 }
 
+/// A search whose deadline is `budget_ns` away. The scripted regions ignore the client.
+priv fn with_link(bases: [std.url.Url], budget_ns: u64, incomplete: bool, retry: DiscoveryRetry) -> (Vec<core_app.json.Value>, bool) needs { Regions, core_app.requests.Current, base.net.Online, std.sys.Env, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
+    let client = base.http.Client.new(base.http.Options { proxy: .Direct }) catch { e => fail network("client", e.message()) }
+    let link = RegionLink { client: move client, headers: [], test_control_base: .None }
+    defer release_link(move link)
+    discover_sessions_with_status(link, bases, std.sys.Clock.now() + budget_ns, incomplete, retry)?
+}
+
 /// The sessions a search with a known conflict finds, outside any request.
-priv fn search(bases: [std.url.Url], script: Shared<Mutex<Script>>, budget_ns: u64, incomplete: bool) -> Result<Vec<core_app.json.Value>, core_gfn.gfn.ServiceError> needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn search(bases: [std.url.Url], script: Shared<Mutex<Script>>, budget_ns: u64, incomplete: bool) -> Result<Vec<core_app.json.Value>, core_gfn.gfn.ServiceError> needs { base.net.Online, std.sys.Env, std.tasks.Tasks } {
     provide { core_app.requests.Current.Detached, Scripted(script.share()) } {
-        match move (try discover_sessions_with_status(bases, std.sys.Clock.now() + budget_ns, incomplete, .Conflict)) {
+        match move (try with_link(bases, budget_ns, incomplete, .Conflict)) {
             .Ok(found) => .Ok(found.0.clone())
             .Err(e) => .Err(e)
         }
@@ -101,7 +109,7 @@ priv fn seat_at(base: std.url.Url) -> core_app.json.Value {
 }
 
 /// The outcome over two regions with one answer each, the second region's given first.
-priv fn two_regions(bases: [std.url.Url], second: Result<Vec<core_app.json.Value>, RegionFailure>, first: Result<Vec<core_app.json.Value>, RegionFailure>, incomplete: bool) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn two_regions(bases: [std.url.Url], second: Result<Vec<core_app.json.Value>, RegionFailure>, first: Result<Vec<core_app.json.Value>, RegionFailure>, incomplete: bool) -> str needs { base.net.Online, std.sys.Env, std.tasks.Tasks } {
     let script = scripted(bases, [[first.clone()], [second.clone()]])
     let result = search(bases, script, DISCOVERY_TIMEOUT_NS, incomplete)
     Shared.release_mutex(move script)
@@ -110,7 +118,7 @@ priv fn two_regions(bases: [std.url.Url], second: Result<Vec<core_app.json.Value
 
 /// Searches three regions, the first answering `first` and then `second`, and checks the outcome,
 /// how often each region was asked, and how long a retry waited.
-priv fn three_calls(bases: [std.url.Url], first: Result<Vec<core_app.json.Value>, RegionFailure>, second: Result<Vec<core_app.json.Value>, RegionFailure>, other: Result<Vec<core_app.json.Value>, RegionFailure>, budget: u64, expected: str, first_calls: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn three_calls(bases: [std.url.Url], first: Result<Vec<core_app.json.Value>, RegionFailure>, second: Result<Vec<core_app.json.Value>, RegionFailure>, other: Result<Vec<core_app.json.Value>, RegionFailure>, budget: u64, expected: str, first_calls: u64) needs { base.net.Online, std.sys.Env, std.tasks.Tasks } {
     let script = scripted(bases, [[first.clone(), second.clone()], [other.clone()], [none_found()]])
     let started = std.perf.now_ns()
     assert outcome(search(bases, script, budget, false)) == expected
@@ -127,7 +135,7 @@ priv fn three_calls(bases: [std.url.Url], first: Result<Vec<core_app.json.Value>
 }
 
 test "discovery continues after empty regions and deduplicates sessions" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks } {
         let bases = urls(["https://first.nvidiagrid.net", "https://second.nvidiagrid.net", "https://third.nvidiagrid.net"])?
         let script = scripted(bases, [[none_found()], [.Ok([seat_at(bases[1])])], [.Ok([seat_at(bases[2])])]])
         let result = search(bases, script, DISCOVERY_TIMEOUT_NS, false)
@@ -143,7 +151,7 @@ test "discovery continues after empty regions and deduplicates sessions" {
 }
 
 test "discovery reports incomplete absence but keeps found sessions" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks } {
         let bases = urls([DEFAULT_STREAMING_BASE, "https://region.nvidiagrid.net"])?
         assert two_regions(bases, none_found(), failure(.Final), false) == "session_discovery_failed"
         assert two_regions(bases, seat_found(), failure(.Final), false) == "1"
@@ -154,7 +162,7 @@ test "discovery reports incomplete absence but keeps found sessions" {
 }
 
 test "discovery respects deadline and concurrency bound" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks } {
         let base = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
         let one = [base.clone()]
         let unasked = scripted(one, [[none_found()]])
@@ -172,7 +180,7 @@ test "discovery respects deadline and concurrency bound" {
 }
 
 test "discovery preserves authentication failures and cancellation" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks } {
         let bases = urls([DEFAULT_STREAMING_BASE])?
         let refused = scripted(bases, [[denied("authentication_required", 403)]])
         assert outcome(search(bases, refused, DISCOVERY_TIMEOUT_NS, false)) == "authentication_required"
@@ -186,7 +194,7 @@ test "discovery preserves authentication failures and cancellation" {
         requests.cancel("discovery")
         let script = scripted(bases, [[none_found()]])
         provide { core_app.requests.Current.Of(permit.token), Scripted(script.share()) } {
-            match move (try discover_sessions_with_status(bases, std.sys.Clock.now() + DISCOVERY_TIMEOUT_NS, false, .Conflict)) {
+            match move (try with_link(bases, DISCOVERY_TIMEOUT_NS, false, .Conflict)) {
                 .Ok(_) => assert false
                 .Err(e) => assert e.code == "cancelled"
             }
@@ -199,7 +207,7 @@ test "discovery preserves authentication failures and cancellation" {
 }
 
 test "discovery retries transient failures once while nothing is found" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks } {
         // The bounds docs/core-protocol.md states.
         assert MAX_DISCOVERY_REGIONS == 32 && DISCOVERY_CONCURRENCY == 4
         let bases = three_regions()?
@@ -234,7 +242,7 @@ test "discovery retry delay honours cancellation" {
     }
     let script = scripted(bases, [[failure(.Transient)], [none_found()], [none_found()]])
     let started = std.perf.now_ns()
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, core_app.requests.Current.Of(permit.token), Scripted(script.share()) } {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks, core_app.requests.Current.Of(permit.token), Scripted(script.share()) } {
         scope {
             // Cancel once every region has been requested. This usually lands inside the retry
             // delay; landing just before it must end discovery the same way.
@@ -247,7 +255,7 @@ test "discovery retry delay honours cancellation" {
                 let _ = std.sync.WaitFlag.new().wait_timeout(50 * MILLISECOND)
                 requests.cancel("discovery")
             }
-            match move (try discover_sessions_with_status(bases, std.sys.Clock.now() + DISCOVERY_TIMEOUT_NS, false, .Conflict)) {
+            match move (try with_link(bases, DISCOVERY_TIMEOUT_NS, false, .Conflict)) {
                 .Ok(_) => assert false
                 .Err(e) => assert e.code == "cancelled"
             }
@@ -262,13 +270,13 @@ test "discovery retry delay honours cancellation" {
 }
 
 test "discovery retries the failed region when a different seat was found" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks } {
         let bases = urls(["https://other.nvidiagrid.net", "https://target.nvidiagrid.net"])?
         let other = core_app.json.literal(r#"{"sessionId":"other"}"#)
         let target = core_app.json.literal(r#"{"sessionId":"target"}"#)
         let script = scripted(bases, [[.Ok([other])], [failure(.Timeout), .Ok([target])]])
         let result = provide { core_app.requests.Current.Detached, Scripted(script.share()) } {
-            try discover_sessions_with_status(bases, std.sys.Clock.now() + DISCOVERY_TIMEOUT_NS, false, .Seat("target"))
+            try with_link(bases, DISCOVERY_TIMEOUT_NS, false, .Seat("target"))
         }
         let (first, second) = (calls_of(script, 0), calls_of(script, 1))
         Shared.release_mutex(move script)
