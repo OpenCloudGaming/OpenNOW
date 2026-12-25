@@ -4,7 +4,7 @@ namespace core_gfn.gfn
 /// made of the answers. Blood must send the same bytes and reach the same result. Times are kept
 /// as minutes from now, so a recording does not age.
 test "every sign in request and its outcome match the recorded rust ones" {
-    provide { std.sys.Host, base.net.Detach, std.sys.Threads.Live, base.crypto.Native, base.tls.Native, base.tls.Issuer, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, base.net.WithHost, base.tls.Issuer, std.tasks.Tasks = std.tasks.PoolTasks } {
         let seen: u64 = 0
         let bad: u64 = 0
         for line in std.sys.Fs.read_text("core_gfn/gfn/testdata/wire.jsonl")?.split("\n") {
