@@ -11,6 +11,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
 use opennow_streamer_protocol::text_input::TextInputSlot;
 use std::sync::mpsc::SyncSender;
 
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const STUN_PRIORITY: u16 = 0x0024;
 const LOCAL: (&str, &str) = ("loc1", "local-password-value-01");
 const REMOTE: (&str, &str) = ("remote01", "remote-password-with-36-byte-value-001");
@@ -369,7 +370,10 @@ impl Server {
     }
 
     fn run(&mut self, millis: u64) {
-        let until = Instant::now() + Duration::from_millis(millis);
+        self.run_until(Instant::now() + Duration::from_millis(millis));
+    }
+
+    fn run_until(&mut self, until: Instant) {
         while Instant::now() < until {
             self.serve();
         }
@@ -418,10 +422,12 @@ impl Server {
         }
     }
 
+    /// Sends frames on a fixed schedule, so that a session lasts as long whatever the client's timers do.
     fn frames(&mut self, rng: &mut Rng, count: usize, lost: impl Fn(usize, usize) -> bool) {
+        let start = Instant::now();
         for frame in 0..count {
             self.frame(rng, false, 9_000, |packet| lost(frame, packet));
-            self.run(8);
+            self.run_until(start + FRAME_INTERVAL * (frame as u32 + 1));
         }
     }
 
@@ -522,8 +528,11 @@ fn everything(server: &mut Server, rng: &mut Rng) {
         server.frames(rng, 60, |frame, packet| frame % 7 == 3 && packet == 2);
         server.section("video with lost packets");
         let from = server.lines.len();
+        // The client asks for the lost frame every 100 ms. This ends halfway between two of its requests.
+        let end = Instant::now() + FRAME_INTERVAL * 5 + Duration::from_millis(410);
         server.frames(rng, 30, |frame, packet| frame == 5 && packet < 5);
         server.until(from, "data control_channel_reliable 0203");
+        server.run_until(end);
         server.section("a new keyframe");
         server.frame(rng, true, 30_000, |_| false);
         server.frames(rng, 30, |_, _| false);

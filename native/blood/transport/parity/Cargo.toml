@@ -30,6 +30,9 @@ str0m = { version = "0.23", default-features = false, features = ["rust-crypto"]
 subtle = "2"
 thiserror = "2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_IO"] }
+
 # Same as native/opennow-streamer.
 [profile.release]
 lto = "thin"

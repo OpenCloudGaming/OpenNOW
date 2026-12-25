@@ -29,7 +29,8 @@ test "a socket receives datagrams with their sender and gives up after its timeo
         let reader = UdpReader.new(bind_nvst_udp_socket(loopback(0))?)?
         defer reader.release()
         let to = loopback(reader.socket.port_or_zero())
-        let largest = Vec.filled<u8>(65_507, 7)
+        // macOS refuses to send more than `net.inet.udp.maxdgram`, which starts at 9,216.
+        let largest = Vec.filled<u8>(if std.os.target() is .MacOs { 9_216 } else { 65_507 }, 7)
         for payload in [b"ping".to_vec(), Vec.new<u8>(), largest] {
             assert (try server.send_to(payload, to)).is_ok()
             assert (try reader.receive(webrtc.NS_PER_SEC)) == .Ok(.Some(loopback(from)))
