@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep { name: "protocol", allow_ffi: true }
     ]
-    test_caps: [.Scheduler, .Clock]
+    test_caps: [.Scheduler, .Clock, .Fs]
     ffi: Ffi {
         symbols: [
             "@indirect"

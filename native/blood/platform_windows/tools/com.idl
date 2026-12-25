@@ -37,6 +37,7 @@ ID3D11VideoContext set_output_target_rect VideoProcessorSetOutputTargetRect(proc
 ID3D11VideoContext set_stream_frame_format VideoProcessorSetStreamFrameFormat(processor: @ID3D11VideoProcessor, stream: u32, format: u32)
 ID3D11VideoContext set_stream_source_rect VideoProcessorSetStreamSourceRect(processor: @ID3D11VideoProcessor, stream: u32, on: bool, rect: Rect)
 ID3D11VideoContext set_stream_dest_rect VideoProcessorSetStreamDestRect(processor: @ID3D11VideoProcessor, stream: u32, on: bool, rect: Rect)
+ID3D11VideoContext stream_source_rect VideoProcessorGetStreamSourceRect(processor: @ID3D11VideoProcessor, stream: u32, mut on: u32, mut rect: Rect)
 ID3D11VideoContext set_stream_auto_processing VideoProcessorSetStreamAutoProcessingMode(processor: @ID3D11VideoProcessor, stream: u32, on: bool)
 ID3D11VideoContext video_processor_blt VideoProcessorBlt(processor: @ID3D11VideoProcessor, view: @ID3D11VideoProcessorOutputView, frame: u32, count: u32, stream: VideoProcessorStream) -> hresult
 ID3D11VideoContext1 set_output_color_space VideoProcessorSetOutputColorSpace1(processor: @ID3D11VideoProcessor, space: u32)

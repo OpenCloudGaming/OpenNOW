@@ -80,3 +80,10 @@ test "errors read like the Rust backend's" {
     assert lost.message() == "VideoPresentation device was lost: gone"
     assert BackendError.NotRunning { state: .Failed }.message() == "backend is not running (Failed)"
 }
+
+test "enum values in messages read like Rust's" {
+    let format = sdr_stream(.H264)
+    assert "${WindowsGraphicsApi.D3d11} ${WindowsDecoderMode.Software} ${LifecycleState.Failed}" == "D3d11 Software Failed"
+    assert "${format.pixel_format} ${format.chroma_format} ${format.chroma_siting} ${format.transfer_function} ${format.color_primaries} ${format.color_matrix}"
+        == "Nv12 Cs420 Left Sdr Bt709 Bt709"
+}

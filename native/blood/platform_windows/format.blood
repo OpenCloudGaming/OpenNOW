@@ -10,8 +10,12 @@ pub fn VideoCodec.label(c: VideoCodec) -> str {
     match c { .H264 => "H.264", .H265 => "H.265", .Av1 => "AV1" }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum VideoPixelFormat { Nv12, P010, Ayuv, Y410 }
+
+impl std.Show for VideoPixelFormat {
+    fn show(x: Self, mut s: str) { s.push(match x { .Nv12 => "Nv12", .P010 => "P010", .Ayuv => "Ayuv", .Y410 => "Y410" }) }
+}
 
 pub fn VideoPixelFormat.bit_depth(f: VideoPixelFormat) -> u8 {
     match f { .Nv12 | .Ayuv => 8, .P010 | .Y410 => 10 }
@@ -27,20 +31,40 @@ pub fn VideoPixelFormat.supports_decoded_output(f: VideoPixelFormat, output: Vid
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum VideoChromaFormat { Cs420, Cs444 }
 
-@derive(Copy, Eq, Show)
+impl std.Show for VideoChromaFormat {
+    fn show(x: Self, mut s: str) { s.push(match x { .Cs420 => "Cs420", .Cs444 => "Cs444" }) }
+}
+
+@derive(Copy, Eq)
 pub enum VideoChromaSiting { Left, TopLeft }
 
-@derive(Copy, Eq, Show)
+impl std.Show for VideoChromaSiting {
+    fn show(x: Self, mut s: str) { s.push(match x { .Left => "Left", .TopLeft => "TopLeft" }) }
+}
+
+@derive(Copy, Eq)
 pub enum VideoTransferFunction { Sdr, Pq, Hlg }
 
-@derive(Copy, Eq, Show)
+impl std.Show for VideoTransferFunction {
+    fn show(x: Self, mut s: str) { s.push(match x { .Sdr => "Sdr", .Pq => "Pq", .Hlg => "Hlg" }) }
+}
+
+@derive(Copy, Eq)
 pub enum VideoColorPrimaries { Bt709, Bt2020 }
 
-@derive(Copy, Eq, Show)
+impl std.Show for VideoColorPrimaries {
+    fn show(x: Self, mut s: str) { s.push(match x { .Bt709 => "Bt709", .Bt2020 => "Bt2020" }) }
+}
+
+@derive(Copy, Eq)
 pub enum VideoColorMatrix { Bt601, Bt709, Bt2020 }
+
+impl std.Show for VideoColorMatrix {
+    fn show(x: Self, mut s: str) { s.push(match x { .Bt601 => "Bt601", .Bt709 => "Bt709", .Bt2020 => "Bt2020" }) }
+}
 
 @derive(Copy, Eq, Show)
 pub struct VideoFormat {

@@ -320,6 +320,7 @@ pub shareable extern service Methods {
     @indirect fn set_stream_frame_format(fp: u64, this: u64, processor: u64, stream: u32, format: u32);
     @indirect fn set_stream_source_rect(fp: u64, this: u64, processor: u64, stream: u32, on: i32, rect: Rect);
     @indirect fn set_stream_dest_rect(fp: u64, this: u64, processor: u64, stream: u32, on: i32, rect: Rect);
+    @indirect fn stream_source_rect(fp: u64, this: u64, processor: u64, stream: u32, mut on: u32, mut rect: Rect);
     @indirect fn set_stream_auto_processing(fp: u64, this: u64, processor: u64, stream: u32, on: i32);
     @indirect fn video_processor_blt(fp: u64, this: u64, processor: u64, view: u64, frame: u32, count: u32, stream: VideoProcessorStream) -> i32;
     @indirect fn set_output_color_space(fp: u64, this: u64, processor: u64, space: u32);
@@ -563,6 +564,10 @@ pub fn set_stream_source_rect(this: Com<ID3D11VideoContext>, processor: Com<ID3D
 
 pub fn set_stream_dest_rect(this: Com<ID3D11VideoContext>, processor: Com<ID3D11VideoProcessor>, stream: u32, on: bool, rect: Rect) needs { Calls } {
     Methods.set_stream_dest_rect(method(this.raw(), 31), this.raw(), processor.raw(), stream, if on { 1 } else { 0 }, rect)
+}
+
+pub fn stream_source_rect(this: Com<ID3D11VideoContext>, processor: Com<ID3D11VideoProcessor>, stream: u32, mut on: u32, mut rect: Rect) needs { Calls } {
+    Methods.stream_source_rect(method(this.raw(), 43), this.raw(), processor.raw(), stream, mut on, mut rect)
 }
 
 pub fn set_stream_auto_processing(this: Com<ID3D11VideoContext>, processor: Com<ID3D11VideoProcessor>, stream: u32, on: bool) needs { Calls } {

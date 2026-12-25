@@ -5,8 +5,12 @@ namespace platform_windows
 /// stale frames, so ordinary game frame-rate changes are not treated as decoder loss.
 pub const ADAPTIVE_VIDEO_QUEUE_CAPACITY: u64 = 7
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum LifecycleState { Starting, Running, Reconfiguring, Recovering, Stopping, Stopped, Failed }
+
+impl std.Show for LifecycleState {
+    fn show(x: Self, mut s: str) { s.push(x.label()) }
+}
 
 pub fn LifecycleState.to_raw(s: LifecycleState) -> u8 {
     match s {
@@ -29,8 +33,12 @@ fn LifecycleState.label(s: LifecycleState) -> str {
     }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum Subsystem { VideoDecode, VideoPresentation, Audio }
+
+impl std.Show for Subsystem {
+    fn show(x: Self, mut s: str) { s.push(x.label()) }
+}
 
 fn Subsystem.label(s: Subsystem) -> str {
     match s { .VideoDecode => "VideoDecode", .VideoPresentation => "VideoPresentation", .Audio => "Audio" }
@@ -38,13 +46,21 @@ fn Subsystem.label(s: Subsystem) -> str {
 
 /// The graphics API that owns the decode and presentation device. D3D12 goes through D3D11-on-12, so
 /// Media Foundation keeps the D3D11 device manager it needs.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum WindowsGraphicsApi { D3d11, D3d12 }
+
+impl std.Show for WindowsGraphicsApi {
+    fn show(x: Self, mut s: str) { s.push(match x { .D3d11 => "D3d11", .D3d12 => "D3d12" }) }
+}
 
 /// Which decoders Media Foundation may pick. A software decoder that can fill D3D11 surfaces must not
 /// be reported as hardware.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum WindowsDecoderMode { Hardware, Software }
+
+impl std.Show for WindowsDecoderMode {
+    fn show(x: Self, mut s: str) { s.push(match x { .Hardware => "Hardware", .Software => "Software" }) }
+}
 
 /// The identity of a graphics adapter, never zero.
 @derive(Copy, Eq, Show)

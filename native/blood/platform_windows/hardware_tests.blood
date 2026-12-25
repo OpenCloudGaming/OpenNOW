@@ -1,0 +1,298 @@
+/// Pixel-exact checks on a real GPU. Each one skips when the GPU has no decoder for its format.
+namespace platform_windows
+
+const FIXTURES: str = "../opennow-streamer/crates/opennow-streamer-platform-windows/fixtures/probe"
+/// The first row of each precision sample steps through every limited-range ten-bit luma code.
+const GRAY_STEPS: u64 = 877
+
+fn hevc_sample(pixel_format: VideoPixelFormat, hdr: bool) -> VideoFormat {
+    let base = if hdr { hdr_stream() } else { VideoFormat { width: 1920, height: 1080, ..sdr_stream(.H265) } }
+    VideoFormat { pixel_format, chroma_format: chroma_format(pixel_format), ..base }
+}
+
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$FIXTURES/$name")? }
+
+/// Runs `check` when the GPU decodes `format`, and says SKIP when it cannot.
+fn with_hardware_decoder(name: str, format: VideoFormat, check: (win.MediaFoundation, AdoptedD3d11Context) -> str) -> str
+    needs { Host } {
+    with_video_device(name, { media, adopted =>
+        let missing = failure(try find_hardware_decoder(media, adopted, format))
+        if missing.is_empty() {
+            check(media, adopted)
+        } else {
+            protocol.log.LogSink.stderr("SKIP $name: $missing")
+            ""
+        }
+    })
+}
+
+fn find_hardware_decoder(media: win.MediaFoundation, adopted: AdoptedD3d11Context, format: VideoFormat)
+    needs { Host } fails { win.WinError } {
+    let resources = AdoptedResources.new(media, adopted, format)?
+    defer AdoptedResources.release(move resources)
+    ensure_hardware_format(resources.decoder_target()?, format)?
+}
+
+fn AdoptedResources.decoder_target(r: AdoptedResources) -> DecoderTarget needs { Host } fails { win.WinError } {
+    DecoderTarget { manager: r.manager.raw(), adapter_luid: r.adapter_luid()? }
+}
+
+/// `count` 32-bit pixels, or 16-bit luma samples in the low halves, from row `y` of one slice.
+fn read_row(resources: AdoptedResources, texture: win.Com<win.ID3D11Texture2D>, slice: u32, y: u64, count: u64, bytes: u64)
+    -> Vec<u32> needs { Host } fails { win.WinError } {
+    let source = win.texture_desc(texture)
+    let desc = win.Texture2dDesc { width: source.width, height: source.height, format: source.format, usage: 3, cpu_access: 0x20000 }
+    let staging = win.create_texture_2d(resources.device, desc, 0) catch { e => fail e.at("staging texture") }
+    defer win.Com.release(move staging)
+    let whole = win.Box3 { right: source.width, bottom: source.height, back: 1 }
+    win.copy_subresource_region(resources.context, staging, 0, 0, 0, 0, texture, slice, whole)
+    let mapped = win.map_resource(resources.context, staging, 0, 1, 0) catch { e => fail e.at("map staging") }
+    let raw: Vec<u8> = Vec.filled(count * bytes, 0)
+    let _ = win.Memory.copy_out(mut raw.view_of_mut(), mapped.data + mapped.row_pitch.to_u64() * y, count * bytes)
+    win.unmap_resource(resources.context, staging, 0)
+    let values: Vec<u32> = []
+    for i in 0..count {
+        let value: u32 = 0
+        for b in 0..bytes { value |= raw[i * bytes + b].to_u32() << (b * 8).to_u32() }
+        values.push(value)
+    }
+    values
+}
+
+fn channel(pixel: u32, index: u32) -> i32 { ((pixel >> (index * 10)) & 1023).to_i32() }
+
+fn expect_near(what: str, actual: i32, expected: f64, tolerance: i32) fails { win.WinError } {
+    if (actual - expected.round().to_i32()).abs() > tolerance {
+        fail win.WinError { message: "$what: got $actual, expected $expected" }
+    }
+}
+
+fn expect(holds: bool, what: str) fails { win.WinError } { if !holds { fail win.WinError { message: what.clone() } } }
+
+/// A row that kept its precision has nearly as many levels as it started with.
+fn expect_gray_ramp(pixels: Vec<u32>, codes: Vec<f64>) fails { win.WinError } {
+    let levels = Set.new<u32>()
+    for i in 0..pixels.len() {
+        let _ = levels.insert(pixels[i] & 1023)
+        let expected = std.num.min(std.num.max((codes[i] - 64.0) * 1023.0 / 876.0, 0.0), 1023.0)
+        for c in 0u32..3 { expect_near("gray sample $i channel $c", channel(pixels[i], c), expected, 2)? }
+    }
+    expect(levels.len() >= 800, "only ${levels.len()} gray levels are left")?
+}
+
+test "hardware HDR decoding and conversion keep PQ precision" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let format = hevc_sample(.P010, true)
+        let sample = fixture("hevc-p010-pq-precision.hevc")?
+        let luma = fixture("hevc-p010-pq-precision-luma.bin")?
+        assert with_hardware_decoder("Main10 PQ", format, { media, adopted =>
+            failure(try check_main10(media, adopted, format, sample, luma))
+        }) == ""
+    } }
+}
+
+fn check_main10(
+    media: win.MediaFoundation, adopted: AdoptedD3d11Context, format: VideoFormat, sample: Vec<u8>, bytes: Vec<u8>,
+) needs { Host } fails { win.WinError } {
+    let codes: Vec<f64> = []
+    for i in 0..GRAY_STEPS { codes.push((bytes[i * 2].to_u32() | (bytes[i * 2 + 1].to_u32() << 8)).to_f64()) }
+    let resources = AdoptedResources.new(media, adopted, format)?
+    defer AdoptedResources.release(move resources)
+    for _ in 0..3 {
+        resources.reset_decoder_views()
+        let decoder = Decoder.new(media, resources.decoder_target()?, format, .Hardware)?
+        defer Decoder.release(move decoder)
+        let frame = decoder.probe_frame(sample)?
+        defer DecodedVideoFrame.release(move frame)
+        expect(frame.format.pixel_format == .P010 && frame.format.transfer_function == .Pq, "wrong format ${frame.format}")?
+        let luma = read_row(resources, frame.texture, frame.subresource, 0, GRAY_STEPS, 2)?
+        for i in 0..GRAY_STEPS { expect(luma[i] == codes[i].to_u32() << 6, "decoded luma $i is ${luma[i]}")? }
+        let recorded = resources.record(0, frame)?
+        expect(recorded.texture_format == .Rgb10A2 && recorded.color_space == .Pq2020, "wrong record $recorded")?
+        expect_gray_ramp(read_recorded(resources, recorded.texture, 0, GRAY_STEPS)?, codes)?
+    }
+}
+
+fn read_recorded(resources: AdoptedResources, address: u64, y: u64, count: u64) -> Vec<u32>
+    needs { Host } fails { win.WinError } {
+    let texture = win.Com.borrow_from<win.ID3D11Texture2D>(address) catch { e => fail e.plain() }
+    defer win.Com.release(move texture)
+    expect(win.texture_desc(texture).format == win.DXGI_FORMAT_R10G10B10A2_UNORM, "output is not RGB10A2")?
+    read_row(resources, texture, 0, y, count, 4)?
+}
+
+test "hardware 4:4:4 decoding and conversion keep precision and chroma" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        for hdr in [false, true] {
+            let format = hevc_sample(.Y410, hdr)
+            let sample = fixture(if hdr { "hevc-y410-pq-precision.hevc" } else { "hevc-y410-precision.hevc" })?
+            assert with_hardware_decoder("Main 4:4:4 hdr=$hdr", format, { media, adopted =>
+                failure(try check_main444(media, adopted, format, sample))
+            }) == ""
+        }
+    } }
+}
+
+fn check_main444(media: win.MediaFoundation, adopted: AdoptedD3d11Context, format: VideoFormat, sample: Vec<u8>)
+    needs { Host } fails { win.WinError } {
+    let hdr = format.transfer_function == .Pq
+    let codes: Vec<f64> = []
+    for i in 0..GRAY_STEPS { codes.push((i + 64).to_f64()) }
+    let resources = AdoptedResources.new(media, adopted, format)?
+    defer AdoptedResources.release(move resources)
+    for _ in 0..3 {
+        resources.reset_decoder_views()
+        let decoder = Decoder.new(media, resources.decoder_target()?, format, .Hardware)?
+        defer Decoder.release(move decoder)
+        let frame = decoder.probe_frame(sample)?
+        defer DecodedVideoFrame.release(move frame)
+        let got = frame.format
+        expect(got.pixel_format == .Y410 && got.chroma_format == .Cs444 && got.transfer_function == format.transfer_function
+            && got.color_primaries == format.color_primaries && got.color_matrix == format.color_matrix, "wrong format $got")?
+        let gray = read_row(resources, frame.texture, frame.subresource, 0, GRAY_STEPS, 4)?
+        for i in 0..GRAY_STEPS {
+            expect(gray[i] & 0x3FFF_FFFF == 512 | ((i.to_u32() + 64) << 10) | (512 << 20), "decoded gray $i is ${gray[i]}")?
+        }
+        // Row 64 alternates U and V from pixel to pixel, which 4:2:0 would average away.
+        let chroma = read_row(resources, frame.texture, frame.subresource, 64, 1920, 4)?
+        for i in 0u64..1920 {
+            let (u, v): (u32, u32) = if i % 2 == 0 { (384, 640) } else { (640, 384) }
+            expect(chroma[i] & 0x3FFF_FFFF == u | (512 << 10) | (v << 20), "decoded chroma $i is ${chroma[i]}")?
+        }
+        let recorded = resources.record(0, frame)?
+        let space = if hdr { D3d11ColorSpace.Pq2020 } else { D3d11ColorSpace.Sdr709 }
+        expect(recorded.texture_format == .Rgb10A2 && recorded.color_space == space, "wrong record $recorded")?
+        expect_gray_ramp(read_recorded(resources, recorded.texture, 0, GRAY_STEPS)?, codes)?
+        expect_alternating_chroma(read_recorded(resources, recorded.texture, 64, 1920)?, hdr)?
+    }
+}
+
+fn expect_alternating_chroma(pixels: Vec<u32>, hdr: bool) fails { win.WinError } {
+    for i in 0..pixels.len() {
+        let y = (512.0 - 64.0) / 876.0
+        let u = if i % 2 == 0 { -128.0 / 896.0 } else { 128.0 / 896.0 }
+        let v = 0.0 - u
+        let expected: [f64; 3] = if hdr {
+            [y + 1.4746 * v, y - 0.1645531268 * u - 0.5713531268 * v, y + 1.8814 * u]
+        } else {
+            [y + 1.5748 * v, y - 0.1873242729 * u - 0.4681242729 * v, y + 1.8556 * u]
+        }
+        for c in 0u32..3 {
+            expect_near("chroma sample $i channel $c", channel(pixels[i], c), expected[c.to_u64()] * 1023.0, 4)?
+        }
+    }
+}
+
+test "a 4:4:4 request takes 4:2:0 output without restarting the decoder" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let format = hevc_sample(.Y410, false)
+        assert with_hardware_decoder("4:4:4 fallback", format, { _, adopted =>
+            match try check_chroma_fallback(adopted, format) { .Ok(_) => "", .Err(e) => e.message() }
+        }) == ""
+    } }
+}
+
+fn check_chroma_fallback(adopted: AdoptedD3d11Context, format: VideoFormat) needs { Host } fails { BackendError } {
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let (producer, submitter) = D3d11FrameProducer.new(adopted, format, .Hardware, ready.sink())?
+    defer D3d11FrameProducer.release(move producer)
+    defer D3d11FrameSubmitter.release(move submitter)
+    let .Some(data) = probe_sample(.H265, .P010, false) else { fail .Startup { message: "no sample" } }
+    let _ = submitter.submit_video(EncodedVideoFrame {
+        codec: .H265, data, timestamp_100ns: 0, duration_100ns: format.frame_duration_100ns(), key_frame: true
+        reset_decoder: false
+    })?
+    let frame = wait_for_frame(producer)?
+    defer D3d11Frame.release(move frame)
+    while producer.try_event() is .Some(event) {
+        if !(event is .VideoFormatChanged(_)) { fail .Startup { message: "the decoder recovered: $event" } }
+    }
+    let got = frame.format()
+    let recorded = frame.record(adopted, 0)?
+    if got.pixel_format != .P010 || got.chroma_format != .Cs420 || got.transfer_function != .Sdr
+        || frame.frame.decoder_generation != 1 || recorded.texture_format != .Rgb10A2 || recorded.color_space != .Sdr709 {
+        fail .Startup { message: "wrong fallback: $got $recorded" }
+    }
+}
+
+/// A decoder surface nobody drew on, in slice 1 of a two-slice texture.
+fn blank_frame(media: win.MediaFoundation, device: win.Com<win.ID3D11Device>, format: VideoFormat, width: u32, height: u32, aperture: VideoAperture)
+    -> DecodedVideoFrame needs { Host } fails { win.WinError } {
+    let desc = win.Texture2dDesc {
+        width, height, array_size: 2, format: win.DXGI_FORMAT_NV12, usage: win.D3D11_USAGE_DEFAULT, bind_flags: win.D3D11_BIND_DECODER
+    }
+    let texture = win.create_texture_2d(device, desc, 0) catch { e => fail e.at("NV12 texture") }
+    errdefer win.Com.release(move texture)
+    let sample = media.sample() catch { e => fail e.plain() }
+    DecodedVideoFrame {
+        format, aperture, texture, subresource: 1, timestamp_100ns: 1_234_567, duration_100ns: 166_667, sample
+    }
+}
+
+test "padded frames are cropped and reuse their processor, views and slots" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert with_video_device("GPU conversion", { media, adopted => failure(try check_reuse(media, adopted)) }) == ""
+    } }
+}
+
+fn check_reuse(media: win.MediaFoundation, adopted: AdoptedD3d11Context) needs { Host } fails { win.WinError } {
+    let format = VideoFormat { width: 1920, height: 1080, full_range: true, ..sdr_stream(.H264) }
+    let whole = VideoAperture { x: 0, y: 0, width: 1920, height: 1080 }
+    let cases: [(u32, VideoAperture); 2] = [(1920, whole), (1936, VideoAperture { x: 8, y: 4, ..whole })]
+    for (width, aperture) in cases {
+        let resources = AdoptedResources.new(media, adopted, format)?
+        defer AdoptedResources.release(move resources)
+        let frame = blank_frame(media, resources.device, format, width, 1088, aperture)?
+        defer DecodedVideoFrame.release(move frame)
+        let first = resources.record(0, frame)?
+        let processor = processor_state(resources)
+        for _ in 0..3 {
+            resources.reconfigure(format)
+            let again = resources.record(0, frame)?
+            expect((again.width, again.height) == (1920, 1080) && again.texture == first.texture, "wrong record $again")?
+            expect(again.presentation_time_ns == 123_456_700, "wrong time ${again.presentation_time_ns}")?
+            expect(processor_state(resources) == processor && processor.1 == 1 && processor.2 == 1, "processor was not reused")?
+        }
+        let right = (aperture.x + 1920).to_i32()
+        let bottom = (aperture.y + 1080).to_i32()
+        let crop = win.Rect { left: aperture.x.to_i32(), top: aperture.y.to_i32(), right, bottom }
+        expect(source_rect(resources) == crop, "wrong crop ${source_rect(resources)}")?
+        let second = resources.record(3, frame)?
+        expect(second.texture != first.texture && processor_state(resources).2 == 2, "slot 3 needs its own texture")?
+        resources.reset_decoder_views()
+        expect(processor_state(resources).1 == 0, "old decoder views stayed")?
+        expect(resources.record(0, frame)?.texture == first.texture, "slot 0 was replaced")?
+    }
+}
+
+/// The processor's address, and how many input views and frame slots it has.
+fn processor_state(resources: AdoptedResources) -> (u64, u64, u64) {
+    if resources.processor is .Some(p) { (p.processor.raw(), p.input_views.len(), p.slots.len()) } else { (0, 0, 0) }
+}
+
+fn source_rect(resources: AdoptedResources) -> win.Rect needs { Host } {
+    let on: u32 = 0
+    let rect = win.Rect {}
+    if resources.processor is .Some(p) { win.stream_source_rect(resources.video_context, p.processor, 0, mut on, mut rect) }
+    rect
+}
+
+test "an adopted context gets multithread protection" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let (device, context) = win.create_device(0, DRIVER_WARP, win.D3D11_CREATE_DEVICE_BGRA_SUPPORT)?
+        defer win.Com.release(move device)
+        defer win.Com.release(move context)
+        let lock = win.Com.query<win.ID3D11DeviceContext, win.ID3D10Multithread>(context, win.IID_ID3D10MULTITHREAD)?
+        defer win.Com.release(move lock)
+        let _ = win.set_multithread_protected(lock, false)
+        assert !win.multithread_protected(lock)
+        enable_multithread_protection(context)?
+        assert win.multithread_protected(lock)
+    } }
+}
