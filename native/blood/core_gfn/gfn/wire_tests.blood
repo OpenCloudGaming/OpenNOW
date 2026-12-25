@@ -1,0 +1,161 @@
+namespace core_gfn.gfn
+
+/// Each line holds what the Rust code sent for one operation against a scripted server, and what it
+/// made of the answers. Blood must send the same bytes and reach the same result. Times are kept
+/// as minutes from now, so a recording does not age.
+test "every sign in request and its outcome match the recorded rust ones" {
+    provide { std.sys.Host, base.crypto.Native, base.tls.Native, base.tls.Issuer, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seen: u64 = 0
+        let bad: u64 = 0
+        for line in std.sys.Fs.read_text("core_gfn/gfn/testdata/wire.jsonl")?.split("\n") {
+            if line.is_empty() { continue }
+            let case = core_app.json.parse_str(line)?
+            let (requests, result) = replay(case)?
+            seen += 1
+            let wanted: Vec<str> = []
+            for i in 0..case.index("requests").len() { wanted.push(case.index("requests").index_at(i).str_or("")) }
+            if requests != wanted || !case.index("result").is_str(result) {
+                bad += 1
+                std.sys.Stdio.eprintln("${case.index("op").str_or("")}\n  rust  ${case.index("result").str_or("")}\n  blood $result")
+                if requests != wanted { std.sys.Stdio.eprintln("  rust  ${core_app.json.strings(wanted).to_text()}\n  blood ${core_app.json.strings(requests).to_text()}") }
+            }
+        }
+        assert seen == 84
+        assert bad == 0
+    }
+}
+
+priv fn replay(case: core_app.json.Value) -> (Vec<str>, str) needs { base.net.Online, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, base.http.Error } {
+    let server = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move server)
+    let client = base.http.Client.new(base.http.Options { proxy: .Direct, redirects: 0, timeout: .Some(std.time.seconds(20)) })?
+    let api = AuthApi { client: move client, endpoints: local_endpoints(server.url()), device_id: "dev ice/1" }
+    defer release_api(move api)
+    let responses = case.index("responses")
+    let expected = case.index("requests").len()
+    let next: Mutex<u64> = Mutex.new(0)
+    defer dispose_count(move next)
+    let now = now_ms()
+    scope {
+        let serving = fork {
+            server.answer(expected) { _ =>
+                let i = next.with { n => { n += 1; n - 1 } }
+                filled(responses.index_at(i).str_or(""), now)
+            }
+        }
+        let result = operation_result(api, case)
+        let requests: Vec<str> = []
+        for request in std.tasks.Task.join_ok(move serving) { requests.push(request.replace(":${server.port}", ":0")) }
+        (requests, result)
+    }
+}
+
+priv fn release_api(move api: AuthApi) needs { base.net.Online } {
+    let AuthApi { client, .. } = move api
+    base.http.Client.release(move client)
+}
+
+priv fn dispose_count(move count: Mutex<u64>) { let _ = Mutex.into_inner(move count) }
+
+priv fn local_endpoints(url: str) -> Endpoints {
+    Endpoints {
+        service_urls: "$url/services"
+        device_authorize: "$url/authorize"
+        token: "$url/token"
+        client_token: "$url/client"
+        userinfo: "$url/userinfo"
+        revoke: "$url/revoke?level=client"
+    }
+}
+
+priv fn http_date(ms: u64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: (ms / 1000).to_i64() * 1_000_000_000 }), "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+priv fn filled(text: str, now: u64) -> str {
+    text.replace("{PAD}", " ".repeat(300 * 1024))
+        .replace("{NOW}", http_date(now))
+        .replace("{-7H}", http_date(now - (7 * 3600 - 30) * 1000))
+        .replace("{+2H}", http_date(now + (2 * 3600 + 30) * 1000))
+        .replace("{+100S}", http_date(now + 100_000))
+}
+
+priv fn minutes(distance: i64) -> i64 {
+    if distance < 0 { -((30_000 - distance) / 60_000) } else { (distance + 30_000) / 60_000 }
+}
+
+priv fn time_text(at: u64) -> str needs { std.sys.Clock } {
+    let distance = at.to_i64() - now_ms().to_i64()
+    if distance.abs() >= 1_000_000_000 { return "$at" }
+    let m = minutes(distance)
+    if m < 0 { "now${m}m" } else { "now+${m}m" }
+}
+
+priv fn opt_time_text(at: Option<u64>) -> str needs { std.sys.Clock } { match at { .Some(t) => time_text(t), .None => "-" } }
+
+priv fn near(now: u64, at: u64) -> u64 { if at > 0 && at < 1_000_000_000_000 { now + at - 500_000_000 } else { at } }
+
+/// The recorded session; its times near 500,000,000 mean that far from now.
+priv fn recorded_session(case: core_app.json.Value, now: u64) -> AuthSession {
+    let .Some(session) = AuthSession.from_value(case.index("session").to_value()) else { return holding(no_tokens(), no_user()) }
+    session.tokens.expires_at = near(now, session.tokens.expires_at)
+    if session.tokens.client_token_expires_at is .Some(at) { session.tokens.client_token_expires_at = .Some(near(now, at)) }
+    if session.tokens.id_token_expires_at is .Some(at) { session.tokens.id_token_expires_at = .Some(near(now, at)) }
+    session
+}
+
+priv fn tokens_text(t: AuthTokens) -> str needs { std.sys.Clock } {
+    let lifetime: str = match t.client_token_lifetime_ms { .Some(n) => "$n", .None => "-" }
+    "${t.access_token} ${t.refresh_token ?? "-"} ${t.id_token ?? "-"} ${opt_time_text(t.id_token_expires_at)} ${time_text(t.expires_at)} ${t.auth_client_id} ${t.client_token ?? "-"} ${opt_time_text(t.client_token_expires_at)} $lifetime"
+}
+
+priv fn user_text(u: AuthUser) -> str {
+    "${u.user_id} ${u.display_name} ${quoted(u.email ?? "-")} ${quoted(u.avatar_url ?? "-")} ${u.membership_tier}"
+}
+
+priv fn skew_text(skew: Option<i64>) -> str { match skew { .Some(ms) => "${minutes(ms)}m", .None => "-" } }
+
+priv fn operation_result(api: AuthApi, case: core_app.json.Value) -> str needs { base.net.Online, std.sys.Stdio } {
+    let session = recorded_session(case, now_ms())
+    match case.index("op").str_or("") {
+        "discover" => {
+            let found = api.discover()
+            let answer: str = match found.answer {
+                .Ok(providers) => {
+                    let listed: Vec<core_app.json.Value> = []
+                    for provider in providers.list { listed.push(provider.to_value()) }
+                    "${values_text(listed)} ${providers.default_idp_id ?? "-"}"
+                }
+                .Err(e) => error_text(e)
+            }
+            "${skew_text(found.clock_skew_ms)} ${(found.retry_ms + 5000) / 10_000} $answer"
+        }
+        "authorize" => {
+            let provider = LoginProvider.default_nvidia()
+            provider.idp_id = "idp/ö"
+            let found = api.authorize_device(provider)
+            let answer: str = match found.answer {
+                .Ok(c) => {
+                    let texts = core_app.json.strings([c.device_code.clone(), c.user_code.clone(), c.verification_uri.clone(), c.verification_uri_complete.clone()])
+                    let _ = texts.push(core_app.json.u64(c.lifetime_s))
+                    let _ = texts.push(core_app.json.u64(c.interval_s))
+                    texts.to_text()
+                }
+                .Err(e) => error_text(e)
+            }
+            "${skew_text(found.clock_skew_ms)} $answer"
+        }
+        "exchange" => match try api.exchange_device_code("co de+1") {
+            .Ok(answer) => "${answer.0} ${answer.1.to_text()}"
+            .Err(e) => error_text(e)
+        }
+        "user_info" => match try api.user_info(session.tokens) { .Ok(user) => user_text(user), .Err(e) => error_text(e) }
+        "client_token" => match try api.with_client_token(session.tokens) { .Ok(tokens) => tokens_text(tokens), .Err(e) => error_text(e) }
+        "refresh" => match try api.refresh(session) {
+            .Ok(renewed) => "${tokens_text(renewed.tokens)} ${user_text(renewed.user)}"
+            .Err(e) => error_text(e)
+        }
+        "revoke" => if api.revoke(session, 5_000_000_000) { "complete" } else { "failed" }
+        other => "unknown operation $other"
+    }
+}
