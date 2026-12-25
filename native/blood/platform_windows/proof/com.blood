@@ -1,0 +1,44 @@
+namespace windows_proof
+
+/// A COM interface identifier in the layout Windows expects.
+@derive(Copy, Eq)
+@repr(C)
+pub struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+
+/// One owned reference to a COM object of interface `I`. It is linear, so every path releases it.
+@repr(transparent)
+pub linear struct Com<I> { priv raw: u64 }
+
+pub shareable extern service ComCalls {
+    @indirect fn query_interface(fp: u64, this: u64, iid: Guid, mut out: u64) -> i32;
+    @indirect fn count(fp: u64, this: u64) -> u32;
+}
+
+/// The address of method `index` in the object's vtable.
+pub fn com_method(this: u64, index: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(this).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(index)
+}
+
+pub fn Com.adopt<I>(raw: u64) -> Option<Com<I>> {
+    if raw == 0 { .None } else { .Some(Com<I> { raw }) }
+}
+
+pub fn Com.raw<I>(c: Com<I>) -> u64 { c.raw }
+
+pub fn Com.share<I>(c: Com<I>) -> Com<I> needs { std.Unsafe, ComCalls } {
+    let _ = ComCalls.count(com_method(c.raw, 1), c.raw)
+    Com<I> { raw: c.raw }
+}
+
+/// Returns the reference count the object reported after the release.
+pub fn Com.release<I>(move c: Com<I>) -> u32 needs { std.Unsafe, ComCalls } {
+    let Com { raw } = move c
+    ComCalls.count(com_method(raw, 2), raw)
+}
+
+pub fn Com.query<I, J>(c: Com<I>, iid: Guid) -> Result<Com<J>, i32> needs { std.Unsafe, ComCalls } {
+    let out: u64 = 0
+    let status = ComCalls.query_interface(com_method(c.raw, 0), c.raw, iid, mut out)
+    if status < 0 { .Err(status) } else { .Ok(Com<J> { raw: out }) }
+}
