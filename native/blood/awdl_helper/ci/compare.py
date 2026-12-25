@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Runs the Rust and Blood helpers as root on a Mac and compares what a client sees.
 
-Usage: compare.py RUST_HELPER BLOOD_HELPER   (needs passwordless sudo and no installed helper)
+Usage: compare.py INTERFACE RUST_HELPER BLOOD_HELPER   (needs passwordless sudo and no installed helper)
+
+Hosted Macs have no awdl0. There, build both helpers with another interface's name in place of awdl0.
 """
 import os
 import re
@@ -25,15 +27,15 @@ def describe(path):
 
 
 def interface():
-    found = re.search(r"flags=\w+<([^>]*)>", subprocess.run(["ifconfig", "awdl0"], capture_output=True, text=True).stdout)
+    found = re.search(r"flags=\w+<([^>]*)>", subprocess.run(["ifconfig", INTERFACE], capture_output=True, text=True).stdout)
     return "absent" if not found else "up" if "UP" in found.group(1).split(",") else "down"
 
 
 def settle(client, frames):
-    client.sendall(frames)
     client.settimeout(5)
     replies = b""
     try:
+        client.sendall(frames)
         while len(replies) < len(frames):
             part = client.recv(16)
             if not part:
@@ -125,12 +127,12 @@ def transcript(program):
 
 
 def main():
-    if len(sys.argv) != 3 or os.geteuid() == 0:
+    if len(sys.argv) != 4 or os.geteuid() == 0:
         sys.exit(__doc__)
     if os.stat("/dev/console").st_uid != os.getuid():
         print("console user is not us; taking the console for this run")
         sudo("chown", str(os.getuid()), "/dev/console")
-    rust, blood = (transcript(os.path.abspath(program)) for program in sys.argv[1:])
+    rust, blood = (transcript(os.path.abspath(program)) for program in sys.argv[2:])
     same = rust == blood
     for (name, left), (_, right) in zip(rust, blood):
         print(f"{'same' if left == right else 'DIFFERENT'}  {name}: {left}" + ("" if left == right else f" (Rust) / {right} (Blood)"))
@@ -138,4 +140,5 @@ def main():
     sys.exit(0 if same else 1)
 
 
+INTERFACE = sys.argv[1] if len(sys.argv) > 1 else ""
 main()

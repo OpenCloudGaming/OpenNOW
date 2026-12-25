@@ -5,7 +5,7 @@ is installed; the paths, modes, socket protocol and journal are the same as the 
 
 ```sh
 blood build awdl_helper.main -o opennow-awdl-helper
-python3 awdl_helper/ci/compare.py RUST_HELPER BLOOD_HELPER   # on a Mac with passwordless sudo
+python3 awdl_helper/ci/compare.py awdl0 RUST_HELPER BLOOD_HELPER   # on a Mac with passwordless sudo
 ```
 
 ## Differences from the Rust crate

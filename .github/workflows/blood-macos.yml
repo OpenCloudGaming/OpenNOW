@@ -50,11 +50,24 @@ jobs:
           blood lint
           blood test --show-output
       - name: Compare the Rust and Blood AWDL helpers as root
+        env:
+          MANIFEST: native/opennow-streamer/Cargo.toml
+          RUST_MAIN: native/opennow-streamer/crates/opennow-awdl-helper/src/macos.rs
         run: |
-          cargo build --release --manifest-path native/opennow-streamer/Cargo.toml --target-dir "$RUNNER_TEMP/cargo" -p opennow-awdl-helper
-          (cd "$RUNNER_TEMP/blood" && blood build awdl_helper.main -o "$RUNNER_TEMP/blood-awdl-helper")
-          otool -L "$RUNNER_TEMP/blood-awdl-helper"
-          python3 native/blood/awdl_helper/ci/compare.py "$RUNNER_TEMP/cargo/release/opennow-awdl-helper" "$RUNNER_TEMP/blood-awdl-helper"
+          build() {
+            cargo build --quiet --release --manifest-path "$MANIFEST" --target-dir "$RUNNER_TEMP/cargo" -p opennow-awdl-helper
+            cp "$RUNNER_TEMP/cargo/release/opennow-awdl-helper" "$RUNNER_TEMP/rust-$1"
+            (cd "$RUNNER_TEMP/blood" && blood build awdl_helper.main -o "$RUNNER_TEMP/blood-$1")
+          }
+          build awdl0
+          otool -L "$RUNNER_TEMP/blood-awdl0"
+          sed -i '' 's/"awdl0"/"feth7"/' "$RUST_MAIN" "$RUNNER_TEMP/blood/awdl_helper/system.blood"
+          build feth7
+          sudo ifconfig feth7 create
+          sudo ifconfig feth7 up
+          for interface in awdl0 feth7; do
+            python3 native/blood/awdl_helper/ci/compare.py "$interface" "$RUNNER_TEMP/rust-$interface" "$RUNNER_TEMP/blood-$interface"
+          done
 
   rust-control:
     name: Rust control (arm64)

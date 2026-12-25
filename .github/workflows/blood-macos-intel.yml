@@ -63,13 +63,27 @@ jobs:
           clang reach.o os_sync.c -o reach
           clang reach.o os_sync.c -dynamiclib -install_name @rpath/libreach.dylib -Wl,-exported_symbol,_reach_total -o libreach.dylib
           clang host.c libreach.dylib -Wl,-rpath,@executable_path -o host
-          clang awdl_helper.o os_sync.c -o awdl_helper
+          clang awdl_helper_awdl0.o os_sync.c -o awdl_helper
           for file in reach libreach.dylib host awdl_helper; do
             echo "$file: $(lipo -archs "$file"), minos $(otool -l "$file" | awk '/minos/ {print $2}')"
           done
           ./reach
           ./host
       - name: Compare the Rust and Blood AWDL helpers as root
+        env:
+          MANIFEST: native/opennow-streamer/Cargo.toml
+          RUST_MAIN: native/opennow-streamer/crates/opennow-awdl-helper/src/macos.rs
         run: |
-          cargo build --release --manifest-path native/opennow-streamer/Cargo.toml --target-dir "$RUNNER_TEMP/cargo" -p opennow-awdl-helper
-          python3 native/blood/awdl_helper/ci/compare.py "$RUNNER_TEMP/cargo/release/opennow-awdl-helper" objects/awdl_helper
+          build() {
+            cargo build --quiet --release --manifest-path "$MANIFEST" --target-dir "$RUNNER_TEMP/cargo" -p opennow-awdl-helper
+            cp "$RUNNER_TEMP/cargo/release/opennow-awdl-helper" "$RUNNER_TEMP/rust-$1"
+            clang "objects/awdl_helper_$1.o" objects/os_sync.c -o "$RUNNER_TEMP/blood-$1"
+          }
+          build awdl0
+          sed -i '' 's/"awdl0"/"feth7"/' "$RUST_MAIN"
+          build feth7
+          sudo ifconfig feth7 create
+          sudo ifconfig feth7 up
+          for interface in awdl0 feth7; do
+            python3 native/blood/awdl_helper/ci/compare.py "$interface" "$RUNNER_TEMP/rust-$interface" "$RUNNER_TEMP/blood-$interface"
+          done

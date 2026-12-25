@@ -24,4 +24,7 @@ cp "$here"/probe/*.c "$out"
 cp -R "$here/../../awdl_helper" "$work/packages/"
 printf 'Workspace {\n    toolchain: "0.0.23"\n    members: ["awdl_helper"]\n}\n' > "$work/packages/workspace.blood"
 (cd "$work/probe" && object reach.main reach)
-(cd "$work/packages" && object awdl_helper.main awdl_helper)
+(cd "$work/packages" && object awdl_helper.main awdl_helper_awdl0)
+# Hosted Macs have no awdl0, so the comparison there uses a stand-in interface.
+sed -i 's/"awdl0"/"feth7"/' "$work/packages/awdl_helper/system.blood"
+(cd "$work/packages" && object awdl_helper.main awdl_helper_feth7)
