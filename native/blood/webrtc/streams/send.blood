@@ -1,0 +1,258 @@
+namespace webrtc.streams
+
+/// The largest datagram this package makes; packet buffers have this size.
+pub const MAX_PACKET_SIZE: u64 = 2000
+
+priv const RTX_CACHE_PACKETS: u64 = 2000
+priv const RTX_CACHE_AGE: u64 = 3 * webrtc.NS_PER_SEC
+/// Retransmissions stop above this share of the bytes sent in the last second.
+priv const RTX_RATIO_CAP: f32 = 0.15
+priv const RTX_RATIO_INTERVAL: u64 = 50 * webrtc.NS_PER_MS
+
+/// One outgoing stream and its retransmissions. Mirrors `str0m::streams::StreamTx` without the pacer's
+/// padding, which only bandwidth estimation asks for.
+pub struct StreamTx {
+    pub ssrc: webrtc.rtp.Ssrc
+    pub rtx: Option<webrtc.rtp.Ssrc>
+    pub midrid: webrtc.media.MidRid
+    /// The number of the next packet a frame is split into.
+    pub seq_no: webrtc.rtp.SeqNo
+    /// What the media section says about the stream; the first timeout fills it in.
+    priv media: Option<TxMedia>
+    priv clock_rate: Option<webrtc.media.Frequency>
+    priv seq_no_rtx: webrtc.rtp.SeqNo
+    priv last_sent_seq_no: webrtc.rtp.SeqNo
+    /// When it last sent something, so that streams take turns.
+    priv last_sent: u64
+    priv rtp_and_wallclock: Option<(u32, u64)>
+    priv queue: std.VecDeque<webrtc.rtp.RtpPacket>
+    /// How many packets at the front of `queue` a timeout has released.
+    priv released: u64
+    priv resends: std.VecDeque<webrtc.rtp.SeqNo>
+    priv rtx_cache: RtxCache
+    priv rtx_ratio: f32
+    priv rtx_ratio_at: u64
+    priv last_sender_report: u64
+    priv pending_request_keyframe: Option<webrtc.media.KeyframeRequestKind>
+    priv remote_acked_ssrc: bool
+    priv remote_acked_rtx_ssrc: bool
+    priv stats: TxStats
+}
+
+struct TxMedia { is_audio: bool, cname: str }
+
+pub fn StreamTx.new(ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, enable_stats: bool) -> StreamTx {
+    let zero = webrtc.rtp.SeqNo.new(0)
+    StreamTx {
+        ssrc, rtx, midrid, seq_no: zero, media: .None, clock_rate: .None, seq_no_rtx: zero, last_sent_seq_no: zero
+        last_sent: webrtc.ALREADY_HAPPENED, rtp_and_wallclock: .None, queue: std.VecDeque.new(), released: 0, resends: std.VecDeque.new()
+        rtx_cache: RtxCache.new(RTX_CACHE_PACKETS, RTX_CACHE_AGE), rtx_ratio: 0.0, rtx_ratio_at: webrtc.ALREADY_HAPPENED
+        last_sender_report: webrtc.ALREADY_HAPPENED, pending_request_keyframe: .None, remote_acked_ssrc: false, remote_acked_rtx_ssrc: false
+        stats: TxStats { losses: if enable_stats { .Some([]) } else { .None } }
+    }
+}
+
+/// Queues one packet. It goes out after the next timeout.
+pub fn StreamTx.write_rtp(mut s: StreamTx, move w: webrtc.rtp.RtpWrite) {
+    let webrtc.rtp.RtpWrite { pt, seq_no, time, wallclock, payload, marker, ext_vals, nackable, csrc_count, csrc } = move w
+    s.rtp_and_wallclock = .Some((time, wallclock))
+    let header = webrtc.rtp.RtpHeader { csrc_count, sequence_number: seq_no.as_u16(), marker, payload_type: pt, timestamp: time, ssrc: s.ssrc, csrc, ext_vals }
+    s.queue.push_back(webrtc.rtp.RtpPacket {
+        seq_no, time: webrtc.media.MediaTime.from_secs(time.to_u64()), header, payload, timestamp: webrtc.NOT_HAPPENING, nackable
+    })
+}
+
+/// A packet written into the caller's buffer, ready to be encrypted.
+@derive(Copy)
+pub struct PacketReceipt { pub header: webrtc.rtp.RtpHeader, pub seq_no: webrtc.rtp.SeqNo, pub len: u64, pub payload_size: u64 }
+
+/// The kind of the next packet; a resend carries its place in the cache.
+@derive(Copy)
+priv enum NextPacket { Regular, Resend(u64) }
+
+/// Writes the next packet into `buf` and takes it off the queue. A missing payload type drops it.
+@overflow(wrap)
+pub fn StreamTx.poll_packet(mut s: StreamTx, now: u64, exts: webrtc.rtp.ExtensionMap, twcc: Option<u16>, params: [webrtc.format.PayloadParams], mut buf: Vec<u8>) -> Option<PacketReceipt> {
+    let next: NextPacket = .Regular
+    if s.next_resend(now) is .Some(slot) { next = .Resend(slot) } else if s.released == 0 { return .None }
+
+    let header = webrtc.rtp.RtpHeader {}
+    let original = webrtc.rtp.SeqNo.new(0)
+    let payload_len: u64 = 0
+    let seq_no = original
+    let head = match next { .Regular => s.queue.get(0), .Resend(slot) => s.rtx_cache.packet(slot) }
+    if head is .Some(p) {
+        header = p.header
+        original = p.seq_no
+        payload_len = p.payload.len()
+    }
+    let is_resend = next is .Resend(_)
+    s.stats.count(payload_len, is_resend, now)
+
+    let .Some(at) = find_params(params, header.payload_type) else {
+        if !is_resend { let _ = s.pop_queue() }
+        return .None
+    }
+    let param = params[at]
+    let ext = header.ext_vals
+    if !s.remote_acked_ssrc {
+        ext.mid = .Some(s.midrid.mid)
+        ext.rid = s.midrid.rid
+    }
+    if is_resend {
+        let .Some(pt) = param.resend else { return .None }
+        let .Some(ssrc) = s.rtx else { return .None }
+        seq_no = s.seq_no_rtx.inc()
+        header.payload_type = pt
+        header.ssrc = ssrc
+        header.sequence_number = seq_no.as_u16()
+        ext.rid = .None
+        ext.rid_repair = s.midrid.rid
+        if !s.remote_acked_rtx_ssrc { ext.mid = .Some(s.midrid.mid) }
+    } else {
+        seq_no = original
+        ext.rid_repair = .None
+        s.clock_rate = .Some(param.spec.rtp_clock_rate())
+    }
+    if exts.id_of(.AbsoluteSendTime).is_some() { ext.abs_send_time = .Some(now) }
+    ext.transport_cc = twcc
+    header.ext_vals = ext
+
+    let room = MAX_PACKET_SIZE + payload_len
+    if buf.len() < room { buf.resize_u8(room, 0) }
+    let header_len = header.write_to(mut buf[..], exts)
+    header.header_len = header_len
+    let body = header_len
+    if is_resend { body += webrtc.rtp.RtpHeader.write_original_sequence_number(mut buf[..], header_len, original) }
+    let source = match next { .Regular => s.queue.get(0), .Resend(slot) => s.rtx_cache.packet(slot) }
+    if source is .Some(p) {
+        copy_payload(mut buf[body..body + payload_len], p.payload)
+    }
+
+    s.last_sent = now
+    if !is_resend {
+        s.last_sent_seq_no = seq_no
+        if s.pop_queue() is .Some(sent) {
+            let keep = move sent
+            if keep.nackable && param.resend.is_some() && s.rtx.is_some() { s.rtx_cache.cache_sent_packet(move keep, now) }
+        }
+    }
+    let len = body + payload_len
+    .Some(PacketReceipt { header, seq_no, len, payload_size: len - header_len })
+}
+
+priv fn copy_payload(mut out: [u8], payload: [u8]) { let _ = out.copy_bytes(payload) }
+
+fn StreamTx.pop_queue(mut s: StreamTx) -> Option<webrtc.rtp.RtpPacket> {
+    if s.released == 0 { return .None }
+    s.released -= 1
+    s.queue.pop_front()
+}
+
+/// The payload type itself, not the one its retransmissions use.
+priv fn find_params(params: [webrtc.format.PayloadParams], pt: webrtc.media.Pt) -> Option<u64> {
+    for i in 0..params.len() { if params[i].pt == pt { return .Some(i) } }
+    .None
+}
+
+/// The cache slot of the next packet to repeat. Too many retransmissions drop every request.
+fn StreamTx.next_resend(mut s: StreamTx, now: u64) -> Option<u64> {
+    if s.resends.is_empty() { return .None }
+    if webrtc.since(now, s.rtx_ratio_at) >= RTX_RATIO_INTERVAL || s.rtx_ratio_at == webrtc.ALREADY_HAPPENED {
+        s.rtx_ratio = s.stats.resend_ratio(now)
+        s.rtx_ratio_at = now
+    }
+    if s.rtx_ratio > RTX_RATIO_CAP {
+        s.resends.clear()
+        return .None
+    }
+    while s.resends.pop_front() is .Some(seq_no) {
+        if s.rtx_cache.find(seq_no) is .Some(slot) { return .Some(slot) }
+    }
+    .None
+}
+
+/// Whether a packet can go out now.
+fn StreamTx.is_ready(s: StreamTx) -> bool { s.released > 0 || !s.resends.is_empty() }
+
+fn StreamTx.need_timeout(s: StreamTx) -> bool { s.released < s.queue.len() }
+
+fn StreamTx.sender_report_at(s: StreamTx, i: ReportIntervals) -> u64 {
+    let .Some(m) = s.media else { return webrtc.NOT_HAPPENING }
+    webrtc.due(s.last_sender_report, if m.is_audio { i.audio } else { i.video })
+}
+
+/// Takes in one part of the receiver's feedback.
+pub fn StreamTx.handle_rtcp(mut s: StreamTx, now_unix: u64, fb: webrtc.rtp.RtcpFb) {
+    match fb {
+        .ReceptionReport(r) => {
+            if s.rtx is .Some(rtx) {
+                if rtx == r.ssrc { s.remote_acked_rtx_ssrc = true }
+            } else if r.ssrc == s.ssrc { s.remote_acked_ssrc = true }
+            s.stats.handle_report(now_unix, s.last_sent_seq_no, r)
+        }
+        .Nack { ssrc: _, reports } => {
+            s.stats.nacks += 1
+            s.handle_nack(reports)
+        }
+        .Pli(_) => {
+            s.stats.plis += 1
+            s.pending_request_keyframe = .Some(.Pli)
+        }
+        .Fir(_) => {
+            s.stats.firs += 1
+            s.pending_request_keyframe = .Some(.Fir)
+        }
+        _ => {}
+    }
+}
+
+fn StreamTx.handle_nack(mut s: StreamTx, entries: [webrtc.rtp.NackEntry]) {
+    let .Some(near) = s.rtx_cache.last_cached_seq_no() else { return }
+    let wanted: Vec<webrtc.rtp.SeqNo> = []
+    for e in entries { e.seq_nos_into(near, mut wanted) }
+    for seq_no in wanted { if s.rtx_cache.find(seq_no).is_some() { s.resends.push_back(seq_no) } }
+}
+
+fn StreamTx.push_sender_report(mut s: StreamTx, now: u64, now_unix: u64, mut feedback: std.VecDeque<webrtc.rtp.Rtcp>) {
+    feedback.push_back(.SenderReport(webrtc.rtp.SenderReport {
+        sender_info: webrtc.rtp.SenderInfo {
+            ssrc: s.ssrc, ntp_time: now_unix, rtp_time: s.current_rtp_time(now) ?? webrtc.media.MediaTime.ZERO
+            sender_packet_count: s.stats.packets.to_u32(), sender_octet_count: s.stats.bytes.to_u32()
+        }
+    }))
+    if s.media is .Some(m) {
+        feedback.push_back(.SourceDescription(webrtc.rtp.Descriptions { reports: [webrtc.rtp.Sdes { ssrc: s.ssrc, values: [(.Cname, m.cname.clone())] }] }))
+    }
+    s.last_sender_report = now
+}
+
+/// The RTP time of `now`, reckoned from the last packet written.
+fn StreamTx.current_rtp_time(s: StreamTx, now: u64) -> Option<webrtc.media.MediaTime> {
+    let .Some((time, wallclock)) = s.rtp_and_wallclock else { return .None }
+    let .Some(rate) = s.clock_rate else { return .None }
+    if wallclock > now { return .None }
+    .Some(webrtc.media.MediaTime.new(time.to_u64(), rate).add(webrtc.media.MediaTime.from_ns(now - wallclock)).rebase(rate))
+}
+
+fn StreamTx.poll_keyframe_request(mut s: StreamTx) -> Option<webrtc.media.KeyframeRequest> {
+    let .Some(kind) = s.pending_request_keyframe else { return .None }
+    s.pending_request_keyframe = .None
+    .Some(webrtc.media.KeyframeRequest { mid: s.midrid.mid, rid: s.midrid.rid, kind })
+}
+
+fn StreamTx.reset_buffers(mut s: StreamTx) {
+    s.queue.clear()
+    s.released = 0
+    s.resends.clear()
+    s.rtx_cache.clear()
+}
+
+/// Its statistics, or `.None` before the first media byte.
+pub fn StreamTx.take_stats(mut s: StreamTx, now: u64) -> Option<webrtc.stats.MediaEgressStats> {
+    if s.stats.bytes == 0 { return .None }
+    .Some(webrtc.stats.MediaEgressStats {
+        mid: s.midrid.mid, rid: s.midrid.rid, bytes: s.stats.bytes, packets: s.stats.packets, firs: s.stats.firs, plis: s.stats.plis
+        nacks: s.stats.nacks, rtt: s.stats.rtt, loss: s.stats.take_loss(), timestamp: now, remote: s.stats.remote
+    })
+}

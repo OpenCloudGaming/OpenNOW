@@ -1,0 +1,164 @@
+/// Which packets of a stream arrived, and the reports made from that. Mirrors
+/// `str0m::streams::{register, register_nack}`.
+namespace webrtc.streams
+
+/// How far behind the newest packet a missing one may be before it is given up.
+priv const MAX_MISORDER: u64 = 100
+/// How often one packet is asked for again.
+priv const MAX_NACKS: u8 = 5
+priv const NACK_WINDOW: u64 = MAX_MISORDER + 1
+
+@derive(Copy)
+priv struct PacketStatus { received: bool = false, nack_count: u8 = 0 }
+
+priv fn PacketStatus.needs_nack(p: PacketStatus) -> bool { !p.received && p.nack_count < MAX_NACKS }
+
+/// The packets from the oldest one still missing to the newest one seen.
+pub struct NackRegister { priv packets: Vec<PacketStatus>, priv active: Option<(u64, u64)> }
+
+pub fn NackRegister.new(max_seq_no: Option<webrtc.rtp.SeqNo>) -> NackRegister {
+    let r = NackRegister { packets: Vec.filled(NACK_WINDOW, PacketStatus {}), active: .None }
+    if max_seq_no is .Some(seq) { r.init_with_seq(seq.value) }
+    r
+}
+
+priv fn NackRegister.init_with_seq(mut r: NackRegister, seq: u64) {
+    r.active = .Some((seq, seq))
+    r.packets[seq % NACK_WINDOW].received = true
+}
+
+/// Whether the packet is new and not too old.
+pub fn NackRegister.accepts(r: NackRegister, seq_no: webrtc.rtp.SeqNo) -> bool {
+    let .Some((start, end)) = r.active else { return true }
+    let seq = seq_no.value
+    seq >= start && (seq > end || !r.packets[seq % NACK_WINDOW].received)
+}
+
+/// Notes an arrival and answers whether the packet is new.
+pub fn NackRegister.update(mut r: NackRegister, seq_no: webrtc.rtp.SeqNo) -> bool {
+    let seq = seq_no.value
+    let .Some((old_start, old_end)) = r.active else {
+        r.init_with_seq(seq)
+        return true
+    }
+    if seq < old_start { return false }
+    let new = seq > old_end || !r.packets[seq % NACK_WINDOW].received
+    let end = std.num.max(old_end, seq)
+    let start = std.num.max(old_start, if end > MAX_MISORDER { end - MAX_MISORDER } else { 0 })
+    while start < end && (start == seq || r.packets[start % NACK_WINDOW].received) { start += 1 }
+    for s in old_start..std.num.min(start, old_start + NACK_WINDOW + 1) { r.packets[s % NACK_WINDOW] = PacketStatus {} }
+    if seq >= start { r.packets[seq % NACK_WINDOW].received = true }
+    r.active = .Some((start, end))
+    new
+}
+
+pub fn NackRegister.max_seq(r: NackRegister) -> Option<webrtc.rtp.SeqNo> {
+    let .Some((_, end)) = r.active else { return .None }
+    .Some(webrtc.rtp.SeqNo.new(end))
+}
+
+/// What to ask for again now. Each packet named here counts as asked for once more.
+pub fn NackRegister.nack_entries(mut r: NackRegister) -> Vec<webrtc.rtp.NackEntry> {
+    let out: Vec<webrtc.rtp.NackEntry> = []
+    let .Some((start, end)) = r.active else { return out }
+    let next = start
+    loop {
+        while next <= end && !r.packets[next % NACK_WINDOW].needs_nack() { next += 1 }
+        if next > end { break }
+        let entry = webrtc.rtp.NackEntry { pid: next.to_u16(), blp: 0 }
+        r.packets[next % NACK_WINDOW].nack_count += 1
+        next += 1
+        for i in 0u16..16 {
+            if next >= end { break }
+            if r.packets[next % NACK_WINDOW].needs_nack() {
+                r.packets[next % NACK_WINDOW].nack_count += 1
+                entry.blp |= 1u16 << i
+            }
+            next += 1
+        }
+        out.push(entry)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct TimePoint { arrival: u64, rtp_time: u32, clock_rate: u32 }
+
+/// The change in transit time between two packets, in microseconds.
+@overflow(wrap)
+priv fn TimePoint.delta(a: TimePoint, b: TimePoint) -> f32 {
+    let rtp_diff = (a.rtp_time - b.rtp_time).to_i32()
+    let rdur = rtp_diff.to_f32() * 1_000_000.0 / a.clock_rate.to_f32()
+    let tdur = (webrtc.since(a.arrival, b.arrival) / webrtc.NS_PER_US).to_f32()
+    (tdur - rdur).abs()
+}
+
+/// Loss and jitter of one incoming stream, for receiver reports.
+pub struct ReceiverRegister {
+    priv nack: NackRegister
+    priv first: Option<u64>
+    priv count: u64
+    priv time_point_prior: Option<TimePoint>
+    priv expected_prior: i64
+    priv received_prior: i64
+    priv jitter: f32
+}
+
+pub fn ReceiverRegister.new(max_seq_no: Option<webrtc.rtp.SeqNo>) -> ReceiverRegister {
+    ReceiverRegister { nack: NackRegister.new(max_seq_no), first: .None, count: 0, time_point_prior: .None, expected_prior: 0, received_prior: 0, jitter: 0.0 }
+}
+
+/// Continues an earlier numbering, unless a packet was already counted.
+pub fn ReceiverRegister.start_from(mut r: ReceiverRegister, highest: Option<webrtc.rtp.SeqNo>) {
+    if r.max_seq().is_none() && highest.is_some() { r = ReceiverRegister.new(highest) }
+}
+
+pub fn ReceiverRegister.accepts(r: ReceiverRegister, seq: webrtc.rtp.SeqNo) -> bool { r.nack.accepts(seq) }
+pub fn ReceiverRegister.max_seq(r: ReceiverRegister) -> Option<webrtc.rtp.SeqNo> { r.nack.max_seq() }
+pub fn ReceiverRegister.nack_entries(mut r: ReceiverRegister) -> Vec<webrtc.rtp.NackEntry> { r.nack.nack_entries() }
+
+pub fn ReceiverRegister.update(mut r: ReceiverRegister, seq: webrtc.rtp.SeqNo, arrival: u64, rtp_time: u32, clock_rate: u32) -> bool {
+    if r.first.is_none() { r.first = .Some(seq.value) }
+    let new = r.nack.update(seq)
+    if new { r.count += 1 }
+    let tp = TimePoint { arrival, rtp_time, clock_rate }
+    if r.time_point_prior is .Some(prior) {
+        if prior.rtp_time == rtp_time { return new }
+        let d = tp.delta(prior)
+        r.jitter += (d - r.jitter) / 16.0
+    }
+    r.time_point_prior = .Some(tp)
+    new
+}
+
+/// The report since the last call. The caller sets the SSRC and the sender report fields.
+pub fn ReceiverRegister.reception_report(mut r: ReceiverRegister) -> Option<webrtc.rtp.ReceptionReport> {
+    let .Some(first) = r.first else { return .None }
+    let .Some(last) = r.max_seq() else { return .None }
+    let expected = last.value.to_i64() - first.to_i64() + 1
+    let received = r.count.to_i64()
+    let expected_interval = expected - r.expected_prior
+    let lost_interval = expected_interval - (received - r.received_prior)
+    r.expected_prior = expected
+    r.received_prior = received
+    .Some(webrtc.rtp.ReceptionReport {
+        ssrc: webrtc.rtp.Ssrc.new(0)
+        fraction_lost: if expected_interval == 0 || lost_interval == 0 { 0 } else { (lost_interval * 256 / expected_interval).to_u8() }
+        packets_lost: packets_lost(expected, received)
+        max_seq: last.value.to_u32()
+        jitter: r.jitter_in_rtp_ts()
+        last_sr_time: 0
+        last_sr_delay: 0
+    })
+}
+
+fn ReceiverRegister.jitter_in_rtp_ts(r: ReceiverRegister) -> u32 {
+    let .Some(tp) = r.time_point_prior else { return 0 }
+    (r.jitter / 1_000_000.0 * tp.clock_rate.to_f32()).round().to_u32()
+}
+
+/// Clamped to 24 signed bits. The lower limit is str0m's value, not RFC 3550's.
+priv fn packets_lost(expected: i64, received: i64) -> u32 {
+    let lost = expected - received
+    if lost > 0x7fffff { 0x7fffff } else if lost < -0x7fffff { 0x8000000 } else { lost.to_u32() }
+}

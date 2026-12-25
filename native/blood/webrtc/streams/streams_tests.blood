@@ -1,0 +1,182 @@
+namespace webrtc.streams
+
+priv const NOW: u64 = 100 * webrtc.NS_PER_SEC
+priv const MS: u64 = webrtc.NS_PER_MS
+priv const UNIX: u64 = 1_800_000_000 * webrtc.NS_PER_SEC
+priv const INTERVALS: ReportIntervals = ReportIntervals { audio: 750_000_000, video: 500_000_000 }
+
+priv fn midrid() -> webrtc.media.MidRid { webrtc.media.MidRid { mid: webrtc.media.Mid.from_str("0") } }
+priv fn ssrc(n: u32) -> webrtc.rtp.Ssrc { webrtc.rtp.Ssrc.new(n) }
+
+priv fn cached(n: u64, at: u64) -> webrtc.rtp.RtpPacket {
+    webrtc.rtp.RtpPacket { seq_no: seq(n), time: webrtc.media.MediaTime.ZERO, header: webrtc.rtp.RtpHeader {}, payload: [n.to_u8()], timestamp: at, nackable: true }
+}
+
+priv fn holds(c: RtxCache, n: u64) -> bool {
+    let .Some(slot) = c.find(seq(n)) else { return false }
+    let .Some(p) = c.packet(slot) else { return false }
+    p.payload[0] == n.to_u8()
+}
+
+test "the retransmission cache evicts by age and grows to its limit" {
+    let sized = RtxCache.new(0, 3000 * MS)
+    sized.cache_sent_packet(cached(1, NOW), NOW)
+    assert holds(sized, 1)
+
+    let no_age = RtxCache.new(10, 0)
+    no_age.cache_sent_packet(cached(1, NOW), NOW)
+    no_age.cache_sent_packet(cached(2, NOW), NOW + 1)
+    assert !holds(no_age, 1)
+
+    let back = RtxCache.new(100, 3000 * MS)
+    for i in 1..201u64 { back.cache_sent_packet(cached(201 - i, NOW), NOW + i * 10 * MS) }
+    assert holds(back, 200) && !holds(back, 100) && !holds(back, 101)
+
+    let aged = RtxCache.new(400, 1000 * MS)
+    for i in 1..201u64 { aged.cache_sent_packet(cached(i, NOW), NOW + i * 10 * MS) }
+    assert !holds(aged, 99) && holds(aged, 100) && holds(aged, 200)
+    assert aged.last_cached_seq_no() == .Some(seq(200))
+    aged.clear()
+    assert !holds(aged, 200) && aged.last_cached_seq_no().is_none()
+}
+
+test "round trip times come from the compact NTP fields" {
+    let sent = webrtc.compact_ntp(UNIX)
+    let .Some(rtt) = calculate_rtt(UNIX + 150 * MS, webrtc.compact_ntp_delay(100 * MS), sent) else { assert false }
+    assert rtt > 49 * MS && rtt < 51 * MS
+    assert calculate_rtt(UNIX, 0, sent).is_none() && calculate_rtt(UNIX, 1000, sent).is_none()
+}
+
+test "the byte history covers one second" {
+    let h = ByteHistory {}
+    h.push(NOW, 10)
+    h.push(NOW + 500 * MS, 20)
+    assert h.sum() == 30
+    h.purge_old(NOW + 1000 * MS)
+    assert h.sum() == 30
+    h.push(NOW + 1001 * MS, 5)
+    assert h.sum() == 25
+}
+
+test "a stream that resumes behind its old time moves forward" {
+    let s = StreamRx.new(ssrc(7), midrid(), false)
+    let rate = webrtc.media.Frequency.NINETY_KHZ
+    s.last_time = .Some(webrtc.media.MediaTime.new(1, rate))
+    let h = webrtc.rtp.RtpHeader { payload_type: webrtc.media.Pt.new(96), sequence_number: 42, timestamp: 0, ssrc: ssrc(7) }
+    let n = s.extend_seq(h, false, .None)
+    let receipt = s.update_register(NOW, h, rate, false, n)
+    assert receipt.time.numer() > 1 && receipt.is_new_packet && !s.paused
+    let .Some(p) = s.poll_paused() else { assert false }
+    assert !p.paused && s.poll_paused().is_none()
+    s.handle_timeout(NOW + 1499 * MS)
+    assert s.poll_paused().is_none()
+    s.handle_timeout(NOW + 1500 * MS)
+    let .Some(q) = s.poll_paused() else { assert false }
+    assert q.paused
+}
+
+priv fn video() -> webrtc.format.PayloadParams {
+    webrtc.format.PayloadParams.new(webrtc.media.Pt.new(96), .Some(webrtc.media.Pt.new(97)), webrtc.format.CodecSpec { codec: .H264, clock_rate: webrtc.media.Frequency.NINETY_KHZ })
+}
+
+priv fn write(mut s: StreamTx, n: u64, move payload: Vec<u8>) {
+    let w = webrtc.rtp.RtpWrite.new(webrtc.media.Pt.new(96), seq(n), n.to_u32() * 3000, NOW, move payload)
+    w.nackable = true
+    s.write_rtp(move w)
+}
+
+test "reports use the interval of the stream's kind" {
+    let rx = StreamRx.new(ssrc(7), midrid(), false)
+    assert rx.receiver_report_at(INTERVALS) == webrtc.ALREADY_HAPPENED
+    rx.last_receiver_report = NOW
+    assert rx.receiver_report_at(INTERVALS) == NOW + 750 * MS
+    rx.set_rtx(ssrc(8))
+    assert rx.receiver_report_at(INTERVALS) == NOW + 500 * MS
+    let tx = StreamTx.new(ssrc(42), .None, midrid(), false)
+    assert tx.sender_report_at(INTERVALS) == webrtc.NOT_HAPPENING
+    tx.media = .Some(TxMedia { is_audio: true, cname: "c" })
+    tx.last_sender_report = NOW
+    assert tx.sender_report_at(INTERVALS) == NOW + 750 * MS
+}
+
+test "a sent packet is repeated on request, up to the retransmission share" {
+    let all = Streams.new(true)
+    let at = all.declare_tx(ssrc(1), .Some(ssrc(2)), midrid())
+    all.set_tx_media(midrid().mid, false, "cname")
+    let exts = webrtc.rtp.ExtensionMap.empty()
+    let buf: Vec<u8> = []
+    let big = Vec.zeroed_u8(1000)
+    for n in 0..10u64 { write(mut all.tx[at], n, big.clone()) }
+    assert all.next_to_send().is_none() && all.poll_timeout(INTERVALS) == .Some(webrtc.ALREADY_HAPPENED)
+
+    let feedback: std.VecDeque<webrtc.rtp.Rtcp> = std.VecDeque.new()
+    all.handle_timeout(NOW, UNIX, ssrc(1), false, INTERVALS, mut feedback)
+    assert feedback.len() == 2 && feedback.pop_front() is .Some(.SenderReport(_)) && feedback.pop_front() is .Some(.SourceDescription(_))
+    for n in 0..10u64 {
+        assert all.next_to_send() == .Some(at)
+        let .Some(r) = all.tx[at].poll_packet(NOW, exts, .None, [video()], mut buf) else { assert false }
+        assert r.seq_no.value == n && r.payload_size == 1000 && r.header.ssrc == ssrc(1)
+    }
+    assert all.next_to_send().is_none()
+
+    all.tx[at].handle_rtcp(UNIX, .Nack { ssrc: ssrc(1), reports: [webrtc.rtp.NackEntry { pid: 3, blp: 3 }] })
+    let .Some(r) = all.tx[at].poll_packet(NOW + 100 * MS, exts, .None, [video()], mut buf) else { assert false }
+    assert r.header.ssrc == ssrc(2) && r.header.payload_type == webrtc.media.Pt.new(97) && r.header.sequence_number == 0 && r.payload_size == 1002
+    assert buf[r.header.header_len] == 0 && buf[r.header.header_len + 1] == 3
+    let .Some(second) = all.tx[at].poll_packet(NOW + 160 * MS, exts, .None, [video()], mut buf) else { assert false }
+    assert second.seq_no.value == 1 && buf[second.header.header_len + 1] == 4
+    assert all.tx[at].poll_packet(NOW + 220 * MS, exts, .None, [video()], mut buf).is_none()
+    assert all.next_to_send().is_none()
+
+    let .Some(stats) = all.tx[at].take_stats(NOW) else { assert false }
+    assert stats.packets == 12 && stats.bytes == 12_000 && stats.nacks == 1 && stats.loss.is_none()
+}
+
+test "streams with packets take turns" {
+    let all = Streams.new(false)
+    let a = all.declare_tx(ssrc(1), .None, midrid())
+    let b = all.declare_tx(ssrc(3), .None, webrtc.media.MidRid { mid: webrtc.media.Mid.from_str("1") })
+    let exts = webrtc.rtp.ExtensionMap.empty()
+    let buf: Vec<u8> = []
+    let feedback: std.VecDeque<webrtc.rtp.Rtcp> = std.VecDeque.new()
+    for n in 0..2u64 {
+        write(mut all.tx[a], n, [1])
+        write(mut all.tx[b], n, [2])
+    }
+    all.handle_timeout(NOW, UNIX, ssrc(1), false, INTERVALS, mut feedback)
+    let order: Vec<u64> = []
+    for i in 0..4u64 {
+        let .Some(k) = all.next_to_send() else { assert false }
+        order.push(k)
+        assert all.tx[k].poll_packet(NOW + i, exts, .None, [video()], mut buf).is_some()
+    }
+    assert order == [a, b, a, b]
+}
+
+test "an unknown payload type drops the packet instead of blocking the queue" {
+    let s = StreamTx.new(ssrc(1), .None, midrid(), false)
+    let exts = webrtc.rtp.ExtensionMap.empty()
+    let buf: Vec<u8> = []
+    write(mut s, 0, [1])
+    s.released = 1
+    assert s.poll_packet(NOW, exts, .None, [], mut buf).is_none() && s.queue.is_empty() && !s.is_ready()
+}
+
+test "loss is weighed by the packets each report covers" {
+    let t = TxStats { losses: .Some([Loss { seq_no: 30, fraction: 0.5 }, Loss { seq_no: 0, fraction: 0.9 }, Loss { seq_no: 10, fraction: 0.1 }]) }
+    let .Some(loss) = t.take_loss() else { assert false }
+    assert (loss - 11.0 / 30.0).abs() < 0.0001
+    assert t.take_loss().is_none()
+}
+
+test "a new SSRC takes over the stream its rid or mid names" {
+    let s = Streams.new(false)
+    assert !s.map_dynamic(ssrc(11), midrid(), false, false) && s.rx.is_empty()
+    assert !s.map_dynamic(ssrc(10), midrid(), true, false)
+    assert !s.map_dynamic(ssrc(11), midrid(), false, false)
+    assert s.lookup_rx(NOW, ssrc(11)) == .Some((midrid().mid, ssrc(10)))
+    assert s.map_dynamic(ssrc(20), midrid(), true, false)
+    assert s.rx.len() == 1 && s.rx[0].ssrc == ssrc(20) && s.rx[0].rtx == .Some(ssrc(11))
+    assert s.lookup_rx(NOW, ssrc(11)) == .Some((midrid().mid, ssrc(20))) && s.lookup_rx(NOW, ssrc(10)).is_none()
+    assert s.remove_rx(ssrc(20)) && s.lookup_rx(NOW, ssrc(11)).is_none()
+}

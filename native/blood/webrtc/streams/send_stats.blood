@@ -1,0 +1,68 @@
+namespace webrtc.streams
+
+/// Counters of one outgoing stream, mirroring `str0m::streams::StreamTxStats`.
+struct TxStats {
+    bytes: u64 = 0
+    packets: u64 = 0
+    firs: u64 = 0
+    plis: u64 = 0
+    nacks: u64 = 0
+    rtt: Option<u64> = .None
+    remote: Option<webrtc.stats.RemoteIngressStats> = .None
+    /// Loss by sequence number since the last statistics event, or `.None` when statistics are off.
+    losses: Option<Vec<Loss>>
+    sent: ByteHistory = ByteHistory {}
+    resent: ByteHistory = ByteHistory {}
+}
+
+@derive(Copy)
+struct Loss { seq_no: u64, fraction: f32 }
+
+fn TxStats.count(mut t: TxStats, bytes: u64, is_resend: bool, now: u64) {
+    t.packets += 1
+    t.bytes += bytes
+    if is_resend { t.resent.push(now, bytes) } else { t.sent.push(now, bytes) }
+}
+
+/// The share of retransmitted bytes in the last second.
+fn TxStats.resend_ratio(mut t: TxStats, now: u64) -> f32 {
+    t.sent.purge_old(now)
+    t.resent.purge_old(now)
+    let total = t.sent.sum() + t.resent.sum()
+    if total == 0 { 0.0 } else { t.resent.sum().to_f32() / total.to_f32() }
+}
+
+fn TxStats.handle_report(mut t: TxStats, now_unix: u64, last_sent: webrtc.rtp.SeqNo, r: webrtc.rtp.ReceptionReport) {
+    t.rtt = calculate_rtt(now_unix, r.last_sr_delay, r.last_sr_time)
+    let seq_no = webrtc.rtp.extend_u32(.Some(last_sent.value), r.max_seq)
+    t.remote = .Some(webrtc.stats.RemoteIngressStats { jitter: r.jitter, maximum_sequence_number: webrtc.rtp.SeqNo.new(seq_no), packets_lost: r.packets_lost.to_u64() })
+    let loss = Loss { seq_no, fraction: r.fraction_lost.to_f32() / 255.0 }
+    match move t.losses {
+        .Some(v) => {
+            v.push(loss)
+            t.losses = .Some(move v)
+        }
+        .None => { t.losses = .None }
+    }
+}
+
+/// The loss since the last call, weighed by how many packets each report covers.
+fn TxStats.take_loss(mut t: TxStats) -> Option<f32> {
+    let losses = match move t.losses {
+        .Some(v) => move v,
+        .None => {
+            t.losses = .None
+            return .None
+        }
+    }
+    losses.sort_by(|a, b| a.seq_no.cmp(b.seq_no))
+    let value: f32 = 0.0
+    let total: u64 = 0
+    for i in 1..losses.len() {
+        let weight = losses[i].seq_no - losses[i - 1].seq_no
+        value += losses[i].fraction * weight.to_f32()
+        total += weight
+    }
+    if losses.is_empty() { t.losses = .Some([]) } else { t.losses = .Some([losses[losses.len() - 1]]) }
+    if total == 0 { .None } else { .Some(value / total.to_f32()) }
+}
