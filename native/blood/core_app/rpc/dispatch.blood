@@ -113,6 +113,8 @@ priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { 
         "communityProxy.provision" => Answer.of(c.community.provision_proxy(c.gfn.accounts.device_id()) catch {
             core_app.Failure { message } => fail refusal("community_proxy_failed", message)
         })
+        "discord.activity.sync" => Answer.of(c.discord.sync(params) catch { core_app.Failure { message } => fail refusal("discord_rpc_failed", message) })
+        "discord.activity.clear" => Answer.of(c.discord.clear() catch { core_app.Failure { message } => fail refusal("discord_rpc_failed", message) })
         "network.regions.list" => Answer.of(c.gfn.regions(c.settings_now())?)
         "network.regions.ping" => Answer.of(core_app.network.ping_regions(params, c.settings_now()) catch {
             core_app.Failure { message } => fail refusal("region_ping_failed", message)

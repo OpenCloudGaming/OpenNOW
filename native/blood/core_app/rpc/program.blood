@@ -23,6 +23,7 @@ pub fn run_core(data_dir: str) -> () needs { Machine, std.sys.Env } fails { core
     let delivered = Shared.new(std.sync.WaitFlag.new())
     let events = start_analytics(core, delivered)
     let artwork = start_artwork(core, output)
+    let discord = start_discord(core)
     let workers = Workers.new()
     let served = if writer.is_some() { try serve(core, output, mut workers) } else { Result<(), core_app.Failure>.Err(core_app.Failure.new("Could not start the output thread")) }
     if served.is_ok() {
@@ -47,6 +48,8 @@ pub fn run_core(data_dir: str) -> () needs { Machine, std.sys.Env } fails { core
     join(move events)
     Shared.release(move delivered)
     artwork.join()
+    core.with { c => c.discord.shutdown() }
+    join(move discord)
     workers.join()
     output.release()
     join(move writer)
@@ -159,4 +162,21 @@ priv fn start_artwork(core: Shared<Core>, output: Output) -> Workers needs { Mac
         }
     }
     running
+}
+
+/// Keeps Discord's activity up to date. The connection closes with the process, which removes it.
+priv fn start_discord(core: Shared<Core>) -> Option<std.sys.Thread<()>> needs { Machine } {
+    match move std.sys.Thread.spawn(core.share(), std.sys.Thread.Options { name: .Some("opennow-discord") }, { move shared =>
+        shared.with { c => c.discord.run() }
+        Shared.release_with(move shared) { move last => last.release() }
+    }) {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            Shared.release_with(move arg) { move last => last.release() }
+            core.with { c => c.discord.shutdown() }
+            std.sys.Stdio.eprintln("opennow-core: discord presence worker failed to start: ${core_app.io_text(error)}")
+            .None
+        }
+    }
 }

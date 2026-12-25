@@ -11,7 +11,7 @@ priv bundle Program = {
     core_app.update_apply.Sys,
     core_app.dbus.Sockets,
     core_app.keyring.Credentials,
-    core_app.keyring.Keychain, core_services.media.Sys,
+    core_app.keyring.Keychain, core_services.media.Sys, core_services.discord.Sys,
 }
 
 const LIMIT_NS: u64 = 10_000_000_000
