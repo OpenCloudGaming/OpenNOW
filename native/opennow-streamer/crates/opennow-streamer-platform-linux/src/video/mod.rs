@@ -127,12 +127,12 @@ pub(crate) fn open_vaapi(format: StreamFormat) -> Result<Box<dyn VideoDecoder>> 
 }
 
 #[cfg(feature = "vaapi")]
-pub(crate) fn probe_vaapi() -> std::result::Result<String, String> {
+pub(crate) fn probe_vaapi() -> std::result::Result<(String, Option<[u32; 2]>), String> {
     vaapi::VaApiDecoder::probe()
 }
 
 #[cfg(not(feature = "vaapi"))]
-pub(crate) fn probe_vaapi() -> std::result::Result<String, String> {
+pub(crate) fn probe_vaapi() -> std::result::Result<(String, Option<[u32; 2]>), String> {
     Err("crate was built without the vaapi feature".to_owned())
 }
 #[cfg(all(feature = "ffmpeg", feature = "vulkan"))]

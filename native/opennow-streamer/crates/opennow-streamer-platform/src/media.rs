@@ -3642,9 +3642,12 @@ fn run_embedded_linux_monitor(
                         }) {
                         Ok(_) if !playback_started => {
                             playback_started = true;
-                            let _ = shared.feedback.send(MediaFeedback::PlaybackStarted {
-                                backend: backend_label,
-                            });
+                            let backend = if lease.context().api == crate::GraphicsApi::OpenGl {
+                                "Linux decoder/embedded OpenGL"
+                            } else {
+                                backend_label
+                            };
+                            let _ = shared.feedback.send(MediaFeedback::PlaybackStarted { backend });
                         }
                         Ok(_) => {}
                         Err(message) => {

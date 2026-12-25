@@ -623,7 +623,9 @@ fn h264_capability(
         platform: "linux",
         codecs: vec![
             CodecCapability {
-                max_decode_dimensions: None,
+                max_decode_dimensions: decoder.max_decode_dimensions.filter(|_| h264_available).map(
+                    |[width, height]| opennow_streamer_protocol::DecodeDimensions { width, height },
+                ),
                 hdr_supported: None,
                 hdr_color_qualities: None,
                 color_qualities: None,
@@ -1003,6 +1005,29 @@ mod tests {
         assert_eq!(
             select_embedded_fallback("auto", stream, &[cuda]).path,
             LinuxVideoPath::Software
+        );
+    }
+
+    #[test]
+    fn vaapi_h264_reports_the_probed_decode_limit() {
+        let mut capabilities = snapshot(false, false, false, true, vec!["x11"]);
+        capabilities.decoders.retain(|decoder| decoder.name != "vaapi-h264");
+        capabilities.decoders.push(BackendCapability {
+            max_decode_dimensions: Some([2048, 1152]),
+            ..capability("vaapi-h264", true)
+        });
+        let backend = h264_capability("vaapi", "vaapi-h264", &capabilities, "x11");
+        let h264 = backend
+            .codecs
+            .iter()
+            .find(|codec| codec.codec == "h264")
+            .unwrap();
+        assert!(h264.available);
+        assert_eq!(
+            h264.max_decode_dimensions
+                .as_ref()
+                .map(|limit| (limit.width, limit.height)),
+            Some((2048, 1152))
         );
     }
 

@@ -223,7 +223,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
                 libva::VAProfile::VAProfileH264Main,
                 libva::VAEntrypoint::VAEntrypointVLD,
             )
-            .expect("Could not create initial VAConfig!");
+            .unwrap_or_else(|error| panic!("Could not create initial VAConfig: {error}"));
         let context = display
             .create_context::<<V as VideoFrame>::MemDescriptor>(
                 &config,
@@ -232,7 +232,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
                 None,
                 true,
             )
-            .expect("Could not create initial VAContext!");
+            .unwrap_or_else(|error| panic!("Could not create initial VAContext: {error}"));
         Self {
             display: display,
             context: context,
@@ -303,16 +303,20 @@ pub struct VaapiPicture<V: VideoFrame> {
 }
 
 impl<V: VideoFrame> VaapiPicture<V> {
-    pub fn new(timestamp: u64, context: Rc<Context>, backing_frame: V) -> Self {
+    pub fn new(
+        timestamp: u64,
+        context: Rc<Context>,
+        backing_frame: V,
+    ) -> anyhow::Result<Self> {
         let display = context.display();
         let surface = backing_frame
             .to_native_handle(display)
-            .expect("Failed to export video frame to vaapi picture!")
+            .map_err(|error| anyhow!("Failed to export video frame to vaapi picture: {error}"))?
             .into();
-        Self {
+        Ok(Self {
             backing_frame: Arc::new(backing_frame),
             picture: Picture::new(timestamp, context, surface),
-        }
+        })
     }
 
     pub fn surface(&self) -> &Surface<V::MemDescriptor> {

@@ -53,6 +53,12 @@ exact image, kernel, media and GPU drivers, and decoded-frame import on the devi
 Verify that frames reach the display, then disable the hardware device and confirm
 that startup or streaming fails without CPU decoding or composition.
 
+On Linux desktop builds with the default policy, OpenNOW can use hardware OpenGL
+when Vulkan exposes no hardware device. The EGL path imports SDR NV12 DMA-BUFs
+from the decoder and converts them on the GPU. Use H.264 with HDR off on older
+GPUs such as the Radeon HD 6770M. The Qt stream item and overlays share the
+OpenGL scene graph.
+
 ## CI checks and manual builds
 
 Pull requests to `main` and pushes to `main` run workflow lint, packaging-contract

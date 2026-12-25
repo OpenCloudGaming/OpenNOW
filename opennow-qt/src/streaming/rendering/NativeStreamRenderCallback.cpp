@@ -3,6 +3,7 @@
 
 #include "streaming/NativeStreamRuntime.h"
 #include "streaming/rendering/LinuxVulkanGraphics.h"
+#include "streaming/rendering/LinuxOpenGlVideo.h"
 #include "streaming/rendering/StreamPresentTimings.h"
 #include "streaming/rendering/StreamSwapStallWatchdog.h"
 #include "streaming/rendering/StreamVideoRenderCallback.h"
@@ -87,6 +88,17 @@ public:
             // can invalidate and restore its internal backend state.
             ExternalCommandScope externalCommands(commandBuffer);
             switch (rhi->backend()) {
+#ifdef OPENNOW_LINUX_OPENGL_VIDEO
+            case QRhi::OpenGLES2:
+                if (!m_openGlVideo.initialize()) {
+                    reportFailure(QStringLiteral("OpenGL video requires hardware acceleration and EGL DMA-BUF import."));
+                    return;
+                }
+                context.graphics_api = OPENNOW_STREAMER_GRAPHICS_API_OPENGL;
+                context.device = QOpenGLContext::currentContext();
+                context.queue = context.device; // One command stream on this context.
+                break;
+#endif
 #if defined(Q_OS_WIN)
             case QRhi::D3D11: {
                 const auto *handles = static_cast<const QRhiD3D11NativeHandles *>(
@@ -293,6 +305,14 @@ public:
             // Native command-buffer handles can change when QRhi begins an external section, so
             // query them only after beginExternal(), as required by the QRhi contract.
             switch (m_rhi->backend()) {
+#ifdef OPENNOW_LINUX_OPENGL_VIDEO
+            case QRhi::OpenGLES2:
+                status = m_openGlVideo.convert(frame, info, recorded);
+                if (status == OPENNOW_STREAMER_OK)
+                    m_runtime->publishDecodedDisplaySize(QSize(int(info.width), int(info.height)),
+                                                         m_presentationGeneration);
+                break;
+#endif
 #if defined(Q_OS_WIN)
             case QRhi::D3D11: {
                 const auto *handles = static_cast<const QRhiD3D11NativeHandles *>(
@@ -322,11 +342,12 @@ public:
                 m_runtime->releaseFrame(frame);
                 return;
             }
-            if (!command.command_buffer) {
+            if (m_rhi->backend() != QRhi::OpenGLES2 && !command.command_buffer) {
                 m_runtime->releaseFrame(frame);
                 return;
             }
-            status = m_runtime->recordFrame(frame, command, &info, &recorded);
+            if (command.command_buffer)
+                status = m_runtime->recordFrame(frame, command, &info, &recorded);
         }
 
         if (m_presentationGeneration != m_runtime->presentationGeneration()
@@ -342,11 +363,18 @@ public:
         }
         if (status == OPENNOW_STREAMER_GRAPHICS_UNSUPPORTED) {
             if (frame) m_runtime->releaseFrame(frame);
+#ifdef OPENNOW_LINUX_OPENGL_VIDEO
+            if (m_rhi->backend() == QRhi::OpenGLES2) {
+                reportFailure(QStringLiteral("OpenGL video requires a compatible SDR NV12 hardware decoder surface. Use H.264 with HDR off and export diagnostics if import fails."),
+                              NativeStreamRuntime::PresentationFailure::Unsupported);
+                return;
+            }
+#endif
             reportFailure(QStringLiteral("OpenNOW's current Vulkan graphics device cannot import the hardware decoder's video frames, so reconnecting would fail the same way. Select Video backend: Software (CPU) in Stream settings, or export diagnostics. Your cloud session is still running."),
                           NativeStreamRuntime::PresentationFailure::Unsupported);
             return;
         }
-        if (status != OPENNOW_STREAMER_OK || !frame || recorded.resource == 0
+        if (status != OPENNOW_STREAMER_OK || recorded.resource == 0
             || recorded.width == 0 || recorded.height == 0
             || (recorded.texture_format != OPENNOW_STREAMER_TEXTURE_FORMAT_RGBA8
                 && recorded.texture_format != OPENNOW_STREAMER_TEXTURE_FORMAT_RGB10A2
@@ -773,6 +801,9 @@ public:
         m_senderFramesDeferred.store(0);
         m_senderMode.store(-1);
         m_textures.release();
+#ifdef OPENNOW_LINUX_OPENGL_VIDEO
+        m_openGlVideo.reset();
+#endif
         m_interpolator.release();
         m_pacer.reset();
         m_swapTimings.reset();
@@ -839,6 +870,9 @@ private:
     std::uint32_t m_reportedColorSpace = 0;
     int m_reportedOutputBits = 0;
     StreamVideoTextureRenderer m_textures;
+#ifdef OPENNOW_LINUX_OPENGL_VIDEO
+    LinuxOpenGlVideo m_openGlVideo;
+#endif
     std::unique_ptr<StreamFrameSnapshot> m_snapshot;
     quint64 m_snapshotRequest = 0;
     StreamPresentTimings m_swapTimings;

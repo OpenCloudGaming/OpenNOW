@@ -15,6 +15,7 @@
 #include "input/WindowWheelRegion.h"
 #include "localization/Localization.h"
 #include "streaming/rendering/LinuxVulkanGraphics.h"
+#include "streaming/rendering/LinuxOpenGlVideo.h"
 #include "streaming/rendering/HdrOutput.h"
 #include "streaming/rendering/HdrChromeEffect.h"
 #include "streaming/rendering/FrameGenerationBenchmark.h"
@@ -156,6 +157,40 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
     QQuickStyle::setStyle(u"Basic"_s);
 
     QGuiApplication application(argc, argv);
+#if defined(OPENNOW_LINUX_OPENGL_VIDEO) && !defined(NO_SOFT_RENDERING)
+    if (QGuiApplication::platformName() == u"xcb"_s
+            || QGuiApplication::platformName().startsWith(u"wayland"_s)) {
+        bool hardwareVulkan = false;
+#if QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
+        QVulkanInstance probe;
+        if (probe.create()) {
+            auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+                probe.getInstanceProcAddr("vkEnumeratePhysicalDevices"));
+            uint32_t count = 0;
+            if (enumerate && enumerate(probe.vkInstance(), &count, nullptr) == VK_SUCCESS) {
+                QList<VkPhysicalDevice> devices(count);
+                if (enumerate(probe.vkInstance(), &count, devices.data()) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        VkPhysicalDeviceProperties properties{};
+                        probe.functions()->vkGetPhysicalDeviceProperties(devices[i], &properties);
+                        if (properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU)
+                            hardwareVulkan = true;
+                    }
+                }
+            }
+        }
+#endif
+        if (!hardwareVulkan) {
+            if (QGuiApplication::platformName() == u"xcb"_s
+                    && !qEnvironmentVariableIsSet("QT_XCB_GL_INTEGRATION"))
+                qputenv("QT_XCB_GL_INTEGRATION", "xcb_egl");
+            if (LinuxOpenGlVideo::isAvailable()) {
+                QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+                qInfo("Hardware Vulkan unavailable. Using OpenGL for video presentation.");
+            }
+        }
+    }
+#endif
 #if (defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)) && defined(NO_SOFT_RENDERING)
 #if !QT_CONFIG(vulkan) || !__has_include(<vulkan/vulkan.h>)
     qCritical("NO_SOFT_RENDERING requires a Qt build with Vulkan support.");

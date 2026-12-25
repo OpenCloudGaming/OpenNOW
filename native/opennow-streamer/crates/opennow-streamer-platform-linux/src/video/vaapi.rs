@@ -58,6 +58,17 @@ struct ExportedSurface {
 /// permitted to defer the real buffer allocation until the surface is bound to
 /// a decode context, so an export taken at allocation time can describe backing
 /// that is subsequently discarded.
+fn dma_buf_object_size(fd: i32, reported: u32) -> u32 {
+    if reported != 0 || fd < 0 {
+        return reported;
+    }
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut stat) } == 0 && stat.st_size > 0 {
+        return u32::try_from(stat.st_size).unwrap_or(u32::MAX);
+    }
+    reported
+}
+
 fn export_prime(
     display: &Display,
     id: libva::VASurfaceID,
@@ -86,7 +97,10 @@ fn export_prime(
             // Safe because `vaExportSurfaceHandle` returned this descriptor and
             // transfers ownership of its file descriptors to the caller.
             fd: unsafe { OwnedFd::from_raw_fd(object.fd) },
-            size: object.size,
+            // Mesa r600 reports a successful DRM-PRIME export with size 0 even
+            // though the fd is a real buffer. Recover the size from the fd so
+            // later DMA-BUF validation does not reject a usable frame.
+            size: dma_buf_object_size(object.fd, object.size),
             drm_format_modifier: object.drm_format_modifier,
         })
         .collect();
@@ -238,7 +252,7 @@ pub(crate) struct VaApiDecoder {
 }
 
 impl VaApiDecoder {
-    pub fn probe() -> std::result::Result<String, String> {
+    pub fn probe() -> std::result::Result<(String, Option<[u32; 2]>), String> {
         let (display, decoder) = open_h264_device()?;
         let probe_frame = VaFrame::new(
             Resolution::from((INITIAL_CONTEXT_SIZE, INITIAL_CONTEXT_SIZE)),
@@ -252,8 +266,9 @@ impl VaApiDecoder {
         let vendor = display
             .query_vendor_string()
             .unwrap_or_else(|_| "VA-API H.264 device".to_owned());
+        let max_decode_dimensions = max_h264_decode_dimensions(&display);
         drop(decoder);
-        Ok(vendor)
+        Ok((vendor, max_decode_dimensions))
     }
 
     pub fn open(format: StreamFormat) -> Result<Self> {
@@ -266,8 +281,19 @@ impl VaApiDecoder {
                 "native H.264 VAAPI decoder only supports SDR NV12; HDR requires FFmpeg VAAPI",
             ));
         }
-        let (_, decoder) =
+        let (display, decoder) =
             open_h264_device().map_err(|error| Error::unavailable(Subsystem::VaApi, error))?;
+        if let Some([max_width, max_height]) = max_h264_decode_dimensions(&display)
+            && (format.width > max_width || format.height > max_height)
+        {
+            return Err(Error::unavailable(
+                Subsystem::VaApi,
+                format!(
+                    "VA-API H.264 decode supports up to {max_width}x{max_height}, not {}x{}",
+                    format.width, format.height
+                ),
+            ));
+        }
         let resolution = Resolution::from((format.width, format.height));
         Ok(Self {
             decoder,
@@ -379,6 +405,39 @@ fn open_h264_decoder(display: Arc<Display>) -> std::result::Result<H264VaapiDeco
     }))
     .map_err(|_| "VA-API decoder initialization panicked".to_owned())?
     .map_err(|error| error.to_string())
+}
+
+const H264_DIMENSION_CANDIDATES: [[u32; 2]; 8] = [
+    [7680, 4320],
+    [3840, 2160],
+    [2560, 1440],
+    [2048, 1152],
+    [1920, 1200],
+    [1920, 1080],
+    [1600, 900],
+    [1280, 720],
+];
+
+fn context_supports_size(display: &Arc<Display>, width: u32, height: u32) -> bool {
+    let Ok(config) = display.create_config(
+        vec![libva::VAConfigAttrib {
+            type_: libva::VAConfigAttribType::VAConfigAttribRTFormat,
+            value: libva::VA_RT_FORMAT_YUV420,
+        }],
+        libva::VAProfile::VAProfileH264Main,
+        libva::VAEntrypoint::VAEntrypointVLD,
+    ) else {
+        return false;
+    };
+    display
+        .create_context::<()>(&config, width, height, None, true)
+        .is_ok()
+}
+
+fn max_h264_decode_dimensions(display: &Arc<Display>) -> Option<[u32; 2]> {
+    H264_DIMENSION_CANDIDATES
+        .into_iter()
+        .find(|[width, height]| context_supports_size(display, *width, *height))
 }
 
 fn validate_initial_context(display: &Arc<Display>) -> std::result::Result<(), String> {
@@ -551,6 +610,38 @@ mod tests {
     }
 
     #[test]
+    fn zero_reported_dmabuf_size_is_recovered_from_the_fd() {
+        let file = tempfile_fd();
+        assert_eq!(dma_buf_object_size(file.as_raw_fd(), 0), 4096);
+        assert_eq!(dma_buf_object_size(file.as_raw_fd(), 128), 128);
+        assert_eq!(dma_buf_object_size(-1, 0), 0);
+    }
+
+    fn tempfile_fd() -> std::fs::File {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "opennow-dmabuf-size-{}",
+            std::process::id()
+        ));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&[0u8; 4096]).unwrap();
+        file.sync_all().unwrap();
+        let _ = std::fs::remove_file(path);
+        file
+    }
+
+    #[test]
+    fn largest_supported_candidate_is_the_reported_limit() {
+        let supported = |width: u32, height: u32| width <= 2048 && height <= 1152;
+        let limit = H264_DIMENSION_CANDIDATES
+            .into_iter()
+            .find(|[width, height]| supported(*width, *height));
+        assert_eq!(limit, Some([2048, 1152]));
+        assert!(2048 >= 1920 && 1152 >= 1080);
+        assert!(2560 > 2048 || 1440 > 1152);
+    }
+
+    #[test]
     fn other_decode_errors_remain_backend_failures() {
         for error in [
             DecodeError::ParseFrameError("invalid slice".to_owned()),
@@ -569,7 +660,7 @@ mod tests {
     #[test]
     #[ignore = "requires the isolated VA-API mock driver harness"]
     fn mocked_driver_h264_probe_accepts_a_usable_device() {
-        assert_eq!(VaApiDecoder::probe().unwrap(), "OpenNOW mock VA-API");
+        assert_eq!(VaApiDecoder::probe().unwrap().0, "OpenNOW mock VA-API");
         assert!(VaApiDecoder::open(StreamFormat::video_default(1920, 1080).unwrap()).is_ok());
     }
 

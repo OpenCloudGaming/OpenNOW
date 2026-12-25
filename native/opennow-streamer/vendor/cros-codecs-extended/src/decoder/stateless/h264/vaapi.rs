@@ -531,7 +531,7 @@ impl<V: VideoFrame> StatelessH264DecoderBackend for VaapiBackend<V> {
             timestamp,
             Rc::clone(&self.context),
             alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-        ))
+        )?)
     }
 
     fn new_field_picture(

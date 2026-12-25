@@ -625,7 +625,7 @@ impl<V: VideoFrame> StatelessH265DecoderBackend for VaapiBackend<V> {
                 timestamp,
                 Rc::clone(&self.context),
                 alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-            ),
+            )?,
             last_slice: Default::default(),
             va_references: Default::default(),
         })

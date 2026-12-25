@@ -44,6 +44,7 @@ set(OPENNOW_STREAM_PRESENTATION_SOURCES
     src/streaming/StreamVideoItemInput.cpp
     src/streaming/rendering/LinuxVulkanGraphics.cpp
     src/streaming/rendering/LinuxVulkanGraphics.h
+    src/streaming/rendering/LinuxOpenGlVideo.h
     src/streaming/rendering/NativeStreamRenderCallback.cpp
     src/streaming/rendering/NativeStreamRenderCallback.h
     src/streaming/rendering/StreamVideoItemRendering.cpp

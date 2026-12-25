@@ -10,7 +10,7 @@ use ash::vk::{self, Handle};
 mod sand;
 
 use crate::{
-    DecodedVideoFrame, DmaBufFrame, DmaBufPlane, Error, FramePlane, PixelFormat, Result, Subsystem,
+    DecodedVideoFrame, DmaBufFrame, DmaBufObject, DmaBufPlane, Error, FramePlane, PixelFormat, Result, Subsystem,
     VulkanVideoFrame,
 };
 
@@ -278,6 +278,26 @@ impl LinuxGpuFrameProducer {
 }
 
 impl LinuxGpuFrame {
+    pub fn nv12_dmabuf(&self) -> Option<([DmaBufObject; 2], [DmaBufPlane; 2], crate::StreamFormat)> {
+        let format = self.frame.format;
+        if format.pixel_format != PixelFormat::Nv12
+            || format.color_transfer != crate::ColorTransfer::Sdr
+            || format.color_primaries != crate::ColorPrimaries::Bt709
+        {
+            return None;
+        }
+        let source = self.frame.dmabuf.as_ref()?;
+        let (_, luma, chroma) = yuv_dmabuf_layout(source, format.pixel_format).ok()?;
+        Some((
+            [
+                *source.objects.get(luma.object_index)?,
+                *source.objects.get(chroma.object_index)?,
+            ],
+            [luma, chroma],
+            format,
+        ))
+    }
+
     pub fn render_resources(&self) -> Arc<LinuxGpuRenderResources> {
         Arc::clone(&self.producer.render_resources)
     }

@@ -92,7 +92,7 @@ pub fn probe_video_capabilities() -> (Vec<BackendCapability>, PresentationCapabi
 
     (
         vec![
-            BackendCapability::from_probe("vaapi-h264", probe_vaapi()),
+            BackendCapability::from_limited_probe("vaapi-h264", probe_vaapi()),
             BackendCapability::from_probe("v4l2-h264", v4l2),
             BackendCapability::from_limited_probe(
                 "v4l2-request-h264",

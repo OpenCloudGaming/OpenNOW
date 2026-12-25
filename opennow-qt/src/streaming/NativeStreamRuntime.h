@@ -157,6 +157,7 @@ public:
         const OpenNowStreamerGraphicsContext &context);
     OpenNowStreamerStatus acquireFrame(OpenNowStreamerFrameInfo *info,
                                       OpenNowStreamerFrame **frame);
+    void publishDecodedDisplaySize(const QSize &size, quint64 generation);
     OpenNowStreamerStatus recordFrame(OpenNowStreamerFrame *frame,
         const OpenNowStreamerRecordCommand &command, OpenNowStreamerFrameInfo *info,
         OpenNowStreamerRecordedFrame *recorded);
@@ -234,7 +235,6 @@ private:
     void drainCallbacks(const std::shared_ptr<CallbackState> &state);
     void setLastError(const QString &error);
     void invalidatePresentation();
-    void publishDecodedDisplaySize(const QSize &size, quint64 generation);
     void resetInputCapture();
     void updateGenericHidOutputPolling();
     void pollGenericHidAdmissions();

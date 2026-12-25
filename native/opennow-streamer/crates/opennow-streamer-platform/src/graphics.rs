@@ -8,6 +8,7 @@ pub enum GraphicsApi {
     D3d11,
     Vulkan,
     Metal,
+    OpenGl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +130,27 @@ pub trait GraphicsRenderResources: Send + Sync + 'static {
     fn retire(&self) -> Result<(), String>;
 }
 
+#[derive(Clone, Copy)]
+pub struct Nv12Plane {
+    pub fd: i32,
+    pub offset: i32,
+    pub pitch: i32,
+    pub modifier: u64,
+}
+
+pub struct Nv12DmaBuf {
+    pub planes: [Nv12Plane; 2],
+    pub matrix: u32,
+    pub full_range: bool,
+    pub chroma_offset: [f32; 2],
+}
+
 pub trait GraphicsFrame: Send + Sync + 'static {
     fn info(&self) -> GraphicsFrameInfo;
+
+    fn nv12_dmabuf(&self) -> Option<Nv12DmaBuf> {
+        None
+    }
 
     fn acquire(
         &self,
@@ -159,6 +179,40 @@ impl GraphicsRenderResources for opennow_streamer_platform_linux::LinuxGpuRender
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl GraphicsFrame for opennow_streamer_platform_linux::LinuxGpuFrame {
+    fn nv12_dmabuf(&self) -> Option<Nv12DmaBuf> {
+        use opennow_streamer_platform_linux::{ChromaLocation, ColorMatrix, ColorRange};
+        let (objects, planes, format) = self.nv12_dmabuf()?;
+        let plane = |index: usize| {
+            Some(Nv12Plane {
+                fd: objects[index].fd,
+                offset: i32::try_from(planes[index].offset).ok()?,
+                pitch: i32::try_from(planes[index].pitch).ok()?,
+                modifier: objects[index].format_modifier,
+            })
+        };
+        Some(Nv12DmaBuf {
+            planes: [plane(0)?, plane(1)?],
+            matrix: match format.color_matrix {
+                ColorMatrix::Bt601 => 0,
+                ColorMatrix::Bt709 => 1,
+                ColorMatrix::Bt2020 => 2,
+            },
+            full_range: format.color_range == ColorRange::Full,
+            chroma_offset: [
+                if format.chroma_location == ChromaLocation::Center {
+                    0.0
+                } else {
+                    0.5 / format.width as f32
+                },
+                if format.chroma_location == ChromaLocation::TopLeft {
+                    0.5 / format.height as f32
+                } else {
+                    0.0
+                },
+            ],
+        })
+    }
+
     fn render_resources(&self) -> Option<Arc<dyn GraphicsRenderResources>> {
         Some(self.render_resources())
     }
@@ -390,6 +444,20 @@ pub struct GraphicsFrameToken {
 }
 
 impl GraphicsFrameToken {
+    pub fn nv12_dmabuf(&self) -> Result<Nv12DmaBuf, GraphicsRuntimeError> {
+        let scene = lock_scene(&self.owner.scene);
+        require_render_thread(&scene)?;
+        if self.epoch != scene.epoch {
+            return Err(GraphicsRuntimeError::StaleFrame);
+        }
+        if scene.context.is_none_or(|context| context.api != GraphicsApi::OpenGl) {
+            return Err(GraphicsRuntimeError::SceneGraphInactive);
+        }
+        self.frame.nv12_dmabuf().ok_or_else(|| {
+            GraphicsFrameError::Unsupported("OpenGL requires SDR NV12 DMA-BUF frames".into()).into()
+        })
+    }
+
     pub fn info(&self) -> GraphicsFrameInfo {
         self.frame.info()
     }

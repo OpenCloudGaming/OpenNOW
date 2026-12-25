@@ -37,6 +37,7 @@ extern "C" {
 #define OPENNOW_STREAMER_GRAPHICS_API_D3D11 1u
 #define OPENNOW_STREAMER_GRAPHICS_API_VULKAN 2u
 #define OPENNOW_STREAMER_GRAPHICS_API_METAL 3u
+#define OPENNOW_STREAMER_GRAPHICS_API_OPENGL 4u
 #define OPENNOW_STREAMER_GRAPHICS_CAP_VULKAN_DMABUF_IMPORT 1u
 #define OPENNOW_STREAMER_GRAPHICS_CAP_VULKAN_DMABUF_BUFFER_IMPORT 2u
 
@@ -457,6 +458,24 @@ OpenNowStreamerStatus opennow_streamer_record_frame(
     const OpenNowStreamerFrame *frame,
     const OpenNowStreamerRecordCommand *command,
     OpenNowStreamerRecordedFrame *output);
+
+typedef struct OpenNowStreamerNv12Plane {
+    int32_t fd;
+    int32_t offset;
+    int32_t pitch;
+    uint64_t modifier;
+} OpenNowStreamerNv12Plane;
+
+typedef struct OpenNowStreamerNv12DmaBuf {
+    OpenNowStreamerNv12Plane planes[2];
+    uint32_t matrix; /* 0 = BT.601, 1 = BT.709, 2 = BT.2020 */
+    uint32_t full_range;
+    float chroma_offset[2];
+} OpenNowStreamerNv12DmaBuf;
+
+/* Plane FDs are borrowed until frame release. Call on the OpenGL render thread. */
+OpenNowStreamerStatus opennow_streamer_frame_nv12_dmabuf_v1(
+    const OpenNowStreamerFrame *frame, OpenNowStreamerNv12DmaBuf *output);
 
 OpenNowStreamerStatus opennow_streamer_release_frame(OpenNowStreamerFrame *frame);
 

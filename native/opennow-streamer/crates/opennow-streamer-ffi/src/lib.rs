@@ -374,6 +374,7 @@ pub const OPENNOW_STREAMER_RENDER_COMMAND_VERSION: u32 = 3;
 pub const OPENNOW_STREAMER_GRAPHICS_API_D3D11: u32 = 1;
 pub const OPENNOW_STREAMER_GRAPHICS_API_VULKAN: u32 = 2;
 pub const OPENNOW_STREAMER_GRAPHICS_API_METAL: u32 = 3;
+pub const OPENNOW_STREAMER_GRAPHICS_API_OPENGL: u32 = 4;
 pub const OPENNOW_STREAMER_TEXTURE_FORMAT_RGBA8: u32 = 1;
 pub const OPENNOW_STREAMER_TEXTURE_FORMAT_RGB10A2: u32 = 2;
 pub const OPENNOW_STREAMER_TEXTURE_FORMAT_RGBA16F: u32 = 3;
@@ -440,6 +441,58 @@ pub struct OpenNowStreamerRecordedFrame {
     pub frame_slot: u32,
     pub generation: u64,
     pub presentation_time_ns: u64,
+}
+
+#[repr(C)]
+pub struct OpenNowStreamerNv12Plane {
+    pub fd: i32,
+    pub offset: i32,
+    pub pitch: i32,
+    pub modifier: u64,
+}
+
+#[repr(C)]
+pub struct OpenNowStreamerNv12DmaBuf {
+    pub planes: [OpenNowStreamerNv12Plane; 2],
+    pub matrix: u32,
+    pub full_range: u32,
+    pub chroma_offset: [f32; 2],
+}
+
+/// Returns borrowed DMA-BUF descriptors, valid until the acquired frame is released.
+/// # Safety
+/// The frame must be live and output must point to a writable version 1 descriptor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn opennow_streamer_frame_nv12_dmabuf_v1(
+    frame: *const OpenNowStreamerFrame,
+    output: *mut OpenNowStreamerNv12DmaBuf,
+) -> OpenNowStreamerStatus {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if frame.is_null() || output.is_null() {
+            return OpenNowStreamerStatus::NullPointer;
+        }
+        let descriptor = match unsafe { &*frame }.token.nv12_dmabuf() {
+            Ok(descriptor) => descriptor,
+            Err(error) => return graphics_status(error),
+        };
+        unsafe {
+            output.write(OpenNowStreamerNv12DmaBuf {
+                planes: descriptor.planes.map(|plane| OpenNowStreamerNv12Plane {
+                    fd: plane.fd,
+                    offset: plane.offset,
+                    pitch: plane.pitch,
+                    modifier: plane.modifier,
+                }),
+                matrix: descriptor.matrix,
+                full_range: u32::from(descriptor.full_range),
+                chroma_offset: descriptor.chroma_offset,
+            });
+        }
+        OpenNowStreamerStatus::Ok
+    })) {
+        Ok(status) => status,
+        Err(_) => OpenNowStreamerStatus::Panic,
+    }
 }
 
 pub struct OpenNowStreamerFrame {
@@ -841,6 +894,7 @@ fn graphics_context(
         OPENNOW_STREAMER_GRAPHICS_API_D3D11 => GraphicsApi::D3d11,
         OPENNOW_STREAMER_GRAPHICS_API_VULKAN => GraphicsApi::Vulkan,
         OPENNOW_STREAMER_GRAPHICS_API_METAL => GraphicsApi::Metal,
+        OPENNOW_STREAMER_GRAPHICS_API_OPENGL => GraphicsApi::OpenGl,
         _ => return Err(OpenNowStreamerStatus::InvalidConfig),
     };
     let supported_capabilities = OPENNOW_STREAMER_GRAPHICS_CAP_VULKAN_DMABUF_IMPORT
@@ -905,6 +959,7 @@ fn recorded_frame(
             GraphicsApi::D3d11 => OPENNOW_STREAMER_GRAPHICS_API_D3D11,
             GraphicsApi::Vulkan => OPENNOW_STREAMER_GRAPHICS_API_VULKAN,
             GraphicsApi::Metal => OPENNOW_STREAMER_GRAPHICS_API_METAL,
+            GraphicsApi::OpenGl => OPENNOW_STREAMER_GRAPHICS_API_OPENGL,
         },
         texture_format: match frame.texture_format {
             GraphicsTextureFormat::Rgba8 => OPENNOW_STREAMER_TEXTURE_FORMAT_RGBA8,
@@ -950,6 +1005,7 @@ fn graphics_api_name(api: u32) -> &'static str {
         OPENNOW_STREAMER_GRAPHICS_API_D3D11 => "d3d11",
         OPENNOW_STREAMER_GRAPHICS_API_VULKAN => "vulkan",
         OPENNOW_STREAMER_GRAPHICS_API_METAL => "metal",
+        OPENNOW_STREAMER_GRAPHICS_API_OPENGL => "opengl",
         _ => "unknown",
     }
 }

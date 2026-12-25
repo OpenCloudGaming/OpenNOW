@@ -251,7 +251,7 @@ impl<V: VideoFrame> StatelessVp9DecoderBackend for VaapiBackend<V> {
             timestamp,
             Rc::clone(context),
             alloc_cb().ok_or(NewPictureError::OutOfOutputBuffers)?,
-        ))
+        )?)
     }
 
     fn submit_picture(
