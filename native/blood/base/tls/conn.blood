@@ -34,12 +34,12 @@ pub fn Conn.client(config: Config, host: str, alpn: Vec<str>) -> Conn needs { Na
 pub fn Conn.server(config: Config) -> Conn needs { Native } { conn_new(config, false) }
 
 priv fn conn_new(config: Config, client: bool) -> Conn needs { Native } {
-    let ssl = Native.ssl_new(config.ctx)
+    let ssl = Native.ssl_new(config.held.with { h => h.ctx })
     let input = Native.bio_new(Native.bio_mem())
     let output = Native.bio_new(Native.bio_mem())
     Native.set_bio(ssl, input, output)
     if client { Native.set_connect(ssl) } else { Native.set_accept(ssl) }
-    Conn { ssl, input, output, denied: config.denied.clone(), client }
+    Conn { ssl, input, output, denied: config.held.with { h => h.denied.clone() }, client }
 }
 
 priv fn prepare(ssl: Ssl, host: str, alpn: Vec<str>) needs { Native } fails { Error } {

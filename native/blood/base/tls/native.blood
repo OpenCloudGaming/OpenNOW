@@ -31,7 +31,6 @@ pub shareable extern service Native {
     fn client_method() -> Method = "TLS_client_method";
     fn server_method() -> Method = "TLS_server_method";
     fn ctx_new(method: Method) -> Ctx = "SSL_CTX_new";
-    fn ctx_up_ref(ctx: Ctx) -> i32 = "SSL_CTX_up_ref";
     fn ctx_free(ctx: Ctx) = "SSL_CTX_free";
     fn ctx_ctrl(ctx: Ctx, op: i32, arg: i64, none: Option<Unused>) -> i64 = "SSL_CTX_ctrl";
     fn ctx_verify(ctx: Ctx, mode: i32, callback: Option<Unused>) = "SSL_CTX_set_verify";
@@ -105,10 +104,13 @@ pub enum Roots {
 }
 
 /// Settings shared by every connection made from them. Reference-counted: [[Config.share]] is cheap.
-pub linear struct Config {
-    priv ctx: Ctx
+/// Linear through its field: a struct declared `linear` could not be lent to a `fork`.
+pub struct Config { priv held: Shared<Held> }
+
+priv struct Held {
+    ctx: Ctx
     /// SHA-256 of certificates the system explicitly distrusts.
-    priv denied: Vec<str>
+    denied: Vec<str>
 }
 
 pub fn Config.client(roots: Roots) -> Config needs { Native, std.sys.TlsRoots } fails { Error } {
@@ -125,7 +127,7 @@ pub fn Config.client(roots: Roots) -> Config needs { Native, std.sys.TlsRoots } 
     }
     Native.err_clear()
     if added == 0 { fail Error { reason: "no trusted root certificates" } }
-    Config { ctx, denied: move denied }
+    Config { held: Shared.new(Held { ctx, denied: move denied }) }
 }
 
 /// A server with one certificate and its key, both in PEM. For tests and local peers.
@@ -142,23 +144,21 @@ pub fn Config.server(cert_pem: str, key_pem: str) -> Config needs { Native } fai
     let .Some(key) = Native.bio_read_pem_key(keys, .None, .None, .None) else { fail last_error("bad private key") }
     defer Native.key_free(key)
     if Native.ctx_use_cert(ctx, cert) != 1 || Native.ctx_use_key(ctx, key) != 1 { fail last_error("bad key pair") }
-    Config { ctx, denied: [] }
+    Config { held: Shared.new(Held { ctx, denied: [] }) }
 }
 
 /// Limits the protocol versions, for tests that need one of them.
 pub fn Config.set_versions(mut c: Config, min: i64, max: i64) needs { Native } {
-    assert Native.ctx_ctrl(c.ctx, CTRL_MIN_VERSION, min, .None) == 1
-    assert Native.ctx_ctrl(c.ctx, CTRL_MAX_VERSION, max, .None) == 1
+    let ctx = c.held.with { h => h.ctx }
+    assert Native.ctx_ctrl(ctx, CTRL_MIN_VERSION, min, .None) == 1
+    assert Native.ctx_ctrl(ctx, CTRL_MAX_VERSION, max, .None) == 1
 }
 
-pub fn Config.share(c: Config) -> Config needs { Native } {
-    assert Native.ctx_up_ref(c.ctx) == 1
-    Config { ctx: c.ctx, denied: c.denied.clone() }
-}
+pub fn Config.share(c: Config) -> Config { Config { held: c.held.share() } }
 
 pub fn Config.release(move c: Config) needs { Native } {
-    let Config { ctx, .. } = move c
-    Native.ctx_free(ctx)
+    let Config { held } = move c
+    Shared.release_with(move held) { move h => Native.ctx_free(h.ctx) }
 }
 
 priv fn bio_of(text: [u8]) -> Bio needs { Native } {

@@ -1,0 +1,124 @@
+/// A local server for tests: it answers scripted HTTP requests and returns what it was sent. Run
+/// [[Server.answer]] in a `fork` while the code under test talks to [[Server.url]].
+namespace base.fixture
+
+pub struct Server {
+    priv fd: std.os.Fd
+    pub port: u16
+    priv tls: Option<base.tls.Config>
+}
+
+const PATIENCE: i64 = 10
+
+priv fn never() -> bool { false }
+
+pub fn Server.new() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = listen()?
+    let port = std.sys.Net.local_port(fd) ?? 0
+    Server { fd: move fd, port, tls: .None }
+}
+
+/// A server that speaks TLS with `id`'s certificate.
+pub fn Server.new_tls(id: base.tls.SelfSigned) -> Server needs { std.sys.Net, base.tls.Native, base.crypto.Native } fails { std.sys.IoError, base.tls.Error } {
+    let fd = listen()?
+    match try base.tls.Config.server(id.cert, id.key) {
+        .Ok(config) => { let port = std.sys.Net.local_port(fd) ?? 0; Server { fd: move fd, port, tls: .Some(move config) } }
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    move fd
+}
+
+/// The server's address without a trailing slash.
+pub fn Server.url(s: Server) -> str {
+    if s.tls.is_some() { "https://localhost:${s.port}" } else { "http://127.0.0.1:${s.port}" }
+}
+
+pub fn Server.release(move s: Server) needs { std.sys.Net, base.tls.Native } {
+    let Server { fd, tls, .. } = move s
+    match move tls { .Some(c) => base.tls.Config.release(move c), .None => {} }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits up to ten seconds for one connection.
+pub fn Server.accept(s: Server) -> base.net.Stream needs { base.net.Online } fails { base.net.Error } {
+    let deadline = base.net.Deadline.after(std.time.seconds(PATIENCE))
+    loop {
+        if (try std.sys.Net.accept(s.fd)) is .Ok(fd) {
+            let stream = base.net.Stream.wrap(move fd, std.sys.SocketAddr.localhost(0))?
+            if s.tls is .Some(c) {
+                match try stream.accept_tls(c, deadline) {
+                    .Ok(_) => {}
+                    .Err(e) => { base.net.Stream.close(move stream); fail e }
+                }
+            }
+            return move stream
+        }
+        if deadline.passed() { fail .TimedOut }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Answers `count` requests and returns each one as it arrived, head and body. `reply` gets that text
+/// and returns the whole response; an empty reply closes the connection instead. Stops early, with what
+/// it has, when nothing arrives for ten seconds.
+pub fn Server.answer(s: Server, count: u64, reply: str -> str) -> Vec<str> needs { base.net.Online } {
+    let seen: Vec<str> = []
+    while seen.len() < count {
+        match try s.accept() {
+            .Ok(stream) => {
+                let _ = try converse(mut stream, count, reply, mut seen)
+                base.net.Stream.close(move stream)
+            }
+            .Err(.TimedOut) => return seen
+            .Err(_) => {}
+        }
+    }
+    seen
+}
+
+priv fn converse(mut s: base.net.Stream, count: u64, reply: str -> str, mut seen: Vec<str>) needs { base.net.Online } fails { base.net.Error } {
+    let buffer = std.bytes.Bytes.new()
+    while seen.len() < count {
+        let deadline = base.net.Deadline.after(std.time.seconds(PATIENCE))
+        let size: Option<u64> = .None
+        while size.is_none() || buffer.len() < (size ?? 0) {
+            if s.read(mut buffer, 65536, deadline, never)? is .Closed { return }
+            if size.is_none() { size = request_size(buffer) }
+        }
+        let request = std.text.from_utf8_lossy(buffer.view_range(0, size ?? 0))
+        buffer.consume(size ?? 0)
+        seen.push(request.clone())
+        let answer = reply(request)
+        if answer.is_empty() { return }
+        s.write_all(answer, deadline, never)?
+        if std.text.ascii_lower_str(answer).contains("connection: close") { return }
+    }
+}
+
+/// The length of the request at the start of `data` once its head is complete.
+priv fn request_size(data: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_lossy(data)
+    let .Ok(head) = try std.text.split_once(text, "\r\n\r\n") else { return .None }
+    let body: u64 = 0
+    for line in head.before.split("\r\n") {
+        if std.text.ascii_lower_str(line).starts_with("content-length:") {
+            body = std.num.parse_u64(std.text.trim(line["content-length:".len()..])) ?? 0
+        }
+    }
+    .Some(head.before.len() + 4 + body)
+}
+
+/// A response with this body and its length. `headers` are whole lines, each ending in `\r\n`.
+pub fn response(status: u16, headers: str, body: str) -> str {
+    "HTTP/1.1 $status Fixture\r\n${headers}content-length: ${body.len()}\r\n\r\n$body"
+}
+
+/// The body of a request returned by [[Server.answer]].
+pub fn body_of(request: str) -> str {
+    match try std.text.split_once(request, "\r\n\r\n") { .Ok(p) => p.after.clone(), .Err(_) => "" }
+}

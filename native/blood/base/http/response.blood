@@ -1,0 +1,268 @@
+namespace base.http
+
+const MAX_HEAD: u64 = 256 * 1024
+const MAX_HEADERS: u64 = 100
+const MAX_CHUNK_LINE: u64 = 16 * 1024
+const READ_SIZE: u64 = 32 * 1024
+
+priv struct Head { version_minor: u8, status: u16, headers: Vec<Header> }
+
+/// How the end of a body is known.
+@derive(Copy, Eq)
+priv enum Framing {
+    Done
+    /// This many bytes are left.
+    Length(u64)
+    /// This many bytes are left of the current chunk. `first` until one has started.
+    Chunked { left: u64, first: bool }
+    UntilClose
+}
+
+/// A response whose body has not been read yet. Read it with [[Response.bytes]] or a relative, or give
+/// it up with [[Response.release]]. A connection is reused only once its body was read to the end.
+pub linear struct Response {
+    pub status: u16
+    pub headers: Vec<Header>
+    /// Where the response came from, after any redirects.
+    pub url: str
+    priv framing: Framing
+    priv keep: bool
+    priv buffer: std.bytes.Bytes
+    priv stream: base.net.Stream
+    priv home: Home
+    priv timeout: Option<std.time.Duration>
+}
+
+pub fn Response.header(r: Response, name: str) -> Option<str> { find_header(r.headers, name) }
+
+pub fn Response.is_success(r: Response) -> bool { r.status >= 200 && r.status < 300 }
+
+/// The body's size if the server said it, and 0 for a response without a body.
+pub fn Response.content_length(r: Response) -> Option<u64> {
+    match r.framing { .Done => .Some(0), .Length(n) => .Some(n), _ => .None }
+}
+
+/// Appends up to `max` bytes of the body to `out` and returns how many; 0 means the body has ended.
+/// The request's timeout applies to each call.
+pub fn Response.read(mut r: Response, mut out: std.bytes.Bytes, max: u64, cancelled: () -> bool) -> u64 needs { base.net.Online } fails { Error } {
+    let deadline = base.net.Deadline.after_opt(r.timeout)
+    r.read_until(mut out, max, deadline, cancelled)?
+}
+
+/// The whole body. The request's timeout applies to all of it, starting now.
+pub fn Response.bytes(move r: Response) -> Vec<u8> needs { base.net.Online } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let result = try r.read_all(mut out, std.u64.MAX)
+    Response.release(move r)
+    let _ = result?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The whole body, or `None` if it is longer than `limit`.
+pub fn Response.bytes_within(move r: Response, limit: u64) -> Option<Vec<u8>> needs { base.net.Online } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let result = try r.read_all(mut out, limit)
+    Response.release(move r)
+    if result? { .Some(std.bytes.Bytes.into_vec(move out)) } else { .None }
+}
+
+/// The whole body as UTF-8, with U+FFFD for what is not.
+pub fn Response.text(move r: Response) -> str needs { base.net.Online } fails { Error } {
+    std.text.from_utf8_lossy(Response.bytes(move r)?)
+}
+
+/// Gives up the rest of the body.
+pub fn Response.release(move r: Response) needs { base.net.Online } {
+    if r.framing is .Length(n) {
+        if r.buffer.len() == n { r.buffer.clear(); r.framing = .Done }
+    }
+    let reusable = r.keep && r.framing == Framing.Done && r.buffer.is_empty()
+    let Response { stream, home, .. } = move r
+    if reusable { put_back(home, move stream) } else { base.net.Stream.close(move stream) }
+    release_home(move home)
+}
+
+priv fn Response.read_all(mut r: Response, mut out: std.bytes.Bytes, limit: u64) -> bool needs { base.net.Online } fails { Error } {
+    let deadline = base.net.Deadline.after_opt(r.timeout)
+    while r.read_until(mut out, READ_SIZE, deadline, never)? > 0 {
+        if out.len() > limit { return false }
+    }
+    true
+}
+
+priv fn body_error(move cause: Cause) -> Error { Error { stage: .Body, cause } }
+
+priv fn Response.read_until(mut r: Response, mut out: std.bytes.Bytes, max: u64, deadline: base.net.Deadline, cancelled: () -> bool) -> u64 needs { base.net.Online } fails { Error } {
+    if max == 0 { return 0 }
+    match r.framing {
+        .Done => 0
+        .Length(left) => {
+            if left == 0 { r.framing = .Done; return 0 }
+            let n = r.take_data(mut out, std.num.min(max, left), deadline, cancelled)?
+            if left == n { r.framing = .Done } else { r.framing = .Length(left - n) }
+            n
+        }
+        .Chunked { left, first } => {
+            let chunk = left
+            if chunk == 0 {
+                if !first {
+                    if !r.take_line(deadline, cancelled)?.is_empty() { fail body_error(.Malformed("invalid chunk end")) }
+                }
+                chunk = chunk_size(r.take_line(deadline, cancelled)?)?
+                if chunk == 0 {
+                    let trailers: u64 = 0
+                    while !r.take_line(deadline, cancelled)?.is_empty() {
+                        trailers += 1
+                        if trailers > MAX_HEADERS { fail body_error(.Malformed("too many trailers")) }
+                    }
+                    r.framing = .Done
+                    return 0
+                }
+                r.framing = .Chunked { left: chunk, first: false }
+            }
+            let n = r.take_data(mut out, std.num.min(max, chunk), deadline, cancelled)?
+            r.framing = .Chunked { left: chunk - n, first: false }
+            n
+        }
+        .UntilClose => {
+            if r.buffer.is_empty() {
+                if !r.fill(deadline, cancelled)? { r.keep = false; r.framing = .Done; return 0 }
+            }
+            r.take_data(mut out, max, deadline, cancelled)?
+        }
+    }
+}
+
+priv fn Response.take_data(mut r: Response, mut out: std.bytes.Bytes, max: u64, deadline: base.net.Deadline, cancelled: () -> bool) -> u64 needs { base.net.Online } fails { Error } {
+    if r.buffer.is_empty() {
+        if !r.fill(deadline, cancelled)? { fail body_error(.Io(.UnexpectedEof)) }
+    }
+    let n = std.num.min(max, r.buffer.len())
+    out.push_bytes(r.buffer.view_range(0, n))
+    r.buffer.consume(n)
+    n
+}
+
+/// The next line of chunk framing without its line break.
+priv fn Response.take_line(mut r: Response, deadline: base.net.Deadline, cancelled: () -> bool) -> Vec<u8> needs { base.net.Online } fails { Error } {
+    let from: u64 = 0
+    loop {
+        while from < r.buffer.len() {
+            if r.buffer.byte(from) == '\n' {
+                if from == 0 || r.buffer.byte(from - 1) != '\r' { fail body_error(.Malformed("invalid chunk framing")) }
+                let line = r.buffer.view_range(0, from - 1).to_vec()
+                r.buffer.consume(from + 1)
+                return line
+            }
+            from += 1
+        }
+        if from > MAX_CHUNK_LINE { fail body_error(.Malformed("chunk line too long")) }
+        if !r.fill(deadline, cancelled)? { fail body_error(.Io(.UnexpectedEof)) }
+    }
+}
+
+priv fn Response.fill(mut r: Response, deadline: base.net.Deadline, cancelled: () -> bool) -> bool needs { base.net.Online } fails { Error } {
+    match try r.stream.read(mut r.buffer, READ_SIZE, deadline, cancelled) {
+        .Ok(.Data(_)) => true
+        .Ok(.Closed) => false
+        .Err(e) => fail body_error(cause_of(e))
+    }
+}
+
+priv fn chunk_size(line: Vec<u8>) -> u64 fails { Error } {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for b in line {
+        let digit: u64 = match b {
+            d if d >= '0' && d <= '9' => (d - '0').to_u64()
+            d if d >= 'a' && d <= 'f' => (d - 'a').to_u64() + 10
+            d if d >= 'A' && d <= 'F' => (d - 'A').to_u64() + 10
+            ';' | ' ' | '\t' => break
+            _ => fail body_error(.Malformed("invalid chunk size"))
+        }
+        digits += 1
+        if digits > 16 { fail body_error(.Malformed("invalid chunk size")) }
+        n = (n << 4) | digit
+    }
+    if digits == 0 { fail body_error(.Malformed("invalid chunk size")) }
+    n
+}
+
+/// Where the head ends, its blank line included. `from` is how much was searched before.
+priv fn find_head_end(data: [u8], from: u64) -> Option<u64> {
+    let i = if from > 3 { from - 3 } else { 0 }
+    while i < data.len() {
+        if data[i] == '\n' {
+            if i + 1 < data.len() && data[i + 1] == '\n' { return .Some(i + 2) }
+            if i + 2 < data.len() && data[i + 1] == '\r' && data[i + 2] == '\n' { return .Some(i + 3) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn malformed(why: str) -> Error { Error { stage: .Request, cause: .Malformed(why.clone()) } }
+
+priv fn parse_head(data: [u8]) -> Head fails { Error } {
+    let text = std.text.from_utf8_lossy(data)
+    let lines = text.split("\n")
+    let first = std.text.trim_end(lines[0])
+    if first.len() < 12 || !first.starts_with("HTTP/1.") || bytes_of(first)[8] != ' ' { fail malformed("invalid HTTP version") }
+    let minor = bytes_of(first)[7]
+    if minor != '0' && minor != '1' { fail malformed("invalid HTTP version") }
+    if first.len() > 12 && bytes_of(first)[12] != ' ' { fail malformed("invalid status code") }
+    let status: u16 = 0
+    for b in bytes_of(first)[9..12] {
+        if b < '0' || b > '9' { fail malformed("invalid status code") }
+        status = status * 10 + (b - '0').to_u16()
+    }
+    if status < 100 { fail malformed("invalid status code") }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let line = if lines[i].ends_with("\r") { lines[i][..lines[i].len() - 1].clone() } else { lines[i].clone() }
+        if line.is_empty() { continue }
+        if headers.len() == MAX_HEADERS { fail malformed("message head is too large") }
+        let .Ok(pair) = try std.text.split_once(line, ":") else { fail malformed("invalid HTTP header parsed") }
+        if !is_name(pair.before) { fail malformed("invalid HTTP header parsed") }
+        headers.push(Header { name: std.text.ascii_lower_str(pair.before), value: std.text.trim(pair.after) })
+    }
+    Head { version_minor: minor - '0', status, headers }
+}
+
+/// The body framing RFC 9112 section 6.3 gives a response to `method`.
+priv fn framing_of(head: Head, method: str) -> Framing fails { Error } {
+    if method == "HEAD" || head.status < 200 || head.status == 204 || head.status == 304 { return .Done }
+    let encoding: Option<str> = .None
+    let length: Option<u64> = .None
+    for h in head.headers {
+        if h.name == "transfer-encoding" { encoding = .Some(std.text.ascii_lower_str(h.value)) }
+        if h.name == "content-length" {
+            for part in h.value.split(",") {
+                let digits = std.text.trim(part)
+                for b in bytes_of(digits) { if b < '0' || b > '9' { fail malformed("invalid content-length parsed") } }
+                let n = std.num.parse_u64(digits) catch { _ => fail malformed("invalid content-length parsed") }
+                if length is .Some(before) { if before != n { fail malformed("invalid content-length parsed") } }
+                length = .Some(n)
+            }
+        }
+    }
+    if encoding is .Some(e) {
+        // Anything else would let two readers disagree about where this response ends.
+        if head.version_minor == 0 { fail malformed("unexpected transfer-encoding parsed") }
+        return if e == "chunked" || e.ends_with(",chunked") || e.ends_with(" chunked") { .Chunked { left: 0, first: true } } else { .UntilClose }
+    }
+    match length { .Some(n) => if n == 0 { .Done } else { .Length(n) }, .None => .UntilClose }
+}
+
+priv fn keeps_alive(head: Head) -> bool {
+    let keep = head.version_minor == 1
+    for h in head.headers {
+        if h.name != "connection" { continue }
+        for part in h.value.split(",") {
+            let option = std.text.ascii_lower_str(std.text.trim(part))
+            if option == "close" { return false }
+            if option == "keep-alive" { keep = true }
+        }
+    }
+    keep
+}

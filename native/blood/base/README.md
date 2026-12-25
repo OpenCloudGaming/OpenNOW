@@ -23,3 +23,65 @@ once at the root: `provide { base.crypto.Native } { .. }`. It works from any thr
 `Hasher`, `Hmac`, `AesGcm`, `AesCtr` and `AesBlock` hold OpenSSL memory, so they are linear: finish or
 release each one. Input and output buffers must be different; OpenSSL's in-place mode has no safe
 spelling in Blood.
+
+## base.http
+
+A blocking HTTP/1.1 client that behaves as the Rust core's reqwest does. `base.net.Online` is what its
+functions need, plus `std.sys.Env` for `Client.new`. Provide `base.net.Live` in a test.
+
+```blood
+let c = base.http.Client.new(base.http.Options { timeout: .Some(std.time.seconds(20)) })?
+defer base.http.Client.release(move c)
+let r = base.http.Request.post("https://example.com/v1")
+r.json("{}")
+let response = c.send(r)?
+let status = response.status
+let body = base.http.Response.bytes(move response)?
+```
+
+| Rust | Blood |
+|---|---|
+| `Client::builder()` and its setters | `Client.new(Options { .. })`, with reqwest's defaults |
+| `client.clone()` | `c.share()`; release every handle |
+| `.no_proxy()`, `.proxy(Proxy::all(url))` | `proxy: .Direct`, `proxy: .All(url)` |
+| `redirect::Policy::none()`, `limited(n)` | `redirects: 0`, `redirects: n` |
+| `redirect::Policy::custom` | `c.send_checked(request, { next, hops => .Some("why not") }, cancelled)` |
+| `.header`, `.headers` | `r.header` adds, `r.set_header` replaces |
+| `.query`, `.json`, `.form`, `.multipart`, `.body`, `.timeout` | the same names on `Request`; JSON as text |
+| `.send()` | `c.send(r)`, or `c.send_until(r, cancelled)` to stop early |
+| `.bytes()`, `.text()` | `Response.bytes(move r)`, `Response.text(move r)` |
+| `.take(limit + 1).read_to_end()` | `Response.bytes_within(move r, limit)` |
+| `io::Read` on a response | `r.read(mut out, max, cancelled)`, 0 at the end |
+| `error.without_url()` as text, `transport_failure` | `e.message()`, `e.failed_step()` |
+
+An HTTP error status is a response, not a failure. A timeout covers getting the headers and then, anew,
+each read of the body, as reqwest's blocking client does.
+
+Known differences from Rust:
+
+- A DNS lookup that hangs can outlast the timeout, because Blood has no detached threads to leave it on.
+- The proxies set in Windows and macOS system settings are not read yet. Only the environment is.
+
+`python3 base/parity/check.py` compares the requests and results of both clients; see the file.
+
+## base.net and base.tls
+
+`base.net.Stream` is a TCP connection, plain or TLS, on which every wait has a `Deadline` and a cancel
+check. `base.tls.Conn` is the TLS part without a socket, for a caller with its own transport.
+
+## base.fixture
+
+A scripted local HTTP or HTTPS server for tests, in place of the Rust tests' `TcpListener` threads:
+
+```blood
+let s = base.fixture.Server.new()?
+defer base.fixture.Server.release(move s)
+scope {
+    let server = fork { s.answer(1) { request => base.fixture.response(200, "", "ok") } }
+    let result = try call_the_code_under_test(s.url())
+    let requests = std.tasks.Task.join_ok(move server)
+}
+```
+
+It serves one connection at a time, so answer with `connection: close` before a second client connects.
+To lend your own type to a `fork`, leave `linear` off the struct when one of its fields is linear already.

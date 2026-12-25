@@ -1,0 +1,320 @@
+namespace base.http
+
+priv fn direct() -> Options { Options { proxy: .Direct, timeout: .Some(std.time.seconds(10)) } }
+
+/// Sends one request and reads the whole answer as "status body", or the failure.
+priv fn fetch(options: Options, request: Request) -> str needs { base.net.Online, std.sys.Env } {
+    match try fetch_text(options, request) {
+        .Ok(text) => text
+        .Err(e) => "${e.message()}: ${e.failed_step() ?? "-"}"
+    }
+}
+
+priv fn fetch_text(options: Options, request: Request) -> str needs { base.net.Online, std.sys.Env } fails { Error } {
+    let c = Client.new(options)?
+    defer Client.release(move c)
+    let r = c.send(request)?
+    let status = r.status
+    "$status ${Response.text(move r)?}"
+}
+
+priv fn three_requests(c: Client, url: str) needs { base.net.Online } fails { Error } {
+    let one = Request.get("$url/one?a=b")
+    one.header("X-Thing", "1")
+    one.query("q", "a b&c")
+    Response.release(move c.send(one)?)
+    let two = Request.post("$url/two")
+    two.json("{\"a\":1}")
+    two.bearer_auth("t")
+    assert Response.text(move c.send(two)?)? == "{\"a\":1}"
+    let three = Request.post("$url/three")
+    three.form([("a", "1 2"), ("b", "&")])
+    three.header("x-default", "mine")
+    assert Response.text(move c.send(three)?)? == "a=1+2&b=%26"
+}
+
+test "a request goes out as reqwest writes it and its connection is reused" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let c = Client.new(Options { headers: [Header { name: "x-default", value: "d" }], ..direct() })?
+        defer Client.release(move c)
+        let seen = scope {
+            let server = fork { s.answer(3) { r => base.fixture.response(200, "", if r.starts_with("GET /one") { "" } else { base.fixture.body_of(r) }) } }
+            let result = try three_requests(c, s.url())
+            // The server takes one connection at a time, so all three must have shared it.
+            let seen = std.tasks.Task.join_ok(move server)
+            result?
+            seen
+        }
+        assert seen.len() == 3
+        assert seen[0] == "GET /one?a=b&q=a+b%26c HTTP/1.1\r\nx-thing: 1\r\nx-default: d\r\naccept: */*\r\nhost: 127.0.0.1:${s.port}\r\n\r\n"
+        assert seen[1] == "POST /two HTTP/1.1\r\ncontent-type: application/json\r\nauthorization: Bearer t\r\ncontent-length: 7\r\nx-default: d\r\naccept: */*\r\nhost: 127.0.0.1:${s.port}\r\n\r\n{\"a\":1}"
+        assert seen[2].contains("x-default: mine\r\n") && !seen[2].contains("x-default: d\r\n")
+    }
+}
+
+priv fn answer_with(raw: str) -> str needs { base.net.Online, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move s)
+    scope {
+        let server = fork { s.answer(1) { _ => raw.clone() } }
+        let result = fetch(direct(), Request.get(s.url()))
+        let _ = std.tasks.Task.join_ok(move server)
+        result
+    }
+}
+
+test "every way of ending a body works, and a body cut short fails" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert answer_with("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3;x=y\r\nabc\r\nA\r\n0123456789\r\n0\r\nt: v\r\n\r\n")? == "200 abc0123456789"
+        assert answer_with("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nuntil the end")? == "200 until the end"
+        assert answer_with("HTTP/1.0 404 Not Found\r\ncontent-length: 2\r\n\r\nno")? == "404 no"
+        assert answer_with("HTTP/1.1 204 No Content\r\n\r\n")? == "204 "
+        assert answer_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\nx")? == "200 x"
+        assert answer_with("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 9\r\n\r\nshort")? == "error decoding response body: -"
+        assert answer_with("HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n5\r\nab")? == "error decoding response body: -"
+        assert answer_with("HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n")? == "error decoding response body: -"
+        assert answer_with("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\nab")? == "error sending request: -"
+        assert answer_with("SSH-2.0-OpenSSH\r\nconnection: close\r\n\r\n")? == "error sending request: -"
+        assert answer_with("")? == "error sending request: -"
+    }
+}
+
+priv fn two_limits(c: Client, url: str) needs { base.net.Online } fails { Error } {
+    let r = c.send(Request.get(url))?
+    assert r.content_length() == Option.Some(5u64)
+    assert Response.bytes_within(move r, 4)?.is_none()
+    assert Response.bytes_within(move c.send(Request.get(url))?, 5)?.is_some()
+}
+
+test "a limit stops a long body and a short one passes" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let c = Client.new(direct())?
+        defer Client.release(move c)
+        scope {
+            let server = fork { s.answer(2) { _ => base.fixture.response(200, "connection: close\r\n", "12345") } }
+            let result = try two_limits(c, s.url())
+            let _ = std.tasks.Task.join_ok(move server)
+            result?
+        }
+    }
+}
+
+priv fn hop(r: str) -> str {
+    let first = std.text.split_once(r, " HTTP") catch { std.NotFound { .. } => return "" }
+    match first.before {
+        "POST /302" | "GET /loop" => base.fixture.response(302, "location: ${if r.starts_with("GET") { "/loop" } else { "/end?x#f" }}\r\n", "moved")
+        "POST /307" => base.fixture.response(307, "location: end\r\n", "")
+        "GET /once" => base.fixture.response(302, "location: /end\r\nconnection: close\r\n", "")
+        "GET /away" => base.fixture.response(302, "location: http://localhost:1/\r\n", "")
+        _ => base.fixture.response(200, "", "done")
+    }
+}
+
+priv fn redirected(c: Client, plain: Client, url: str) needs { base.net.Online } fails { Error } {
+    let kept = plain.send(Request.get("$url/once"))?
+    assert kept.status == 302 && kept.header("Location") == Option.Some("/end")
+    Response.release(move kept)
+    for path in ["302", "307"] {
+        let r = Request.post("$url/$path")
+        r.json("{}")
+        r.bearer_auth("t")
+        let got = c.send(r)?
+        assert got.url == (if path == "302" { "$url/end?x" } else { "$url/end" })
+        assert Response.text(move got)? == "done"
+    }
+    match try c.send(Request.get("$url/loop")) {
+        .Ok(r) => { Response.release(move r); assert false }
+        .Err(e) => assert e == Error { stage: .Redirect, cause: .Refused("too many redirects") }
+    }
+    match try c.send_checked(Request.get("$url/away"), { next, hops => if next.host == "localhost" && hops == 1 { .Some("no") } else { .None } }, never) {
+        .Ok(r) => { Response.release(move r); assert false }
+        .Err(e) => assert e == Error { stage: .Redirect, cause: .Refused("no") }
+    }
+}
+
+test "redirects change the method, keep the body for 307, stop at ten and can be refused" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let url = s.url()
+        let c = Client.new(direct())?
+        defer Client.release(move c)
+        let plain = Client.new(Options { redirects: 0, ..direct() })?
+        defer Client.release(move plain)
+        let seen = scope {
+            // One kept, four for the two posts, eleven for the loop, one refused.
+            let server = fork { s.answer(17) { r => hop(r) } }
+            let result = try redirected(c, plain, url)
+            let seen = std.tasks.Task.join_ok(move server)
+            result?
+            seen
+        }
+        assert seen.len() == 17
+        assert seen[2].starts_with("GET /end?x HTTP/1.1\r\n") && !seen[2].contains("content-type") && seen[2].contains("referer: $url/302\r\n")
+        assert seen[2].contains("authorization: Bearer t\r\n") && base.fixture.body_of(seen[2]) == ""
+        assert seen[4].starts_with("POST /end HTTP/1.1\r\n") && base.fixture.body_of(seen[4]) == "{}"
+    }
+}
+
+test "timeouts, cancellation and refused connections fail as themselves" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let c = Client.new(direct())?
+        defer Client.release(move c)
+        // The backlog accepts the connection, and nobody answers it.
+        let slow = Request.get(s.url())
+        slow.timeout(std.time.millis(60))
+        match try c.send(slow) {
+            .Ok(r) => { Response.release(move r); assert false }
+            .Err(e) => assert e.is_timeout() && e.message() == "error sending request" && e.failed_step() == Option.Some("timeout")
+        }
+        match try c.send_until(Request.get(s.url()), { => true }) {
+            .Ok(r) => { Response.release(move r); assert false }
+            .Err(e) => assert e.cause == Cause.Cancelled
+        }
+        assert fetch(direct(), Request.get("http://127.0.0.1:1/")) == "error sending request: connect"
+        assert fetch(direct(), Request.get("http://does-not-exist.invalid/")) == "error sending request: dns"
+        for bad in ["ftp://a/", "nonsense", "http://"] { assert fetch(direct(), Request.get(bad)) == "builder error: -" }
+        let split = Request.get(s.url())
+        split.header("x-a", "1\r\nx-b: 2")
+        assert fetch(direct(), split) == "builder error: -"
+    }
+}
+
+test "HTTPS works with a trusted certificate and fails with another" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let id = base.tls.self_signed("DNS:localhost")?
+        let s = base.fixture.Server.new_tls(id)?
+        defer base.fixture.Server.release(move s)
+        scope {
+            let server = fork { s.answer(1) { _ => base.fixture.response(200, "", "secret") } }
+            assert fetch(direct(), Request.get(s.url())) == "error sending request: tls"
+            assert fetch(Options { roots: .Pem(id.cert), ..direct() }, Request.get(s.url())) == "200 secret"
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+    }
+}
+
+test "a multipart body matches reqwest's" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let form = Form { boundary: "boundary", parts: std.bytes.Bytes.new() }
+        form.part("key1", "value1")
+        form.part("key2", "value2", .Some("image/bmp"))
+        form.part("key3", "value3", .None, .Some("a\"b"))
+        let r = Request.post("http://x/")
+        r.multipart(form)
+        assert std.text.from_utf8_lossy(r.body ?? Vec.new<u8>()) == "--boundary\r\nContent-Disposition: form-data; name=\"key1\"\r\n\r\nvalue1\r\n--boundary\r\nContent-Disposition: form-data; name=\"key2\"\r\nContent-Type: image/bmp\r\n\r\nvalue2\r\n--boundary\r\nContent-Disposition: form-data; name=\"key3\"; filename=\"a\\\"b\"\r\n\r\nvalue3\r\n--boundary--\r\n"
+        assert r.headers == [Header { name: "content-type", value: "multipart/form-data; boundary=boundary" }]
+        assert Form.new().boundary.len() == 67
+    }
+}
+
+test "NO_PROXY and proxy variables follow curl's rules as reqwest reads them" {
+    let list = bypass_list(".foo.bar, bar.baz,10.42.1.1/24,::1,10.124.7.8,2001::/17")
+    for host in ["foo.bar", "www.FOO.bar", "bar.baz", "a.bar.baz", "10.42.1.100", "[::1]", "10.124.7.8", "[2001:db8::1]"] { assert bypasses(list, host) }
+    for host in ["hyper.rs", "notfoo.bar", "notbar.baz", "10.43.1.1", "10.124.7.7", "[ffff:db8:a0b:12f0::1]"] { assert !bypasses(list, host) }
+    assert bypasses(["*"], "any.where") && !bypasses([], "any.where")
+    let env = std.sys.EnvMap.from([("HTTPS_PROXY", "socks5h://us%40er:p%3Aw@proxy.example"), ("all_proxy", "10.0.0.1:3128"), ("no_proxy", "x.test")])?
+    provide { std.sys.Env = std.sys.Env.Fixed(move env) } {
+        let rules = system_rules()
+        assert rules.https == .Some(Hop { scheme: "socks5h", host: "proxy.example", port: 1080, login: .Some(("us@er", "p:w")) })
+        assert rules.http == .Some(Hop { scheme: "http", host: "10.0.0.1", port: 3128, login: .None })
+        assert rules.bypass == ["x.test"]
+    }
+    assert parse_hop("ftp://proxy:1").is_none() && parse_hop("").is_none()
+}
+
+/// A proxy that checks the client's opening bytes, connects to `port` here, and copies until either side ends.
+priv fn proxy_once(s: base.fixture.Server, script: Vec<(u64, str)>, port: u16) -> str needs { base.net.Online } {
+    match try relay(s, script, port) { .Ok(text) => text, .Err(e) => "$e" }
+}
+
+/// Each step reads bytes, or up to a blank line for 0, then answers with bytes given in hex.
+priv fn relay(s: base.fixture.Server, script: Vec<(u64, str)>, port: u16) -> str needs { base.net.Online } fails { base.net.Error } {
+    let near = s.accept()?
+    defer base.net.Stream.close(move near)
+    let deadline = base.net.Deadline.after(std.time.seconds(10))
+    let log = ""
+    for (size, answer) in script {
+        let got = std.bytes.Bytes.new()
+        while (if size == 0 { find_head_end(got, 0).is_none() } else { got.len() < size }) {
+            if near.read(mut got, if size == 0 { 4096 } else { size - got.len() }, deadline, never)? is .Closed { fail .Io(.UnexpectedEof) }
+        }
+        log.push(if size == 0 { std.text.from_utf8_lossy(got) } else { "${std.enc.hex_str(got)} " })
+        let bytes: Vec<u8> = std.text.from_hex(answer) ?? Vec.new<u8>()
+        near.write_all(bytes, deadline, never)?
+    }
+    let far = base.net.Stream.connect([std.sys.SocketAddr.localhost(port)], deadline, never)?
+    defer base.net.Stream.close(move far)
+    let short = std.time.millis(5)
+    let data = std.bytes.Bytes.new()
+    while !deadline.passed() {
+        match try near.read(mut data, 65536, base.net.Deadline.after(short), never) {
+            .Ok(.Data(_)) => { far.write_all(data, deadline, never)?; data.clear() }
+            .Ok(.Closed) => return log
+            .Err(.TimedOut) => {}
+            .Err(e) => return log
+        }
+        match try far.read(mut data, 65536, base.net.Deadline.after(short), never) {
+            .Ok(.Data(_)) => { near.write_all(data, deadline, never)?; data.clear() }
+            .Ok(.Closed) => return log
+            .Err(.TimedOut) => {}
+            .Err(e) => return log
+        }
+    }
+    log
+}
+
+const TUNNEL_OPEN: str = "485454502f312e3120323030204f4b0d0a0d0a"
+
+/// Fetches from an HTTPS server through a proxy and returns the result and what the proxy was asked.
+priv fn through(scheme: str, script: Vec<(u64, str)>, secure_proxy: bool, host: str) -> (str, str) needs { base.net.Online, base.tls.Issuer, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, base.tls.Error } {
+    let id = base.tls.self_signed("DNS:localhost,IP:127.0.0.1")?
+    let origin = base.fixture.Server.new_tls(id)?
+    defer base.fixture.Server.release(move origin)
+    let proxy = if secure_proxy { base.fixture.Server.new_tls(id)? } else { base.fixture.Server.new()? }
+    defer base.fixture.Server.release(move proxy)
+    let port = origin.port
+    scope {
+        let relayed = fork { proxy_once(proxy, script, port) }
+        let served = fork { origin.answer(1) { _ => base.fixture.response(200, "connection: close\r\n", "origin") } }
+        let options = Options { proxy: .All("$scheme:${proxy.port}"), roots: .Pem(id.cert), headers: [Header { name: "user-agent", value: "agent" }], ..direct() }
+        let got = fetch(options, Request.get("https://$host:$port/"))
+        let _ = std.tasks.Task.join_ok(move served)
+        let log = std.tasks.Task.join_ok(move relayed)
+        (got, log.replace("$port", "PORT").replace(std.text.fmt_hex_u64(port.to_u64(), 4), "PORT"))
+    }
+}
+
+test "HTTPS goes through HTTP, HTTPS and SOCKS proxies" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let asked = "CONNECT localhost:PORT HTTP/1.1\r\nHost: localhost:PORT\r\nProxy-Authorization: Basic dTpw\r\nuser-agent: agent\r\n\r\n"
+        assert through("http://u:p@127.0.0.1", [(0, TUNNEL_OPEN)], false, "localhost")? == ("200 origin", asked.clone())
+        assert through("https://u:p@localhost", [(0, TUNNEL_OPEN)], true, "localhost")? == ("200 origin", asked.clone())
+        let accepted = "05000001000000000000"
+        assert through("socks5h://127.0.0.1", [(3, "0500"), (16, accepted.clone())], false, "localhost")? == ("200 origin", "050100 05010003096c6f63616c686f7374PORT ")
+        assert through("socks5://u:p@127.0.0.1", [(3, "0502"), (5, "0100"), (10, accepted)], false, "127.0.0.1")? == ("200 origin", "050102 0101750170 050100017f000001PORT ")
+        assert through("socks4a://127.0.0.1", [(19, "005a000000000000")], false, "localhost")? == ("200 origin", "0401PORT000000ff006c6f63616c686f737400 ")
+        assert through("socks4://127.0.0.1", [(9, "005a000000000000")], false, "127.0.0.1")? == ("200 origin", "0401PORT7f00000100 ")
+    }
+}
+
+test "plain HTTP asks an HTTP proxy for the whole URL, and a refusing proxy fails" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let options = Options { proxy: .All("http://u:p@127.0.0.1:${s.port}"), ..direct() }
+        scope {
+            let server = fork { s.answer(2) { r => if r.starts_with("CONNECT") { base.fixture.response(407, "connection: close\r\n", "") } else { base.fixture.response(200, "connection: close\r\n", "") } } }
+            assert fetch(options, Request.get("http://origin.test/a?b")) == "200 "
+            assert fetch(options, Request.get("https://origin.test/")) == "error sending request: connect"
+            let seen = std.tasks.Task.join_ok(move server)
+            assert seen[0] == "GET http://origin.test/a?b HTTP/1.1\r\naccept: */*\r\nproxy-authorization: Basic dTpw\r\nhost: origin.test\r\n\r\n"
+        }
+    }
+}

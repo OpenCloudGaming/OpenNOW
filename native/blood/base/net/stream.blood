@@ -25,18 +25,22 @@ pub fn Stream.accept_tls(mut s: Stream, config: base.tls.Config, deadline: Deadl
 }
 
 priv fn handshake(mut s: Stream, move conn: base.tls.Conn, deadline: Deadline, cancelled: () -> bool) needs { Online } fails { Error } {
-    assert s.tls.is_none()
-    match std.mem.replace(mut s.tls, .Some(move conn)) {
-        .None => {}
-        .Some(old) => base.tls.Conn.release(move old)
+    assert s.outer.is_none()
+    if s.incoming.len() > 0 {
+        conn.feed(s.incoming)
+        s.incoming.clear()
     }
+    let below = s.tls.take()
+    drop_layer(std.mem.replace(mut s.outer, move below))
+    drop_layer(std.mem.replace(mut s.tls, .Some(move conn)))
     loop {
         let step = {
             let .Some(c) = s.tls else { fail .Tls("no TLS state") }
             let step = try c.handshake()
-            c.drain(mut s.outgoing)
+            c.drain(mut s.sealed)
             step
         }
+        s.seal()?
         match step {
             .Err(e) => {
                 // The alert that tells the peer why is worth sending, but not worth waiting for.
@@ -61,7 +65,8 @@ pub fn Stream.read(mut s: Stream, mut out: std.bytes.Bytes, max: u64, deadline: 
     loop {
         if s.tls is .Some(c) {
             let step = try { c.read(mut out, max)? } catch { base.tls.Error { reason } => fail .Tls(reason.clone()) }
-            c.drain(mut s.outgoing)
+            c.drain(mut s.sealed)
+            s.seal()?
             match step {
                 .Done(n) => return .Data(n)
                 .Closed => return .Closed
@@ -104,10 +109,23 @@ pub fn Stream.is_stale(mut s: Stream) -> bool needs { Online } {
 pub fn Stream.queue(mut s: Stream, data: [u8]) needs { base.tls.Native } fails { Error } {
     if s.tls is .Some(c) {
         try { c.write(data)? } catch { base.tls.Error { reason } => fail .Tls(reason.clone()) }
+        c.drain(mut s.sealed)
+    } else {
+        s.sealed.push_bytes(data)
+    }
+    s.seal()?
+}
+
+/// Moves what the inner layer wrote to the socket's queue, through the outer TLS layer if there is one.
+priv fn Stream.seal(mut s: Stream) needs { base.tls.Native } fails { Error } {
+    if s.sealed.is_empty() { return }
+    if s.outer is .Some(c) {
+        try { c.write(s.sealed)? } catch { base.tls.Error { reason } => fail .Tls(reason.clone()) }
         c.drain(mut s.outgoing)
     } else {
-        s.outgoing.push_bytes(data)
+        s.outgoing.push_bytes(s.sealed)
     }
+    s.sealed.clear()
 }
 
 /// Bytes queued and not yet taken by the socket.
@@ -149,9 +167,25 @@ priv fn push(mut s: Stream) -> bool needs { std.sys.Net } fails { Error } {
 /// Takes one chunk from the socket. False when the peer has closed.
 priv fn Stream.fill(mut s: Stream, deadline: Deadline, cancelled: () -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, base.tls.Native } fails { Error } {
     loop {
+        if s.outer is .Some(c) {
+            let step = try { c.read(mut s.incoming, CHUNK)? } catch { base.tls.Error { reason } => fail .Tls(reason.clone()) }
+            c.drain(mut s.outgoing)
+            match step {
+                .Done(_) => break
+                .Closed => return false
+                .Blocked => {}
+            }
+        }
         match try std.sys.Net.recv_upto(s.fd, mut s.incoming, CHUNK) {
             .Ok(0) => return false
-            .Ok(_) => break
+            .Ok(_) => {
+                if s.outer is .Some(c) {
+                    c.feed(s.incoming)
+                    s.incoming.clear()
+                    continue
+                }
+                break
+            }
             .Err(e) => {
                 if e.is_interrupted() { continue }
                 if !(e.kind is .WouldBlock) { fail io(e) }
@@ -184,16 +218,19 @@ priv fn Stream.wait(mut s: Stream, flag: std.sys.InterestFlag, deadline: Deadlin
 
 /// Closes the connection, telling a TLS peer first if the socket will take it at once.
 pub fn Stream.close(move s: Stream) needs { Online } {
-    let Stream { fd, poller, tls, outgoing, sent, .. } = move s
-    match move tls {
-        .Some(c) => {
-            c.close_notify()
-            c.drain(mut outgoing)
-            base.tls.Conn.release(move c)
-        }
-        .None => {}
+    if s.tls is .Some(c) {
+        c.close_notify()
+        c.drain(mut s.sealed)
+        let _ = try s.seal()
     }
+    let Stream { fd, poller, tls, outer, outgoing, sent, .. } = move s
+    drop_layer(move tls)
+    drop_layer(move outer)
     if sent < outgoing.len() { let _ = try std.sys.Net.send_from(fd, outgoing, sent) }
     let _ = try std.sys.Poll.close(mut poller)
     std.sys.Net.close_quiet(move fd)
+}
+
+priv fn drop_layer(move layer: Option<base.tls.Conn>) needs { base.tls.Native } {
+    match move layer { .Some(c) => base.tls.Conn.release(move c), .None => {} }
 }

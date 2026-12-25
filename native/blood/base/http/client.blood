@@ -1,0 +1,312 @@
+namespace base.http
+
+/// How a client behaves. The defaults are reqwest's.
+pub struct Options {
+    /// For DNS, TCP, the proxy and TLS together.
+    pub connect_timeout: Option<std.time.Duration> = .None
+    /// From sending the request until the response's headers, redirects included, and then again for
+    /// reading its body.
+    pub timeout: Option<std.time.Duration> = .Some(std.time.seconds(30))
+    /// How long an unused connection stays open for the next request.
+    pub idle_timeout: std.time.Duration = std.time.seconds(90)
+    /// Redirects followed before failing; 0 returns the redirect itself.
+    pub redirects: u64 = 10
+    pub proxy: Proxy = .System
+    /// Sent with every request that does not set them itself.
+    pub headers: Vec<Header> = []
+    pub roots: base.tls.Roots = .Webpki
+}
+
+/// Sends requests and keeps their connections for reuse. Works from any thread; [[Client.share]] gives
+/// another handle to the same connections, as cloning a reqwest client does. Release every handle.
+pub struct Client {
+    priv connect_timeout: Option<std.time.Duration>
+    priv timeout: Option<std.time.Duration>
+    priv redirects: u64
+    priv headers: Vec<Header>
+    priv rules: Shared<Rules>
+    priv tls: base.tls.Config
+    priv pool: Shared<std.sync.Mutex<Pool>>
+}
+
+priv linear struct Pool { idle: Vec<Idle>, keep_ns: u64 }
+priv linear struct Idle { key: str, since: u64, stream: base.net.Stream }
+
+/// Where a response's connection goes once its body was read.
+priv linear struct Home { key: str, pool: Shared<std.sync.Mutex<Pool>> }
+
+pub fn Client.new(options: Options) -> Client needs { base.tls.Native, base.crypto.Native, std.sys.TlsRoots, std.sys.Env } fails { Error } {
+    let rules = rules_for(options.proxy)?
+    for h in options.headers { if header_problem(h) is .Some(why) { fail Error { stage: .Builder, cause: .Invalid(why) } } }
+    let tls = base.tls.Config.client(options.roots) catch { base.tls.Error { reason } => fail Error { stage: .Builder, cause: .Tls(reason.clone()) } }
+    Client {
+        connect_timeout: options.connect_timeout
+        timeout: options.timeout
+        redirects: options.redirects
+        headers: options.headers.clone()
+        rules: Shared.new(rules)
+        tls
+        pool: Shared.new_mutex(Pool { idle: Vec.new_linear<Idle>(), keep_ns: std.num.max(options.idle_timeout.ns, 0).to_u64() })
+    }
+}
+
+pub fn Client.share(c: Client) -> Client {
+    Client {
+        connect_timeout: c.connect_timeout
+        timeout: c.timeout
+        redirects: c.redirects
+        headers: c.headers.clone()
+        rules: c.rules.share()
+        tls: c.tls.share()
+        pool: c.pool.share()
+    }
+}
+
+pub fn Client.release(move c: Client) needs { base.net.Online } {
+    let Client { rules, tls, pool, .. } = move c
+    Shared.release(move rules)
+    base.tls.Config.release(move tls)
+    release_pool(move pool)
+}
+
+priv fn release_pool(move pool: Shared<std.sync.Mutex<Pool>>) needs { base.net.Online } {
+    match move Shared.try_unwrap_mutex(move pool) {
+        .Ok(p) => {
+            let Pool { idle, .. } = move p
+            close_all(move idle)
+        }
+        .Err(other) => Shared.release_mutex_with(move other) { move p =>
+            let Pool { idle, .. } = move p
+            close_all(move idle)
+        }
+    }
+}
+
+priv fn close_all(move idle: Vec<Idle>) needs { base.net.Online } {
+    Vec.drain_with(move idle) { move i => { let Idle { stream, .. } = move i; base.net.Stream.close(move stream) } }
+}
+
+priv fn put_back(h: Home, move s: base.net.Stream) needs { base.net.Online } {
+    let entry = Idle { key: h.key.clone(), since: std.sys.Clock.now(), stream: move s }
+    h.pool.with_mutex { mut p => p.idle.push_linear(move entry) }
+}
+
+priv fn release_home(move h: Home) needs { base.net.Online } {
+    let Home { pool, .. } = move h
+    release_pool(move pool)
+}
+
+/// An open connection to `key` that the server has not closed, newest first.
+priv fn checkout(c: Client, key: str) -> Option<base.net.Stream> needs { base.net.Online } {
+    let now = std.sys.Clock.now()
+    let old = Vec.new_linear<Idle>()
+    let found: Option<Idle> = c.pool.with_mutex { mut p =>
+        let i = p.idle.len_linear()
+        while i > 0 {
+            i -= 1
+            if now - p.idle.view_linear()[i].since < p.keep_ns { continue }
+            if (try p.idle.swap_remove(i)) is .Ok(entry) { old.push_linear(move entry) }
+        }
+        let newest: Option<u64> = .None
+        for i in 0..p.idle.len_linear() {
+            if p.idle.view_linear()[i].key != key { continue }
+            if newest is .Some(n) { if p.idle.view_linear()[n].since > p.idle.view_linear()[i].since { continue } }
+            newest = .Some(i)
+        }
+        match newest {
+            .None => .None
+            .Some(n) => match try p.idle.swap_remove(n) { .Ok(entry) => .Some(move entry), .Err(_) => .None }
+        }
+    }
+    close_all(move old)
+    match move found {
+        .None => .None
+        .Some(entry) => {
+            let Idle { stream, .. } = move entry
+            if stream.is_stale() { base.net.Stream.close(move stream); checkout(c, key) } else { .Some(move stream) }
+        }
+    }
+}
+
+/// Sends a request and returns once the response's headers arrived, following redirects as the client's
+/// options say. An HTTP error status is a response, not a failure.
+pub fn Client.send(c: Client, request: Request) -> Response needs { base.net.Online } fails { Error } {
+    c.send_until(request, never)?
+}
+
+/// As [[Client.send]], giving up with `Cancelled` soon after `cancelled` answers true.
+pub fn Client.send_until(c: Client, request: Request, cancelled: () -> bool) -> Response needs { base.net.Online } fails { Error } {
+    let limit = c.redirects
+    run(c, request, limit > 0, { _, hops => if hops > limit { .Some("too many redirects") } else { .None } }, cancelled)?
+}
+
+/// As [[Client.send_until]], asking `refusal` about each redirect instead of counting them. It gets the
+/// next URL and how many requests were sent, and returns why not to go there.
+pub fn Client.send_checked(c: Client, request: Request, refusal: (std.url.Url, u64) -> Option<str>, cancelled: () -> bool) -> Response needs { base.net.Online } fails { Error } {
+    run(c, request, true, refusal, cancelled)?
+}
+
+priv fn run(c: Client, request: Request, follow: bool, refusal: (std.url.Url, u64) -> Option<str>, cancelled: () -> bool) -> Response needs { base.net.Online } fails { Error } {
+    let timeout = if request.timeout.is_some() { request.timeout } else { c.timeout }
+    let deadline = base.net.Deadline.after_opt(timeout)
+    let method = request.method.clone()
+    let url = std.url.parse(request.url) catch { _ => fail invalid("invalid URL") }
+    let body: Vec<u8> = request.body ?? Vec.new<u8>()
+    let headers = request.headers.clone()
+    if !url.userinfo.is_empty() && find_header(headers, "authorization").is_none() {
+        headers.push(Header { name: "authorization", value: basic(decode(url.username().to_owned()), decode(url.password().to_owned())) })
+    }
+    if request.body.is_some() && find_header(headers, "content-length").is_none() {
+        headers.push(Header { name: "content-length", value: "${body.len()}" })
+    }
+    for h in c.headers { if find_header(headers, h.name).is_none() { headers.push(h.clone()) } }
+    if find_header(headers, "accept").is_none() { headers.push(Header { name: "accept", value: "*/*" }) }
+    for h in headers { if header_problem(h) is .Some(why) { fail invalid(why) } }
+    if !is_name(method) { fail invalid("invalid method") }
+    let sent: u64 = 0
+    loop {
+        if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() { fail invalid("URL scheme is not allowed") }
+        let response = exchange(c, method, url, headers, body, timeout, deadline, cancelled)?
+        sent += 1
+        let status = response.status
+        if !follow || !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { return response }
+        let .Some(location) = response.header("location") else { return response }
+        let .Ok(next) = try url.resolve(location) else { return response }
+        Response.release(move response)
+        if status == 303 || (method == "POST" && status < 303) {
+            if method != "HEAD" { method = "GET" }
+            body = []
+            headers.retain { h => !is_one_of(h.name, ["content-type", "content-length", "content-encoding", "transfer-encoding"]) }
+        }
+        if refusal(next, sent) is .Some(why) { fail Error { stage: .Redirect, cause: .Refused(why) } }
+        if next.host != url.host || port_of(next) != port_of(url) {
+            headers.retain { h => !is_one_of(h.name, ["authorization", "cookie", "cookie2", "proxy-authorization", "www-authenticate"]) }
+        }
+        if !(next.scheme == "http" && url.scheme == "https") {
+            headers.retain { h => h.name != "referer" }
+            headers.push(Header { name: "referer", value: bare_url(url) })
+        }
+        url = next
+    }
+}
+
+priv fn is_one_of(name: str, names: [str]) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+priv fn invalid(why: str) -> Error { Error { stage: .Builder, cause: .Invalid(why.clone()) } }
+
+priv fn port_of(url: std.url.Url) -> u16 { url.port ?? (if url.scheme == "https" { 443 } else { 80 }) }
+
+/// `host`, with the port when it is not the scheme's own.
+priv fn authority(url: std.url.Url) -> str {
+    match url.port { .Some(p) => "${url.host}:$p", .None => url.host.clone() }
+}
+
+priv fn target(url: std.url.Url) -> str {
+    match url.query { .Some(q) => "${url.path}?$q", .None => url.path.clone() }
+}
+
+/// The URL without its credentials and fragment.
+priv fn bare_url(url: std.url.Url) -> str { "${url.scheme}://${authority(url)}${target(url)}" }
+
+priv fn exchange(c: Client, method: str, url: std.url.Url, headers: Vec<Header>, body: Vec<u8>, timeout: Option<std.time.Duration>, deadline: base.net.Deadline, cancelled: () -> bool) -> Response needs { base.net.Online } fails { Error } {
+    let secure = url.scheme == "https"
+    let hop: Option<Hop> = c.rules.with { r =>
+        if bypasses(r.bypass, url.host) { .None } else if secure { r.https.clone() } else { r.http.clone() }
+    }
+    let key = "${url.scheme}://${url.host}:${port_of(url)}"
+    let stream = match move checkout(c, key) {
+        .Some(s) => s
+        .None => dial(c, url, hop, base.net.Deadline.after_opt(c.connect_timeout).earlier(deadline), cancelled)?
+    }
+    let forwarded = !secure && hop is .Some(h) && h.scheme.starts_with("http")
+    let out = std.bytes.Bytes.new()
+    out.push_str(if forwarded { "$method ${url.scheme}://${authority(url)}${target(url)} HTTP/1.1\r\n" } else { "$method ${target(url)} HTTP/1.1\r\n" })
+    for h in headers { out.push_str("${h.name}: ${h.value}\r\n") }
+    if forwarded && find_header(headers, "proxy-authorization").is_none() {
+        if hop is .Some(h) {
+            if h.login is .Some((user, password)) { out.push_str("proxy-authorization: ${basic(user, password)}\r\n") }
+        }
+    }
+    if find_header(headers, "host").is_none() { out.push_str("host: ${authority(url)}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    let buffer = std.bytes.Bytes.new()
+    match try converse(mut stream, out, mut buffer, method, deadline, cancelled) {
+        .Err(e) => { base.net.Stream.close(move stream); fail e }
+        .Ok((head, framing)) => Response {
+                status: head.status, headers: head.headers.clone(), url: bare_url(url), framing, keep: keeps_alive(head)
+                buffer, stream: move stream, home: Home { key, pool: c.pool.share() }, timeout
+        }
+    }
+}
+
+/// Writes the request and reads up to the end of the response's headers.
+priv fn converse(mut s: base.net.Stream, out: [u8], mut buffer: std.bytes.Bytes, method: str, deadline: base.net.Deadline, cancelled: () -> bool) -> (Head, Framing) needs { base.net.Online } fails { Error } {
+    let unsent: Option<Cause> = .None
+    match try s.write_all(out, deadline, cancelled) {
+        .Ok(_) => {}
+        // A server may refuse a body it has not read, and its answer says why.
+        .Err(.Io(kind)) => { unsent = .Some(.Io(kind)) }
+        .Err(e) => fail Error { stage: .Request, cause: cause_of(e) }
+    }
+    let searched: u64 = 0
+    loop {
+        if find_head_end(buffer, searched) is .Some(end) {
+            let head = parse_head(buffer.view_range(0, end))?
+            buffer.consume(end)
+            searched = 0
+            if head.status < 200 && head.status != 101 { continue }
+            let framing = framing_of(head, method)?
+            return (head, framing)
+        }
+        searched = buffer.len()
+        if searched > MAX_HEAD { fail malformed("message head is too large") }
+        let problem = match try s.read(mut buffer, READ_SIZE, deadline, cancelled) {
+            .Ok(.Data(_)) => continue
+            .Ok(.Closed) => Cause.Io(.UnexpectedEof)
+            .Err(e) => cause_of(e)
+        }
+        fail Error { stage: .Request, cause: unsent ?? problem }
+    }
+}
+
+priv fn dial(c: Client, url: std.url.Url, hop: Option<Hop>, deadline: base.net.Deadline, cancelled: () -> bool) -> base.net.Stream needs { base.net.Online } fails { Error } {
+    let (host, port) = match hop { .Some(h) => (h.host.clone(), h.port), .None => (url.host.clone(), port_of(url)) }
+    let stream = match try connect(host, port, deadline, cancelled) {
+        .Ok(s) => s
+        .Err(e) => fail Error { stage: .Request, cause: cause_of(e) }
+    }
+    match try set_up(c, mut stream, url, hop, deadline, cancelled) {
+        .Ok(_) => stream
+        .Err(e) => { base.net.Stream.close(move stream); fail e }
+    }
+}
+
+priv fn connect(host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) -> base.net.Stream needs { base.net.Online } fails { base.net.Error } {
+    base.net.Stream.connect(base.net.resolve(host, port)?, deadline, cancelled)?
+}
+
+/// Everything between the TCP connection and the request: the proxy, then TLS to the server.
+priv fn set_up(c: Client, mut s: base.net.Stream, url: std.url.Url, hop: Option<Hop>, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    let secure = url.scheme == "https"
+    if hop is .Some(h) {
+        if h.scheme.starts_with("socks") {
+            open_socks(mut s, h, url.host, port_of(url), deadline, cancelled)?
+        } else {
+            if h.scheme == "https" { start_tls(c, mut s, h.host, [], deadline, cancelled)? }
+            if secure { open_tunnel(mut s, h, url.host, port_of(url), find_header(c.headers, "user-agent"), deadline, cancelled)? }
+        }
+    }
+    if secure { start_tls(c, mut s, url.host, ["http/1.1"], deadline, cancelled)? }
+}
+
+priv fn start_tls(c: Client, mut s: base.net.Stream, host: str, alpn: Vec<str>, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    match try s.start_tls(c.tls, host, alpn, deadline, cancelled) {
+        .Ok(_) => {}
+        .Err(.Io(kind)) => fail Error { stage: .Request, cause: .Connect(kind) }
+        .Err(e) => fail Error { stage: .Request, cause: cause_of(e) }
+    }
+}

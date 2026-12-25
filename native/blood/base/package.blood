@@ -2,6 +2,7 @@
 /// See README.md for how to call it.
 Package {
     name: "base"
+    entry: "base.parity.main"
     ffi: Ffi {
         symbols: [
             "BN_*"

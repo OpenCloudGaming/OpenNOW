@@ -101,7 +101,10 @@ pub linear struct Stream {
     priv waiting_for: std.sys.Interest
     priv events: Vec<std.sys.PollEvent>
     priv tls: Option<base.tls.Conn>
+    /// The TLS layer under `tls`, when an HTTPS proxy carries an HTTPS connection.
+    priv outer: Option<base.tls.Conn>
     priv incoming: std.bytes.Bytes
+    priv sealed: std.bytes.Bytes
     priv outgoing: std.bytes.Bytes
     priv sent: u64
     priv remote: std.sys.SocketAddr
@@ -181,8 +184,8 @@ priv fn first_writable(pending: Vec<Attempt>, wait_ns: u64) -> Option<u64> needs
 pub fn Stream.wrap(move fd: std.os.Fd, remote: std.sys.SocketAddr) -> Stream needs { std.sys.Net, std.sys.Poll } fails { Error } {
     match try set_up(fd) {
         .Ok(poller) => Stream {
-            fd: move fd, poller, waiting_for: std.sys.Interest.of(.Readable), events: [], tls: .None
-            incoming: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(), sent: 0, remote
+            fd: move fd, poller, waiting_for: std.sys.Interest.of(.Readable), events: [], tls: .None, outer: .None
+            incoming: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(), sent: 0, remote
         }
         .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
     }
