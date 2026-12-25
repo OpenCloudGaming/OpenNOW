@@ -1,0 +1,17 @@
+/// Streamer selection, embedded session preparation and the child streamer process: `streamer.rs`.
+namespace core_gfn.streamer
+
+/// The streamer's error: a stable machine code and a message people can read.
+@derive(Eq, Show)
+pub struct StreamerError {
+    pub code: str
+    pub message: str
+}
+
+pub fn StreamerError.new(code: str, message: str) -> StreamerError {
+    StreamerError { code: code.clone(), message: message.clone() }
+}
+
+priv fn invalid(message: str) -> StreamerError { StreamerError.new("invalid_params", message) }
+
+priv fn internal(message: str) -> StreamerError { StreamerError.new("streamer_internal_error", message) }

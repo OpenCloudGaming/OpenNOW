@@ -1,0 +1,79 @@
+/// Graphics adapter names in messages and reports.
+namespace core_gfn.streamer
+
+priv fn is_label_mark(c: u32) -> bool {
+    c == ' ' || c == '(' || c == ')' || c == '[' || c == ']' || c == '+' || c == '-' || c == '.' || c == '/'
+        || c == ',' || c == '&'
+}
+
+/// An adapter name fit for a message: known characters, single spaces, nothing sensitive.
+priv fn gpu_label(value: str) -> str {
+    let cleaned = ""
+    let at: u64 = 0
+    let taken: u64 = 0
+    let gap = false
+    while at < value.len() && taken < 80 {
+        let decoded = std.text.decode_char(value, at)
+        let next = at + decoded.len
+        if core_services.text.is_whitespace(decoded.c) {
+            gap = true
+        } else if std.text.is_alphanumeric(std.text.Char(decoded.c)) || is_label_mark(decoded.c) {
+            if gap && !cleaned.is_empty() { cleaned.push(" ") }
+            gap = false
+            cleaned.push(value[at..next])
+        }
+        at = next
+        taken += 1
+    }
+    if cleaned.is_empty() { return "" }
+    let redacted = core_services.diagnostics.runtime_failure_reason(cleaned)
+    if redacted == "[redacted]" { "" } else { redacted }
+}
+
+/// Up to three inactive adapters that decode a known codec, as `name (codecs)`.
+priv fn alternate_decoding_gpus(capabilities: core_app.json.Value) -> Vec<str> {
+    let capable: Vec<str> = []
+    let adapters = capabilities.index("graphicsAdapters")
+    if count(adapters) < 2 { return capable }
+    for i in 0..std.num.min(count(adapters), 8) {
+        let adapter = adapters.index_at(i)
+        if adapter.index("active").is_true() { continue }
+        let labels: Vec<str> = []
+        let codecs = adapter.index("codecs")
+        for j in 0..count(codecs) {
+            let .Some(label) = codec_label(codecs.index_at(j).as_str() ?? "") else { continue }
+            labels.push(label)
+        }
+        if labels.is_empty() { continue }
+        let name = gpu_label(adapter.index("name").as_str() ?? "")
+        if name.is_empty() { name = "another GPU" }
+        capable.push("$name (${std.text.join(labels, ", ")})")
+        if capable.len() == 3 { break }
+    }
+    capable
+}
+
+priv fn hybrid_gpu_hint(capabilities: core_app.json.Value) -> Option<str> {
+    let capable = alternate_decoding_gpus(capabilities)
+    if capable.is_empty() { return .None }
+    let target = if capable.len() == 1 { "that GPU" } else { "one of those GPUs" }
+    let names = std.text.join(capable, "; ")
+    .Some("$names can decode. Select $target in Settings → Stream → Graphics processor, then restart OpenNOW.")
+}
+
+pub fn active_gpu_label(capabilities: core_app.json.Value) -> Option<str> {
+    let adapters = capabilities.index("graphicsAdapters")
+    for i in 0..count(adapters) {
+        let adapter = adapters.index_at(i)
+        if !adapter.index("active").is_true() { continue }
+        let name = gpu_label(adapter.index("name").as_str() ?? "")
+        return if name.is_empty() { .None } else { .Some(name) }
+    }
+    .None
+}
+
+priv fn hybrid_gpu_message(capabilities: core_app.json.Value) -> Option<str> {
+    let .Some(hint) = hybrid_gpu_hint(capabilities) else { return .None }
+    let selected = active_gpu_label(capabilities) ?? "the selected GPU"
+    .Some(core_services.text.take_chars("No hardware video backend is available on $selected. $hint", 480))
+}

@@ -1,0 +1,52 @@
+/// The `streamer.*` methods and the owner of the child streamer.
+namespace core_gfn.streamer
+
+/// Owns the child streamer and its worker thread. Linear: call `release` once, which stops both.
+pub struct StreamerService {
+    priv placeholder: Mutex<bool>
+}
+
+pub fn StreamerService.new() -> StreamerService { StreamerService { placeholder: Mutex.new(false) } }
+
+/// Stops the child, if any, and joins its worker.
+pub fn StreamerService.release(move s: StreamerService) {
+    let StreamerService { placeholder } = move s
+    let _ = Mutex.into_inner(move placeholder)
+}
+
+priv fn unported() -> StreamerError { internal("This streamer function is not ported to Blood yet") }
+
+pub fn StreamerService.detect(settings: core_app.json.Value) -> core_app.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StreamerError } {
+    let _ = settings
+    fail unported()
+}
+
+pub fn StreamerService.validate_codec(settings: core_app.json.Value) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StreamerError } {
+    let _ = settings
+    fail unported()
+}
+
+pub fn StreamerService.embedded_session_settings(settings: core_app.json.Value, capabilities: core_app.json.Value) -> core_app.json.Value fails { StreamerError } {
+    let _ = settings
+    let _ = capabilities
+    fail unported()
+}
+
+/// The effective session settings and every capability fallback applied to reach them.
+pub fn StreamerService.resolve_embedded_session(settings: core_app.json.Value, capabilities: core_app.json.Value) -> (core_app.json.Value, Vec<str>) fails { StreamerError } {
+    let _ = settings
+    let _ = capabilities
+    fail unported()
+}
+
+pub fn StreamerService.prepare_embedded(params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value fails { StreamerError } {
+    let _ = params
+    let _ = settings
+    fail unported()
+}
+
+pub fn StreamerService.start(s: StreamerService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { StreamerError } {
+    let _ = params
+    let _ = settings
+    fail unported()
+}
