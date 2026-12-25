@@ -1,0 +1,220 @@
+/// What stands between a game and its launch, from `gfn/catalog_actions.rs`. Every rule reads the
+/// exact variant; nothing is inferred from the game as a whole.
+namespace core_gfn.gfn.catalog_actions
+
+@derive(Copy, Eq, Show)
+pub enum LaunchStatus {
+    Ready
+    OwnershipRequired
+    SelectionRequired
+    LinkRequired
+    SubscriptionRequired
+    Patching
+    Maintenance
+    Unavailable
+    MetadataUnconfirmed
+}
+
+pub fn LaunchStatus.name(status: LaunchStatus) -> str {
+    match status {
+        .Ready => "ready"
+        .OwnershipRequired => "ownership_required"
+        .SelectionRequired => "selection_required"
+        .LinkRequired => "link_required"
+        .SubscriptionRequired => "subscription_required"
+        .Patching => "patching"
+        .Maintenance => "maintenance"
+        .Unavailable => "unavailable"
+        .MetadataUnconfirmed => "metadata_unconfirmed"
+    }
+}
+
+@derive(Eq, Show)
+pub struct LaunchDecision {
+    pub status: LaunchStatus
+    pub message: str
+}
+
+pub fn LaunchDecision.new(status: LaunchStatus, message: str) -> LaunchDecision {
+    LaunchDecision { status, message: message.clone() }
+}
+
+pub fn LaunchDecision.to_value(decision: LaunchDecision) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("message", core_app.json.string(decision.message))
+        .with("status", core_app.json.string(decision.status.name()))
+        .into_value()
+}
+
+/// Whether a missing `playabilityState` blocks the launch.
+@derive(Copy, Eq)
+pub enum PlayabilityMetadata {
+    Required
+    WhenPresent
+}
+
+pub fn selected_variant(game: core_app.json.Value, variant_id: str) -> Option<view core_app.json.Value> from { game } {
+    let .Some(listed) = game.get("variants") else { return .None }
+    match listed {
+        .Array(variants) => {
+            for i in 0..variants.len() { if variants[i].index("id").is_str(variant_id) { return .Some(variants[i]) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn readiness_decision(game: core_app.json.Value, variant: core_app.json.Value, playability: PlayabilityMetadata) -> Option<LaunchDecision> {
+    let state = game.index("playabilityState")
+    if state.is_str("UNPLAYABLE_DUE_TO_UPGRADE") || state.is_str("UNPLAYABLE_DUE_TO_TIME_CAPPED_LIMIT") {
+        return .Some(LaunchDecision.new(.SubscriptionRequired, "Your GeForce NOW membership does not currently allow this game. Check your membership and available playtime."))
+    }
+    if state.is_str("UNKNOWN") || (!state.is_string() && playability == .Required) {
+        return .Some(LaunchDecision.new(.MetadataUnconfirmed, "Game availability could not be confirmed. Refresh and try again."))
+    }
+    if state.is_string() && !state.is_str("PLAYABLE") {
+        return .Some(LaunchDecision.new(.Unavailable, "This game is currently unavailable on GeForce NOW."))
+    }
+    let details = variant.index("stateDetails").index("__typename")
+    if details.is_str("VariantGfnAutoPatchingMetadata") || details.is_str("VariantGfnManualPatchingMetadata") {
+        return .Some(LaunchDecision.new(.Patching, "This store version is being patched. Try again after the patch finishes."))
+    }
+    if details.is_str("VariantGfnMaintenanceMetadata") {
+        return .Some(LaunchDecision.new(.Maintenance, "This store version is under maintenance."))
+    }
+    let status = variant.index("gfnStatus")
+    if status.is_str("PATCHING") {
+        return .Some(LaunchDecision.new(.Patching, "This store version is being patched. Try again later."))
+    }
+    if status.is_str("SERVER_MAINTENANCE") {
+        return .Some(LaunchDecision.new(.Maintenance, "This store version is under maintenance."))
+    }
+    if !status.is_string() || status.is_str("UNKNOWN") {
+        return .Some(LaunchDecision.new(.MetadataUnconfirmed, "Store version readiness could not be confirmed. Refresh and try again."))
+    }
+    if !status.is_str("AVAILABLE") {
+        return .Some(LaunchDecision.new(.Unavailable, "This store version is currently unavailable."))
+    }
+    if variant.index("playStatus").is_str("NOT_PLAYABLE") {
+        return .Some(LaunchDecision.new(.Unavailable, "This store version cannot currently be played. Check your store account, subscription, and library sync."))
+    }
+    .None
+}
+
+pub fn account_decision(variant: core_app.json.Value, variant_id: str, access: core_app.json.Value) -> Option<LaunchDecision> {
+    if !access.index("definitions").index("stores").index("status").is_str("success") {
+        return .Some(LaunchDecision.new(.MetadataUnconfirmed, "Store account requirements could not be confirmed. Refresh and try again."))
+    }
+    let store = core_gfn.catalog_types.normalize_store(variant.index("store").str_or(""))
+    let .Some(account) = item_with(access.index("accounts"), "provider", store) else {
+        return .Some(LaunchDecision.new(.MetadataUnconfirmed, "The selected store's account requirements are unavailable. Refresh and try again."))
+    }
+    let required = account.index("isRequired")
+    if applies_to(account.index("accountLinkingMetadata").index("supportedVariantIds"), variant_id) {
+        if required.is_true() && (!account.index("isConnected").is_true() || account.index("status").is_str("expired")) {
+            return .Some(LaunchDecision.new(.LinkRequired, "Link or reconnect the selected store account in Settings before launching this version."))
+        }
+        if account.index("supportsLinking").is_true() && !required.is_bool() {
+            return .Some(LaunchDecision.new(.MetadataUnconfirmed, "The selected store's linking requirement could not be confirmed."))
+        }
+    }
+    let subscription = variant.index("subscription").str_or("")
+    if !subscription.is_empty() && item_with(access.index("subscriptions"), "id", subscription).is_none() {
+        return .Some(LaunchDecision.new(.SubscriptionRequired, "The store subscription recorded for this version is not active. Check your store account and sync your library."))
+    }
+    .None
+}
+
+/// The first item of a list whose `key` is the string `text`.
+priv fn item_with(list: core_app.json.Ref, key: str, text: str) -> Option<view core_app.json.Value> from { list } {
+    if !list.is_array() { return .None }
+    for i in 0..list.len() { if list.index_at(i).index(key).is_str(text) { return list.index_at(i).get() } }
+    .None
+}
+
+/// An empty or absent list of variants means the linking rule covers them all.
+priv fn applies_to(variant_ids: core_app.json.Ref, variant_id: str) -> bool {
+    if !variant_ids.is_array() || variant_ids.len() == 0 { return true }
+    for i in 0..variant_ids.len() { if variant_ids.index_at(i).is_str(variant_id) { return true } }
+    false
+}
+
+pub fn requires_paid_membership(game: core_app.json.Value) -> bool { is_paid_tier(game.index("membershipTierLabel")) }
+
+/// Whether a tier label names a tier, and not a free one.
+pub fn is_paid_tier(label: core_app.json.Ref) -> bool {
+    let name = tier_name(label)
+    !name.is_empty() && !name.starts_with("free")
+}
+
+priv fn tier_name(label: core_app.json.Ref) -> str {
+    std.text.ascii_lower_str(core_services.text.trim(label.str_or("")).to_owned())
+}
+
+pub fn paid_membership_decision(subscription: core_app.json.Value) -> Option<LaunchDecision> {
+    let name = tier_name(subscription.index("membershipTier"))
+    if name.is_empty() {
+        return .Some(LaunchDecision.new(.MetadataUnconfirmed, "Membership details could not be confirmed. Refresh and try again."))
+    }
+    if name.starts_with("free") {
+        return .Some(LaunchDecision.new(.SubscriptionRequired, "This game requires a paid GeForce NOW membership."))
+    }
+    game_play_denial(subscription)
+}
+
+pub fn game_play_denial(subscription: core_app.json.Value) -> Option<LaunchDecision> {
+    if subscription.index("isGamePlayAllowed").as_bool() != .Some(false) { return .None }
+    .Some(LaunchDecision.new(.SubscriptionRequired, "Your membership does not currently allow gameplay. Check your available playtime."))
+}
+
+/// Whether `id` parses as a positive Rust `i32`, the GraphQL `Int` a variant id must fit.
+pub fn is_positive_int(id: str) -> bool { positive_int(id).is_some() }
+
+/// `id.parse::<i32>()` when it is above zero. One leading `+` is allowed, as in Rust.
+pub fn positive_int(id: str) -> Option<i64> {
+    let digits: view str = if id.starts_with("+") { id[1..] } else { id[0..] }
+    if digits.is_empty() || !core_gfn.gfn.all_ascii_digits(digits) { return .None }
+    let number: i64 = 0
+    for i in 0..digits.len() {
+        number = number * 10 + (digits.byte(i) - '0').to_i64()
+        if number > std.i32.MAX.to_i64() { return .None }
+    }
+    if number > 0 { .Some(number) } else { .None }
+}
+
+/// Whether the library holds the variant, by hand or by platform sync.
+pub fn is_owned(variant: core_app.json.Value) -> bool {
+    variant.index("libraryStatus").is_str("MANUAL") || variant.index("libraryStatus").is_str("PLATFORM_SYNC")
+}
+
+/// The launch decision for one variant. `membership` is asked only when the game needs a paid tier.
+pub fn launch_decision(
+    game: core_app.json.Value
+    app_id: str
+    variant_id: str
+    access: core_app.json.Value
+    membership: () -> core_app.json.Value fails E
+) -> LaunchDecision fails E {
+    if !game.index("id").is_str(app_id) || !is_positive_int(variant_id) {
+        return LaunchDecision.new(.MetadataUnconfirmed, "The exact store version could not be confirmed. Refresh and try again.")
+    }
+    let .Some(variant) = selected_variant(game, variant_id) else {
+        return LaunchDecision.new(.MetadataUnconfirmed, "The selected store version is no longer available. Choose a store version again.")
+    }
+    if readiness_decision(game, variant, .Required) is .Some(decision) { return decision.clone() }
+    if variant.index("libraryStatus").is_str("NOT_OWNED") {
+        return LaunchDecision.new(.OwnershipRequired, "Confirm that you already own this game on the selected store before adding it to your GeForce NOW library.")
+    }
+    if !is_owned(variant) {
+        return LaunchDecision.new(.MetadataUnconfirmed, "Ownership of this store version could not be confirmed. Refresh or sync your library.")
+    }
+    if account_decision(variant, variant_id, access) is .Some(decision) { return decision.clone() }
+    if requires_paid_membership(game) {
+        if paid_membership_decision(membership()?) is .Some(decision) { return decision.clone() }
+    }
+    match variant.index("librarySelected").as_bool() {
+        .Some(true) => LaunchDecision.new(.Ready, "Ready to play this store version.")
+        .Some(false) => LaunchDecision.new(.SelectionRequired, "Choose this owned store version for play before launching.")
+        .None => LaunchDecision.new(.MetadataUnconfirmed, "Your preferred store version could not be confirmed. Refresh and try again.")
+    }
+}

@@ -1,0 +1,350 @@
+/// Readers for the catalog, storefront and public game documents, from `gfn.rs`.
+namespace core_gfn.gfn
+
+const STEAM_ART: str = "https://cdn.cloudflare.steamstatic.com/steam/apps/"
+const MAX_SLIDES: u64 = 8
+const MAX_SHELF_GAMES: u64 = 24
+
+/// Whether every character is an ASCII digit, which is also true of an empty string.
+pub fn all_ascii_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// A game of the public games list, or `None` when it is unavailable or untitled.
+pub fn public_game_to_info(item: core_app.json.Value) -> Option<core_app.json.Value> {
+    if !item.index("status").is_str("AVAILABLE") { return .None }
+    let title = core_services.text.trim(item.index("title").str_or("")).to_owned()
+    if title.is_empty() { return .None }
+    let source_id = if item.index("id").as_str() is .Some(text) { text.to_owned() }
+        else if item.index("id").as_i64() is .Some(number) { "$number" }
+        else { title.clone() }
+    let steam_id = steam_app_id(item.index("steamUrl").str_or(""))
+    let id = if steam_id is .Some(found) { found.clone() } else { source_id.clone() }
+    let publisher = item.index("publisher").str_or("")
+    let store = item.index("store").str_or("")
+    if core_services.text.trim(store).is_empty() {
+        store = if core_gfn.text.to_lowercase(publisher).contains("ncsoft") { "NCSoft" } else { "Unknown" }
+    }
+    let image: core_app.json.Value = .Null
+    let hero: core_app.json.Value = .Null
+    if steam_id is .Some(found) {
+        image = core_app.json.string("$STEAM_ART$found/library_600x900_2x.jpg")
+        hero = core_app.json.string("$STEAM_ART$found/library_hero.jpg")
+    }
+    let variant = core_app.json.Object.new()
+        .with("id", core_app.json.string(id))
+        .with("store", core_app.json.string(store))
+        .with("supportedControls", core_app.json.empty_array())
+        .into_value()
+    .Some(core_app.json.Object.new()
+        .with("availableStores", core_app.json.array([core_app.json.string(store)]))
+        .with("heroImageUrl", move hero)
+        .with("id", core_app.json.string(id))
+        .with("imageUrl", move image)
+        .with("isInLibrary", core_app.json.bool(false))
+        .with("launchAppId", if all_ascii_digits(id) { core_app.json.string(id) } else { .Null })
+        .with("searchText", core_app.json.string(core_gfn.text.to_lowercase("$title $store $publisher")))
+        .with("selectedVariantIndex", core_app.json.u64(0))
+        .with("title", core_app.json.string(title))
+        .with("uuid", core_app.json.string(source_id))
+        .with("variants", core_app.json.array([move variant]))
+        .into_value())
+}
+
+/// The digits after the first `/app/` of a Steam store link.
+priv fn steam_app_id(url: str) -> Option<str> {
+    let from = (url.find("/app/") ?? std.u64.MAX)
+    if from == std.u64.MAX { return .None }
+    from += 5
+    let next_app = url.find_from("/app/", from) ?? url.len()
+    let to = url.find_from("/", from) ?? url.len()
+    let id: view str = url[from..std.num.min(to, next_app)]
+    if all_ascii_digits(id) { .Some(id.to_owned()) } else { .None }
+}
+
+/// Whether a variant's features, a list of entries or one bare entry, turn `expected_key` on.
+pub fn gfn_feature_enabled(features: core_app.json.Ref, expected_key: str) -> bool {
+    if !features.is_array() { return enables(features, expected_key) }
+    for i in 0..features.len() { if enables(features.index_at(i), expected_key) { return true } }
+    false
+}
+
+priv fn enables(feature: core_app.json.Ref, expected_key: str) -> bool {
+    if !feature.index("key").is_str(expected_key) { return false }
+    let value = feature.index("value")
+    if value.is_true() { return true }
+    match value.as_str() { .Some(text) => std.text.eq_ignore_ascii_case(text, "true"), .None => false }
+}
+
+/// Every image URL of a text or a list of texts, sized to `width`.
+pub fn image_values(value: core_app.json.Ref, width: u64) -> Vec<str> {
+    let urls: Vec<str> = []
+    if value.is_array() {
+        for i in 0..value.len() { push_image(mut urls, value.index_at(i), width) }
+    } else { push_image(mut urls, value, width) }
+    urls
+}
+
+priv fn push_image(mut urls: Vec<str>, value: core_app.json.Ref, width: u64) {
+    if sized_image(value, width) is .Some(url) { urls.push(url.clone()) }
+}
+
+priv fn sized_image(value: core_app.json.Ref, width: u64) -> Option<str> {
+    let .Some(text) = value.as_str() else { return .None }
+    let trimmed = core_services.text.trim(text)
+    if trimmed.is_empty() { .None } else { .Some(sized_artwork_url(trimmed, width)) }
+}
+
+/// The first image any of `keys` holds, without sizing the ones after it.
+pub fn first_image(images: core_app.json.Ref, keys: [str], width: u64) -> Option<str> {
+    for key in keys {
+        let value = images.index(key)
+        if !value.is_array() {
+            if sized_image(value, width) is .Some(url) { return .Some(url.clone()) }
+            continue
+        }
+        for i in 0..value.len() {
+            if sized_image(value.index_at(i), width) is .Some(url) { return .Some(url.clone()) }
+        }
+    }
+    .None
+}
+
+/// An artwork URL that asks NVIDIA's image CDN for a JPEG of `width`; any other URL is unchanged.
+pub fn sized_artwork_url(source: view str, width: u64) -> str {
+    let .Ok(url) = try std.url.parse(source) else { return source.to_owned() }
+    if url.host != "img.nvidiagrid.net" { return source.to_owned() }
+    let file_at = url.path.len()
+    while file_at > 0 && url.path.byte(file_at - 1) != '/' { file_at -= 1 }
+    if file_at == 0 { return source.to_owned() }
+
+    // Every byte kept here is already percent-encoded, so setting the path is rebuilding the text
+    // around it.
+    let before = url.scheme.len() + 3 + url.host.len()
+    if !url.userinfo.is_empty() { before += url.userinfo.len() + 1 }
+    if url.port is .Some(port) { before += 1 + "$port".len() }
+    let out = ""
+    out.push(url.text[0..before + file_at])
+    let at = file_at
+    while at <= url.path.len() {
+        let end = url.path.find_from(";", at) ?? url.path.len()
+        let part: view str = url.path[at..end]
+        if at == file_at { out.push(part) }
+        else if !is_size_modifier(part) {
+            out.push(";")
+            out.push(part)
+        }
+        at = end + 1
+    }
+    // JPEG is available in every supported Qt package. Keep the CDN's output dimensions
+    // independent of any older modifiers on the source.
+    out.push(";f=jpg;w=$width")
+    out.push(url.text[before + url.path.len()..])
+    out
+}
+
+priv fn is_size_modifier(part: str) -> bool {
+    let key: view str = part[0..part.find("=") ?? part.len()]
+    key == "f" || key == "w" || key == "h" || key == "dpr"
+}
+
+/// The texts of a list, and the first name of each object in it.
+pub fn string_array(value: core_app.json.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    if !value.is_array() { return out }
+    for i in 0..value.len() {
+        let item = value.index_at(i)
+        if item.as_str() is .Some(text) {
+            out.push(text.to_owned())
+            continue
+        }
+        for key in ["name", "label", "title", "displayName"] {
+            if item.index(key).as_str() is .Some(text) {
+                out.push(text.to_owned())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Every GraphQL error message, or `None` when there is none.
+pub fn graphql_error_message(payload: core_app.json.Value) -> Option<str> {
+    let errors = payload.index("errors")
+    let messages: Vec<str> = []
+    if errors.is_array() {
+        for i in 0..errors.len() {
+            if errors.index_at(i).index("message").as_str() is .Some(text) { messages.push(text.to_owned()) }
+        }
+    }
+    if messages.is_empty() { .None } else { .Some(std.text.join(messages, ", ")) }
+}
+
+pub fn game_identity(value: core_app.json.Value) -> Option<str> {
+    for key in ["uuid", "id", "launchAppId"] {
+        if value.index(key).as_str() is .Some(id) { if !id.is_empty() { return .Some(id.to_owned()) } }
+    }
+    .None
+}
+
+pub fn marquee_hero_image(item: core_app.json.Value) -> Option<str> {
+    first_image(item.index("images"), ["MARQUEE_HERO_IMAGE", "HERO_IMAGE"], 1920)
+}
+
+/// The game `browse_by_id` holds under this game's identity, else the game itself.
+priv fn browsed(move game: core_app.json.Value, browse_by_id: Map<str, core_app.json.Value>) -> core_app.json.Value {
+    if browse_by_id.len() == 0 { return game }
+    if game_identity(game) is .Some(id) {
+        if browse_by_id.get_view(id) is .Some(known) { return known.to_owned() }
+    }
+    game
+}
+
+pub fn parse_store_marquee(payload: core_app.json.Value, browse_by_id: Map<str, core_app.json.Value>) -> Vec<core_app.json.Value> {
+    let slides: Vec<core_app.json.Value> = []
+    let panels = payload.index("data").index("panels")
+    if !panels.is_array() { return slides }
+    for p in 0..panels.len() {
+        let sections = panels.index_at(p).index("sections")
+        if !sections.is_array() { continue }
+        for s in 0..sections.len() {
+            let items = sections.index_at(s).index("items")
+            if !items.is_array() { continue }
+            for i in 0..items.len() {
+                if slides.len() >= MAX_SLIDES { return slides }
+                let .Some(item) = items.index_at(i).get() else { continue }
+                let slide = if item.index("__typename").is_str("MarketingItem") { marketing_slide(item) }
+                    else if item.index("__typename").is_str("GameItem") { game_slide(item, browse_by_id) }
+                    else { Option<core_app.json.Value>.None }
+                match move slide { .Some(found) => slides.push(move found), .None => () }
+            }
+        }
+    }
+    slides
+}
+
+priv fn marketing_slide(item: core_app.json.Value) -> Option<core_app.json.Value> {
+    let title = core_services.text.trim(item.index("title").str_or("")).to_owned()
+    if title.is_empty() { return .None }
+    let action = item.index("action")
+    .Some(core_app.json.Object.new()
+        .with("actionLabel", core_app.json.string(action.index("label").str_or("")))
+        .with("actionUri", core_app.json.string(action.index("uri").str_or("")))
+        .with("body", core_app.json.string(item.index("body").str_or("")))
+        .with("image", core_app.json.opt_string(marquee_hero_image(item)))
+        .with("kind", core_app.json.string("marketing"))
+        .with("title", core_app.json.string(title))
+        .into_value())
+}
+
+priv fn game_slide(item: core_app.json.Value, browse_by_id: Map<str, core_app.json.Value>) -> Option<core_app.json.Value> {
+    let .Some(app) = item.index("app").get() else { return .None }
+    let image = marquee_hero_image(app)
+    let game: core_app.json.Value = match move core_gfn.gfn.catalog.app_to_game(app) { .Some(found) => found, .None => return .None }
+    if game.index("heroImageUrl").is_null() && image.is_some() { game.set("heroImageUrl", core_app.json.opt_string(image)) }
+    let resolved = browsed(move game, browse_by_id)
+    let title = resolved.index("title").str_or("")
+    if title.is_empty() { return .None }
+    let body = resolved.index("publisherName").str_or("")
+    .Some(core_app.json.Object.new()
+        .with("body", core_app.json.string(body))
+        .with("game", move resolved)
+        .with("image", core_app.json.opt_string(image))
+        .with("kind", core_app.json.string("game"))
+        .with("title", core_app.json.string(title))
+        .into_value())
+}
+
+/// The titled shelves of each panel, each with up to 24 different games.
+pub fn parse_store_panels(payload: core_app.json.Value, browse_by_id: Map<str, core_app.json.Value>) -> Vec<core_app.json.Value> {
+    let panels: Vec<core_app.json.Value> = []
+    let incoming = payload.index("data").index("panels")
+    if !incoming.is_array() { return panels }
+    for p in 0..incoming.len() {
+        let panel = incoming.index_at(p)
+        let listed = panel.index("sections")
+        let sections: Vec<core_app.json.Value> = []
+        if listed.is_array() {
+            for s in 0..listed.len() {
+                match move store_shelf(listed.index_at(s), browse_by_id) { .Some(shelf) => sections.push(move shelf), .None => () }
+            }
+        }
+        if sections.is_empty() { continue }
+        let name = panel.index("name").str_or("")
+        panels.push(core_app.json.Object.new()
+            .with("id", core_app.json.string(panel.index("id").str_or(name)))
+            .with("sections", core_app.json.array(move sections))
+            .with("title", core_app.json.string(name))
+            .into_value())
+    }
+    panels
+}
+
+priv fn store_shelf(section: core_app.json.Ref, browse_by_id: Map<str, core_app.json.Value>) -> Option<core_app.json.Value> {
+    let title = core_services.text.trim(section.index("title").str_or("")).to_owned()
+    let items = section.index("items")
+    if title.is_empty() || !items.is_array() { return .None }
+    let games: Vec<core_app.json.Value> = []
+    let identities: Vec<Option<str>> = []
+    for i in 0..items.len() {
+        if games.len() >= MAX_SHELF_GAMES { break }
+        if !items.index_at(i).index("__typename").is_str("GameItem") { continue }
+        let .Some(app) = items.index_at(i).index("app").get() else { continue }
+        match move core_gfn.gfn.catalog.app_to_game(app) {
+            .Some(game) => {
+                let resolved = browsed(move game, browse_by_id)
+                let identity = game_identity(resolved)
+                if !identities.contains(identity) {
+                    identities.push(move identity)
+                    games.push(move resolved)
+                }
+            }
+            .None => ()
+        }
+    }
+    if games.is_empty() { return .None }
+    .Some(core_app.json.Object.new()
+        .with("games", core_app.json.array(move games))
+        .with("id", core_app.json.string(section.index("id").str_or(title)))
+        .with("title", core_app.json.string(title))
+        .into_value())
+}
+
+/// The filter groups that have an option, each option with its merged filter expression.
+pub fn parse_store_definitions(payload: core_app.json.Value) -> Vec<core_app.json.Value> {
+    let groups: Vec<core_app.json.Value> = []
+    let incoming = payload.index("data").index("filterGroupDefinitions")
+    if !incoming.is_array() { return groups }
+    for g in 0..incoming.len() {
+        let group = incoming.index_at(g)
+        if !group.index("id").is_string() { continue }
+        let id = group.index("id").str_or("")
+        let filters = group.index("filters")
+        let options: Vec<core_app.json.Value> = []
+        if filters.is_array() {
+            for f in 0..filters.len() {
+                let entry = filters.index_at(f)
+                if !entry.index("id").is_string() { continue }
+                let entry_id = entry.index("id").str_or("")
+                let expression: core_app.json.Value = match move core_gfn.catalog_types.filter_expression(entry.index("filters")) {
+                    .Some(merged) => merged
+                    .None => .Null
+                }
+                options.push(core_app.json.Object.new()
+                    .with("expression", move expression)
+                    .with("filters", entry.index("filters").to_value())
+                    .with("id", core_app.json.string(entry_id))
+                    .with("label", core_app.json.string(entry.index("label").str_or(entry_id)))
+                    .into_value())
+            }
+        }
+        if options.is_empty() { continue }
+        groups.push(core_app.json.Object.new()
+            .with("id", core_app.json.string(id))
+            .with("label", core_app.json.string(group.index("label").str_or(id)))
+            .with("options", core_app.json.array(move options))
+            .into_value())
+    }
+    groups
+}

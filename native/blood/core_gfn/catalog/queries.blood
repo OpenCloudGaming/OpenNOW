@@ -1,0 +1,190 @@
+/// The GraphQL documents of `gfn/catalog.rs`, byte for byte.
+namespace core_gfn.gfn.catalog
+
+pub const STORE_PANELS_QUERY: str = r#"query GetStorePanels($vpcId: String!, $locale: String!, $panelNames: [String]!) {
+  panels(vpcId: $vpcId, language: $locale, names: $panelNames) {
+    id
+    name
+    sections {
+      id
+      title
+      items {
+        __typename
+        ... on GameItem {
+          app {
+            id
+            title
+            publisherName
+            images { GAME_BOX_ART KEY_IMAGE KEY_ART HERO_IMAGE TV_BANNER MARQUEE_HERO_IMAGE }
+            itemMetadata { campaignIds }
+            variants {
+              id
+              appStore
+              storeUrl
+              supportedControls
+              gfn {
+                status
+                features {
+                  __typename
+                  ... on GfnSubscriptionFeatureValue { key value }
+                  ... on GfnSubscriptionFeatureValueList { key values }
+                }
+                library { status selected }
+              }
+            }
+            gfn { playType playabilityState minimumMembershipTierLabel }
+          }
+        }
+      }
+    }
+  }
+}"#
+
+const STORE_MARQUEE_QUERY: str = r#"query GetStoreMarquee($vpcId: String!, $locale: String!, $panelNames: [String]!) {
+  panels(vpcId: $vpcId, language: $locale, names: $panelNames) {
+    id
+    name
+    sections {
+      id
+      title
+      items {
+        __typename
+        ... on MarketingItem {
+          id
+          title
+          body
+          images { MARQUEE_HERO_IMAGE HERO_IMAGE }
+          action { uri label }
+        }
+        ... on GameItem {
+          app {
+            id
+            title
+            publisherName
+            images { GAME_BOX_ART KEY_IMAGE KEY_ART HERO_IMAGE TV_BANNER MARQUEE_HERO_IMAGE }
+            itemMetadata { campaignIds }
+            variants {
+              id
+              appStore
+              storeUrl
+              supportedControls
+              gfn {
+                status
+                library { status selected }
+              }
+            }
+            gfn { playType playabilityState minimumMembershipTierLabel }
+          }
+        }
+      }
+    }
+  }
+}"#
+
+const STORE_DEFINITIONS_QUERY: str = r#"query GetStoreFilterDefinitions($locale: String!) {
+  filterGroupDefinitions(language: $locale) {
+    id
+    label
+    filters {
+      id
+      label
+      filters
+    }
+  }
+  sortOrderDefinitions(language: $locale) {
+    id
+    label
+    orderBy
+  }
+}"#
+
+const STORE_BROWSE_QUERY: str = r#"query GetStoreBrowseApps(
+  $vpcId: String!, $locale: String!, $sortString: String!,
+  $fetchCount: Int!, $cursor: String!, $filters: AppFilterFields!
+) {
+  apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, filters: $filters) {
+    numberReturned numberSupported pageInfo { hasNextPage endCursor totalCount }
+    items {
+      id title developerName publisherName genres supportedControls
+      library { favorited }
+      images { KEY_ART KEY_IMAGE GAME_BOX_ART TV_BANNER HERO_IMAGE MARQUEE_HERO_IMAGE FEATURE_IMAGE GAME_LOGO SCREENSHOTS }
+      variants {
+        id appStore storeUrl supportedControls paymentModels { __typename } subscriptions
+        gfn {
+          status
+          features {
+            __typename
+            ... on GfnSubscriptionFeatureValue { key value }
+            ... on GfnSubscriptionFeatureValueList { key values }
+          }
+          library { status selected lastPlayedDate playStatus installed subscription }
+          stateDetails { __typename ... on VariantGfnAutoPatchingMetadata { subType startTime endTime historicalEtaMins etaPredictionType } ... on VariantGfnManualPatchingMetadata { subType startTime endTime } ... on VariantGfnMaintenanceMetadata { subType } }
+        }
+      }
+      gfn { playType playabilityState minimumMembershipTierLabel catalogSkuStrings { SKU_BASED_TAG SKU_BASED_PLAYABILITY_TEXT } }
+      itemMetadata { campaignIds }
+    }
+  }
+}"#
+
+const STORE_SEARCH_QUERY: str = r#"query GetStoreSearchApps(
+  $vpcId: String!, $locale: String!, $sortString: String!,
+  $fetchCount: Int!, $cursor: String!, $searchString: String!, $filters: AppFilterFields!
+) {
+  apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, searchQuery: $searchString, filters: $filters) {
+    numberReturned numberSupported pageInfo { hasNextPage endCursor totalCount }
+    items {
+      id title developerName publisherName genres supportedControls
+      library { favorited }
+      images { KEY_ART KEY_IMAGE GAME_BOX_ART TV_BANNER HERO_IMAGE MARQUEE_HERO_IMAGE FEATURE_IMAGE GAME_LOGO SCREENSHOTS }
+      variants {
+        id appStore storeUrl supportedControls paymentModels { __typename } subscriptions
+        gfn {
+          status
+          features {
+            __typename
+            ... on GfnSubscriptionFeatureValue { key value }
+            ... on GfnSubscriptionFeatureValueList { key values }
+          }
+          library { status selected lastPlayedDate playStatus installed subscription }
+          stateDetails { __typename ... on VariantGfnAutoPatchingMetadata { subType startTime endTime historicalEtaMins etaPredictionType } ... on VariantGfnManualPatchingMetadata { subType startTime endTime } ... on VariantGfnMaintenanceMetadata { subType } }
+        }
+      }
+      gfn { playType playabilityState minimumMembershipTierLabel catalogSkuStrings { SKU_BASED_TAG SKU_BASED_PLAYABILITY_TEXT } }
+      itemMetadata { campaignIds }
+    }
+  }
+}"#
+
+const LIBRARY_QUERY: str = r#"query GetLibraryApps(
+  $vpcId: String!, $locale: String!, $sortString: String!,
+  $fetchCount: Int!, $cursor: String!, $filters: AppFilterFields!
+) {
+  apps(vpcId: $vpcId, language: $locale, orderBy: $sortString, first: $fetchCount, after: $cursor, filters: $filters) {
+    numberReturned numberSupported pageInfo { hasNextPage endCursor totalCount }
+    items {
+      id title developerName publisherName genres supportedControls
+      library { favorited }
+      images { KEY_ART KEY_IMAGE GAME_BOX_ART TV_BANNER HERO_IMAGE MARQUEE_HERO_IMAGE FEATURE_IMAGE GAME_LOGO SCREENSHOTS }
+      variants {
+        id appStore storeUrl supportedControls paymentModels { __typename } subscriptions
+        gfn {
+          status
+          features {
+            __typename
+            ... on GfnSubscriptionFeatureValue { key value }
+            ... on GfnSubscriptionFeatureValueList { key values }
+          }
+          library { status selected lastPlayedDate playStatus installed subscription }
+          stateDetails { __typename ... on VariantGfnAutoPatchingMetadata { subType startTime endTime historicalEtaMins etaPredictionType } ... on VariantGfnManualPatchingMetadata { subType startTime endTime } ... on VariantGfnMaintenanceMetadata { subType } }
+        }
+      }
+      gfn { playType playabilityState minimumMembershipTierLabel catalogSkuStrings { SKU_BASED_TAG SKU_BASED_PLAYABILITY_TEXT } }
+      itemMetadata { campaignIds }
+    }
+  }
+}"#
+
+const STORE_MARQUEE_SHA: str = "dd4bddfdef4707dfe340cc2040d6bb9c4c45f706976fca15b2ef33221c385d7f"
+const STORE_PANELS_SHA: str = "46ec15f267a056e7d5e46e629efa929529e5e7542a4850faece90b9f8fa5f810"
+const STORE_DEFINITIONS_SHA: str = "ef725de5e93b093de1ac7418fed0ffb4f6ae2b9c14f743ab274a791521488eb9"

@@ -1,0 +1,88 @@
+/// The pure rules of a Steam store launch, from `gfn/store_launch.rs`.
+namespace core_gfn.gfn.store_launch
+
+const STEAM: str = "STEAM"
+
+pub fn store_launch_intent(params: core_app.json.Value) -> bool fails { core_gfn.gfn.ServiceError } {
+    let .Some(intent) = params.get("storeLaunch") else { return false }
+    match intent.as_bool() {
+        .Some(wanted) => wanted
+        .None => fail core_gfn.gfn.ServiceError.invalid("storeLaunch must be a boolean")
+    }
+}
+
+/// The store to launch. Steam is the only one there is.
+pub fn requested_store(params: core_app.json.Value) -> str fails { core_gfn.gfn.ServiceError } {
+    let .Some(store) = params.get("store") else { return STEAM }
+    if store.is_str(STEAM) { return STEAM }
+    if store.is_string() { fail core_gfn.gfn.ServiceError.invalid("Only Steam store launches are supported") }
+    fail core_gfn.gfn.ServiceError.invalid("store must be a string")
+}
+
+/// A game and one of its variants, by their places in the lists that hold them.
+@derive(Copy, Eq, Show)
+pub struct StoreTarget {
+    pub game: u64
+    pub variant: u64
+}
+
+/// The first game that has a launchable variant in `store`.
+pub fn eligible_store_target(games: Vec<core_app.json.Value>, store: str) -> Option<StoreTarget> {
+    for g in 0..games.len() {
+        let variants = games[g].index("variants")
+        if !variants.is_array() { continue }
+        for v in 0..variants.len() {
+            let id = variants.index_at(v).index("id").str_or("")
+            if variants.index_at(v).index("store").is_str(store) && !id.is_empty() && id.len() <= 256 {
+                return .Some(StoreTarget { game: g, variant: v })
+            }
+        }
+    }
+    .None
+}
+
+/// The exact game and variant `target` names, or the eligible one when there is no `target`.
+pub fn resolved_store_target(candidates: Vec<core_app.json.Value>, store: str, target: Option<(str, str)>) -> Option<StoreTarget> {
+    let .Some(wanted) = target else { return eligible_store_target(candidates, store) }
+    for g in 0..candidates.len() {
+        if !candidates[g].index("id").is_str(wanted.0) { continue }
+        let variants = candidates[g].index("variants")
+        if !variants.is_array() { return .None }
+        for v in 0..variants.len() {
+            if variants.index_at(v).index("id").is_str(wanted.1) { return .Some(StoreTarget { game: g, variant: v }) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// `exact` tells whether `game` came from an exact lookup, which must state its playability.
+pub fn store_launch_decision(
+    game: core_app.json.Value
+    app_id: str
+    variant_id: str
+    store: str
+    subscription: core_app.json.Value
+    access: core_app.json.Value
+    exact: bool
+) -> core_gfn.gfn.catalog_actions.LaunchDecision {
+    if !game.index("id").is_str(app_id) || !core_gfn.gfn.catalog_actions.is_positive_int(variant_id) {
+        return core_gfn.gfn.catalog_actions.LaunchDecision.new(.MetadataUnconfirmed, "The exact store version could not be confirmed. Refresh and try again.")
+    }
+    let .Some(variant) = core_gfn.gfn.catalog_actions.selected_variant(game, variant_id) else {
+        return core_gfn.gfn.catalog_actions.LaunchDecision.new(.MetadataUnconfirmed, "The selected store version is no longer available. Refresh and try again.")
+    }
+    if !variant.index("store").is_str(store) {
+        return core_gfn.gfn.catalog_actions.LaunchDecision.new(.MetadataUnconfirmed, "The selected store version changed. Refresh and try again.")
+    }
+    if core_gfn.gfn.catalog_actions.readiness_decision(game, variant, if exact { .Required } else { .WhenPresent }) is .Some(decision) { return decision.clone() }
+    if !subscription.index("storageAddon").is_object() {
+        return core_gfn.gfn.catalog_actions.LaunchDecision.new(.SubscriptionRequired, "Launching the Steam store for persistent game management requires the GeForce NOW persistent storage add-on.")
+    }
+    if core_gfn.gfn.catalog_actions.game_play_denial(subscription) is .Some(decision) { return decision.clone() }
+    if core_gfn.gfn.catalog_actions.account_decision(variant, variant_id, access) is .Some(decision) { return decision.clone() }
+    if core_gfn.gfn.catalog_actions.requires_paid_membership(game) {
+        if core_gfn.gfn.catalog_actions.paid_membership_decision(subscription) is .Some(decision) { return decision.clone() }
+    }
+    core_gfn.gfn.catalog_actions.LaunchDecision.new(.Ready, "Ready to open the Steam store for persistent game management.")
+}
