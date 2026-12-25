@@ -53,8 +53,3 @@ Nothing OpenNOW reaches uses these: bandwidth estimation, the pacer and probes, 
 custom header extensions, SNAP, TCP candidate gathering, DTLS 1.3, and packetizers other than Opus,
 G.711, H264 and H265. VP8, VP9, AV1 and H266 still negotiate in SDP and pass through RTP mode; in
 frame mode they fail with `PacketError.UnsupportedCodec`.
-
-## Not ported yet
-
-A declared call without its implementation goes through `webrtc.not_ported`, which stops the process and
-names the call. `rg not_ported webrtc` lists what is left.

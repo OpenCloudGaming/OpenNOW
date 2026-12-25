@@ -10,6 +10,7 @@
 #include <openssl/x509.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <winsock2.h>
 #else
@@ -207,4 +208,11 @@ int32_t opennow_dtls_error(uint8_t *out, int32_t cap) {
     unsigned long code = ERR_peek_error();
     ERR_error_string_n(code, (char *)out, (size_t)cap);
     return (int32_t)strlen((char *)out);
+}
+
+/* The wall clock in nanoseconds since 1970. */
+uint64_t opennow_unix_time_ns(void) {
+    struct timespec now;
+    timespec_get(&now, TIME_UTC);
+    return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
 }

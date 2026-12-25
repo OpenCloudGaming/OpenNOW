@@ -8,12 +8,29 @@ pub struct SdpOffer { pub sdp: webrtc.sdp.Sdp }
 pub struct SdpAnswer { pub sdp: webrtc.sdp.Sdp }
 
 /// Changes to offer, gathered by the `Rtc.add_media` family and turned into an offer by `Rtc.apply`.
-pub struct SdpChange { priv changes: Vec<PendingChange> }
+pub struct SdpChange { changes: Vec<PendingChange> }
 
 /// The offer that waits for its answer in `Rtc.accept_answer`.
-pub struct SdpPendingOffer { priv change_id: u64, priv changes: Vec<PendingChange> }
+pub struct SdpPendingOffer { change_id: u64, changes: Vec<PendingChange> }
 
-priv enum PendingChange { Direction { mid: webrtc.media.Mid, dir: webrtc.media.Direction } }
+enum PendingChange {
+    AddMedia(AddMedia)
+    AddApp(webrtc.media.Mid)
+    AddChannel { id: webrtc.channel.ChannelId, config: webrtc.channel.ChannelConfig }
+    Direction(webrtc.media.Mid)
+}
+
+/// A media section that is offered but not agreed on yet.
+struct AddMedia {
+    mid: webrtc.media.Mid
+    /// Also the track id.
+    cname: str
+    stream_id: str
+    kind: webrtc.media.MediaKind
+    dir: webrtc.media.Direction
+    ssrc: webrtc.rtp.Ssrc
+    rtx: Option<webrtc.rtp.Ssrc>
+}
 
 pub fn SdpChange.new() -> SdpChange { SdpChange { changes: [] } }
 pub fn SdpChange.has_changes(c: SdpChange) -> bool { !c.changes.is_empty() }

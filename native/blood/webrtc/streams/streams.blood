@@ -250,3 +250,29 @@ pub fn HighestSeq.update(mut h: HighestSeq, ssrc: webrtc.rtp.Ssrc, seq_no: webrt
     }
     h.entries.push(HighestEntry { ssrc, seq_no })
 }
+
+/// The statistics of every incoming stream, one entry for each mid and rid.
+pub fn Streams.ingress_stats(s: Streams, now: u64) -> Vec<webrtc.stats.MediaIngressStats> {
+    let out: Vec<webrtc.stats.MediaIngressStats> = []
+    for x in s.rx {
+        let .Some(one) = x.stats(now) else { continue }
+        if out.find_index(|o| o.mid == one.mid && o.rid == one.rid) is .Some(i) { out[i] = merged(out[i], one) } else { out.push(one) }
+    }
+    out
+}
+
+/// Sums the counters of two streams and keeps what `b` measured.
+priv fn merged(a: webrtc.stats.MediaIngressStats, b: webrtc.stats.MediaIngressStats) -> webrtc.stats.MediaIngressStats {
+    let sum = b
+    sum.bytes += a.bytes
+    sum.packets += a.packets
+    sum.firs += a.firs
+    sum.plis += a.plis
+    sum.nacks += a.nacks
+    match (a.remote, b.remote) {
+        (.Some(x), .Some(y)) => { sum.remote = .Some(webrtc.stats.RemoteEgressStats { bytes: x.bytes + y.bytes, packets: x.packets + y.packets }) }
+        (.Some(x), .None) => { sum.remote = .Some(x) }
+        _ => {}
+    }
+    sum
+}

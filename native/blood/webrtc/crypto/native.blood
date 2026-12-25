@@ -45,7 +45,12 @@ pub shareable extern service Native {
     priv fn dtls_peer_fingerprint(d: std.ffi.MutPtr<u8>, @ptr mut out: [u8]) -> i32 = "opennow_dtls_peer_fingerprint"
     priv fn dtls_shutdown(d: std.ffi.MutPtr<u8>) -> i32 = "opennow_dtls_shutdown"
     priv fn dtls_error(@ptr mut out: [u8], cap: i32) -> i32 = "opennow_dtls_error"
+
+    priv fn unix_time() -> u64 = "opennow_unix_time_ns"
 }
+
+/// Nanoseconds since 1970 on the wall clock.
+pub fn unix_time_ns() -> u64 needs { Native } { Native.unix_time() }
 
 /// Fills `out` from OpenSSL's random generator.
 pub fn random_bytes(mut out: [u8]) needs { Native } fails { webrtc.crypto.DtlsError } {

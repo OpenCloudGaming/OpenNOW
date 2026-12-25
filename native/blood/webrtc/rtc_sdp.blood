@@ -1,0 +1,406 @@
+/// Offers and answers applied to a connection, mirroring `str0m::change::sdp`.
+namespace webrtc
+
+/// Applies a remote offer and answers it.
+pub fn Rtc.accept_offer(mut r: Rtc, move o: webrtc.change.SdpOffer) -> webrtc.change.SdpAnswer needs { Native } fails { RtcError } {
+    let sdp = o.sdp
+    r.change_counter += 1
+    if sdp.media_lines.is_empty() { fail .RemoteSdp("No m-lines in offer") }
+    r.refuse_two_lite_peers(sdp)?
+    r.add_ice_details(sdp, true)?
+    r.learn_fingerprint(sdp)?
+    if !r.dtls.is_inited() { r.ice.set_controlling(sdp.session.ice_lite()) }
+    r.start_dtls_from(sdp)?
+    r.session.apply_remote(sdp, true, [])?
+    r.session.ensure_stream_tx()
+    r.start_sctp_from(sdp)?
+    webrtc.change.SdpAnswer { sdp: r.local_sdp([], false) }
+}
+
+/// Applies the answer to an offer from [[Rtc.apply]]. Only the newest offer can be answered.
+pub fn Rtc.accept_answer(mut r: Rtc, move pending: webrtc.change.SdpPendingOffer, move a: webrtc.change.SdpAnswer) needs { Native } fails { RtcError } {
+    let sdp = a.sdp
+    if r.change_counter != pending.change_id + 1 { fail .ChangesOutOfOrder }
+    r.refuse_two_lite_peers(sdp)?
+    r.add_ice_details(sdp, false)?
+    r.start_dtls_from(sdp)?
+    r.learn_fingerprint(sdp)?
+    r.session.apply_remote(sdp, false, pending.changes)?
+    r.session.add_pending_media(pending.changes)
+    r.session.ensure_stream_tx()
+    r.start_sctp_from(sdp)?
+    r.confirm_channels(pending.changes)
+}
+
+/// Adds a media section to the changes and answers its mid, which is new to the session and the changes.
+pub fn Rtc.add_media(mut r: Rtc, mut c: webrtc.change.SdpChange, kind: webrtc.media.MediaKind, dir: webrtc.media.Direction, stream_id: Option<str>, track_id: Option<str>) -> webrtc.media.Mid {
+    let mid = r.new_mid(c.changes)
+    let stream = r.stream_name(stream_id)
+    let track = r.stream_name(track_id)
+    let rtx: Option<webrtc.rtp.Ssrc> = if kind.is_video() { .Some(r.session.streams.new_ssrc(mut r.session.rng)) } else { .None }
+    let ssrc = r.session.streams.new_ssrc(mut r.session.rng)
+    c.changes.push(.AddMedia(webrtc.change.AddMedia { mid, cname: track, stream_id: stream, kind, dir, ssrc, rtx }))
+    mid
+}
+
+pub fn Rtc.set_direction(mut r: Rtc, mut c: webrtc.change.SdpChange, mid: webrtc.media.Mid, dir: webrtc.media.Direction) {
+    if r.session.set_direction(mid, dir) { c.changes.push(.Direction(mid)) }
+}
+
+pub fn Rtc.add_channel(mut r: Rtc, mut c: webrtc.change.SdpChange, move config: webrtc.channel.ChannelConfig) -> webrtc.channel.ChannelId {
+    if r.session.app.is_none() && !c.changes.any(|x| x is .AddApp(_)) { c.changes.push(.AddApp(r.new_mid(c.changes))) }
+    let id = r.chan.new_channel(config)
+    c.changes.push(.AddChannel { id, config })
+    id
+}
+
+/// `.None` when nothing needs an offer.
+pub fn Rtc.apply(mut r: Rtc, move c: webrtc.change.SdpChange) -> Option<(webrtc.change.SdpOffer, webrtc.change.SdpPendingOffer)> {
+    let webrtc.change.SdpChange { changes } = move c
+    if changes.is_empty() { return .None }
+    let change_id = r.change_counter
+    r.change_counter += 1
+    if !changes.any(|x| !(x is .AddChannel { .. })) {
+        r.confirm_channels(changes)
+        return .None
+    }
+    if !r.dtls.is_inited() { r.ice.set_controlling(!r.ice.ice_lite()) }
+    let sdp = r.local_sdp(changes, true)
+    .Some((webrtc.change.SdpOffer { sdp }, webrtc.change.SdpPendingOffer { change_id, changes }))
+}
+
+priv fn Rtc.confirm_channels(mut r: Rtc, changes: [webrtc.change.PendingChange]) {
+    for c in changes { if c is .AddChannel { id, config } { r.chan.confirm(id, config.clone()) } }
+}
+
+/// A mid neither the session nor a change that is still waiting has.
+priv fn Rtc.new_mid(mut r: Rtc, changes: [webrtc.change.PendingChange]) -> webrtc.media.Mid {
+    let mid = webrtc.media.Mid.new(mut r.session.rng)
+    while r.session.has_mid(mid) || is_pending_mid(changes, mid) { mid = webrtc.media.Mid.new(mut r.session.rng) }
+    mid
+}
+
+priv fn is_pending_mid(changes: [webrtc.change.PendingChange], mid: webrtc.media.Mid) -> bool {
+    for c in changes {
+        match c {
+            .AddMedia(m) => { if m.mid == mid { return true } }
+            .AddApp(app) => { if app == mid { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// At most 64 characters an SDP token may have, or a random name.
+priv fn Rtc.stream_name(mut r: Rtc, wanted: Option<str>) -> str {
+    let .Some(name) = wanted else { return webrtc.media.random_id(mut r.session.rng, 20) }
+    let out = ""
+    for c in name.chars() {
+        let token = c == 0x21 || (c >= 0x23 && c <= 0x27) || c == 0x2A || c == 0x2B || c == 0x2D || c == 0x2E || (c >= 0x30 && c <= 0x39)
+            || (c >= 0x41 && c <= 0x5A) || (c >= 0x5E && c < 0x7E)
+        if token && out.len() < 64 { out.push_byte(c.to_u8() & 127) }
+    }
+    out
+}
+
+priv fn Rtc.refuse_two_lite_peers(r: Rtc, sdp: webrtc.sdp.Sdp) fails { RtcError } {
+    if r.ice.ice_lite() && sdp.session.ice_lite() { fail .RemoteSdp("Both peers being ICE-Lite not supported") }
+}
+
+/// Takes the peer's credentials and candidates. New credentials restart ICE, which only an offer may ask for.
+priv fn Rtc.add_ice_details(mut r: Rtc, sdp: webrtc.sdp.Sdp, is_offer: bool) needs { Native } fails { RtcError } {
+    let .Some(found) = sdp.ice_creds() else { fail .RemoteSdp("missing a=ice-ufrag/pwd") }
+    let creds = move found
+    let restart = if r.ice.remote_credentials() is .Some(old) { old != creds } else { false }
+    if restart {
+        if !is_offer { fail .RemoteSdp("Ice restart in answer without one in the preceeding offer") }
+        let fresh = try { IceCreds.new()? } catch { e => { fail .Dtls(e) } }
+        r.ice.ice_restart(move fresh, true)
+    }
+    r.ice.set_remote_credentials(move creds)
+    for c in move sdp.ice_candidates() { r.ice.add_remote_candidate(move c) }
+}
+
+/// The first fingerprint of the connection stays.
+priv fn Rtc.learn_fingerprint(mut r: Rtc, sdp: webrtc.sdp.Sdp) fails { RtcError } {
+    if r.remote_fingerprint.is_some() { return }
+    r.remote_fingerprint = sdp.fingerprint()
+    if r.remote_fingerprint.is_none() {
+        r.disconnect()
+        fail .RemoteSdp("missing a=fingerprint")
+    }
+}
+
+priv fn Rtc.start_dtls_from(mut r: Rtc, sdp: webrtc.sdp.Sdp) needs { Native } fails { RtcError } { r.start_dtls(sdp.setup() is .Some(.Passive))? }
+
+priv fn Rtc.start_sctp_from(mut r: Rtc, sdp: webrtc.sdp.Sdp) fails { RtcError } {
+    if r.session.app.is_none() { return }
+    let largest: Option<u32> = .None
+    if sdp.media_lines.find_index(|l| l.typ.is_channel()) is .Some(i) {
+        if sdp.media_lines[i].max_message_size() is .Some(size) { largest = .Some(if size == 0 || size > 0xFFFF_FFFF { 0xFFFF_FFFF } else { size.to_u32() }) }
+    }
+    r.init_sctp(r.dtls.is_active(), largest)?
+}
+
+/// Our side as SDP: every section of the session, then those in `changes`.
+priv fn Rtc.local_sdp(mut r: Rtc, changes: [webrtc.change.PendingChange], is_offer: bool) -> webrtc.sdp.Sdp {
+    let pending: Vec<webrtc.media.Media> = []
+    let next = r.session.medias.len() + if r.session.app.is_some() { 1 } else { 0 }
+    let app = r.session.app
+    for c in changes {
+        match c {
+            .AddMedia(m) => {
+                let media = webrtc.media.Media.new(m.mid, next, m.kind, m.dir, r.session.exts.cloned_with_type(m.kind.is_audio()), mut r.session.rng)
+                media.cname = m.cname.clone()
+                media.msid = webrtc.sdp.Msid { stream_id: m.stream_id.clone(), track_id: m.cname.clone() }
+                for p in r.session.codec_config.all_for_kind(m.kind) { media.remote_pts.push(p.pt) }
+                pending.push(move media)
+                next += 1
+            }
+            .AddApp(mid) => {
+                app = .Some((mid, next))
+                next += 1
+            }
+            _ => {}
+        }
+    }
+
+    let lines: Vec<(u64, webrtc.sdp.MediaLine)> = []
+    let streams: Vec<(u64, str)> = []
+    if app is .Some((mid, index)) { lines.push((index, app_line(mid, r.transport_attributes(index == 0, is_offer)))) }
+    for m in r.session.medias {
+        lines.push((m.index, r.session.media_line(m, r.session.ssrcs_tx(m.mid), r.transport_attributes(m.index == 0, is_offer))))
+        streams.push((m.index, m.msid.stream_id.clone()))
+    }
+    for m in pending {
+        let ssrcs: Vec<(webrtc.rtp.Ssrc, Option<webrtc.rtp.Ssrc>)> = r.session.ssrcs_tx(m.mid)
+        for c in changes { if c is .AddMedia(a) { if a.mid == m.mid { ssrcs.push((a.ssrc, a.rtx)) } } }
+        lines.push((m.index, r.session.media_line(m, ssrcs, r.transport_attributes(m.index == 0, is_offer))))
+        streams.push((m.index, m.msid.stream_id.clone()))
+    }
+    lines.sort_by(|a, b| a.0.cmp(b.0))
+    streams.sort_by(|a, b| a.0.cmp(b.0))
+
+    let media_lines: Vec<webrtc.sdp.MediaLine> = []
+    let mids: Vec<webrtc.media.Mid> = []
+    for (_, line) in move lines {
+        if !line.disabled { mids.push(line.mid()) }
+        media_lines.push(move line)
+    }
+    let stream_ids: Vec<str> = []
+    for (_, id) in move streams { if !stream_ids.contains(id) { stream_ids.push(move id) } }
+    let attrs: Vec<webrtc.sdp.SessionAttribute> = [.Group { typ: "BUNDLE", mids }, .AllowMixedExts, .MsidSemantic { semantic: "WMS", stream_ids }]
+    if r.session.ice_lite { attrs.push(.IceLite) }
+    webrtc.sdp.Sdp { session: webrtc.sdp.Session { id: r.session.id, bw: .None, attrs }, media_lines }
+}
+
+/// What every section says about the transport they share. Only the first one lists the candidates.
+priv fn Rtc.transport_attributes(r: Rtc, with_candidates: bool, is_offer: bool) -> Vec<webrtc.sdp.MediaAttribute> {
+    let out: Vec<webrtc.sdp.MediaAttribute> = []
+    if with_candidates { for c in move r.ice.local_candidates() { out.push(.Candidate(move c)) } }
+    let creds = r.local_ice_credentials()
+    out.push(.IceUfrag(creds.ufrag.clone()))
+    out.push(.IcePwd(creds.pass.clone()))
+    out.push(.IceOptions("trickle"))
+    out.push(.Fingerprint(r.dtls.local_fingerprint()))
+    out.push(.Setup(if is_offer || !r.dtls.is_inited() { .ActPass } else if r.dtls.is_active() { .Active } else { .Passive }))
+    out
+}
+
+priv fn app_line(mid: webrtc.media.Mid, move attrs: Vec<webrtc.sdp.MediaAttribute>) -> webrtc.sdp.MediaLine {
+    attrs.push(.Mid(mid))
+    attrs.push(.SctpPort(5000))
+    attrs.push(.MaxMessageSize(webrtc.sctp.LOCAL_MAX_MESSAGE_SIZE.to_u64()))
+    webrtc.sdp.MediaLine { typ: .Application, disabled: false, proto: .Sctp, pts: [], bw: .None, attrs }
+}
+
+priv fn Session.ssrcs_tx(s: Session, mid: webrtc.media.Mid) -> Vec<(webrtc.rtp.Ssrc, Option<webrtc.rtp.Ssrc>)> {
+    let out: Vec<(webrtc.rtp.Ssrc, Option<webrtc.rtp.Ssrc>)> = []
+    for x in s.streams.tx { if x.midrid.mid == mid { out.push((x.ssrc, x.rtx)) } }
+    out
+}
+
+priv fn Session.media_line(s: Session, m: webrtc.media.Media, ssrcs: [(webrtc.rtp.Ssrc, Option<webrtc.rtp.Ssrc>)], move attrs: Vec<webrtc.sdp.MediaAttribute>) -> webrtc.sdp.MediaLine {
+    attrs.push(.Mid(m.mid))
+    for (id, ext) in move m.remote_exts.by_media_type(m.kind.is_audio()) { attrs.push(.ExtMap { id, ext }) }
+    attrs.push(webrtc.sdp.MediaAttribute.from_direction(m.direction))
+    attrs.push(.Msid(m.msid.clone()))
+    attrs.push(.RtcpMux)
+    let pts: Vec<webrtc.media.Pt> = []
+    for p in s.codec_config.all_for_kind(m.kind) {
+        if !m.remote_pts.contains(p.pt) { continue }
+        p.as_media_attrs(mut attrs)
+        pts.push(p.pt)
+        if p.resend is .Some(rtx) { pts.push(rtx) }
+    }
+    if m.simulcast is .Some(sim) {
+        push_rids(mut attrs, sim.recv, false)
+        push_rids(mut attrs, sim.send, true)
+        attrs.push(.Simulcast(sim.clone()))
+    }
+    let msid = "${m.msid.stream_id} ${m.msid.track_id}"
+    for (ssrc, rtx) in ssrcs {
+        push_ssrc(mut attrs, ssrc, m.cname, msid)
+        if rtx is .Some(x) { push_ssrc(mut attrs, x, m.cname, msid) }
+    }
+    for (ssrc, rtx) in ssrcs { if rtx is .Some(x) { attrs.push(.SsrcGroup { semantics: "FID", ssrcs: [ssrc, x] }) } }
+    webrtc.sdp.MediaLine { typ: webrtc.sdp.MediaType.from_kind(m.kind), disabled: m.disabled(), proto: .Srtp, pts, bw: .None, attrs }
+}
+
+priv fn push_rids(mut attrs: Vec<webrtc.sdp.MediaAttribute>, layers: [webrtc.sdp.SimulcastLayer], send: bool) {
+    for l in layers { attrs.push(.Rid { id: l.restriction_id.clone(), send, pt: [], restriction: l.attributes.clone() ?? [] }) }
+}
+
+priv fn push_ssrc(mut attrs: Vec<webrtc.sdp.MediaAttribute>, ssrc: webrtc.rtp.Ssrc, cname: str, msid: str) {
+    attrs.push(.Ssrc { ssrc, attr: "cname", value: cname.clone() })
+    attrs.push(.Ssrc { ssrc, attr: "msid", value: msid.clone() })
+}
+
+/// Brings the sections up to date with a remote SDP and adds its new ones. An answer must have exactly
+/// the new sections of `pending`.
+priv fn Session.apply_remote(mut s: Session, sdp: webrtc.sdp.Sdp, is_offer: bool, pending: [webrtc.change.PendingChange]) fails { RtcError } {
+    try { sdp.assert_consistency()? } catch { e => { fail .Sdp(e) } }
+    let has_feedback = sdp.media_lines.any(|l| l.rtp_params().any(|p| p.fb_transport_cc))
+    if has_feedback && s.exts.id_of(.TransportSequenceNumber).is_some() { s.enable_twcc_feedback = true }
+    let bundle = sdp.bundle_mids() ?? []
+    let new_lines = s.sync_medias(sdp, is_offer, bundle)?
+    if !is_offer { check_answer(sdp, new_lines, pending)? }
+    for i in new_lines { s.add_line(sdp.media_lines[i], i, is_offer, bundle)? }
+}
+
+/// Updates the sections that are there and answers the places of the lines that are new.
+priv fn Session.sync_medias(mut s: Session, sdp: webrtc.sdp.Sdp, is_offer: bool, bundle: [webrtc.media.Mid]) -> Vec<u64> fails { RtcError } {
+    let new_lines: Vec<u64> = []
+    for i in 0..sdp.media_lines.len() {
+        let l = sdp.media_lines[i]
+        if l.typ.is_channel() {
+            if s.app is .Some((_, index)) {
+                if index != i { fail .RemoteSdp("Changed order for m-line with mid: ${l.mid()}") }
+                continue
+            }
+        } else if l.typ.is_media() {
+            if s.media_index(l.mid()) is .Some(at) {
+                if s.medias[at].index != i { fail .RemoteSdp("Changed order for m-line with mid: ${l.mid()}") }
+                s.update_media(at, l, bundle)
+                continue
+            }
+            if s.medias.find_index(|m| m.index == i) is .Some(at) {
+                if !is_offer { fail .RemoteSdp("Answer recycles stopped m-line (not permitted per RFC 8829 §5.2.2): ${l.mid()}") }
+                if !s.medias[at].disabled() { fail .RemoteSdp("Changed order for m-line with mid: ${l.mid()}") }
+                let retired = s.medias[at].mid
+                s.medias.retain(|m| m.mid != retired)
+                s.streams.remove_by_mid(retired)
+            }
+        } else { continue }
+        new_lines.push(i)
+    }
+    new_lines
+}
+
+priv fn check_answer(sdp: webrtc.sdp.Sdp, new_lines: [u64], pending: [webrtc.change.PendingChange]) fails { RtcError } {
+    let offered: u64 = 0
+    for c in pending { if c is .AddMedia(_) | .AddApp(_) { offered += 1 } }
+    if offered != new_lines.len() { fail .RemoteSdp("Differing m-line count in offer vs answer: ${offered} != ${new_lines.len()}") }
+    for i in new_lines {
+        let l = sdp.media_lines[i]
+        let mid = l.mid()
+        if pending.any(|c| match c { .AddMedia(m) => m.mid == mid, _ => false }) {
+            if !l.typ.is_media() { fail .RemoteSdp("Answer m-line for mid (${mid}) is not of media type: ${l.typ}") }
+        } else if pending.any(|c| match c { .AddApp(app) => app == mid, _ => false }) {
+            if !l.typ.is_channel() { fail .RemoteSdp("Answer m-line for mid (${mid}) is not a data channel: ${l.typ}") }
+        } else { fail .RemoteSdp("Mid in answer is not in offer: ${mid}") }
+    }
+}
+
+/// Port 0 and not in the bundle: the peer refused the section or stopped it.
+priv fn is_rejected(l: webrtc.sdp.MediaLine, bundle: [webrtc.media.Mid]) -> bool {
+    let mid = l.mid()
+    l.disabled && !bundle.any(|m| m == mid)
+}
+
+priv fn Session.add_line(mut s: Session, l: webrtc.sdp.MediaLine, index: u64, is_offer: bool, bundle: [webrtc.media.Mid]) fails { RtcError } {
+    if l.typ.is_channel() {
+        s.set_app(l.mid(), index)?
+        return
+    }
+    let kind: webrtc.media.MediaKind = if l.typ is .Audio { .Audio } else { .Video }
+    let dir: webrtc.media.Direction = if l.disabled { .Inactive } else { l.direction().invert() }
+    let m = webrtc.media.Media.new(l.mid(), index, kind, dir, webrtc.rtp.ExtensionMap.empty(), mut s.rng)
+    if l.msid() is .Some(msid) { m.msid = msid.clone() }
+    m.remote_created = is_offer
+    m.need_open_event = is_offer && !is_rejected(l, bundle)
+    try { s.codec_config.update_params(l.rtp_params(), l.direction())? } catch { e => { fail .Sdp(e) } }
+    s.exts.remap(l.extmaps())
+    s.medias.push(move m)
+    s.update_media(s.medias.len() - 1, l, bundle)
+}
+
+priv fn Session.update_media(mut s: Session, at: u64, l: webrtc.sdp.MediaLine, bundle: [webrtc.media.Mid]) {
+    if is_rejected(l, bundle) {
+        s.medias[at].stopped = true
+        s.medias[at].set_direction(.Inactive)
+        return
+    }
+    let dir = l.direction().invert()
+    // The peer cannot start receiving on a section that we made and turned off.
+    let refused = !s.medias[at].remote_created && s.medias[at].direction == .Inactive && dir == .SendOnly
+    if !refused { s.medias[at].set_direction(dir) }
+    if dir.is_sending() { s.medias[at].rids_tx = if l.rids().is_empty() { .None } else { .Specific(l.rids()) } }
+    if dir.is_receiving() { s.medias[at].rids_rx = if l.rids().is_empty() { .Any } else { .Specific(l.rids()) } }
+
+    let pts: Vec<webrtc.media.Pt> = []
+    for p in l.rtp_params() { if s.codec_config.sdp_match_remote(p, l.direction()) is .Some(pt) { pts.push(pt) } }
+    s.medias[at].set_remote_pts(move pts)
+    let shared = webrtc.rtp.ExtensionMap.empty()
+    for (id, ext) in move l.extmaps() {
+        let same = if s.exts.lookup(id) is .Some(ours) { ours == ext } else { false }
+        if same { shared.set(id, move ext) }
+    }
+    s.medias[at].remote_exts = move shared
+    if !dir.is_receiving() { return }
+
+    if l.simulcast() is .Some(sim) {
+        if !sim.is_munged && s.medias[at].simulcast.is_none() { s.medias[at].simulcast = .Some(sim.clone().invert()) }
+        return
+    }
+    let infos = l.ssrc_info()
+    let midrid = webrtc.media.MidRid { mid: s.medias[at].mid }
+    for i in infos {
+        if i.repairs.is_some() { continue }
+        let rtx: Option<webrtc.rtp.Ssrc> = .None
+        for x in infos { if rtx.is_none() && x.repairs == .Some(i.ssrc) { rtx = .Some(x.ssrc) } }
+        let _ = s.streams.expect_rx(i.ssrc, rtx, midrid, rtx.is_none())
+    }
+}
+
+/// Gives the sections of an answered offer the names and SSRCs it promised.
+priv fn Session.add_pending_media(mut s: Session, changes: [webrtc.change.PendingChange]) {
+    for c in changes {
+        if c is .AddMedia(a) {
+            let .Some(i) = s.media_index(a.mid) else { continue }
+            s.medias[i].cname = a.cname.clone()
+            s.medias[i].msid = webrtc.sdp.Msid { stream_id: a.stream_id.clone(), track_id: a.cname.clone() }
+            let _ = s.streams.declare_tx(a.ssrc, a.rtx, webrtc.media.MidRid { mid: a.mid }, s.send_buffer(s.medias[i].kind))
+        }
+    }
+}
+
+/// Every section that sends has a stream for each of its simulcast layers, or one.
+priv fn Session.ensure_stream_tx(mut s: Session) {
+    for i in 0..s.medias.len() {
+        if !s.medias[i].direction.is_sending() { continue }
+        let rids: Vec<Option<webrtc.media.Rid>> = []
+        if s.medias[i].simulcast is .Some(sim) {
+            for l in sim.send { rids.push(.Some(webrtc.media.Rid.from_str(l.restriction_id.id))) }
+        } else { rids.push(.None) }
+        let has_rtx = s.codec_config.params.any(|p| p.resend.is_some() && s.medias[i].remote_pts.contains(p.pt))
+        for rid in rids {
+            let midrid = webrtc.media.MidRid { mid: s.medias[i].mid, rid }
+            if s.streams.find_tx_by_midrid(midrid).is_some() { continue }
+            let ssrc = s.streams.new_ssrc(mut s.rng)
+            let rtx: Option<webrtc.rtp.Ssrc> = .None
+            while has_rtx && (rtx.is_none() || rtx == .Some(ssrc)) { rtx = .Some(s.streams.new_ssrc(mut s.rng)) }
+            let _ = s.streams.declare_tx(ssrc, rtx, midrid, s.send_buffer(s.medias[i].kind))
+        }
+    }
+}

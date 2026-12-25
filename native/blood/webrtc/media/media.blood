@@ -94,14 +94,16 @@ pub fn Media.packetize(mut m: Media, frame: webrtc.packet.ToPayload, params: [we
 }
 
 /// Adds a packet to the frame it is part of. `hold_back` is how many frames may wait for a missing one.
-/// A codec that has no depacketizer here drops the packet.
-pub fn Media.depayload(mut m: Media, rid: Option<Rid>, move packet: webrtc.rtp.RtpPacket, hold_back: u64, spec: webrtc.format.CodecSpec) {
+pub fn Media.depayload(mut m: Media, rid: Option<Rid>, move packet: webrtc.rtp.RtpPacket, hold_back: u64, spec: webrtc.format.CodecSpec) fails { webrtc.RtcError } {
     if !m.direction.is_receiving() { return }
     let pt = packet.header.payload_type
     let at = match m.depayloaders.find_index(|d| d.pt == pt && d.rid == rid) {
         .Some(i) => i,
         .None => {
-            let .Some(depack) = (try webrtc.packet.CodecDepacketizer.for_spec(spec)).ok() else { return }
+            let depack = match try webrtc.packet.CodecDepacketizer.for_spec(spec) {
+                .Ok(d) => move d,
+                .Err(error) => { fail .Packet { mid: m.mid, pt, error } }
+            }
             m.depayloaders.push(Depayloader { pt, rid, buffer: webrtc.packet.DepacketizingBuffer.new(move depack, hold_back) })
             m.depayloaders.len() - 1
         }

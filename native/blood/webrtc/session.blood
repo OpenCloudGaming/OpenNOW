@@ -195,7 +195,7 @@ priv fn Session.map_dynamic(mut s: Session, h: webrtc.rtp.RtpHeader) {
     if s.streams.map_dynamic(h.ssrc, webrtc.media.MidRid { mid, rid }, is_main, params.resend.is_none()) { s.medias[at].reset_depayloader(params.pt, rid) }
 }
 
-fn Session.handle_rtp(mut s: Session, now: u64, packet: [u8]) needs { Native } {
+fn Session.handle_rtp(mut s: Session, now: u64, packet: [u8]) needs { Native } fails { RtcError } {
     let .Some(parsed) = webrtc.rtp.RtpHeader.parse(packet, s.exts) else { return }
     let h = parsed
     h.ext_vals.update_absolute_send_time(now + s.wall_offset)
@@ -237,7 +237,7 @@ fn Session.handle_rtp(mut s: Session, now: u64, packet: [u8]) needs { Native } {
     }
     let .Some(m) = s.media_index(mid) else { return }
     let hold_back = if params.spec.codec.is_audio() { s.hold_back_audio } else { s.hold_back_video }
-    s.medias[m].depayload(s.streams.rx[at].midrid.rid, move rtp, hold_back, params.spec)
+    s.medias[m].depayload(s.streams.rx[at].midrid.rid, move rtp, hold_back, params.spec)?
 }
 
 fn Session.handle_rtcp(mut s: Session, now: u64, packet: [u8]) needs { Native } {

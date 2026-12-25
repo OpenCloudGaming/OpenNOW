@@ -11,6 +11,7 @@ Package {
             "HMAC_*"
             "EVP_*"
             "opennow_dtls_*"
+            "opennow_unix_time_ns"
         ]
         linux: Link {
             c_sources: ["crypto/dtls_shim.c"]
