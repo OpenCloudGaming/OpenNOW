@@ -9,6 +9,7 @@ root=$(cd "$here/../../.." && pwd)
 work=$1
 shift
 copy=$work/blood
+rm -rf "$copy"
 mkdir -p "$copy"
 tar -C "$root" --exclude=.blood --exclude=target -cf - . | tar -C "$copy" -xf -
 sed -i -e '/^    entry:/d' -e 's/^    name: "core_app"/&\n    entry: "core_app.parity.network.main"/' "$copy/core_app/package.blood"
