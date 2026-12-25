@@ -1,0 +1,184 @@
+namespace webrtc.sdp
+
+priv fn pt(value: u8) -> webrtc.media.Pt { webrtc.media.Pt.new(value) }
+priv fn mid(text: str) -> webrtc.media.Mid { webrtc.media.Mid.from_str(text) }
+priv fn cname(attr: str, value: str) -> MediaAttribute { .Ssrc { ssrc: webrtc.rtp.Ssrc.new(3948621874), attr: attr.clone(), value: value.clone() } }
+priv fn ext(id: u8, move ext: webrtc.rtp.Extension) -> MediaAttribute { .ExtMap { id, ext } }
+
+priv fn sha() -> webrtc.crypto.Fingerprint {
+    webrtc.crypto.Fingerprint {
+        hash_func: "sha-256"
+        bytes: [
+            140, 100, 237, 3, 118, 208, 61, 180, 136, 8, 145, 100, 8, 128, 168, 198, 90, 191, 139, 78, 56, 39, 150, 202, 8, 73, 37, 115, 70, 96,
+            32, 220,
+        ]
+    }
+}
+
+priv fn opening(id: str) -> Vec<MediaAttribute> {
+    [
+        .Rtcp("9 IN IP4 0.0.0.0"), .IceUfrag("S5hk"), .IcePwd("0zV/Yu3y8aDzbHgqWhnVQhqP"), .IceOptions("trickle"),
+        .Fingerprint(sha()), .Setup(.ActPass), .Mid(mid(id)),
+    ]
+}
+
+test "write sdp" {
+    let audio = opening("0")
+    let audio_rest: Vec<MediaAttribute> = [
+        ext(1, .AudioLevel), ext(2, .AbsoluteSendTime), ext(3, .TransportSequenceNumber), ext(4, .RtpMid), ext(5, .RtpStreamId),
+        ext(6, .RepairedRtpStreamId), .SendRecv,
+        .Msid(Msid { stream_id: "5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK", track_id: "f78dde68-7055-4e20-bb37-433803dd1ed1" }),
+        .RtcpMux,
+        .RtpMap { pt: pt(111), value: RtpMap { codec: .Opus, clock_rate: webrtc.media.Frequency.FORTY_EIGHT_KHZ, channels: .Some(2) } },
+        .RtcpFb { pt: pt(111), value: "transport-cc" }, .Fmtp { pt: pt(111), values: [.MinPTime(10), .UseInbandFec(true)] },
+        cname("cname", "xeXs3aE9AOBn00yJ"),
+        cname("msid", "5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK f78dde68-7055-4e20-bb37-433803dd1ed1"),
+        cname("mslabel", "5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK"), cname("label", "f78dde68-7055-4e20-bb37-433803dd1ed1"),
+    ]
+    for a in move audio_rest { audio.push(move a) }
+    let video = opening("1")
+    let video_rest: Vec<MediaAttribute> = [
+        ext(14, .TransmissionTimeOffset), ext(2, .AbsoluteSendTime), ext(13, .VideoOrientation), ext(3, .TransportSequenceNumber),
+        ext(5, .PlayoutDelay), ext(6, .VideoContentType), ext(7, .VideoTiming), ext(8, .ColorSpace), ext(4, .RtpMid), ext(10, .RtpStreamId),
+        ext(11, .RepairedRtpStreamId), .SendRecv, .Msid(Msid { stream_id: "-", track_id: "4018fd65-ac50-4861-89a4-1f2cc35bbb5e" }),
+        .RtcpMux, .RtcpRsize,
+        .RtpMap { pt: pt(45), value: RtpMap { codec: .Av1, clock_rate: webrtc.media.Frequency.NINETY_KHZ, channels: .None } },
+        .RtcpFb { pt: pt(45), value: "goog-remb" }, .RtcpFb { pt: pt(45), value: "transport-cc" }, .RtcpFb { pt: pt(45), value: "ccm fir" },
+        .RtcpFb { pt: pt(45), value: "nack" }, .RtcpFb { pt: pt(45), value: "nack pli" },
+        .Fmtp { pt: pt(45), values: [.LevelIdx(5), .Profile(0), .Tier(0)] },
+        .RtpMap { pt: pt(46), value: RtpMap { codec: .Rtx, clock_rate: webrtc.media.Frequency.NINETY_KHZ, channels: .None } },
+        .Fmtp { pt: pt(46), values: [.Apt(pt(45))] },
+    ]
+    for a in move video_rest { video.push(move a) }
+    let audio_pts: Vec<webrtc.media.Pt> = []
+    for v in [111u8, 103, 104, 9, 0, 8, 106, 105, 13, 110, 112, 113, 126] { audio_pts.push(pt(v)) }
+    let sdp = Sdp {
+        session: Session {
+            id: 5058682828002148772
+            bw: .None
+            attrs: [
+                .Group { typ: "BUNDLE", mids: [mid("0")] }
+                .Unused("msid-semantic: WMS 5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK")
+            ]
+        }
+        media_lines: [
+            MediaLine { typ: .Audio, disabled: false, proto: .Srtp, pts: audio_pts, bw: .None, attrs: audio }
+            MediaLine { typ: .Video, disabled: false, proto: .Srtp, pts: [pt(45), pt(46)], bw: .None, attrs: video }
+        ]
+    }
+    assert sdp.to_text() == crlf("""
+    v=0
+    o=str0m-0.23.0 5058682828002148772 2 IN IP4 0.0.0.0
+    s=-
+    t=0 0
+    a=group:BUNDLE 0
+    a=msid-semantic: WMS 5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK
+    m=audio 9 UDP/TLS/RTP/SAVPF 111 103 104 9 0 8 106 105 13 110 112 113 126
+    c=IN IP4 0.0.0.0
+    a=rtcp:9 IN IP4 0.0.0.0
+    a=ice-ufrag:S5hk
+    a=ice-pwd:0zV/Yu3y8aDzbHgqWhnVQhqP
+    a=ice-options:trickle
+    a=fingerprint:sha-256 8C:64:ED:03:76:D0:3D:B4:88:08:91:64:08:80:A8:C6:5A:BF:8B:4E:38:27:96:CA:08:49:25:73:46:60:20:DC
+    a=setup:actpass
+    a=mid:0
+    a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level
+    a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time
+    a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+    a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid
+    a=extmap:5 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id
+    a=extmap:6 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id
+    a=sendrecv
+    a=msid:5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK f78dde68-7055-4e20-bb37-433803dd1ed1
+    a=rtcp-mux
+    a=rtpmap:111 opus/48000/2
+    a=rtcp-fb:111 transport-cc
+    a=fmtp:111 minptime=10;useinbandfec=1
+    a=ssrc:3948621874 cname:xeXs3aE9AOBn00yJ
+    a=ssrc:3948621874 msid:5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK f78dde68-7055-4e20-bb37-433803dd1ed1
+    a=ssrc:3948621874 mslabel:5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK
+    a=ssrc:3948621874 label:f78dde68-7055-4e20-bb37-433803dd1ed1
+    m=video 9 UDP/TLS/RTP/SAVPF 45 46
+    c=IN IP4 0.0.0.0
+    a=rtcp:9 IN IP4 0.0.0.0
+    a=ice-ufrag:S5hk
+    a=ice-pwd:0zV/Yu3y8aDzbHgqWhnVQhqP
+    a=ice-options:trickle
+    a=fingerprint:sha-256 8C:64:ED:03:76:D0:3D:B4:88:08:91:64:08:80:A8:C6:5A:BF:8B:4E:38:27:96:CA:08:49:25:73:46:60:20:DC
+    a=setup:actpass
+    a=mid:1
+    a=extmap:14 urn:ietf:params:rtp-hdrext:toffset
+    a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time
+    a=extmap:13 urn:3gpp:video-orientation
+    a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+    a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay
+    a=extmap:6 http://www.webrtc.org/experiments/rtp-hdrext/video-content-type
+    a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/video-timing
+    a=extmap:8 http://www.webrtc.org/experiments/rtp-hdrext/color-space
+    a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid
+    a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id
+    a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id
+    a=sendrecv
+    a=msid:- 4018fd65-ac50-4861-89a4-1f2cc35bbb5e
+    a=rtcp-mux
+    a=rtcp-rsize
+    a=rtpmap:45 AV1/90000
+    a=rtcp-fb:45 goog-remb
+    a=rtcp-fb:45 transport-cc
+    a=rtcp-fb:45 ccm fir
+    a=rtcp-fb:45 nack
+    a=rtcp-fb:45 nack pli
+    a=fmtp:45 level-idx=5;profile=0;tier=0
+    a=rtpmap:46 rtx/90000
+    a=fmtp:46 apt=45
+    """)
+}
+
+test "bundle mids returns correct mids" {
+    let sdp = Sdp.parse(crlf("""
+    v=0
+    o=- 123456 2 IN IP4 127.0.0.1
+    s=-
+    t=0 0
+    a=group:BUNDLE 0 1 2
+    a=msid-semantic:WMS *
+    m=audio 9 UDP/TLS/RTP/SAVPF 111
+    c=IN IP4 0.0.0.0
+    a=mid:0
+    a=sendrecv
+    a=rtpmap:111 opus/48000/2
+    a=setup:actpass
+    a=ice-ufrag:test
+    a=ice-pwd:testpassword1234
+    m=video 0 UDP/TLS/RTP/SAVPF 96
+    c=IN IP4 0.0.0.0
+    a=mid:1
+    a=sendrecv
+    a=rtpmap:96 VP8/90000
+    a=setup:actpass
+    a=ice-ufrag:test
+    a=ice-pwd:testpassword1234
+    m=application 0 UDP/DTLS/SCTP webrtc-datachannel
+    c=IN IP4 0.0.0.0
+    a=mid:2
+    a=setup:actpass
+    a=ice-ufrag:test
+    a=ice-pwd:testpassword1234
+    a=sctp-port:5000
+    """))?
+    assert sdp.bundle_mids() == .Some([mid("0"), mid("1"), mid("2")])
+    assert !sdp.media_lines[0].disabled
+    assert sdp.media_lines[1].disabled
+    assert sdp.media_lines[2].disabled
+}
+
+test "offers and answers keep their text" {
+    let sdp = Sdp { session: Session { id: 123, bw: .None, attrs: [] }, media_lines: [] }
+    let text = "v=0\r\no=str0m-0.23.0 123 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+    let offer = webrtc.change.SdpOffer { sdp: sdp.clone() }
+    assert offer.to_sdp_string() == text
+    assert webrtc.change.SdpOffer.from_sdp_string(text)? == offer
+    let answer = webrtc.change.SdpAnswer { sdp }
+    assert answer.to_sdp_string() == text
+    assert webrtc.change.SdpAnswer.from_sdp_string(text)? == answer
+}

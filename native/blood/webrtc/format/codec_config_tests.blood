@@ -1,0 +1,188 @@
+namespace webrtc.format
+
+priv fn plain(codec: Codec, clock_rate: webrtc.media.Frequency) -> CodecSpec { CodecSpec { codec, clock_rate } }
+
+priv fn find(c: CodecConfig, codec: Codec) -> PayloadParams {
+    let at = c.params.find_index({ p => p.spec.codec == codec })
+    assert at.is_some()
+    c.params[at ?? 0]
+}
+
+priv fn find_h264(c: CodecConfig, id: u32) -> PayloadParams {
+    let at = c.params.find_index({ p => p.spec.codec is .H264 && p.spec.format.profile_level_id == .Some(id) })
+    assert at.is_some()
+    c.params[at ?? 0]
+}
+
+test "static payload types have canonical codec definitions" {
+    let cases: [(u8, Codec, webrtc.media.Frequency); 4] = [
+        (0, .PCMU, webrtc.media.Frequency.EIGHT_KHZ), (8, .PCMA, webrtc.media.Frequency.EIGHT_KHZ),
+        (9, .G722, webrtc.media.Frequency.SIXTEEN_KHZ), (13, .CN, webrtc.media.Frequency.EIGHT_KHZ),
+    ]
+    for (number, codec, clock_rate) in cases { assert CodecSpec.from_static_pt(pt(number)) == .Some(plain(codec, clock_rate)) }
+    assert CodecSpec.from_static_pt(pt(111)).is_none()
+}
+
+test "dynamic comfort noise collision preserves configured pt" {
+    let claimed = PayloadParams.new(pt(96), .None, CodecSpec { codec: .Opus, clock_rate: webrtc.media.Frequency.FORTY_EIGHT_KHZ, channels: .Some(2) })
+    claimed.locked = true
+    let noise = plain(.CN, webrtc.media.Frequency.SIXTEEN_KHZ)
+    let config = CodecConfig { params: [claimed, PayloadParams.new(pt(97), .None, noise)] }
+    config.update_params([PayloadParams.new(pt(96), .None, noise)], .SendOnly)?
+    assert find(config, .CN).pt == pt(97)
+}
+
+test "collision preserves configured primary and rtx pts" {
+    let claimed = PayloadParams.new(pt(96), .Some(pt(97)), plain(.H264, NINETY))
+    claimed.locked = true
+    let config = CodecConfig { params: [claimed, PayloadParams.new(pt(110), .Some(pt(111)), plain(.Vp8, NINETY))] }
+    config.update_params([PayloadParams.new(pt(96), .Some(pt(97)), plain(.Vp8, NINETY))], .SendOnly)?
+    let vp8 = find(config, .Vp8)
+    assert vp8.pt == pt(110) && vp8.resend == .Some(pt(111))
+}
+
+test "enable comfort noise uses static 8 khz payload type" {
+    let config = CodecConfig.empty()
+    config.enable_comfort_noise(true)
+    let noise = find(config, .CN)
+    assert noise.pt == pt(13) && noise.spec.clock_rate == webrtc.media.Frequency.EIGHT_KHZ && noise.spec.channels.is_none()
+    config.enable_comfort_noise(false)
+    assert config.params.is_empty()
+}
+
+test "comfort noise supports dynamic payload types at higher clock rates" {
+    let config = CodecConfig.empty()
+    let wanted: Vec<(u8, u32)> = [(96, 16_000), (97, 24_000), (98, 32_000), (99, 48_000)]
+    for (number, hz) in wanted {
+        config.add_config(pt(number), .None, .CN, webrtc.media.Frequency.new(hz) ?? NINETY, .None, FormatParams {})
+    }
+    let found: Vec<(u8, u32)> = []
+    for p in config.params { found.push((p.pt.value, p.spec.clock_rate.get())) }
+    assert found == wanted
+}
+
+test "pt conflict in different directions" {
+    let format = FormatParams { packetization_mode: .Some(1), profile_level_id: .Some(0x42e01f) }
+    let opus = CodecSpec { codec: .Opus, clock_rate: webrtc.media.Frequency.FORTY_EIGHT_KHZ, channels: .Some(2) }
+    let config = CodecConfig.empty()
+    config.add_config(pt(108), .Some(pt(109)), .H264, NINETY, .None, format)
+    config.add_config(pt(111), .None, .Opus, webrtc.media.Frequency.FORTY_EIGHT_KHZ, .Some(2), FormatParams {})
+    config.update_params([PayloadParams.new(pt(108), .Some(pt(109)), CodecSpec { codec: .H264, clock_rate: NINETY, format })], .RecvOnly)?
+    assert find(config, .H264).resend == .Some(pt(109)) && find(config, .H264).locked
+    config.update_params([PayloadParams.new(pt(109), .None, opus)], .SendOnly)?
+    assert find(config, .Opus).pt == pt(111) && find(config, .Opus).locked
+    assert find(config, .H264).resend == .Some(pt(109)) && find(config, .H264).locked
+}
+
+test "pt conflict in the same m-line with several codecs" {
+    let config = CodecConfig.new_with_defaults()
+    assert find_h264(config, 0x64001f).pt == pt(114)
+    let offered: [(u8, u8, u32); 3] = [(103, 104, 0x42001f), (109, 114, 0x42e01f), (117, 118, 0x4d001f)]
+    let remote: Vec<PayloadParams> = []
+    for (main, rtx, id) in offered {
+        let format = FormatParams { packetization_mode: .Some(1), profile_level_id: .Some(id) }
+        remote.push(PayloadParams.new(pt(main), .Some(pt(rtx)), CodecSpec { codec: .H264, clock_rate: NINETY, format }))
+    }
+    config.update_params(remote, .SendOnly)?
+    for (main, _, id) in offered {
+        assert config.params.find_index({ p => p.pt.value == main && p.spec.codec is .H264 && p.spec.format.profile_level_id == .Some(id) && p.locked }).is_some()
+    }
+    let vp8 = find(config, .Vp8)
+    assert vp8.pt == pt(96) && !vp8.locked
+    let high = find_h264(config, 0x64001f)
+    assert !high.locked && high.pt != pt(96)
+    for (main, rtx, _) in offered { assert high.pt != pt(main) && high.pt != pt(rtx) }
+    let seen: Vec<u8> = []
+    for p in config.all_for_kind(.Video) {
+        assert !seen.contains(p.pt.value)
+        seen.push(p.pt.value)
+        if p.resend is .Some(rtx) {
+            assert !seen.contains(rtx.value)
+            seen.push(rtx.value)
+        }
+    }
+}
+
+test "one payload type for two codecs is refused and changes nothing" {
+    let rtx = Option.Some(pt(100))
+    let remote = [PayloadParams.new(pt(96), rtx, plain(.Vp8, NINETY)), PayloadParams.new(pt(98), rtx, plain(.Av1, NINETY))]
+    let config = CodecConfig.new_with_defaults()
+    let before = config.params.clone()
+    let result = try config.update_params(remote, .SendRecv)
+    assert result == .Err(webrtc.sdp.SdpError.Inconsistent("Pt locked multiple times: 100"))
+    assert config.params == before
+    for p in config.params { assert !p.locked }
+}
+
+/// Levels 6.0 and 5.2 of H.265, or 6.0 and 4.0 of H.266.
+priv struct Levels { h266: bool, high: u8, low: u8 }
+
+priv const LEVELS: [Levels; 2] = [Levels { h266: false, high: 180, low: 156 }, Levels { h266: true, high: 96, low: 64 }]
+
+priv fn hevc(l: Levels) -> Codec { if l.h266 { .H266 } else { .H265 } }
+
+priv fn hevc_config(l: Levels, level: u8) -> CodecConfig {
+    let config = CodecConfig.empty()
+    if l.h266 { config.add_h266(pt(104), .Some(pt(105)), 1, 0, level) } else { config.add_h265(pt(102), .Some(pt(103)), 1, 0, level) }
+    config
+}
+
+priv fn hevc_format(l: Levels, level: u8) -> FormatParams {
+    if l.h266 {
+        FormatParams { h266_profile_tier_level: H266ProfileTierLevel.new(1, 0, level) }
+    } else {
+        FormatParams { h265_profile_tier_level: H265ProfileTierLevel.new(1, 0, level) }
+    }
+}
+
+priv fn hevc_remote(l: Levels, format: FormatParams) -> Vec<PayloadParams> {
+    let main: u8 = if l.h266 { 104 } else { 102 }
+    [PayloadParams.new(pt(main), .Some(pt(main + 1)), CodecSpec { codec: hevc(l), clock_rate: NINETY, format })]
+}
+
+test "hevc level narrows to the lower one in every direction" {
+    for l in LEVELS {
+        let cases: [(u8, u8, webrtc.media.Direction); 6] = [
+            (l.high, l.low, .SendOnly), (l.low, l.high, .SendOnly), (l.high, l.low, .SendRecv), (l.low, l.high, .SendRecv),
+            (l.low, l.low, .SendRecv), (l.high, l.low, .RecvOnly),
+        ]
+        for (ours, theirs, dir) in cases {
+            let config = hevc_config(l, ours)
+            config.update_params(hevc_remote(l, hevc_format(l, theirs)), dir)?
+            assert find(config, hevc(l)).spec.format == hevc_format(l, l.low)
+        }
+    }
+}
+
+test "hevc profile only remote mirrors" {
+    for l in LEVELS {
+        let config = hevc_config(l, l.high)
+        config.update_params(hevc_remote(l, FormatParams { profile_id: .Some(1) }), .SendRecv)?
+        assert find(config, hevc(l)).spec.format == FormatParams { profile_id: .Some(1) }
+    }
+}
+
+test "hevc remote without fmtp clears ours" {
+    for l in LEVELS {
+        let config = hevc_config(l, l.high)
+        config.update_params(hevc_remote(l, FormatParams {}), .SendRecv)?
+        assert find(config, hevc(l)).spec.format == FormatParams {}
+    }
+}
+
+test "hevc profile id is cleared on a full match" {
+    for l in LEVELS {
+        let config = hevc_config(l, l.high)
+        config.params[0].spec.format.profile_id = .Some(1)
+        config.update_params(hevc_remote(l, hevc_format(l, l.low)), .SendRecv)?
+        assert find(config, hevc(l)).spec.format == hevc_format(l, l.low)
+    }
+}
+
+test "hevc default level is 6.0" {
+    let config = CodecConfig.empty()
+    config.enable_h265(true)
+    config.enable_h266(true)
+    assert find(config, .H265).spec.format == hevc_format(LEVELS[0], 180)
+    assert find(config, .H266).spec.format == hevc_format(LEVELS[1], 96)
+}

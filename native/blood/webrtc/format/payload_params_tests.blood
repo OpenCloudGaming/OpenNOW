@@ -1,0 +1,114 @@
+namespace webrtc.format
+
+priv fn spec(codec: Codec, format: FormatParams) -> CodecSpec { CodecSpec { codec, clock_rate: webrtc.media.Frequency.NINETY_KHZ, format } }
+
+priv fn h264(mode: Option<u8>, id: u32) -> FormatParams { FormatParams { packetization_mode: mode, profile_level_id: .Some(id) } }
+
+test "h264 profile matching" {
+    assert match_h264(h264(.None, 0x42E01F), h264(.None, 0x4DA01F)).is_some()
+    assert match_h264(h264(.None, 0x42E01F), h264(.Some(1), 0x4DA01F)).is_none()
+    assert match_h264(h264(.Some(0), 0x422000), h264(.None, 0x42B00A)).is_some()
+}
+
+test "h264 level matching follows the rfc" {
+    let cases: [(u32, u32, Option<u64>); 12] = [
+        (0x42e028, 0x42e028, .Some(100)), (0x42e028, 0x42e01f, .Some(98)), (0x42e01f, 0x42e028, .Some(98)), (0x42e028, 0x4d0028, .None),
+        (0x4d002a, 0x4d0028, .Some(98)), (0x640033, 0x64001f, .Some(94)), (0x42001f, 0x420000, .Some(92)), (0x420000, 0x42000a, .Some(99)),
+        (0x42000a, 0x420000, .Some(99)), (0x42e01f, 0x42e034, .Some(93)), (0x640c1f, 0x640c34, .Some(93)), (0x64001f, 0x640c1f, .None),
+    ]
+    for (a, b, expected) in cases { assert match_h264(h264(.None, a), h264(.None, b)) == expected }
+}
+
+/// H.265 and H.266 match by the same rules. The levels are 3.1, 4.0, 4.1 and 5.1 in the numbers of the codec.
+priv struct Hevc { h266: bool, main10: u8, levels: [u8; 4], nalu: [u8; 4] }
+
+priv const HEVC: [Hevc; 2] = [
+    Hevc { h266: false, main10: 2, levels: [93, 120, 123, 153], nalu: [0x02, 0x01, 0xAA, 0xBB] }
+    Hevc { h266: true, main10: 33, levels: [51, 64, 67, 83], nalu: [0x00, 0x09, 0xAA, 0xBB] }
+]
+
+priv fn full(h: Hevc, profile: u8, tier: u8, level: u8) -> FormatParams {
+    if h.h266 {
+        FormatParams { h266_profile_tier_level: H266ProfileTierLevel.new(profile, tier, level) }
+    } else {
+        FormatParams { h265_profile_tier_level: H265ProfileTierLevel.new(profile, tier, level) }
+    }
+}
+
+priv fn profile_only(id: u32) -> FormatParams { FormatParams { profile_id: .Some(id) } }
+
+priv fn score(h: Hevc, a: FormatParams, b: FormatParams) -> Option<u64> { if h.h266 { match_h266(a, b) } else { match_h265(a, b) } }
+
+test "hevc profile, tier and level matching with scores" {
+    for h in HEVC {
+        let l31 = h.levels[0]
+        let l40 = h.levels[1]
+        let l41 = h.levels[2]
+        let l51 = h.levels[3]
+        let main10 = h.main10
+        assert score(h, full(h, 1, 0, l31), full(h, 1, 0, l31)) == .Some(100)
+        assert score(h, full(h, 1, 0, l40), full(h, 1, 0, l31)) == .Some(99)
+        assert score(h, full(h, 1, 0, l31), full(h, 1, 0, l40)) == .Some(99)
+        assert score(h, full(h, 1, 0, l41), full(h, 1, 0, l31)) == .Some(98)
+        assert score(h, full(h, 1, 0, l51), full(h, 1, 0, l31)) == .Some(96)
+        assert score(h, full(h, main10, 0, l51), full(h, main10, 0, l40)).is_some()
+        assert score(h, full(h, 1, 1, l51), full(h, 1, 1, l31)).is_some()
+        assert score(h, full(h, 1, 0, l31), full(h, main10, 0, l31)).is_none()
+        assert score(h, full(h, 1, 0, l31), full(h, 1, 1, l31)).is_none()
+        assert score(h, full(h, 1, 0, l31), full(h, main10, 1, l51)).is_none()
+    }
+}
+
+test "hevc profile only matching" {
+    for h in HEVC {
+        let l31 = h.levels[0]
+        let main10 = h.main10.to_u32()
+        assert score(h, profile_only(1), profile_only(1)) == .Some(90)
+        assert score(h, profile_only(1), profile_only(main10)).is_none()
+        assert score(h, full(h, 1, 0, l31), profile_only(1)) == .Some(90)
+        assert score(h, full(h, 1, 0, l31), profile_only(main10)).is_none()
+        assert score(h, profile_only(1), full(h, 1, 0, l31)) == .Some(90)
+        assert score(h, full(h, h.main10, 0, l31), profile_only(1)).is_none()
+    }
+}
+
+/// What we end up with for `sprop-max-don-diff` when the remote is in control.
+priv fn negotiated(h: Hevc, ours: Option<u16>, theirs: Option<u16>) -> Option<u16> fails { webrtc.sdp.SdpError } {
+    let codec: Codec = if h.h266 { .H266 } else { .H265 }
+    let format = full(h, 1, 0, h.levels[0])
+    let rtx = Option.Some(webrtc.media.Pt.new(103))
+    let local = PayloadParams.new(webrtc.media.Pt.new(102), rtx, spec(codec, FormatParams { sprop_max_don_diff: ours, ..format }))
+    let remote = PayloadParams.new(webrtc.media.Pt.new(102), rtx, spec(codec, FormatParams { sprop_max_don_diff: theirs, ..format }))
+    let claims = Claims { taken: [false; 128], open: [false; 256] }
+    update_param(mut local, [remote], false, mut claims)?
+    local.spec.format.sprop_max_don_diff
+}
+
+test "sprop max don diff negotiation" {
+    for h in HEVC {
+        assert negotiated(h, .None, .Some(32))? == .Some(32)
+        assert negotiated(h, .None, .Some(0))? == .Some(0)
+        assert negotiated(h, .Some(16), .None)? == .Some(16)
+    }
+}
+
+/// Only H.265 has a packetizer here.
+test "sprop max don diff turns donl on and off" {
+    for diff in [32u16, 0] {
+        let adopted = negotiated(HEVC[0], .None, .Some(diff))?
+        let enabled = (adopted ?? 0) > 0
+        assert enabled == (diff == 32)
+        let packets: Vec<Vec<u8>> = []
+        if move webrtc.packet.CodecPacketizer.new(.H265)? is .H265(pack) {
+            pack.with_donl(enabled)
+            packets = pack.packetize(1200, HEVC[0].nalu)
+        }
+        assert packets.len() == 1
+        assert packets[0].len() == (if enabled { 6 } else { 4 })
+        let depack = webrtc.packet.CodecDepacketizer.for_spec(spec(.H265, FormatParams { sprop_max_don_diff: adopted }))?
+        let out: Vec<u8> = []
+        let extra: CodecExtra = .None
+        depack.depacketize(packets[0], mut out, mut extra)?
+        assert out == b"\x00\x00\x00\x01\x02\x01\xaa\xbb"
+    }
+}

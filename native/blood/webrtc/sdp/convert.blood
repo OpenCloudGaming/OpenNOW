@@ -273,19 +273,21 @@ priv fn media_of(text: str, t: Tree) -> MediaLine {
     }
 }
 
+priv fn session_of(text: str, head: Tree) -> Session {
+    let attrs: Vec<SessionAttribute> = []
+    for i in 0..size_of(child(head, 7)) { attrs.push(session_attribute_of(text, child(child(head, 7), i))) }
+    Session { id: num_of(child(head, 1)), bw: bandwidth_of(text, child(head, 4)), attrs }
+}
+
 priv fn sdp_of(text: str, move t: Tree) -> Sdp {
+    let session = session_of(text, child(t, 0))
     let media_lines: Vec<MediaLine> = []
-    let session = Session { id: 0, bw: .None, attrs: [] }
     if move t is .List(parts) {
         if parts.try_pop() is .Some(.List(sections)) {
             for s in move sections {
                 if move s is .Section(line) { media_lines.push(move line) }
             }
         }
-        let head = parts[0]
-        session.id = num_of(child(head, 1))
-        session.bw = bandwidth_of(text, child(head, 4))
-        for i in 0..size_of(child(head, 7)) { session.attrs.push(session_attribute_of(text, child(child(head, 7), i))) }
     }
     Sdp { session: move session, media_lines }
 }
