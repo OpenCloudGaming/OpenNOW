@@ -6,6 +6,7 @@ pub fn main() -> u8 {
         std.sys.Host, base.net.WithHost, std.tasks.Tasks = std.tasks.PoolTasks,
         std.os.Libc, std.sys.ProcSys, core_app.update_apply.Sys,
         core_app.dbus.Sockets, core_app.keyring.Credentials, core_app.keyring.Keychain,
+        core_services.media.Sys,
     } {
         match try run() {
             .Ok(_) => 0

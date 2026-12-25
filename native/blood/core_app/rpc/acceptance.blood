@@ -44,6 +44,55 @@ priv fn recovery_count(source: core_app.json.Ref, key: str) -> u64 fails { core_
     }
 }
 
+const REQUIRED_STREAMING_MS: u64 = 600_000
+
+/// Everything a live run showed, and whether each requirement was met.
+pub fn acceptance_manifest(window_system: str, move streamer: core_app.json.Value, move shell: core_app.json.Value, move media: core_app.json.Value, now_ms: u64) -> core_app.json.Value {
+    let checks = acceptance_checks(streamer, shell, media)
+    let passed = true
+    for i in 0..checks.len() { if !checks.value_at(i).is_true() { passed = false } }
+    core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(1))
+        .with("kind", core_app.json.string("opennow.live-acceptance"))
+        .with("generatedAtMs", core_app.json.string("$now_ms"))
+        .with("applicationVersion", core_app.json.string(core_app.version.APPLICATION_VERSION))
+        .with("platform", core_app.json.Object.new()
+            .with("os", core_app.json.string(core_app.version.os_name()))
+            .with("cpuArchitecture", core_app.json.string(core_app.version.arch_name()))
+            .with("windowSystem", core_app.json.string(window_system))
+            .into_value())
+        .with("stream", move streamer)
+        .with("shell", move shell)
+        .with("media", move media)
+        .with("checks", checks.into_value())
+        .with("observedPass", core_app.json.bool(passed))
+        .with("scope", core_app.json.string("machine-observed-live-runtime"))
+        .into_value()
+}
+
+priv fn counted(source: core_app.json.Value, key: str) -> u64 { source.index(key).as_u64() ?? 0 }
+
+priv fn acceptance_checks(streamer: core_app.json.Value, shell: core_app.json.Value, media: core_app.json.Value) -> core_app.json.Object {
+    let backend = streamer.index("mediaBackend")
+    let checks = core_app.json.Object.new()
+    checks.put("streamingTenMinutes", core_app.json.bool(streamer.index("status").is_str("streaming") && counted(streamer, "sessionUptimeMs") >= REQUIRED_STREAMING_MS))
+    checks.put("firstFramePresented", core_app.json.bool(streamer.index("firstFrameLatencyMs").is_number() && backend.is_string()))
+    checks.put("nvstTransportActive", core_app.json.bool(streamer.index("transport").is_str("nvst")))
+    checks.put("nativeInputReady", core_app.json.bool(streamer.index("inputReady").is_true()))
+    checks.put("inputOwnershipExercised", core_app.json.bool(counted(streamer, "inputPauseCount") > 0 && counted(streamer, "inputResumeCount") > 0))
+    checks.put("allGuidePagesVisited", core_app.json.bool(shell.index("allGuidePagesVisited").is_true()))
+    checks.put("surfaceReconfigured", core_app.json.bool(counted(streamer, "surfaceUpdateCount") > 0))
+    checks.put("fullscreenControlExercised", core_app.json.bool(counted(streamer, "fullscreenToggleCount") > 0))
+    checks.put("statsControlExercised", core_app.json.bool(counted(streamer, "statsToggleCount") > 0))
+    checks.put("recordingRoundTrip", core_app.json.bool(counted(streamer, "recordingStartCount") > 0 && counted(streamer, "recordingStopCount") > 0))
+    checks.put("mediaArtifactsComplete", core_app.json.bool(media.index("complete").is_true()))
+    checks.put("networkRecoveryExercised", core_app.json.bool(counted(shell, "sessionRecoveryCount") > 0))
+    checks.put("streamerRecoveryExercised", core_app.json.bool(counted(shell, "streamerRecoveryCount") > 0))
+    checks.put("noTerminalMediaError", core_app.json.bool(streamer.index("errorCode").is_null() && counted(streamer, "decoderErrorCount") == 0 && counted(streamer, "outputErrorCount") == 0))
+    checks.put("deviceRecoveryBalanced", core_app.json.bool(counted(streamer, "deviceLossCount") <= counted(streamer, "deviceRecoveryCount")))
+    checks
+}
+
 /// Whether nothing would be interrupted by replacing the application now.
 pub fn update_session_idle(session: core_app.json.Value, streamer: core_app.json.Value) -> bool {
     let status = streamer.index("streamer").index("status")

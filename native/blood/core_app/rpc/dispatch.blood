@@ -98,8 +98,21 @@ priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { 
     if method.starts_with("account.connections.") { return Answer.of(c.answer_connections(method, params)?) }
     if method.starts_with("catalog.") { return Answer.of(c.answer_catalog(method, params)?) }
     if method.starts_with("diagnostics.") { return c.answer_diagnostics(method, params)? }
+    if method.starts_with("media.") { return c.answer_media(method, params)? }
     if method.starts_with("updater.") { return c.answer_updater(request)? }
     match method {
+        "artwork.resolve" => Answer.of(c.artwork.resolve(params, c.settings_now()) catch {
+            core_app.Failure { message } => fail refusal("invalid_params", message)
+        })
+        "acceptance.export" => Answer.of(c.export_acceptance(params)?)
+        "queue.status.get" => Answer.of(c.community.queue() catch { core_app.Failure { message } => fail refusal("queue_fetch_failed", message) })
+        "queue.serverMapping.get" => Answer.of(c.community.server_mapping() catch {
+            core_app.Failure { message } => fail refusal("server_mapping_fetch_failed", message)
+        })
+        "thanks.data.get" => Answer.of(c.thanks.data())
+        "communityProxy.provision" => Answer.of(c.community.provision_proxy(c.gfn.accounts.device_id()) catch {
+            core_app.Failure { message } => fail refusal("community_proxy_failed", message)
+        })
         "network.regions.list" => Answer.of(c.gfn.regions(c.settings_now())?)
         "network.regions.ping" => Answer.of(core_app.network.ping_regions(params, c.settings_now()) catch {
             core_app.Failure { message } => fail refusal("region_ping_failed", message)
@@ -295,6 +308,12 @@ priv fn Core.answer_streamer_child(c: Core, method: str, params: core_app.json.V
         "streamer.stop" => Answer.announced(c.streamer.stop(params.index("reason").str_or("session stopped")), "streamer.changed")
         "streamer.input.pause" => Answer.of(c.streamer.set_input_paused(params.index("paused").as_bool() ?? true)?)
         "streamer.control" => Answer.of(c.streamer.control(params.index("action").str_or(""))?)
+        "streamer.recording.start" => {
+            let target = c.media.validate_recording_target(params) catch {
+                core_app.Failure { message } => fail refusal("media_recording_target_invalid", message)
+            }
+            Answer.of(c.streamer.recording(target, true)?)
+        }
         "streamer.recording.stop" => Answer.announced(c.streamer.recording(params, false)?, "media.changed")
         "streamer.surface.update" => Answer.of(c.streamer.update_surface(params)?)
         _ => fail unknown(method)
@@ -321,6 +340,34 @@ priv fn Core.prepare_stream(c: Core, params: core_app.json.Value) -> core_app.js
             c.diagnostics.record("streamer", "prepare_rejected", core_services.diagnostics.runtime_failure_reason(e.message))
             fail e
         }
+    }
+}
+
+priv fn Core.answer_media(c: Core, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    match method {
+        "media.root.get" => Answer.of(c.media.root() catch { core_app.Failure { message } => fail refusal("media_unavailable", message) })
+        "media.recording.target" => Answer.of(c.media.recording_target(params) catch {
+            core_app.Failure { message } => fail refusal("media_recording_target_failed", message)
+        })
+        "media.list" => Answer.of(c.media.list(params) catch { core_app.Failure { message } => fail refusal("media_list_failed", message) })
+        "media.delete" => Answer.announced(c.media.delete(params) catch {
+            core_app.Failure { message } => fail refusal("media_delete_failed", message)
+        }, "media.changed")
+        _ => fail unknown(method)
+    }
+}
+
+/// Saves what a live run on real hardware proved, for a person to file as evidence.
+priv fn Core.export_acceptance(c: Core, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let window_system = acceptance_window_system(params)?
+    let streamer = c.streamer.acceptance_snapshot()
+    let started_at_ms: Option<u64> = try std.num.parse_u64(streamer.index("sessionStartedAtMs").str_or(""))
+    let media = c.media.acceptance_evidence(started_at_ms) catch { core_app.Failure { message } => fail refusal("acceptance_media_failed", message) }
+    let shell = acceptance_shell_evidence(params)?
+    let manifest = acceptance_manifest(window_system, move streamer, move shell, move media, core_services.now_ms())
+    c.diagnostics.export_acceptance(manifest) catch {
+        core_app.Failure { message } => fail refusal("acceptance_export_failed", message)
+        e => fail refusal("acceptance_export_failed", core_app.io_text(e))
     }
 }
 

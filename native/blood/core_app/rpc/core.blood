@@ -15,6 +15,7 @@ pub bundle Machine = {
     core_app.dbus.Sockets,
     core_app.keyring.Credentials,
     core_app.keyring.Keychain,
+    core_services.media.Sys,
 }
 
 /// What a request runs with: the machine, its own cancellation and the credential store.
@@ -30,7 +31,11 @@ pub struct Core {
     priv settings: Mutex<core_app.settings.SettingsStore>
     priv gfn: core_gfn.gfn.GfnService
     priv streamer: core_gfn.streamer.StreamerService
+    pub artwork: core_services.artwork_cache.ArtworkCache
+    priv media: core_services.media.MediaService
     priv updater: core_app.updater.UpdaterService
+    priv community: core_services.community.CommunityService
+    priv thanks: core_services.thanks.ThanksService
     pub analytics: core_services.analytics.AnalyticsService
     priv reports: core_services.reports.ReportsClient
     priv bug_reports: core_services.bug_reports.BugReporter
@@ -45,15 +50,28 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
         e => fail core_app.Failure.new(e.message())
     }
     errdefer core_gfn.gfn.GfnService.release(move gfn)
+    let artwork = core_services.artwork_cache.ArtworkCache.new(data_dir)
+    errdefer core_services.artwork_cache.ArtworkCache.release(move artwork)
     let settings = core_app.settings.SettingsStore.load(data_dir)?
     let diagnostics = core_services.diagnostics.DiagnosticsService.new(data_dir) catch {
         e => fail core_app.Failure.new("Could not initialize diagnostics: ${core_app.io_text(e)}")
     }
     errdefer core_services.diagnostics.DiagnosticsService.close(move diagnostics)
+    let media = core_services.media.MediaService.new() catch {
+        e => fail core_app.Failure.new("Could not initialize media library: ${core_app.io_text(e)}")
+    }
     let updater = core_app.updater.UpdaterService.new(data_dir) catch {
         core_app.Failure { message } => fail core_app.Failure.new("Could not initialize updater: $message")
     }
     errdefer core_app.updater.UpdaterService.release(move updater)
+    let community = core_services.community.CommunityService.new() catch {
+        core_app.Failure { message } => fail core_app.Failure.new("Could not initialize community services: $message")
+    }
+    errdefer core_services.community.CommunityService.release(move community)
+    let thanks = core_services.thanks.ThanksService.new() catch {
+        core_app.Failure { message } => fail core_app.Failure.new("Could not initialize acknowledgements: $message")
+    }
+    errdefer core_services.thanks.ThanksService.release(move thanks)
     let reports_api = core_services.reports.api_base_from_env()
     let reports = core_services.reports.ReportsClient.new(reports_api, data_dir) catch {
         core_app.Failure { message } => fail core_app.Failure.new("Could not initialize reporting services: $message")
@@ -71,7 +89,11 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
         settings: Mutex.new(move settings)
         gfn: move gfn
         streamer: core_gfn.streamer.StreamerService.new()
+        artwork: move artwork
+        media: move media
         updater: move updater
+        community: move community
+        thanks: move thanks
         analytics: move analytics
         reports: move reports
         bug_reports: core_services.bug_reports.BugReporter.new()
@@ -82,11 +104,14 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
 
 /// Call once no request and no background work is left.
 pub fn Core.release(move c: Core) needs { base.net.Online } {
-    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, updater, analytics, reports, bug_reports, background, .. } = move c
+    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, artwork, updater, community, thanks, analytics, reports, bug_reports, background, .. } = move c
     core_app.requests.Requests.release(move requests)
     core_gfn.streamer.StreamerService.release(move streamer)
     core_gfn.gfn.GfnService.release(move gfn)
+    core_services.artwork_cache.ArtworkCache.release(move artwork)
     core_app.updater.UpdaterService.release(move updater)
+    core_services.community.CommunityService.release(move community)
+    core_services.thanks.ThanksService.release(move thanks)
     core_services.analytics.AnalyticsService.release(move analytics)
     core_services.reports.ReportsClient.release(move reports)
     core_services.bug_reports.BugReporter.release(move bug_reports)
