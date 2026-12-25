@@ -31,4 +31,7 @@ platform_macos/build.sh streamer.main exe x86_64 out/opennow-streamer    # from 
 
 It runs `blood build` with `os/clang` in place of clang. `os/os_sync.c` stands in for the waiting calls
 macOS 14.4 added: it uses Apple's public ones where they exist, and private ones on older systems. The
-`blood-macos-13` workflow runs the results on macOS 15 only, once with each kind of waiting call.
+`blood-macos-13` workflow builds everything for both processors and runs it on macOS 15, once with each kind
+of waiting call, beside the Rust programs. It also runs the Intel programs on macOS 13 itself, in a virtual
+machine (`ci/macos_13.py`), and the tests of every package on an Intel Mac. No hosted machine covers macOS 13
+on Apple silicon, video decoding on Intel, or video on macOS 13.

@@ -143,6 +143,14 @@ def drive(machine, work):
     return False
 
 
+def answers(file):
+    """The lines of `file`, without what differs between any two machines."""
+    text = file.read_text(errors="replace").replace("10.0.2.2", "127.0.0.1")
+    text = re.sub(r'"processId":\d+', '"processId":0', text)
+    # base's test "away" follows a redirect to localhost, where the virtual machine has no server.
+    return [line for line in text.splitlines() if not line.startswith("away: ")]
+
+
 def compare(work):
     mount = work / "mounted"
     mount.mkdir()
@@ -155,7 +163,7 @@ def compare(work):
     for want in sorted((work / "TEST/want").iterdir()):
         if want.name == "log":
             continue
-        ours, theirs = want.read_text(errors="replace").splitlines(), (work / "got" / want.name).read_text(errors="replace").replace("10.0.2.2", "127.0.0.1").splitlines()
+        ours, theirs = answers(want), answers(work / "got" / want.name)
         different = [pair for pair in zip(ours, theirs) if pair[0] != pair[1]]
         print(f"{want.name}: {len(ours)} lines here, {len(theirs)} on macOS 13, {len(different)} differ")
         for mine, other in different[:12]:
