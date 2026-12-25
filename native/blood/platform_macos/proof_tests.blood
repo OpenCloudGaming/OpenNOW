@@ -22,7 +22,7 @@ priv struct ProofFrames {
 
 priv extern service ProofSymbols {
     @c_symbol("opennow_blood_macos_proof_output")
-    fn output() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, CmTime, CmTime) -> ()>;
+    fn output() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, move CmTime, move CmTime) -> ()>;
 }
 
 @target(os: "macos")

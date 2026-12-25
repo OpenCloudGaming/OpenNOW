@@ -26,7 +26,7 @@ pub struct CmSampleTiming {
 @derive(Copy)
 @repr(C)
 pub struct DecompressionCallbackRecord {
-    pub callback: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, CmTime, CmTime) -> ()>
+    pub callback: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, move CmTime, move CmTime) -> ()>
     pub refcon: std.ffi.Ptr<u8>
 }
 
