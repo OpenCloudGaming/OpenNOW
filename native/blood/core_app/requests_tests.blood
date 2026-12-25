@@ -1,0 +1,161 @@
+namespace core_app.requests
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn admitted(r: Requests, id: str, method: str) -> Permit {
+    match move r.admit(id, method) {
+        .Some(permit) => permit
+        .None => {
+            assert id == "admitted"
+            Permit { id: "", token: Cancellation.new() }
+        }
+    }
+}
+
+priv fn refused(r: Requests, id: str, method: str) -> bool {
+    match move r.admit(id, method) {
+        .Some(permit) => {
+            r.finish(move permit)
+            false
+        }
+        .None => true
+    }
+}
+
+test "a blocked commit does not block cancellation or unrelated control traffic" {
+    provide { std.tasks.PoolTasks } {
+        let requests = Requests.new()
+        let login = admitted(requests, "login", "auth.device.complete")
+        let allocation = admitted(requests, "allocation", "session.create")
+        let entered = std.sync.WaitFlag.new()
+        let release = std.sync.WaitFlag.new()
+        let progress = std.sync.WaitFlag.new()
+        scope {
+            let worker = fork {
+                login.token.commit({ =>
+                    entered.notify_all()
+                    release.wait_timeout(5 * SECOND)
+                }) ?? false
+            }
+            assert entered.wait_timeout(5 * SECOND)
+            let reader = fork {
+                requests.cancel("login")
+                requests.acknowledge("allocation")
+                assert !refused(requests, "status", "app.status")
+                progress.notify_all()
+            }
+            assert progress.wait_timeout(5 * SECOND)
+            release.notify_all()
+            assert worker.join_ok()
+            reader.join_ok()
+        }
+        assert login.token.cancelled()
+        assert allocation.token.await_acceptance(0)
+        requests.finish(move login)
+        requests.finish(move allocation)
+        requests.release()
+    }
+}
+
+test "a cancelled request never enters its commit" {
+    let requests = Requests.new()
+    let permit = admitted(requests, "login", "auth.device.complete")
+    requests.cancel("login")
+    let ran = false
+    match try permit.token.commit({ => ran = true }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.code == "cancelled" && e.message == "Request cancelled"
+    }
+    assert !ran
+    requests.finish(move permit)
+    requests.release()
+}
+
+test "an allocation receipt requires acceptance and cancellation wins" {
+    let requests = Requests.new()
+    let permit = admitted(requests, "create", "session.create")
+    assert !permit.token.await_acceptance(0)
+    requests.acknowledge("unknown")
+    assert !permit.token.await_acceptance(0)
+    requests.acknowledge("create")
+    assert permit.token.await_acceptance(0)
+    requests.cancel("create")
+    assert !permit.token.await_acceptance(0)
+    requests.finish(move permit)
+    requests.release()
+}
+
+test "cancellation wakes a pending receipt and a request sleep" {
+    provide { std.tasks.PoolTasks } {
+        let requests = Requests.new()
+        let permit = admitted(requests, "create", "session.create")
+        let started = std.perf.now_ns()
+        scope {
+            let receipt = fork { permit.token.await_acceptance(10 * SECOND) }
+            let sleeper = fork {
+                match try permit.token.sleep(10 * SECOND) { .Ok(_) => "slept", .Err(e) => e.code.clone() }
+            }
+            let _ = std.sync.WaitFlag.new().wait_timeout(20_000_000)
+            requests.cancel("create")
+            assert !receipt.join_ok()
+            assert sleeper.join_ok() == "cancelled"
+        }
+        assert std.perf.now_ns() - started < 5 * SECOND
+        requests.finish(move permit)
+        requests.release()
+    }
+}
+
+test "an uncancelled sleep lasts its whole duration" {
+    let token = Cancellation.new()
+    let started = std.perf.now_ns()
+    assert (try token.sleep(20_000_000)).is_ok()
+    assert std.perf.now_ns() - started >= 20_000_000
+    token.release()
+}
+
+test "background load reserves control capacity until workers exit" {
+    let requests = Requests.new()
+    let permits = Vec.new_linear<Permit>()
+    for id in 0..4u64 { permits.push_linear(admitted(requests, "$id", "catalog.store.local")) }
+    requests.cancel("0")
+    assert refused(requests, "more", "catalog.store.local")
+    for id in 4..8u64 { permits.push_linear(admitted(requests, "$id", "session.poll")) }
+    assert refused(requests, "overflow", "session.stop")
+    Vec.drain_with(move permits) { move permit => requests.finish(move permit) }
+    assert !refused(requests, "new", "catalog.store.local")
+    requests.release()
+}
+
+test "artwork resolves while catalog and control are at capacity" {
+    let requests = Requests.new()
+    let permits = Vec.new_linear<Permit>()
+    let last = admitted(requests, "artwork-0", "artwork.resolve")
+    permits.push_linear(admitted(requests, "artwork-1", "artwork.resolve"))
+    assert refused(requests, "extra-artwork", "artwork.resolve")
+    for id in 0..MAX_ACTIVE {
+        let method = if id < MAX_BACKGROUND { "catalog.store.local" } else { "session.poll" }
+        permits.push_linear(admitted(requests, "$id", method))
+    }
+    assert refused(requests, "extra-catalog", "catalog.store.local")
+    assert refused(requests, "extra-control", "session.poll")
+    requests.finish(move last)
+    assert !refused(requests, "next-cover", "artwork.resolve")
+    Vec.drain_with(move permits) { move permit => requests.finish(move permit) }
+    requests.release()
+}
+
+test "unknown cancels do not accumulate and an active id is refused" {
+    let requests = Requests.new()
+    for id in 0..10000u64 { requests.cancel("$id") }
+    assert requests.active.with { mut active => active.len() } == 0
+    let permit = admitted(requests, "work", "catalog.store.local")
+    assert refused(requests, "work", "session.poll")
+    requests.cancel("work")
+    provide { Current.Of(permit.token) } {
+        match try check() { .Ok(_) => assert false, .Err(e) => assert e.code == "cancelled" }
+    }
+    provide { Current.Detached } { assert (try check()).is_ok() }
+    requests.finish(move permit)
+    requests.release()
+}

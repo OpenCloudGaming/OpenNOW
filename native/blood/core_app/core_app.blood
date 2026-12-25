@@ -1,2 +1,0 @@
-/// The opennow-core executable: JSON protocol, settings, credentials, network, updates and helper programs.
-namespace core_app
