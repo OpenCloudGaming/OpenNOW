@@ -370,3 +370,20 @@ test "the lookup limit ends a slow lookup before the connect timeout" {
         }
     }
 }
+
+test "a host with given addresses is never looked up" {
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let c = Client.new(Options { proxy: .Direct, addresses: [("Pinned.invalid", [std.sys.SocketAddr.localhost(1)]), ("empty.invalid", [])] })?
+        defer Client.release(move c)
+        scope {
+            let server = fork { s.answer(1) { _ => base.fixture.response(200, "", "ok") } }
+            let result = try c.send(Request.get("http://pinned.invalid:${s.port}/"))
+            let requests = std.tasks.Task.join_ok(move server)
+            match move result { .Ok(r) => Response.release(move r), .Err(e) => fail e.clone() }
+            assert requests[0].contains("pinned.invalid:${s.port}\r\n")
+        }
+        match move try c.send(Request.get("http://empty.invalid/")) { .Ok(r) => { Response.release(move r); assert false }, .Err(_) => {} }
+    }
+}

@@ -6,6 +6,8 @@ pub struct Options {
     pub connect_timeout: Option<std.time.Duration> = .None
     /// A shorter limit for the DNS lookup within the connect timeout.
     pub lookup_timeout: Option<std.time.Duration> = .None
+    /// Hosts that connect to exactly these addresses, on the port of the URL, with no lookup.
+    pub addresses: Vec<(str, Vec<std.sys.SocketAddr>)> = []
     /// From sending the request until the response's headers, redirects included, and then again for
     /// reading its body.
     pub timeout: Option<std.time.Duration> = .Some(std.time.seconds(30))
@@ -24,6 +26,7 @@ pub struct Options {
 pub struct Client {
     priv connect_timeout: Option<std.time.Duration>
     priv lookup_timeout: Option<std.time.Duration>
+    priv addresses: Vec<(str, Vec<std.sys.SocketAddr>)>
     priv timeout: Option<std.time.Duration>
     priv redirects: u64
     priv headers: Vec<Header>
@@ -45,6 +48,7 @@ pub fn Client.new(options: Options) -> Client needs { base.tls.Native, base.cryp
     Client {
         connect_timeout: options.connect_timeout
         lookup_timeout: options.lookup_timeout
+        addresses: options.addresses.clone()
         timeout: options.timeout
         redirects: options.redirects
         headers: options.headers.clone()
@@ -58,6 +62,7 @@ pub fn Client.share(c: Client) -> Client {
     Client {
         connect_timeout: c.connect_timeout
         lookup_timeout: c.lookup_timeout
+        addresses: c.addresses.clone()
         timeout: c.timeout
         redirects: c.redirects
         headers: c.headers.clone()
@@ -312,6 +317,14 @@ priv fn dial(c: Client, url: std.url.Url, hop: Option<Hop>, deadline: base.net.D
 }
 
 priv fn connect(c: Client, host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) -> base.net.Stream needs { base.net.Online } fails { base.net.Error } {
+    for (name, addresses) in c.addresses {
+        if std.text.eq_ignore_ascii_case(name, host) {
+            let found: Vec<std.sys.SocketAddr> = []
+            for a in addresses { found.push(a.with_port(port)) }
+            if found.is_empty() { fail .Dns }
+            return base.net.Stream.connect(found, deadline, cancelled)?
+        }
+    }
     base.net.Stream.connect(base.net.resolve(host, port, lookup_deadline(c, deadline), cancelled)?, deadline, cancelled)?
 }
 

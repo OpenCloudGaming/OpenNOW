@@ -45,6 +45,7 @@ let body = base.http.Response.bytes(move response)?
 |---|---|
 | `Client::builder()` and its setters | `Client.new(Options { .. })`, with reqwest's defaults |
 | a resolver with its own limit | `lookup_timeout`, within `connect_timeout` |
+| `.resolve_to_addrs(host, &addresses)` | `addresses: [(host, addresses)]` |
 | `client.clone()` | `c.share()`; release every handle |
 | `.no_proxy()`, `.proxy(Proxy::all(url))` | `proxy: .Direct`, `proxy: .All(url)` |
 | `redirect::Policy::none()`, `limited(n)` | `redirects: 0`, `redirects: n` |
