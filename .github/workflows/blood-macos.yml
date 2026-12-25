@@ -70,7 +70,13 @@ jobs:
         run: |
           export DYLD_LIBRARY_PATH="$GITHUB_WORKSPACE/build-libraries/lib" SDL_AUDIODRIVER=dummy OPENNOW_NATIVE_EXTERNAL_RENDERER=1
           blood build platform.parity.main -o "$RUNNER_TEMP/window-check"
-          "$RUNNER_TEMP/window-check" window
+          python3 platform_macos/ci/window_check.py "$RUNNER_TEMP/window-check" "$RUNNER_TEMP/window.png"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: streamer-window
+          path: ${{ runner.temp }}/window.png
+          if-no-files-found: ignore
       - name: Compare the Rust and Blood AWDL helpers as root
         if: ${{ !cancelled() }}
         env:
