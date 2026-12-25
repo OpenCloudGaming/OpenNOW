@@ -105,3 +105,87 @@ test "retirement frees nothing until the copy finishes or the device is lost" {
         }
     } }
 }
+
+/// Runs on any Vulkan device FFmpeg accepts, Mesa's software one included.
+test "a Vulkan frame is copied to images of its own, which the pool reuses and limits" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(l) = ff_library() else { return }
+        let s = sys.Scratch.new()
+        defer s.release()
+        let slot = s.put_u64s([0])
+        let code = ffmpeg.Calls.device_create(l.hwdevice_create, slot, ffmpeg.AV_HWDEVICE_TYPE_VULKAN, 0, 0, 0)
+        if code < 0 { return }
+        let device = sys.load_u64(slot)
+        let vulkan = vulkan_context(device)
+        let families = ffmpeg.QueueFamily.load_all(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_QF, sys.load_i32(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_NB_QF).to_u64())
+        let owner = SharedVulkanDevice { cell: Shared.new(DeviceCell {
+            library: l, device, profiles: [.None; 12]
+            info: VulkanDeviceInfo {
+                instance: sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_INST), physical_device: sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_PHYS_DEV)
+                device: sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_ACT_DEV), graphics_queue: 0, graphics_queue_family_index: families[0].idx.to_u32(), graphics_queue_index: 0, api_version: 0
+            }
+            failed: std.sync.Atomic.new(false), retiring: std.sync.Atomic.new(false), copy_queue: (families[0].idx.to_u32(), 0)
+        }) }
+        defer owner.release()
+        for pixel in [ffmpeg.AV_PIX_FMT_NV12, ffmpeg.AV_PIX_FMT_P010LE] {
+            let pool = ffmpeg.Calls.retain(ff_symbol(c"av_hwframe_ctx_alloc"), device)
+            let c = sys.load_u64(pool + ffmpeg.AVBUFFERREF_DATA)
+            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_SW_FORMAT - 4, ffmpeg.AV_PIX_FMT_VULKAN)
+            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_SW_FORMAT, pixel)
+            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_WIDTH, 64)
+            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_HEIGHT, 48)
+            let ready = ffmpeg.Calls.on(ff_symbol(c"av_hwframe_ctx_init"), pool)
+            assert ready == 0
+            let frame = l.new_frame()
+            defer frame.release()
+            assert ffmpeg.Calls.move_frame(ff_symbol(c"av_hwframe_get_buffer"), pool, frame.raw, 0) == 0
+            let source = ff_frame(l, pixel, 64, 48)
+            defer source.release()
+            for (index, rows) in [(0u64, 48u64), (1, 24)] {
+                let bytes: Vec<u8> = [(i % 251).to_u8() for i in 0..plane_stride(source.raw, index) * rows]
+                let _ = sys.C.copy_in(plane_address(source.raw, index), bytes, bytes.len())
+            }
+            assert ffmpeg.Calls.move_frame(l.hwframe_transfer, frame.raw, source.raw, 0) == 0
+            sys.store_u64(frame.raw + ffmpeg.AVFRAME_PTS, 77)
+            let format = StreamFormat.video_default(64, 48)?
+            if pixel == ffmpeg.AV_PIX_FMT_NV12 {
+                let direct = map_vulkan_frame_direct(l, frame.raw, 5, format)?
+                let back = try direct.download_nv12()
+                direct.release()
+                let planes = back?
+                let original = direct_cpu_nv12_planes(source.raw)? ?? []
+                assert planes[0].data == original[0].data && planes[1].data == original[1].data
+            }
+            let copier = VulkanCopyPool.new(l, owner.share())?
+            let first: Option<u64> = .None
+            for round in 0..3 {
+                let made = try copier.snapshot(frame.raw, 5)
+                let .Ok(shown) = move made else { assert false; continue }
+                assert shown.timestamp_us == 77 && shown.format.width == 64
+                if shown.vulkan is .Some(v) {
+                    assert v.images.len() == 2 && v.images[1].width == 32 && v.images[0].semaphore_value == round + 1
+                    let again = first ?? v.images[0].image
+                    assert again == v.images[0].image
+                    first = .Some(again)
+                    // `download_nv12` must refuse a snapshot.
+                }
+                assert (try shown.download_nv12()).is_err()
+                shown.release()
+            }
+            // Frames on screen keep their own images, up to the pool's limit.
+            let held = Vec.new_linear<DecodedVideoFrame>()
+            for _ in 0..12 {
+                match move (try copier.snapshot(frame.raw, 5)) { .Ok(f) => held.push_linear(move f), .Err(_) => {} }
+            }
+            assert held.len() == 12
+            let refused = try copier.snapshot(frame.raw, 5)
+            match move refused {
+                .Ok(f) => { f.release(); assert false },
+                .Err(e) => { assert e.message().contains("exhausted") },
+            }
+            copier.release()
+            release_frames(move held)
+            ffmpeg.dispose(l.buffer_unref, pool)
+        }
+    } }
+}
