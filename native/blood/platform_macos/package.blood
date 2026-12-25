@@ -163,7 +163,7 @@ Package {
         macos: Link {
             frameworks: ["CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox", "Metal", "Foundation", "AudioToolbox", "CoreAudio", "AppKit", "QuartzCore"]
             libs: ["opus"]
-            ld_flags: ["-Lvendor/lib"]
+            ld_flags: ["-Lopus/lib"]
         }
     }
 }

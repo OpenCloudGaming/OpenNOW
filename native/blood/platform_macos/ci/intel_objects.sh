@@ -12,7 +12,7 @@ trap 'rm -rf "$work"' EXIT
 
 object() {
     local entry=$1 name=$2
-    blood build "$entry" --target macos-x64 --emit ir -o "$work/$name"
+    BLOOD_CPU=generic blood build "$entry" --target macos-x64 --emit ir -o "$work/$name"
     "$llvm/llvm-link" "$work/$name"/*.ll -o "$work/$name.bc"
     "$llvm/clang" -w -O2 -march=x86-64 --target=x86_64-apple-macosx13.0 -c "$work/$name.bc" -o "$out/$name.o"
     echo "$name: $("$llvm/llvm-objdump" -d "$out/$name.o" | grep -cE '[yz]mm' || true) lines use AVX registers"
