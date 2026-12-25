@@ -61,7 +61,7 @@ pub fn MediaService.validate_recording_target(m: MediaService, params: core_app.
     let expected = core_services.files.canonicalize(recordings) catch {
         e => fail core_app.Failure.new("Could not validate recordings directory: ${core_app.io_text(e)}")
     }
-    let parent = core_app.files.parent(path) ?? fail core_app.Failure.new("Recording output has no parent directory")
+    let parent = core_services.files.parent(path) ?? fail core_app.Failure.new("Recording output has no parent directory")
     let actual = core_services.files.canonicalize(parent) catch {
         e => fail core_app.Failure.new("Could not validate recording output directory: ${core_app.io_text(e)}")
     }
@@ -199,7 +199,7 @@ priv fn newest_evidence(listed: core_app.json.Value, kind: str, since_ms: u64) -
         let thumbnail: core_app.json.Value = .Null
         if kind == "recording" {
             let name = "${stem(item.index("fileName").str_or(""))}-thumb.jpg"
-            let beside = core_services.files.join(core_app.files.parent(path) ?? ".", name)
+            let beside = core_services.files.join(core_services.files.parent(path) ?? ".", name)
             if core_app.files.exists(beside) {
                 let (thumbnail_size, thumbnail_digest) = digest_regular_file(beside)?
                 thumbnail = core_app.json.Object.new()

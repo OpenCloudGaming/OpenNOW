@@ -7,8 +7,10 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -282,7 +284,7 @@ def artwork(rng, number):
 
 
 def media(rng, number):
-    stems = ["shot", "OpenNOW-game-1", "OpenNOW-game-1-thumb", "a b%#", "\u00e9", ".hidden", "x.y", "", "Game-Two", "q?^"]
+    stems = ["shot", "OpenNOW-game-1", "OpenNOW-game-1-thumb", "a b%#", "\u00e9", ".hidden", "x.y", "", "Game-Two", "q^" if os.name == "nt" else "q?^"]
     ends = [".png", ".PNG", ".jpg", ".webp", ".mkv", ".mp4", ".MKV", ".txt", "", ".", "-thumb.jpg", ".mkv.part"]
     name = lambda: (rng.choice(stems) + rng.choice(ends)) or "x"
     files = sorted({f"{rng.choice(['Screenshots', 'Recordings'])}/{name()}" for _ in range(rng.randint(0, 9))} - {"Screenshots/.", "Recordings/."})
@@ -339,12 +341,19 @@ def profiles(rng, number):
     return {"root": f"profiles-{number}", "file": file, "steps": steps}
 
 
+WORK = Path(tempfile.gettempdir()) / f"core-services-parity-{os.getpid()}"
+
+
 def run(program, requests):
+    """Both programs work in a directory of the same name, since answers contain paths."""
     data = "".join(f"{operation} {text.encode().hex()}\n" for operation, text in requests).encode()
-    with tempfile.TemporaryDirectory() as folder:
-        done = subprocess.run([program], input=data, capture_output=True, cwd=folder)
+    WORK.mkdir()
+    try:
+        done = subprocess.run([program], input=data, capture_output=True, cwd=WORK)
+    finally:
+        shutil.rmtree(WORK)
     if done.returncode != 0:
-        sys.exit(f"{program} exited {done.returncode}: {done.stderr.decode()[:2000]}")
+        raise RuntimeError(f"{program} exited {done.returncode}: {done.stderr.decode()[:2000]}")
     return [bytes.fromhex(line).decode() for line in done.stdout.decode().split("\n")[:-1]]
 
 
@@ -418,18 +427,23 @@ def main():
     parser.add_argument("--only")
     options = parser.parse_args()
     requests = [case for case in cases(random.Random(options.seed), options.cases) if options.only in (None, case[0])]
-    rust, blood = (run(program, requests) for program in (options.rust, options.blood))
-    if not len(rust) == len(blood) == len(requests):
-        sys.exit(f"{len(requests)} requests, {len(rust)} Rust answers, {len(blood)} Blood answers")
-    totals, failures = {}, {}
-    for (operation, text), expected, actual in zip(requests, rust, blood):
-        totals[operation] = totals.get(operation, 0) + 1
-        if operation == "profiles":
-            expected, actual = settled(text, expected), settled(text, actual)
-        if expected != actual:
-            failures.setdefault(operation, []).append((text, expected, actual))
-    for operation, total in totals.items():
-        print(f"{operation}: {total - len(failures.get(operation, []))}/{total} equal")
+    failures, broken = {}, False
+    for operation in dict.fromkeys(operation for operation, _ in requests):
+        chosen = [request for request in requests if request[0] == operation]
+        try:
+            rust, blood = (run(program, chosen) for program in (options.rust, options.blood))
+        except RuntimeError as error:
+            print(f"{operation}: {error}")
+            broken = True
+            continue
+        if not len(rust) == len(blood) == len(chosen):
+            sys.exit(f"{len(chosen)} requests, {len(rust)} Rust answers, {len(blood)} Blood answers")
+        for (_, text), expected, actual in zip(chosen, rust, blood):
+            if operation == "profiles":
+                expected, actual = settled(text, expected), settled(text, actual)
+            if expected != actual:
+                failures.setdefault(operation, []).append((text, expected, actual))
+        print(f"{operation}: {len(chosen) - len(failures.get(operation, []))}/{len(chosen)} equal")
     for operation, found in failures.items():
         for text, expected, actual in sorted(found, key=lambda item: len(item[0]))[:4]:
             at = next((i for i, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1]), 0)
@@ -438,7 +452,7 @@ def main():
     cross_checks(options.rust, options.blood)
     if options.only in (None, "discord"):
         fake_discord.compare(lambda program, request: run(program, [("discord-live", json.dumps(request))])[0], options.rust, options.blood)
-    sys.exit(1 if failures else 0)
+    sys.exit(1 if failures or broken else 0)
 
 
 main()

@@ -10,6 +10,19 @@ bundle Real = {
 
 priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { core_services.files.write(path, text)? }
 
+@target(os = "windows")
+test "the pictures directory on Windows is absolute and in the profile" {
+    provide { Real } {
+        assert pictures_directory(.Some("C:\\captures\\.\\today"), .None) == .Some("C:\\captures\\today")
+        let relative = pictures_directory(.Some("relative\\captures"), .None) ?? ""
+        assert relative.byte(1) == ':' && relative.ends_with("\\relative\\captures")
+        assert pictures_directory(.None, .Some("C:\\Users\\player")) == .Some("C:\\Users\\player\\Pictures")
+        assert pictures_directory(.Some(""), .Some("C:\\Users\\player")).is_none()
+        assert pictures_directory(.None, .Some("home\\user")).is_none()
+    }
+}
+
+@target(os = "linux", os = "macos")
 test "the pictures directory prefers an override and refuses blank values" {
     provide { Real } {
         assert pictures_directory(.Some("/tmp/captures"), .None) == .Some("/tmp/captures")
@@ -39,10 +52,11 @@ test "listing is bounded to media files and deletion to their directories" {
         std.r#test.with_temp_dir("opennow-media") { dir =>
             provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENNOW_PICTURES_DIR", dir.clone())])?) } {
                 let service = MediaService.new()?
-                let root = "$dir/OpenNOW"
+                let root = core_services.files.join(dir, "OpenNOW")
+                let recordings = core_services.files.join(root, "Recordings")
                 let target = service.recording_target(core_app.json.literal("{\"gameTitle\":\"Test / Game\"}"))?
                 let path = target.index("path").str_or("")
-                assert path.starts_with("$root/Recordings/OpenNOW-test---game-") && path.ends_with(".mkv")
+                assert path.starts_with(core_services.files.join(recordings, "OpenNOW-test---game-")) && path.ends_with(".mkv")
                 let request = core_app.json.Object.new().with("outputPath", core_app.json.string(path)).into_value()
                 assert service.validate_recording_target(request)?.index("outputPath").is_str(path)
                 request.set("outputPath", core_app.json.string("$dir/OpenNOW-escape.mkv"))

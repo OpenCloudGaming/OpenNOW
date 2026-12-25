@@ -149,7 +149,7 @@ priv fn ConsoleProfiles.duplicate(c: ConsoleProfiles) -> Vec<Profile> { c.profil
 /// Writes the profiles and only then lets other calls see them.
 priv fn ConsoleProfiles.persist_and_replace(c: ConsoleProfiles, move next: Vec<Profile>) needs { std.sys.Fs } fails { core_app.Failure } {
     try {
-        std.sys.Fs.make_dir_all(core_app.files.parent(c.path) ?? ".")?
+        std.sys.Fs.make_dir_all(core_services.files.parent(c.path) ?? ".")?
         let temporary = "${c.path}.tmp"
         core_app.files.write_synced(temporary, 0o600, std.bytes.of_str(document(next)).view_of())?
         std.sys.Fs.rename(temporary, c.path)?

@@ -4,6 +4,13 @@ namespace core_services.files
 /// `Path::join`, with this platform's separator.
 pub fn join(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
 
+/// `Path::parent` with this platform's separators: empty for a bare name, `None` for a root or nothing.
+pub fn parent(path: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    if path.is_empty() || std.path.is_root_in(flavor, path) { return .None }
+    .Some(std.path.parent_in(flavor, path) ?? "")
+}
+
 /// `fs::metadata`: follows symbolic links and needs no read access.
 pub fn metadata(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
