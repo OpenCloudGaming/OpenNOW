@@ -1,5 +1,5 @@
 /// Makes the same requests as `src/main.rs` does through reqwest and prints one line per result, so a
-/// script can compare the results and the bytes that `server.py` received. Run `http.sh`.
+/// script can compare the results and the bytes that `server.py` received. See `compare.py`.
 namespace base.parity
 
 pub fn main() -> u8 {

@@ -210,7 +210,12 @@ pub fn Socket.flush(mut s: Socket, deadline: base.net.Deadline, cancelled: () ->
 /// is kept for the next call.
 pub fn Socket.read(mut s: Socket, deadline: base.net.Deadline, cancelled: () -> bool) -> Message needs { base.net.Online } fails { Error } {
     if s.state == State.Terminated { fail .AlreadyClosed }
-    let _ = s.flush_now()?
+    let sent = s.flush_now()?
+    // The server ends the connection first, once its reply to the close is out.
+    if sent && !s.client && (s.state == State.ClosedByPeer || s.state == State.CloseAcknowledged) {
+        s.state = .Terminated
+        fail .ConnectionClosed
+    }
     loop {
         if parse_header(s.input, s.max_message)? is .Some(header) {
             if s.input.len() >= header.start + header.len {

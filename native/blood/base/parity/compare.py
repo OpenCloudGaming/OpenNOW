@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares the Rust and Blood HTTP and WebSocket clients: check.py RUST_PROGRAM BLOOD_PROGRAM.
+"""Compares the Rust and Blood HTTP and WebSocket clients: compare.py RUST_PROGRAM BLOOD_PROGRAM.
 
 Both make the same requests to server.py. Their results and the bytes they sent must match. The order of
 headers is ignored, because reqwest's header map shuffles them after a redirect, and so is the order of

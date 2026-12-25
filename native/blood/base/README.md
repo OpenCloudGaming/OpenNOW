@@ -65,12 +65,27 @@ Known differences from Rust:
 - A DNS lookup that hangs can outlast the timeout, because Blood has no detached threads to leave it on.
 - The proxies set in Windows and macOS system settings are not read yet. Only the environment is.
 
-`python3 base/parity/check.py` compares the requests and results of both clients; see the file.
+`python3 base/parity/compare.py` compares the requests and results of both clients; see the file.
 
 ## base.net and base.tls
 
 `base.net.Stream` is a TCP connection, plain or TLS, on which every wait has a `Deadline` and a cancel
 check. `base.tls.Conn` is the TLS part without a socket, for a caller with its own transport.
+
+## base.ws
+
+A `ws` and `wss` client that matches `tungstenite` 0.28, including its error names, limits and closing rules.
+
+| Rust | Blood |
+| --- | --- |
+| `tungstenite::client_tls_with_config` | `Socket.connect(url, Options { .. }, tls, deadline, cancelled)` |
+| `WebSocketConfig::max_message_size`, `max_write_buffer_size` | `Options.max_message`, `Options.max_queue` |
+| `socket.read()` on a non-blocking socket | `socket.read(deadline, cancelled)`; `Net(.TimedOut)` replaces `WouldBlock` |
+| `socket.write` then `flush` | `socket.send(message)`, then `flush_now()` while it returns false |
+| `socket.close(frame)` | `socket.close(frame)`, then `read` until `ConnectionClosed` |
+| dropping the socket | `Socket.release(move socket)`, always needed |
+
+Pings are answered for you. A partly received message survives a timed-out read.
 
 ## base.fixture
 
