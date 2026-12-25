@@ -1,0 +1,239 @@
+/// Port of `log.rs`: the streamer's append-only file log.
+///
+/// Redaction is by construction: a call site passes ready-made `area` and `message` text, so a
+/// token or URL cannot reach the log unless a call site puts it there. Logging never breaks
+/// streaming: only [[set_log_file]] reports a failure.
+namespace protocol.log
+
+/// A failure that repeats per frame is logged once and then every this many repeats.
+pub const THROTTLE_EVERY: u64 = 600
+
+/// Longest message kept, in characters.
+const MAX_MESSAGE_CHARS: u64 = 2048
+
+/// The process-wide log. Every function that logs `needs` it.
+pub shareable extern service LogSink {
+    fn open(path: [u8]) -> u64 = "on_log_open"
+    fn path(mut out: [u8]) -> u64 = "on_log_path"
+    fn error_text(code: u32, mut out: [u8]) -> u64 = "on_log_error_text"
+    fn write(line: [u8]) = "on_log_write"
+    fn queue(line: [u8]) = "on_log_queue"
+    fn stderr(text: [u8]) = "on_log_stderr"
+    fn repeat(key: [u8]) -> u64 = "on_log_repeat"
+    fn monotonic_ms() -> u64 = "on_log_monotonic_ms"
+    fn reset() = "on_log_reset"
+}
+
+@derive(Eq, Show)
+pub struct LogFileError { pub message: str }
+
+const FOLDER_FAILED: u64 = 0x1_0000_0000
+
+/// Appends to `path` from now on, creating its folders and first moving a log over 2 MiB to
+/// `<path>.previous`. Replaces any earlier file. Safe to call more than once.
+pub fn set_log_file(path: str) -> () needs { LogSink } fails { LogFileError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { fail LogFileError { message: "log file path is empty" } }
+    if trimmed.contains("\0") {
+        fail LogFileError { message: "cannot open log file: file name contained an unexpected NUL byte" }
+    }
+    let error = LogSink.open(trimmed)
+    if error == 0 { return }
+    let code = error.to_u32()
+    let reason = "${error_text(code)} (os error $code)"
+    fail LogFileError {
+        message: if error >= FOLDER_FAILED { "cannot create log directory: $reason" } else { "cannot open log file: $reason" }
+    }
+}
+
+priv fn error_text(code: u32) -> str needs { LogSink } {
+    let text: [u8; 512] = [0; 512]
+    let len = LogSink.error_text(code, mut text)
+    std.text.from_utf8_lossy(text[..len])
+}
+
+pub fn log_file_path() -> Option<str> needs { LogSink } {
+    let out: Vec<u8> = Vec.filled(512, 0)
+    let len = LogSink.path(mut out.items.slice_mut(0, 512))
+    if len > 512 {
+        out = Vec.filled(len, 0)
+        let _ = LogSink.path(mut out.items.slice_mut(0, len))
+    }
+    if len == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(out.view_of()[..len]))
+}
+
+/// `LEVEL area message` on one line: an embedded newline would break whoever reads the log.
+priv fn line(level: str, area: str, message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(level.len() + area.len() + message.len() + 2)
+    out.push_str(level)
+    out.push_byte(' ')
+    out.push_str(area)
+    out.push_byte(' ')
+    let chars: u64 = 0
+    for i in 0..message.len() {
+        let c = message.byte(i)
+        if c & 0xC0 != 0x80 {
+            if chars == MAX_MESSAGE_CHARS { break }
+            chars += 1
+        }
+        out.push_byte(if c == '\n' || c == '\r' { ' ' } else { c })
+    }
+    out
+}
+
+/// Appends one line. Does nothing until [[set_log_file]] succeeds.
+pub fn log_line(level: str, area: str, message: str) needs { LogSink } {
+    let text = line(level, area, message)
+    LogSink.write(text.view_of())
+}
+
+/// For counters on the media and transport threads, which must not wait for the disk. The queue
+/// holds 64 lines; under slow storage it drops lines, never media.
+pub fn log_async(level: str, area: str, message: str) needs { LogSink } {
+    let text = line(level, area, message)
+    LogSink.queue(text.view_of())
+}
+
+/// [[log_async]] and stderr, for rare events a standalone run must show too. Never pass
+/// credentials or payloads.
+pub fn diagnostic(level: str, area: str, message: str) needs { LogSink } {
+    log_async(level, area, message)
+    LogSink.stderr(message)
+}
+
+/// Logs the first hit for `key` and then every [[THROTTLE_EVERY]]th, with its running count.
+pub fn log_throttled(key: str, level: str, area: str, message: str) needs { LogSink } {
+    let count = LogSink.repeat(key)
+    if count == 1 {
+        log_line(level, area, message)
+    } else if count % THROTTLE_EVERY == 0 {
+        log_line(level, area, "$message (repeat #$count)")
+    }
+}
+
+/// A timed connection stage. It is linear so that an early return cannot skip [[Stage.end]],
+/// which Rust runs on drop.
+pub linear struct Stage {
+    priv name: str
+    priv started_ms: u64
+    priv complete: bool
+}
+
+pub fn Stage.begin(name: str) -> Stage needs { LogSink } {
+    log_line("INFO", "stage", "$name begin")
+    Stage { name: name.clone(), started_ms: LogSink.monotonic_ms(), complete: false }
+}
+
+pub fn Stage.complete(mut s: Stage) { s.complete = true }
+
+/// Logs how the stage ended; one that never completed is a warning.
+pub fn Stage.end(move s: Stage) needs { LogSink } {
+    let Stage { name, started_ms, complete } = move s
+    let elapsed = LogSink.monotonic_ms() - started_ms
+    if complete {
+        log_line("INFO", "stage", "$name complete elapsed_ms=$elapsed")
+    } else {
+        log_line("WARN", "stage", "$name incomplete elapsed_ms=$elapsed")
+    }
+}
+
+const SUMMARY_KEYS: [str; 18] = [
+    "id", "type", "event", "status", "code", "backend", "phase", "protocolVersion", "protocol",
+    "paused", "fps", "width", "height", "framesReceived", "framesDecoded", "framesDropped", "media",
+    "unit",
+]
+
+const COUNT_KEYS: [str; 3] = ["count", "sampleRate", "channels"]
+
+const DECODE_KEYS: [str; 7] = [
+    "epoch", "submissionsTotal", "outputsTotal", "outputCallsTotal", "inFlight", "unmatchedOutputs",
+    "unmatchedSubmissions",
+]
+
+const STAGE_KEYS: [str; 7] = [
+    "assembledFramesTotal", "admittedFramesTotal", "queuedAckFramesTotal", "undeliveredFramesTotal",
+    "pendingDeliveries", "unmatchedDeliveries", "unmatchedAdmissions",
+]
+
+/// Only protocol discriminators and numeric counters: never payloads, free-form server messages,
+/// session ids, addresses, credentials, SDP or user paths.
+pub fn message_summary(value: std.json.Value) -> str {
+    let out = ""
+    for key in SUMMARY_KEYS {
+        let .Some(field) = value.get_view(key) else { continue }
+        match field {
+            .Str(text) => if is_plain_name(text) { push_field(mut out, key, text) }
+            .Number(n) => push_field(mut out, key, n.text)
+            .Bool(b) => push_field(mut out, key, if b { "true" } else { "false" })
+            _ => {}
+        }
+    }
+    for key in COUNT_KEYS { push_count(mut out, value, "", key) }
+    let kind = text_field(value, "type")
+    if kind == "log" && text_field(value, "event") == "keyframe-request" {
+        let code = keyframe_reason_code(text_field(value, "reason"))
+        if !code.is_empty() { push_field(mut out, "reasonCode", code) }
+    }
+    if kind == "telemetry" {
+        let stage = text_field(value, "decodeProgressStage")
+        if stage == "tracking" || stage == "keyframe-pending" || stage == "recovery-required" {
+            push_field(mut out, "decodeProgressStage", stage)
+        }
+        if value.get_view("transportFrameProgressStalled") is .Some(field) && field.as_bool() is .Some(b) {
+            push_field(mut out, "transportFrameProgressStalled", if b { "true" } else { "false" })
+        }
+        if value.get_view("decodeTimings") is .Some(timings) {
+            for key in DECODE_KEYS { push_count(mut out, timings, "decodeTimings.", key) }
+        }
+        if value.get_view("frameStageTimings") is .Some(timings) {
+            for key in STAGE_KEYS { push_count(mut out, timings, "frameStageTimings.", key) }
+        }
+    }
+    out
+}
+
+priv fn push_field(mut out: str, key: str, text: str) {
+    if !out.is_empty() { out.push(" ") }
+    out.push(key)
+    out.push("=")
+    out.push(text)
+}
+
+priv fn push_count(mut out: str, group: std.json.Value, prefix: str, key: str) {
+    let .Some(field) = group.get_view(key) else { return }
+    if field.as_u64() is .Some(n) { push_field(mut out, "$prefix$key", "$n") }
+}
+
+/// The text under `key`, or nothing: no caller tells an empty text from a missing one.
+priv fn text_field(v: std.json.Value, key: str) -> str {
+    let .Some(field) = v.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+/// Up to 64 bytes of ASCII letters, digits, `-`, `_`, `.` and spaces: no URL, path or sentence
+/// with punctuation gets through.
+priv fn is_plain_name(text: str) -> bool {
+    if text.len() > 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == ' '
+        if !plain { return false }
+    }
+    true
+}
+
+priv fn keyframe_reason_code(reason: str) -> str {
+    match reason {
+        "compressed video discontinuity or queue overflow" => "compressed-video-discontinuity-or-overflow"
+        "H.264 decoder rejected an access unit" => "decoder-access-unit-rejected"
+        "Linux decoder rejected encoded video framing" => "invalid-video-framing"
+        "embedded Linux decoder queue overflow" => "decoder-queue-overflow"
+        "embedded Linux video submission failed" => "video-submission-failed"
+        "Linux decoder requires a fresh keyframe" => "decoder-reference-required"
+        "Linux decoder device was lost" => "decoder-device-lost"
+        "Linux decoder fallback requires a fresh keyframe" => "decoder-fallback"
+        _ => ""
+    }
+}

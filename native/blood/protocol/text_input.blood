@@ -1,0 +1,88 @@
+/// Port of `text_input.rs`: one paste at a time from the shell to the transport.
+namespace protocol.text_input
+
+pub const MAX_TEXT_BYTES: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+pub enum TextInputError {
+    Invalid
+    TooLarge
+    Busy
+    Unavailable
+}
+
+const CANCELLED: u64 = 0x8000_0000_0000_0000
+
+/// Rust keeps a weak pointer to the last paste. Blood has none, so the slot shares one word with
+/// the paste: how many handles to it are left, and [[CANCELLED]].
+pub linear struct TextInputSlot { priv state: Shared<Atomic<u64>> }
+
+pub fn TextInputSlot.new() -> TextInputSlot { TextInputSlot { state: Shared.new_atomic(0u64) } }
+
+pub fn TextInputSlot.share(s: TextInputSlot) -> TextInputSlot { TextInputSlot { state: s.state.share() } }
+
+pub fn TextInputSlot.release(move s: TextInputSlot) {
+    let TextInputSlot { state } = move s
+    Shared.release_atomic(move state)
+}
+
+/// Fails `Busy` until every handle to the previous paste is released.
+pub fn TextInputSlot.submit(s: TextInputSlot, bytes: [u8]) -> UnicodeText fails { TextInputError } {
+    if bytes.len() > MAX_TEXT_BYTES { fail .TooLarge }
+    if bytes.is_empty() || has_nul(bytes) { fail .Invalid }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail TextInputError.Invalid }
+    let (_, reserved) = s.state.with { a => a.compare_exchange(0, 1, .Acquire, .Relaxed) }
+    if !reserved { fail .Busy }
+    UnicodeText { text: Shared.new(move text), state: s.state.share() }
+}
+
+priv fn has_nul(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 0 { return true }
+    }
+    false
+}
+
+pub fn TextInputSlot.cancel(s: TextInputSlot) {
+    s.state.with { a =>
+        let seen = a.load(.Relaxed)
+        while seen & ~CANCELLED != 0 {
+            let (now, done) = a.compare_exchange(seen, seen | CANCELLED, .Release, .Relaxed)
+            if done { break }
+            seen = now
+        }
+    }
+}
+
+/// A paste. There is no `Show`: what someone typed must never reach a log.
+pub linear struct UnicodeText {
+    priv text: Shared<str>
+    priv state: Shared<Atomic<u64>>
+}
+
+pub fn UnicodeText.share(t: UnicodeText) -> UnicodeText {
+    let _ = t.state.with { a => a.fetch_add(1, .Relaxed) }
+    UnicodeText { text: t.text.share(), state: t.state.share() }
+}
+
+pub fn UnicodeText.release(move t: UnicodeText) {
+    let UnicodeText { text, state } = move t
+    Shared.release(move text)
+    state.with { a =>
+        let left = a.fetch_sub(1, .AcqRel) - 1
+        while left == CANCELLED {
+            let (now, done) = a.compare_exchange(CANCELLED, 0, .Release, .Relaxed)
+            if done { break }
+            left = now
+        }
+    }
+    Shared.release_atomic(move state)
+}
+
+pub fn UnicodeText.with_text<R>(t: UnicodeText, body: str -> R from { body }) -> R { t.text.with(body) }
+
+pub fn UnicodeText.len(t: UnicodeText) -> u64 { t.text.with { s => s.len() } }
+
+pub fn UnicodeText.is_cancelled(t: UnicodeText) -> bool {
+    t.state.with { a => a.load(.Acquire) & CANCELLED != 0 }
+}
