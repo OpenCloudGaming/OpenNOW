@@ -6,14 +6,21 @@ pub fn main() -> u8 {
     provide { std.sys.Host, base.net.WithHost } {
         let args = std.os.args()
         if args.is_empty() {
-            std.sys.Stdio.eprintln("usage: parity BASE_URL")
+            std.sys.Stdio.eprintln("usage: parity BASE_URL | system")
             return 2
         }
-        match try run(args[0]) {
+        match (if args[0] == "system" { try run_system() } else { try run(args[0]) }) {
             .Ok(_) => 0
             .Err(e) => { std.sys.Stdio.eprintln("$e"); 1 }
         }
     }
+}
+
+/// What goes through the proxy that the machine's settings name.
+priv fn run_system() needs { base.net.Online, std.sys.Env, std.sys.Stdio } fails { base.http.Error } {
+    let c = base.http.Client.new(base.http.Options { timeout: .Some(std.time.seconds(5)) })?
+    defer base.http.Client.release(move c)
+    for url in ["http://proxied.test/a?b", "https://proxied.test/", "http://skipped.test/", "http://10.1.2.3/"] { show(c, url, base.http.Request.get(url)) }
 }
 
 priv fn options(move proxy: base.http.Proxy) -> base.http.Options {

@@ -18,6 +18,5 @@ Workspace {
         "streamer_ffi"
         "streamer"
         "awdl_helper"
-        "parity"
     ]
 }

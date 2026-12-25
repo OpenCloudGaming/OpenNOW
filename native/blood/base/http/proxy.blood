@@ -15,7 +15,7 @@ priv struct Hop { scheme: str, host: str, port: u16, login: Option<(str, str)> }
 
 priv struct Rules { http: Option<Hop>, https: Option<Hop>, bypass: Vec<str> }
 
-priv fn rules_for(proxy: Proxy) -> Rules needs { std.sys.Env } fails { Error } {
+priv fn rules_for(proxy: Proxy) -> Rules needs { std.sys.Env, base.net.SystemSettings } fails { Error } {
     match proxy {
         .Direct => Rules { http: .None, https: .None, bypass: [] }
         .All(url) => {
@@ -26,22 +26,25 @@ priv fn rules_for(proxy: Proxy) -> Rules needs { std.sys.Env } fails { Error } {
     }
 }
 
-priv fn system_rules() -> Rules needs { std.sys.Env } {
+priv fn system_rules() -> Rules needs { std.sys.Env, base.net.SystemSettings } {
     // A CGI script's HTTP_PROXY comes from the client's Proxy header.
     if std.sys.Env.var("REQUEST_METHOD").is_some() { return Rules { http: .None, https: .None, bypass: [] } }
     let all = parse_hop(first_var("ALL_PROXY", "all_proxy"))
-    let http = parse_hop(first_var("HTTP_PROXY", "http_proxy"))
-    let https = parse_hop(first_var("HTTPS_PROXY", "https_proxy"))
+    let machine = base.net.system_proxy()
+    let http = parse_hop(first_of(first_var("HTTP_PROXY", "http_proxy"), machine.http))
+    let https = parse_hop(first_of(first_var("HTTPS_PROXY", "https_proxy"), machine.https))
     Rules {
         http: if http.is_some() { http } else { all.clone() }
         https: if https.is_some() { https } else { all }
-        bypass: bypass_list(first_var("NO_PROXY", "no_proxy"))
+        bypass: bypass_list(first_of(first_var("NO_PROXY", "no_proxy"), machine.bypass))
     }
 }
 
 priv fn first_var(upper: str, lower: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(upper) ?? std.sys.Env.var(lower) ?? ""
 }
+
+priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
 
 priv fn parse_hop(text: str) -> Option<Hop> {
     if text.is_empty() { return .None }
@@ -186,8 +189,8 @@ priv fn socks_target(hop: Hop, host: str, port: u16, deadline: base.net.Deadline
     fail refused("IPV6 is not supported")
 }
 
-priv fn open_socks(mut s: base.net.Stream, hop: Hop, host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
-    let target = socks_target(hop, host, port, deadline, cancelled)?
+priv fn open_socks(mut s: base.net.Stream, hop: Hop, host: str, port: u16, lookup: base.net.Deadline, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    let target = socks_target(hop, host, port, lookup, cancelled)?
     if hop.scheme.starts_with("socks4") {
         open_socks4(mut s, target, port, deadline, cancelled)?
     } else {

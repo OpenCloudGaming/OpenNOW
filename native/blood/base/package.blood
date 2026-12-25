@@ -20,11 +20,14 @@ Package {
             "SSL_*"
             "TLS_*"
             "X509_*"
+            "RegGetValueW"
+            "SCDynamicStoreCopyProxies"
+            "CF*"
             "pthread_self"
             "pthread_detach"
         ]
         linux: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/lib"] }
-        macos: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/lib"] }
-        windows: Link { libs: ["libssl", "libcrypto"], ld_flags: ["-Lvendor/lib"] }
+        macos: Link { libs: ["ssl", "crypto"], frameworks: ["CoreFoundation", "SystemConfiguration"], ld_flags: ["-Lvendor/lib"] }
+        windows: Link { libs: ["libssl", "libcrypto", "advapi32", "crypt32", "user32", "ws2_32"], ld_flags: ["-Lvendor/lib"] }
     }
 }

@@ -220,7 +220,7 @@ test "NO_PROXY and proxy variables follow curl's rules as reqwest reads them" {
     for host in ["hyper.rs", "notfoo.bar", "notbar.baz", "10.43.1.1", "10.124.7.7", "[ffff:db8:a0b:12f0::1]"] { assert !bypasses(list, host) }
     assert bypasses(["*"], "any.where") && !bypasses([], "any.where")
     let env = std.sys.EnvMap.from([("HTTPS_PROXY", "socks5h://us%40er:p%3Aw@proxy.example"), ("all_proxy", "10.0.0.1:3128"), ("no_proxy", "x.test")])?
-    provide { std.sys.Env = std.sys.Env.Fixed(move env) } {
+    provide { base.net.SystemSettings, std.sys.Env = std.sys.Env.Fixed(move env) } {
         let rules = system_rules()
         assert rules.https == .Some(Hop { scheme: "socks5h", host: "proxy.example", port: 1080, login: .Some(("us@er", "p:w")) })
         assert rules.http == .Some(Hop { scheme: "http", host: "10.0.0.1", port: 3128, login: .None })
@@ -348,6 +348,25 @@ test "a response names its connection, which only a reused one repeats" {
             assert one.is_some() && three.is_some() && one == two && two != three
             let .Some((peer, _)) = four else { assert false; return }
             assert peer == std.sys.SocketAddr.localhost(s.port)
+        }
+    }
+}
+
+priv layer SlowDns: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } { std.time.sleep(std.time.millis(1000)); ["127.0.0.1"] }
+}
+
+test "the lookup limit ends a slow lookup before the connect timeout" {
+    provide { base.net.Live, std.sys.Env.Empty } {
+        provide { SlowDns } {
+            for proxy in [Proxy.Direct, Proxy.All("http://slow.test:1")] {
+                let c = Client.new(Options { proxy: proxy.clone(), connect_timeout: .Some(std.time.seconds(5)), lookup_timeout: .Some(std.time.millis(50)) })?
+                let start = std.sys.Clock.now()
+                let result = try c.send(Request.get("http://slow.test/"))
+                Client.release(move c)
+                match move result { .Ok(r) => { Response.release(move r); assert false }, .Err(e) => assert e.cause == .TimedOut }
+                assert std.sys.Clock.now() - start < 900_000_000
+            }
         }
     }
 }

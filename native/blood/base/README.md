@@ -44,6 +44,7 @@ let body = base.http.Response.bytes(move response)?
 | Rust | Blood |
 |---|---|
 | `Client::builder()` and its setters | `Client.new(Options { .. })`, with reqwest's defaults |
+| a resolver with its own limit | `lookup_timeout`, within `connect_timeout` |
 | `client.clone()` | `c.share()`; release every handle |
 | `.no_proxy()`, `.proxy(Proxy::all(url))` | `proxy: .Direct`, `proxy: .All(url)` |
 | `redirect::Policy::none()`, `limited(n)` | `redirects: 0`, `redirects: n` |
@@ -59,10 +60,6 @@ let body = base.http.Response.bytes(move response)?
 
 An HTTP error status is a response, not a failure. A timeout covers getting the headers and then, anew,
 each read of the body, as reqwest's blocking client does.
-
-Known differences from Rust:
-
-- The proxies set in Windows and macOS system settings are not read yet. Only the environment is.
 
 `python3 base/parity/compare.py` compares the requests and results of both clients; see the file.
 

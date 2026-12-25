@@ -4,6 +4,8 @@ namespace base.http
 pub struct Options {
     /// For DNS, TCP, the proxy and TLS together.
     pub connect_timeout: Option<std.time.Duration> = .None
+    /// A shorter limit for the DNS lookup within the connect timeout.
+    pub lookup_timeout: Option<std.time.Duration> = .None
     /// From sending the request until the response's headers, redirects included, and then again for
     /// reading its body.
     pub timeout: Option<std.time.Duration> = .Some(std.time.seconds(30))
@@ -21,6 +23,7 @@ pub struct Options {
 /// another handle to the same connections, as cloning a reqwest client does. Release every handle.
 pub struct Client {
     priv connect_timeout: Option<std.time.Duration>
+    priv lookup_timeout: Option<std.time.Duration>
     priv timeout: Option<std.time.Duration>
     priv redirects: u64
     priv headers: Vec<Header>
@@ -35,12 +38,13 @@ priv linear struct Idle { key: str, since: u64, stream: base.net.Stream }
 /// Where a response's connection goes once its body was read.
 priv linear struct Home { key: str, pool: Shared<std.sync.Mutex<Pool>> }
 
-pub fn Client.new(options: Options) -> Client needs { base.tls.Native, base.crypto.Native, std.sys.TlsRoots, std.sys.Env } fails { Error } {
+pub fn Client.new(options: Options) -> Client needs { base.tls.Native, base.crypto.Native, std.sys.TlsRoots, std.sys.Env, base.net.SystemSettings } fails { Error } {
     let rules = rules_for(options.proxy)?
     for h in options.headers { if header_problem(h) is .Some(why) { fail Error { stage: .Builder, cause: .Invalid(why) } } }
     let tls = base.tls.Config.client(options.roots) catch { base.tls.Error { reason } => fail Error { stage: .Builder, cause: .Tls(reason.clone()) } }
     Client {
         connect_timeout: options.connect_timeout
+        lookup_timeout: options.lookup_timeout
         timeout: options.timeout
         redirects: options.redirects
         headers: options.headers.clone()
@@ -53,6 +57,7 @@ pub fn Client.new(options: Options) -> Client needs { base.tls.Native, base.cryp
 pub fn Client.share(c: Client) -> Client {
     Client {
         connect_timeout: c.connect_timeout
+        lookup_timeout: c.lookup_timeout
         timeout: c.timeout
         redirects: c.redirects
         headers: c.headers.clone()
@@ -296,7 +301,7 @@ priv fn converse(mut s: base.net.Stream, out: [u8], mut buffer: std.bytes.Bytes,
 
 priv fn dial(c: Client, url: std.url.Url, hop: Option<Hop>, deadline: base.net.Deadline, cancelled: () -> bool) -> base.net.Stream needs { base.net.Online } fails { Error } {
     let (host, port) = match hop { .Some(h) => (h.host.clone(), h.port), .None => (url.host.clone(), port_of(url)) }
-    let stream = match try connect(host, port, deadline, cancelled) {
+    let stream = match try connect(c, host, port, deadline, cancelled) {
         .Ok(s) => s
         .Err(e) => fail Error { stage: .Request, cause: cause_of(e) }
     }
@@ -306,8 +311,12 @@ priv fn dial(c: Client, url: std.url.Url, hop: Option<Hop>, deadline: base.net.D
     }
 }
 
-priv fn connect(host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) -> base.net.Stream needs { base.net.Online } fails { base.net.Error } {
-    base.net.Stream.connect(base.net.resolve(host, port, deadline, cancelled)?, deadline, cancelled)?
+priv fn connect(c: Client, host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) -> base.net.Stream needs { base.net.Online } fails { base.net.Error } {
+    base.net.Stream.connect(base.net.resolve(host, port, lookup_deadline(c, deadline), cancelled)?, deadline, cancelled)?
+}
+
+priv fn lookup_deadline(c: Client, deadline: base.net.Deadline) -> base.net.Deadline needs { std.sys.Clock } {
+    base.net.Deadline.after_opt(c.lookup_timeout).earlier(deadline)
 }
 
 /// Everything between the TCP connection and the request: the proxy, then TLS to the server.
@@ -315,7 +324,7 @@ priv fn set_up(c: Client, mut s: base.net.Stream, url: std.url.Url, hop: Option<
     let secure = url.scheme == "https"
     if hop is .Some(h) {
         if h.scheme.starts_with("socks") {
-            open_socks(mut s, h, url.host, port_of(url), deadline, cancelled)?
+            open_socks(mut s, h, url.host, port_of(url), lookup_deadline(c, deadline), deadline, cancelled)?
         } else {
             if h.scheme == "https" { start_tls(c, mut s, h.host, [], deadline, cancelled)? }
             if secure { open_tunnel(mut s, h, url.host, port_of(url), find_header(c.headers, "user-agent"), deadline, cancelled)? }

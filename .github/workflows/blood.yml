@@ -67,3 +67,6 @@ jobs:
           cargo build --release --manifest-path base/parity/Cargo.toml
           blood build base.parity.main -o "$RUNNER_TEMP/blood-http.exe"
           "$(command -v python3 || command -v python)" base/parity/compare.py "$RUNNER_TEMP/reqprobe/release/reqprobe" "$RUNNER_TEMP/blood-http.exe"
+          if [ "$RUNNER_OS" != Linux ]; then
+            "$(command -v python3 || command -v python)" base/parity/compare.py "$RUNNER_TEMP/reqprobe/release/reqprobe" "$RUNNER_TEMP/blood-http.exe" --system
+          fi

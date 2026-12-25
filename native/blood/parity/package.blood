@@ -1,4 +1,0 @@
-/// Runs a Rust and a Blood program on the same inputs and compares their output.
-Package {
-    name: "parity"
-}

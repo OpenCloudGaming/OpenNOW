@@ -12,6 +12,7 @@ pub bundle Online = {
     std.sys.TlsRoots,
     std.sys.Threads,
     Detach,
+    SystemSettings,
 }
 
 /// The layers behind [[Online]], for a program's root or a test: `provide { base.net.Live } { .. }`.
@@ -25,6 +26,7 @@ pub bundle Live = {
     std.sys.TlsRoots.Live,
     std.sys.Threads.Live,
     Detach,
+    SystemSettings,
 }
 
 /// What a program needs next to the standard host services: `provide { std.sys.Host, base.net.WithHost } { .. }`.
@@ -33,6 +35,7 @@ pub bundle WithHost = {
     base.tls.Native,
     std.sys.Threads.Live,
     Detach,
+    SystemSettings,
 }
 
 @derive(Eq, Show)

@@ -41,7 +41,9 @@ Always build what ships with `BLOOD_CPU=generic`: Blood's default needs AVX2, an
 | `platform`, `platform_linux`, `platform_windows`, `platform_macos` | the streamer platform crates |
 | `engine`, `streamer_ffi`, `streamer` | `opennow-streamer-core`, `-ffi` and the standalone program |
 | `awdl_helper` | `opennow-awdl-helper` |
-| `parity` | compares a Rust and a Blood program on the same inputs |
+
+`parity/core.py RUST BLOOD` compares two whole `opennow-core` programs through the JSON protocol, with no
+network. Each package compares its own code in its `parity` folder.
 
 A package's namespace is its folder name. Its `package.blood` belongs to that package's owner: add
 the `deps`, `ffi`, `entry` and `batches` it needs there. The three core packages may depend on each
