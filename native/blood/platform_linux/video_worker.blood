@@ -239,13 +239,20 @@ priv fn VideoWorker.fall_back(mut w: VideoWorker, error: Error, frame: Option<Sh
             let (backend, decoder) = move opened
             w.link.emit(.DecoderChanged { from: w.backend, to: backend, reason: error.message() })
             w.backend = backend
-            w.set_decoder(.Some(move decoder))
+            // The old decoder is slow to free, so the picture goes first.
+            let previous = std.mem.replace(mut w.decoder, .Some(move decoder))
+            let begun = try w.begin_fallback(frame)
+            if move previous is .Some(old) { old.release() }
+            begun?
         },
         .Err(_) => {
             w.finish_close()
             fail w.fatal(error)
         },
     }
+}
+
+priv fn VideoWorker.begin_fallback(mut w: VideoWorker, frame: Option<Shared<EncodedVideoFrame>>) needs { Host } fails { Stop } {
     w.link.timings.clear()
     if frame is .Some(unit) {
         let (keyframe, timestamp_us) = unit.with({ f => (f.keyframe, f.timestamp_us) })
@@ -280,7 +287,7 @@ priv fn VideoWorker.reopen(mut w: VideoWorker, format: StreamFormat, reason: str
 }
 
 priv fn VideoWorker.set_decoder(mut w: VideoWorker, move next: Option<VideoDecoder>) needs { Host } {
-    if std.mem.replace(mut w.decoder, move next) is .Some(previous) { previous.release() }
+    if std.mem.replace(mut w.decoder, move next) is .Some(previous) { previous.guarded_release(w.fault()) }
 }
 
 priv fn VideoWorker.fault(w: VideoWorker) -> Option<DecoderPoint> { DecoderFault.for_backend(w.config.fault, w.backend) }
@@ -332,8 +339,11 @@ priv fn VideoWorker.close_decoder(mut w: VideoWorker) needs { Host } fails { Sto
     }
 }
 
-/// `close_decoder` for a worker that is ending anyway.
-priv fn VideoWorker.finish_close(mut w: VideoWorker) needs { Host } { let _ = try w.close_decoder() }
+/// Tells the MediaCodec peer that the worker is ending. The others have nobody to tell, and freeing a hardware
+/// decoder takes up to 100 ms, so that waits until the session has reported why it ends.
+priv fn VideoWorker.finish_close(mut w: VideoWorker) needs { Host } {
+    if w.backend == .MediaCodec { let _ = try w.close_decoder() }
+}
 
 /// Reports the error that ends the session.
 priv fn VideoWorker.fatal(w: VideoWorker, error: Error) -> Stop {

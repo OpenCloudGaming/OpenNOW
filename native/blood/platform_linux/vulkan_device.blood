@@ -286,6 +286,7 @@ priv fn initialize(library: av.Library, entry: vk.Entry, device: u64) -> DeviceC
     ], ", ")
     sys.log("embedded Vulkan Qt queue=$family:$reserved, native copy queue=$copy_family:0, native families=[$shown]")
     let queue = logical.get_device_queue(family, reserved)
+    if queue == 0 || logical.get_device_queue(copy_family, 0) == 0 { fail unavailable("FFmpeg made the shared device's queues in a way Qt cannot fetch") }
 
     let extension_count = std.num.max(sys.load_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_ENABLED_DEV_EXTENSIONS), 0).to_u64()
     let extensions = [sys.c_string(a) for a in sys.load_u64_all(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ENABLED_DEV_EXTENSIONS), extension_count)]

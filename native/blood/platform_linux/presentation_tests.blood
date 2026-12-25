@@ -186,11 +186,17 @@ priv fn near(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
 priv fn shown_wrong(mut p: VulkanPresenter, window: TestWindow, format: StreamFormat, padding: u64) -> str needs { Host, Xlib } {
     let frame = quarters_frame(format, padding)
     defer frame.release()
-    match try p.present(frame) {
-        .Ok(shown) => { if !shown { return "no swapchain image" } },
-        .Err(e) => return e.message(),
+    // A window manager can change the surface at any time, and the presenter leaves the answer to its owner.
+    for _ in 0..20 {
+        match try p.present(frame) {
+            .Ok(shown) => return if shown { eventually_wrong(window, format) } else { "no swapchain image" },
+            .Err(e) => {
+                if !e.message().contains("surface changed") { return e.message() }
+                if (try p.reconfigure(window.width, window.height)) is .Err(refused) { return refused.message() }
+            },
+        }
     }
-    eventually_wrong(window, format)
+    "the surface kept changing"
 }
 
 /// `wrong_pixel` once the X server has had time to show a presented picture.

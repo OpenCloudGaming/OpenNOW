@@ -93,6 +93,8 @@ priv fn copy_objects(owner: SharedVulkanDevice) -> CopyObjects needs { Host } fa
     let (queue_family, queue_index) = owner.copy_queue()
     let families = instance.queue_families(info.physical_device)
     if queue_family.to_u64() >= families.len() { fail Error.unavailable(.Vulkan, "snapshot copy queue family is invalid") }
+    let queue = device.get_device_queue(queue_family, queue_index)
+    if queue == 0 { fail Error.unavailable(.Vulkan, "snapshot copy queue does not exist") }
     let command_pool = match try device.create_command_pool(vk.CommandPoolCreateInfo {
         flags: vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue_family_index: queue_family
     }) { .Ok(pool) => pool, .Err(e) => fail vulkan_failure("create snapshot command pool", e.code) }
@@ -111,7 +113,7 @@ priv fn copy_objects(owner: SharedVulkanDevice) -> CopyObjects needs { Host } fa
         },
     }
     CopyObjects {
-        instance, device, queue: device.get_device_queue(queue_family, queue_index), queue_family, queue_index
+        instance, device, queue, queue_family, queue_index
         granularity: families[queue_family.to_u64()].min_image_transfer_granularity, command_pool, command, fence
     }
 }

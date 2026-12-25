@@ -92,7 +92,8 @@ fn event(event: BackendEvent) {
 fn settle(session: &LinuxSession, pictures: &mut Vec<DecodedVideoFrame>) {
     let mut seen = session.decode_timings().submissions_total;
     let mut quiet = Instant::now();
-    while quiet.elapsed() < Duration::from_millis(12) {
+    let enough = std::env::var("SETTLE_MS").map_or(12, |text| text.parse().unwrap());
+    while quiet.elapsed() < Duration::from_millis(enough) {
         if let Some(frame) = session.recv_frame_timeout(Duration::from_millis(2)) {
             pictures.push(frame);
             quiet = Instant::now();

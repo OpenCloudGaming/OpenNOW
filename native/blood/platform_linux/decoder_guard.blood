@@ -241,4 +241,8 @@ fn VideoDecoder.guarded_close(move d: VideoDecoder, fault: Option<DecoderPoint>)
 }
 
 /// Closes a decoder nobody waits for.
-fn VideoDecoder.release(move d: VideoDecoder) needs { Host } { let _ = try d.guarded_close(.None) }
+fn VideoDecoder.guarded_release(move d: VideoDecoder, fault: Option<DecoderPoint>) needs { Host } {
+    if (try d.guarded_close(fault)) is .Err(e) { sys.log("Linux decoder did not close: ${e.message()}") }
+}
+
+fn VideoDecoder.release(move d: VideoDecoder) needs { Host } { d.guarded_release(.None) }

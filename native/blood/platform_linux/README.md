@@ -79,6 +79,8 @@ keeps its Rust name, arguments and error cases.
 - The software decoder's thread count follows CPU affinity and cgroup v2 quotas. Rust also read cgroup v1.
 - `probe_vaapi` is Rust's `VaApiDecoder::probe`. libva is opened when it is needed, so a machine without it reports
   VA-API as unavailable, where the Rust program did not start.
+- A picture's VA-API buffers are destroyed as soon as it is submitted. Rust keeps them a little longer, and Intel's
+  driver then fails streams with several slices per picture.
 - When a driver refuses a surface, the H.264 decoder reports a VA-API error. Rust panicked and the session
   reported that. The first context is also made once instead of twice.
 - `h264` turns input that made cros-codecs panic into decode errors.
@@ -103,8 +105,10 @@ when it is linked in):
 - `libavcodec.so.63`
 - `libswscale.so.10`
 
-Build them from the sources and patches of `native/opennow-streamer/vendor/ffmpeg-sys-next`: FFmpeg 9.0.3 with
-`patches/common`, and on aarch64 also `patches/v4l2-request`. Its `build.rs` makes static libraries, so change
+`native/blood/ffmpeg.sh` builds them, on the kind of processor they are for. It uses the sources and patches of `native/opennow-streamer/vendor/ffmpeg-sys-next`: FFmpeg 9.0.3 with
+`patches/common`, and on aarch64 also `patches/v4l2-request`. `native/blood/ffmpeg-patches` adds one: without it,
+drivers with `VK_KHR_internally_synchronized_queues` (Mesa 26.2) give no queue to `vkGetDeviceQueue`, and the shared
+device reports `Unavailable`. The Rust build lacks that patch and so loses Vulkan Video there. Its `build.rs` makes static libraries, so change
 these parts of its `configure` call and keep the rest:
 
 - `--enable-shared --disable-static` in place of `--enable-static --disable-shared`.

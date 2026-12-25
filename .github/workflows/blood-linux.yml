@@ -6,6 +6,7 @@ on:
     paths:
       - "native/blood/platform_linux/**"
       - "native/blood/ffmpeg.sh"
+      - "native/blood/ffmpeg-patches/**"
       - ".github/workflows/blood-linux.yml"
   workflow_dispatch:
 
@@ -52,7 +53,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: native/blood/out/ffmpeg
-          key: blood-ffmpeg-${{ matrix.arch }}-${{ hashFiles('native/blood/ffmpeg.sh', 'native/opennow-streamer/vendor/ffmpeg-sys-next/build.rs', 'native/opennow-streamer/vendor/ffmpeg-sys-next/patches/**') }}
+          key: blood-ffmpeg-${{ matrix.arch }}-${{ hashFiles('native/blood/ffmpeg.sh', 'native/blood/ffmpeg-patches/**', 'native/opennow-streamer/vendor/ffmpeg-sys-next/build.rs', 'native/opennow-streamer/vendor/ffmpeg-sys-next/patches/**') }}
       - name: Build the FFmpeg libraries packages ship
         run: |
           ./ffmpeg.sh ../opennow-streamer/vendor/ffmpeg-sys-next out/ffmpeg

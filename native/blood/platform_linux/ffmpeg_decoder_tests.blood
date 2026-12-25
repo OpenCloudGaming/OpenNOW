@@ -550,7 +550,9 @@ test "swscale converts what cannot be repacked, at the picture's own size" {
             let output = d.convert(frame.raw)?
             assert output.format.width == width.to_u32() && output.planes[0].stride == width.to_u64() && output.planes[1].rows == 2
             assert output.planes[0].data.view_of().all { b => b == 100 }
-            assert output.planes[1].data[0] == 90 && output.planes[1].data[1] == 160
+            // FFmpeg's ARM code rounds chroma down by one here, called from C too.
+            let (blue, red) = (output.planes[1].data[0], output.planes[1].data[1])
+            assert (blue == 90 && red == 160) || (blue == 89 && red == 159)
             output.release()
         }
     } }

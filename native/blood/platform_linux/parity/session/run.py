@@ -134,6 +134,8 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--damaged", type=int, default=100)
     options = parser.parse_args()
+    # The first picture of a hardware decoder can take 50 ms.
+    os.environ.setdefault("SETTLE_MS", "12" if options.decoder == "software" else "120")
     out.mkdir(exist_ok=True)
     subprocess.run(["cargo", "build", "--release", "-q"], cwd=here, check=True)
     subprocess.run(["blood", "build", "platform_linux.parity.main", "-o", str(out / "parity")], cwd=here.parents[2], check=True)

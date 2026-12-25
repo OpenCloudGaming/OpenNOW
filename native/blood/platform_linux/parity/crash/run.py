@@ -147,8 +147,11 @@ def main():
     if "decoder panicked while resetting" not in log:
         failures += 1
         print(f"FAILED: the reset was not logged\n{log[-1000:]}")
-    lines, _ = play(script, "V4l2", "Close")
-    check("a crash while closing fails the stop", lines, pictures=everything, stop=lambda stop: len(stop) == 1 and "decoder panicked while closing" in stop[0])
+    lines, log = play(script, "V4l2", "Close")
+    check("a crash while closing disturbs nothing", lines, pictures=everything, errors=[], stop=done)
+    if "decoder panicked while closing" not in log:
+        failures += 1
+        print(f"FAILED: the close was not logged\n{log[-1000:]}")
     lines, _ = play(start(V4L2_ONLY) + b"".join(frames), "V4l2", "Decode", time_of(14))
     check("without another decoder the session fails and says why", lines, pictures=everything[:14], errors=lambda errors: len(errors) == 1 and "decoder panicked: " in errors[0], stop=["stop Failed done"])
     lines, _ = play(start(V4L2_ONLY) + b"".join(frames), "V4l2", "Open")

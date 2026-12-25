@@ -398,7 +398,7 @@ test "mediacodec retry outputs are bounded by the existing ledger plus the new i
 
 test "mediacodec full listener backlog fails without blocking or spinning" {
     provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
-        let directory = std.r#test.TempDir.with_prefix("opennow-mc-full")?
+        let directory = std.r#test.TempDir.new_in("/tmp", "opennow-mc")?
         defer std.r#test.TempDir.close_quiet(move directory)
         let path = directory.join("bridge")?
         let listener = mediacodec.listen_at(path, 0)

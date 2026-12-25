@@ -83,7 +83,9 @@ priv fn event(e: platform_linux.BackendEvent) needs { std.sys.Stdio } {
 priv fn settle(session: platform_linux.LinuxSession, mut pictures: Vec<platform_linux.DecodedVideoFrame>) needs { platform_linux.Host } {
     let seen = session.decode_timings().submissions_total
     let quiet = std.sys.Clock.now()
-    while std.sys.Clock.now() - quiet < 12_000_000 {
+    let enough = (try std.text.parse_u64(platform_linux.sys.env(c"SETTLE_MS") ?? "12")).ok() ?? 12
+    enough *= 1_000_000
+    while std.sys.Clock.now() - quiet < enough {
         if session.recv_frame_timeout(std.time.millis(2)) is .Some(frame) {
             pictures.push_linear(move frame)
             quiet = std.sys.Clock.now()

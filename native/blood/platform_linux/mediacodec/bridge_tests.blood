@@ -137,7 +137,8 @@ priv fn finish_serving(move thread: std.sys.Thread<Vec<Vec<Request>>>) { let _ =
 /// Runs `client` with the path of a bridge that accepts one connection per script, and returns the
 /// requests each connection sent. A connection without a script fails the test.
 fn with_bridge<E>(move connections: Vec<Vec<Reply>>, client: str -> () fails E) -> Vec<Vec<Request>> needs { platform_linux.Host, Listener, std.r#test.Asserts, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
-    let directory = std.r#test.TempDir.with_prefix("opennow-mc")?
+    // A socket path holds 107 bytes, and the folder Blood gives a test can be longer than that.
+    let directory = std.r#test.TempDir.new_in("/tmp", "opennow-mc")?
     defer std.r#test.TempDir.close_quiet(move directory)
     let path = directory.join("bridge")?
     let listener = listen_at(path, 8)

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the shared FFmpeg libraries that the Linux streamer loads, from the release and patches Rust links.
+# Builds the shared FFmpeg libraries that the Linux streamer loads, from the release and patches Rust links
+# and the patches in ffmpeg-patches.
 # usage: ffmpeg.sh SYS_CRATE OUTPUT_DIR
 #   SYS_CRATE is native/opennow-streamer/vendor/ffmpeg-sys-next. OPENNOW_FFMPEG_ARCHIVE names an offline
 #   source archive, as it does for the Rust build.
@@ -8,7 +9,8 @@ set -euo pipefail
 crate=$(cd "$1" && pwd)
 out=$(mkdir -p "$2" && cd "$2" && pwd)
 release=$(sed -n 's/^const FFMPEG_RELEASE: &str = "\(.*\)";$/\1/p' "$crate/build.rs")
-patches=("$crate"/patches/common/*.patch)
+here=$(cd "$(dirname "$0")" && pwd)
+patches=("$crate"/patches/common/*.patch "$here"/ffmpeg-patches/*.patch)
 options=()
 if [ "$(uname -m)" = aarch64 ]; then
     patches+=("$crate"/patches/v4l2-request/*.patch)

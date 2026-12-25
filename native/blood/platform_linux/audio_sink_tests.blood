@@ -35,6 +35,12 @@ priv fn alsa_recover(_pcm: u64, code: i32, _silent: i32) -> i32 { if code == -32
 
 /// alsa-lib keeps its hints as `NAME..|DESC..|IOID..` text, so a description can add the direction.
 priv const TEST_ALSA_CONFIG: str = """
+ctl.hw {
+    @args [ CARD ]
+    @args.CARD { type string }
+    type hw
+    card $$CARD
+}
 pcm.opennow_test_output {
     type null
     hint {
