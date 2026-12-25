@@ -65,6 +65,8 @@ pub shareable extern service C {
     fn read(fd: i32, buffer: u64, bytes: u64) -> i64 = "read";
     fn write(fd: i32, @ptr buffer: [u8], bytes: u64) -> i64 = "write";
     fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlopen_path(name: u64, flags: i32) -> u64 = "dlopen";
+    fn dladdr(address: u64, info: u64) -> i32 = "dladdr";
     fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
     fn dlclose(library: u64) -> i32 = "dlclose";
     fn dlerror() -> u64 = "dlerror";

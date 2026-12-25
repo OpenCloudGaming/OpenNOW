@@ -47,9 +47,9 @@ test "aliased source signals use one original maximum" {
     provide { std.Unsafe } { provide { Host } {
         let s = sys.Scratch.new()
         defer s.release()
-        let picture = s.reserve(ffmpeg.SIZEOF_AVVKFRAME)
-        let semaphores = picture + ffmpeg.AVVKFRAME_SEM
-        let values = picture + ffmpeg.AVVKFRAME_SEM_VALUE
+        let picture = s.reserve(av.SIZEOF_AVVKFRAME)
+        let semaphores = picture + av.AVVKFRAME_SEM
+        let values = picture + av.AVVKFRAME_SEM_VALUE
         sys.store_u64(semaphores, 9)
         sys.store_u64(semaphores + 8, 9)
         update_source_signals(picture, [(9, 6)])
@@ -88,7 +88,7 @@ test "retirement frees nothing until the copy finishes or the device is lost" {
             let device = s.put_u64s([0, 0, 0])
             sys.store_i32(device + 8, last)
             let destroy = RetireTestSymbols.destroy().raw()
-            let job = ffmpeg.CopyRetirement {
+            let job = av.CopyRetirement {
                 device, wait: RetireTestSymbols.wait().raw(), fence: 1, command_pool: 2, destroy_fence: destroy, destroy_command_pool: destroy
                 destroy_semaphore: destroy, destroy_image: destroy, free_memory: destroy
             }
@@ -106,55 +106,110 @@ test "retirement frees nothing until the copy finishes or the device is lost" {
     } }
 }
 
+/// Both planes of a snapshot, tightly packed, read through a buffer on queue 0 of `family`. Its images do
+/// not allow this use, so only a software device, which does not care, may be asked.
+priv fn snapshot_bytes(v: VulkanVideoFrame, family: u32, sample_bytes: u32) -> Vec<u8> needs { Host } fails { vk.Failure, Error } {
+    let .Ok(entry) = vk.Entry.load() else { return [] }
+    let instance = entry.instance(v.instance)
+    let device = instance.device(v.device)
+    let gpu = RenderGpu { instance: entry.instance(v.instance), physical: v.physical_device, device: instance.device(v.device) }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let luma = (v.images[0].width * v.images[0].height * sample_bytes).to_u64()
+    let size = luma + (v.images[1].width * v.images[1].height * sample_bytes * 2).to_u64()
+    let buffer = device.create_buffer(vk.BufferCreateInfo { size, usage: vk.BUFFER_USAGE_TRANSFER_DST_BIT })?
+    let wanted = device.get_buffer_memory_requirements(buffer)
+    let kind = gpu.memory_type(wanted.memory_type_bits, vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT)?
+    let memory = device.allocate_memory(vk.MemoryAllocateInfo { allocation_size: wanted.size, memory_type_index: kind })?
+    device.bind_buffer_memory(buffer, memory, 0)?
+    let pool = device.create_command_pool(vk.CommandPoolCreateInfo { queue_family_index: family })?
+    let command = device.allocate_command_buffer(pool)?
+    device.begin_command_buffer(command, vk.CommandBufferBeginInfo {})?
+    let offset: u64 = 0
+    for image in v.images {
+        gpu.image_barriers(command, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, [vk.ImageMemoryBarrier {
+            old_layout: image.layout, new_layout: vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image: image.image
+            dst_access_mask: vk.ACCESS_TRANSFER_READ_BIT, src_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+            dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED, subresource_range: GPU_COLOR_RANGE
+        }])
+        device.cmd_copy_image_to_buffer(command, image.image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, [vk.BufferImageCopy {
+            buffer_offset: offset, image_subresource: GPU_COLOR_LAYER, image_extent: vk.Extent3D { width: image.width, height: image.height, depth: 1 }
+        }])
+        offset = luma
+    }
+    device.end_command_buffer(command)?
+    let queue = device.get_device_queue(family, 0)
+    device.queue_submit(queue, [vk.SubmitInfo { command_buffer_count: 1, p_command_buffers: s.put_u64s([command]) }], 0)?
+    device.queue_wait_idle(queue)?
+    let bytes = sys.load_bytes(device.map_memory(memory, 0, size, 0)?, size)
+    device.destroy_command_pool(pool)
+    device.destroy_buffer(buffer)
+    device.free_memory(memory)
+    bytes
+}
+
 /// Runs on any Vulkan device FFmpeg accepts, Mesa's software one included.
 test "a Vulkan frame is copied to images of its own, which the pool reuses and limits" {
     provide { std.Unsafe } { provide { Host } {
-        let .Some(l) = ff_library() else { return }
+        if ff_library() is .None { return }
+        let l = av.Library.load()?
         let s = sys.Scratch.new()
         defer s.release()
         let slot = s.put_u64s([0])
-        let code = ffmpeg.Calls.device_create(l.hwdevice_create, slot, ffmpeg.AV_HWDEVICE_TYPE_VULKAN, 0, 0, 0)
-        if code < 0 { return }
+        let code = av.Calls.device_create(l.hwdevice_create, slot, av.AV_HWDEVICE_TYPE_VULKAN, 0, 0, 0)
+        if code < 0 {
+            sys.log("SKIPPED a Vulkan snapshot test: ${l.error_text(code)}")
+            return
+        }
         let device = sys.load_u64(slot)
         let vulkan = vulkan_context(device)
-        let families = ffmpeg.QueueFamily.load_all(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_QF, sys.load_i32(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_NB_QF).to_u64())
+        let families = av.QueueFamily.load_all(vulkan + av.AVVULKANDEVICECONTEXT_QF, sys.load_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_QF).to_u64())
+        let .Ok(entry) = vk.Entry.load() else { assert false; return }
+        let properties = entry.instance(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_INST)).get_physical_device_properties(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_PHYS_DEV))
+        let software = properties.device_type == vk.PHYSICAL_DEVICE_TYPE_CPU
+        if !software { sys.log("SKIPPED reading snapshots back: not a software Vulkan device") }
         let owner = SharedVulkanDevice { cell: Shared.new(DeviceCell {
             library: l, device, profiles: [.None; 12]
             info: VulkanDeviceInfo {
-                instance: sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_INST), physical_device: sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_PHYS_DEV)
-                device: sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_ACT_DEV), graphics_queue: 0, graphics_queue_family_index: families[0].idx.to_u32(), graphics_queue_index: 0, api_version: 0
+                instance: sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_INST), physical_device: sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_PHYS_DEV)
+                device: sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ACT_DEV), graphics_queue: 0, graphics_queue_family_index: families[0].idx.to_u32(), graphics_queue_index: 0, api_version: 0
             }
             failed: std.sync.Atomic.new(false), retiring: std.sync.Atomic.new(false), copy_queue: (families[0].idx.to_u32(), 0)
         }) }
         defer owner.release()
-        for pixel in [ffmpeg.AV_PIX_FMT_NV12, ffmpeg.AV_PIX_FMT_P010LE] {
-            let pool = ffmpeg.Calls.retain(ff_symbol(c"av_hwframe_ctx_alloc"), device)
-            let c = sys.load_u64(pool + ffmpeg.AVBUFFERREF_DATA)
-            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_SW_FORMAT - 4, ffmpeg.AV_PIX_FMT_VULKAN)
-            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_SW_FORMAT, pixel)
-            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_WIDTH, 64)
-            sys.store_i32(c + ffmpeg.AVHWFRAMESCONTEXT_HEIGHT, 48)
-            let ready = ffmpeg.Calls.on(ff_symbol(c"av_hwframe_ctx_init"), pool)
+        for pixel in [av.AV_PIX_FMT_NV12, av.AV_PIX_FMT_P010LE] {
+            let pool = av.Calls.retain(ff_symbol(c"av_hwframe_ctx_alloc"), device)
+            let c = sys.load_u64(pool + av.AVBUFFERREF_DATA)
+            sys.store_i32(c + av.AVHWFRAMESCONTEXT_SW_FORMAT - 4, av.AV_PIX_FMT_VULKAN)
+            sys.store_i32(c + av.AVHWFRAMESCONTEXT_SW_FORMAT, pixel)
+            sys.store_i32(c + av.AVHWFRAMESCONTEXT_WIDTH, 64)
+            sys.store_i32(c + av.AVHWFRAMESCONTEXT_HEIGHT, 48)
+            let ready = av.Calls.on(ff_symbol(c"av_hwframe_ctx_init"), pool)
             assert ready == 0
             let frame = l.new_frame()
             defer frame.release()
-            assert ffmpeg.Calls.move_frame(ff_symbol(c"av_hwframe_get_buffer"), pool, frame.raw, 0) == 0
+            assert av.Calls.move_frame(ff_symbol(c"av_hwframe_get_buffer"), pool, frame.raw, 0) == 0
             let source = ff_frame(l, pixel, 64, 48)
             defer source.release()
             for (index, rows) in [(0u64, 48u64), (1, 24)] {
                 let bytes: Vec<u8> = [(i % 251).to_u8() for i in 0..plane_stride(source.raw, index) * rows]
                 let _ = sys.C.copy_in(plane_address(source.raw, index), bytes, bytes.len())
             }
-            assert ffmpeg.Calls.move_frame(l.hwframe_transfer, frame.raw, source.raw, 0) == 0
-            sys.store_u64(frame.raw + ffmpeg.AVFRAME_PTS, 77)
+            assert av.Calls.move_frame(l.hwframe_transfer, frame.raw, source.raw, 0) == 0
+            sys.store_u64(frame.raw + av.AVFRAME_PTS, 77)
             let format = StreamFormat.video_default(64, 48)?
-            if pixel == ffmpeg.AV_PIX_FMT_NV12 {
+            if pixel == av.AV_PIX_FMT_NV12 {
                 let direct = map_vulkan_frame_direct(l, frame.raw, 5, format)?
                 let back = try direct.download_nv12()
                 direct.release()
                 let planes = back?
                 let original = direct_cpu_nv12_planes(source.raw)? ?? []
                 assert planes[0].data == original[0].data && planes[1].data == original[1].data
+            }
+            let sample: u64 = if pixel == av.AV_PIX_FMT_NV12 { 1 } else { 2 }
+            let wanted: Vec<u8> = []
+            for (index, rows) in [(0u64, 48u64), (1, 24)] {
+                wanted.append_copy(pack_plane(plane_address(source.raw, index), plane_stride(source.raw, index), 64 * sample, rows)?.data)
             }
             let copier = VulkanCopyPool.new(l, owner.share())?
             let first: Option<u64> = .None
@@ -167,9 +222,13 @@ test "a Vulkan frame is copied to images of its own, which the pool reuses and l
                     let again = first ?? v.images[0].image
                     assert again == v.images[0].image
                     first = .Some(again)
-                    // `download_nv12` must refuse a snapshot.
                 }
                 assert (try shown.download_nv12()).is_err()
+                if software {
+                    let copied: Option<Vec<u8>> = .None
+                    if shown.vulkan is .Some(v) { copied = try snapshot_bytes(v, families[0].idx.to_u32(), sample.to_u32()) }
+                    assert copied is .Some(bytes) && bytes == wanted
+                }
                 shown.release()
             }
             // Frames on screen keep their own images, up to the pool's limit.
@@ -185,7 +244,7 @@ test "a Vulkan frame is copied to images of its own, which the pool reuses and l
             }
             copier.release()
             release_frames(move held)
-            ffmpeg.dispose(l.buffer_unref, pool)
+            av.dispose(l.buffer_unref, pool)
         }
     } }
 }

@@ -1,0 +1,70 @@
+/// Asks NVIDIA's driver whether it decodes a stream before FFmpeg opens a CUDA decoder.
+namespace platform_linux
+
+/// `CUVIDDECODECAPS`.
+@repr(C)
+pub struct DecodeCaps {
+    pub codec: u32 = 0,
+    pub chroma: u32 = 0,
+    pub bit_depth_minus_eight: u32 = 0,
+    pub reserved1: [u32; 3] = [0; 3],
+    pub supported: u8 = 0,
+    pub decoder_count: u8 = 0,
+    pub output_format_mask: u16 = 0,
+    pub max_width: u32 = 0,
+    pub max_height: u32 = 0,
+    pub max_macroblocks: u32 = 0,
+    pub min_width: u16 = 0,
+    pub min_height: u16 = 0,
+    pub histogram_supported: u8 = 0,
+    pub counter_bit_depth: u8 = 0,
+    pub max_histogram_bins: u16 = 0,
+    pub decode_stats_supported: u8 = 0,
+    pub reserved4: [u8; 3] = [0; 3],
+    pub reserved3: [u32; 9] = [0; 9],
+}
+
+pub fn DecodeCaps.query(codec: VideoCodec) -> DecodeCaps {
+    DecodeCaps { codec: match codec { .H264 => 4, .H265 => 8, .Av1 => 11 }, chroma: 1 }
+}
+
+/// Fails with the reason when the driver's answer rules `format` out.
+pub fn DecodeCaps.validate(c: DecodeCaps, codec: VideoCodec, format: StreamFormat) fails { ProbeError } {
+    if c.supported == 0 || c.output_format_mask & 1 == 0 {
+        fail cuda_refused("CUDA/NVDEC device does not support ${codec.label()} 8-bit 4:2:0 NV12 decoding")
+    }
+    let macroblocks = ((format.width.to_u64() + 15) / 16) * ((format.height.to_u64() + 15) / 16)
+    if format.width < c.min_width.to_u32() || format.height < c.min_height.to_u32() || format.width > c.max_width
+        || format.height > c.max_height || macroblocks > c.max_macroblocks.to_u64() {
+        fail cuda_refused("CUDA/NVDEC ${codec.label()} dimensions ${format.width}x${format.height} exceed driver decode limits ${c.min_width}x${c.min_height}..${c.max_width}x${c.max_height} with ${c.max_macroblocks} macroblocks")
+    }
+}
+
+priv fn cuda_refused(move message: str) -> ProbeError { ProbeError { message } }
+
+priv fn cuda_function(library: std.ffi.CStr, name: std.ffi.CStr) -> u64 needs { sys.C } fails { ProbeError } {
+    let opened = match sys.open_library([library]) {
+        .Ok(handle) => handle,
+        .Err(reason) => fail cuda_refused("CUDA/NVDEC capability query unavailable: $reason"),
+    }
+    let address = sys.symbol(opened, name)
+    if address == 0 { fail cuda_refused("CUDA/NVDEC capability query unavailable: ${av.name_text(library)} has no ${av.name_text(name)}") }
+    address
+}
+
+/// Checks `format` against the decoder limits of the device behind the `CUcontext` `context`.
+pub fn validate_cuda(context: u64, codec: VideoCodec, format: StreamFormat) needs { Host } fails { ProbeError } {
+    let push = cuda_function(c"libcuda.so.1", c"cuCtxPushCurrent_v2")?
+    let pop = cuda_function(c"libcuda.so.1", c"cuCtxPopCurrent_v2")?
+    let get_caps = cuda_function(c"libnvcuvid.so.1", c"cuvidGetDecoderCaps")?
+    let pushed = av.Calls.on(push, context)
+    if pushed != 0 { fail cuda_refused("CUDA/NVDEC context push failed: CUDA status $pushed") }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = DecodeCaps.query(codec).put(mut s)
+    let queried = av.Calls.on(get_caps, address)
+    let popped = av.Calls.on(pop, s.put_u64s([0]))
+    if popped != 0 { fail cuda_refused("CUDA/NVDEC context pop failed: CUDA status $popped") }
+    if queried != 0 { fail cuda_refused("CUDA/NVDEC ${codec.label()} capability query failed: CUDA status $queried") }
+    DecodeCaps.load(address).validate(codec, format)?
+}

@@ -65,9 +65,9 @@ priv fn VaapiLibrary.display(l: VaapiLibrary, path: str) -> Option<VaapiDisplay>
     defer s.release()
     let fd = sys.C.open(s.put_str(path), sys.O_RDWR | sys.O_CLOEXEC, 0)
     if fd < 0 { return .None }
-    let handle = ffmpeg.Calls.va_display(l.get_display, fd)
+    let handle = av.Calls.va_display(l.get_display, fd)
     let version = s.put_i32s([0, 0])
-    if handle == 0 || ffmpeg.Calls.va_initialize(l.initialize, handle, version, version + 4) != 0 {
+    if handle == 0 || av.Calls.va_initialize(l.initialize, handle, version, version + 4) != 0 {
         let _ = sys.C.close(fd)
         return .None
     }
@@ -75,17 +75,17 @@ priv fn VaapiLibrary.display(l: VaapiLibrary, path: str) -> Option<VaapiDisplay>
 }
 
 pub fn VaapiDisplay.supports(d: VaapiDisplay, query: VaapiQuery) -> bool needs { Host } {
-    let maximum = ffmpeg.Calls.on(d.library.max_entrypoints, d.handle)
+    let maximum = av.Calls.on(d.library.max_entrypoints, d.handle)
     if maximum < 1 || maximum > 1024 { return false }
     let s = sys.Scratch.new()
     defer s.release()
     let entrypoints = s.reserve(maximum.to_u64() * 4)
     let counter = s.put_i32s([0])
-    if ffmpeg.Calls.va_entrypoints(d.library.query_entrypoints, d.handle, query.profile, entrypoints, counter) != 0 { return false }
+    if av.Calls.va_entrypoints(d.library.query_entrypoints, d.handle, query.profile, entrypoints, counter) != 0 { return false }
     let count = sys.load_i32(counter)
     if count < 0 || count > maximum || !sys.load_i32_all(entrypoints, count.to_u64()).contains(ENTRYPOINT_VLD) { return false }
     let attribute = s.put_u32s([CONFIG_ATTRIB_RT_FORMAT, std.u32.MAX])
-    if ffmpeg.Calls.va_attributes(d.library.get_attributes, d.handle, query.profile, ENTRYPOINT_VLD, attribute, 1) != 0 { return false }
+    if av.Calls.va_attributes(d.library.get_attributes, d.handle, query.profile, ENTRYPOINT_VLD, attribute, 1) != 0 { return false }
     let value = sys.load_u32(attribute + 4)
     value != std.u32.MAX && value & query.rt_format != 0
 }
@@ -93,7 +93,7 @@ pub fn VaapiDisplay.supports(d: VaapiDisplay, query: VaapiQuery) -> bool needs {
 /// `vaTerminate` must run before the render node is closed.
 pub fn VaapiDisplay.release(move d: VaapiDisplay) needs { Host } {
     let VaapiDisplay { library, handle, fd } = move d
-    let _ = ffmpeg.Calls.on(library.terminate, handle)
+    let _ = av.Calls.on(library.terminate, handle)
     let _ = sys.C.close(fd)
 }
 

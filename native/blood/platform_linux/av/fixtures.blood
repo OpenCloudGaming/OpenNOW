@@ -1,6 +1,6 @@
 /// One 1920x1080 key frame per codec, to prove that a decoder produces pictures. Written by
 /// tools/fixturegen.py; run it again instead of changing this file.
-namespace platform_linux.ffmpeg
+namespace platform_linux.av
 
 pub const PROBE_H264: [u8; 6797] = [
     0, 0, 0, 1, 103, 66, 192, 42, 218, 1, 224, 8, 159, 151, 1, 16, 0, 0, 3, 0, 16, 0, 0, 7,

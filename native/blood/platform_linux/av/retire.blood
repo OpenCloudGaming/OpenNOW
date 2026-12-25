@@ -1,5 +1,5 @@
 /// Frees a GPU copy that had not finished when its decoder closed.
-namespace platform_linux.ffmpeg
+namespace platform_linux.av
 
 /// Everything the unfinished copy uses, with the Vulkan functions that free it.
 @repr(C) @derive(Copy)

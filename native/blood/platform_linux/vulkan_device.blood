@@ -16,7 +16,7 @@ pub struct VulkanDeviceInfo {
 priv struct ProfileLimits { minimum: (u32, u32), maximum: (u32, u32) }
 
 priv struct DeviceCell {
-    library: ffmpeg.Library
+    library: av.Library
     /// FFmpeg's `AVBufferRef`, which owns the instance and the device.
     device: u64
     info: VulkanDeviceInfo
@@ -42,7 +42,7 @@ pub fn SharedVulkanDevice.release(move d: SharedVulkanDevice) needs { Host } {
     Shared.release_with(move cell) { move last =>
         if last.device != 0 {
             if !last.retiring.load(.Acquire) { wait_idle(last.info.instance, last.info.device) }
-            ffmpeg.dispose(last.library.buffer_unref, last.device)
+            av.dispose(last.library.buffer_unref, last.device)
         }
     }
 }
@@ -64,7 +64,7 @@ pub fn SharedVulkanDevice.invalidate(d: SharedVulkanDevice) { d.cell.with { c =>
 
 /// A new `AVBufferRef` to the device, which the caller frees; 0 when FFmpeg is out of memory.
 pub fn SharedVulkanDevice.retain(d: SharedVulkanDevice) -> u64 needs { Host } {
-    d.cell.with { c => ffmpeg.Calls.retain(c.library.buffer_ref, c.device) }
+    d.cell.with { c => av.Calls.retain(c.library.buffer_ref, c.device) }
 }
 
 /// `retain` for a thread that waits for the device before it frees the reference.
@@ -131,15 +131,15 @@ priv fn format_profile_index(codec: VideoCodec, pixel_format: PixelFormat) -> Op
 /// Whether any Vulkan device has a video decode queue family, looked up once per process. FFmpeg's
 /// Vulkan setup is not safe to reach without one, so Vulkan Video is skipped before it runs.
 pub fn any_video_decode_queue() -> bool needs { Host } {
-    let marks = ffmpeg.State.mark(0)
-    if marks & ffmpeg.MARK_DECODE_QUEUE_KNOWN != 0 { return marks & ffmpeg.MARK_DECODE_QUEUE != 0 }
+    let marks = av.State.mark(0)
+    if marks & av.MARK_DECODE_QUEUE_KNOWN != 0 { return marks & av.MARK_DECODE_QUEUE != 0 }
     let found = match vk.Entry.load() {
         .Ok(entry) => with_probe_instance(entry, false) { instance, devices =>
             devices.any { device => has_video_decode_queue(instance.queue_families(device)) }
         },
         .Err(_) => false,
     }
-    let _ = ffmpeg.State.mark(ffmpeg.MARK_DECODE_QUEUE_KNOWN | (if found { ffmpeg.MARK_DECODE_QUEUE } else { 0 }))
+    let _ = av.State.mark(av.MARK_DECODE_QUEUE_KNOWN | (if found { av.MARK_DECODE_QUEUE } else { 0 }))
     found
 }
 
@@ -193,7 +193,7 @@ priv fn rank(mut candidates: Vec<Candidate>, move next: Candidate) {
 }
 
 pub fn SharedVulkanDevice.create() -> SharedVulkanDevice needs { Host } fails { Error } {
-    let library = ffmpeg.Library.load()?
+    let library = av.Library.load()?
     let entry = match vk.Entry.load() { .Ok(entry) => entry, .Err(reason) => fail unavailable(reason.clone()) }
     let extensions = match try entry.enumerate_instance_extension_names() {
         .Ok(names) => names,
@@ -222,22 +222,22 @@ pub fn SharedVulkanDevice.create() -> SharedVulkanDevice needs { Host } fails { 
 }
 
 /// Creates FFmpeg's device on one candidate. `.Err` is why it was rejected, already logged.
-priv fn open_candidate(library: ffmpeg.Library, entry: vk.Entry, index: Option<u64>, name: str, hdr: bool) -> Result<DeviceCell, str> needs { Host } {
+priv fn open_candidate(library: av.Library, entry: vk.Entry, index: Option<u64>, name: str, hdr: bool) -> Result<DeviceCell, str> needs { Host } {
     let s = sys.Scratch.new()
     defer s.release()
     let options = s.put_u64s([0])
     let set = library.dict_set
-    let _ = ffmpeg.Calls.dict_set(set, options, c"instance_extensions", if hdr {
+    let _ = av.Calls.dict_set(set, options, c"instance_extensions", if hdr {
         c"VK_KHR_surface+VK_KHR_xlib_surface+VK_KHR_xcb_surface+VK_KHR_wayland_surface+VK_EXT_swapchain_colorspace"
     } else {
         c"VK_KHR_surface+VK_KHR_xlib_surface+VK_KHR_xcb_surface+VK_KHR_wayland_surface"
     }, 0)
-    let _ = ffmpeg.Calls.dict_set(set, options, c"device_extensions", c"VK_KHR_swapchain", 0)
-    let _ = ffmpeg.Calls.dict_set(set, options, c"limit_queues", c"2", 0)
+    let _ = av.Calls.dict_set(set, options, c"device_extensions", c"VK_KHR_swapchain", 0)
+    let _ = av.Calls.dict_set(set, options, c"limit_queues", c"2", 0)
     let slot = s.put_u64s([0])
     let which = match index { .Some(i) => s.put_str("$i"), .None => 0 }
-    let code = ffmpeg.Calls.device_create(library.hwdevice_create, slot, ffmpeg.AV_HWDEVICE_TYPE_VULKAN, which, sys.load_u64(options), 0)
-    ffmpeg.Calls.clear(library.dict_free, options)
+    let code = av.Calls.device_create(library.hwdevice_create, slot, av.AV_HWDEVICE_TYPE_VULKAN, which, sys.load_u64(options), 0)
+    av.Calls.clear(library.dict_free, options)
     let device = sys.load_u64(slot)
     if code < 0 || device == 0 {
         let reason = "candidate Vulkan device $name creation failed: ${library.error_text(code)}"
@@ -250,8 +250,8 @@ priv fn open_candidate(library: ffmpeg.Library, entry: vk.Entry, index: Option<u
             let reason = "candidate Vulkan device $name rejected: ${e.message()}"
             sys.log(reason)
             let vulkan = vulkan_context(device)
-            wait_idle(sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_INST), sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_ACT_DEV))
-            ffmpeg.dispose(library.buffer_unref, device)
+            wait_idle(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_INST), sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ACT_DEV))
+            av.dispose(library.buffer_unref, device)
             .Err(reason)
         },
     }
@@ -259,15 +259,15 @@ priv fn open_candidate(library: ffmpeg.Library, entry: vk.Entry, index: Option<u
 
 /// The `AVVulkanDeviceContext` behind an `AVBufferRef`.
 pub fn vulkan_context(device: u64) -> u64 needs { Host } {
-    sys.load_u64(sys.load_u64(device + ffmpeg.AVBUFFERREF_DATA) + ffmpeg.AVHWDEVICECONTEXT_HWCTX)
+    sys.load_u64(sys.load_u64(device + av.AVBUFFERREF_DATA) + av.AVHWDEVICECONTEXT_HWCTX)
 }
 
 /// Reserves Qt's queue on a new device and asks which pictures it decodes.
-priv fn initialize(library: ffmpeg.Library, entry: vk.Entry, device: u64) -> DeviceCell needs { Host } fails { Error } {
+priv fn initialize(library: av.Library, entry: vk.Entry, device: u64) -> DeviceCell needs { Host } fails { Error } {
     let vulkan = vulkan_context(device)
-    let instance_handle = sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_INST)
-    let physical = sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_PHYS_DEV)
-    let logical_handle = sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_ACT_DEV)
+    let instance_handle = sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_INST)
+    let physical = sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_PHYS_DEV)
+    let logical_handle = sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ACT_DEV)
     let instance = entry.instance(instance_handle)
     let logical = instance.device(logical_handle)
     let properties = instance.get_physical_device_properties(physical)
@@ -275,20 +275,20 @@ priv fn initialize(library: ffmpeg.Library, entry: vk.Entry, device: u64) -> Dev
     let api = properties.api_version
     sys.log("embedded Vulkan adapter=${vk.fixed_text(properties.device_name)} vendor=0x${sys.hex(properties.vendor_id.to_u64(), 1)} device=0x${sys.hex(properties.device_id.to_u64(), 1)} driver=${properties.driver_version} api=${vk.api_version_major(api)}.${vk.api_version_minor(api)}.${vk.api_version_patch(api)}")
 
-    let table = vulkan + ffmpeg.AVVULKANDEVICECONTEXT_QF
-    let count = std.num.clamp(sys.load_i32(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_NB_QF), 0, 64)
-    let families = ffmpeg.QueueFamily.load_all(table, count.to_u64())
+    let table = vulkan + av.AVVULKANDEVICECONTEXT_QF
+    let count = std.num.clamp(sys.load_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_QF), 0, 64)
+    let families = av.QueueFamily.load_all(table, count.to_u64())
     let (family, reserved, copy_family) = reserve_graphics_queue(mut families)?
-    sys.store_i32(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_NB_QF, families.len().to_i32())
-    for i in 0..families.len() { families[i].store(table + i * ffmpeg.SIZEOF_AVVULKANDEVICEQUEUEFAMILY) }
+    sys.store_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_QF, families.len().to_i32())
+    for i in 0..families.len() { families[i].store(table + i * av.SIZEOF_AVVULKANDEVICEQUEUEFAMILY) }
     let shown = std.text.join([
         "(${f.idx}, ${f.num}, ${f.flags}, ${f.video_caps})" for f in families
     ], ", ")
     sys.log("embedded Vulkan Qt queue=$family:$reserved, native copy queue=$copy_family:0, native families=[$shown]")
     let queue = logical.get_device_queue(family, reserved)
 
-    let extension_count = std.num.max(sys.load_i32(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_NB_ENABLED_DEV_EXTENSIONS), 0).to_u64()
-    let extensions = [sys.c_string(a) for a in sys.load_u64_all(sys.load_u64(vulkan + ffmpeg.AVVULKANDEVICECONTEXT_ENABLED_DEV_EXTENSIONS), extension_count)]
+    let extension_count = std.num.max(sys.load_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_ENABLED_DEV_EXTENSIONS), 0).to_u64()
+    let extensions = [sys.c_string(a) for a in sys.load_u64_all(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ENABLED_DEV_EXTENSIONS), extension_count)]
     if !extensions.contains(vk.KHR_SWAPCHAIN_EXTENSION_NAME) || !extensions.contains(vk.KHR_VIDEO_QUEUE_EXTENSION_NAME)
         || !extensions.contains(vk.KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME) {
         fail unavailable("shared Vulkan device lacks enabled swapchain/video decode extensions")
@@ -347,7 +347,7 @@ pub fn debug_name<T: Show>(value: T) -> str {
 
 /// Takes the last graphics queue away from FFmpeg and gives it to Qt. Returns the family and index
 /// of that queue, and the family that pictures are copied on.
-priv fn reserve_graphics_queue(mut families: Vec<ffmpeg.QueueFamily>) -> (u32, u32, u32) fails { Error } {
+priv fn reserve_graphics_queue(mut families: Vec<av.QueueFamily>) -> (u32, u32, u32) fails { Error } {
     let index: i32 = -1
     let graphics = false
     for f in families {

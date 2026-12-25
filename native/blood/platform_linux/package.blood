@@ -16,6 +16,7 @@ Package {
             "close"
             "closedir"
             "connect"
+            "dladdr"
             "dlclose"
             "dlerror"
             "dlopen"
@@ -56,7 +57,7 @@ Package {
             "waitpid"
             "write"
         ]
-        common: Link { c_sources: ["ffmpeg/state.c"] }
+        common: Link { c_sources: ["av/state.c"] }
     }
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["platform_linux/*_tests.blood"] }

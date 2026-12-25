@@ -16,8 +16,8 @@ keeps its Rust name, arguments and error cases.
 | `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
 | `shaders/` | SPIR-V from the Rust crate, written by `tools/spvgen.py` |
 | `frame_producer/` | Decoded frames as RGBA textures in Qt's command buffer. `producer` is what `platform` calls, `renderer` records, `direct`, `dmabuf` and `sand` bring each kind of frame to the GPU |
-| `ffmpeg/` | FFmpeg bindings. `generated.blood` comes from `tools/ffgen.py`, `fixtures.blood` from `tools/fixturegen.py`; `state.c` holds the log callback |
-| `ffmpeg_decoder`, `vaapi_probe` | Decoding through libavcodec, and which render node suits it |
+| `av/` | FFmpeg bindings. `generated.blood` comes from `tools/avgen.py`, the fixtures from `tools/fixturegen.py`; `state.c` holds the state Blood has no place for |
+| `ffmpeg_decoder`, `vaapi_probe`, `cuda_probe` | Decoding through libavcodec, which render node suits it, and what NVIDIA's driver decodes |
 | `vulkan_device`, `vulkan_select`, `vulkan_copy` | The device shared with Qt, how it is chosen, and the copies the presenter keeps |
 | `h264/` | The H.264 parser, picture buffer and decoding process of cros-codecs. It does no I/O: it returns the commands a backend runs |
 | `build_options.blood` | Packager choices, such as the hardware-only build |
@@ -58,15 +58,54 @@ keeps its Rust name, arguments and error cases.
   `DecodedVideoFrame`.
 - A Vulkan copy the GPU has not confirmed is waited for on a thread that starts when the decoder closes,
   where Rust started one per decoder.
+- An `AVFrame` is held by `FrameOwner.Native`, whose release function frees it. `VulkanCopyPool.copy` is called
+  `snapshot`, because Blood reserves `copy`.
+- The software decoder's thread count follows CPU affinity and cgroup v2 quotas. Rust also read cgroup v1.
 - The unused `exportable_vulkan_frames` branch of FFmpeg's `get_format` is gone; Rust never turned it on.
 
 ## FFmpeg
 
-The libraries are opened as `libavcodec.so.63`, `libavutil.so.61` and `libswscale.so.10`, so they must be
-where the dynamic loader looks for the streamer. Tests that need them pass without checking anything when
-they are missing. To run those, link the static libraries of the bundled build into shared ones with
-these names and point `LD_LIBRARY_PATH` at them. After an FFmpeg update, run `tools/ffgen.py` with the new
-headers and change the names in `ffmpeg/ffmpeg.blood`.
+`av.Library.load` opens `libavutil.so.61`, `libavcodec.so.63` and `libswscale.so.10`. It looks in the folder of
+the library this code is linked into, then where the dynamic loader looks. All three come from one place. It
+refuses a library whose major version differs from the headers `av/generated.blood` was made from. When nothing
+fits, every FFmpeg decoder and the shared Vulkan device report `Unavailable` and say where they looked.
+
+### What packaging must produce
+
+Put these three files, under exactly these names, in the same folder as the streamer library (or the executable,
+when it is linked in):
+
+- `libavutil.so.61`
+- `libavcodec.so.63`
+- `libswscale.so.10`
+
+Build them from the sources and patches of `native/opennow-streamer/vendor/ffmpeg-sys-next`: FFmpeg 9.0.3 with
+`patches/common`, and on aarch64 also `patches/v4l2-request`. Its `build.rs` makes static libraries, so change
+these parts of its `configure` call and keep the rest:
+
+- `--enable-shared --disable-static` in place of `--enable-static --disable-shared`.
+- Keep `--enable-pic --enable-vaapi --enable-libdrm --enable-vulkan --enable-ffnvcodec --enable-cuda --enable-cuvid
+  --enable-nvdec`. On aarch64, also keep `--enable-libudev --enable-v4l2-request`.
+- Set no `-march` or `-mtune`, as the `build-portable` feature does.
+- Put `bundled-headers/include` on the include path, and `bundled-headers/lib/pkgconfig` on `PKG_CONFIG_PATH`.
+
+`make install` writes each library with its full version and links it to the names above; copy the file behind the
+link. The libraries need `libva.so.2`, `libva-drm.so.2` and `libdrm.so.2` at run time (and `libudev.so.1` on
+aarch64), and without them do not load at all. They find each other because `libavutil` is opened first, so they
+need no run path. FreeBSD packages use the system FFmpeg and ship none of this.
+
+### Updating
+
+`tools/avgen.py INCLUDE_DIR` rewrites `av/generated.blood` from any FFmpeg's headers, the library names included.
+Run it after an FFmpeg update, and on FreeBSD when the system FFmpeg has another major version. FFmpeg 6 is too
+old: it lacks the Vulkan queue list. The offsets are the same on x86-64 and aarch64.
+
+### Tests
+
+Tests that need FFmpeg, a Vulkan device or the CUDA mock log `SKIPPED` and pass without them;
+`blood test platform_linux --show-output` shows that. To run them all, build the libraries as above and point
+`LD_LIBRARY_PATH` at them. Adding `--enable-libdav1d` to that build also tests software AV1, which the shipped
+build does not have. `tools/run_cuda_mock.py` runs the CUDA test against a mock driver.
 
 ## H.264 comparison
 

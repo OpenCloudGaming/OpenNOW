@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Write ffmpeg/generated.blood: field offsets and constants of the FFmpeg OpenNOW ships.
+"""Write av/generated.blood: field offsets and constants of the FFmpeg OpenNOW ships.
 
-Usage: tools/ffgen.py FFMPEG_INCLUDE_DIR   (run from native/blood/platform_linux)
+Usage: tools/avgen.py FFMPEG_INCLUDE_DIR   (run from native/blood/platform_linux)
 
 FFMPEG_INCLUDE_DIR is the `include` folder of the bundled FFmpeg build. The offsets are those of a
 64-bit Linux build, and are the same on x86-64 and aarch64.
@@ -37,7 +37,7 @@ FIELDS = {
     "AVDRMObjectDescriptor": "fd size format_modifier",
     "AVDRMLayerDescriptor": "format nb_planes planes",
     "AVDRMPlaneDescriptor": "object_index offset pitch",
-    "AVPixFmtDescriptor": "nb_components log2_chroma_w log2_chroma_h flags comp",
+    "AVPixFmtDescriptor": "name nb_components log2_chroma_w log2_chroma_h flags comp",
     "AVComponentDescriptor": "depth",
 }
 SIZES = """AVFrame AVHWFramesContext AVVkFrame AVVulkanDeviceQueueFamily AVDRMFrameDescriptor AVDRMObjectDescriptor
@@ -56,7 +56,7 @@ AVCOL_RANGE_UNSPECIFIED AVCOL_RANGE_MPEG AVCOL_RANGE_JPEG
 AVCOL_SPC_UNSPECIFIED AVCOL_SPC_BT709 AVCOL_SPC_BT470BG AVCOL_SPC_SMPTE170M AVCOL_SPC_BT2020_NCL AVCOL_SPC_BT2020_CL
 AVCOL_TRC_UNSPECIFIED AVCOL_TRC_BT709 AVCOL_TRC_SMPTE170M AVCOL_TRC_IEC61966_2_1 AVCOL_TRC_BT2020_10
 AVCOL_TRC_BT2020_12 AVCOL_TRC_SMPTE2084 AVCOL_TRC_ARIB_STD_B67 AVCOL_TRC_LINEAR
-AVCOL_PRI_UNSPECIFIED AVCOL_PRI_BT709 AVCOL_PRI_BT2020 AVCOL_PRI_SMPTE432
+AVCOL_PRI_UNSPECIFIED AVCOL_PRI_BT709 AVCOL_PRI_BT2020 AVCOL_PRI_SMPTE432 AVCOL_PRI_EBU3213
 AVCHROMA_LOC_UNSPECIFIED AVCHROMA_LOC_LEFT AVCHROMA_LOC_CENTER AVCHROMA_LOC_TOPLEFT AVCHROMA_LOC_BOTTOM""".split()
 
 lines = [f"#include <{h}>" for h in HEADERS] + ["#include <stddef.h>", "#include <stdio.h>", "int main(void) {"]
@@ -78,11 +78,11 @@ for name in CONSTANTS:
 lines.append("}")
 
 with tempfile.TemporaryDirectory() as scratch:
-    source, program = Path(scratch, "ffgen.c"), Path(scratch, "ffgen")
+    source, program = Path(scratch, "avgen.c"), Path(scratch, "avgen")
     source.write_text("\n".join(lines))
     subprocess.run(["cc", "-w", "-I", sys.argv[1], "-I", str(VULKAN), "-o", program, source], check=True)
     body = subprocess.run([program], check=True, capture_output=True, text=True).stdout
 version = Path(sys.argv[1], "libavutil/ffversion.h").read_text().split('"')[1]
-(HERE.parent / "ffmpeg/generated.blood").write_text(
-    f"/// Field offsets and constants of FFmpeg {version} on 64-bit Linux. Written by tools/ffgen.py; run it\n"
-    "/// again instead of changing this file.\nnamespace platform_linux.ffmpeg\n\n" + body)
+(HERE.parent / "av/generated.blood").write_text(
+    f"/// Field offsets and constants of FFmpeg {version} on 64-bit Linux. Written by tools/avgen.py; run it\n"
+    "/// again instead of changing this file.\nnamespace platform_linux.av\n\n" + body)

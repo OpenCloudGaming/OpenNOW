@@ -33,7 +33,7 @@ pub fn release_snapshot(move slot: Shared<Mutex<Snapshot>>) needs { Host } {
 }
 
 pub linear struct VulkanCopyPool {
-    priv library: ffmpeg.Library
+    priv library: av.Library
     priv owner: SharedVulkanDevice
     priv instance: vk.Instance
     priv device: vk.Device
@@ -47,7 +47,7 @@ pub linear struct VulkanCopyPool {
     priv failed: bool
     priv slots: Vec<Shared<Mutex<Snapshot>>>
     /// The slot and the source of a copy the GPU has not confirmed.
-    priv pending: Option<(u64, ffmpeg.Frame)>
+    priv pending: Option<(u64, av.Frame)>
 }
 
 priv fn vulkan_failure(operation: str, code: i32) -> Error {
@@ -58,7 +58,7 @@ priv fn vulkan_failure(operation: str, code: i32) -> Error {
 priv fn broken(move reason: str) -> Error { Error.backend(.Vulkan, reason) }
 
 /// Takes `owner` over. A lost device is marked so that no other decoder starts on it.
-pub fn VulkanCopyPool.new(library: ffmpeg.Library, move owner: SharedVulkanDevice) -> VulkanCopyPool needs { Host } fails { Error } {
+pub fn VulkanCopyPool.new(library: av.Library, move owner: SharedVulkanDevice) -> VulkanCopyPool needs { Host } fails { Error } {
     match move (try copy_objects(owner)) {
         .Ok(o) => VulkanCopyPool {
             library, owner, instance: o.instance, device: o.device, queue: o.queue, queue_family: o.queue_family
@@ -142,53 +142,53 @@ priv struct SourceFrame {
 
 priv fn copy_frame(mut p: VulkanCopyPool, frame: u64, fallback_timestamp_us: u64) -> DecodedVideoFrame needs { Host } fails { Error } {
     if p.failed { fail broken("Vulkan snapshot device is no longer usable") }
-    if sys.load_i32(frame + ffmpeg.AVFRAME_FORMAT) != ffmpeg.AV_PIX_FMT_VULKAN {
+    if sys.load_i32(frame + av.AVFRAME_FORMAT) != av.AV_PIX_FMT_VULKAN {
         fail Error.unavailable(.Vulkan, "snapshot source is not a Vulkan frame")
     }
-    let pool = sys.load_u64(frame + ffmpeg.AVFRAME_HW_FRAMES_CTX)
-    let frames = if pool == 0 { 0 } else { sys.load_u64(pool + ffmpeg.AVBUFFERREF_DATA) }
+    let pool = sys.load_u64(frame + av.AVFRAME_HW_FRAMES_CTX)
+    let frames = if pool == 0 { 0 } else { sys.load_u64(pool + av.AVBUFFERREF_DATA) }
     if frames == 0 { fail broken("missing Vulkan frame pool") }
-    let .Some(pixel_format) = pixel_format_of(sys.load_i32(frames + ffmpeg.AVHWFRAMESCONTEXT_SW_FORMAT)) else {
+    let .Some(pixel_format) = pixel_format_of(sys.load_i32(frames + av.AVHWFRAMESCONTEXT_SW_FORMAT)) else {
         fail Error.unavailable(.Vulkan, "embedded Vulkan supports only NV12, P010, NV24 and P410 images")
     }
-    let vulkan_frames = sys.load_u64(frames + ffmpeg.AVHWFRAMESCONTEXT_HWCTX)
+    let vulkan_frames = sys.load_u64(frames + av.AVHWFRAMESCONTEXT_HWCTX)
     if vulkan_frames == 0 { fail broken("missing Vulkan frame pool metadata") }
-    let context = sys.load_u64(frames + ffmpeg.AVHWFRAMESCONTEXT_DEVICE_CTX)
+    let context = sys.load_u64(frames + av.AVHWFRAMESCONTEXT_DEVICE_CTX)
     if context == 0 { fail broken("missing Vulkan frame device") }
-    let vulkan_device = sys.load_u64(context + ffmpeg.AVHWDEVICECONTEXT_HWCTX)
+    let vulkan_device = sys.load_u64(context + av.AVHWDEVICECONTEXT_HWCTX)
     if vulkan_device == 0 { fail broken("missing Vulkan device metadata") }
     let info = p.owner.info()
-    if sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_INST) != info.instance
-        || sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_PHYS_DEV) != info.physical_device
-        || sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_ACT_DEV) != info.device {
+    if sys.load_u64(vulkan_device + av.AVVULKANDEVICECONTEXT_INST) != info.instance
+        || sys.load_u64(vulkan_device + av.AVVULKANDEVICECONTEXT_PHYS_DEV) != info.physical_device
+        || sys.load_u64(vulkan_device + av.AVVULKANDEVICECONTEXT_ACT_DEV) != info.device {
         fail broken("Vulkan decoder replaced the adopted device")
     }
-    let source = SourceFrame { picture: sys.load_u64(frame + ffmpeg.AVFRAME_DATA), frames, vulkan_frames, context, vulkan_device }
-    if source.picture == 0 || sys.load_u32(vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_USAGE) & vk.IMAGE_USAGE_TRANSFER_SRC_BIT == 0 {
+    let source = SourceFrame { picture: sys.load_u64(frame + av.AVFRAME_DATA), frames, vulkan_frames, context, vulkan_device }
+    if source.picture == 0 || sys.load_u32(vulkan_frames + av.AVVULKANFRAMESCONTEXT_USAGE) & vk.IMAGE_USAGE_TRANSFER_SRC_BIT == 0 {
         fail Error.unavailable(.Vulkan, "Vulkan decoder output cannot be copied on the GPU")
     }
-    let width = sys.load_u32(frame + ffmpeg.AVFRAME_WIDTH)
-    let height = sys.load_u32(frame + ffmpeg.AVFRAME_HEIGHT)
+    let width = sys.load_u32(frame + av.AVFRAME_WIDTH)
+    let height = sys.load_u32(frame + av.AVFRAME_HEIGHT)
     let format = StreamFormat { width, height, pixel_format, ..StreamFormat.video_default(2, 2)? }
     format.validate()?
-    let coded_width = sys.load_i32(frames + ffmpeg.AVHWFRAMESCONTEXT_WIDTH)
-    let coded_height = sys.load_i32(frames + ffmpeg.AVHWFRAMESCONTEXT_HEIGHT)
+    let coded_width = sys.load_i32(frames + av.AVHWFRAMESCONTEXT_WIDTH)
+    let coded_height = sys.load_i32(frames + av.AVHWFRAMESCONTEXT_HEIGHT)
     if coded_width < width.to_i32() || coded_height < height.to_i32() {
         fail Error.unavailable(.Vulkan, "Vulkan output extent exceeds its decoder images")
     }
     validate_copy_granularity((width, height), (coded_width.to_u32(), coded_height.to_u32()), p.granularity, pixel_format)?
     let index = p.free_slot(width, height, pixel_format)?
-    let lock = sys.load_u64(vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_LOCK_FRAME)
+    let lock = sys.load_u64(vulkan_frames + av.AVVULKANFRAMESCONTEXT_LOCK_FRAME)
     if lock == 0 { fail broken("FFmpeg frame lock is unavailable") }
-    let unlock = sys.load_u64(vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_UNLOCK_FRAME)
+    let unlock = sys.load_u64(vulkan_frames + av.AVVULKANFRAMESCONTEXT_UNLOCK_FRAME)
     if unlock == 0 { fail broken("FFmpeg frame unlock is unavailable") }
-    if sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_LOCK_QUEUE) == 0 { fail broken("FFmpeg queue lock is unavailable") }
-    if sys.load_u64(vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_UNLOCK_QUEUE) == 0 { fail broken("FFmpeg queue unlock is unavailable") }
+    if sys.load_u64(vulkan_device + av.AVVULKANDEVICECONTEXT_LOCK_QUEUE) == 0 { fail broken("FFmpeg queue lock is unavailable") }
+    if sys.load_u64(vulkan_device + av.AVVULKANDEVICECONTEXT_UNLOCK_QUEUE) == 0 { fail broken("FFmpeg queue unlock is unavailable") }
     let retained = match move p.library.retain_frame(frame) { .Ok(kept) => kept, .Err(_) => fail broken("retain snapshot source failed") }
-    ffmpeg.Calls.frame_lock(lock, frames, source.picture)
+    av.Calls.frame_lock(lock, frames, source.picture)
     let submitted = try p.submit_copy(source, index)
     if submitted is .Ok(signals) { update_source_signals(source.picture, signals) }
-    ffmpeg.Calls.frame_lock(unlock, frames, source.picture)
+    av.Calls.frame_lock(unlock, frames, source.picture)
     if submitted is .Err(e) {
         retained.release()
         fail e.clone()
@@ -247,17 +247,17 @@ pub fn checked_frame(move frame: DecodedVideoFrame) -> DecodedVideoFrame needs {
 
 /// The frame's own presentation time, or `fallback` when it has none.
 pub fn frame_timestamp(frame: u64, fallback: u64) -> u64 needs { sys.C } {
-    let pts = sys.load_u64(frame + ffmpeg.AVFRAME_PTS).to_i64()
+    let pts = sys.load_u64(frame + av.AVFRAME_PTS).to_i64()
     if pts < 0 { fallback } else { pts.to_u64() }
 }
 
 /// The formats that can be shown without a CPU copy, by `AVPixelFormat`.
 pub fn pixel_format_of(format: i32) -> Option<PixelFormat> {
     match format {
-        ffmpeg.AV_PIX_FMT_NV12 => .Some(.Nv12),
-        ffmpeg.AV_PIX_FMT_P010LE => .Some(.P010),
-        ffmpeg.AV_PIX_FMT_NV24 => .Some(.Nv24),
-        ffmpeg.AV_PIX_FMT_P410LE => .Some(.P410),
+        av.AV_PIX_FMT_NV12 => .Some(.Nv12),
+        av.AV_PIX_FMT_P010LE => .Some(.P010),
+        av.AV_PIX_FMT_NV24 => .Some(.Nv24),
+        av.AV_PIX_FMT_P410LE => .Some(.P410),
         _ => .None,
     }
 }
@@ -336,16 +336,16 @@ priv fn VulkanCopyPool.fill(p: VulkanCopyPool, mut slot: Snapshot) needs { Host 
 /// Records and submits the copy of `source` into slot `index`. Returns the timeline value each of
 /// FFmpeg's semaphores reaches when the copy is done.
 priv fn VulkanCopyPool.submit_copy(p: VulkanCopyPool, source: SourceFrame, index: u64) -> Vec<(u64, u64)> needs { Host } fails { Error } {
-    let images = sys.load_u64_all(source.picture + ffmpeg.AVVKFRAME_IMG, 8)
-    let layouts = sys.load_i32_all(source.picture + ffmpeg.AVVKFRAME_LAYOUT, 8)
-    let semaphores = sys.load_u64_all(source.picture + ffmpeg.AVVKFRAME_SEM, 8)
-    let values = sys.load_u64_all(source.picture + ffmpeg.AVVKFRAME_SEM_VALUE, 8)
-    let families = sys.load_u32_all(source.picture + ffmpeg.AVVKFRAME_QUEUE_FAMILY, 8)
+    let images = sys.load_u64_all(source.picture + av.AVVKFRAME_IMG, 8)
+    let layouts = sys.load_i32_all(source.picture + av.AVVKFRAME_LAYOUT, 8)
+    let semaphores = sys.load_u64_all(source.picture + av.AVVKFRAME_SEM, 8)
+    let values = sys.load_u64_all(source.picture + av.AVVKFRAME_SEM_VALUE, 8)
+    let families = sys.load_u32_all(source.picture + av.AVVKFRAME_QUEUE_FAMILY, 8)
     let count: u64 = 0
     while count < 8 && images[count] != 0 { count += 1 }
     let gap = false
     for i in count..8 { gap = gap || images[i] != 0 }
-    let layers = sys.load_i32(source.vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_NB_LAYERS)
+    let layers = sys.load_i32(source.vulkan_frames + av.AVVULKANFRAMESCONTEXT_NB_LAYERS)
     if count == 0 || count > 2 || layers != 1 || gap || (count == 2 && images[0] == images[1]) {
         fail Error.unavailable(.Vulkan, "unsupported Vulkan decoder image topology")
     }
@@ -358,7 +358,7 @@ priv fn VulkanCopyPool.submit_copy(p: VulkanCopyPool, source: SourceFrame, index
     let (targets, target_semaphore, target_value, written, pixel_format, width, height) = p.slots[index].with_mutex { mut s =>
         (s.images, s.semaphore, s.value, s.written, s.pixel_format, s.width, s.height)
     }
-    validate_source_formats(sys.load_i32_all(source.vulkan_frames + ffmpeg.AVVULKANFRAMESCONTEXT_FORMAT, count), pixel_format)?
+    validate_source_formats(sys.load_i32_all(source.vulkan_frames + av.AVVULKANFRAMESCONTEXT_FORMAT, count), pixel_format)?
     p.device.reset_fences([p.fence]) catch { vk.Failure { code } => fail vulkan_failure("reset snapshot fence", code) }
     p.device.reset_command_buffer(p.command, 0) catch { vk.Failure { code } => fail vulkan_failure("reset snapshot commands", code) }
     p.device.begin_command_buffer(p.command, vk.CommandBufferBeginInfo { flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }) catch {
@@ -408,8 +408,8 @@ priv fn VulkanCopyPool.submit_copy(p: VulkanCopyPool, source: SourceFrame, index
         command_buffer_count: 1, p_command_buffers: s.put_u64s([p.command])
         signal_semaphore_count: signal_semaphores.len().to_u32(), p_signal_semaphores: s.put_u64s(signal_semaphores)
     }
-    let lock = sys.load_u64(source.vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_LOCK_QUEUE)
-    let unlock = sys.load_u64(source.vulkan_device + ffmpeg.AVVULKANDEVICECONTEXT_UNLOCK_QUEUE)
+    let lock = sys.load_u64(source.vulkan_device + av.AVVULKANDEVICECONTEXT_LOCK_QUEUE)
+    let unlock = sys.load_u64(source.vulkan_device + av.AVVULKANDEVICECONTEXT_UNLOCK_QUEUE)
     sys.Callback.queue(lock, source.context, p.queue_family, p.queue_index)
     let result = try p.device.queue_submit(p.queue, [submission], p.fence)
     sys.Callback.queue(unlock, source.context, p.queue_family, p.queue_index)
@@ -431,7 +431,7 @@ pub fn VulkanCopyPool.release(move p: VulkanCopyPool) needs { Host } {
     let VulkanCopyPool { library, owner, device, command_pool, fence, slots, pending, .. } = move p
     if move pending is .Some(waiting) {
         let (index, source) = move waiting
-        let job = ffmpeg.CopyRetirement {
+        let job = av.CopyRetirement {
             device: device.handle, wait: device.fns.wait_for_fences, wait_idle: device.fns.device_wait_idle, fence, command_pool
             destroy_fence: device.fns.destroy_fence, destroy_command_pool: device.fns.destroy_command_pool
             destroy_semaphore: device.fns.destroy_semaphore, destroy_image: device.fns.destroy_image, free_memory: device.fns.free_memory
@@ -452,7 +452,7 @@ pub fn VulkanCopyPool.release(move p: VulkanCopyPool) needs { Host } {
 }
 
 /// Moves the handles of a snapshot that was never published into `job`, which destroys them.
-priv fn abandon_snapshot(move slot: Shared<Mutex<Snapshot>>, mut job: ffmpeg.CopyRetirement) needs { Host } {
+priv fn abandon_snapshot(move slot: Shared<Mutex<Snapshot>>, mut job: av.CopyRetirement) needs { Host } {
     Shared.release_mutex_with(move slot) { move last =>
         let Snapshot { owner, images, memory, semaphore, .. } = move last
         job.images = images
@@ -479,10 +479,10 @@ priv fn source_waits(semaphores: [u64], values: [u64]) -> Vec<(u64, u64)> {
 
 /// Tells FFmpeg which values the semaphores of its `AVVkFrame` reach.
 priv fn update_source_signals(picture: u64, signals: [(u64, u64)]) needs { sys.C } {
-    let semaphores = sys.load_u64_all(picture + ffmpeg.AVVKFRAME_SEM, 8)
+    let semaphores = sys.load_u64_all(picture + av.AVVKFRAME_SEM, 8)
     for i in 0..8 {
         for signal in signals {
-            if signal.0 == semaphores[i] { sys.store_u64(picture + ffmpeg.AVVKFRAME_SEM_VALUE + i * 8, signal.1) }
+            if signal.0 == semaphores[i] { sys.store_u64(picture + av.AVVKFRAME_SEM_VALUE + i * 8, signal.1) }
         }
     }
 }

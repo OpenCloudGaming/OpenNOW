@@ -1,6 +1,6 @@
-/// Field offsets and constants of FFmpeg n9.0.3 on 64-bit Linux. Written by tools/ffgen.py; run it
+/// Field offsets and constants of FFmpeg n9.0.3 on 64-bit Linux. Written by tools/avgen.py; run it
 /// again instead of changing this file.
-namespace platform_linux.ffmpeg
+namespace platform_linux.av
 
 pub const AVBUFFERREF_DATA: u64 = 8
 pub const AVPACKET_DATA: u64 = 24
@@ -88,6 +88,7 @@ pub const AVDRMLAYERDESCRIPTOR_PLANES: u64 = 8
 pub const AVDRMPLANEDESCRIPTOR_OBJECT_INDEX: u64 = 0
 pub const AVDRMPLANEDESCRIPTOR_OFFSET: u64 = 8
 pub const AVDRMPLANEDESCRIPTOR_PITCH: u64 = 16
+pub const AVPIXFMTDESCRIPTOR_NAME: u64 = 0
 pub const AVPIXFMTDESCRIPTOR_NB_COMPONENTS: u64 = 8
 pub const AVPIXFMTDESCRIPTOR_LOG2_CHROMA_W: u64 = 9
 pub const AVPIXFMTDESCRIPTOR_LOG2_CHROMA_H: u64 = 10
@@ -167,6 +168,7 @@ pub const AVCOL_PRI_UNSPECIFIED: i32 = 2
 pub const AVCOL_PRI_BT709: i32 = 1
 pub const AVCOL_PRI_BT2020: i32 = 9
 pub const AVCOL_PRI_SMPTE432: i32 = 12
+pub const AVCOL_PRI_EBU3213: i32 = 22
 pub const AVCHROMA_LOC_UNSPECIFIED: i32 = 0
 pub const AVCHROMA_LOC_LEFT: i32 = 1
 pub const AVCHROMA_LOC_CENTER: i32 = 2

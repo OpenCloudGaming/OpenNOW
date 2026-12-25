@@ -1,0 +1,67 @@
+namespace platform_linux
+
+priv fn cuda_limits() -> DecodeCaps {
+    DecodeCaps {
+        supported: 1, output_format_mask: 1, min_width: 48, min_height: 16
+        max_width: 4096, max_height: 4096, max_macroblocks: 32768, ..DecodeCaps.query(.H264)
+    }
+}
+
+priv fn cuda_accepts(caps: DecodeCaps, width: u32, height: u32) -> bool fails { Error } {
+    let format = StreamFormat.video_default(width, height)?
+    (try caps.validate(.H264, format)).is_ok()
+}
+
+test "queries name each codec and leave the reserved fields clear" {
+    assert std.mem.size_of<DecodeCaps>() == 88
+    for (codec, value) in [(VideoCodec.H264, 4u32), (.H265, 8), (.Av1, 11)] {
+        let caps = DecodeCaps.query(codec)
+        assert caps.codec == value && caps.chroma == 1 && caps.bit_depth_minus_eight == 0
+        assert caps.reserved1 == [0u32; 3] && caps.reserved3 == [0u32; 9] && caps.reserved4 == [0u8; 3]
+    }
+}
+
+test "unsupported AV1 is rejected even when a CUDA device exists" {
+    let format = StreamFormat.video_default(1920, 1080)?
+    match try DecodeCaps.query(.Av1).validate(.Av1, format) {
+        .Ok(_) => { assert false },
+        .Err(e) => { assert e.message.contains("does not support av1") },
+    }
+}
+
+test "NV12 output is required" {
+    let caps = cuda_limits()
+    assert cuda_accepts(caps, 1920, 1080)?
+    caps.output_format_mask = 2
+    assert !cuda_accepts(caps, 1920, 1080)?
+}
+
+test "dimensions and the rounded macroblock limit are enforced" {
+    let caps = cuda_limits()
+    for (width, height) in [(32u32, 1080u32), (1920, 8), (4112, 1080), (1920, 4112), (4096, 4096)] {
+        assert !cuda_accepts(caps, width, height)?
+    }
+    caps.max_macroblocks = 120 * 68
+    assert cuda_accepts(caps, 1920, 1080)?
+    caps.max_macroblocks -= 1
+    assert !cuda_accepts(caps, 1920, 1080)?
+}
+
+/// Needs the mock driver that tools/run_cuda_mock.py builds.
+test "the CUDA driver is asked on the selected context" {
+    provide { std.Unsafe } { provide { Host } {
+        let depth = match sys.open_library([c"libcuda.so.1"]) {
+            .Ok(library) => sys.symbol(library, c"mock_context_depth"),
+            .Err(_) => 0,
+        }
+        if depth == 0 {
+            sys.log("SKIPPED the CUDA mock test: run tools/run_cuda_mock.py")
+            return
+        }
+        let format = StreamFormat.video_default(1920, 1080)?
+        assert (try validate_cuda(0x1234, .H264, format)).is_ok()
+        assert (try validate_cuda(0x1234, .Av1, format)) is .Err(e) && e.message.contains("does not support av1")
+        assert (try validate_cuda(0x1234, .H265, format)) is .Err(e) && e.message.contains("CUDA status 801")
+        assert av.Calls.number(depth) == 0
+    } }
+}

@@ -44,24 +44,24 @@ test "4:4:4 requires its exact decode output and HEVC range extensions" {
 
 test "the graphics queue is excluded from every alias" {
     let families = [
-        ffmpeg.QueueFamily { idx: 0, num: 2, flags: vk.QUEUE_GRAPHICS_BIT },
-        ffmpeg.QueueFamily { idx: 0, num: 2, flags: vk.QUEUE_COMPUTE_BIT },
-        ffmpeg.QueueFamily { idx: 1, num: 2, flags: vk.QUEUE_VIDEO_DECODE_BIT_KHR },
+        av.QueueFamily { idx: 0, num: 2, flags: vk.QUEUE_GRAPHICS_BIT },
+        av.QueueFamily { idx: 0, num: 2, flags: vk.QUEUE_COMPUTE_BIT },
+        av.QueueFamily { idx: 1, num: 2, flags: vk.QUEUE_VIDEO_DECODE_BIT_KHR },
     ].to_vec()
     assert reserve_graphics_queue(mut families)? == (0u32, 1u32, 0u32)
     assert families[0].num == 1 && families[1].num == 1 && families[2].num == 2
 }
 
 test "a single graphics queue is rejected" {
-    let families = [ffmpeg.QueueFamily { idx: 0, num: 1, flags: vk.QUEUE_GRAPHICS_BIT }].to_vec()
+    let families = [av.QueueFamily { idx: 0, num: 1, flags: vk.QUEUE_GRAPHICS_BIT }].to_vec()
     assert (try reserve_graphics_queue(mut families)).is_err()
 }
 
 test "a single graphics queue is reserved when native families are separate" {
     let families = [
-        ffmpeg.QueueFamily { idx: 0, num: 1, flags: vk.QUEUE_GRAPHICS_BIT },
-        ffmpeg.QueueFamily { idx: 1, num: 2, flags: vk.QUEUE_COMPUTE_BIT | vk.QUEUE_TRANSFER_BIT },
-        ffmpeg.QueueFamily { idx: 2, num: 1, flags: vk.QUEUE_VIDEO_DECODE_BIT_KHR, video_caps: 1 },
+        av.QueueFamily { idx: 0, num: 1, flags: vk.QUEUE_GRAPHICS_BIT },
+        av.QueueFamily { idx: 1, num: 2, flags: vk.QUEUE_COMPUTE_BIT | vk.QUEUE_TRANSFER_BIT },
+        av.QueueFamily { idx: 2, num: 1, flags: vk.QUEUE_VIDEO_DECODE_BIT_KHR, video_caps: 1 },
     ].to_vec()
     assert reserve_graphics_queue(mut families)? == (0u32, 0u32, 1u32)
     assert families.len() == 2 && families[0].idx == 1 && families[1].idx == 2
@@ -87,7 +87,7 @@ test "capability checks require the exact profile, dimensions and a live device"
         profiles[profile_index(.H265, true)] = .Some(ProfileLimits { minimum: (64, 64), maximum: (3840, 2160) })
         profiles[format_profile_index(.H265, .Nv24) ?? 0] = .Some(ProfileLimits { minimum: (128, 128), maximum: (1920, 1080) })
         let owner = SharedVulkanDevice { cell: Shared.new(DeviceCell {
-            library: ffmpeg.Library {}, device: 0, profiles
+            library: av.Library {}, device: 0, profiles
             info: VulkanDeviceInfo { instance: 0, physical_device: 0, device: 0, graphics_queue: 0, graphics_queue_family_index: 0, graphics_queue_index: 0, api_version: 0 }
             failed: std.sync.Atomic.new(false), retiring: std.sync.Atomic.new(false), copy_queue: (0, 0)
         }) }
@@ -121,13 +121,36 @@ test "log text matches Rust's formatting" {
 
 test "a machine without a video decode queue is refused with the reason" {
     provide { std.Unsafe } { provide { Host } {
-        assert any_video_decode_queue() == any_video_decode_queue()
+        if ff_library() is .None { return }
         match move (try SharedVulkanDevice.create()) {
             .Ok(device) => {
+                sys.log("SKIPPED a Vulkan refusal test: this machine decodes video")
                 assert any_video_decode_queue() && device.info().device != 0
                 device.release()
             },
-            .Err(e) => { assert e is .Unavailable { .. } },
+            .Err(e) => {
+                sys.log("SharedVulkanDevice.create: ${e.message()}")
+                assert e is .Unavailable { subsystem, .. } && subsystem == .Vulkan
+                assert any_video_decode_queue() || e.message().contains("no Vulkan device exposes a video decode queue (") || e.message().contains("candidate Vulkan device default creation failed")
+            },
+        }
+    } }
+}
+
+test "a device FFmpeg creates but Qt cannot share is refused and freed" {
+    provide { std.Unsafe } { provide { Host } {
+        if ff_library() is .None { return }
+        let l = av.Library.load()?
+        let .Ok(entry) = vk.Entry.load() else {
+            sys.log("SKIPPED a Vulkan refusal test: no Vulkan loader")
+            return
+        }
+        match move open_candidate(l, entry, .Some(0), "tested", false) {
+            .Ok(cell) => {
+                sys.log("SKIPPED a Vulkan refusal test: this machine decodes video")
+                SharedVulkanDevice { cell: Shared.new(move cell) }.release()
+            },
+            .Err(reason) => { assert reason.starts_with("candidate Vulkan device tested ") },
         }
     } }
 }
