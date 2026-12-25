@@ -1,0 +1,166 @@
+/// Cloud DLSS overrides, mirroring the official GeForce NOW client.
+///
+/// The setting is stored as the exact wire object the official client sends in
+/// `requestedStreamingFeatures.dlssOverrides`. Every field is an enum value from the client's
+/// `DlssSrMode`, `DlssSrModel`, `DlssRrModel`, `DlssFgMode`, and `DlssFgModel`; zero means "use
+/// the game's own setting".
+namespace core_gfn.dlss
+
+pub const SETTING: str = "dlssOverrides"
+
+const SR_MODE_CUSTOM: i64 = 6
+const SR_CUSTOM_DEFAULT_SCALE: i64 = 75
+const SR_MINIMUM_SCALE: i64 = 33
+const SR_MAXIMUM_SCALE: i64 = 100
+const SR_MAXIMUM_MODEL: i64 = 14
+const RR_MAXIMUM_MODEL: i64 = 7
+const FG_MAXIMUM_MODEL: i64 = 3
+const FG_MODE_DYNAMIC: i64 = 1
+const FG_MULTIPLIERS: [i64; 4] = [3, 4, 5, 6]
+
+pub fn default_overrides() -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("srMode", core_app.json.i64(0))
+        .with("srModel", core_app.json.i64(0))
+        .with("srScale", core_app.json.i64(100))
+        .with("rrModel", core_app.json.i64(0))
+        .with("fgMode", core_app.json.i64(0))
+        .with("fgModel", core_app.json.i64(0))
+        .with("fgMultiplier", core_app.json.i64(0))
+        .into_value()
+}
+
+/// Input resolution percentage the official client pairs with each fixed SR mode.
+priv fn fixed_sr_scale(sr_mode: i64) -> Option<i64> {
+    match sr_mode {
+        0 | 5 => .Some(100)
+        3 => .Some(67)
+        2 => .Some(58)
+        1 => .Some(50)
+        4 => .Some(33)
+        _ => .None
+    }
+}
+
+/// A whole number, however it was written, saturating at the i64 range.
+priv fn integer(value: core_app.json.Ref, key: str) -> Option<i64> {
+    let .Some(number) = value.index(key).as_f64() else { return .None }
+    if !number.is_finite() || number.trunc() != number { return .None }
+    .Some(number.to_i64())
+}
+
+priv fn bounded(value: core_app.json.Ref, key: str, maximum: i64) -> i64 {
+    match integer(value, key) {
+        .Some(number) => if number >= 0 && number <= maximum { number } else { 0 }
+        .None => 0
+    }
+}
+
+/// Clamp every field to a known enum value and apply the official client's coupling: a model left
+/// to the game also leaves its mode to the game, fixed SR modes carry their fixed input
+/// resolution, and the multiplier only exists for Dynamic frame generation.
+pub fn normalize(value: core_app.json.Ref) -> core_app.json.Value {
+    let sr_model = bounded(value, "srModel", SR_MAXIMUM_MODEL)
+    let sr_mode = if sr_model == 0 { 0 } else { bounded(value, "srMode", SR_MODE_CUSTOM) }
+    let sr_scale = match fixed_sr_scale(sr_mode) {
+        .Some(scale) => scale
+        .None => std.num.clamp(integer(value, "srScale") ?? SR_CUSTOM_DEFAULT_SCALE, SR_MINIMUM_SCALE, SR_MAXIMUM_SCALE)
+    }
+    let fg_model = bounded(value, "fgModel", FG_MAXIMUM_MODEL)
+    let fg_mode = if fg_model == 0 { 0 } else { bounded(value, "fgMode", FG_MODE_DYNAMIC) }
+    let fg_multiplier: i64 = 0
+    if fg_mode == FG_MODE_DYNAMIC {
+        fg_multiplier = integer(value, "fgMultiplier") ?? 0
+        if fg_multiplier < FG_MULTIPLIERS[0] || fg_multiplier > FG_MULTIPLIERS[3] { fg_multiplier = FG_MULTIPLIERS[0] }
+    }
+    core_app.json.Object.new()
+        .with("srMode", core_app.json.i64(sr_mode))
+        .with("srModel", core_app.json.i64(sr_model))
+        .with("srScale", core_app.json.i64(sr_scale))
+        .with("rrModel", core_app.json.i64(bounded(value, "rrModel", RR_MAXIMUM_MODEL)))
+        .with("fgMode", core_app.json.i64(fg_mode))
+        .with("fgModel", core_app.json.i64(fg_model))
+        .with("fgMultiplier", core_app.json.i64(fg_multiplier))
+        .into_value()
+}
+
+/// The `requestedStreamingFeatures.dlssOverrides` object. Like the official client, the
+/// multiplier is omitted unless frame generation is Dynamic.
+pub fn session_request(settings: core_app.json.Value) -> core_app.json.Value {
+    let overrides = normalize(settings.index(SETTING))
+    if overrides.index("fgMode").as_i64() != .Some(FG_MODE_DYNAMIC) {
+        let _ = overrides.remove("fgMultiplier")
+    }
+    overrides
+}
+
+/// Which overrides the MES subscription response entitles or upsells, read the way the official
+/// client's ecommerce service reads `features.features` and `upsells`.
+pub fn entitlements(subscription: core_app.json.Value) -> core_app.json.Value {
+    let multipliers: Vec<core_app.json.Value> = []
+    for multiplier in FG_MULTIPLIERS {
+        if multiplier_entitled(subscription, multiplier) { multipliers.push(core_app.json.i64(multiplier)) }
+    }
+    core_app.json.Object.new()
+        .with("superResolution", capability(subscription, "SR"))
+        .with("frameGeneration", capability(subscription, "FG"))
+        .with("rayReconstruction", capability(subscription, "RR"))
+        .with("frameGenerationMultipliers", core_app.json.array(move multipliers))
+        .into_value()
+}
+
+/// A copy of the first entry of `features.features` with this key; null when there is none.
+priv fn feature(subscription: core_app.json.Value, key: str) -> core_app.json.Value {
+    let features = subscription.index("features").index("features")
+    for i in 0..features.len() {
+        if features.index_at(i).index("key").is_str(key) { return features.index_at(i).to_value() }
+    }
+    .Null
+}
+
+priv fn entitled(subscription: core_app.json.Value, key: str) -> bool {
+    let entry = feature(subscription, key)
+    let .Some(text) = entry.index("textValue").as_str() else { return false }
+    match try core_app.json.parse_str(text) {
+        .Ok(value) => match value {
+            .Null => false
+            .Bool(enabled) => enabled
+            .Number(_) => (value.as_f64() ?? 0.0) != 0.0
+            .String(inner) => !inner.is_empty()
+            .Array(items) => !items.is_empty()
+            .Object(_) => true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn upsell(subscription: core_app.json.Value, key: str) -> bool {
+    let upsells = subscription.index("upsells")
+    for i in 0..upsells.len() {
+        let entry = upsells.index_at(i)
+        if entry.index("key").is_str(key) && entry.index("booleanValue").is_true() { return true }
+    }
+    false
+}
+
+priv fn capability(subscription: core_app.json.Value, name: str) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("entitled", core_app.json.bool(entitled(subscription, "SUPPORTED_DLSS_OVERRIDE_$name")))
+        .with("upsell", core_app.json.bool(upsell(subscription, "SUPPORT_DLSS_OVERRIDE_$name")))
+        .into_value()
+}
+
+priv fn multiplier_entitled(subscription: core_app.json.Value, multiplier: i64) -> bool {
+    let label = "${multiplier}X"
+    let entry = feature(subscription, "SUPPORTED_DLSS_FG_MULTIPLIERS")
+    if entry.index("textValue").as_str() is .Some(text) {
+        return match try core_app.json.parse_str(text) {
+            .Ok(.Array(items)) => items.any({ item => item.index("value").is_str(label) && item.index("isEntitled").is_true() })
+            .Ok(.Bool(enabled)) => enabled
+            _ => false
+        }
+    }
+    let values = entry.index("setValue")
+    for i in 0..values.len() { if values.index_at(i).is_str(label) { return true } }
+    false
+}

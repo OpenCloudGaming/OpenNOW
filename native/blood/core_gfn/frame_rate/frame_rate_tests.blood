@@ -1,0 +1,120 @@
+namespace core_gfn.frame_rate
+
+priv fn parsed(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn capabilities(backend: str, codec: str) -> core_app.json.Value {
+    parsed("{\"protocolVersion\":8,\"videoBackends\":[{\"backend\":\"$backend\",\"platform\":\"linux\",\"available\":true,\"codecs\":[{\"codec\":\"$codec\",\"available\":true,\"colorQualities\":[\"8bit_420\"]}]}]}")
+}
+
+priv fn descriptor(choices: core_app.json.Value, value: i64) -> core_app.json.Value {
+    for i in 0..choices.len() {
+        if choices.index_at(i).index("value").as_i64() == .Some(value) { return choices.index_at(i).to_value() }
+    }
+    .Null
+}
+
+priv fn disabled(settings: core_app.json.Value, capabilities: core_app.json.Value, value: i64) -> bool {
+    let entry = descriptor(frame_rate_choices(settings, capabilities), value)
+    assert entry.index("disabled").is_bool()
+    entry.index("disabled").is_true()
+}
+
+priv fn reason(settings: core_app.json.Value, capabilities: core_app.json.Value) -> str {
+    descriptor(frame_rate_choices(settings, capabilities), 360).index("reason").str_or("").clone()
+}
+
+test "supported frame rates end at the documented top tier" {
+    let want: [i64; 8] = [30, 60, 90, 120, 144, 165, 240, 360]
+    assert SUPPORTED_FRAME_RATES == want
+}
+
+test "frame rates snap to supported modes before requesting allocation" {
+    let cases: Vec<(i64, i64)> = [
+        (0, 30), (58, 30), (59, 60), (89, 60), (90, 90), (119, 90), (120, 120), (143, 120)
+        (144, 144), (164, 144), (165, 165), (239, 165), (240, 240), (359, 240), (360, 360), (999, 360)
+    ]
+    for (requested, expected) in cases { assert snap_frame_rate(requested) == expected }
+    assert request_frame_rate(parsed(r#"{"fps":164,"codec":"h265"}"#), parsed("{}"), 1920, 1080) == 144
+}
+
+test "resolution ceiling is documented full hd only" {
+    assert resolution_ceiling(1920, 1080) == 360
+    assert resolution_ceiling(1920, 1200) == 360
+    let others: Vec<(i64, i64)> = [
+        (1280, 720), (1600, 900), (1920, 1440), (2560, 1440), (2560, 1600)
+        (3440, 1440), (3840, 2160), (5120, 1440), (3840, 1080), (2560, 1080)
+    ]
+    for (width, height) in others { assert resolution_ceiling(width, height) == 240 }
+}
+
+test "only the top tier is conditional and every rate reports a reason" {
+    let hardware = capabilities("vaapi", "h265")
+    let choices = frame_rate_choices(parsed(r#"{"resolution":"1920x1080","codec":"h265","nativeVideoBackend":"auto"}"#), hardware)
+    assert choices.len() == SUPPORTED_FRAME_RATES.len()
+    for rate in [30i64, 60, 90, 120, 144, 165, 240] {
+        let entry = descriptor(choices, rate)
+        assert entry.index("disabled").as_bool() == .Some(false)
+        assert entry.get("reason").is_some() && entry.index("reason").is_null()
+    }
+    assert descriptor(choices, 360).index("disabled").as_bool() == .Some(false)
+    let wide = parsed(r#"{"resolution":"2560x1440","codec":"h265","nativeVideoBackend":"auto"}"#)
+    assert disabled(wide, hardware, 360)
+    assert reason(wide, hardware).contains("full HD (1920x1080 or 1920x1200) only")
+    assert !disabled(wide, hardware, 240)
+}
+
+test "top tier requires a hardware decoder for the selected codec" {
+    let full_hd = parsed(r#"{"resolution":"1920x1200","codec":"av1","nativeVideoBackend":"auto"}"#)
+    let software_only = parsed(r#"{"videoBackends":[{"backend":"software","available":true,"codecs":[{"codec":"av1","available":true}]}]}"#)
+    assert disabled(full_hd, software_only, 360)
+    assert reason(full_hd, software_only).contains("needs a hardware video decoder")
+    assert disabled(full_hd, capabilities("vaapi", "h265"), 360)
+    let explicit_backend = parsed(r#"{"resolution":"1920x1200","codec":"h264","nativeVideoBackend":"cuda"}"#)
+    assert disabled(explicit_backend, capabilities("vaapi", "h264"), 360)
+    let nvdec_alias = parsed(r#"{"resolution":"1920x1200","codec":"av1","nativeVideoBackend":"nvdec"}"#)
+    assert !disabled(nvdec_alias, capabilities("cuda", "av1"), 360)
+    let unavailable = parsed(r#"{"videoBackends":[{"backend":"vaapi","available":false,"codecs":[{"codec":"h265","available":true}]}]}"#)
+    assert disabled(full_hd, unavailable, 360)
+    assert disabled(full_hd, parsed("{}"), 360)
+}
+
+priv fn request(settings: str, capabilities: core_app.json.Value, entitled: i64, width: i64, height: i64) -> i64 {
+    let params = core_app.json.Object.new()
+        .with("runtimeCapabilities", capabilities.clone())
+        .with("maxEntitledFps", core_app.json.i64(entitled))
+        .into_value()
+    request_frame_rate(parsed(settings), params, width, height)
+}
+
+test "request rate applies the resolution device and entitlement ceiling" {
+    let hardware = capabilities("vaapi", "h265")
+    let software = parsed(r#"{"videoBackends":[{"backend":"software","available":true,"codecs":[{"codec":"h265","available":true}]}]}"#)
+    let settings = r#"{"resolution":"1920x1080","fps":360,"codec":"h265","nativeVideoBackend":"auto"}"#
+    assert request(settings, hardware, 360, 1920, 1080) == 360
+    assert request(settings, software, 360, 1920, 1080) == 240
+    assert request(settings, parsed("{}"), 360, 1920, 1080) == 240
+    assert request(settings, parsed(r#"{"videoBackends":[]}"#), 360, 1920, 1080) == 240
+    assert request(settings, hardware, 0, 1920, 1080) == 240
+    assert request(settings, hardware, 240, 1920, 1080) == 240
+    assert request(settings, hardware, 120, 1920, 1080) == 120
+    assert request(settings, hardware, 360, 2560, 1440) == 240
+    assert request(r#"{"resolution":"1920x1080","fps":999,"codec":"h265"}"#, hardware, 360, 1920, 1080) == 360
+    assert request(r#"{"resolution":"1920x1080","fps":120,"codec":"h265"}"#, software, 0, 1920, 1080) == 120
+}
+
+test "legacy software preference never qualifies for the top tier" {
+    let hardware = capabilities("vaapi", "h264")
+    let software = r#"{"resolution":"1920x1080","fps":360,"codec":"h264","nativeVideoBackend":"auto","decoderPreference":"software"}"#
+    assert request(software, hardware, 360, 1920, 1080) == 240
+    let auto = r#"{"resolution":"1920x1080","fps":360,"codec":"h264","nativeVideoBackend":"auto","decoderPreference":"auto"}"#
+    assert request(auto, hardware, 360, 1920, 1080) == 360
+}
+
+test "auto selection accepts any hardware codec without mutating inputs" {
+    let settings = parsed(r#"{"resolution":"1920x1080","codec":"auto","nativeVideoBackend":"auto"}"#)
+    let original = settings.clone()
+    assert !disabled(settings, capabilities("vulkan", "h265"), 360)
+    assert settings == original
+    assert !disabled(settings, parsed("{}"), 240)
+    assert disabled(settings, parsed("{}"), 360)
+}

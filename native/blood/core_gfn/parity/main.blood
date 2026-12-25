@@ -23,7 +23,12 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
     let input = std.sys.Stdio.read_all_bytes(1024 * 1024 * 1024)?.to_str()?
     let out = std.bytes.Bytes.new()
     for line in input.lines() {
-        if name == "qr" { qr(line, mut out) } else {
+        if name == "qr" { qr(line, mut out) }
+        else if name == "uni" { uni(line, mut out) }
+        else if name == "lower" { out.push_str(core_gfn.text.to_lowercase(line)) }
+        else if name == "dlss" { dlss(line, mut out) }
+        else if name == "frame_rate" { frame_rate(line, mut out) }
+        else {
             std.sys.Stdio.eprintln("unknown function: $name")
             return 2
         }
@@ -40,4 +45,56 @@ priv fn qr(line: str, mut out: std.bytes.Bytes) {
         let rows = core_gfn.qr.rows(data)?
         out.push_str(std.text.join(rows, "/"))
     } catch { core_gfn.qr.TooLong { .. } => out.push_str("ERR") }
+}
+
+/// Case and class of each scalar value from 0 up to the number on the line.
+priv fn uni(line: str, mut out: std.bytes.Bytes) {
+    for c in 0u32..=(std.num.parse_u64(line) ?? 0).to_u32() {
+        if c >= 0xd800 && c <= 0xdfff { continue }
+        let s = std.text.from_scalar(c)
+        let k = std.text.Char(c)
+        out.push_str("${hex(s)} ${hex(core_gfn.text.to_lowercase(s))} ${std.text.is_alphanumeric(k)} ${std.text.is_whitespace(k)} ${hex(core_gfn.text.to_uppercase(s))}\n")
+    }
+}
+
+priv fn hex(s: str) -> str {
+    let digits: Vec<str> = []
+    for c in s.chars() {
+        let text: str = ""
+        let shift: u32 = 24
+        while shift > 0 {
+            shift -= 4
+            if text.is_empty() && shift > 0 && (c >> shift) == 0 { continue }
+            let d = ((c >> shift) & 15).to_u64()
+            text.push("0123456789abcdef"[d..d + 1])
+        }
+        digits.push(text)
+    }
+    std.text.join(digits, "+")
+}
+
+/// A JSON document in; its normalized overrides, session request and entitlements out.
+priv fn dlss(line: str, mut out: std.bytes.Bytes) {
+    match try core_app.json.parse_str(line) {
+        .Ok(value) => {
+            core_gfn.dlss.normalize(value.index(core_gfn.dlss.SETTING)).write_to(mut out)
+            core_gfn.dlss.session_request(value).write_to(mut out)
+            core_gfn.dlss.entitlements(value).write_to(mut out)
+        }
+        .Err(_) => out.push_str("ERR")
+    }
+}
+
+/// `{"settings","params","width","height"}` in; the requested rate and the rate choices out.
+priv fn frame_rate(line: str, mut out: std.bytes.Bytes) {
+    match try core_app.json.parse_str(line) {
+        .Ok(value) => {
+            let settings = value.index("settings").to_value()
+            let params = value.index("params").to_value()
+            let rate = core_gfn.frame_rate.request_frame_rate(settings, params, value.index("width").as_i64() ?? 0, value.index("height").as_i64() ?? 0)
+            out.push_str("$rate ")
+            core_gfn.frame_rate.frame_rate_choices(settings, params.index("runtimeCapabilities").to_value()).write_to(mut out)
+        }
+        .Err(_) => out.push_str("ERR")
+    }
 }

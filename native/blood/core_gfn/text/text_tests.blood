@@ -1,0 +1,11 @@
+namespace core_gfn.text
+
+test "lowercase follows Rust for sigma and dotted I" {
+    assert to_lowercase("ΟΔΟΣ ΣΑΣ. Σ") == "οδος σας. σ"
+    assert to_lowercase("İzmir ÄB") == "i\u{307}zmir äb"
+}
+
+test "uppercase expands characters with a longer uppercase" {
+    assert to_uppercase("straße ﬀree ΐ é") == "STRASSE FFREE Ι\u{308}\u{301} É"
+    assert to_uppercase("free") == "FREE"
+}
