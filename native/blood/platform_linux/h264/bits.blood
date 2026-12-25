@@ -66,13 +66,6 @@ pub fn BitReader.read_bits(mut r: BitReader, count: u32) -> u32 fails { ParseErr
 
 pub fn BitReader.read_bit(mut r: BitReader) -> bool fails { ParseError } { r.read_bits(1)? == 1 }
 
-/// A two's complement number of `count` bits, 1 to 31.
-pub fn BitReader.read_bits_signed(mut r: BitReader, count: u32) -> i32 fails { ParseError } {
-    let out = r.read_bits(count)?
-    let unused: u32 = 32 - count
-    (out << unused).to_i32() >> unused.to_i32()
-}
-
 pub fn BitReader.skip_bits(mut r: BitReader, count: u64) fails { ParseError } {
     let left = count
     while left > 0 {

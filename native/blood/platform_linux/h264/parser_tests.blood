@@ -54,12 +54,6 @@ test "emulation prevention is skipped only when asked" {
     assert escaped.num_epb() == 1
 }
 
-test "signed bits are two's complement" {
-    let r = BitReader.new([0b1111_0111], false)
-    assert r.read_bits_signed(4)? == -1
-    assert r.read_bits_signed(4)? == 7
-}
-
 test "every NAL unit of the Chromium stream is found" {
     provide { std.sys.Host } {
         let data = stream("test-25fps.h264")?
