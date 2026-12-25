@@ -114,6 +114,10 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
         qputenv("QT_D3D_NO_VBLANK_THREAD", "1");
     if (!qEnvironmentVariableIsSet("QT_QPA_UPDATE_IDLE_TIME"))
         qputenv("QT_QPA_UPDATE_IDLE_TIME", "0");
+    // Lowering the limit on a live swapchain leaves the spare slot in its waitable object,
+    // so every stream frame would still queue for one extra refresh.
+    if (!qEnvironmentVariableIsSet("QT_D3D_MAX_FRAME_LATENCY"))
+        qputenv("QT_D3D_MAX_FRAME_LATENCY", "1");
 #endif
     qputenv("QT_TLS_BACKEND", "schannel");
     QElapsedTimer startupTimer;

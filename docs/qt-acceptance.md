@@ -30,6 +30,9 @@ alpha composition. Internal QML overlays remain on the same video surface.
 Windows startup defaults `QT_QPA_UPDATE_IDLE_TIME` to `0` before Qt creates the
 application, preserving explicit overrides. This removes Qt's extra update-request idle
 timer delay while retaining coalesced requests. It does not start a polling render loop.
+Startup also defaults `QT_D3D_MAX_FRAME_LATENCY` to `1`, preserving explicit overrides. Qt
+creates its swapchains with a limit of two, and lowering that on a live swapchain does not
+take back the second slot of its waitable object, so frames kept queuing one refresh longer.
 
 During a stream, fixed-refresh presentation requests a maximum queue latency of one
 through the Qt swapchain's waitable interface. Cloud G-Sync can select tearing-enabled,

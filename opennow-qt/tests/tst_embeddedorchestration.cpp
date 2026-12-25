@@ -3392,6 +3392,17 @@ private slots:
         QVERIFY(end > setting);
     }
 
+    void windowsSwapchainsStartWithOneQueuedFrame()
+    {
+        const auto main = source(QStringLiteral("src/app/ApplicationStartup.cpp"));
+        const auto guard = main.indexOf(QStringLiteral("if (!qEnvironmentVariableIsSet(\"QT_D3D_MAX_FRAME_LATENCY\"))"));
+        const auto setting = main.indexOf(QStringLiteral("qputenv(\"QT_D3D_MAX_FRAME_LATENCY\", \"1\")"));
+        const auto application = main.indexOf(QStringLiteral("QGuiApplication application"));
+        QVERIFY(guard >= 0);
+        QVERIFY(setting > guard);
+        QVERIFY(application > setting);
+    }
+
     void virtualControllerEdgesAreCommittedBeforeFixtureAdvances()
     {
         const auto smoke = source(QStringLiteral("src/acceptance/SmokeAcceptance.cpp"));
