@@ -3,7 +3,7 @@ namespace base.net
 /// Seconds the person's clock is east of UTC now. The C library reads the zone once per process, so it is
 /// told to read it again, or a zone changed while the program runs would go unnoticed.
 pub fn local_offset() -> i64 needs { SystemSettings, std.sys.Clock } fails { std.sys.IoError } {
-    if !std.os.windows() { SystemSettings.reread_zone() }
+    if !(std.os.target() is .Windows) { SystemSettings.reread_zone() }
     std.sys.Clock.zone_offset(std.sys.Clock.wall())?
 }
 
