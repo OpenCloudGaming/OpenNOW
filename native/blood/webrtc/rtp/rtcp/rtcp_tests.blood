@@ -102,8 +102,7 @@ test "fuzz failures" {
         ],
     ]
     for c in cases {
-        read(c)
-        for n in 0..c.len() { read(c[..n]) }
+        for n in 0..=c.len() { assert read(c[..n]).len() <= n / 4 }
     }
 }
 

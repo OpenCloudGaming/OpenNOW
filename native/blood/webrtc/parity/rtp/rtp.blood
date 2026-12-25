@@ -1,0 +1,431 @@
+/// The Blood side of the RTP parity check: one answer per input line, as `rust/src/main.rs` gives
+/// them. See `run.py`.
+namespace webrtc.parity.rtp
+
+/// Reads the cases from standard input. `bench ROUNDS` times the hot paths over them instead.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, webrtc.Native } {
+    let .Some(bytes) = (try std.sys.Stdio.read_all_bytes(1 << 30)).ok() else { return 2 }
+    let .Some(input) = (try bytes.to_str()).ok() else { return 2 }
+    match try go(args, input) {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("${e}")
+            1
+        }
+    }
+}
+
+priv fn go(args: Vec<str>, input: str) needs { std.sys.Stdio, webrtc.Native } fails { webrtc.crypto.DtlsError } {
+    let zero: [u8; 60] = [0; 60]
+    let s = State {
+        tx: webrtc.rtp.SrtpContext.new(.Aes128CmSha1_80, zero, true)?
+        rx: webrtc.rtp.SrtpContext.new(.Aes128CmSha1_80, zero, true)?
+    }
+    defer s.free()
+    if args.len() == 2 && args[0] == "bench" { return bench(mut s, input, num(args[1]))? }
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        out.push_str(answer(mut s, line)?)
+        out.push_byte('\n')
+    }
+    let _ = try std.sys.Stdio.write_out(out)
+}
+
+priv linear struct State { tx: webrtc.rtp.SrtpContext, rx: webrtc.rtp.SrtpContext }
+
+priv fn State.free(move s: State) needs { webrtc.Native } {
+    let State { tx, rx } = move s
+    tx.free()
+    rx.free()
+}
+
+priv fn hex(s: str) -> Vec<u8> { if s == "-" { [] } else { std.enc.hex_decode_vec(s) ?? [] } }
+priv fn text(b: [u8]) -> str { if b.is_empty() { "-" } else { std.enc.hex_str(b) } }
+priv fn num(s: str) -> u64 { (try std.text.parse_u64(s)).ok() ?? 0 }
+priv fn opt(s: str) -> Option<u64> { if s == "-" { .None } else { .Some(num(s)) } }
+priv fn show<T: std.Show>(v: Option<T>) -> str { match v { .Some(x) => "${x}", .None => "-" } }
+
+priv const T0: u64 = 10_000_000_000_000_000
+
+priv fn whole(ns: u64) -> u64 { (ns + 500_000_000) / webrtc.NS_PER_SEC * webrtc.NS_PER_SEC }
+
+priv fn split_once(s: str, by: str) -> (str, str) {
+    let parts: Vec<str> = []
+    for p in s.split(by) { parts.push(p.clone()) }
+    (parts[0].clone(), parts[1].clone())
+}
+
+priv fn ext_map(s: str) -> webrtc.rtp.ExtensionMap {
+    if s == "std" { return webrtc.rtp.ExtensionMap.standard() }
+    let m = webrtc.rtp.ExtensionMap.empty()
+    if s == "none" { return m }
+    for part in s.split(",") {
+        let (id, uri) = split_once(part.clone(), "=")
+        m.set(num(id).to_u8(), webrtc.rtp.Extension.from_sdp_uri(uri))
+    }
+    m
+}
+
+priv fn media(v: Option<webrtc.media.MediaTime>) -> str { match v { .Some(t) => "${t.numer()}/${t.denom()}", .None => "-" } }
+
+priv fn header(h: webrtc.rtp.RtpHeader) -> str {
+    let e = h.ext_vals
+    let orientation: Option<u64> = match e.video_orientation {
+        .Some(.Deg0) => .Some(0), .Some(.Deg90) => .Some(90), .Some(.Deg180) => .Some(180), .Some(.Deg270) => .Some(270), .None => .None,
+    }
+    let timing = match e.video_timing {
+        .Some(v) => "${v.flags}:${v.encode_start}:${v.encode_finish}:${v.packetize_complete}:${v.last_left_pacer}",
+        .None => "-",
+    }
+    let ntp: Option<u64> = if e.abs_capture_time is .Some(t) { .Some(t.capture_time) } else { .None }
+    let offset: Option<i64> = if e.abs_capture_time is .Some(t) { t.clock_offset } else { .None }
+    let rid: Option<str> = if e.rid is .Some(v) { .Some(v.to_text()) } else { .None }
+    let rrid: Option<str> = if e.rid_repair is .Some(v) { .Some(v.to_text()) } else { .None }
+    let mid: Option<str> = if e.mid is .Some(v) { .Some(v.to_text()) } else { .None }
+    let csrc = ""
+    for i in 0..h.csrc_count {
+        if i > 0 { csrc.push(",") }
+        csrc.push("${h.csrc[i]}")
+    }
+    let s = "v${h.version} p${h.has_padding} x${h.has_extension} m${h.marker} pt${h.payload_type.value} seq${h.sequence_number} ts${h.timestamp}"
+    s.push(" ssrc${h.ssrc.value} csrc[${csrc}] len${h.header_len} level=${show(e.audio_level)} voice=${show(e.voice_activity)}")
+    s.push(" orient=${show(orientation)} content=${show(e.video_content_type)} toffset=${show(e.tx_time_offs)} send=${show(e.abs_send_time)}")
+    s.push(" ntp=${show(ntp)} offset=${show(offset)} cc=${show(e.transport_cc)} min=${media(e.play_delay_min)} max=${media(e.play_delay_max)}")
+    s.push(" timing=${timing} rid=${show(rid)} rrid=${show(rrid)} mid=${show(mid)} mark=${show(e.frame_mark)}")
+    s
+}
+
+priv fn report(r: webrtc.rtp.ReceptionReport) -> str {
+    "(${r.ssrc} ${r.fraction_lost} ${r.packets_lost} ${r.max_seq} ${r.jitter} ${r.last_sr_time} ${r.last_sr_delay})"
+}
+
+priv fn reports(l: [webrtc.rtp.ReceptionReport]) -> str {
+    let s = ""
+    for r in l { s.push(report(r)) }
+    s
+}
+
+priv fn sender_info(i: webrtc.rtp.SenderInfo) -> str {
+    "ssrc${i.ssrc} ntp=${i.ntp_time} rtp${i.rtp_time.numer()}/${i.rtp_time.denom()} ${i.sender_packet_count} ${i.sender_octet_count}"
+}
+
+priv fn nacks(l: [webrtc.rtp.NackEntry]) -> str {
+    let s = ""
+    for n in l { s.push("(${n.pid} ${n.blp})") }
+    s
+}
+
+priv fn status(s: webrtc.rtp.PacketStatus) -> u64 {
+    match s { .NotReceived => 0, .ReceivedSmallDelta => 1, .ReceivedLargeOrNegativeDelta => 2, .Unknown => 3 }
+}
+
+priv fn twcc(t: webrtc.rtp.Twcc) -> str {
+    let s = "twcc ${t.sender_ssrc} ${t.ssrc} ${t.base_seq} ${t.status_count} ${t.reference_time} ${t.feedback_count} "
+    for c in t.chunks {
+        s.push(match c {
+            .Run { status: st, count } => "R${status(st)}:$count",
+            .VectorSingle { bits, filled } => "S$bits:$filled",
+            .VectorDouble { bits, filled } => "D$bits:$filled",
+        })
+    }
+    for d in t.delta { s.push(match d { .Small(v) => "s$v", .Large(v) => "l$v" }) }
+    s
+}
+
+priv fn remb(r: webrtc.rtp.Remb) -> str {
+    let s = "remb_${r.sender_ssrc}_${r.bitrate.to_bits()}_["
+    for i in 0..r.ssrcs.len() {
+        if i > 0 { s.push(",_") }
+        s.push("${r.ssrcs[i]}")
+    }
+    s.push("]")
+    s
+}
+
+priv fn sdes(d: webrtc.rtp.Sdes) -> str {
+    let s = "(${d.ssrc}"
+    for (k, v) in d.values { s.push(" ${k.to_wire()}=${text(std.bytes.of_str(v))}") }
+    s.push(")")
+    s
+}
+
+priv fn rtcp(r: webrtc.rtp.Rtcp) -> str {
+    match r {
+        .SenderReport(v) => "sr ${sender_info(v.sender_info)} ${reports(v.reports)}",
+        .ReceiverReport(v) => "rr ${v.sender_ssrc} ${reports(v.reports)}",
+        .ExtendedReport(v) => {
+            let s = "xr ${v.ssrc}"
+            for b in v.blocks {
+                match b {
+                    .Rrtr(t) => { s.push(" rrtr ntp=${t.ntp_time}") }
+                    .Dlrr(d) => {
+                        s.push(" dlrr")
+                        for i in d.items { s.push(" (${i.ssrc} ${i.last_rr_time} ${i.last_rr_delay})") }
+                    }
+                }
+            }
+            s
+        }
+        .SourceDescription(v) => {
+            let s = "sdes "
+            for d in v.reports { s.push(sdes(d)) }
+            s
+        }
+        .Goodbye(v) => {
+            let s = "bye"
+            for x in v.reports { s.push(" $x") }
+            s
+        }
+        .Nack(v) => "nack ${v.sender_ssrc} ${v.ssrc} ${nacks(v.reports)}",
+        .Pli(v) => "pli ${v.sender_ssrc} ${v.ssrc}",
+        .Fir(v) => {
+            let s = "fir ${v.sender_ssrc} "
+            for e in v.reports { s.push("(${e.ssrc} ${e.seq_no})") }
+            s
+        }
+        .Twcc(v) => twcc(v),
+        .Remb(v) => remb(v),
+        .AppSpecificFeedback(v) => "app ${v.sender_ssrc} ${v.media_ssrc} ${text(v.payload)}",
+    }
+}
+
+priv fn feedback(f: webrtc.rtp.RtcpFb) -> str {
+    let what = match f {
+        .SenderInfo(v) => "info ${sender_info(v)}",
+        .ReceptionReport(v) => "report ${report(v)}",
+        .DlrrItem(v) => "dlrr ${v.last_rr_time} ${v.last_rr_delay}",
+        .Rrtr { rrtr, .. } => "rrtr ntp=${rrtr.ntp_time}",
+        .SourceDescription(v) => sdes(v),
+        .Goodbye(_) => "bye",
+        .Nack { reports: l, .. } => "nack ${nacks(l)}",
+        .Pli(_) => "pli",
+        .Fir(v) => "fir ${v.seq_no}",
+        .Twcc(v) => twcc(v),
+        .Remb(v) => remb(v),
+        .AppSpecificFeedback(v) => "app ${text(v.payload)}",
+    }
+    "<${f.ssrc()} ${f.is_for_rx()} $what>"
+}
+
+/// Puts every NTP time on a whole second.
+priv fn rounded(r: webrtc.rtp.Rtcp) -> webrtc.rtp.Rtcp {
+    match r {
+        .SenderReport(v) => {
+            let x = v.clone()
+            x.sender_info.ntp_time = whole(x.sender_info.ntp_time)
+            .SenderReport(x)
+        }
+        .ExtendedReport(v) => {
+            let blocks: Vec<webrtc.rtp.ReportBlock> = []
+            for b in v.blocks { blocks.push(match b { .Rrtr(t) => .Rrtr(webrtc.rtp.Rrtr { ntp_time: whole(t.ntp_time) }), .Dlrr(_) => b.clone() }) }
+            .ExtendedReport(webrtc.rtp.ExtendedReport { ssrc: v.ssrc, blocks })
+        }
+        _ => r.clone(),
+    }
+}
+
+priv fn compound(a: Vec<str>) -> str {
+    let max = num(a[1])
+    let q: std.VecDeque<webrtc.rtp.Rtcp> = std.VecDeque.new()
+    for d in a[2..] { webrtc.rtp.Rtcp.read_packet(hex(d), mut q) }
+    let s = ""
+    let copy: std.VecDeque<webrtc.rtp.Rtcp> = std.VecDeque.new()
+    let queue: std.VecDeque<webrtc.rtp.Rtcp> = std.VecDeque.new()
+    while q.pop_front() is .Some(r) {
+        s.push("[${rtcp(r)}]")
+        queue.push_back(rounded(r))
+        copy.push_back(r)
+    }
+    for f in webrtc.rtp.RtcpFb.from_rtcp(mut copy) { s.push(feedback(f)) }
+    loop {
+        let out: Vec<u8> = Vec.filled(max, 0)
+        let n = webrtc.rtp.Rtcp.write_packet(mut queue, mut out)
+        s.push(" wrote=${text(out[..n])}")
+        if n == 0 { break }
+    }
+    s.push(" left=${queue.len()}")
+    s
+}
+
+priv fn header_case(a: Vec<str>) -> str {
+    let buf = hex(a[4])
+    let .Some(h) = webrtc.rtp.RtpHeader.parse(buf, ext_map(a[1])) else { return "none" }
+    let s = header(h)
+    if opt(a[3]) is .Some(now) {
+        h.ext_vals.update_absolute_send_time(now)
+        s.push(" sent=${show(h.ext_vals.abs_send_time)}")
+    }
+    if h.ext_vals.abs_capture_time is .Some(t) {
+        h.ext_vals.abs_capture_time = .Some(webrtc.rtp.AbsCaptureTime { capture_time: whole(t.capture_time), clock_offset: t.clock_offset })
+    }
+    let out: Vec<u8> = Vec.filled(4096, 0)
+    let n = h.write_to(mut out, ext_map(a[2]))
+    s.push(" wrote=${text(out[..n])}")
+    let body = buf[h.header_len..]
+    let left: Option<u64> = if webrtc.rtp.RtpHeader.unpad_payload(body) is .Some(b) { .Some(b.len()) } else { .None }
+    s.push(" unpad=${show(left)} rtx=${show(webrtc.rtp.RtpHeader.read_original_sequence_number(body))}")
+    s
+}
+
+priv fn remap_case(a: Vec<str>) -> str {
+    let m = ext_map(a[1])
+    let audio = a[2] == "audio"
+    for other in a[3..] { m.remap(ext_map(other).by_media_type(audio)) }
+    let s = ""
+    for (id, e) in m.cloned_with_type(true).by_media_type(true) { s.push("$id=${e.as_uri()},") }
+    s.push(" | ")
+    for (id, e) in m.cloned_with_type(false).by_media_type(false) { s.push("$id=${e.as_uri()},") }
+    s
+}
+
+priv fn receive_case(a: Vec<str>) -> str {
+    let r = webrtc.rtp.TwccRecvRegister.new(num(a[1]))
+    let s = ""
+    for op in a[2..] {
+        let rest = op[1..].clone()
+        if op.byte(0) == 'u' {
+            let (seq, at) = split_once(rest, ":")
+            r.update_seq(num(seq), T0 + num(at) * webrtc.NS_PER_US)
+        } else if op.byte(0) == 'b' {
+            if r.build_report(num(rest)) is .Some(t) {
+                let b: Vec<u8> = Vec.filled(20_000, 0)
+                let packet = webrtc.rtp.Rtcp.Twcc(t.clone())
+                packet.write(mut b, 0)
+                s.push("[${twcc(t)} ${text(b[..packet.length_words() * 4])}]")
+            } else {
+                s.push("-")
+            }
+        } else {
+            let loss: Option<u32> = if r.loss() is .Some(l) { .Some(l.to_bits()) } else { .None }
+            s.push(show(loss))
+        }
+        s.push(" ${r.has_unreported()} ${show(r.max_seq())} ")
+    }
+    s
+}
+
+priv fn from_t0(t: Option<u64>) -> str {
+    let .Some(x) = t else { return "-" }
+    if x >= T0 { "${x - T0}" } else { "-${T0 - x}" }
+}
+
+priv fn send_case(a: Vec<str>) -> str {
+    let r = webrtc.rtp.TwccSendRegister.new(num(a[1]))
+    let s = ""
+    let report_no: u64 = 0
+    for op in a[2..] {
+        let (x, y) = split_once(op[1..].clone(), ":")
+        if op.byte(0) == 'r' {
+            r.register_seq(num(x), T0 + num(y) * webrtc.NS_PER_US)
+        } else if op.byte(0) == 'a' {
+            let .Some(t) = webrtc.rtp.Twcc.parse(hex(y)) else {
+                s.push("bad ")
+                continue
+            }
+            report_no += 1
+            if r.apply_report(t, T0 + num(x) * webrtc.NS_PER_US) {
+                for rec in r.records() {
+                    if rec.report is .Some(p) { if p.report_no == report_no { s.push("${rec.seq}@${from_t0(p.remote_time)} ") } }
+                }
+                s.push("ok ")
+            } else {
+                s.push("no ")
+            }
+        } else {
+            let loss: Option<u32> = if r.loss(num(x) * webrtc.NS_PER_US, T0 + num(y) * webrtc.NS_PER_US) is .Some(l) { .Some(l.to_bits()) } else { .None }
+            s.push("${show(loss)} ${show(r.rtt())} ")
+        }
+    }
+    s
+}
+
+priv fn keys(mut s: State, a: Vec<str>) needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
+    let profile = webrtc.rtp.SrtpProfile.from_id(num(a[1]).to_u32()) ?? .Aes128CmSha1_80
+    let material = hex(a[3])
+    let left = a[2] == "1"
+    let tx = webrtc.rtp.SrtpContext.new(profile, material, left)?
+    errdefer tx.free()
+    let rx = webrtc.rtp.SrtpContext.new(profile, material, left)?
+    std.mem.replace(mut s.tx, move tx).free()
+    std.mem.replace(mut s.rx, move rx).free()
+}
+
+priv fn answer(mut s: State, line: str) -> str needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
+    let a: Vec<str> = []
+    for w in line.split(" ") { a.push(w.clone()) }
+    match a[0] {
+        "H" => header_case(a),
+        "C" => compound(a),
+        "X" => {
+            let (p, v) = (opt(a[1]), num(a[2]))
+            "${webrtc.rtp.extend_u7(p, v.to_u8())} ${webrtc.rtp.extend_u8(p, v.to_u8())} ${webrtc.rtp.extend_u15(p, v.to_u16())} ${webrtc.rtp.extend_u16(p, v.to_u16())} ${webrtc.rtp.extend_u32(p, v.to_u32())}"
+        }
+        "N" => {
+            let seqs: Vec<webrtc.rtp.SeqNo> = []
+            webrtc.rtp.NackEntry { pid: num(a[2]).to_u16(), blp: num(a[3]).to_u16() }.seq_nos_into(webrtc.rtp.SeqNo.new(num(a[1])), mut seqs)
+            let out = ""
+            for q in seqs { out.push("$q ") }
+            out
+        }
+        "M" => remap_case(a),
+        "T" => receive_case(a),
+        "S" => send_case(a),
+        "K" => {
+            keys(mut s, a)?
+            "keys"
+        }
+        "R" => {
+            let buf = hex(a[2])
+            let .Some(h) = webrtc.rtp.RtpHeader.parse(buf, webrtc.rtp.ExtensionMap.standard()) else { return "none" }
+            text(s.tx.protect_rtp(buf, h, num(a[1]))?)
+        }
+        "U" => {
+            let buf = hex(a[2])
+            let .Some(h) = webrtc.rtp.RtpHeader.parse(buf, webrtc.rtp.ExtensionMap.standard()) else { return "none" }
+            if s.rx.unprotect_rtp(buf, h, num(a[1])) { "open:${text(s.rx.plain())}" } else { "-" }
+        }
+        "V" => match try s.tx.protect_rtcp(hex(a[1])) { .Ok(b) => text(b), .Err(_) => "-" },
+        "Q" => match s.rx.unprotect_rtcp(hex(a[1])) { .Some(b) => "open:${text(b)}", .None => "-" },
+        _ => "?",
+    }
+}
+
+priv struct Sealed { index: u64, bytes: Vec<u8> }
+
+/// Times header parsing, and parsing with opening, over the `K` and `U` lines of the input.
+priv fn bench(mut s: State, input: str, rounds: u64) needs { std.sys.Stdio, webrtc.Native } fails { webrtc.crypto.DtlsError } {
+    let packets: Vec<Sealed> = []
+    for line in input.lines() {
+        if line.byte(0) == 'K' {
+            let _ = answer(mut s, line)?
+        } else if line.byte(0) == 'U' {
+            let (index, bytes) = split_once(line[2..].clone(), " ")
+            packets.push(Sealed { index: num(index), bytes: hex(bytes) })
+        }
+    }
+    let exts = webrtc.rtp.ExtensionMap.standard()
+    let count = (rounds * packets.len()).to_f64()
+    let sum: u64 = 0
+    let allocs = std.perf.heap_allocs()
+    let start = std.perf.now_ns()
+    for _ in 0..rounds {
+        for p in packets {
+            let .Some(h) = webrtc.rtp.RtpHeader.parse(p.bytes, exts) else { fail .Crypto("no header") }
+            sum += h.header_len + (h.ext_vals.transport_cc ?? 0).to_u64()
+        }
+    }
+    let parse = (std.perf.now_ns() - start).to_f64() / count
+    let parse_allocs = std.perf.heap_allocs() - allocs
+    allocs = std.perf.heap_allocs()
+    start = std.perf.now_ns()
+    for _ in 0..rounds {
+        for p in packets {
+            let .Some(h) = webrtc.rtp.RtpHeader.parse(p.bytes, exts) else { fail .Crypto("no header") }
+            if !s.rx.unprotect_rtp(p.bytes, h, p.index) { fail .Crypto("a packet does not open") }
+            sum += s.rx.plain()[0].to_u64()
+        }
+    }
+    let open = (std.perf.now_ns() - start).to_f64() / count
+    let open_allocs = std.perf.heap_allocs() - allocs
+    let _ = try std.sys.Stdio.write_out("parse_ns $parse open_ns $open sum $sum parse_allocs $parse_allocs open_allocs $open_allocs\n")
+}

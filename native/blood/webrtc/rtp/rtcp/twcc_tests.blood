@@ -153,7 +153,7 @@ test "negative deltas" {
 test "twcc fuzz fail" {
     let r = register([(4542, 2_373_281_424_000), (15918, 2_373_862_820_000), (8405, 2_379_074_367_000)])
     let report = built(mut r, 43)
-    if Twcc.parse(twcc_bytes(report)[4..]) is .Some(parsed) { assert parsed == report }
+    assert (Twcc.parse(twcc_bytes(report)[4..]) ?? report) == report
 }
 
 test "large time delta edges" {
