@@ -138,7 +138,7 @@ priv fn write_number(n: Number, mut out: std.bytes.Bytes) {
 }
 
 /// serde_json's float layout: the shortest digits that read back, in plain form while the leading
-/// digit's power of ten is within `-5..=15`, else as `1.5e16`.
+/// digit's power of ten is within `-5..=15`, else as `1.5e+16`.
 priv fn write_float(x: f64, mut out: std.bytes.Bytes) {
     let shown: str = "$x"
     let text: [u8] = shown
@@ -177,7 +177,7 @@ priv fn write_float(x: f64, mut out: std.bytes.Bytes) {
             out.push_byte('.')
             out.push_bytes(body[1..])
         }
-        out.push_byte('e')
+        out.push_str(if exponent > 0 { "e+" } else { "e" })
         out.push_i64(exponent)
         return
     }
