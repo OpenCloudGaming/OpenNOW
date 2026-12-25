@@ -1,0 +1,515 @@
+namespace core_gfn.gfn
+
+test "cancelled claim fences handover and retains exact seat stop" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for cancel_on in [0u64, 1] {
+            let temp = std.r#test.TempDir.with_prefix("service")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let server = base.fixture.Server.new()?
+            defer base.fixture.Server.release(move server)
+            let s = service_at(server.url(), temp.path())?
+            defer GfnService.release(move s)
+            let requests = core_app.requests.Requests.new()
+            defer core_app.requests.Requests.release(move requests)
+            let .Some(permit) = requests.admit("claim", "session.claim") else { assert false; return }
+            let replies: Vec<(u16, str)> = [(200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-a","status":3,"sessionRequestData":{"appId":123}}}"#)]
+            if cancel_on == 1 { replies.push((200, r#"{"requestStatus":{"statusCode":1}}"#)) }
+            replies.push((204, "{}"))
+            s.cloudmatch.seed_discovered_sessions([js("{\"sessionId\":\"seat-a\",\"streamingBaseUrl\":\"$DEFAULT_STREAMING_URL\"}")])
+            own_discovery(s)
+            let (sent, results) = serve_after(server, replies, { i => if i == cancel_on { requests.cancel("claim") } }) { =>
+                let claimed = provide { core_app.requests.Current.Of(permit.token) } { settled(try s.claim_session(seat_named("seat-a"), js("{}"))) }
+                let unowned = core_app.json.bool(running(s).is_null() && !owner_known(s))
+                [claimed, unowned, settled(try s.stop_session(seat_named("seat-a"), js("{}")))]
+            }
+            requests.finish(move permit)
+            assert sent.len() == replies.len()
+            assert sent[0].starts_with("GET /v2/session/seat-a ")
+            if cancel_on == 1 { assert sent[1].starts_with("PUT /v2/session/seat-a?") && sent[1].contains("RESUME") }
+            assert sent[sent.len() - 1].starts_with("DELETE /v2/session/seat-a ")
+            assert failed_with(results[0], "cancelled")
+            assert results[1].is_true()
+            assert results[2].index("stopped").is_true()
+        }
+    }
+}
+
+test "hinted active get fences cancellation and account changes before adoption" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for cancel in [false, true] {
+            for status in [3u64, 7, 404] {
+                let temp = std.r#test.TempDir.with_prefix("service")?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let server = base.fixture.Server.new()?
+                defer base.fixture.Server.release(move server)
+                let s = service_at(server.url(), temp.path())?
+                defer GfnService.release(move s)
+                let requests = core_app.requests.Requests.new()
+                defer core_app.requests.Requests.release(move requests)
+                let .Some(permit) = requests.admit("restore", "session.active.get") else { assert false; return }
+                let replies = reconciliation_discovery()
+                replies.push((if status == 404 { 404 } else { 200 }, "{\"requestStatus\":{\"statusCode\":1},\"session\":{\"sessionId\":\"seat-a\",\"status\":$status}}"))
+                let stops = cancel && status == 3
+                if stops { replies.push((204, "{}")) }
+                let (sent, results) = serve_after(server, replies, { i => if i == 2 { if cancel { requests.cancel("restore") } else { let _ = s.clear_cache() } } }) { =>
+                    let restored = provide { core_app.requests.Current.Of(permit.token) } { settled(try s.reconcile_active_session(reconciliation_hint(), js("{}"))) }
+                    let unowned = core_app.json.bool(running(s).is_null() && !owner_known(s))
+                    let stopped = if stops || !cancel { settled(try s.stop_session(reconciliation_hint(), js("{}"))) } else { core_app.json.null() }
+                    [restored, unowned, stopped]
+                }
+                requests.finish(move permit)
+                assert sent.len() == replies.len()
+                for i in 0..sent.len() { assert sent[i].starts_with(if i == 3 { "DELETE /v2/session/seat-a " } else { "GET " }) }
+                assert failed_with(results[0], if cancel { "cancelled" } else { "stale_account" })
+                assert results[1].is_true()
+                if stops { assert results[2].index("stopped").is_true() }
+                if !cancel { assert failed_with(results[2], "session_owner_mismatch") }
+            }
+        }
+    }
+}
+
+test "delayed poll fences ordinary results but preserves exact seat termination" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for foreign_selected in [false, true] {
+            for status in [2u64, 7, 404] {
+                let temp = std.r#test.TempDir.with_prefix("service")?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let server = base.fixture.Server.new()?
+                defer base.fixture.Server.release(move server)
+                let s = service_at(server.url(), temp.path())?
+                defer GfnService.release(move s)
+                own_seat(s, auth_fixture("account-a"), js(r#"{"sessionId":"seat-a","status":3}"#))?
+                if foreign_selected {
+                    s.accounts.vault.save(foreign_account())?
+                    let _ = s.accounts.switch_account(js(r#"{"userId":"account-b"}"#))?
+                }
+                let replies: Vec<(u16, str)> = [(if status == 404 { 404 } else { 200 }, "{\"requestStatus\":{\"statusCode\":1},\"session\":{\"sessionId\":\"seat-a\",\"status\":$status}}")]
+                let (sent, results) = serve_after(server, replies, { _ => let _ = s.clear_cache() }) { => [settled(try s.poll_session(seat_named("seat-a")))] }
+                assert sent.len() == 1
+                assert sent[0].contains(" /v2/session/seat-a ") && sent[0].contains("GFNJWT test-access") && !sent[0].contains("foreign-access")
+                let result = results[0].clone()
+                if status == 2 && !foreign_selected { assert failed_with(result, "stale_account") } else {
+                    assert result.index("scope").index("generation").as_u64() == .Some(7)
+                    assert result.index("scope").index("userId").is_str("account-a")
+                    if status != 2 {
+                        let ended = if status == 7 { result.index("session").index("termination") } else { result.index("termination") }
+                        assert ended.index("sessionId").is_str("seat-a")
+                        assert ended.index("resumable").as_bool() == .Some(false)
+                        assert running(s).is_null() && !owner_known(s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "native session end clears the same seat after control generation changes" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        own_seat(rig.s, auth_fixture("account-a"), js(r#"{"sessionId":"seat-a","status":3}"#))?
+        let old = rig.s.active_session()?.index("session").to_value()
+        rig.s.accounts.state.with { a => a.generation = 8 }
+        let restored = rig.s.reconcile_active_session(reconciliation_hint(), js("{}"))?
+        assert restored.index("session").index("ownerScope").index("generation").as_u64() == .Some(8)
+        assert old.index("ownerScope").index("generation").as_u64() == .Some(7)
+        let notification = core_app.json.Object.new().with("sessionId", old.index("sessionId").to_value()).with("ownerScope", old.index("ownerScope").to_value()).into_value()
+        assert rig.s.acknowledge_session_end(notification)?.index("cleared").is_true()
+        assert running(rig.s).is_null() && !owner_known(rig.s)
+    }
+}
+
+test "native session end rejects stale owners and preserves pending handoffs" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let owner = auth_fixture("account-a")
+        owner.tokens.expires_at = 0
+        owner.tokens.id_token_expires_at = .Some(0)
+        own_seat(rig.s, owner, js(r#"{"sessionId":"ended-seat","status":3}"#))?
+        let notification = reconciliation_hint()
+        notification.set("sessionId", core_app.json.string("ended-seat"))
+        for key in ["userId", "providerIdpId"] {
+            let stale = notification.clone()
+            let _ = stale.update("ownerScope", { owned => owned.set(key, core_app.json.string("other")) })
+            assert rig.s.acknowledge_session_end(stale)?.index("cleared").as_bool() == .Some(false)
+            assert running(rig.s).index("sessionId").is_str("ended-seat")
+        }
+        let scope_text = notification.index("ownerScope").to_value().to_text()
+        for invalid in ["{}", r#"{"sessionId":"ended-seat"}"#, "{\"sessionId\":\"\",\"ownerScope\":$scope_text}", r#"{"sessionId":"ended-seat","ownerScope":{"userId":"account-a","providerIdpId":""}}"#] {
+            assert code_of(try rig.s.acknowledge_session_end(js(invalid))) == "invalid_params"
+        }
+        let allocated = capture_owner(owner, 7, seat_named("ended-seat"), .Some(7))?
+        rig.s.routing.with { mut routing => routing.active_owner = .Some(allocated.clone()) }
+        assert code_of(try rig.s.acknowledge_session_end(notification)) == "session_update_busy"
+        assert running(rig.s).index("sessionId").is_str("ended-seat")
+        let released = capture_owner(owner, 7, seat_named("ended-seat"), .None)?
+        rig.s.routing.with { mut routing => routing.active_owner = .Some(released.clone()) }
+        rig.s.accounts.state.with { a => a.session = .None }
+        assert rig.s.acknowledge_session_end(notification)?.index("cleared").is_true()
+        assert running(rig.s).is_null()
+    }
+}
+
+test "owned ad reports preserve event fields without accepting foreign session routing" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        own_seat(rig.s, auth_fixture("account-a"), js(r#"{"sessionId":"seat-a","status":3,"streamingBaseUrl":"https://owned.nvidiagrid.net/"}"#))?
+        let answer = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-a","status":2,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-b"}]}}"#
+        let (sent, results) = serve(rig.server, [(200, answer.clone()), (200, answer.clone())]) { =>
+            [
+                settled(try rig.s.report_session_ad(ad_report("\"action\":\"finish\",\"watchedTimeInMs\":30000,\"cancelReason\":null")))
+                settled(try rig.s.report_session_ad(ad_report("\"action\":\"cancel\",\"watchedTimeInMs\":-10,\"cancelReason\":\"error\"")))
+            ]
+        }
+        assert sent.len() == 2
+        for i in 0..2u64 {
+            assert sent[i].starts_with("PUT /v2/session/seat-a ") && sent[i].contains("GFNJWT test-access") && !sent[i].contains("forged.nvidiagrid.net")
+            let update = js(base.fixture.body_of(sent[i])).index("adUpdates").index_at(0).to_value()
+            assert update.index("adId").is_str("ad-a") && update.index("clientTimestamp").as_u64() == .Some(123456)
+            assert update.index("adAction").as_u64() == .Some(if i == 0 { 4 } else { 5 })
+            assert update.index("watchedTimeInMs").as_u64() == .Some(if i == 0 { 30000 } else { 0 })
+            assert update.index("pausedTimeInMs").as_u64() == .Some(250)
+            assert if i == 0 { update.index("cancelReason").is_null() } else { update.index("cancelReason").is_str("error") }
+            assert results[i].index("adReportIdentity").to_value() == js(r#"{"sessionId":"seat-a","adId":"ad-a"}"#)
+            assert results[i].index("session").index("adState").index("sessionAds").index_at(0).index("adId").is_str("ad-b")
+        }
+    }
+}
+
+test "ad report identity rejects unbounded or untyped ids before remote work" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        own_seat(rig.s, auth_fixture("account-a"), js(r#"{"sessionId":"seat-a","status":3}"#))?
+        let long = "a".repeat(257)
+        for id in ["null", "1", "\"\"", "\"$long\"", "\"ad\\nforged\""] {
+            assert code_of(try rig.s.report_session_ad(js("{\"sessionId\":\"seat-a\",\"adId\":$id,\"action\":\"start\"}"))) == "invalid_params"
+        }
+        own_seat(rig.s, auth_fixture("account-a"), js("{\"sessionId\":\"$long\",\"status\":3}"))?
+        assert code_of(try rig.s.report_session_ad(js(r#"{"adId":"ad-a","action":"start"}"#))) == "invalid_params"
+    }
+}
+
+test "stopping same owner renews expired service id before exactly one delete" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for status in [204u16, 401, 503] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let renewed = mail_jwt("account-a", now_ms() + 3_600_000)
+            let owner = auth_fixture("account-a")
+            owner.tokens.id_token = .Some("expired-service-id")
+            owner.tokens.id_token_expires_at = .Some(now_ms() - 1)
+            put_session(rig.s.accounts, owner)
+            own_seat(rig.s, owner, js(r#"{"sessionId":"owned-seat","status":3}"#))?
+            let replies: Vec<(u16, str)> = [(200, "{\"access_token\":\"renewed-access\",\"id_token\":\"$renewed\",\"expires_in\":3600}"), (status, "{}")]
+            let (sent, results) = serve(rig.server, replies) { => [settled(try rig.s.stop_session(js(r#"{"sessionId":"owned-seat","streamingBaseUrl":"https://foreign.nvidiagrid.net/"}"#), js("{}")))] }
+            assert sent.len() == 2
+            assert sent[0].starts_with("POST / ") && sent[0].contains("client_id=test-client-id")
+            assert sent[1].starts_with("DELETE /v2/session/owned-seat HTTP/1.1") && sent[1].contains("GFNJWT $renewed") && !sent[1].contains("expired-service-id")
+            if status == 204 {
+                assert results[0].index("scope").index("userId").is_str("account-a")
+                assert !owner_known(rig.s)
+            } else {
+                assert failed_with(results[0], if status == 401 { "http_unauthorized" } else { "upstream_error" })
+                assert running(rig.s).index("sessionId").is_str("owned-seat")
+            }
+        }
+    }
+}
+
+test "stopping expired foreign owner never renews or deletes with selected credentials" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let owner = auth_fixture("account-a")
+        owner.tokens.id_token = .Some("expired-service-id")
+        owner.tokens.id_token_expires_at = .Some(now_ms() - 1)
+        own_seat(rig.s, owner, js(r#"{"sessionId":"owned-seat","status":3}"#))?
+        put_session(rig.s.accounts, foreign_account())
+        rig.s.accounts.state.with { a => a.generation = 8 }
+        let (sent, results) = serve(rig.server, []) { =>
+            [settled(try rig.s.stop_session(seat_named("owned-seat"), js("{}"))), settled(try rig.s.stop_session(seat_named("foreign-seat"), js("{}")))]
+        }
+        assert sent.is_empty()
+        assert failed_with(results[0], "authentication_required")
+        assert failed_with(results[1], "session_owner_mismatch")
+        assert running(rig.s).index("sessionId").is_str("owned-seat")
+    }
+}
+
+test "dynamic nvidia queue route does not require discovery" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let params = js(r#"{"zone":"NP-NEW9-01","streamingBaseUrl":"https://np-new9-01.cloudmatchbeta.nvidiagrid.net/"}"#)
+        let settings = js(r#"{"region":"https://saved.nvidiagrid.net/"}"#)
+        let (routed, effective) = scoped_session_route(rig.s, params, settings, auth_fixture("account-a"))?
+        assert routed == params
+        assert effective.index("region").is_str("")
+        assert settings.index("region").is_str("https://saved.nvidiagrid.net/")
+    }
+}
+
+test "dynamic queue route rejects mismatched urls malformed ids and alliance" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let answer = r#"{"requestStatus":{"serverId":"fixture"},"metaData":[]}"#
+        let nvidia = auth_fixture("account-a")
+        let alliance = auth_fixture("account-a")
+        alliance.provider.idp_id = "alliance"
+        alliance.provider.code = "ALLIANCE"
+        rig.s.accounts.state.with { a => a.providers.push(alliance.provider.clone()) }
+        for (zone, address, partner) in [
+            ("NP-NEW9-01", "https://np-new9-02.cloudmatchbeta.nvidiagrid.net/", false),
+            ("NP-NEW9-01", "https://np-new9-01.cloudmatchbeta.nvidiagrid.net.evil/", false),
+            ("NP-NEW9-01", "https://user@np-new9-01.cloudmatchbeta.nvidiagrid.net/", false),
+            ("NP-NEW9-01", "https://np-new9-01.cloudmatchbeta.nvidiagrid.net/path", false),
+            ("NP-NEW9-01", "http://np-new9-01.cloudmatchbeta.nvidiagrid.net/", false),
+            ("NP-NEW9-01.evil", "https://np-new9-01.evil.cloudmatchbeta.nvidiagrid.net/", false),
+            ("NPA-NEW9-01", "https://npa-new9-01.cloudmatchbeta.nvidiagrid.net/", false),
+            ("NP-NEW9-01", "https://np-new9-01.cloudmatchbeta.nvidiagrid.net/", true),
+        ] {
+            let (sent, results) = serve(rig.server, [(200, answer.clone())]) { => [settled(try routed_pair_as(rig.s, js("{\"zone\":\"$zone\",\"streamingBaseUrl\":\"$address\"}"), if partner { alliance.clone() } else { nvidia.clone() }))] }
+            assert sent.len() == 1 && sent[0].starts_with("GET /v2/serverInfo ")
+            assert results[0].is_object() && results[0].index("streamingBaseUrl").is_null() && results[0].index("code").is_null()
+        }
+    }
+}
+
+test "region overrides require current provider membership and preserve saved preferences" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let answer = r#"{"requestStatus":{"serverId":"alliance-vpc"},"metaData":[{"key":"gfn-regions","value":"Alliance region"},{"key":"Alliance region","value":"https://alliance-region.nvidiagrid.net/"},{"key":"Untrusted","value":"https://outside.invalid/"}]}"#
+        let session = auth_fixture("account-a")
+        session.provider.idp_id = "alliance"
+        session.provider.streaming_service_url = "https://alliance.nvidiagrid.net/"
+        rig.s.accounts.state.with { a => a.providers = [session.provider.clone()] }
+        let settings = js("{\"region\":\"https://nvidia-region.nvidiagrid.net/\",\"regionProviderIdpId\":\"$DEFAULT_IDP_ID\"}")
+        let (params, effective) = scoped_session_route(rig.s, js("{}"), settings, session)?
+        assert params.index("streamingBaseUrl").is_null() && effective.index("region").is_str("")
+        let (sent, results) = serve(rig.server, [(200, answer)]) { => [settled(try routed_pair_as(rig.s, js(r#"{"streamingBaseUrl":"https://outside.invalid/"}"#), session))] }
+        assert sent[0].starts_with("GET /v2/serverInfo ")
+        assert results[0].is_object() && results[0].index("code").is_null() && results[0].index("streamingBaseUrl").is_null()
+        assert settings.index("region").is_str("https://nvidia-region.nvidiagrid.net/")
+    }
+}
+
+test "authenticated client does not follow redirects with credentials" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let temp = std.r#test.TempDir.with_prefix("redirect")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move target)
+        let s = GfnService.new(temp.path())?
+        defer GfnService.release(move s)
+        let elsewhere = target.url()
+        let (sent, status) = redirected(rig.server, s, target.url())
+        assert sent.len() == 1 && sent[0].contains("GFNJWT secret-for-test")
+        assert status == 302
+    }
+}
+
+test "preparation uses owned context and rejects old generations or other seats" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let owner = auth_fixture("account-a")
+        own_seat(rig.s, owner, js(r#"{"sessionId":"seat-a","subSessionId":"sub-a","status":3,"rtspsEndpoints":["rtsps://owned.nvidiagrid.net:443"],"connectionInfo":[{"protocol":"RTSPS","host":"owned.nvidiagrid.net","port":443}]}"#))?
+        let params = js(r#"{"session":{"sessionId":"seat-a","status":3,"connectionInfo":[{"host":"evil.invalid"}]}}"#)
+        let calls: Mutex<u64> = Mutex.new(0)
+        let result = settled(try rig.s.prepare_owned_stream(params, { given =>
+            calls.with { n => n += 1 }
+            if given.index("session").index("connectionInfo").index_at(0).index("host").is_str("owned.nvidiagrid.net") { Result<core_app.json.Value, ServiceError>.Ok(given.clone()) } else { unprepared(given) }
+        }))
+        assert result.index("session").index("sessionId").is_str("seat-a")
+        assert Mutex.into_inner(move calls) == 1
+        assert code_of(try rig.s.prepare_owned_stream(js(r#"{"session":{"sessionId":"other"}}"#), unprepared)) == "session_owner_mismatch"
+        rig.s.accounts.state.with { a => a.generation += 1 }
+        let regained = rig.s.prepare_owned_stream(params, { given => Result<core_app.json.Value, ServiceError>.Ok(given.clone()) })?
+        assert regained.index("scope").index("generation").as_u64() == .Some(8)
+        assert regained.index("session").index("connectionInfo").index_at(0).index("host").is_str("owned.nvidiagrid.net")
+        assert scope_code(rig.s.accounts, AccountView { session: owner, generation: 7 }) == "stale_account"
+        sign_in_as(rig.s, "account-b")
+        assert code_of(try rig.s.prepare_owned_stream(params, unprepared)) == "session_owner_mismatch"
+    }
+}
+
+test "alliance webrtc preparation uses only the owned transport and endpoint" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let owner = auth_fixture("account-a")
+        owner.provider.idp_id = "alliance-provider"
+        owner.provider.code = "ALLIANCE"
+        put_session(rig.s.accounts, owner)
+        let owned = js(r#"{"sessionId":"seat-a","status":3,"transportMode":"webrtc","signalingUrl":"wss://owned.nvidiagrid.net/nvst/","connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"owned.nvidiagrid.net","port":443,"resourcePath":"/nvst/"}]}"#)
+        let forged = js(r#"{"session":{"sessionId":"seat-a","transportMode":"nvst","signalingUrl":"wss://evil.invalid/"}}"#)
+        own_seat(rig.s, owner, owned)?
+        let prepared = rig.s.prepare_owned_stream(forged, { given => Result<core_app.json.Value, ServiceError>.Ok(given.clone()) })?
+        assert prepared.index("session").index("transportMode").is_str("webrtc")
+        assert prepared.index("session").index("signalingUrl").is_str("wss://owned.nvidiagrid.net/nvst/")
+        let missing = owned.clone()
+        missing.set("connectionInfo", js(r#"[{"usage":2,"ip":"owned.nvidiagrid.net","port":322}]"#))
+        rig.s.cloudmatch.seed_owned_session(missing)?
+        assert code_of(try rig.s.prepare_owned_stream(forged, unprepared)) == "session_endpoint_missing"
+        let nvidia = auth_fixture("account-a")
+        put_session(rig.s.accounts, nvidia)
+        own_seat(rig.s, nvidia, owned)?
+        let again = rig.s.prepare_owned_stream(forged, { given => Result<core_app.json.Value, ServiceError>.Ok(given.clone()) })?
+        assert again.index("session").index("transportMode").is_str("webrtc")
+        assert again.index("session").index("signalingUrl").is_str("wss://owned.nvidiagrid.net/nvst/")
+    }
+}
+
+test "original identity regains each exact seat operation after generation changes" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let payload = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-a","subSessionId":"sub-a","status":2,"connectionInfo":[{"usage":16,"ip":"owned.nvidiagrid.net","port":443}]}}"#
+        for transition in ["switch-back", "clear-cache", "relogin"] {
+            for operation in ["get", "poll", "prepare", "claim", "ad", "stop"] {
+                let rig = open_rig()?
+                defer close_rig(move rig)
+                let owner = auth_fixture("account-a")
+                rig.s.accounts.vault.save(owner)?
+                rig.s.accounts.vault.save(foreign_account())?
+                own_seat(rig.s, owner, js(r#"{"sessionId":"seat-a","subSessionId":"sub-a","status":3,"streamingBaseUrl":"https://owned.nvidiagrid.net/","zone":"owned.nvidiagrid.net","rtspsEndpoints":["rtsps://owned.nvidiagrid.net:443"],"connectionInfo":[{"protocol":"RTSPS","host":"owned.nvidiagrid.net","port":443}]}"#))?
+                match transition {
+                    "switch-back" => {
+                        let _ = rig.s.accounts.switch_account(js(r#"{"userId":"account-b"}"#))?
+                        assert rig.s.active_session()?.index("session").is_null()
+                        assert code_of(try rig.s.claim_session(seat_named("seat-a"), js("{}"))) == "session_owner_mismatch"
+                        assert code_of(try rig.s.report_session_ad(seat_named("seat-a"))) == "session_owner_mismatch"
+                        assert code_of(try rig.s.prepare_owned_stream(js(r#"{"session":{"sessionId":"seat-a"}}"#), unprepared)) == "session_owner_mismatch"
+                        let _ = rig.s.accounts.switch_account(js(r#"{"userId":"account-a"}"#))?
+                    }
+                    "clear-cache" => { let _ = rig.s.clear_cache() }
+                    _ => {
+                        put_attempt(rig.s.accounts, "relogin", .Some(owner.clone()))
+                        let _ = rig.s.accounts.complete_device_login(js(r#"{"attemptId":"relogin"}"#))?
+                    }
+                }
+                let generation = rig.s.accounts.generation()
+                assert generation > 7
+                assert scope_code(rig.s.accounts, AccountView { session: owner, generation: 7 }) == "stale_account"
+                let replies: Vec<(u16, str)> = match operation {
+                    "poll" | "ad" => [(200, payload.clone())]
+                    "claim" => [(200, payload.clone()), (200, payload.clone())]
+                    "stop" => [(204, "{}")]
+                    _ => []
+                }
+                let params = js(r#"{"sessionId":"seat-a","streamingBaseUrl":"https://forged.nvidiagrid.net/","action":"start","adId":"fixture"}"#)
+                let (sent, results) = serve(rig.server, replies) { =>
+                    [settled(match operation {
+                        "get" => try rig.s.active_session()
+                        "poll" => try rig.s.poll_session(params)
+                        "prepare" => try rig.s.prepare_owned_stream(core_app.json.Object.new().with("session", params.clone()).into_value(), { given =>
+                            let session = given.index("session")
+                            if session.index("connectionInfo").index_at(0).index("host").is_str("owned.nvidiagrid.net") && session.index("ownerScope").index("generation").as_u64() == .Some(generation) { Result<core_app.json.Value, ServiceError>.Ok(js(r#"{"context":{}}"#)) } else { unprepared(given) }
+                        })
+                        "claim" => try rig.s.claim_session(params, js("{}"))
+                        "ad" => try rig.s.report_session_ad(params)
+                        _ => try rig.s.stop_session(params, js("{}"))
+                    })]
+                }
+                assert sent.len() == replies.len()
+                for request in sent {
+                    assert request.contains(" /v2/session/seat-a") && request.contains("GFNJWT test-access")
+                    assert !request.contains("foreign-access") && !request.contains("forged.nvidiagrid.net")
+                }
+                assert results[0].index("scope").index("generation").as_u64() == .Some(generation)
+                assert results[0].index("scope").index("userId").is_str("account-a")
+                if operation != "stop" { assert published_generation(rig.s) == generation }
+            }
+        }
+    }
+}
+
+test "rediscovery stays generation fenced and same user other provider cannot manage seat" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let seat = js(r#"{"sessionId":"seat-a","status":3}"#)
+        rig.s.cloudmatch.seed_discovered_sessions([seat.clone()])
+        own_discovery(rig.s)
+        let _ = rig.s.clear_cache()
+        assert code_of(try rig.s.claim_session(seat, js("{}"))) == "session_owner_mismatch"
+        own_seat(rig.s, auth_fixture("account-a"), seat)?
+        let moved = auth_fixture("account-a")
+        moved.provider.idp_id = "other-provider"
+        put_session(rig.s.accounts, moved)
+        assert rig.s.active_session()?.index("session").is_null()
+        assert code_of(try rig.s.claim_session(seat, js("{}"))) == "session_owner_mismatch"
+        assert code_of(try rig.s.report_session_ad(seat)) == "session_owner_mismatch"
+        assert code_of(try rig.s.prepare_owned_stream(core_app.json.Object.new().with("session", seat.clone()).into_value(), unprepared)) == "session_owner_mismatch"
+    }
+}
+
+/// The routed parameters of a call without saved settings.
+priv fn routed_pair_as(s: GfnService, params: core_app.json.Value, session: AuthSession) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let (routed, _) = scoped_session_route(s, params, js("{}"), session)?
+    routed.clone()
+}
+
+priv fn ad_report(extra: str) -> core_app.json.Value {
+    js("{\"sessionId\":\"seat-a\",\"streamingBaseUrl\":\"https://forged.nvidiagrid.net/\",\"adId\":\"ad-a\",\"clientTimestamp\":123456,\"adReportIdentity\":{\"sessionId\":\"forged-seat\",\"adId\":\"forged-ad\"},\"pausedTimeInMs\":250,$extra}")
+}
+
+/// What @server@ received and the status the service's own client saw when sent on to @elsewhere@.
+priv fn redirected(server: base.fixture.Server, s: GfnService, elsewhere: str) -> (Vec<str>, u16) needs { ServiceWork, std.tasks.Tasks } {
+    let request = base.http.Request.get("${server.url()}/original")
+    request.header("authorization", "GFNJWT secret-for-test")
+    scope {
+        let serving = fork { server.answer(1) { _ => base.fixture.response(302, "location: $elsewhere/stolen\r\nconnection: close\r\n", "") } }
+        let answer = try s.client.send(request)
+        let sent = std.tasks.Task.join_ok(move serving)
+        let status: u16 = match move answer {
+            .Ok(response) => {
+                let status = response.status
+                base.http.Response.release(move response)
+                status
+            }
+            .Err(_) => 0
+        }
+        (move sent, status)
+    }
+}

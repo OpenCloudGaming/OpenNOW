@@ -145,3 +145,40 @@ priv fn reconciliation_discovery() -> Vec<(u16, str)> {
 }
 
 const DEFAULT_SESSION_BASE: str = "https://prod.cloudmatchbeta.nvidiagrid.net"
+
+/// As [[serve]], running @before@ with the position of each request before it is answered.
+@inline
+priv fn serve_after(server: base.fixture.Server, replies: Vec<(u16, str)>, before: (u64) -> (), work: () -> Vec<core_app.json.Value>) -> (Vec<str>, Vec<core_app.json.Value>) needs { ServiceWork, std.tasks.Tasks } {
+    scope {
+        let serving = fork {
+            let next: Mutex<u64> = Mutex.new(0)
+            let requests = server.answer(replies.len()) { _ =>
+                let i = next.with { n => n += 1; n - 1 }
+                before(i)
+                answered(replies[i].0, replies[i].1)
+            }
+            let _ = Mutex.into_inner(move next)
+            requests
+        }
+        let results = work()
+        (std.tasks.Task.join_ok(move serving), move results)
+    }
+}
+
+/// Makes @seat@ the running session, owned by @owner@ since generation 7.
+priv fn own_seat(s: GfnService, owner: AuthSession, seat: core_app.json.Value) -> () needs { base.net.Online } fails { ServiceError } {
+    s.cloudmatch.seed_owned_session(seat)?
+    let captured = capture_owner(owner, 7, seat, .None)?
+    s.routing.with { mut routing => routing.active_owner = .Some(captured.clone()) }
+}
+
+priv fn published_generation(s: GfnService) -> u64 { s.routing.with { mut routing => match routing.active_owner { .Some(owner) => owner.last_published_generation, .None => 0 } } }
+
+/// "account-b", with an access token no request may carry.
+priv fn foreign_account() -> AuthSession needs { std.sys.Clock } {
+    let foreign = auth_fixture("account-b")
+    foreign.tokens.access_token = "foreign-access"
+    foreign
+}
+
+priv fn unprepared(_params: core_app.json.Value) -> Result<core_app.json.Value, ServiceError> { .Err(ServiceError.new("prepared", "this session must not be prepared")) }
