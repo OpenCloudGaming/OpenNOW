@@ -7,7 +7,7 @@ usage: macos_13.py PROGRAMS_DIR PACKAGES_DIR WORK_DIR, on an Intel Mac with QEMU
 No hosted Mac offers macOS 13 any more. This starts Apple's macOS 13 recovery system in a virtual machine,
 opens its Terminal with the keyboard, and runs macos_13_guest.sh from a second disk, which then powers the
 machine off. Recovery has no GPU, so video and Metal stay untested."""
-import pathlib, re, shutil, socket, subprocess, sys, time
+import pathlib, plistlib, re, shutil, socket, subprocess, sys, time
 
 LOADER = "https://github.com/kholia/OSX-KVM"
 LOADER_COMMIT = "4c378a4b5e0b219783683012bec680325eb40719"
@@ -59,14 +59,29 @@ def make_disk(programs, packages, work, port):
     run("hdiutil", "convert", "-quiet", work / "test.dmg", "-format", "UDTO", "-o", work / "test")
 
 
+def skip_menu(loader, disk, work):
+    """Makes the boot loader start macOS at once. Its menu does not take keys reliably."""
+    run("qemu-img", "convert", "-O", "raw", loader, disk)
+    with disk.open("rb") as raw:
+        raw.seek(1024 + 32)  # Where the first entry of the partition table says that its partition starts.
+        partition = f"{disk}@@{int.from_bytes(raw.read(8), 'little') * 512}"
+    run("mcopy", "-n", "-i", partition, "::/EFI/OC/config.plist", work / "config.plist")
+    config = plistlib.loads((work / "config.plist").read_bytes())
+    config["Misc"]["Boot"]["ShowPicker"] = False
+    config["Misc"]["Security"]["ScanPolicy"] = 0x10303  # Only Apple's file systems on SATA disks, so not the loader itself.
+    (work / "config.plist").write_bytes(plistlib.dumps(config))
+    run("mcopy", "-o", "-i", partition, work / "config.plist", "::/EFI/OC/config.plist")
+
+
 def start(work):
     vm = work / "vm"
     run("git", "clone", "--quiet", LOADER, vm)
     run("git", "checkout", "--quiet", LOADER_COMMIT, cwd=vm)
     run(sys.executable, "fetch-macOS-v2.py", "-s", "ventura", cwd=vm, stdout=subprocess.DEVNULL)
     run("hdiutil", "convert", "-quiet", "BaseSystem.dmg", "-format", "UDTO", "-o", "BaseSystem", cwd=vm)
+    skip_menu(vm / "OpenCore/OpenCore.qcow2", work / "loader.raw", work)
     key = re.search(r'osk="([^"]+)"', (vm / "OpenCore-Boot.sh").read_text()).group(1)
-    disks = [("loader", "qcow2", "OpenCore/OpenCore.qcow2", "on"), ("system", "raw", "BaseSystem.cdr", "on"), ("test", "raw", "../test.cdr", "off")]
+    disks = [("loader", "raw", "../loader.raw", "on"), ("system", "raw", "BaseSystem.cdr", "on"), ("test", "raw", "../test.cdr", "off")]
     arguments = ["-accel", "hvf", "-m", "6144", "-smp", "4,cores=4,sockets=1", "-machine", "q35", "-cpu", "host,vendor=GenuineIntel,vmware-cpuid-freq=on",
                  "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-tablet,bus=xhci.0",
                  "-device", f"isa-applesmc,osk={key}", "-smbios", "type=2", "-device", "ich9-ahci,id=sata",
@@ -100,7 +115,7 @@ class Screen:
 
 
 def drive(machine, work):
-    """Presses the keys that lead from the boot menu to a Terminal running run.sh, until the machine powers off."""
+    """Waits for recovery, runs run.sh in its Terminal, and waits until the machine powers off."""
     (work / "screens").mkdir()
     begin = time.time()
     before = b""
@@ -111,11 +126,7 @@ def drive(machine, work):
             if screen.pixels != before:
                 before = screen.pixels
                 screen.save(f"{time.time() - begin:04.0f}")
-            if screen.is_gray(128, (500, 325)):  # The boot menu, with the loader's own disk selected.
-                tell("sendkey 2")
-            elif screen.is_gray(128, (652, 325)):  # The boot menu, with macOS selected.
-                tell("sendkey ret")
-            elif screen.is_gray(32, (700, 5), (1240, 20)):  # The menu bar of recovery.
+            if screen.is_gray(32, (700, 5), (1240, 20)):  # The menu bar of recovery.
                 tell("sendkey shift-meta_l-t")
                 time.sleep(25)
                 tell(*(f"sendkey {KEYS.get(letter, letter if letter.islower() else f'shift-{letter.lower()}')}" for letter in "bash /Volumes/TEST/run.sh"), "sendkey ret")
