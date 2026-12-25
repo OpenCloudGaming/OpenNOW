@@ -45,15 +45,12 @@ pub fn write_synced(path: str, mode: u32, bytes: [u8]) -> () needs { std.sys.Fs 
 }
 
 /// `Path::parent`, with Rust's empty path for a bare name; `None` for a root or an empty path.
-pub fn parent(path: str) -> Option<str> {
-    match try std.path.parent(path) {
-        .Ok(dir) => .Some(dir.clone())
-        .Err(_) => if path.is_empty() || path.ends_with("/") { .None } else { .Some("") }
-    }
-}
+pub fn parent(path: str) -> Option<str> { parent_in(std.path.host_flavor(), path) }
+
+fn parent_in(flavor: std.path.PathFlavor, path: str) -> Option<str> { (try std.path.parent_in(flavor, path)).ok() }
 
 /// `Path::join` for a relative child.
-pub fn join(dir: str, child: str) -> str { std.path.join(dir, child) }
+pub fn join(dir: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), dir, child) }
 
 /// `fs::remove_file`. `Fs.remove` alone would also remove an empty directory.
 pub fn remove_file(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
