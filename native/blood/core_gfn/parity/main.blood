@@ -30,6 +30,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, base.crypto.Native, core
         else if name == "frame_rate" { frame_rate(line, mut out) }
         else if name == "catalog_types" { catalog_types(line, mut out) }
         else if name == "store_index" { store_index(line, mut out) }
+        else if name == "queue" { queue(line, mut out) }
         else if name == "json" { json(line, mut out) }
         else if name == "page" { page(line, mut out) }
         else {
@@ -187,4 +188,16 @@ priv fn store_index(line: str, mut out: std.bytes.Bytes) needs { base.crypto.Nat
         index.complete = true
         index.next_upstream = "after"
     }
+}
+
+/// `{"queue","mapping","now","pings"}` in, where a zone's ping is the entry at its rank; the
+/// ranked locations out.
+priv fn queue(line: str, mut out: std.bytes.Bytes) {
+    let document = core_app.json.parse_str(line) ?? core_app.json.null()
+    result(try core_gfn.queue_servers.rank(
+        document.index("queue").to_value()
+        document.index("mapping").to_value()
+        document.index("now").as_u64() ?? 0
+        { urls => [document.index("pings").index_at(i).as_u64() for i in 0..urls.len()] }
+    ), mut out)
 }
