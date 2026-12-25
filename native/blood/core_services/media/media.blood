@@ -126,7 +126,8 @@ pub fn MediaService.delete(m: MediaService, params: core_app.json.Value) -> core
     let directory = directory_for_kind(m, kind)?
     let path = core_services.files.join(directory, id)
     if !core_services.files.is_file(path) { fail core_app.Failure.new("Media item was not found") }
-    core_app.files.remove_file(path) catch { e => fail core_app.Failure.new("Could not delete media: ${core_app.io_text(e)}") }
+    // Windows ignores the dots at the end of a name; `std` refuses them.
+    core_app.files.remove_file(absolute(path) ?? path) catch { e => fail core_app.Failure.new("Could not delete media: ${core_app.io_text(e)}") }
     if kind == "recording" {
         let _ = try core_app.files.remove_file(core_services.files.join(directory, "${stem(id)}-thumb.jpg"))
     }
