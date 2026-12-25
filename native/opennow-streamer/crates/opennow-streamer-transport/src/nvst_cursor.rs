@@ -21,10 +21,11 @@ pub(crate) fn valid_cursor_channel_message(bytes: &[u8]) -> bool {
         && (bytes[0] != 0 || (bytes[4] == 0 && image_length == 0))
 }
 
-const MAX_CACHED_BITMAPS: usize = 32;
+const MAX_CACHED_BITMAP_BYTES: usize = 8 * 1024 * 1024;
 
 /// Bitmap cursors of one session. The host sends each image once and afterwards
-/// refers to it by ID with an empty image.
+/// refers to it by ID with an empty image, so all are kept up to a generous size limit;
+/// beyond it the least recently shown go first.
 #[derive(Debug, Default)]
 pub(crate) struct NvstCursorBitmaps {
     cached: VecDeque<(u32, Vec<u8>)>,
@@ -41,22 +42,29 @@ impl NvstCursorBitmaps {
         let header = payload.get(..6)?;
         let id = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
         let length = usize::from(u16::from_le_bytes([header[4], header[5]]));
+        let known = self.cached.iter().position(|(cached, _)| *cached == id);
+        let known = known.and_then(|index| self.cached.remove(index));
         let (image, mut rest) = if length == 0 {
-            let cached = self.cached.iter().find(|(cached, _)| *cached == id);
-            (cached.map(|(_, image)| image.clone()), &payload[6..])
+            (known.map(|(_, image)| image), &payload[6..])
         } else {
             let hotspot = payload.get(8..12)?;
             let bitmap = payload.get(12..12 + length)?;
-            let image = encode_bitmap(hotspot, bitmap);
-            self.cached.retain(|(cached, _)| *cached != id);
-            if let Some(image) = &image {
-                if self.cached.len() == MAX_CACHED_BITMAPS {
-                    self.cached.pop_front();
-                }
-                self.cached.push_back((id, image.clone()));
-            }
-            (image, &payload[12 + length..])
+            (encode_bitmap(hotspot, bitmap), &payload[12 + length..])
         };
+        if let Some(image) = &image {
+            self.cached.push_back((id, image.clone()));
+            while self
+                .cached
+                .iter()
+                .map(|(_, image)| image.len())
+                .sum::<usize>()
+                > MAX_CACHED_BITMAP_BYTES
+            {
+                self.cached.pop_front();
+            }
+        } else {
+            eprintln!("NVST bitmap cursor unusable: id={id} imageBytes={length}; showing an arrow");
+        }
         let mut message = image.unwrap_or_else(|| ARROW.to_vec());
         if let Some((position, after)) = rest.split_at_checked(4) {
             message.extend_from_slice(position);
@@ -286,16 +294,21 @@ mod tests {
     #[test]
     fn bitmap_cursor_cache_is_bounded() {
         let mut bitmaps = NvstCursorBitmaps::default();
-        for id in 0..=MAX_CACHED_BITMAPS as u32 {
-            bitmaps.normalize(&bitmap_payload(id, (0, 0), b"BM", TRAILER));
-        }
-        assert_eq!(bitmaps.cached.len(), MAX_CACHED_BITMAPS);
-        let mut kind = |id| {
+        let mut image = b"BM".to_vec();
+        image.resize(48_000, 0);
+        let mut kind = |id, image: &[u8]| {
             bitmaps
-                .normalize(&bitmap_payload(id, (0, 0), b"", TRAILER))
+                .normalize(&bitmap_payload(id, (0, 0), image, TRAILER))
                 .unwrap()[0]
         };
-        assert_eq!((kind(0), kind(1)), (0, 1));
+        for id in 0..200 {
+            kind(id, &image);
+            // Shown throughout, like a game's default pointer.
+            assert_eq!(kind(0, b""), 1);
+        }
+        assert_eq!((kind(1, b""), kind(199, b"")), (0, 1));
+        let bytes: usize = bitmaps.cached.iter().map(|(_, image)| image.len()).sum();
+        assert!(bytes <= MAX_CACHED_BITMAP_BYTES);
     }
 
     #[test]

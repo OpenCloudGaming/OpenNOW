@@ -1650,6 +1650,16 @@ private slots:
         const auto topDown = StreamVideoItem::remoteCursorBitmap(bitmap(-2));
         QCOMPARE(topDown.pixel(0, 0), QRgb(0x80112233));
 
+        auto opaque = bitmap(2);
+        opaque[57] = char(0);
+        const auto opaqueImage = StreamVideoItem::remoteCursorBitmap(opaque);
+        QVERIFY(!opaqueImage.hasAlphaChannel());
+        QCOMPARE(opaqueImage.pixel(0, 1), QRgb(0xff112233));
+
+        auto blank = bitmap(2);
+        blank.replace(54, 8, QByteArray(8, char(0)));
+        QCOMPARE(qAlpha(StreamVideoItem::remoteCursorBitmap(blank).pixel(0, 0)), 0);
+
         const auto complete = bitmap(2);
         for (qsizetype length = 0; length < complete.size(); ++length)
             QVERIFY(StreamVideoItem::remoteCursorBitmap(complete.first(length)).isNull());

@@ -946,6 +946,13 @@ QImage StreamVideoItem::remoteCursorBitmap(const QByteArray &bytes)
         const auto source = signedHeight > 0 ? height - 1 - row : row;
         qFromLittleEndian<quint32>(data + pixels + stride * source, width, image.scanLine(row));
     }
+    // Colour without any alpha is an opaque image; no colour either is a blank pointer.
+    const auto *first = reinterpret_cast<const QRgb *>(image.constBits());
+    const auto *last = first + qsizetype(width) * height;
+    const auto hasAlpha = std::any_of(first, last, [](QRgb pixel) { return qAlpha(pixel) != 0; });
+    const auto hasColor = std::any_of(first, last, [](QRgb pixel) { return (pixel & RGB_MASK) != 0; });
+    if (!hasAlpha && hasColor)
+        image.reinterpretAsFormat(QImage::Format_RGB32);
     return image;
 }
 

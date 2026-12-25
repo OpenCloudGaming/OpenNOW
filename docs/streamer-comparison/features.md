@@ -119,8 +119,9 @@ reconnects; the `0x0308` value (1 or 3) made no difference.
 | image scale | u16 LE | percent |
 
 `NvstCursorBitmaps` turns this into the cursor-channel message Qt already reads and keeps the
-last 32 images of the session. An image it cannot use becomes an arrow, because the video no
-longer contains a pointer. Only Windows decodes bitmaps (`BITMAP_CURSORS`).
+images of the session, up to 8 MiB. An image it cannot use becomes an arrow, because the video
+no longer contains a pointer. That includes images above 49,149 bytes (about 110x110 pixels):
+their base64 text does not fit the cursor-channel message's 16-bit length. Only Windows decodes bitmaps (`BITMAP_CURSORS`).
 
 ### Type 6 haptics enable
 
