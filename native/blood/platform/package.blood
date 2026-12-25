@@ -1,6 +1,7 @@
 /// Port of opennow-streamer-platform.
 Package {
     name: "platform"
+    entry: "platform.parity.main"
     deps: [
         Dep { name: "platform_linux", allow_ffi: true }
         Dep { name: "platform_macos", allow_ffi: true }

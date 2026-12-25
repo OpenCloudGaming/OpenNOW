@@ -133,10 +133,27 @@ priv fn push_parameter_sets(mut out: Vec<u8>, kind: u8, units: Vec<Vec<u8>>) fai
 fn read_hevc_sps(nal: [u8]) -> HevcProfile fails { RecordingError } {
     if nal.len < 4 { fail RecordingError { message: "HEVC SPS is truncated" } }
     let bits = BitReader { bytes: without_emulation_prevention(nal[2..]) }
-    hevc_profile(mut bits) ?? fail RecordingError { message: "HEVC SPS bitstream is truncated" }
+    hevc_profile(mut bits)? ?? fail RecordingError { message: "HEVC SPS bitstream is truncated" }
 }
 
-priv fn hevc_profile(mut bits: BitReader) -> Option<HevcProfile> {
+priv fn sps_value(mut bits: BitReader) -> u64 fails { RecordingError } {
+    let from = bits.bit
+    let value = bits.golomb()
+    if value.is_none() {
+        bits.bit = from
+        if bits.read(32) is .Some(0) { fail RecordingError { message: "HEVC SPS Exp-Golomb value is too large" } }
+        fail RecordingError { message: "HEVC SPS bitstream is truncated" }
+    }
+    value ?? 0
+}
+
+priv fn sps_byte(mut bits: BitReader, what: str) -> u8 fails { RecordingError } {
+    let value = sps_value(mut bits)?
+    if value > 255 { fail RecordingError { message: "invalid HEVC $what" } }
+    value.to_u8()
+}
+
+priv fn hevc_profile(mut bits: BitReader) -> Option<HevcProfile> fails { RecordingError } {
     let _ = bits.read(4)?
     let sub_layers = bits.read(3)?
     let temporal_id_nested = bits.flag()?
@@ -151,18 +168,19 @@ priv fn hevc_profile(mut bits: BitReader) -> Option<HevcProfile> {
     }
     if sub_layers > 0 { skipped += (8 - sub_layers) * 2 }
     if !bits.skip(skipped) { return .None }
-    let _ = bits.golomb()?
-    let chroma_format = bits.golomb()?
-    if chroma_format == 3 { let _ = bits.flag()? }
-    let _ = bits.golomb()?
-    let _ = bits.golomb()?
-    if bits.flag()? { for _ in 0..4 { let _ = bits.golomb()? } }
-    let luma = bits.golomb()?
-    let chroma = bits.golomb()?
-    if chroma_format > 255 || luma > 255 || chroma > 255 { return .None }
+    let _ = sps_value(mut bits)?
+    let chroma_format = sps_byte(mut bits, "chroma format")?
+    if chroma_format == 3 && bits.flag().is_none() { return .None }
+    let _ = sps_value(mut bits)?
+    let _ = sps_value(mut bits)?
+    let window = bits.flag()
+    if window.is_none() { return .None }
+    if window ?? false { for _ in 0..4 { let _ = sps_value(mut bits)? } }
+    let luma_depth_minus_eight = sps_byte(mut bits, "luma bit depth")?
+    let chroma_depth_minus_eight = sps_byte(mut bits, "chroma bit depth")?
     .Some(HevcProfile {
-        profile, compatibility, constraints, level, max_sub_layers_minus_one: sub_layers.to_u8(), temporal_id_nested
-        chroma_format: chroma_format.to_u8(), luma_depth_minus_eight: luma.to_u8(), chroma_depth_minus_eight: chroma.to_u8()
+        profile, compatibility, constraints, level, max_sub_layers_minus_one: sub_layers.to_u8(), temporal_id_nested, chroma_format
+        luma_depth_minus_eight, chroma_depth_minus_eight
     })
 }
 
