@@ -37,6 +37,7 @@ export PKG_CONFIG_PATH="$crate/bundled-headers/lib/pkgconfig:${PKG_CONFIG_PATH:-
     --enable-vaapi --enable-libdrm --enable-vulkan --enable-ffnvcodec --enable-cuda --enable-cuvid --enable-nvdec \
     "${options[@]}" --extra-cflags="-w -I$crate/bundled-headers/include" >/dev/null
 make -s -j"$(nproc)" >/dev/null
-make -s install >/dev/null
+# CPack sets DESTDIR when it finishes a build itself.
+make -s install DESTDIR= >/dev/null
 for library in "${libraries[@]}"; do cp -L "$work/install/lib/$library" "$out/$library"; done
 echo "$stamp" > "$out/ffmpeg.stamp"
