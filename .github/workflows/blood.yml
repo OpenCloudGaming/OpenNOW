@@ -15,10 +15,6 @@ on:
       - ".github/workflows/blood.yml"
   workflow_dispatch:
 
-concurrency:
-  group: blood-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 permissions:
   contents: read
 
@@ -32,6 +28,10 @@ jobs:
     if: github.event_name != 'pull_request' || github.head_ref != 'capy/blood-backend'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    # Each system waits only for its own earlier run.
+    concurrency:
+      group: blood-${{ github.event_name }}-${{ github.ref }}-${{ matrix.label }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +41,7 @@ jobs:
           - label: windows-x64
             os: blacksmith-8vcpu-windows-2025
           - label: macos-arm64
-            os: macos-15
+            os: blacksmith-6vcpu-macos-15
     steps:
       - name: Keep LF line endings
         run: git config --global core.autocrlf false
