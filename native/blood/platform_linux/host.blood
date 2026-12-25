@@ -14,6 +14,7 @@ pub bundle Host = {
     platform_linux.ffmpeg.State,
     platform_linux.ffmpeg.Symbols,
     platform_linux.sys.Alsa,
+    platform_linux.mediacodec.Sockets,
     platform_linux.sys.C,
     platform_linux.sys.Callback,
     platform_linux.sys.Memory,
