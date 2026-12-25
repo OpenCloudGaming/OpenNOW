@@ -6,7 +6,9 @@ usage: live.py RUST_PROGRAM BLOOD_PROGRAM [--seeds N ...] [--scenarios NAME ...]
 
 Compared item by item and in order: channels, input, controller output, cursor commands, recovery requests,
 frame acknowledgements, microphone packets, events, video and audio frames. The transport's own clock is
-masked. Messages sent on a timer are compared by kind, and by count within a margin. A session may end with
+masked. Messages sent on a timer are compared by kind, and by count within a margin; a repeated request for
+the same lost frame may come once more or once less. Pings may differ by 40%: they are due every 20 ms, but
+Rust waits with a socket timeout, which the system rounds up to its own tick, so it sends one about every 31 ms. A session may end with
 up to four audio frames or acknowledgements still on their way.
 
 Two sessions of the same client can differ: a stop now and then loses the last key releases, in Rust as in
@@ -22,6 +24,7 @@ from collections import defaultdict
 SCENARIOS = ["unified", "dedicated", "plain", "refused", "termination", "malformed", "silence",
              "control_channel_reliable", "control_channel_partially_reliable", "input_channel_partially_reliable"]
 KEEPALIVE, FRAME_PACING, FRAME_ACK, INPUT, QOS_REPORT, WRAPPED_INPUT, NACK = 0x200, 0x203, 0x204, 0x206, 0x207, 0x20D, 0x317
+INVALIDATION, REPEATED = 0x301, "repeated request for a new reference"
 CURSOR_CAPTURE, CURSOR_TRACKING = 0x308, 0x30D
 IN_FLIGHT = 4
 PLAYS = 3
@@ -70,6 +73,8 @@ def play(server, client, scenario, seed):
                 elif code == NACK:
                     if payload not in exact[f"{label} nack"]:
                         exact[f"{label} nack"].append(payload)
+                elif code == INVALIDATION and (code, payload.hex()) in exact[label]:
+                    timed[REPEATED] += 1
                 elif code == FRAME_ACK:
                     exact[f"{label} acknowledged"].append((len(payload), payload[:8].hex()))
                 elif code == FRAME_PACING:
@@ -94,7 +99,8 @@ def differences(rust, blood):
         yield f"{name}: {len(left)} and {len(right)}, first at {at}\n      rust:  {str(left[at:at + 2])[:300]}\n      blood: {str(right[at:at + 2])[:300]}"
     for name in sorted(rust[1].keys() | blood[1].keys()):
         left, right = rust[1][name], blood[1][name]
-        if abs(left - right) > 3 + max(left, right) * (0.3 if "ping" in name.lower() or ":loc1" in name else 0.15):
+        margin = 1 if name == REPEATED else 3 + max(left, right) * (0.4 if "ping" in name.lower() or ":loc1" in name else 0.15)
+        if abs(left - right) > margin:
             yield f"{name}: sent {left} and {right} times"
     for name, lines in (("only rust", rust[2] - blood[2]), ("only blood", blood[2] - rust[2])):
         for line in sorted(lines):

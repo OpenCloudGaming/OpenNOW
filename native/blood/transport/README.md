@@ -66,4 +66,5 @@ is allowed to make.
 `peer.py` takes the same arguments and compares the WebRTC session: 1,500 offers a seed, most of them
 damaged, and eighteen kinds of whole session.
 
-Route and VPN detection are not compared, and only Linux has been run.
+`.github/workflows/blood-transport.yml` runs the tests and one seed of each comparison on Linux, Windows and
+macOS. Route and VPN detection are not compared.

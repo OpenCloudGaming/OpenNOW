@@ -101,9 +101,7 @@ priv fn webrtc_cause(operation: str, error: webrtc.RtcError) -> NvstStopCause {
     .WebRtc { operation: operation.clone(), error: kind }
 }
 
-priv fn BundleLoop.counters(b: BundleLoop) -> str {
-    "inbound=${b.inbound} outbound=${b.outbound} dtls_ready=${b.dtls_ready} sctp_started=${b.input.gate.channels.is_some()}"
-}
+priv fn BundleLoop.readiness(b: BundleLoop) -> str { "dtls_ready=${b.dtls_ready} sctp_started=${b.input.gate.channels.is_some()}" }
 
 priv fn BundleLoop.step(mut b: BundleLoop, mut w: ReceiverWorker, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } fails { BundleEnd } {
     let now = std.perf.now_ns()
@@ -122,7 +120,7 @@ priv fn BundleLoop.step(mut b: BundleLoop, mut w: ReceiverWorker, send_keepalive
     b.send_pings(w, now, send_keepalive)?
     if gate.allowed && gate.channels is .Some(channels) { b.reports.send_control_reports(w, channels, mut b.rtc, now) }
     if b.reports.stats_due(now) {
-        b.reports.log_stats(w, b.receiver, b.input.delivery.snapshot(), "local_port=${b.local_port} peer_port=${b.peer.port()} ${b.counters()} pings=${b.keepalive.pings_sent} keepalive_deferred=${b.keepalive.deferred_total}", now)
+        b.reports.log_stats(w, b.receiver, b.input.delivery.snapshot(), "local_port=${b.local_port} peer_port=${b.peer.port()} inbound=${b.inbound} outbound=${b.outbound} pings=${b.keepalive.pings_sent} keepalive_deferred=${b.keepalive.deferred_total} ${b.readiness()}", now)
     }
     if gate.allowed && gate.channels is .Some(channels) {
         b.reports.send_receiver_report(w, channels, mut b.rtc, now)
@@ -160,7 +158,7 @@ priv fn BundleLoop.take_commands(mut b: BundleLoop, w: ReceiverWorker) needs { R
                 .Pause => w.emit_optional(b.receiver.pause(now))
                 .Resume => w.emit_optional(b.receiver.resume(now))
                 .Recover => {
-                    protocol.log.log_async("WARN", "nvst-bundle", "recovery-snapshot ${b.liveness.snapshot(std.perf.now_ns())} ${b.counters()} input_ready=${w.input_ready.with({ ready => ready.load(.Acquire) })}")
+                    protocol.log.log_async("WARN", "nvst-bundle", "recovery-snapshot ${b.liveness.snapshot(std.perf.now_ns())} inbound=${b.inbound} outbound=${b.outbound} ${b.readiness()} input_ready=${w.input_ready.with({ ready => ready.load(.Acquire) })}")
                     w.emit_optional(b.receiver.recover(now))
                 }
                 .SendText { text, timestamp_us } => b.input.submit_text(w, mut b.rtc, move text, timestamp_us)?
@@ -174,7 +172,7 @@ priv fn BundleLoop.take_commands(mut b: BundleLoop, w: ReceiverWorker) needs { R
 }
 
 priv fn BundleLoop.stopped(b: BundleLoop, w: ReceiverWorker, move cause: NvstStopCause) -> BundleEnd needs { protocol.log.LogSink } {
-    protocol.log.log_async("INFO", "nvst-bundle", "stop-snapshot $cause ${b.liveness.snapshot(std.perf.now_ns())} ${b.counters()}")
+    protocol.log.log_async("INFO", "nvst-bundle", "stop-snapshot $cause ${b.liveness.snapshot(std.perf.now_ns())} inbound=${b.inbound} outbound=${b.outbound} ${b.readiness()}")
     if cause is .InputDeliveryFailed { return w.input_lost("discrete input admission exhausted; stopping to prevent stuck input", move cause) }
     ended_by(move cause)
 }

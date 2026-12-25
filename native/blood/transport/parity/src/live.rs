@@ -220,12 +220,13 @@ struct Server {
     lines: Vec<String>,
     video: Stream,
     deaf: bool,
+    layout: &'static str,
     origin: Instant,
     log: std::path::PathBuf,
 }
 
 impl Server {
-    fn start(program: &str, layout: &str, timeout_ms: u64) -> Self {
+    fn start(program: &str, layout: &'static str, timeout_ms: u64) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
         let mut rtc = create_nvst_bundle_rtc(&socket).unwrap();
@@ -291,6 +292,7 @@ impl Server {
             lines: Vec::new(),
             video: Stream { index: 10, stream_packet_index: 1, frame: 1, blocks: 0, packet_size: 1280 },
             deaf: false,
+            layout,
             origin: Instant::now(),
             log: file.with_extension("json.log"),
         }
@@ -461,6 +463,14 @@ fn sound_input(rng: &mut Rng) -> Vec<u8> {
 }
 
 fn everything(server: &mut Server, rng: &mut Rng) {
+    if server.layout == "plain" {
+        // No word about the cursor until the client stops waiting for it.
+        server.section("cursor timeout");
+        server.run(3_300);
+    } else {
+        server.tell("control_channel_reliable", &[0x0f, 0x01, 4, 0, 5, 0, 0, 0]);
+        server.run(100);
+    }
     server.section("input");
     for _ in 0..200 {
         let event = sound_input(rng);
@@ -506,7 +516,10 @@ fn everything(server: &mut Server, rng: &mut Rng) {
     server.ask("opus f8 1");
     server.run(30);
     server.section("audio");
+    let start = Instant::now();
     for n in 0..200_u64 {
+        // On a schedule. A sender slower than its own timestamps makes the client drop audio.
+        server.run_until(start + Duration::from_millis(5) * n as u32);
         // One lost packet, one pair out of order.
         let sequence = match n {
             60 => continue,
@@ -520,7 +533,6 @@ fn everything(server: &mut Server, rng: &mut Rng) {
             .stream_tx(&Ssrc::from(42))
             .unwrap()
             .write_rtp(str0m::rtp::RtpWrite::new(111.into(), sequence.into(), sequence as u32 * 240, Instant::now(), vec![0xf8, n as u8]));
-        server.run(5);
     }
     server.run(150);
     if server.handoff.get("rtcpOnSctp").is_none() {
@@ -532,7 +544,6 @@ fn everything(server: &mut Server, rng: &mut Rng) {
         server.frames(rng, 60, |frame, packet| frame % 7 == 3 && packet == 2);
         server.section("video with lost packets");
         let from = server.lines.len();
-        // The client asks for the lost frame every 100 ms. This ends halfway between two of its requests.
         let end = Instant::now() + FRAME_INTERVAL * 5 + Duration::from_millis(410);
         server.frames(rng, 30, |frame, packet| frame == 5 && packet < 5);
         server.until(from, "data control_channel_reliable 0203");
@@ -554,12 +565,19 @@ fn everything(server: &mut Server, rng: &mut Rng) {
         server.frame(rng, true, 30_000, |_| false);
         server.frames(rng, 10, |_, _| false);
     }
+    // The client logs its counters every ten seconds.
+    server.section("statistics");
+    server.run_until(server.origin + Duration::from_millis(10_600));
 }
 
 pub fn serve(program: &str, scenario: &str, seed: u64) {
     crate::go_live();
     let mut rng = Rng(seed);
-    let layout = if matches!(scenario, "dedicated" | "plain") { scenario } else { "unified" };
+    let layout = match scenario {
+        "dedicated" => "dedicated",
+        "plain" => "plain",
+        _ => "unified",
+    };
     let mut server = Server::start(program, layout, if scenario == "silence" { 600 } else { 30_000 });
     if scenario == "refused" {
         server.section("connect");
