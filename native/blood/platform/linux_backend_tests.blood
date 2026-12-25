@@ -1,0 +1,222 @@
+namespace platform
+
+priv fn capability(name: str, available: bool) -> platform_linux.BackendCapability {
+    platform_linux.BackendCapability { name: name.clone(), available, detail: "$name probe", max_decode_dimensions: .None }
+}
+
+priv fn snapshot(vulkan: bool, cuda: bool, software: bool, window_systems: Vec<str>) -> LinuxCapabilities {
+    let decoders: Vec<platform_linux.BackendCapability> = [capability("vaapi-h264", false), capability("v4l2-h264", false)]
+    for codec in ["h264", "h265", "av1"] {
+        decoders.push(capability("vulkan-video-$codec", vulkan))
+        decoders.push(capability("cuda-$codec", cuda))
+        decoders.push(capability("ffmpeg-software-$codec", software))
+    }
+    LinuxCapabilities {
+        decoders
+        presentation: platform_linux.PresentationCapability { available: true, api: "vulkan", window_systems: window_systems.clone(), detail: "vulkan presentation probe" }
+    }
+}
+
+priv fn LinuxCapabilities.named(c: LinuxCapabilities, name: str) -> protocol.VideoBackendCapability {
+    for backend in c.backends("wayland") { if backend.backend == name { return backend.clone() } }
+    assert false
+    unavailable_backend(name, "linux", "missing")
+}
+
+priv fn stream(codec: MediaVideoCodec, color: MediaColorQuality, hdr: bool) -> MediaStreamConfig {
+    MediaStreamConfig { codec, color_quality: color, hdr, ..MediaStreamConfig.new() }
+}
+
+priv fn only(codec: str, color_qualities: Option<Vec<str>>) -> protocol.CodecCapability {
+    protocol.CodecCapability { codec: codec.clone(), available: true, reason: .None, color_qualities: color_qualities.clone(), hdr_color_qualities: .None, hdr_supported: .None, max_decode_dimensions: .None }
+}
+
+priv fn backend(name: str, codec: str, colors: Option<Vec<str>>) -> protocol.VideoBackendCapability {
+    protocol.VideoBackendCapability { backend: name.clone(), platform: "linux", codecs: [only(codec, colors)], zero_copy_modes: [], available: true, reason: .None }
+}
+
+priv fn embedded(requested: str, stream: MediaStreamConfig, backends: [protocol.VideoBackendCapability]) -> LinuxVideoSelection {
+    select_embedded_path(requested, .None, false, stream, backends)
+}
+
+test "an explicit decoder for the streamer's window is used" {
+    let c = snapshot(true, true, true, ["x11"])
+    assert c.select(.Some("vulkan"), "x11").path == .Hardware(.VulkanOnly)
+    assert c.select(.Some("nvdec"), "x11").path == .Hardware(.CudaOnly)
+    assert c.select(.Some(" Software "), "x11").path == if platform_linux.HARDWARE_ONLY { LinuxVideoPath.Software } else { LinuxVideoPath.Hardware(.SoftwareOnly) }
+    assert c.select(.Some("hardware"), "x11").path == .Hardware(.HardwareOnly)
+    let unknown = c.select(.Some("quartz"), "x11")
+    assert unknown.path == .Software
+    assert (unknown.fallback_reason ?? "") == "video backend \"quartz\" is not supported on Linux; using OpenH264/SDL fallback"
+}
+
+test "without a choice the streamer's window lets the decoder pick" {
+    let c = snapshot(true, true, true, ["wayland"])
+    let selected = c.select(.None, "wayland")
+    assert selected.path == .Hardware(.Automatic)
+    assert selected.use_vulkan_output
+    assert selected.fallback_reason is .None
+}
+
+test "Vulkan output needs the active window system" {
+    let selected = snapshot(true, true, true, ["wayland"]).select(.None, "x11")
+    assert selected.path == .Hardware(.Automatic)
+    assert !selected.use_vulkan_output
+    assert (selected.fallback_reason ?? "") == "Vulkan presentation lacks x11 WSI required by the active Linux window system; using SDL NV12 presentation"
+}
+
+test "an explicit decoder that misses a codec is refused" {
+    let c = snapshot(true, true, true, ["x11"])
+    for i in 0..c.decoders.len() { if c.decoders[i].name == "vulkan-video-av1" { c.decoders[i].available = false } }
+    let selected = c.select(.Some("vulkan"), "x11")
+    assert selected.path == .Software
+    assert (selected.fallback_reason ?? "") == "av1: vulkan-video-av1 probe; using OpenH264/SDL fallback"
+}
+
+test "an explicit window system beats the displays" {
+    assert window_system_for(.Some("wayland"), .Some("x11"), false, true) == "wayland"
+    assert window_system_for(.None, .Some("Wayland"), true, true) == "wayland"
+    assert window_system_for(.Some("mir"), .None, true, false) == "wayland"
+    assert window_system_for(.None, .None, true, true) == "x11"
+}
+
+test "V4L2 says why each codec is missing" {
+    let c = snapshot(false, false, false, ["wayland"])
+    c.decoders.push(platform_linux.BackendCapability { detail: "MEDIA_IOC_REQUEST_ALLOC failed: Permission denied (os error 13)", ..capability("v4l2-request-h265", false) })
+    let v4l2 = c.named("v4l2")
+    assert !v4l2.available
+    let reason = v4l2.reason ?? ""
+    assert reason.starts_with("h264: stateful: v4l2-h264 probe; request: ")
+    assert reason.contains("; h265: MEDIA_IOC_REQUEST_ALLOC failed: Permission denied (os error 13); av1: ")
+}
+
+test "a V4L2 request decoder for HEVC is 8-bit only and needs no H.264" {
+    let c = snapshot(false, false, false, ["wayland"])
+    c.decoders.push(capability("v4l2-request-h265", true))
+    let v4l2 = c.named("v4l2")
+    assert v4l2.available && !v4l2.codecs[0].available && v4l2.codecs[1].available
+    assert v4l2.codecs[1].color_qualities == .Some(["8bit_420"])
+    assert v4l2.codecs[1].hdr_supported == .Some(false)
+    assert embedded("v4l2", stream(.H265, .EightBit420, false), [v4l2.clone()]).path == .Hardware(.V4l2Only)
+    assert embedded("v4l2", stream(.H265, .TenBit420, false), [v4l2.clone()]).path == .Software
+    assert embedded("v4l2", stream(.H265, .EightBit420, true), [v4l2.clone()]).path == .Software
+    assert !c.v4l2_backend("x11").available
+}
+
+test "V4L2 request decoders keep their size limit" {
+    let c = snapshot(false, false, false, ["wayland"])
+    c.decoders.push(platform_linux.BackendCapability { max_decode_dimensions: .Some((1920, 1088)), ..capability("v4l2-request-h264", true) })
+    c.decoders.push(capability("v4l2-request-av1", true))
+    let v4l2 = c.named("v4l2")
+    assert v4l2.codecs[0].available && !v4l2.codecs[1].available && v4l2.codecs[2].available
+    for codec in v4l2.codecs { assert codec.hdr_supported == .Some(false) }
+    assert v4l2.codecs[0].max_decode_dimensions == .Some(protocol.DecodeDimensions { width: 1920, height: 1088 })
+    assert c.select(.Some("v4l2"), "wayland").path == .Hardware(.V4l2Only)
+    assert embedded("v4l2", stream(.Av1, .EightBit420, false), [v4l2.clone()]).path == .Hardware(.V4l2Only)
+    let x11 = c.v4l2_backend("x11")
+    assert !x11.available
+    for codec in x11.codecs { assert codec.max_decode_dimensions is .None }
+}
+
+test "a stateful V4L2 H.264 decoder needs no Vulkan output" {
+    let c = snapshot(false, false, false, ["wayland"])
+    for i in 0..c.decoders.len() { if c.decoders[i].name == "v4l2-h264" { c.decoders[i].available = true } }
+    let h264 = c.v4l2_backend("x11").codecs[0].clone()
+    assert h264.available
+    assert h264.color_qualities is .None
+}
+
+test "a 10-bit stream takes only a VA-API driver that lists the profile" {
+    let hdr = stream(.H265, .TenBit420, true)
+    let both: Option<Vec<str>> = .Some(["8bit_420", "10bit_420"])
+    for requested in ["auto", "hardware", "vaapi"] { assert embedded(requested, hdr, [backend("vaapi", "h265", both)]).path == .Hardware(.VaApiOnly) }
+    for name in ["cuda", "v4l2", "ffmpeg"] { assert embedded("auto", hdr, [backend(name, "h265", both)]).path == .Software }
+    let lists: [Option<Vec<str>>; 3] = [.None, .Some([]), .Some(["8bit_420"])]
+    for colors in lists { assert embedded("auto", hdr, [backend("vaapi", "h265", colors)]).path == .Software }
+}
+
+test "the embedded picture needs the stream's codec, not every codec" {
+    let cuda = snapshot(true, false, true, ["x11"]).named("cuda")
+    cuda.available = true
+    cuda.codecs[1].available = true
+    let hevc = stream(.H265, .EightBit420, false)
+    assert embedded("auto", hevc, [cuda.clone()]).path == .Hardware(.HardwareOnly)
+    assert embedded("hardware", hevc, [cuda.clone()]).path == .Hardware(.HardwareOnly)
+    assert embedded("cuda", hevc, [cuda.clone()]).path == .Hardware(.CudaOnly)
+    assert embedded("nvdec", hevc, [cuda.clone()]).path == .Hardware(.CudaOnly)
+    assert embedded("auto", stream(.Av1, .EightBit420, false), [cuda.clone()]).path == .Software
+}
+
+test "the embedded picture never falls back to the window's Vulkan or to software" {
+    let backends = snapshot(true, false, true, ["x11"]).backends("x11")
+    let none = embedded("auto", MediaStreamConfig.new(), backends)
+    assert none.path == .Software && !none.use_vulkan_output
+    assert (none.fallback_reason ?? "") == "No compatible embedded auto decoder supports the negotiated h264 color profile"
+    assert backends[2].backend == "vaapi"
+    backends[2].available = true
+    backends[2].codecs[0].available = true
+    assert embedded("auto", MediaStreamConfig.new(), backends).path == .Hardware(.HardwareOnly)
+    assert embedded("auto", stream(.H264, .TenBit420, false), backends).path == .Software
+    assert embedded("auto", stream(.H264, .EightBit444, false), backends).path == .Software
+}
+
+test "software is used when asked for" {
+    let kinds: [(str, MediaVideoCodec); 3] = [("h264", .H264), ("h265", .H265), ("av1", .Av1)]
+    for (name, codec) in kinds {
+        for requested in ["software", "ffmpeg"] {
+            let selected = embedded(requested, stream(codec, .EightBit420, false), [backend("ffmpeg", name, .Some(["8bit_420"]))])
+            if platform_linux.HARDWARE_ONLY {
+                assert selected.path == .Software && (selected.fallback_reason ?? "").contains("hardware-only")
+                continue
+            }
+            assert selected.path == .Hardware(.SoftwareOnly) && selected.use_vulkan_output && selected.fallback_reason is .None
+        }
+    }
+    if platform_linux.HARDWARE_ONLY { return }
+    let lists: [Vec<str>; 2] = [[], ["10bit_420"]]
+    for colors in lists {
+        let selected = embedded("software", stream(.Av1, .EightBit420, false), [backend("ffmpeg", "av1", .Some(colors.clone()))])
+        assert selected.path == .Software
+        assert (selected.fallback_reason ?? "").contains("FFmpeg software decoder is unavailable")
+    }
+}
+
+test "software refuses a colour profile it cannot keep" {
+    let cases: [(MediaColorQuality, bool); 4] = [(.EightBit420, true), (.TenBit420, false), (.EightBit444, false), (.TenBit444, false)]
+    for (color, hdr) in cases {
+        let selected = embedded("software", stream(.H265, color, hdr), [backend("ffmpeg", "h265", .Some(["8bit_420"]))])
+        assert selected.path == .Software && !selected.use_vulkan_output
+        let reason = selected.fallback_reason ?? ""
+        if platform_linux.HARDWARE_ONLY { assert reason.contains("hardware-only") } else {
+            assert reason == "Software decoding presents 8-bit 4:2:0 SDR only; the negotiated h265 ${color.protocol_name()} profile cannot be preserved"
+        }
+    }
+}
+
+test "automatic selection never swaps hardware for software" {
+    for requested in ["auto", "hardware"] {
+        let selected = embedded(requested, MediaStreamConfig.new(), [backend("ffmpeg", "h264", .Some(["8bit_420"]))])
+        assert selected.path == .Software
+        assert (selected.fallback_reason ?? "").contains("No compatible embedded")
+    }
+}
+
+test "the environment chooses only when the setting is auto" {
+    let sdr = MediaStreamConfig.new()
+    assert select_embedded_path("auto", .Some(" Vulkan "), false, sdr, []).path == .Hardware(.VulkanOnly)
+    assert select_embedded_path("vulkan", .Some("software"), false, sdr, []).path == .Hardware(.VulkanOnly)
+    assert select_embedded_path("auto", .Some("mediacodec"), false, MediaStreamConfig { width: 1920, height: 1080, ..MediaStreamConfig.new() }, []).path == .Hardware(.MediaCodecOnly)
+    assert select_embedded_path("auto", .Some("mediacodec"), false, MediaStreamConfig { width: 3840, height: 2160, ..MediaStreamConfig.new() }, []).path == .Software
+    assert select_embedded_path("auto", .Some(""), false, sdr, []).fallback_reason == .Some("No compatible embedded auto decoder supports the negotiated h264 color profile")
+}
+
+test "the Android bridge offers H.264 only" {
+    let ready = mediacodec_backend(true)
+    assert ready.available && ready.reason is .None
+    assert ready.codecs[0].available && ready.codecs[0].color_qualities == .Some(["8bit_420"])
+    assert !ready.codecs[1].available && !ready.codecs[2].available
+    assert ready.codecs[0].max_decode_dimensions == .Some(protocol.DecodeDimensions { width: 2560, height: 1440 })
+    let silent = mediacodec_backend(false)
+    assert !silent.available && !silent.codecs[0].available
+    assert silent.codecs[0].reason == silent.reason
+}

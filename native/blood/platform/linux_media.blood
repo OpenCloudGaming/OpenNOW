@@ -53,7 +53,7 @@ priv fn LinuxMedia.submit_audio(m: LinuxMedia, move packet: platform_linux.Audio
 
 priv fn stopped() -> Result<platform_linux.PushOutcome, platform_linux.Error> { .Err(.NotRunning) }
 
-priv fn MediaColorQuality.linux_pixel_format(q: MediaColorQuality) -> platform_linux.PixelFormat {
+fn MediaColorQuality.linux_pixel_format(q: MediaColorQuality) -> platform_linux.PixelFormat {
     match q { .EightBit420 => .Nv12, .TenBit420 => .P010, .EightBit444 => .Nv24, .TenBit444 => .P410 }
 }
 
@@ -314,19 +314,6 @@ priv fn subsystem_name(subsystem: platform_linux.Subsystem) -> str {
     }
 }
 
-@derive(Copy, Eq, Show)
-enum LinuxVideoPath {
-    Hardware(platform_linux.DecoderPreference)
-    Software
-}
-
-@derive(Eq, Show)
-struct LinuxVideoSelection {
-    path: LinuxVideoPath
-    use_vulkan_output: bool
-    fallback_reason: Option<str>
-}
-
 /// Why a session could not start.
 @derive(Eq, Show)
 pub struct MediaError { pub message: str }
@@ -343,7 +330,7 @@ fn linux_session_config(stream: MediaStreamConfig, audio_device: str, preference
         format.color_primaries = .Bt2020
         format.color_matrix = .Bt2020
     }
-    let codec: platform_linux.VideoCodec = match stream.codec { .H264 => .H264, .H265 => .H265, .Av1 => .Av1 }
+    let codec = stream.codec.linux_codec()
     let decodes = match vulkan { .Some(device) => Option<bool>.Some(device.supports_format(codec, format.pixel_format, stream.width, stream.height)), .None => Option<bool>.None }
     if stream.color_quality.is_444() && (preference != .VulkanOnly || decodes != .Some(true)) {
         fail MediaError { message: "embedded Linux decode does not support negotiated 4:4:4 color" }
