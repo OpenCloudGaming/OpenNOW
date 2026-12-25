@@ -139,6 +139,4 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf intel-blood.tar.gz -C "$RUNNER_TEMP/blood"
-          export PATH="$RUNNER_TEMP/blood:$PATH"
-          blood --version
-          bash native/blood/platform_macos/ci/test_intel.sh platform_macos awdl_helper protocol hid platform transport webrtc base engine core_services core_gfn core_app
+          bash native/blood/platform_macos/ci/test_intel.sh "$RUNNER_TEMP/blood" platform_macos awdl_helper protocol hid platform transport webrtc base engine core_services core_gfn core_app

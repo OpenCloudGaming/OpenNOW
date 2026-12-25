@@ -17,6 +17,9 @@ for package in base:reqprobe core_services:core-services-parity hid:hid-parity p
         check python3 "$name/parity/compare.py" "$work/$name/release/${package#*:}" "$blood/$name"
     fi
 done
+echo "== opennow-core"
+check cargo build --quiet --release --manifest-path ../opennow-core/Cargo.toml --target-dir "$work/rust-core" --bin opennow-core
+check python3 platform_macos/ci/compare_core.py "$work/rust-core/release/opennow-core" "$blood/opennow-core"
 echo "== core_app"
 check core_app/parity/core/build_rust.sh "$work/core"
 check python3 core_app/parity/core/settings_fuzz.py "$work/core/rust-core-parity" "$blood/core_app" "$work/settings" 1000

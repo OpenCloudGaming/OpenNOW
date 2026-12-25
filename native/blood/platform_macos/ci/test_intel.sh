@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Runs the tests of every package on an Intel Mac, built the way build.sh builds what ships.
-# Usage: test_intel.sh PACKAGE..., with the compiler from intel_blood.sh on PATH.
+# Usage: test_intel.sh BLOOD_DIR PACKAGE..., where intel_blood.sh filled BLOOD_DIR.
 set -uo pipefail
+
+toolchain=$(cd "$1" && pwd)
+shift
+export PATH=$toolchain:$PATH
+if [ ! -e "$toolchain/std-store" ]; then (cd "$toolchain/source" && blood build --std-store "$toolchain/std-store") || exit 1; fi
 
 cd "$(dirname "$0")/../.."
 export ARCH=x86_64 MACOSX_DEPLOYMENT_TARGET=13.0
