@@ -58,7 +58,8 @@ def value(name, seen=()):
         raw = defines[name].strip("()")
         if raw.startswith("~"):
             wide = raw.endswith("ULL")
-            return ((1 << (64 if wide else 32)) - 1, "u64" if wide else "u32")
+            mask = (1 << (64 if wide else 32)) - 1
+            return (~int(raw[1:].rstrip("UL"), 0) & mask, "u64" if wide else "u32")
         return (int(raw.rstrip("UL"), 0), "u32")
     raise SystemExit(f"unknown value {name}")
 
