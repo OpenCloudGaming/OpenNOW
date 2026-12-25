@@ -118,7 +118,11 @@ class Installation:
 
     def prepare(self):
         arguments = [self.core, self.package, self.version, self.application, str(self.pid), self.data_dir]
-        output = subprocess.run(arguments, env=self.environment, capture_output=True, text=True, timeout=60, check=True).stdout
+        # A file, because on Windows the helper inherits a pipe and would keep it open until the update is over.
+        with open(self.root / "answer", "w+", encoding="utf-8") as answer:
+            subprocess.run(arguments, env=self.environment, stdout=answer, timeout=60, check=True)
+            answer.seek(0)
+            output = answer.read()
         return output.strip().replace(str(self.root), "ROOT").replace(f"Process {self.pid} ", "Process PID ")
 
     def transactions(self):
