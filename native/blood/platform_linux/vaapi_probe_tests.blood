@@ -44,6 +44,7 @@ test "device selection skips failed devices and takes the first supported one" {
 }
 
 /// `handle` is the address of two numbers: the descriptor, and whether it was open at termination.
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_terminate")
 priv fn va_terminate(handle: u64) -> i32 {
     provide { sys.C } {
@@ -53,6 +54,7 @@ priv fn va_terminate(handle: u64) -> i32 {
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_max")
 priv fn va_max(_handle: u64) -> i32 { 0 }
 

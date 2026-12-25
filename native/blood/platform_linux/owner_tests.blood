@@ -1,5 +1,6 @@
 namespace platform_linux
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_owner_release")
 priv fn count_release(context: u64) {
     provide { sys.C } {

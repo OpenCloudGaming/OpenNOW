@@ -304,6 +304,7 @@ pub shareable extern service Symbols {
 }
 
 /// `cell` holds a frame and the address of `av_frame_free`.
+@target(os: "linux")
 @c_fn("opennow_linux_release_frame")
 priv fn release_frame(cell: u64) {
     provide { std.Unsafe } { provide { platform_linux.sys.C, Calls } {
@@ -315,6 +316,7 @@ priv fn release_frame(cell: u64) {
 priv const LOG_LINE_BYTES: u64 = 512
 
 /// `av_log_set_callback`'s callback. FFmpeg calls it on whichever thread logs.
+@target(os: "linux")
 @c_fn("opennow_linux_record_log")
 priv fn record_log(context: u64, level: i32, format: u64, arguments: u64) {
     if level > AV_LOG_VERBOSE { return }
@@ -335,6 +337,7 @@ priv fn record_log(context: u64, level: i32, format: u64, arguments: u64) {
 
 /// `get_format`: the hardware format the context's `opaque` points at, or none. libavcodec would
 /// otherwise fall back to software decoding.
+@target(os: "linux")
 @c_fn("opennow_linux_select_format")
 priv fn select_format(context: u64, formats: u64) -> i32 {
     provide { platform_linux.sys.C } {

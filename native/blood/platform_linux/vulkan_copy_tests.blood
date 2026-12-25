@@ -61,6 +61,7 @@ test "aliased source signals use one original maximum" {
 }
 
 /// `device` is three numbers: waits so far, what the third wait returns, and frees after that wait.
+@target(os: "linux")
 @c_fn("opennow_linux_test_wait")
 priv fn test_wait(device: u64, _count: u32, _fences: u64, _all: u32, _timeout: u64) -> i32 {
     provide { sys.C } {
@@ -70,6 +71,7 @@ priv fn test_wait(device: u64, _count: u32, _fences: u64, _all: u32, _timeout: u
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_destroy")
 priv fn test_destroy(device: u64, _handle: u64, _allocator: u64) {
     provide { sys.C } { if sys.load_u64(device) == 3 { sys.store_u64(device + 16, sys.load_u64(device + 16) + 1) } }

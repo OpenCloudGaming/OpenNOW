@@ -35,6 +35,7 @@ priv fn made(state: u64, id: u64) -> i32 needs { sys.C } {
 }
 
 /// The render node is a file that holds the driver's address.
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_open")
 priv fn fake_open(fd: i32) -> u64 {
     provide { sys.C } {
@@ -45,9 +46,11 @@ priv fn fake_open(fd: i32) -> u64 {
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_initialize")
 priv fn fake_initialize(state: u64, _major: u64, _minor: u64) -> i32 { provide { sys.C } { outcome(state) } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_finish")
 priv fn fake_terminate(state: u64) -> i32 {
     provide { sys.C } {
@@ -56,15 +59,19 @@ priv fn fake_terminate(state: u64) -> i32 {
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_most")
 priv fn fake_most(_state: u64) -> i32 { 2 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_text")
 priv fn fake_text(_status: i32) -> u64 { provide { sys.C } { sys.C.getenv(c"OPENNOW_TEST_VA_TEXT") } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_vendor")
 priv fn fake_vendor(_state: u64) -> u64 { provide { sys.C } { sys.C.getenv(c"OPENNOW_TEST_VA_VENDOR") } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_profiles")
 priv fn fake_profiles(state: u64, list: u64, count: u64) -> i32 {
     provide { sys.C } {
@@ -74,6 +81,7 @@ priv fn fake_profiles(state: u64, list: u64, count: u64) -> i32 {
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_entrypoints")
 priv fn fake_entrypoints(state: u64, _profile: i32, list: u64, count: u64) -> i32 {
     provide { sys.C } {
@@ -83,20 +91,25 @@ priv fn fake_entrypoints(state: u64, _profile: i32, list: u64, count: u64) -> i3
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_config")
 priv fn fake_config(state: u64, _profile: i32, _entrypoint: i32, _attributes: u64, _count: i32, id: u64) -> i32 { provide { sys.C } { made(state, id) } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_context")
 priv fn fake_context(state: u64, _config: u32, width: i32, _height: i32, _flags: i32, _targets: u64, _count: i32, id: u64) -> i32 {
     provide { sys.C } { if slot(state, SLOT_REFUSAL) == 2 || width < 64 { 0x13 } else { made(state, id) } }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_surfaces")
 priv fn fake_surfaces(state: u64, _format: u32, _width: u32, _height: u32, id: u64, _count: u32, _attributes: u64, _number: u32) -> i32 { provide { sys.C } { made(state, id) } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_buffer")
 priv fn fake_buffer(state: u64, _context: u32, _kind: u32, _size: u32, _count: u32, _data: u64, id: u64) -> i32 { provide { sys.C } { made(state, id) } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_free")
 priv fn fake_free(state: u64, _id: u32) -> i32 {
     provide { sys.C } {
@@ -105,6 +118,7 @@ priv fn fake_free(state: u64, _id: u32) -> i32 {
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_free_surfaces")
 priv fn fake_free_surfaces(state: u64, _ids: u64, count: i32) -> i32 {
     provide { sys.C } {
@@ -113,16 +127,20 @@ priv fn fake_free_surfaces(state: u64, _ids: u64, count: i32) -> i32 {
     }
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_on_id")
 priv fn fake_on_id(state: u64, _id: u32) -> i32 { provide { sys.C } { outcome(state) } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_begin")
 priv fn fake_begin(state: u64, _context: u32, _surface: u32) -> i32 { provide { sys.C } { outcome(state) } }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_render")
 priv fn fake_render(state: u64, _context: u32, _buffers: u64, _count: i32) -> i32 { provide { sys.C } { outcome(state) } }
 
 /// Hands out a copy of standard input's descriptor.
+@target(os: "linux")
 @c_fn("opennow_linux_test_va_export")
 priv fn fake_export(state: u64, _surface: u32, _memory: u32, _flags: u32, to: u64) -> i32 {
     provide { sys.C, vaapi.Memory } {

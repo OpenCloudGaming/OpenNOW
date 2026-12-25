@@ -17,15 +17,19 @@ priv extern service AudioTestSymbols {
     fn recover() -> std.ffi.CFn<fn(u64, i32, i32) -> i32>;
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_alsa_blocked")
 priv fn alsa_blocked(_pcm: u64, _samples: u64, _frames: u64) -> i64 { -11 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_alsa_suspended")
 priv fn alsa_suspended(_pcm: u64, _samples: u64, _frames: u64) -> i64 { -86 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_alsa_underrun")
 priv fn alsa_underrun(_pcm: u64, _samples: u64, _frames: u64) -> i64 { -32 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_test_alsa_recover")
 priv fn alsa_recover(_pcm: u64, code: i32, _silent: i32) -> i32 { if code == -32 { -19 } else { 0 } }
 

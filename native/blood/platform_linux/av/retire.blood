@@ -32,6 +32,7 @@ pub fn CopyRetirement.start(r: CopyRetirement) -> bool needs { platform_linux.Ho
     State.detach(Symbols.retire_copy().raw(), address) == 0
 }
 
+@target(os: "linux")
 @c_fn("opennow_linux_retire_copy")
 priv fn retire_copy(address: u64) {
     provide { std.Unsafe } { provide { platform_linux.Host } {
