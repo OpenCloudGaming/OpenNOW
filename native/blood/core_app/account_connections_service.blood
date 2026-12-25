@@ -1,0 +1,570 @@
+namespace core_app.account_connections
+
+const USER_ACCOUNT_QUERY: str = "{ userAccount { subscriptions { id } storesData { store accountLinkingData { userDisplayName expiresIn userIdentifier accountSyncingData { totalNumberOfSyncedGfnGames syncState syncDate } } } } }"
+const CALLBACK_PORTS: [u16; 5] = [2259, 6460, 7119, 8870, 9096]
+const LCARS_CLIENT_ID: str = "ec7e38d4-03af-4b58-b131-cfb0495903ab"
+const CLIENT_VERSION: str = "2.0.87.131"
+const USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36 GFN-PC/2.0.87.131"
+const SECOND_NS: u64 = 1_000_000_000
+const LINK_LIFETIME_NS: u64 = 300 * SECOND_NS
+const MAX_LINKS: u64 = 8
+const MAX_SYNCS: u64 = 8
+
+/// Whether the account a call started for is still the current one. Rust passes this as a closure in
+/// the context.
+pub service Account {
+    fn check() -> () fails { core_gfn.gfn.ServiceError }
+}
+
+/// The account and endpoints one call works with.
+pub struct AccountContext {
+    pub client: view base.http.Client
+    pub auth: view core_gfn.gfn.AuthSession
+    pub generation: u64
+    pub graphql: view str
+    pub als: view str
+    pub definitions: view core_app.json.Value
+    pub requests: view core_gfn.store_requests.StoreRequests
+}
+
+priv fn scope_of(c: AccountContext) -> str {
+    core_app.json.array([
+        core_app.json.string(c.auth.user.user_id)
+        core_app.json.string(c.auth.provider.idp_id)
+        core_app.json.u64(c.generation)
+    ]).to_text()
+}
+
+/// What the callback thread takes with it.
+priv struct CallbackJob { listener: std.os.Fd, provider: str, cancelled: Shared<std.sync.WaitFlag> }
+
+/// A sign-in waiting for the browser. `callback` is set once the browser came back.
+priv linear struct LinkAttempt {
+    id: str
+    provider: str
+    scope: str
+    worker: Option<std.sys.Thread<Result<core_app.json.Value, core_app.Failure>>>
+    cancelled: Shared<std.sync.WaitFlag>
+    expires_ns: u64
+    callback: bool
+    next_check_ns: u64
+}
+
+priv struct Links { attempts: Vec<LinkAttempt>, generation: u64 }
+
+@derive(Eq)
+priv struct SyncOperation {
+    id: str
+    provider: str
+    scope: str
+    baseline: core_app.json.Value
+    phase: str
+    started_ns: u64
+    next_poll_ns: u64
+    message: str
+    invalidated: bool
+}
+
+priv fn SyncOperation.result(operation: SyncOperation) -> core_app.json.Value needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wait = if operation.next_poll_ns > now { (operation.next_poll_ns - now) / 1_000_000 } else { 0 }
+    core_app.json.Object.new()
+        .with("operationId", core_app.json.string(operation.id))
+        .with("provider", core_app.json.string(operation.provider))
+        .with("phase", core_app.json.string(operation.phase))
+        .with("retryAfterMs", core_app.json.u64(wait))
+        .with("message", core_app.json.string(operation.message))
+        .into_value()
+}
+
+/// The sign-ins and library syncs in progress. Release it to stop their threads.
+pub struct AccountConnectionsService {
+    priv links: Mutex<Links>
+    priv syncs: Mutex<Vec<SyncOperation>>
+}
+
+pub fn AccountConnectionsService.new() -> AccountConnectionsService {
+    AccountConnectionsService { links: Mutex.new(Links { attempts: Vec.new_linear<LinkAttempt>(), generation: 0 }), syncs: Mutex.new([]) }
+}
+
+pub fn AccountConnectionsService.release(move s: AccountConnectionsService) {
+    let AccountConnectionsService { links, syncs } = move s
+    let Links { attempts, .. } = Mutex.into_inner(move links)
+    release_attempts(move attempts)
+    let _ = Mutex.into_inner(move syncs)
+}
+
+/// Stops each listener and waits for its thread, so call it without holding the lock.
+priv fn release_attempts(move attempts: Vec<LinkAttempt>) {
+    for attempt in attempts.view_linear() { attempt.cancelled.with { flag => flag.notify_all() } }
+    Vec.drain_with(move attempts) { move attempt =>
+        let LinkAttempt { worker, cancelled, .. } = move attempt
+        match move worker { .Some(thread) => { let _ = std.sys.Thread.join(move thread) }, .None => {} }
+        Shared.release(move cancelled)
+    }
+}
+
+/// Moves the attempts `leaves` picks out of `links`.
+priv fn take_attempts(mut links: Links, leaves: LinkAttempt -> bool) -> Vec<LinkAttempt> {
+    let gone = Vec.new_linear<LinkAttempt>()
+    let i = links.attempts.len_linear()
+    while i > 0 {
+        i -= 1
+        if !leaves(links.attempts.view_linear()[i]) { continue }
+        if move (try links.attempts.swap_remove(i)) is .Ok(attempt) { gone.push_linear(move attempt) }
+    }
+    gone
+}
+
+priv fn AccountConnectionsService.forget_link(s: AccountConnectionsService, id: str) {
+    release_attempts(s.links.with { links => take_attempts(mut links, { attempt => attempt.id == id }) })
+}
+
+pub fn AccountConnectionsService.cancel_pending(s: AccountConnectionsService) {
+    release_attempts(s.links.with { links =>
+        links.generation += 1
+        take_attempts(mut links, { _ => true })
+    })
+    s.syncs.with { operations => operations.clear() }
+}
+
+pub fn AccountConnectionsService.list(s: AccountConnectionsService, context: AccountContext) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    Account.check()?
+    let token = session_token(context.auth)?
+    let request = base.http.Request.post("${context.graphql}")
+    set_headers(mut request, graphql_headers(token)?)
+    request.json(core_app.json.Object.new().with("query", core_app.json.string(USER_ACCOUNT_QUERY)).into_value().to_text())
+    let payload = catalog_payload(context.requests.send(context.client, request, "Game-account discovery failed")?, token)?
+    Account.check()?
+    let account = payload.index("data").index("userAccount")
+    let stores = account.index("storesData")
+    let subscriptions = account.index("subscriptions")
+    if !stores.is_array() || stores.len() > MAX_STORES || !subscriptions.is_array() || subscriptions.len() > MAX_STORES {
+        fail core_gfn.catalog_types.invalid_metadata()
+    }
+    let fetched_at = core_gfn.gfn.now_ms().to_i64()
+    let accounts: Vec<core_app.json.Value> = []
+    for definition in context_providers(context.definitions) {
+        let store: Option<view core_app.json.Value> = .None
+        for i in 0..stores.len() {
+            let found = stores.index_at(i)
+            if normalize_provider(found.index("store").str_or("")) == definition.index("provider").str_or("") {
+                store = found.get()
+                break
+            }
+        }
+        accounts.push(connection_from_store(definition, store, fetched_at))
+    }
+    core_gfn.store_catalog_page.bounded_result(core_app.json.Object.new()
+        .with("accounts", core_app.json.array(move accounts))
+        .with("subscriptions", subscriptions.to_value())
+        .with("definitions", context.definitions.to_owned())
+        .with("fetchedAt", core_app.json.i64(fetched_at))
+        .into_value())?
+}
+
+/// The entry for `provider` in what [[AccountConnectionsService.list]] returned.
+priv fn account_for(listed: core_app.json.Value, provider: str) -> Option<view core_app.json.Value> from { listed } {
+    let accounts = listed.get("accounts")?.as_array()?
+    for i in 0..accounts.len() { if accounts[i].index("provider").is_str(provider) { return .Some(accounts[i]) } }
+    .None
+}
+
+priv enum Admission { Running(core_app.json.Value), Full, Admitted }
+
+pub fn AccountConnectionsService.sync(s: AccountConnectionsService, params: core_app.json.Value, context: AccountContext) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    let provider = required_provider(params)?
+    ensure_provider_feature(context_providers(context.definitions), provider, "supportsSync")?
+    let id = random_id()
+    let scope_text = scope_of(context)
+    let now = std.sys.Clock.now()
+    let admission = s.syncs.with { operations =>
+        operations.retain { operation => operation.scope == scope_text && now.saturating_sub(operation.started_ns) < 180 * SECOND_NS }
+        for operation in operations {
+            if operation.provider == provider && (operation.phase == "starting" || operation.phase == "waiting_remote" || operation.phase == "refreshing_library") {
+                return Admission.Running(operation.result())
+            }
+        }
+        if operations.len() >= MAX_SYNCS { return Admission.Full }
+        operations.push(SyncOperation {
+            id: id.clone(), provider: provider.clone(), scope: scope_text.clone(), baseline: .Null, phase: "starting"
+            started_ns: now, next_poll_ns: now, message: "", invalidated: false
+        })
+        Admission.Admitted
+    }
+    match move admission {
+        .Running(result) => return result
+        .Full => fail core_gfn.gfn.ServiceError.invalid("Too many account-sync operations")
+        .Admitted => {}
+    }
+    let outcome = try s.request_sync(provider, context)
+    let result: Option<core_app.json.Value> = s.syncs.with { operations =>
+        let .Some(i) = position(operations, id) else { return .None }
+        match outcome {
+            .Ok(baseline) => {
+                operations[i].baseline = baseline.clone()
+                operations[i].phase = "waiting_remote"
+                operations[i].next_poll_ns = std.sys.Clock.now() + 2 * SECOND_NS
+            }
+            .Err(_) => {
+                operations[i].phase = "failed"
+                operations[i].message = "Could not confirm sync acceptance. Refresh before retrying."
+            }
+        }
+        .Some(operations[i].result())
+    }
+    let .Some(answer) = move result else { fail core_gfn.gfn.ServiceError.invalid("Account-sync observation was cancelled") }
+    if outcome is .Err(error) { fail error.clone() }
+    answer
+}
+
+priv fn position(operations: Vec<SyncOperation>, id: str) -> Option<u64> {
+    for i in 0..operations.len() { if operations[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Asks for the sync and returns the account as it was before.
+priv fn AccountConnectionsService.request_sync(s: AccountConnectionsService, provider: str, context: AccountContext) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    let listed = s.list(context)?
+    let .Some(account) = account_for(listed, provider) else { fail core_gfn.gfn.ServiceError.invalid("Game-account provider is unavailable") }
+    Account.check()?
+    let request = base.http.Request.post("${context.als}/sync/$provider")
+    set_headers(mut request, als_headers(session_token(context.auth)?, true)?)
+    request.json("{}")
+    let response = context.requests.send(context.client, request, "Game-account sync failed")?
+    let status = response.status
+    base.http.Response.release(move response)
+    if status != 202 { fail response_error("Game-account sync failed", status) }
+    Account.check()?
+    account.to_owned()
+}
+
+pub fn AccountConnectionsService.sync_status(s: AccountConnectionsService, params: core_app.json.Value, context: AccountContext) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    let .Some(id) = params.index("operationId").as_str() else { fail core_gfn.gfn.ServiceError.invalid("operationId is required") }
+    let scope_text = scope_of(context)
+    let cancel = params.index("cancelObservation").is_true()
+    let refreshed = params.index("libraryRefreshed").is_true()
+    let now = std.sys.Clock.now()
+    let step: Result<(bool, SyncOperation), core_gfn.gfn.ServiceError> = s.syncs.with { operations =>
+        let .Some(i) = position(operations, id) else { return .Err(core_gfn.gfn.ServiceError.invalid("Account-sync observation is no longer active")) }
+        if operations[i].scope != scope_text {
+            return .Err(core_gfn.gfn.ServiceError.new("stale_account", "The sync belongs to a previous account context"))
+        }
+        let age = now.saturating_sub(operations[i].started_ns)
+        if cancel { operations[i].phase = "cancelled_observation" }
+        if refreshed && operations[i].phase == "refreshing_library" { operations[i].phase = "complete" }
+        if operations[i].phase == "waiting_remote" && age >= 120 * SECOND_NS {
+            operations[i].phase = "timed_out"
+            operations[i].message = "Sync completion could not be confirmed. The remote sync may still finish."
+        }
+        if operations[i].phase != "waiting_remote" || now < operations[i].next_poll_ns { return .Ok((false, operations[i].clone())) }
+        operations[i].next_poll_ns = now + (if age < 20 * SECOND_NS { 2u64 } else { 5u64 }) * SECOND_NS
+        .Ok((true, operations[i].clone()))
+    }
+    let (poll, operation) = move step?
+    if !poll { return operation.result() }
+    let listed = s.list(context) catch {
+        core_gfn.gfn.ServiceError { code, message } => {
+            if code == "http_unauthorized" {
+                s.syncs.with { operations => if position(operations, id) is .Some(i) { operations[i].next_poll_ns = std.sys.Clock.now() } }
+            }
+            fail core_gfn.gfn.ServiceError.new(code, message)
+        }
+    }
+    let phase = observed_sync_phase(operation.baseline, account_for(listed, operation.provider))
+    Account.check()?
+    let result: Option<core_app.json.Value> = s.syncs.with { operations =>
+        let .Some(i) = position(operations, id) else { return .None }
+        if operations[i].phase == "waiting_remote" {
+            operations[i].phase = phase.clone()
+            if phase == "failed" { operations[i].message = "The store reported a sync or connection failure. Check the account status." }
+        }
+        .Some(operations[i].result())
+    }
+    let .Some(answer) = move result else { fail core_gfn.gfn.ServiceError.invalid("Account-sync observation was cancelled") }
+    answer
+}
+
+/// Runs `invalidate` the first time a sync asks for it. False when there is nothing to do.
+pub fn AccountConnectionsService.invalidate_sync(s: AccountConnectionsService, id: str, invalidate: () -> Result<(), core_gfn.gfn.ServiceError>) -> bool fails { core_gfn.gfn.ServiceError } {
+    let done: Result<bool, core_gfn.gfn.ServiceError> = s.syncs.with { operations =>
+        let .Some(i) = position(operations, id) else { return .Ok(false) }
+        if operations[i].invalidated { return .Ok(false) }
+        if invalidate() is .Err(error) { return .Err(error.clone()) }
+        operations[i].invalidated = true
+        .Ok(true)
+    }
+    done?
+}
+
+pub fn AccountConnectionsService.unlink(s: AccountConnectionsService, params: core_app.json.Value, context: AccountContext) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    let provider = required_provider(params)?
+    ensure_provider_feature(context_providers(context.definitions), provider, "supportsLinking")?
+    Account.check()?
+    let request = base.http.Request.delete("${context.als}/linking/$provider")
+    set_headers(mut request, als_headers(session_token(context.auth)?, false)?)
+    let response = send_plain(context.client, request, "Game-account unlink failed")?
+    let status = response.status
+    base.http.Response.release(move response)
+    if (status < 200 || status > 299) && status != 404 { fail response_error("Game-account unlink failed", status) }
+    let listed = s.list(context)?
+    let disconnected = match account_for(listed, provider) { .Some(account) => account.index("isConnected").as_bool() == .Some(false), .None => false }
+    core_app.json.Object.new()
+        .with("ok", core_app.json.bool(disconnected))
+        .with("provider", core_app.json.string(provider))
+        .with("phase", core_app.json.string(if disconnected { "complete" } else { "unconfirmed" }))
+        .with("message", core_app.json.string(if disconnected { "Account disconnected" } else { "Disconnect accepted; account update could not yet be confirmed" }))
+        .into_value()
+}
+
+pub fn AccountConnectionsService.start_link(s: AccountConnectionsService, params: core_app.json.Value, context: AccountContext) -> core_app.json.Value needs { base.net.Online, std.sys.Threads, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    let provider = required_provider(params)?
+    ensure_provider_feature(context_providers(context.definitions), provider, "supportsLinking")?
+    Account.check()?
+    let now = std.sys.Clock.now()
+    release_attempts(s.links.with { links => take_attempts(mut links, { attempt => attempt.expires_ns <= now }) })
+    let (generation, waiting) = s.links.with { links => (links.generation, links.attempts.len_linear()) }
+    if waiting >= MAX_LINKS { fail core_gfn.gfn.ServiceError.invalid("Too many account-link attempts") }
+    let (listener, port) = bind_callback()?
+    match try login_url(context, provider, port) {
+        .Ok(url) => s.install_link(move listener, provider, scope_of(context), generation, url)?
+        .Err(error) => {
+            std.sys.Net.close_quiet(move listener)
+            fail error.clone()
+        }
+    }
+}
+
+priv fn login_url(context: AccountContext, provider: str, port: u16) -> str needs { base.net.Online, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    let url = core_app.network.parse_url("${context.als}/login_url") catch { std.Malformed { .. } => fail upstream("Account-linking URL is invalid") }
+    core_app.network.append_pair(mut url, "platform", provider)
+    core_app.network.append_pair(mut url, "redirect_uri", "http://localhost:$port/")
+    core_app.network.append_pair(mut url, "client_id", "gfn-pc")
+    Account.check()?
+    let request = base.http.Request.get(url.text)
+    set_headers(mut request, als_headers(session_token(context.auth)?, false)?)
+    let response = send_plain(context.client, request, "Account-linking URL failed")?
+    if !response.is_success() {
+        let status = response.status
+        base.http.Response.release(move response)
+        fail response_error("Account-linking URL failed", status)
+    }
+    let body: Vec<u8> = base.http.Response.bytes(move response) ?? []
+    let payload = core_app.json.parse(body) ?? core_app.json.null()
+    let .Some(found) = payload.index("login_url").as_str() else { fail upstream("Account-linking URL response was incomplete") }
+    core_app.requests.check()?
+    Account.check()?
+    found.to_owned()
+}
+
+/// Starts listening, unless links were cancelled or filled up while the login URL was fetched.
+priv fn AccountConnectionsService.install_link(s: AccountConnectionsService, move listener: std.os.Fd, provider: str, scope_text: str, generation: u64, url: str) -> core_app.json.Value needs { base.net.Online, std.sys.Threads } fails { core_gfn.gfn.ServiceError } {
+    let id = random_id()
+    let slot: Option<std.os.Fd> = .Some(move listener)
+    let refused: Option<core_gfn.gfn.ServiceError> = s.links.with { links =>
+        if links.generation != generation { return .Some(core_gfn.gfn.ServiceError.invalid("Account-link attempt was cancelled")) }
+        if links.attempts.len_linear() >= MAX_LINKS { return .Some(core_gfn.gfn.ServiceError.invalid("Too many account-link attempts")) }
+        let .Some(fd) = std.mem.take(mut slot) else { return .None }
+        let cancelled = Shared.new(std.sync.WaitFlag.new())
+        let job = CallbackJob { listener: move fd, provider: provider.clone(), cancelled: cancelled.share() }
+        match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-account-link-$id") }, { move job => run_callback(move job) }) {
+            .Ok(thread) => {
+                let now = std.sys.Clock.now()
+                links.attempts.push_linear(LinkAttempt {
+                    id: id.clone(), provider: provider.clone(), scope: scope_text.clone(), worker: .Some(move thread), cancelled: move cancelled
+                    expires_ns: now + LINK_LIFETIME_NS, callback: false, next_check_ns: now
+                })
+                .None
+            }
+            .Err(refusal) => {
+                let std.sys.Thread.SpawnError { arg, error } = move refusal
+                release_job(move arg)
+                Shared.release(move cancelled)
+                .Some(core_gfn.gfn.ServiceError.new("network_error", "Could not start account-link callback: ${core_app.io_text(error)}"))
+            }
+        }
+    }
+    match move slot { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
+    if refused is .Some(error) { fail error.clone() }
+    core_app.json.Object.new()
+        .with("attemptId", core_app.json.string(id))
+        .with("provider", core_app.json.string(provider))
+        .with("loginUrl", core_app.json.string(url))
+        .with("expiresInSeconds", core_app.json.u64(300))
+        .into_value()
+}
+
+priv fn run_callback(move job: CallbackJob) -> Result<core_app.json.Value, core_app.Failure> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let result = job.cancelled.with { flag => try wait_for_callback(job.listener, job.provider, flag) }
+    release_job(move job)
+    result
+}
+
+priv fn release_job(move job: CallbackJob) needs { std.sys.Net } {
+    let CallbackJob { listener, cancelled, .. } = move job
+    std.sys.Net.close_quiet(move listener)
+    Shared.release(move cancelled)
+}
+
+priv enum LinkStep {
+    Missing
+    Stale
+    Expired
+    Failed(str)
+    Pending
+    Verifying
+    Check(str)
+}
+
+pub fn AccountConnectionsService.poll_link(s: AccountConnectionsService, params: core_app.json.Value, context: AccountContext) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current, Account } fails { core_gfn.gfn.ServiceError } {
+    let id = params.index("attemptId").str_or("")
+    if id.is_empty() { fail core_gfn.gfn.ServiceError.invalid("account.connections.link.poll requires attemptId") }
+    let scope_text = scope_of(context)
+    let provider = match s.links.with({ links => link_step(mut links, id, scope_text) }) {
+        .Missing => fail core_gfn.gfn.ServiceError.new("link_attempt_not_found", "Account-link attempt is no longer active")
+        .Stale => fail core_gfn.gfn.ServiceError.new("stale_account", "The link belongs to a previous account context")
+        .Expired => {
+            s.forget_link(id)
+            return core_app.json.Object.new().with("status", core_app.json.string("expired")).into_value()
+        }
+        .Failed(message) => {
+            s.forget_link(id)
+            return core_app.json.Object.new().with("status", core_app.json.string("error")).with("message", core_app.json.string(message)).into_value()
+        }
+        .Pending => return core_app.json.Object.new().with("status", core_app.json.string("pending")).into_value()
+        .Verifying => return core_app.json.Object.new().with("status", core_app.json.string("pending")).with("phase", core_app.json.string("verifying_account")).into_value()
+        .Check(provider) => provider.clone()
+    }
+    let listed = s.list(context) catch {
+        core_gfn.gfn.ServiceError { code, message } => {
+            if code == "http_unauthorized" {
+                s.links.with { links =>
+                    if attempt_position(links, id) is .Some(i) { edit_attempt(mut links, i, { mut attempt => attempt.next_check_ns = std.sys.Clock.now() }) }
+                }
+            }
+            fail core_gfn.gfn.ServiceError.new(code, message)
+        }
+    }
+    let connected = match account_for(listed, provider) { .Some(account) => account.index("isConnected").is_true() && !account.index("status").is_str("expired"), .None => false }
+    if connected { s.forget_link(id) }
+    core_app.json.Object.new()
+        .with("status", core_app.json.string(if connected { "complete" } else { "pending" }))
+        .with("phase", core_app.json.string("verifying_account"))
+        .with("provider", core_app.json.string(provider))
+        .with("account", move listed)
+        .into_value()
+}
+
+priv fn attempt_position(links: Links, id: str) -> Option<u64> {
+    let attempts = links.attempts.view_linear()
+    for i in 0..attempts.len { if attempts[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn edit_attempt(mut links: Links, i: u64, edit: (mut LinkAttempt) -> ()) {
+    if move (try links.attempts.swap_remove(i)) is .Ok(attempt) {
+        edit(mut attempt)
+        links.attempts.push_linear(move attempt)
+    }
+}
+
+priv fn bind_callback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { core_gfn.gfn.ServiceError } {
+    for port in CALLBACK_PORTS {
+        if move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})) is .Ok(listener) { return (move listener, port) }
+    }
+    fail upstream("No account-linking callback port is available")
+}
+
+/// A Store answer's document, from `catalog_payload` in `gfn/catalog.rs`.
+priv fn catalog_payload(move response: base.http.Response, token: str) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    if !response.is_success() {
+        let status = response.status
+        let body: Vec<u8> = (base.http.Response.bytes_within(move response, core_gfn.gfn.catalog.ERROR_BUDGET) ?? .None) ?? []
+        fail core_gfn.gfn.catalog.payload_error(status, core_gfn.cloudmatch.status_text(status), body, .Some(token.clone()))
+    }
+    let body = base.http.Response.bytes_within(move response, core_gfn.gfn.catalog.CATALOG_BUDGET) catch {
+        base.http.Error { .. } => fail core_gfn.gfn.ServiceError.new("network_error", "Catalog response could not be read")
+    }
+    let .Some(bytes) = move body else { fail core_gfn.gfn.ServiceError.new("catalog_response_too_large", "Catalog response exceeds the receive budget") }
+    core_gfn.gfn.catalog.payload_from_body(bytes, core_gfn.gfn.catalog.CATALOG_BUDGET)?
+}
+
+/// Sends a request that is not paced with the Store's.
+priv fn send_plain(client: base.http.Client, request: base.http.Request, context: str) -> base.http.Response needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    client.send(request) catch { base.http.Error { stage, cause } => fail core_gfn.gfn.ServiceError.network(context, base.http.Error { stage, cause: cause.clone() }) }
+}
+
+priv fn set_headers(mut request: base.http.Request, headers: Vec<(str, str)>) {
+    for header in headers { request.set_header(header.0, header.1) }
+}
+
+priv fn graphql_headers(token: str) -> Vec<(str, str)> fails { core_gfn.gfn.ServiceError } {
+    let os = match std.os.target() { .Windows => "WINDOWS", .MacOs => "MACOS", _ => "LINUX" }
+    [
+        ("accept", "application/json, text/plain, */*")
+        ("nv-client-id", LCARS_CLIENT_ID)
+        ("nv-client-type", "NATIVE")
+        ("nv-client-version", CLIENT_VERSION)
+        ("nv-client-streamer", "NVIDIA-CLASSIC")
+        ("nv-device-os", os)
+        ("nv-device-type", "DESKTOP")
+        ("nv-device-make", "GENERIC")
+        ("nv-device-model", "PC")
+        ("user-agent", USER_AGENT)
+        ("content-type", "application/json")
+        ("origin", "https://play.geforcenow.com")
+        ("referer", "https://play.geforcenow.com/")
+        ("nv-browser-type", "CHROME")
+        ("authorization", authorization("GFNJWT", token)?)
+    ]
+}
+
+priv fn als_headers(token: str, json_body: bool) -> Vec<(str, str)> fails { core_gfn.gfn.ServiceError } {
+    let headers: Vec<(str, str)> = [
+        ("accept", "application/json, text/plain, */*")
+        ("authorization", authorization("Bearer", token)?)
+        ("origin", "https://play.geforcenow.com")
+        ("referer", "https://play.geforcenow.com/")
+        ("user-agent", USER_AGENT)
+    ]
+    if json_body { headers.push(("content-type", "application/json")) }
+    headers
+}
+
+priv fn authorization(scheme: str, token: str) -> str fails { core_gfn.gfn.ServiceError } {
+    if !core_gfn.gfn.is_header_value(token) { fail core_gfn.gfn.ServiceError.invalid("Invalid authentication token") }
+    "$scheme $token"
+}
+
+priv fn upstream(message: str) -> core_gfn.gfn.ServiceError { core_gfn.gfn.ServiceError.new("upstream_error", message) }
+
+priv fn response_error(context: str, status: u16) -> core_gfn.gfn.ServiceError {
+    let code = if status == 401 { "http_unauthorized" } else if status == 403 { "authentication_required" } else { "upstream_error" }
+    core_gfn.gfn.ServiceError.new(code, "$context (${core_gfn.cloudmatch.status_text(status)})")
+}
+
+priv fn link_step(mut links: Links, id: str, scope_text: str) -> LinkStep needs { std.sys.Clock } {
+    let .Some(i) = attempt_position(links, id) else { return .Missing }
+    let now = std.sys.Clock.now()
+    let step = LinkStep.Missing
+    edit_attempt(mut links, i, { mut attempt => step = attempt_step(mut attempt, scope_text, now) })
+    step
+}
+
+priv fn attempt_step(mut attempt: LinkAttempt, scope_text: str, now: u64) -> LinkStep {
+    if attempt.scope != scope_text { return .Stale }
+    if now >= attempt.expires_ns { return .Expired }
+    if !attempt.callback {
+        if attempt.worker is .Some(thread) { if !thread.is_finished() { return .Pending } }
+        match move std.mem.replace(mut attempt.worker, .None) {
+            .Some(thread) => match std.sys.Thread.join(move thread) {
+                .Ok(_) => attempt.callback = true
+                .Err(error) => return .Failed(error.message.clone())
+            }
+            .None => return .Failed("Account-link callback stopped unexpectedly")
+        }
+    }
+    if now < attempt.next_check_ns { return .Verifying }
+    attempt.next_check_ns = now + 2 * SECOND_NS
+    .Check(attempt.provider.clone())
+}

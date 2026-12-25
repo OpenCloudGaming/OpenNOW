@@ -1,0 +1,85 @@
+namespace core_app.account_connections
+
+priv fn definition_of(provider: str) -> core_app.json.Value {
+    for definition in provider_definitions() { if definition.index("provider").is_str(provider) { return definition.clone() } }
+    core_app.json.null()
+}
+
+test "store membership confirms a connection without optional linking metadata" {
+    let definition = definition_of("STEAM")
+    for text in [r#"{"store":"STEAM"}"#, r#"{"store":"STEAM","accountLinkingData":null}"#, r#"{"store":"STEAM","accountLinkingData":{}}"#] {
+        let store = json(text)
+        let found = connection_from_store(definition, .Some(store), 1000)
+        assert found.index("isConnected").is_true()
+        assert found.index("status").is_str("connected")
+        assert found.index("syncState").is_null()
+    }
+    let missing = connection_from_store(definition, .None, 1000)
+    assert missing.index("isConnected").as_bool() == .Some(false)
+    assert missing.index("status").is_str("not_connected")
+}
+
+priv fn expiring(expiry: str, fetched_at: i64) -> core_app.json.Value {
+    let store = json(r#"{"store":"GOG","accountLinkingData":{"expiresIn":"EXPIRY"}}"#.replace("EXPIRY", expiry))
+    connection_from_store(definition_of("GOG"), .Some(store), fetched_at)
+}
+
+test "zero and sentinel link expiry do not expire connected stores" {
+    for expiry in ["0", "-1", "invalid"] {
+        let found = expiring(expiry, 1000)
+        assert found.index("status").is_str("connected")
+        assert found.index("expiresAt").is_null()
+    }
+    assert expiring("60", 1000).index("expiresAt").as_i64() == .Some(61000)
+    assert expiring("${std.i64.MAX}", 1000).index("expiresAt").as_i64() == .Some(std.i64.MAX)
+}
+
+test "a negative remaining link lifetime except the sentinel is expired" {
+    for remaining in [-2i64, -60, std.i64.MIN] {
+        let found = expiring("$remaining", 100000)
+        assert found.index("isConnected").is_true()
+        assert found.index("status").is_str("expired")
+        assert found.index("expiresAt").as_i64() == .Some(100000i64.saturating_add(remaining.saturating_mul(1000)))
+    }
+}
+
+test "sync failure baselines, unknown dates and a disconnect are distinct" {
+    let baseline = json(r#"{"isConnected":true,"status":"connected","syncDate":"2026-09-14T00:00:00Z","syncState":"SYNC_SUCCESS"}"#)
+    let changes: Vec<(str, core_app.json.Value, str)> = [
+        ("syncDate", core_app.json.string("not-a-date"), "waiting_remote")
+        ("syncState", core_app.json.string("SYNC_DENIED"), "failed")
+        ("syncState", core_app.json.string("NEW_UNKNOWN_FAILURE"), "failed")
+        ("status", core_app.json.string("expired"), "failed")
+        ("isConnected", core_app.json.bool(false), "failed")
+        ("syncedGames", core_app.json.u64(900), "waiting_remote")
+    ]
+    for change in changes {
+        let current = baseline.clone()
+        current.set(change.0, change.1.clone())
+        assert observed_sync_phase(baseline, .Some(current)) == change.2
+    }
+    let failed = json(r#"{"isConnected":true,"syncState":"SYNC_DENIED","syncDate":"2026-09-14T00:00:00Z"}"#)
+    assert observed_sync_phase(failed, .Some(failed)) == "waiting_remote"
+    assert observed_sync_phase(baseline, .None) == "failed"
+}
+
+test "an accepted first sync waits for the connection instead of failing on unchanged absence" {
+    let baseline = json(r#"{"isConnected":false,"status":"not_connected","syncState":null,"syncDate":null}"#)
+    assert observed_sync_phase(baseline, .None) == "waiting_remote"
+    assert observed_sync_phase(baseline, .Some(baseline)) == "waiting_remote"
+    let connected = json(r#"{"isConnected":true,"status":"connected","syncState":null,"syncDate":null}"#)
+    assert observed_sync_phase(baseline, .Some(connected)) == "waiting_remote"
+    let success = json(r#"{"isConnected":true,"status":"connected","syncState":"SYNC_SUCCESS","syncDate":"2026-11-08T12:00:00Z"}"#)
+    assert observed_sync_phase(baseline, .Some(success)) == "refreshing_library"
+    let denied = json(r#"{"isConnected":true,"status":"sync_error","syncState":"SYNC_DENIED","syncDate":null}"#)
+    assert observed_sync_phase(baseline, .Some(denied)) == "failed"
+}
+
+test "server false and unknown stores never inherit fallback actions" {
+    for (store, supported, expected) in [("STEAM", "false", false), ("STEAM", "true", true), ("NEW_STORE", "true", false)] {
+        let known = definitions(store, SYNCING.replace("true", supported))
+        let providers = context_providers(known)
+        assert providers.len() == 1
+        assert providers[0].index("supportsSync").as_bool() == .Some(expected)
+    }
+}

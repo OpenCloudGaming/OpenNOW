@@ -1,0 +1,75 @@
+namespace core_app.persistent_storage
+
+priv bundle Machine = { std.tasks.PoolTasks, base.net.Live, std.sys.Env.Empty }
+
+priv fn auth() -> core_gfn.gfn.AuthSession {
+    core_gfn.gfn.AuthSession {
+        provider: core_gfn.gfn.LoginProvider.default_nvidia()
+        tokens: core_gfn.gfn.AuthTokens {
+            access_token: "test-access", refresh_token: .None, id_token: .Some("test-id"), id_token_expires_at: .None, expires_at: 0
+            auth_client_id: "test-client-id", client_token: .None, client_token_expires_at: .None, client_token_lifetime_ms: .None
+        }
+        user: core_gfn.gfn.AuthUser { user_id: "account-a", display_name: "Test", email: .None, avatar_url: .None, membership_tier: "FREE" }
+    }
+}
+
+test "product regions are deduplicated" {
+    let payload = core_app.json.literal(r#"{"products":[{"productType":"STORAGE","regions":[
+        {"metroRegion":"NP-AMS-07","metroRegionName":"Amsterdam","isAvailable":true},
+        {"metroRegion":"NP-AMS-07","metroRegionName":"Duplicate"}
+    ]}]}"#)
+    let result = locations_from_products(payload, .Some("NP-AMS-07"))
+    assert result.len() == 1
+    assert result[0].index("isCurrent").is_true()
+}
+
+/// Runs both calls against a server that gives `status` and `body`; returns the request and the outcome.
+priv fn exchange(status: u16, body: str, reset: bool, params: str) -> (str, str) needs { base.net.Online, std.sys.Env, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError } {
+    let client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+    defer base.http.Client.release(move client)
+    let service = PersistentStorageService.new(client)
+    defer PersistentStorageService.release(move service)
+    let server = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move server)
+    service.base_url = server.url()
+    let input = core_app.json.literal(params)
+    scope {
+        let serving = fork { server.answer(1) { _ => base.fixture.response(status, "connection: close\r\n", body) } }
+        let outcome = if reset { try service.reset(input, auth()) } else { try service.locations(input, auth()) }
+        let requests = std.tasks.Task.join_ok(move serving)
+        (requests[0].clone(), match outcome { .Ok(value) => value.to_text(), .Err(error) => "${error.code}: ${error.message}" })
+    }
+}
+
+test "locations are asked for with the account's token and keep an unlisted current region" {
+    provide { Machine } {
+        let (request, outcome) = exchange(200, r#"{"products":[{"regions":[{"metroRegion":"NP-SJC-01"}]}]}"#, false, r#"{"currentRegionCode":"NP-AMS-07","serverRegionId":"NP A&B"}"#)?
+        assert request.starts_with("GET /products?locale=en_US&vpcId=NP+A%26B HTTP/1.1\r\n")
+        assert request.contains("idtoken: test-id\r\n")
+        assert outcome == r#"{"currentRegionCode":"NP-AMS-07","currentRegionName":null,"locations":[{"code":"NP-AMS-07","isAvailable":false,"isCurrent":true,"name":"NP-AMS-07"},{"code":"NP-SJC-01","isAvailable":true,"isCurrent":false,"isRecommended":false,"name":"NP-SJC-01"}]}"#
+        assert exchange(401, "", false, "{}")?.1 == "http_unauthorized: Storage region discovery failed (401 Unauthorized)"
+        assert exchange(200, "{}", false, "{}")?.1 == "invalid_upstream_response: Storage region response has no products"
+        assert exchange(200, "nope", false, "{}")?.1 == "network_error: Invalid storage region response: error decoding response body"
+    }
+}
+
+test "a reset needs confirmation and explains a refusal" {
+    provide { Machine } {
+        let client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+        defer base.http.Client.release(move client)
+        let service = PersistentStorageService.new(client)
+        defer PersistentStorageService.release(move service)
+        for params in [r#"{}"#, r#"{"confirmed":false}"#, r#"{"confirmed":"true"}"#] {
+            match try service.reset(core_app.json.literal(params), auth()) {
+                .Ok(_) => assert false
+                .Err(error) => assert error.code == "confirmation_required"
+            }
+        }
+        let (request, outcome) = exchange(200, r#"{"message":"done"}"#, true, r#"{"confirmed":true}"#)?
+        assert request.starts_with("POST /reset/storage?storageRegion=null HTTP/1.1\r\n")
+        assert outcome == r#"{"message":"done","ok":true,"storageRegion":null}"#
+        assert exchange(403, r#"{"message":"bad idToken"}"#, true, r#"{"confirmed":true}"#)?.1
+            == "authentication_required: NVIDIA requires a web-account session for this storage action. Open NVIDIA Storage Manager in your browser."
+        assert exchange(500, r#"{"errors":{"errorMessage":"later"}}"#, true, r#"{"confirmed":true}"#)?.1 == "upstream_error: later"
+    }
+}

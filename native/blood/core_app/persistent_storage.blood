@@ -1,0 +1,143 @@
+/// Cloud storage regions of an account, and the reset of its storage.
+namespace core_app.persistent_storage
+
+const PAYWALL_BASE: str = "https://api-prod.nvidia.com/gfn-paywall-api/api/v2"
+
+/// Holds its own handle to the client; release it when done.
+pub struct PersistentStorageService {
+    priv client: base.http.Client
+    priv base_url: str
+}
+
+pub fn PersistentStorageService.new(client: base.http.Client) -> PersistentStorageService {
+    PersistentStorageService { client: client.share(), base_url: PAYWALL_BASE }
+}
+
+pub fn PersistentStorageService.release(move s: PersistentStorageService) needs { base.net.Online } {
+    let PersistentStorageService { client, .. } = move s
+    base.http.Client.release(move client)
+}
+
+pub fn PersistentStorageService.locations(s: PersistentStorageService, params: core_app.json.Value, auth: core_gfn.gfn.AuthSession) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let current_code = filled(params.index("currentRegionCode"))
+    let current_name = filled(params.index("currentRegionName"))
+    let url = endpoint("${s.base_url}/products")?
+    core_app.network.append_pair(mut url, "locale", params.index("locale").str_or("en_US"))
+    if filled(params.index("serverRegionId")) is .Some(vpc) { core_app.network.append_pair(mut url, "vpcId", vpc) }
+    let request = base.http.Request.get(url.text)
+    set_headers(mut request, auth)?
+    let response = s.client.send(request) catch { base.http.Error { stage, cause } => fail refused("Storage region discovery failed", stage, cause) }
+    if !response.is_success() {
+        let status = response.status
+        base.http.Response.release(move response)
+        fail core_gfn.gfn.ServiceError.new(if status == 401 { "http_unauthorized" } else { "upstream_error" }, "Storage region discovery failed (${core_gfn.cloudmatch.status_text(status)})")
+    }
+    let body = base.http.Response.bytes(move response) catch { base.http.Error { stage, cause } => fail refused("Invalid storage region response", stage, cause) }
+    let .Ok(payload) = try core_app.json.parse(body) else {
+        fail core_gfn.gfn.ServiceError.new("network_error", "Invalid storage region response: error decoding response body")
+    }
+    if !payload.index("products").is_array() {
+        fail core_gfn.gfn.ServiceError.new("invalid_upstream_response", "Storage region response has no products")
+    }
+    let listed = locations_from_products(payload, current_code)
+    let locations: Vec<core_app.json.Value> = []
+    if current_code is .Some(code) {
+        if !listed.any({ location => location.index("code").is_str(code) }) {
+            locations.push(core_app.json.Object.new()
+                .with("code", core_app.json.string(code))
+                .with("name", core_app.json.string(current_name ?? code))
+                .with("isAvailable", core_app.json.bool(false))
+                .with("isCurrent", core_app.json.bool(true))
+                .into_value())
+        }
+    }
+    for location in move listed { locations.push(move location) }
+    core_app.json.Object.new()
+        .with("locations", core_app.json.array(move locations))
+        .with("currentRegionCode", core_app.json.opt_string(current_code))
+        .with("currentRegionName", core_app.json.opt_string(current_name))
+        .into_value()
+}
+
+/// Deletes everything in the account's cloud storage. Refuses without `confirmed: true`.
+pub fn PersistentStorageService.reset(s: PersistentStorageService, params: core_app.json.Value, auth: core_gfn.gfn.AuthSession) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    if !params.index("confirmed").is_true() {
+        fail core_gfn.gfn.ServiceError.new("confirmation_required", "Persistent storage reset requires explicit confirmation")
+    }
+    let target = filled(params.index("storageRegion"))
+    let url = endpoint("${s.base_url}/reset/storage")?
+    core_app.network.append_pair(mut url, "storageRegion", target ?? "null")
+    let request = base.http.Request.post(url.text)
+    set_headers(mut request, auth)?
+    let response = s.client.send(request) catch { base.http.Error { stage, cause } => fail refused("Persistent storage reset failed", stage, cause) }
+    let status = response.status
+    let body: Vec<u8> = base.http.Response.bytes(move response) ?? []
+    let payload = core_app.json.parse(body) ?? core_app.json.null()
+    if status < 200 || status > 299 {
+        let message = payload.index("message").str_or(payload.index("errors").index("errorMessage").str_or("Persistent storage reset failed"))
+        if message.contains("idToken") {
+            message = "NVIDIA requires a web-account session for this storage action. Open NVIDIA Storage Manager in your browser."
+        }
+        fail core_gfn.gfn.ServiceError.new(if status == 401 || status == 403 { "authentication_required" } else { "upstream_error" }, message)
+    }
+    core_app.json.Object.new()
+        .with("ok", core_app.json.bool(true))
+        .with("storageRegion", core_app.json.opt_string(target))
+        .with("message", payload.index("message").to_value())
+        .into_value()
+}
+
+priv fn refused(context: str, stage: base.http.Stage, cause: base.http.Cause) -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.network(context, base.http.Error { stage, cause: cause.clone() })
+}
+
+priv fn endpoint(text: str) -> std.url.Url fails { core_gfn.gfn.ServiceError } {
+    core_app.network.parse_url(text) catch { std.Malformed { .. } => fail core_gfn.gfn.ServiceError.new("upstream_error", "The storage address is invalid") }
+}
+
+/// The text of `value` unless it is blank.
+priv fn filled(value: core_app.json.Ref) -> Option<str> {
+    let text = value.str_or("")
+    if core_services.text.trim(text).is_empty() { .None } else { .Some(text) }
+}
+
+priv fn set_headers(mut request: base.http.Request, auth: core_gfn.gfn.AuthSession) -> () fails { core_gfn.gfn.ServiceError } {
+    let token = core_app.account_connections.session_token(auth)?
+    if !core_gfn.gfn.is_header_value(token) { fail core_gfn.gfn.ServiceError.invalid("Invalid authentication token") }
+    request.set_header("accept", "application/json")
+    request.set_header("content-type", "application/json")
+    request.set_header("idtoken", token)
+}
+
+/// The storage regions the first product with any lists, each code once.
+priv fn locations_from_products(payload: core_app.json.Value, current_code: Option<str>) -> Vec<core_app.json.Value> {
+    let regions = product_regions(payload)
+    let out: Vec<core_app.json.Value> = []
+    for entry in regions {
+        let code: str = core_services.text.trim(entry.index("metroRegion").str_or("")).to_owned()
+        if code.is_empty() || out.any({ found => found.index("code").is_str(code) }) { continue }
+        out.push(core_app.json.Object.new()
+            .with("name", core_app.json.string(entry.index("metroRegionName").str_or(code)))
+            .with("isAvailable", core_app.json.bool(entry.index("isAvailable").as_bool() ?? true))
+            .with("isCurrent", core_app.json.bool(current_code == .Some(code.clone())))
+            .with("isRecommended", core_app.json.bool(entry.index("isRecommendedRegion").as_bool() ?? false))
+            .with("code", core_app.json.string(code))
+            .into_value())
+    }
+    out
+}
+
+/// The regions of the first product with a non-empty list, looking at add-ons after every product.
+priv fn product_regions(payload: core_app.json.Value) -> Vec<core_app.json.Value> {
+    let .Some(products) = payload.index("products").as_array() else { return [] }
+    for product in products.view_of() {
+        if product.index("regions").len() > 0 && product.index("regions").as_array() is .Some(regions) { return regions.to_owned() }
+    }
+    for product in products.view_of() {
+        let .Some(addons) = product.index("add_on").as_array() else { continue }
+        for addon in addons.view_of() {
+            if addon.index("regions").len() > 0 && addon.index("regions").as_array() is .Some(regions) { return regions.to_owned() }
+        }
+    }
+    []
+}
