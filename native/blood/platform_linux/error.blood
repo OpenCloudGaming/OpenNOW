@@ -1,0 +1,79 @@
+/// Failures of the Linux media backend.
+namespace platform_linux
+
+@derive(Copy, Eq)
+pub enum Subsystem { MediaCodec, VaApi, V4l2, Vulkan, Ffmpeg, Opus, PipeWire, Alsa, Session }
+
+/// The Rust variant name, which is what `{:?}` printed.
+pub fn Subsystem.debug_name(s: Subsystem) -> str {
+    match s {
+        .MediaCodec => "MediaCodec",
+        .VaApi => "VaApi",
+        .V4l2 => "V4l2",
+        .Vulkan => "Vulkan",
+        .Ffmpeg => "Ffmpeg",
+        .Opus => "Opus",
+        .PipeWire => "PipeWire",
+        .Alsa => "Alsa",
+        .Session => "Session",
+    }
+}
+
+impl std.Show for Subsystem {
+    fn show(x: Subsystem, mut s: str) { s.push(x.debug_name()) }
+}
+
+@derive(Eq)
+pub enum Error {
+    FrameNotReady
+    ReferenceLost { subsystem: Subsystem, reason: str }
+    Unavailable { subsystem: Subsystem, reason: str }
+    DeviceLost { subsystem: Subsystem, reason: str }
+    OutputStalled { subsystem: Subsystem, reason: str }
+    ImportUnsupported { reason: str }
+    InvalidFormat { reason: str }
+    QueueClosed
+    NotRunning
+    /// `source` is the system's text for the failed call.
+    Io { subsystem: Subsystem, source: str }
+    Backend { subsystem: Subsystem, reason: str }
+    WorkerPanic { worker: str }
+}
+
+/// The same text as the Rust error's `Display`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .FrameNotReady => "decoded GPU frame is not ready",
+        .ReferenceLost { subsystem, reason } => "$subsystem decoder reference was lost: $reason",
+        .Unavailable { subsystem, reason } => "$subsystem is unavailable: $reason",
+        .DeviceLost { subsystem, reason } => "$subsystem device was lost: $reason",
+        .OutputStalled { subsystem, reason } => "$subsystem output stalled: $reason",
+        .ImportUnsupported { reason } => "decoded frame import is unsupported by the render device: $reason",
+        .InvalidFormat { reason } => "invalid media format: $reason",
+        .QueueClosed => "queue is closed",
+        .NotRunning => "session is not running",
+        .Io { subsystem, source } => "$subsystem I/O failed: $source",
+        .Backend { subsystem, reason } => "$subsystem operation failed: $reason",
+        .WorkerPanic { worker } => "worker thread panicked: $worker",
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) { s.push(e.message()) }
+}
+
+pub fn Error.unavailable(subsystem: Subsystem, move reason: str) -> Error { .Unavailable { subsystem, reason } }
+pub fn Error.backend(subsystem: Subsystem, move reason: str) -> Error { .Backend { subsystem, reason } }
+pub fn Error.invalid(move reason: str) -> Error { .InvalidFormat { reason } }
+
+/// A failed system call. `ENODEV`, `EIO` and `ENXIO` mean the device itself is gone.
+pub fn Error.io(subsystem: Subsystem, code: i32) -> Error needs { sys.C } {
+    let source = sys.errno_text(code)
+    if code == 19 || code == 5 || code == 6 { return .DeviceLost { subsystem, reason: source } }
+    .Io { subsystem, source }
+}
+
+/// `Error.io` for the call that just failed.
+pub fn Error.last_os(subsystem: Subsystem) -> Error needs { sys.C } {
+    Error.io(subsystem, sys.errno())
+}

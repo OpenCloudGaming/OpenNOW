@@ -1,0 +1,17 @@
+/// The services every call that touches the system needs.
+namespace platform_linux
+
+/// What a function that touches the system lists in `needs`. Everything here is stateless and
+/// shareable, so a worker thread can use it. A root writes
+/// `provide { std.Unsafe } { provide { platform_linux.Host } { .. } }`: Blood asks for `std.Unsafe`
+/// around services that call function pointers. Nothing below the root needs it.
+pub bundle Host = {
+    std.sys.Clock.Live,
+    std.sys.Threads.Live,
+    platform_linux.sys.C,
+    platform_linux.sys.Callback,
+    platform_linux.sys.Memory,
+    platform_linux.vk.Lookup,
+    platform_linux.vk.Memory,
+    platform_linux.vk.Raw,
+}

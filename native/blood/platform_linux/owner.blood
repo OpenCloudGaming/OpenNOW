@@ -1,0 +1,33 @@
+/// Keeps a native resource alive for as long as any frame that shows it.
+namespace platform_linux
+
+priv struct OwnerCell {
+    context: u64
+    release: u64
+}
+
+/// A counted reference to something native code frees: an `AVFrame`, a VA surface, a copied image.
+/// The last `release` calls the function given to `new` once, on the releasing thread.
+pub linear struct FrameOwner { priv cell: Shared<OwnerCell> }
+
+/// `release` is a `@c_fn` that takes `context` back and frees it.
+pub fn FrameOwner.new(context: u64, release: std.ffi.CFn<fn(u64)>) -> FrameOwner {
+    FrameOwner { cell: Shared.new(OwnerCell { context, release: release.raw() }) }
+}
+
+/// An owner that holds nothing, for frames that borrow nothing.
+pub fn FrameOwner.none() -> FrameOwner {
+    FrameOwner { cell: Shared.new(OwnerCell { context: 0, release: 0 }) }
+}
+
+pub fn FrameOwner.share(o: FrameOwner) -> FrameOwner { FrameOwner { cell: o.cell.share() } }
+
+/// The address given to `new`.
+pub fn FrameOwner.context(o: FrameOwner) -> u64 { o.cell.with { cell => cell.context } }
+
+pub fn FrameOwner.release(move o: FrameOwner) needs { sys.Callback } {
+    let FrameOwner { cell } = move o
+    Shared.release_with(move cell) { move last =>
+        if last.release != 0 { sys.Callback.release(last.release, last.context) }
+    }
+}

@@ -4,4 +4,37 @@ Package {
     deps: [
         Dep { name: "protocol", allow_ffi: true }
     ]
+    test_caps: [.Scheduler, .Env, .Fs, .Process, .Stdio, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+            "__errno_location"
+            "calloc"
+            "close"
+            "dlclose"
+            "dlerror"
+            "dlopen"
+            "dlsym"
+            "dup"
+            "fcntl"
+            "free"
+            "getenv"
+            "ioctl"
+            "malloc"
+            "memcpy"
+            "mmap"
+            "munmap"
+            "open"
+            "opennow_linux_*"
+            "poll"
+            "read"
+            "strerror_r"
+            "strlen"
+            "write"
+        ]
+    }
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["platform_linux/*_tests.blood"] }
+        Batch { name: "platform_linux", include: ["platform_linux/*.blood"] }
+    ]
 }

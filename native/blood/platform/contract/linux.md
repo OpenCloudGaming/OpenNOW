@@ -187,6 +187,8 @@ pub fn audio_output_devices() -> Vec<AudioOutputDevice> needs { Host } fails { E
 
 Notes:
 
+- `Host` holds no `std.Unsafe`, so a `std.sys.Thread` may capture it. The root that provides it still
+  writes `provide { std.Unsafe } { provide { platform_linux.Host } { .. } }`.
 - `platform` never builds a `DecodedVideoFrame`, so its DMA-BUF and Vulkan parts stay private. The Rust
   field reads became the accessors above. `is_gpu_only` is true when the frame has a DMA-BUF or a
   Vulkan image and no CPU planes. `is_vulkan` matches Rust's `frame.vulkan.is_some()`.
