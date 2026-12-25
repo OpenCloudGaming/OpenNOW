@@ -1,0 +1,90 @@
+/// `image_values`, `first_image`, `sized_artwork_url` and `string_array` from `gfn.rs`.
+namespace catalog
+
+pub fn image_values(value: Option<view std.json.Value>, width: u64) -> Vec<str> {
+    let urls: Vec<str> = []
+    let .Some(images) = value else { return urls }
+    if images is .List(items) {
+        for i in 0..items.len() {
+            if items[i] is .Str(text) { push_image(mut urls, text, width) }
+        }
+    } else if images is .Str(text) {
+        push_image(mut urls, text, width)
+    }
+    urls
+}
+
+priv fn push_image(mut urls: Vec<str>, text: str, width: u64) {
+    let trimmed = trim(text)
+    if !trimmed.is_empty() { urls.push(sized_artwork_url(trimmed, width)) }
+}
+
+pub fn sized_artwork_url(source: view str, width: u64) -> str {
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(source)?) } catch { std.Malformed { .. } => .None }
+    let .Some(url) = parsed else { return source.to_owned() }
+    if url.host != "img.nvidiagrid.net" { return source.to_owned() }
+    let file_at = url.path.len()
+    while file_at > 0 && url.path.byte(file_at - 1) != '/' { file_at -= 1 }
+    if file_at == 0 { return source.to_owned() }
+
+    // `std.url.Url` has no `set_path`. Every byte kept here is already percent-encoded, so the
+    // serialized URL is rebuilt around the new path.
+    let before = url.scheme.len() + 3 + url.host.len()
+    if !url.userinfo.is_empty() { before += url.userinfo.len() + 1 }
+    if url.port is .Some(port) { before += 1 + "$port".len() }
+    let out = ""
+    out.push(url.text[0..before + file_at])
+    let at = file_at
+    let first = true
+    while at <= url.path.len() {
+        let end = at
+        while end < url.path.len() && url.path.byte(end) != ';' { end += 1 }
+        let part: view str = url.path[at..end]
+        if first { out.push(part) }
+        else if !is_size_modifier(part) {
+            out.push(";")
+            out.push(part)
+        }
+        first = false
+        at = end + 1
+    }
+    // JPEG is available in every supported Qt package.
+    out.push(";f=jpg;w=$width")
+    out.push(url.text[before + url.path.len()..])
+    out
+}
+
+priv fn is_size_modifier(part: str) -> bool {
+    let end: u64 = 0
+    while end < part.len() && part.byte(end) != '=' { end += 1 }
+    let key: view str = part[0..end]
+    key == "f" || key == "w" || key == "h" || key == "dpr"
+}
+
+pub fn first_image(images: Option<view std.json.Value>, keys: [str], width: u64) -> Option<str> {
+    for key in keys {
+        let urls = image_values(field(images, key), width)
+        if !urls.is_empty() { return .Some(std.mem.take(mut urls[0])) }
+    }
+    .None
+}
+
+pub fn string_array(value: Option<view std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = value else { return out }
+    if list is .List(items) {
+        for i in 0..items.len() {
+            if items[i] is .Str(text) {
+                out.push(text.clone())
+                continue
+            }
+            for key in ["name", "label", "title", "displayName"] {
+                if text_of(field(root(items[i]), key)) is .Some(text) {
+                    out.push(text.to_owned())
+                    break
+                }
+            }
+        }
+    }
+    out
+}

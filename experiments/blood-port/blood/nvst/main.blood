@@ -1,0 +1,66 @@
+/// `nvst parity CASES` prints every event of every trace; `nvst bench TRACE N` times N passes.
+namespace nvst.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: nvst parity CASES | nvst bench TRACE N")
+        return 2
+    }
+    let bytes = std.sys.Fs.read(args[1])?
+    if args[0] == "parity" {
+        std.sys.Stdio.write_out(parity(bytes))?
+        return 0
+    }
+    let at: u64 = 0
+    let trace = nvst.read_trace(bytes, mut at)
+    let samples = std.num.parse_u64(args[2])?
+    for _ in 0..samples {
+        let line = bench_pass(trace, bytes)
+        std.sys.Stdio.write_out(line)?
+    }
+    0
+}
+
+fn parity(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let case: u64 = 0
+    while at < bytes.len() {
+        let trace = nvst.read_trace(bytes, mut at)
+        out.push_str("T $case\n")
+        let path = trace.path()
+        let events: Vec<nvst.Event> = []
+        for i in 0..trace.records.len() {
+            trace.step(i, bytes, mut path, mut events)
+            for event in events { event.describe(mut out) }
+            events.clear()
+        }
+        out.push_str("E ${path.fec_repaired}\n")
+        case += 1
+    }
+    out
+}
+
+fn bench_pass(trace: nvst.Trace, bytes: [u8]) -> str {
+    let frames: u64 = 0
+    let media: u64 = 0
+    let mix: u64 = 0
+    let start = std.perf.now_ns()
+    let path = trace.path()
+    let events: Vec<nvst.Event> = []
+    for i in 0..trace.records.len() {
+        trace.step(i, bytes, mut path, mut events)
+        for event in events {
+            if event is .Frame(unit) {
+                let len = unit.bytes.len().black_box()
+                frames += 1
+                media += len
+                mix = mix ^ (unit.bytes[len / 2].to_u64() << (frames % 56))
+            }
+        }
+        events.clear()
+    }
+    let elapsed = std.perf.now_ns() - start
+    "$elapsed $frames $media ${path.fec_repaired} $mix\n"
+}
