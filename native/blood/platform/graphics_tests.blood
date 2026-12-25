@@ -1,0 +1,383 @@
+/// The hand-over's rules with frames that need no GPU, and the real Linux frame up to its first driver call.
+namespace platform
+
+priv linear struct TestResources { owner: u64 }
+priv linear struct TestFrame { info: GraphicsFrameInfo, owner: u64 }
+
+impl SceneFrame<TestResources> for TestFrame {
+    fn resources(f: TestFrame) -> Option<TestResources> { if f.owner == 0 { .None } else { .Some(TestResources { owner: f.owner }) } }
+    fn fits(f: TestFrame, active: TestResources) -> bool { f.owner == 0 || f.owner == active.owner }
+}
+
+priv const RENDER: u64 = 11
+priv const OTHER: u64 = 12
+
+priv fn test_context() -> GraphicsContext {
+    GraphicsContext {
+        api: .Vulkan, instance: 1, physical_device: 2, device: 3, queue: 4, queue_family_index: 5
+        vulkan_dmabuf_import_enabled: false, vulkan_dmabuf_buffer_import_enabled: false
+    }
+}
+
+priv fn test_command() -> GraphicsRecordCommand {
+    GraphicsRecordCommand { command_buffer: 6, frame_slot: 7, upscale_width: 0, upscale_height: 0, upscale_sharpness: 10, upscale_denoise: 0 }
+}
+
+/// Frame `sequence` of the session `owner`; 0 is a session that keeps nothing on the device.
+priv fn test_frame(sequence: u64, owner: u64) -> TestFrame {
+    TestFrame { info: GraphicsFrameInfo { width: 1920, height: 1080, sequence, presentation_time_ns: sequence * 1000 }, owner }
+}
+
+priv fn dropped(move f: TestFrame) -> u64 {
+    let TestFrame { info, .. } = move f
+    info.sequence
+}
+
+priv fn opened() -> Scene<TestFrame, TestResources> fails { GraphicsRuntimeError } {
+    let s = Scene.new<TestFrame, TestResources>()
+    let done = try s.open(test_context(), RENDER)
+    if done is .Err(e) {
+        finish(move s)
+        fail e
+    }
+    s
+}
+
+priv fn leased(s: Scene<TestFrame, TestResources>) -> GraphicsContextLease fails { GraphicsRuntimeError } {
+    s.lease() ?? fail GraphicsRuntimeError.SceneGraphInactive
+}
+
+priv fn finish(move s: Scene<TestFrame, TestResources>) {
+    let Scene { latest, resources, .. } = move s
+    if move latest is .Some(f) { let _ = dropped(move f) }
+    resources.drain_with { move r => { let TestResources { .. } = move r } }
+}
+
+/// Publishes a frame, and answers with the number of the one it replaced (0 for none) and any refusal.
+priv fn put(mut s: Scene<TestFrame, TestResources>, lease: GraphicsContextLease, move frame: TestFrame, decoded: bool) -> (u64, Option<GraphicsRuntimeError>) {
+    let (left, refused) = s.put(lease, move frame, decoded)
+    (match move left { .Some(f) => dropped(move f), .None => 0 }, refused)
+}
+
+/// Takes the newest frame, and answers with its number.
+priv fn take(mut s: Scene<TestFrame, TestResources>, thread: u64) -> u64 fails { GraphicsRuntimeError } {
+    let (_, frame, refused) = s.take(thread)?
+    let sequence = dropped(move frame)
+    if refused is .Some(why) { fail why }
+    sequence
+}
+
+/// Closes the scene, and answers with the waiting frame's number and the resources' owner, 0 for none.
+priv fn close(mut s: Scene<TestFrame, TestResources>, thread: u64) -> (u64, u64) fails { GraphicsRuntimeError } {
+    let (latest, resources) = s.close(thread)?
+    let waiting = match move latest { .Some(f) => dropped(move f), .None => 0 }
+    match move resources {
+        .Some(r) => {
+            let TestResources { owner } = move r
+            (waiting, owner)
+        }
+        .None => (waiting, 0),
+    }
+}
+
+test "an upscale target is optional and bounded" {
+    for (width, height, valid) in [
+        (0u32, 0u32, true), (2560, 1440, true), (16384, 16384, true), (0, 1440, false), (2560, 0, false), (16385, 1440, false), (2560, u32.MAX, false),
+    ] {
+        let command = GraphicsRecordCommand { upscale_width: width, upscale_height: height, ..test_command() }
+        assert (try command.validate()) is .Ok(_) == valid
+    }
+}
+
+test "upscale controls are bounded even when scaling is off" {
+    for (sharpness, denoise, valid) in [(0u32, 0u32, true), (10, 0, true), (15, 20, true), (16, 0, false), (0, 21, false), (u32.MAX, u32.MAX, false)] {
+        for (width, height) in [(0u32, 0u32), (2560, 1440)] {
+            let command = GraphicsRecordCommand { upscale_width: width, upscale_height: height, upscale_sharpness: sharpness, upscale_denoise: denoise, ..test_command() }
+            assert (try command.validate()) is .Ok(_) == valid
+        }
+    }
+}
+
+test "a context needs every handle its API uses" {
+    let good = test_context()
+    for (context, valid) in [
+        (good, true), (GraphicsContext { device: 0, ..good }, false), (GraphicsContext { queue: 0, ..good }, false)
+        (GraphicsContext { instance: 0, ..good }, false), (GraphicsContext { physical_device: 0, ..good }, false)
+        (GraphicsContext { api: .Metal, instance: 0, physical_device: 0, ..good }, true)
+    ] {
+        let s = Scene.new<TestFrame, TestResources>()
+        assert (try s.open(context, RENDER)) is .Ok(_) == valid
+        assert s.lease().is_some() == valid
+        finish(move s)
+    }
+}
+
+test "replacing a live device needs a shutdown first" {
+    let s = opened()?
+    defer finish(move s)
+    let replacement = GraphicsContext { device: 9, ..test_context() }
+    s.open(test_context(), RENDER)?
+    assert (try s.open(replacement, RENDER)) is .Err(.InvalidContext(_))
+    assert (try s.open(test_context(), OTHER)) == .Err(.WrongThread)
+    let _ = close(mut s, RENDER)?
+    s.open(replacement, RENDER)?
+    assert leased(s)?.context == replacement
+}
+
+test "only the newest frame waits" {
+    let s = opened()?
+    defer finish(move s)
+    let lease = leased(s)?
+    assert put(mut s, lease, test_frame(1, 0), true) == (0, .None)
+    assert put(mut s, lease, test_frame(2, 0), true) == (1, .None)
+    assert take(mut s, RENDER)? == 2
+    assert (try take(mut s, RENDER)) == .Err(.NoFrame)
+}
+
+test "only frames with a picture count, and stale ones never do" {
+    let s = opened()?
+    defer finish(move s)
+    let lease = leased(s)?
+    assert put(mut s, lease, test_frame(1, 0), false) == (0, .None)
+    assert s.published == 0
+    let _ = put(mut s, lease, test_frame(2, 0), true)
+    let _ = put(mut s, lease, test_frame(3, 0), true)
+    assert s.published == 2
+    assert take(mut s, RENDER)? == 3
+    assert close(mut s, RENDER)? == (0, 0)
+    assert put(mut s, lease, test_frame(4, 0), true) == (4, .Some(.SceneGraphInactive))
+    s.open(test_context(), RENDER)?
+    assert put(mut s, lease, test_frame(5, 0), true) == (5, .Some(.StaleFrame))
+    assert s.published == 2
+    let _ = put(mut s, leased(s)?, test_frame(6, 0), true)
+    assert s.published == 3
+}
+
+test "a shutdown gives back the waiting frame and ends every older lease" {
+    let s = opened()?
+    defer finish(move s)
+    let lease = leased(s)?
+    let _ = put(mut s, lease, test_frame(1, 0), true)
+    let (taken, drawn, _) = s.take(RENDER)?
+    defer { let _ = dropped(move drawn) }
+    let _ = put(mut s, lease, test_frame(2, 0), true)
+    assert close(mut s, RENDER)? == (2, 0)
+    let recorded = false
+    assert (try s.begin_record(taken.epoch, drawn, mut recorded, RENDER)) == .Err(.SceneGraphInactive)
+    s.open(test_context(), RENDER)?
+    assert (try s.begin_record(taken.epoch, drawn, mut recorded, RENDER)) == .Err(.StaleFrame)
+    assert !recorded
+}
+
+test "a frame is recorded once, with the active context" {
+    let s = opened()?
+    defer finish(move s)
+    let _ = put(mut s, leased(s)?, test_frame(1, 0), true)
+    let (lease, frame, _) = s.take(RENDER)?
+    defer { let _ = dropped(move frame) }
+    let recorded = false
+    assert (try s.begin_record(lease.epoch, frame, mut recorded, OTHER)) == .Err(.WrongThread)
+    assert s.begin_record(lease.epoch, frame, mut recorded, RENDER)? == test_context()
+    assert (try s.begin_record(lease.epoch, frame, mut recorded, RENDER)) == .Err(.FrameAlreadyRecorded)
+}
+
+test "calls stay on the thread that opened the scene" {
+    let s = opened()?
+    defer finish(move s)
+    let _ = put(mut s, leased(s)?, test_frame(1, 0), true)
+    assert (try take(mut s, OTHER)) == .Err(.WrongThread)
+    assert (try close(mut s, OTHER)) == .Err(.WrongThread)
+    assert take(mut s, RENDER)? == 1
+}
+
+test "a session's resources stay until the render thread closes the scene" {
+    let s = opened()?
+    defer finish(move s)
+    for session in 1u64..=3 {
+        let _ = put(mut s, leased(s)?, test_frame(1, session), true)
+        assert take(mut s, RENDER)? == 1
+        assert close(mut s, RENDER)? == (0, session)
+        s.open(test_context(), RENDER)?
+    }
+}
+
+test "a second session cannot draw before the first is retired" {
+    let s = opened()?
+    defer finish(move s)
+    let _ = put(mut s, leased(s)?, test_frame(1, 1), true)
+    assert take(mut s, RENDER)? == 1
+    let _ = put(mut s, leased(s)?, test_frame(2, 2), true)
+    assert (try take(mut s, RENDER)) is .Err(.RecordFailed(_))
+    assert (try take(mut s, RENDER)) == .Err(.NoFrame)
+    let _ = put(mut s, leased(s)?, test_frame(3, 1), true)
+    assert take(mut s, RENDER)? == 3
+    assert close(mut s, RENDER)? == (0, 1)
+}
+
+priv fn confirm(mut s: Scene<TestFrame, TestResources>, lease: GraphicsContextLease, move acquired: Result<TestFrame, GraphicsFrameError>) -> Option<GraphicsRuntimeError> {
+    let refused = match try s.confirm(lease, RENDER, acquired) { .Ok(_) => .None, .Err(e) => .Some(e) }
+    if move acquired is .Ok(frame) { let _ = dropped(move frame) }
+    refused
+}
+
+test "a failed acquisition keeps its error and the session's resources" {
+    for (error, expected) in [
+        (GraphicsFrameError.NotReady, GraphicsRuntimeError.NoFrame)
+        (.Unsupported("unsupported"), .RecordUnsupported("unsupported"))
+        (.Failed("failed"), .RecordFailed("failed"))
+    ] {
+        let s = opened()?
+        defer finish(move s)
+        let _ = put(mut s, leased(s)?, test_frame(1, 1), false)
+        let (lease, frame, refused) = s.take(RENDER)?
+        let _ = dropped(move frame)
+        assert refused.is_none()
+        assert confirm(mut s, lease, .Err(error.clone())) == .Some(expected.clone())
+        assert close(mut s, RENDER)? == (0, 1)
+    }
+}
+
+test "a scene that changed during an acquisition refuses its frame" {
+    for replacement in [Option<GraphicsContext>.None, .Some(test_context()), .Some(GraphicsContext { device: 9, ..test_context() })] {
+        let s = opened()?
+        defer finish(move s)
+        let _ = put(mut s, leased(s)?, test_frame(1, 0), false)
+        let (lease, frame, _) = s.take(RENDER)?
+        let _ = dropped(move frame)
+        let _ = close(mut s, RENDER)?
+        if replacement is .Some(context) { s.open(context, RENDER)? }
+        assert confirm(mut s, lease, .Ok(test_frame(2, 1))) == .Some(.StaleFrame)
+        assert close(mut s, RENDER)? == (0, 0)
+    }
+}
+
+test "an acquired frame's resources are kept, and must match the active session's" {
+    let s = opened()?
+    defer finish(move s)
+    let _ = put(mut s, leased(s)?, test_frame(1, 0), false)
+    let (lease, frame, _) = s.take(RENDER)?
+    let _ = dropped(move frame)
+    assert confirm(mut s, lease, .Ok(test_frame(2, 1))) == .None
+    assert confirm(mut s, lease, .Ok(test_frame(3, 2))) is .Some(.RecordFailed(_))
+    assert close(mut s, RENDER)? == (0, 1)
+}
+
+test "Metal output is HDR only as BT.2020 PQ in half floats" {
+    assert metal_color_space(.Bt2020, .Pq, .Rgba16Float)? == .Pq2020
+    assert metal_color_space(.Bt709, .Sdr, .Rgb10a2Unorm)? == .Sdr709
+    assert metal_color_space(.Bt601, .Sdr, .Rgba8Unorm)? == .Sdr709
+    assert (try metal_color_space(.Bt709, .Pq, .Rgba16Float)) is .Err(_)
+    assert (try metal_color_space(.Bt2020, .Sdr, .Rgb10a2Unorm)) is .Err(_)
+    assert (try metal_color_space(.Bt2020, .Pq, .Rgb10a2Unorm)) is .Err(_)
+    assert (try metal_color_space(.Bt2020, .Pq, .Rgba8Unorm)) is .Err(_)
+}
+
+test "the render thread's end opens and closes without a frame" {
+    provide { std.Unsafe } { provide { GraphicsHost } {
+        let (graphics, publisher) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+        defer graphics.release()
+        defer publisher.release()
+        assert publisher.context().is_none() && !graphics.is_active()
+        assert latest_error(graphics) == .Some(.SceneGraphInactive)
+        graphics.initialize(test_context())?
+        graphics.initialize(test_context())?
+        assert publisher.context().is_some() && graphics.is_active()
+        assert latest_error(graphics) == .Some(.NoFrame)
+        publisher.clear()
+        assert publisher.published_frames() == 0
+        graphics.shutdown()?
+        graphics.shutdown()?
+        assert publisher.context().is_none() && !graphics.is_active()
+    } }
+}
+
+priv fn latest_error(g: RenderThreadGraphics) -> Option<GraphicsRuntimeError> needs { GraphicsHost } {
+    match try g.acquire_latest() {
+        .Ok(token) => {
+            token.release()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "another real thread is refused" {
+    provide { std.Unsafe } { provide { GraphicsHost } {
+        let (graphics, publisher) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+        defer graphics.release()
+        defer publisher.release()
+        graphics.initialize(test_context())?
+        let other = std.sys.Thread.spawn(graphics.share()) { move shared =>
+            let error = latest_error(shared)
+            shared.release()
+            error
+        }
+        match move other {
+            .Ok(worker) => assert std.sys.Thread.join(move worker) == .Some(.WrongThread),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                arg.release()
+                assert false
+            }
+        }
+        graphics.shutdown()?
+    } }
+}
+
+@c_fn("opennow_graphics_test_signal")
+priv fn count_signal(context: u64) {
+    provide { platform_linux.sys.C } { platform_linux.sys.store_u64(context, platform_linux.sys.load_u64(context) + 1) }
+}
+
+priv extern service SignalTestSymbols {
+    @c_symbol("opennow_graphics_test_signal")
+    fn count_signal() -> std.ffi.CFn<fn(u64)>;
+}
+
+priv fn linux_frame(producer: platform_linux.LinuxGpuFrameProducer, timestamp_us: u64) -> GraphicsFrame needs { GraphicsHost } fails { platform_linux.Error } {
+    let format = platform_linux.StreamFormat.video_default(64, 64)?
+    let luma = platform_linux.FramePlane { data: Vec.filled(4096, 16), stride: 64, rows: 64 }
+    let chroma = platform_linux.FramePlane { data: Vec.filled(2048, 128), stride: 64, rows: 32 }
+    GraphicsFrame.linux(producer.frame(platform_linux.DecodedVideoFrame.from_planes(format, [luma, chroma], timestamp_us))?)
+}
+
+test "a real Linux frame goes from the publisher to the render thread" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { GraphicsHost, SignalTestSymbols } {
+        let scratch = platform_linux.sys.Scratch.new()
+        defer scratch.release()
+        let signals = scratch.put_u64s([0])
+        let (graphics, publisher) = RenderThreadGraphics.new(FrameSignal { function: SignalTestSymbols.count_signal().raw(), context: signals })
+        defer graphics.release()
+        defer publisher.release()
+        let (elsewhere, unused) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+        defer elsewhere.release()
+        defer unused.release()
+        let producer = platform_linux.LinuxGpuFrameProducer.new(3)?
+        defer producer.release()
+        let metal = GraphicsContext { api: .Metal, ..test_context() }
+        graphics.initialize(metal)?
+        elsewhere.initialize(metal)?
+        let lease = publisher.context() ?? fail GraphicsRuntimeError.SceneGraphInactive
+        assert publisher.publish(lease, linux_frame(producer, 5)?)? == .Published
+        assert publisher.publish(lease, linux_frame(producer, 6)?)? == .Replaced
+        assert publisher.published_frames() == 2
+        assert platform_linux.sys.load_u64(signals) == 2
+
+        let token = graphics.acquire_latest()?
+        defer token.release()
+        assert token.info() == GraphicsFrameInfo { width: 64, height: 64, sequence: 2, presentation_time_ns: 6000 }
+        assert (try elsewhere.record(mut token, test_command())) == .Err(.StaleFrame)
+        assert (try graphics.record(mut token, test_command())) == .Err(.RecordFailed("a Linux decoded frame requires a Vulkan graphics context"))
+        assert (try graphics.record(mut token, test_command())) == .Err(.FrameAlreadyRecorded)
+
+        let _ = publisher.publish(lease, linux_frame(producer, 7)?)?
+        publisher.clear()
+        assert latest_error(graphics) == .Some(.NoFrame)
+        let _ = publisher.publish(lease, linux_frame(producer, 8)?)?
+        graphics.shutdown()?
+        assert (try publisher.publish(lease, linux_frame(producer, 9)?)) == .Err(.SceneGraphInactive)
+        assert publisher.published_frames() == 4
+        assert platform_linux.sys.load_u64(signals) == 4
+    } }
+}

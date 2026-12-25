@@ -1,0 +1,264 @@
+/// Hands the newest decoded frame from the media threads to Qt's render thread, which draws it in Qt's own
+/// command buffer.
+namespace platform
+
+shareable extern service GraphicsCalls {
+    @indirect fn frame_available(fp: u64, context: u64);
+    fn unix_thread() -> u64 = "pthread_self";
+    @target(os: "windows")
+    fn windows_thread() -> u32 = "GetCurrentThreadId";
+}
+
+pub bundle GraphicsHost = { platform_linux.Host, platform_macos.Host, GraphicsCalls }
+
+/// Qt creates the render thread, so `std.sys.Thread` has no id for it.
+priv fn current_thread() -> u64 needs { GraphicsCalls } {
+    if std.os.target() is .Windows { GraphicsCalls.windows_thread().to_u64() } else { GraphicsCalls.unix_thread() }
+}
+
+/// A decoded picture on the GPU.
+pub linear enum GraphicsFrame {
+    Linux { frame: platform_linux.LinuxGpuFrame, resources: platform_linux.LinuxGpuRenderResources }
+    Metal(platform_macos.MetalFrame)
+}
+
+/// What a session made on Qt's device.
+linear enum GraphicsRenderResources { Linux(platform_linux.LinuxGpuRenderResources) }
+
+impl SceneFrame<GraphicsRenderResources> for GraphicsFrame {
+    fn resources(f: GraphicsFrame) -> Option<GraphicsRenderResources> {
+        match f { .Linux { resources, .. } => .Some(.Linux(resources.share())), .Metal(_) => .None }
+    }
+
+    fn fits(f: GraphicsFrame, active: GraphicsRenderResources) -> bool {
+        match (f, active) { (.Linux { resources, .. }, .Linux(made)) => resources.same(made), (.Metal(_), _) => true }
+    }
+}
+
+pub fn GraphicsFrame.linux(move frame: platform_linux.LinuxGpuFrame) -> GraphicsFrame { .Linux { resources: frame.render_resources(), frame: move frame } }
+
+pub fn GraphicsFrame.info(f: GraphicsFrame) -> GraphicsFrameInfo {
+    match f {
+        .Linux { frame, .. } => GraphicsFrameInfo {
+            width: frame.width(), height: frame.height(), sequence: frame.sequence(), presentation_time_ns: frame.presentation_time_ns()
+        },
+        .Metal(frame) => GraphicsFrameInfo {
+            width: frame.width(), height: frame.height(), sequence: frame.sequence(), presentation_time_ns: frame.presentation_time_ns()
+        },
+    }
+}
+
+pub fn GraphicsFrame.release(move f: GraphicsFrame) needs { GraphicsHost } {
+    match move f {
+        .Linux { frame, resources } => {
+            if std.os.target() is .Linux { frame.release() } else { foreign(move frame) }
+            GraphicsRenderResources.Linux(move resources).release()
+        }
+        .Metal(frame) => if std.os.target() is .MacOs { frame.release() } else { foreign(move frame) },
+    }
+}
+
+/// Takes a value whose system this build is not for, so it cannot exist. Its own release would link that
+/// system's libraries.
+priv fn foreign<T: std.Storable + ?Discard>(move value: T) {
+    match move std.hot.try_box_new(move value) { .Ok(_) => (), .Err(refused) => foreign(move refused) }
+}
+
+priv fn GraphicsFrame.record(f: GraphicsFrame, context: GraphicsContext, command: GraphicsRecordCommand) -> GraphicsRecordedFrame needs { GraphicsHost } fails { GraphicsFrameError } {
+    match f {
+        .Linux { frame, .. } => if std.os.target() is .Linux { return record_linux(frame, context, command)? },
+        .Metal(frame) => if std.os.target() is .MacOs { return record_metal(frame, context, command)? },
+    }
+    fail .Failed("the frame was not decoded for this system")
+}
+
+priv fn record_linux(frame: platform_linux.LinuxGpuFrame, context: GraphicsContext, command: GraphicsRecordCommand) -> GraphicsRecordedFrame needs { GraphicsHost } fails { GraphicsFrameError } {
+    if context.api != .Vulkan { fail .Failed("a Linux decoded frame requires a Vulkan graphics context") }
+    let device = platform_linux.VulkanRenderDevice {
+        instance: context.instance, physical_device: context.physical_device, device: context.device, queue: context.queue
+        queue_family: context.queue_family_index
+        dmabuf_import_enabled: context.vulkan_dmabuf_import_enabled
+        dmabuf_buffer_import_enabled: context.vulkan_dmabuf_buffer_import_enabled
+    }
+    let recorded = frame.record(device, command.command_buffer, command.frame_slot) catch { e => match e {
+        .FrameNotReady => fail .NotReady,
+        .ImportUnsupported { .. } => fail .Unsupported(e.message()),
+        _ => fail .Failed(e.message()),
+    } }
+    GraphicsRecordedFrame {
+        resource: recorded.image, resource_view: recorded.image_view
+        texture_format: match recorded.texture_format { .Rgba8 => .Rgba8, .Rgb10A2 => .Rgb10A2, .Rgba16Float => .Rgba16Float }
+        color_space: match recorded.color_space { .Sdr709 => .Sdr709, .Pq2020 => .Pq2020, .Hlg2020 => .Hlg2020 }
+        width: recorded.width, height: recorded.height, frame_slot: recorded.slot, generation: recorded.generation
+        presentation_time_ns: recorded.timestamp_us.saturating_mul(1000)
+    }
+}
+
+priv fn record_metal(frame: platform_macos.MetalFrame, context: GraphicsContext, command: GraphicsRecordCommand) -> GraphicsRecordedFrame needs { GraphicsHost } fails { GraphicsFrameError } {
+    if context.api != .Metal { fail .Failed("a macOS VideoToolbox frame requires a Metal graphics context") }
+    let adopted = platform_macos.AdoptedMetalContext {
+        device: context.device, command_buffer: command.command_buffer
+        upscale_width: command.upscale_width, upscale_height: command.upscale_height
+        upscale_sharpness: command.upscale_sharpness, upscale_denoise: command.upscale_denoise
+    }
+    let recorded = frame.record(adopted, command.frame_slot) catch { e => fail .Failed(e.message()) }
+    GraphicsRecordedFrame {
+        resource: recorded.texture, resource_view: 0
+        texture_format: match recorded.format { .Rgba8Unorm => .Rgba8, .Rgb10a2Unorm => .Rgb10A2, .Rgba16Float => .Rgba16Float }
+        color_space: metal_color_space(recorded.color_space, recorded.transfer, recorded.format)?
+        width: recorded.width, height: recorded.height, frame_slot: recorded.frame_slot, generation: recorded.generation
+        presentation_time_ns: recorded.presentation_time_ns
+    }
+}
+
+fn metal_color_space(space: platform_macos.VideoColorSpace, transfer: platform_macos.VideoTransfer, format: platform_macos.MetalFrameFormat) -> GraphicsColorSpace fails { GraphicsFrameError } {
+    match (space, transfer, format) {
+        (.Bt2020, .Pq, .Rgba16Float) => .Pq2020
+        (.Bt601 | .Bt709, .Sdr, .Rgba8Unorm | .Rgb10a2Unorm) => .Sdr709
+        _ => fail .Failed("Metal frame color metadata does not match its texture format")
+    }
+}
+
+/// The C function that tells Qt a frame waits, called on the publishing thread. A `function` of 0 tells
+/// nobody.
+@derive(Copy, Eq)
+pub struct FrameSignal {
+    pub function: u64
+    pub context: u64
+}
+
+/// The media threads' end. Release every share.
+pub linear struct GraphicsFramePublisher {
+    priv scene: Shared<std.sync.Mutex<Scene<GraphicsFrame, GraphicsRenderResources>>>
+    priv signal: FrameSignal
+}
+
+/// Qt's end. Calls that touch the device stay on the thread that called `initialize`. Release every share.
+pub linear struct RenderThreadGraphics {
+    priv id: u64
+    priv scene: Shared<std.sync.Mutex<Scene<GraphicsFrame, GraphicsRenderResources>>>
+}
+
+/// A frame for one draw. Release it on the render thread once Qt no longer samples its texture.
+pub linear struct GraphicsFrameToken {
+    priv owner: u64
+    priv epoch: u64
+    priv frame: GraphicsFrame
+    priv recorded: bool
+}
+
+pub fn GraphicsFrameToken.info(t: GraphicsFrameToken) -> GraphicsFrameInfo { t.frame.info() }
+
+pub fn GraphicsFrameToken.release(move t: GraphicsFrameToken) needs { GraphicsHost } {
+    let GraphicsFrameToken { frame, .. } = move t
+    frame.release()
+}
+
+priv fn release_frame(move frame: Option<GraphicsFrame>) needs { GraphicsHost } { if move frame is .Some(old) { old.release() } }
+
+priv fn release_scene(move scene: Shared<std.sync.Mutex<Scene<GraphicsFrame, GraphicsRenderResources>>>) needs { GraphicsHost } {
+    Shared.release_mutex_with(move scene) { move last =>
+        let Scene { latest, resources, .. } = move last
+        release_frame(move latest)
+        resources.drain_with { move made => made.release() }
+    }
+}
+
+priv fn GraphicsRenderResources.release(move r: GraphicsRenderResources) needs { GraphicsHost } {
+    match move r { .Linux(made) => if std.os.target() is .Linux { made.release() } else { foreign(move made) } }
+}
+
+priv fn GraphicsRenderResources.retire(r: GraphicsRenderResources) needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    match r {
+        .Linux(made) => if std.os.target() is .Linux { made.retire() catch { e => fail .RecordFailed(e.message()) } },
+    }
+}
+
+pub fn GraphicsFramePublisher.share(p: GraphicsFramePublisher) -> GraphicsFramePublisher { GraphicsFramePublisher { scene: p.scene.share(), signal: p.signal } }
+
+pub fn GraphicsFramePublisher.release(move p: GraphicsFramePublisher) needs { GraphicsHost } {
+    let GraphicsFramePublisher { scene, .. } = move p
+    release_scene(move scene)
+}
+
+pub fn GraphicsFramePublisher.published_frames(p: GraphicsFramePublisher) -> u64 { p.scene.with_mutex { scene => scene.published } }
+
+pub fn GraphicsFramePublisher.clear(p: GraphicsFramePublisher) needs { GraphicsHost } { release_frame(p.scene.with_mutex { mut scene => scene.latest.take() }) }
+
+pub fn GraphicsFramePublisher.context(p: GraphicsFramePublisher) -> Option<GraphicsContextLease> { p.scene.with_mutex { scene => scene.lease() } }
+
+pub fn GraphicsFramePublisher.publish(p: GraphicsFramePublisher, lease: GraphicsContextLease, move frame: GraphicsFrame) -> GraphicsPublishOutcome needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    let (left, refused) = p.scene.with_mutex { mut scene => scene.put(lease, move frame, true) }
+    let outcome = if left is .Some(_) { GraphicsPublishOutcome.Replaced } else { .Published }
+    release_frame(move left)
+    if refused is .Some(why) { fail why }
+    if p.signal.function != 0 { GraphicsCalls.frame_available(p.signal.function, p.signal.context) }
+    outcome
+}
+
+pub fn RenderThreadGraphics.new(signal: FrameSignal) -> (RenderThreadGraphics, GraphicsFramePublisher) {
+    let scene = Shared.new_mutex(Scene.new<GraphicsFrame, GraphicsRenderResources>())
+    let publisher = GraphicsFramePublisher { scene: scene.share(), signal }
+    (RenderThreadGraphics { id: std.sync.next_unique_id(), scene }, publisher)
+}
+
+pub fn RenderThreadGraphics.share(g: RenderThreadGraphics) -> RenderThreadGraphics { RenderThreadGraphics { id: g.id, scene: g.scene.share() } }
+
+pub fn RenderThreadGraphics.release(move g: RenderThreadGraphics) needs { GraphicsHost } {
+    let RenderThreadGraphics { scene, .. } = move g
+    release_scene(move scene)
+}
+
+pub fn RenderThreadGraphics.is_active(g: RenderThreadGraphics) -> bool { g.scene.with_mutex { scene => scene.context.is_some() } }
+
+pub fn RenderThreadGraphics.initialize(g: RenderThreadGraphics, context: GraphicsContext) needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    let thread = current_thread()
+    let opened = g.scene.with_mutex { mut scene => try scene.open(context, thread) }
+    opened?
+}
+
+pub fn RenderThreadGraphics.acquire_latest(g: RenderThreadGraphics) -> GraphicsFrameToken needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    let thread = current_thread()
+    let taken = g.scene.with_mutex { mut scene => try scene.take(thread) }
+    match move taken {
+        .Ok((lease, frame, refused)) => {
+            if refused is .Some(why) {
+                frame.release()
+                fail why
+            }
+            GraphicsFrameToken { owner: g.id, epoch: lease.epoch, frame, recorded: false }
+        }
+        .Err(e) => fail e,
+    }
+}
+
+pub fn RenderThreadGraphics.record(g: RenderThreadGraphics, mut token: GraphicsFrameToken, command: GraphicsRecordCommand) -> GraphicsRecordedFrame needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    command.validate()?
+    if token.owner != g.id { fail .StaleFrame }
+    let thread = current_thread()
+    let begun = g.scene.with_mutex { mut scene => try scene.begin_record(token.epoch, token.frame, mut token.recorded, thread) }
+    let context = begun?
+    token.frame.record(context, command) catch { e => fail e.at_runtime() }
+}
+
+/// Call it while Qt's device is live, after Qt has drained the commands that use its frames and released
+/// its textures. The scene graph ends even when this fails.
+pub fn RenderThreadGraphics.shutdown(g: RenderThreadGraphics) needs { GraphicsHost } fails { GraphicsRuntimeError } {
+    let thread = current_thread()
+    let closed = g.scene.with_mutex { mut scene => try scene.close(thread) }
+    match move closed {
+        .Ok((latest, resources)) => {
+            let retired = match move resources {
+                .Some(made) => {
+                    let done = try made.retire()
+                    made.release()
+                    done
+                }
+                .None => Result<(), GraphicsRuntimeError>.Ok(()),
+            }
+            release_frame(move latest)
+            retired?
+        }
+        .Err(e) => fail e,
+    }
+}

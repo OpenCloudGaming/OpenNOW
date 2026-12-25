@@ -1,0 +1,234 @@
+/// Hands decoded GPU frames from the media threads to Qt's render thread, which owns the device they
+/// are drawn with. Only the newest frame waits.
+namespace platform
+
+@derive(Copy, Eq, Show)
+pub enum GraphicsApi { D3d11, Vulkan, Metal }
+
+@derive(Copy, Eq, Show)
+pub enum GraphicsTextureFormat { Rgba8, Rgb10A2, Rgba16Float }
+
+@derive(Copy, Eq, Show)
+pub enum GraphicsColorSpace { Sdr709, Pq2020, Hlg2020 }
+
+@derive(Copy, Eq, Show)
+pub struct GraphicsContext {
+    pub api: GraphicsApi
+    pub instance: u64
+    pub physical_device: u64
+    pub device: u64
+    pub queue: u64
+    pub queue_family_index: u32
+    pub vulkan_dmabuf_import_enabled: bool
+    pub vulkan_dmabuf_buffer_import_enabled: bool
+}
+
+priv fn GraphicsContext.validate(c: GraphicsContext) fails { GraphicsRuntimeError } {
+    if c.device == 0 || c.queue == 0 { fail GraphicsRuntimeError.InvalidContext("the graphics device and queue must be non-null") }
+    if c.api is .Vulkan && (c.instance == 0 || c.physical_device == 0) {
+        fail GraphicsRuntimeError.InvalidContext("Vulkan requires non-null instance and physical-device handles")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphicsRecordCommand {
+    pub command_buffer: u64
+    pub frame_slot: u32
+    pub upscale_width: u32
+    pub upscale_height: u32
+    pub upscale_sharpness: u32
+    pub upscale_denoise: u32
+}
+
+fn GraphicsRecordCommand.validate(c: GraphicsRecordCommand) fails { GraphicsRuntimeError } {
+    if c.command_buffer == 0 { fail GraphicsRuntimeError.InvalidRenderCommand("the command buffer must be non-null") }
+    if (c.upscale_width == 0) != (c.upscale_height == 0) || c.upscale_width > 16384 || c.upscale_height > 16384 {
+        fail GraphicsRuntimeError.InvalidRenderCommand("upscale dimensions must both be zero or between 1 and 16384")
+    }
+    if c.upscale_sharpness > 15 || c.upscale_denoise > 20 {
+        fail GraphicsRuntimeError.InvalidRenderCommand("upscale sharpness must be between 0 and 15 and denoise between 0 and 20")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphicsRecordedFrame {
+    pub resource: u64
+    pub resource_view: u64
+    pub texture_format: GraphicsTextureFormat
+    pub color_space: GraphicsColorSpace
+    pub width: u32
+    pub height: u32
+    pub frame_slot: u32
+    pub generation: u64
+    pub presentation_time_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphicsFrameInfo {
+    pub width: u32
+    pub height: u32
+    pub sequence: u64
+    pub presentation_time_ns: u64
+}
+
+/// `NotReady` is no failure: the first frame can start a decoder on the render thread before there is
+/// anything to show.
+@derive(Eq, Show)
+pub enum GraphicsFrameError {
+    NotReady
+    Unsupported(str)
+    Failed(str)
+}
+
+@derive(Eq, Show)
+pub enum GraphicsRuntimeError {
+    InvalidContext(str)
+    InvalidRenderCommand(str)
+    SceneGraphInactive
+    WrongThread
+    NoFrame
+    StaleFrame
+    FrameAlreadyRecorded
+    RecordUnsupported(str)
+    RecordFailed(str)
+}
+
+pub fn GraphicsRuntimeError.message(e: GraphicsRuntimeError) -> str {
+    match e {
+        .InvalidContext(message) | .InvalidRenderCommand(message) => message.clone()
+        .SceneGraphInactive => "the scene graph is not initialized"
+        .WrongThread => "graphics access must stay on the render thread"
+        .NoFrame => "no decoded GPU frame is pending"
+        .StaleFrame => "the GPU frame belongs to an older scene graph"
+        .FrameAlreadyRecorded => "the GPU frame token was already recorded"
+        .RecordUnsupported(message) => "GPU frame recording is unsupported: $message"
+        .RecordFailed(message) => "GPU frame recording failed: $message"
+    }
+}
+
+fn GraphicsFrameError.at_runtime(e: GraphicsFrameError) -> GraphicsRuntimeError {
+    match e { .NotReady => .NoFrame, .Unsupported(message) => .RecordUnsupported(message.clone()), .Failed(message) => .RecordFailed(message.clone()) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GraphicsPublishOutcome { Published, Replaced }
+
+/// The device frames are made for, and the scene graph it belongs to. A frame made under an older lease
+/// is refused.
+@derive(Copy, Eq, Show)
+pub struct GraphicsContextLease {
+    pub context: GraphicsContext
+    priv epoch: u64
+}
+
+/// What the hand-over asks of a frame. `R` is what a session made on Qt's device to draw its frames.
+trait SceneFrame<R: ?Discard> {
+    fn resources(f: Self) -> Option<R>;
+    /// Whether `f` may be drawn while `active` is on the device.
+    fn fits(f: Self, active: R) -> bool;
+}
+
+/// The hand-over's rules. It calls no driver, so it gives every frame it lets go back to the caller, who
+/// releases it without holding the lock.
+linear struct Scene<F, R> {
+    context: Option<GraphicsContext>
+    render_thread: u64
+    epoch: u64
+    latest: Option<F>
+    /// What the active device holds, or nothing. Only the render thread may retire it, however long ago its
+    /// session ended.
+    resources: Vec<R>
+    /// Frames with a picture, ever.
+    published: u64
+}
+
+fn Scene.new<F: std.Storable + ?Discard, R: std.Storable + ?Discard>() -> Scene<F, R> {
+    Scene<F, R> { context: .None, render_thread: 0, epoch: 0, latest: .None, resources: [], published: 0 }
+}
+
+fn Scene.lease<F: std.Storable + ?Discard, R: std.Storable + ?Discard>(s: Scene<F, R>) -> Option<GraphicsContextLease> {
+    .Some(GraphicsContextLease { context: s.context?, epoch: s.epoch })
+}
+
+fn Scene.open<F: std.Storable + ?Discard, R: std.Storable + ?Discard>(mut s: Scene<F, R>, context: GraphicsContext, thread: u64) fails { GraphicsRuntimeError } {
+    context.validate()?
+    if s.context is .Some(active) {
+        if s.render_thread != thread { fail .WrongThread }
+        if active == context { return }
+        fail .InvalidContext("shut down the previous scene graph before replacing its device")
+    }
+    s.context = .Some(context)
+    s.render_thread = thread
+    s.epoch = s.epoch.wrapping_add(1)
+}
+
+/// Ends the scene graph and gives back what it held.
+fn Scene.close<F: std.Storable + ?Discard, R: std.Storable + ?Discard>(mut s: Scene<F, R>, thread: u64) -> (Option<F>, Option<R>) fails { GraphicsRuntimeError } {
+    if s.context.is_none() { return (.None, .None) }
+    let _ = s.active_context(thread)?
+    s.context = .None
+    s.epoch = s.epoch.wrapping_add(1)
+    let resources: Option<R> = try s.resources.pop()
+    (s.latest.take(), move resources)
+}
+
+priv fn Scene.active_context<F: std.Storable + ?Discard, R: std.Storable + ?Discard>(s: Scene<F, R>, thread: u64) -> GraphicsContext fails { GraphicsRuntimeError } {
+    let .Some(context) = s.context else { fail .SceneGraphInactive }
+    if s.render_thread != thread { fail .WrongThread }
+    context
+}
+
+/// Makes `frame` the newest. Gives back the frame it replaced, or `frame` and why it was refused. A frame
+/// without a picture yet is not `decoded`, so it does not count as progress.
+fn Scene.put<F: std.Storable + ?Discard, R: std.Storable + ?Discard>(
+    mut s: Scene<F, R>, lease: GraphicsContextLease, move frame: F, decoded: bool,
+) -> (Option<F>, Option<GraphicsRuntimeError>) {
+    if s.context.is_none() { return (.Some(move frame), .Some(.SceneGraphInactive)) }
+    if s.lease() != .Some(lease) { return (.Some(move frame), .Some(.StaleFrame)) }
+    if decoded { s.published += 1 }
+    (std.mem.replace(mut s.latest, .Some(move frame)), .None)
+}
+
+/// The newest frame, and why it cannot be drawn if it cannot.
+fn Scene.take<F: SceneFrame<R> + std.Storable + ?Discard, R: std.Storable + ?Discard>(
+    mut s: Scene<F, R>, thread: u64,
+) -> (GraphicsContextLease, F, Option<GraphicsRuntimeError>) fails { GraphicsRuntimeError } {
+    let context = s.active_context(thread)?
+    let .Some(frame) = s.latest.take() else { fail .NoFrame }
+    let refused = s.keep_resources(frame)
+    (GraphicsContextLease { context, epoch: s.epoch }, move frame, refused)
+}
+
+/// Whether the frame acquired under `lease` may still be drawn. Acquiring runs without the lock, so the
+/// scene graph can have changed since `take`.
+fn Scene.confirm<F: SceneFrame<R> + std.Storable + ?Discard, R: std.Storable + ?Discard>(
+    mut s: Scene<F, R>, lease: GraphicsContextLease, thread: u64, acquired: Result<F, GraphicsFrameError>,
+) fails { GraphicsRuntimeError } {
+    if s.lease() != .Some(lease) { fail .StaleFrame }
+    let _ = s.active_context(thread)?
+    match acquired {
+        .Ok(frame) => if s.keep_resources(frame) is .Some(refused) { fail refused },
+        .Err(error) => fail error.at_runtime(),
+    }
+}
+
+/// The device to record `frame` with, once per token.
+fn Scene.begin_record<F: SceneFrame<R> + std.Storable + ?Discard, R: std.Storable + ?Discard>(
+    mut s: Scene<F, R>, epoch: u64, frame: F, mut recorded: bool, thread: u64,
+) -> GraphicsContext fails { GraphicsRuntimeError } {
+    let context = s.active_context(thread)?
+    if epoch != s.epoch { fail .StaleFrame }
+    if recorded { fail .FrameAlreadyRecorded }
+    recorded = true
+    if s.keep_resources(frame) is .Some(refused) { fail refused }
+    context
+}
+
+priv fn Scene.keep_resources<F: SceneFrame<R> + std.Storable + ?Discard, R: std.Storable + ?Discard>(mut s: Scene<F, R>, frame: F) -> Option<GraphicsRuntimeError> {
+    if s.resources.len() != 0 {
+        if frame.fits(s.resources[0]) { return .None }
+        return .Some(.RecordFailed("retire the previous session renderer before recording a new session"))
+    }
+    if frame.resources() is .Some(made) { s.resources.push(move made) }
+    .None
+}

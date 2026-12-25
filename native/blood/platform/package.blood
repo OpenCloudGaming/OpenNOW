@@ -16,6 +16,7 @@ Package {
             "DestroyWindow"
             "DispatchMessageW"
             "GetCurrentThread"
+            "GetCurrentThreadId"
             "GetForegroundWindow"
             "GetLastError"
             "GetMessageW"
@@ -34,8 +35,10 @@ Package {
             "TranslateMessage"
             "eventfd"
             "memcpy"
+            "opennow_graphics_test_signal"
             "opennow_raw_input_procedure"
             "opennow_x11_scan_raw"
+            "pthread_self"
             "renameat2"
             "renamex_np"
         ]
