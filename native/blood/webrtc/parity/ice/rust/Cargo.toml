@@ -1,0 +1,17 @@
+[package]
+name = "parity-ice"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+is = "=0.11.0"
+str0m-proto = { version = "=0.7.0", default-features = false }
+
+[patch.crates-io]
+str0m-proto = { path = "str0m-proto" }
+
+[profile.release]
+overflow-checks = true
+
+[workspace]
