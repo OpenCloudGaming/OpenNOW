@@ -318,3 +318,36 @@ test "plain HTTP asks an HTTP proxy for the whole URL, and a refusing proxy fail
         }
     }
 }
+
+/// `None` for a failed request too, which no assertion below accepts.
+priv fn connection_of(c: Client, url: str) -> Option<(std.sys.SocketAddr, u16)> needs { base.net.Online } {
+    match try c.send(Request.get(url)) {
+        .Ok(r) => {
+            let found = r.connection()
+            if (try Response.bytes(move r)).is_ok() { found } else { .None }
+        }
+        .Err(_) => .None
+    }
+}
+
+test "a response names its connection, which only a reused one repeats" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let c = Client.new(direct())?
+        defer Client.release(move c)
+        let proxied = Client.new(Options { proxy: .All(s.url()), ..direct() })?
+        defer Client.release(move proxied)
+        scope {
+            let server = fork { s.answer(4) { r => base.fixture.response(200, if r.contains("/last") { "connection: close\r\n" } else { "" }, "ok") } }
+            let one = connection_of(c, "${s.url()}/one")
+            let two = connection_of(c, "${s.url()}/last")
+            let three = connection_of(c, "${s.url()}/last")
+            let four = connection_of(proxied, "http://origin.test/last")
+            let _ = std.tasks.Task.join_ok(move server)
+            assert one.is_some() && three.is_some() && one == two && two != three
+            let .Some((peer, _)) = four else { assert false; return }
+            assert peer == std.sys.SocketAddr.localhost(s.port)
+        }
+    }
+}

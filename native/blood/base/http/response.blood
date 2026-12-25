@@ -42,6 +42,12 @@ pub fn Response.content_length(r: Response) -> Option<u64> {
     match r.framing { .Done => .Some(0), .Length(n) => .Some(n), _ => .None }
 }
 
+/// The TCP connection it came over: the peer's address, which is the proxy's when there is one, and our
+/// local port. Two responses with equal values shared a connection. `None` if the system cannot say.
+pub fn Response.connection(r: Response) -> Option<(std.sys.SocketAddr, u16)> needs { std.sys.Net } {
+    match r.stream.local_port() { 0 => .None, port => .Some((r.stream.remote_addr(), port)) }
+}
+
 /// Appends up to `max` bytes of the body to `out` and returns how many; 0 means the body has ended.
 /// The request's timeout applies to each call.
 pub fn Response.read(mut r: Response, mut out: std.bytes.Bytes, max: u64, cancelled: () -> bool) -> u64 needs { base.net.Online } fails { Error } {

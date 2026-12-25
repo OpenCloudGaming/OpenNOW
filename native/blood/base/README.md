@@ -54,6 +54,7 @@ let body = base.http.Response.bytes(move response)?
 | `.bytes()`, `.text()` | `Response.bytes(move r)`, `Response.text(move r)` |
 | `.take(limit + 1).read_to_end()` | `Response.bytes_within(move r, limit)` |
 | `io::Read` on a response | `r.read(mut out, max, cancelled)`, 0 at the end |
+| hyper's `HttpInfo` | `r.connection()`: the peer (the proxy, if any) and our port |
 | `error.without_url()` as text, `transport_failure` | `e.message()`, `e.failed_step()` |
 
 An HTTP error status is a response, not a failure. A timeout covers getting the headers and then, anew,
