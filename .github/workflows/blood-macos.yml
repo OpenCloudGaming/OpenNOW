@@ -7,6 +7,7 @@ on:
     paths:
       - "native/blood/platform_macos/**"
       - "native/blood/awdl_helper/**"
+      - "native/blood/platform/**"
       - ".github/workflows/blood-macos.yml"
   workflow_dispatch:
 
@@ -49,7 +50,14 @@ jobs:
           blood check
           blood lint
           blood test --show-output
+      - name: Test the shared platform package
+        if: ${{ !cancelled() }}
+        working-directory: native/blood
+        run: |
+          blood pkg fetch
+          blood test platform --show-output
       - name: Compare the Rust and Blood AWDL helpers as root
+        if: ${{ !cancelled() }}
         env:
           MANIFEST: native/opennow-streamer/Cargo.toml
           RUST_MAIN: native/opennow-streamer/crates/opennow-awdl-helper/src/macos.rs
