@@ -124,6 +124,10 @@ class Link:
                 self.poll(side)
         return True
 
+    def lost(self):
+        """Whether either side has lost the association."""
+        return any(line == "lost" for side in (0, 1) for _, line in self.events[side])
+
     def run(self, ms, limit=100_000):
         until = self.now + ms * MS
         while self.step(until):

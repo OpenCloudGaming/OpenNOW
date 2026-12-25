@@ -11,6 +11,8 @@
 
 `build.py` builds Rust twice from copies in `target/`; the repository's Rust is not touched. `published` is the crate as it is. `fixed` takes its tag, first TSN and cookie from the test, uses the caller's clock where `Endpoint::connect` calls `Instant::now()`, and has ordered maps where the published order changes from run to run.
 
+`hostile` counts apart the connections where a forged TSN brings out `lost_at_wrap` below.
+
 ## Rust faults that Blood does not have
 
 - `lost_at_wrap`: `get_gap_ack_blocks` does not wrap. A packet lost while the TSN passes 2^32 gives a gap block 0-0, and the association is lost. Blood sends the right block, but cannot save the association when the Rust side sends the wrong one. `mixed` counts those connections apart.

@@ -57,16 +57,17 @@ pub fn Association.is_writable(a: Association, id: u16) -> bool {
     match a.streams.find(id) { .Some(i) => a.streams.items[i].writable, .None => false }
 }
 
-/// Queues a message. An empty one takes a sequence number but sends nothing, as in Rust.
+/// Queues a message. As in Rust, an empty one takes a sequence number but sends nothing, and one
+/// that is refused because the association is not established still counts as buffered.
 pub fn Association.write_stream(mut a: Association, id: u16, data: [u8], payload_type: PayloadProtocolIdentifier) -> u64 fails { ProtoError } {
     if !a.is_writable(id) { fail .StreamClosed }
     if data.len() > a.max_send_message_size.to_u64() { fail .OutboundPacketTooLarge }
     if a.is_closing() { fail .StreamClosed }
-    if a.state != .Established { fail .PayloadDataStateNotExist }
     let .Some(i) = a.streams.find(id) else { fail .StreamClosed }
     let unordered = payload_type != .Dcep && a.streams.items[i].unordered
+    let established = a.state == .Established
     let from: u64 = 0
-    while from < data.len() {
+    while established && from < data.len() {
         let to = std.num.min(from + a.max_payload_size.to_u64(), data.len())
         a.pending.push(DataChunk {
             unordered
@@ -81,6 +82,7 @@ pub fn Association.write_stream(mut a: Association, id: u16, data: [u8], payload
     }
     if !unordered { a.streams.items[i].sequence_number = a.streams.items[i].sequence_number.wrapping_add(1) }
     a.streams.items[i].buffered_amount += data.len()
+    if !established { fail .PayloadDataStateNotExist }
     data.len()
 }
 

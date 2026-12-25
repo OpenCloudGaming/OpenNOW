@@ -57,8 +57,7 @@ def lost_at_wrap(program):
     lose(link, 0)
     write(link, *[1000] * 6)
     link.run(60_000)
-    lost = any(line == "lost" for side in (0, 1) for _, line in link.events[side])
-    return f"{len(received(link))} of 6 messages, association {'lost' if lost else 'kept'}"
+    return f"{len(received(link))} of 6 messages, association {'lost' if link.lost() else 'kept'}"
 
 
 def expired(program):

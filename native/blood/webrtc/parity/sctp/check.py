@@ -96,8 +96,10 @@ class Scenario:
             link.do(self.shut, "close")
         # After a shutdown both Rust sides repeat themselves for ever; see the fault list in README.md.
         # One side alone does the same once the other has lost the association.
-        ends = self.shutdown or any(line == "lost" for side in (0, 1) for _, line in link.events[side])
-        link.run(self.final or (1_000_000 if ends else 1_000_000_000))
+        for _ in range(1 if self.shutdown or self.final else 1000):
+            link.run(self.final or 1_000_000)
+            if link.lost():
+                break
         return link
 
 
@@ -112,8 +114,7 @@ def problems(scenario, link):
                 last = w[1]
             elif w[0] == "config":
                 shapes.setdefault(int(last), set()).add((w[1] == "1", w[2] == "0"))
-    lost = any(line == "lost" for side in (0, 1) for _, line in link.events[side])
-    if lost and not scenario.shutdown:
+    if link.lost() and not scenario.shutdown:
         found.append("the association was lost")
     for side in (0, 1):
         got = {}
@@ -234,7 +235,7 @@ def stuck(*_):
 
 def hostile(rust, blood, seeds):
     signal.signal(signal.SIGALRM, stuck)
-    packets_seen = lost = bad = died = 0
+    packets_seen = lost = bad = died = gaps = 0
     for seed in seeds:
         logs = []
         for program in (rust, blood):
@@ -260,12 +261,14 @@ def hostile(rust, blood, seeds):
                 died += 1
             continue
         text = differs(*logs)
-        if text:
+        if text and any(has_bad_gap_block(word) for word in text.split() if word.startswith("1388")):
+            gaps += 1
+        elif text:
             print(f"seed {seed}\n{text}")
             bad += 1
         packets_seen += sum(link.sent)
-        lost += any(line == "lost" for side in (0, 1) for _, line in link.events[side])
-    print(f"hostile: {len(seeds)} connections, {packets_seen} packets, {lost} closed, {died} where only Rust crashed or got stuck, {bad} differences")
+        lost += link.lost()
+    print(f"hostile: {len(seeds)} connections, {packets_seen} packets, {lost} closed, {gaps} left at a bad gap block from Rust, {died} where only Rust crashed or got stuck, {bad} differences")
     return bad
 
 

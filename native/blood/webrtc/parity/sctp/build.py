@@ -56,6 +56,7 @@ def rust():
     copy(crates[0], proto, "packets.rs", "parity")
     replace(proto / "src/util.rs", "rand::random::<u32>()", "crate::parity::tag()")
     replace(proto / "src/association/mod.rs", "let tsn = random::<NonZeroU32>().get();", "let tsn = crate::parity::tsn();")
+    replace(proto / "src/endpoint/mod.rs", "self.local_cid_generator.generate_aid()", "crate::parity::next_tag()")
     replace(proto / "src/endpoint/mod.rs", "Instant::now()", "crate::parity::now()")
     # Rust's order here is a hash map's, so it differs from run to run. Blood goes by stream id.
     ordered = "alloc::collections::BTreeMap"
