@@ -1,0 +1,163 @@
+/// The tests from `gfn.rs` and `gfn/catalog_actions/tests.rs` that exercise the ported functions,
+/// plus the `serde_json` behaviour the port has to rebuild.
+namespace catalog
+
+priv fn seed() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7; 16]) }
+
+priv fn game(text: str) -> std.json.Value fails { std.json.Bad, NumberOutOfRange, UnpairedSurrogate, NotFound } {
+    let .Some(value) = app_to_game(parse(text)?, seed()) else { fail NotFound {} }
+    value
+}
+
+/// The JSON text at a path of object keys and list positions.
+priv fn at(value: std.json.Value, path: [str]) -> str {
+    let found = value.clone()
+    for step in path {
+        let next: std.json.Value = if found is .List { .. } { owned(found.at_view(std.num.parse_u64(step) ?? 0)) } else { owned(found.get_view(step)) }
+        found = next
+    }
+    found.encode()
+}
+
+priv fn response(items: str) -> str {
+    let text = "{\"data\":{\"apps\":{\"items\":$items}}}"
+    try { std.json.encode(games_from_response(text, seed())?) } catch { error => "${error.code}: ${error.message}" }
+}
+
+test "nvidia artwork replaces old resize options and keeps query parameters" {
+    let source = "https://img.nvidiagrid.net/apps/game%20art/GAME_BOX_ART_A.jpg;w=90;h=120;dpr=1;f=webp?locale=en"
+    let resized = sized_artwork_url(source, 900)
+    assert resized == "https://img.nvidiagrid.net/apps/game%20art/GAME_BOX_ART_A.jpg;f=jpg;w=900?locale=en"
+    assert sized_artwork_url(resized, 900) == resized
+    let external = "https://example.com/img.nvidiagrid.net/GAME_BOX_ART.jpg;w=90"
+    assert sized_artwork_url(external, 900) == external
+}
+
+test "home key art is separate from posters and heroes" {
+    let found = game("""
+        {"id":"7","title":"Game","variants":[{"id":"7","appStore":"STEAM"}],
+        "images":{"GAME_BOX_ART":"https://img.example/poster.jpg","KEY_IMAGE":"https://img.example/key-image.jpg",
+        "KEY_ART":"https://img.nvidiagrid.net/apps/game/ZZ/KEY_ART.jpg","HERO_IMAGE":"https://img.example/hero.jpg"}}
+        """)?
+    assert at(found, ["imageUrl"]) == "\"https://img.example/poster.jpg\""
+    assert at(found, ["heroImageUrl"]) == "\"https://img.example/hero.jpg\""
+    assert at(found, ["keyArtUrl"]) == "\"https://img.nvidiagrid.net/apps/game/ZZ/KEY_ART.jpg;f=jpg;w=900\""
+}
+
+test "account library mapping preserves launch and ownership" {
+    let found = game("""
+        {"id":"cms-portal","title":"Portal 2","publisherName":"Valve","genres":["Puzzle"],
+        "images":{"GAME_BOX_ART":"https://img.nvidiagrid.net/apps/portal"},
+        "variants":[{"id":"620","appStore":"STEAM","supportedControls":["GAMEPAD"],
+        "gfn":{"status":"AVAILABLE","features":[{"key":"IN_GAME_SETTINGS_PERSISTENCE_ENABLED","value":"true"}],
+        "library":{"status":"PLATFORM_SYNC","selected":true,"lastPlayedDate":"2026-01-01"}}}],
+        "gfn":{"playabilityState":"PLAYABLE"}}
+        """)?
+    assert at(found, ["launchAppId"]) == "\"620\""
+    assert at(found, ["selectedVariantIndex"]) == "0"
+    assert at(found, ["isInLibrary"]) == "true"
+    assert at(found, ["variants", "0", "inLibrary"]) == "true"
+    assert at(found, ["variants", "0", "supportsInGameSettingsPersistence"]) == "true"
+    assert at(found, ["variants", "0", "features"]) == "[]"
+    assert at(found, ["requiresPaidMembership"]) == "false"
+    assert at(found, ["imageUrl"]).ends_with(";f=jpg;w=900\"")
+    assert at(found, ["searchText"]).contains("valve")
+}
+
+test "account library mapping preserves every platform ownership state" {
+    let found = game("""
+        {"id":"cms-multi-store","title":"Multi Store Game","variants":[
+        {"id":"1001","appStore":"Steam","gfn":{"library":{"status":"PLATFORM_SYNC","selected":true},"features":[{"key":"RTX_ENABLED","value":"true"},{"key":"REFLEX_ENABLED","value":"true"}]}},
+        {"id":"1002","appStore":"Epic Games Store","gfn":{"library":{"status":"NOT_OWNED","selected":false}}},
+        {"id":"1003","appStore":"Xbox","gfn":{"library":{"status":"MANUAL","selected":false}}}],
+        "gfn":{"playabilityState":"PLAYABLE","minimumMembershipTierLabel":"Premium"}}
+        """)?
+    assert at(found, ["requiresPaidMembership"]) == "true"
+    assert at(found, ["availableStores"]) == "[\"Steam\",\"Epic Games Store\",\"Xbox\"]"
+    assert at(found, ["variants", "0", "features"]) == "[\"rtx\",\"reflex\"]"
+    assert at(found, ["variants", "1", "inLibrary"]) == "false"
+    assert at(found, ["variants", "2", "inLibrary"]) == "true"
+}
+
+test "no subscription sentinel is normalized without bypassing real subscriptions" {
+    for given in ["null", "\"NONE\"", "\"STORE_PASS\"", "\"UNKNOWN_PASS\""] {
+        let found = game("{\"id\":\"a\",\"title\":\"T\",\"variants\":[{\"id\":\"123\",\"gfn\":{\"library\":{\"subscription\":$given}}}]}")?
+        assert at(found, ["variants", "0", "subscription"]) == (if given == "\"NONE\"" { "null" } else { given.clone() })
+    }
+}
+
+test "a game listed twice keeps the later entry with the variants of both" {
+    let merged = response("""
+        [{"id":"a","title":"Old","variants":[{"id":"1","appStore":"STEAM"},{"id":"2","appStore":"EPIC","gfn":{"library":{"status":"MANUAL"}}}]},
+        {"id":"a","title":"New","variants":[{"id":"3","appStore":"GOG"},{"id":"1","appStore":"XBOX"}]}]
+        """)
+    let games = parse(merged)?
+    assert games.len() == 1
+    assert at(games, ["0", "title"]) == "\"New\""
+    assert at(games, ["0", "availableStores"]) == "[\"XBOX\",\"EPIC\",\"GOG\"]"
+    assert at(games, ["0", "selectedVariantIndex"]) == "2"
+    assert at(games, ["0", "isInLibrary"]) == "true"
+}
+
+test "malformed catalogs are refused with the shipped errors" {
+    let identity = "invalid_upstream_response: Catalog page contains an invalid game identity"
+    let metadata = "invalid_upstream_response: Catalog metadata is missing, invalid, or exceeds its size limit"
+    assert response("null") == "invalid_upstream_response: Catalog response has no games array"
+    assert response("[") == "invalid_upstream_response: Catalog response is not valid JSON"
+    assert response("[{\"id\":\"a\",\"title\":\"T\",\"variants\":[]}]") == metadata
+    assert response("[{\"id\":\"a\",\"title\":\"T\",\"variants\":[{\"id\":\"\"}]}]") == metadata
+    assert response("[{\"id\":\"a\",\"title\":\" \",\"variants\":[{\"id\":\"1\"}]}]") == identity
+    let errors = try { std.json.encode(games_from_response("{\"errors\":[{\"message\":\"x\"}]}", seed())?) } catch { error => error.code }
+    assert errors == "graphql_error"
+}
+
+test "numbers read and print as serde_json does" {
+    let cases: [(str, str); 12] = [
+        ("18446744073709551615", "18446744073709551615"), ("18446744073709551616", "1.8446744073709552e+19"),
+        ("-9223372036854775808", "-9223372036854775808"), ("-9223372036854775809", "-9.223372036854776e+18"),
+        ("-0", "-0.0"), ("1.10", "1.1"), ("1e2", "100.0"), ("5e-324", "5e-324"), ("0e999999999999", "0.0"),
+        ("1e-2147483648", "0.0"), ("42.5", "42.5"), ("18446744073709551616.3", "1.8446744073709552e+19"),
+    ]
+    for case in cases { assert parse(case.0)?.encode() == case.1 }
+    assert response("[1e999]") == "invalid_upstream_response: Catalog response is not valid JSON"
+}
+
+test "keys sort and the last duplicate wins" {
+    assert parse("{\"b\":1,\"a\":2,\"b\":3,\"a\":{\"z\":1,\"y\":2}}")?.encode() == "{\"a\":{\"y\":2,\"z\":1},\"b\":3}"
+    let text = "{"
+    for i in 0..200 { text.push("\"k${(i * 37) % 100}\":$i,") }
+    text.push("\"k0\":-1}")
+    let sorted = parse(text)?
+    assert sorted.len() == 100
+    assert at(sorted, ["k0"]) == "-1"
+    assert at(sorted, ["k37"]) == "101"
+}
+
+test "unpaired surrogate escapes are refused" {
+    for text in ["\"\\ud800\"", "\"\\udc00\\ud800\"", "\"\\ud800\\u0041\"", "{\"\\udfff\":1}"] {
+        assert has_unpaired_surrogate(text)
+    }
+    for text in ["\"\\ud83c\\udfae\"", "\"\\\\ud800\"", "\"\\u0041\\n\"", "\"plain\""] {
+        assert !has_unpaired_surrogate(text)
+    }
+}
+
+test "lowercasing follows the full unicode mapping" {
+    assert to_lowercase("ΟΔΥΣΣΕΥΣ") == "οδυσσευς"
+    assert to_lowercase("Σ ΣΑΣ. ΣΣ") == "σ σας. σς"
+    assert to_lowercase("İstanbul") == "i\u{307}stanbul"
+    assert to_lowercase("STRASSE ß ẞ") == "strasse ß ß"
+}
+
+test "patch details keep serde's tagged enum shapes" {
+    let auto = parse("[\"VariantGfnAutoPatchingMetadata\",\"A\",\"B\",\"C\",7,\"D\"]")?
+    assert patch_details(root(auto))?.encode() == "{\"__typename\":\"VariantGfnAutoPatchingMetadata\",\"endTime\":\"C\",\"etaPredictionType\":\"D\",\"historicalEtaMins\":7.0,\"startTime\":\"B\",\"subType\":\"A\"}"
+    let unknown = parse("{\"__typename\":\"SomethingNew\",\"x\":1}")?
+    assert patch_details(root(unknown))?.encode() == "{\"__typename\":\"Unknown\"}"
+    let wrong = parse("{\"__typename\":\"VariantGfnMaintenanceMetadata\",\"subType\":1}")?
+    let refused = try {
+        let _ = patch_details(root(wrong))?
+        false
+    } catch { NotPatchDetails {} => true }
+    assert refused
+}

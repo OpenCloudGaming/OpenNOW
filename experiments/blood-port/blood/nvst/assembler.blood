@@ -1,0 +1,315 @@
+/// Access-unit assembly, ported from `VideoAccessUnitAssembler`, `assembled_video_payload` and the
+/// Annex B helpers in `nvst.rs`. The first-payload diagnostics Rust prints to stderr are left out.
+namespace nvst
+
+pub const MAX_SENDER_EXTENSION_BYTES: u64 = 1024
+pub const MAX_ASSEMBLED_FRAME_PREFIX_BYTES: u64 = 255 + 4 + MAX_SENDER_EXTENSION_BYTES
+pub const MAX_NVST_VIDEO_PACKET_SIZE: u64 = 65_519
+pub const MAX_GS_FRAME_HEADER_BYTES: u64 = 64
+pub const GS_SHORT_FRAME_HEADER_BYTES: u64 = 8
+pub const GFN_EXTENDED_FRAME_HEADER_BYTES: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    H264
+    H265
+    Av1
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameType {
+    P
+    I
+    Header
+    IntraRefresh
+    RefPicI
+    NonRefP
+    Unknown(u8)
+}
+
+pub fn FrameType.from_wire(value: u8) -> FrameType {
+    match value {
+        1 => .P
+        2 => .I
+        3 => .Header
+        4 => .IntraRefresh
+        5 => .RefPicI
+        6 => .NonRefP
+        other => .Unknown(other)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SenderFrameTiming {
+    pub capture_time_us: u32
+    pub sender_paced: Option<u8> = .None
+    pub presentation_time_us: Option<u64> = .None
+}
+
+pub struct AccessUnit {
+    pub codec: VideoCodec
+    pub timestamp: u32
+    pub frame_index: u32
+    pub first_stream_packet_index: u32
+    pub frame_type: Option<FrameType>
+    pub sender_timing: Option<SenderFrameTiming>
+    pub keyframe: bool
+    pub bytes: Vec<u8>
+}
+
+/// What the frame prefix says. The coded bytes start at `offset` in the assembled payload.
+@derive(Copy)
+pub struct AssembledPayload {
+    pub offset: u64
+    pub frame_type: Option<FrameType>
+    pub sender_timing: Option<SenderFrameTiming>
+    pub expected_access_unit_length: Option<u64>
+}
+
+priv fn gs_frame_type(payload: [u8], header_size: u64) -> Option<FrameType> {
+    if payload.len() < 4 { return .None }
+    let first = payload[0]
+    if first == 0x47 && payload[1] == 0x53 && header_size >= 4 {
+        return .Some(FrameType.from_wire(payload[3] & 0x0f))
+    }
+    if (first == 0x01 || first == 0x81) && header_size > 0 {
+        return .Some(FrameType.from_wire(payload[3]))
+    }
+    .None
+}
+
+pub fn assembled_video_payload(codec: VideoCodec, payload: [u8]) -> AssembledPayload fails { DropReason } {
+    if payload.len() >= 2 && payload[0] & 0x7f == 1 && payload[1] != 0 {
+        return prefixed_video_payload(payload)?
+    }
+    let .Some(offset) = video_picture_offset(codec, payload) else { fail .MissingAnnexBStartCode }
+    if offset == payload.len() { fail .MissingAnnexBStartCode }
+    AssembledPayload {
+        offset
+        frame_type: gs_frame_type(payload, offset)
+        sender_timing: .None
+        expected_access_unit_length: .None
+    }
+}
+
+priv fn prefixed_video_payload(payload: [u8]) -> AssembledPayload fails { DropReason } {
+    let header_size = payload[1].to_u64()
+    if header_size < 8 || payload.len() < header_size { fail .MissingAnnexBStartCode }
+    let timing = SenderFrameTiming { capture_time_us: std.bytes.load_u32_le(payload, 4) }
+    let expected_access_unit_length: Option<u64> = .None
+    let codec_offset = header_size
+    if payload[0] & 0x80 != 0 {
+        if payload.len() < header_size + 4 { fail .MalformedFrameHeader }
+        let extension_len = std.bytes.load_u32_le(payload, header_size).to_u64()
+        if extension_len > MAX_SENDER_EXTENSION_BYTES { fail .MalformedFrameHeader }
+        codec_offset += 4 + extension_len
+        if payload.len() < codec_offset { fail .MalformedFrameHeader }
+        let at = header_size + 4
+        while at < codec_offset {
+            if codec_offset - at < 4 { fail .MalformedFrameHeader }
+            let tag = std.bytes.load_u16_le(payload, at)
+            let length = std.bytes.load_u16_le(payload, at + 2).to_u64()
+            let value_at = at + 4
+            if codec_offset - value_at < length { fail .MalformedFrameHeader }
+            if tag == 0x200 {
+                if length < 1 { fail .MalformedFrameHeader }
+                timing.sender_paced = .Some(payload[value_at])
+            } else if tag == 0x201 {
+                if length < 8 { fail .MalformedFrameHeader }
+                timing.presentation_time_us = .Some(std.bytes.load_u64_le(payload, value_at))
+            } else if tag == 0x202 {
+                if length < 4 { fail .MalformedFrameHeader }
+                expected_access_unit_length = .Some(std.bytes.load_u32_le(payload, value_at).to_u64())
+            }
+            at = value_at + length
+        }
+    }
+    if codec_offset == payload.len() { fail .MalformedFrameHeader }
+    AssembledPayload {
+        offset: codec_offset
+        frame_type: .Some(FrameType.from_wire(payload[3] & 0x0f))
+        sender_timing: .Some(timing)
+        expected_access_unit_length
+    }
+}
+
+/// Where the coded picture starts, for payloads without a versioned sender header.
+priv fn video_picture_offset(codec: VideoCodec, payload: [u8]) -> Option<u64> {
+    match codec {
+        .H264 | .H265 => {
+            let search_len = std.num.min(payload.len(), MAX_GS_FRAME_HEADER_BYTES + 4)
+            match find_annex_b_start_code(payload[0..search_len], 0) {
+                .Some(code) => .Some(code.at)
+                .None => .None
+            }
+        }
+        .Av1 => {
+            if payload.is_empty() { return .None }
+            let size = if payload[0] == 0x01 { GS_SHORT_FRAME_HEADER_BYTES }
+                else if payload[0] == 0x81 { GFN_EXTENDED_FRAME_HEADER_BYTES }
+                else { return .None }
+            if payload.len() < size { .None } else { .Some(size) }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StartCode {
+    pub at: u64
+    pub len: u64
+}
+
+/// The first 3- or 4-byte Annex B start code at or after `from`; `at` is absolute.
+pub fn find_annex_b_start_code(bytes: [u8], from: u64) -> Option<StartCode> {
+    let n = bytes.len()
+    let i = from
+    while i + 3 <= n {
+        if bytes[i] == 0 && bytes[i + 1] == 0 {
+            if bytes[i + 2] == 1 { return .Some(StartCode { at: i, len: 3 }) }
+            if bytes[i + 2] == 0 && i + 3 < n && bytes[i + 3] == 1 { return .Some(StartCode { at: i, len: 4 }) }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn strip_trailing_access_unit_delimiter(codec: VideoCodec, mut bytes: Vec<u8>) {
+    if codec is .Av1 { return }
+    let offset: u64 = 0
+    let last: Option<StartCode> = .None
+    while find_annex_b_start_code(bytes, offset) is .Some(code) {
+        last = .Some(code)
+        offset = code.at + code.len
+    }
+    let .Some(code) = last else { return }
+    let nal_start = code.at + code.len
+    if nal_start >= bytes.len() { return }
+    let header = bytes[nal_start]
+    let delimiter = match codec {
+        .H264 => header & 0x1f == 9
+        .H265 => (header >> 1) & 0x3f == 35
+        .Av1 => false
+    }
+    if delimiter { bytes.truncate(code.at) }
+}
+
+pub fn video_access_unit_is_keyframe(codec: VideoCodec, bytes: [u8], frame_header_hint: bool) -> bool {
+    if codec is .Av1 { return frame_header_hint }
+    let offset: u64 = 0
+    while find_annex_b_start_code(bytes, offset) is .Some(code) {
+        let nal_start = code.at + code.len
+        if nal_start < bytes.len() {
+            let header = bytes[nal_start]
+            let key = match codec {
+                .H264 => header & 0x1f == 5
+                .H265 => {
+                    let kind = (header >> 1) & 0x3f
+                    kind >= 16 && kind <= 21
+                }
+                .Av1 => false
+            }
+            if key { return true }
+        }
+        offset = nal_start
+    }
+    false
+}
+
+pub struct Assembler {
+    pub codec: VideoCodec
+    pub current_frame: Option<u32>
+    first_stream_packet_index: Option<u32>
+    bytes: Vec<u8>
+    max_access_unit_bytes: u64
+}
+
+pub fn Assembler.new(codec: VideoCodec, max_access_unit_bytes: u64) -> Assembler {
+    Assembler { codec, current_frame: .None, first_stream_packet_index: .None, bytes: [], max_access_unit_bytes }
+}
+
+pub fn Assembler.reset(mut a: Assembler) {
+    a.current_frame = .None
+    a.first_stream_packet_index = .None
+    a.bytes.clear()
+}
+
+/// Appends one packet. Returns the access unit when this packet ends the frame.
+pub fn Assembler.push(mut a: Assembler, header: NvVideoPacket, timestamp: u32, payload: [u8]) -> Option<AccessUnit> fails { DropReason } {
+    if header.is_fec { fail .FecRepair }
+    if header.is_start_of_frame() {
+        a.reset()
+        a.current_frame = .Some(header.frame_index)
+        a.first_stream_packet_index = .Some(header.stream_packet_index)
+    } else if !(a.current_frame is .Some(current) && current == header.frame_index) {
+        a.reset()
+        fail .AwaitingStartOfFrame
+    }
+
+    let end_of_frame = header.is_end_of_frame()
+    let raw_limit = a.max_access_unit_bytes + MAX_ASSEMBLED_FRAME_PREFIX_BYTES
+    if a.codec is .Av1 && end_of_frame { raw_limit += MAX_NVST_VIDEO_PACKET_SIZE }
+    let remaining = if raw_limit > a.bytes.len() { raw_limit - a.bytes.len() } else { 0 }
+    if payload.len() > remaining {
+        a.reset()
+        fail .AccessUnitTooLarge { limit: a.max_access_unit_bytes }
+    }
+    let final_packet_start = a.bytes.len()
+    a.bytes.push_bytes(payload)
+    if !end_of_frame { return .None }
+
+    let bytes = std.mem.take(mut a.bytes)
+    let parsed = try { assembled_video_payload(a.codec, bytes)? } catch {
+        reason => {
+            a.reset()
+            fail reason
+        }
+    }
+    let frame_header_size = parsed.offset
+    let legacy_av1 = a.codec is .Av1 && parsed.sender_timing is .None && bytes.len() > 1 && bytes[1] == 0
+    if legacy_av1 && bytes[0] == 0x01 {
+        let reported = std.bytes.load_u16_le(bytes, 4).to_u64()
+        let final_header_size = if frame_header_size > final_packet_start { frame_header_size - final_packet_start } else { 0 }
+        if reported > final_header_size && reported <= payload.len() {
+            bytes.truncate(final_packet_start + reported)
+        }
+    }
+    let expected: Option<u64> = if legacy_av1 && bytes[0] == 0x81 {
+        .Some(std.bytes.load_u32_le(bytes, 16).to_u64())
+    } else if parsed.expected_access_unit_length is .Some(length) && length != 0 {
+        .Some(length)
+    } else {
+        .None
+    }
+    bytes.consume(frame_header_size)
+    if parsed.sender_timing is .None && bytes.len() > a.max_access_unit_bytes {
+        a.reset()
+        fail .AccessUnitTooLarge { limit: a.max_access_unit_bytes }
+    }
+    if expected is .Some(reported) {
+        if reported > 0 && reported <= bytes.len() {
+            bytes.truncate(reported)
+        } else {
+            a.reset()
+            fail .InvalidLastPacketPayloadLength { reported, frame_header_size, available: bytes.len() }
+        }
+    }
+    if bytes.len() > a.max_access_unit_bytes {
+        a.reset()
+        fail .AccessUnitTooLarge { limit: a.max_access_unit_bytes }
+    }
+    strip_trailing_access_unit_delimiter(a.codec, mut bytes)
+    a.current_frame = .None
+    let first_stream_packet_index = a.first_stream_packet_index ?? 0
+    a.first_stream_packet_index = .None
+    let keyframe = video_access_unit_is_keyframe(a.codec, bytes, parsed.frame_type is .Some(kind) && kind is .I)
+    .Some(AccessUnit {
+        codec: a.codec
+        timestamp
+        frame_index: header.frame_index
+        first_stream_packet_index
+        frame_type: parsed.frame_type
+        sender_timing: parsed.sender_timing
+        keyframe
+        bytes: move bytes
+    })
+}

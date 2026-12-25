@@ -1,0 +1,128 @@
+/// Reads the trace files `rust/src/generate.rs` writes and prints events the way `rust/src/nvst.rs`
+/// does, so the two outputs compare byte for byte.
+namespace nvst
+
+@derive(Copy)
+pub struct Record {
+    pub index: u64
+    pub at_ns: u64
+    /// A timer poll carries no datagram.
+    pub is_poll: bool
+    pub start: u64
+    pub end: u64
+}
+
+pub struct Trace {
+    pub codec: VideoCodec
+    pub max_access_unit_bytes: u64
+    pub packet_size: u64
+    pub window: u64
+    pub records: Vec<Record>
+}
+
+pub fn read_trace(bytes: [u8], mut at: u64) -> Trace {
+    let codec: VideoCodec = match std.bytes.load_u32_le(bytes, at) {
+        0 => .H264
+        1 => .H265
+        _ => .Av1
+    }
+    let max_access_unit_bytes = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    let packet_size = std.bytes.load_u32_le(bytes, at + 8).to_u64()
+    let window = std.bytes.load_u32_le(bytes, at + 12).to_u64()
+    let count = std.bytes.load_u32_le(bytes, at + 16).to_u64()
+    at += 20
+    let records: Vec<Record> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let len = std.bytes.load_u32_le(bytes, at + 16)
+        let is_poll = len == std.u32.MAX
+        let start = at + 20
+        let end = if is_poll { start } else { start + len.to_u64() }
+        records.push(Record {
+            index: std.bytes.load_u64_le(bytes, at)
+            at_ns: std.bytes.load_u64_le(bytes, at + 8)
+            is_poll
+            start
+            end
+        })
+        at = end
+    }
+    Trace { codec, max_access_unit_bytes, packet_size, window, records }
+}
+
+pub fn Trace.path(t: Trace) -> VideoPath {
+    VideoPath.new(t.codec, t.packet_size, t.window, t.max_access_unit_bytes)
+}
+
+pub fn Trace.step(t: Trace, i: u64, bytes: [u8], mut path: VideoPath, mut events: Vec<Event>) {
+    let record = t.records[i]
+    if record.is_poll { path.poll(record.at_ns, mut events) }
+    else { path.push(record.index, bytes[record.start..record.end], record.at_ns, mut events) }
+}
+
+@overflow(wrap)
+priv fn fnv1a(bytes: [u8]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { hash = (hash ^ byte.to_u64()) * 0x0000_0100_0000_01b3 }
+    hash
+}
+
+priv fn frame_type_name(kind: Option<FrameType>) -> str {
+    let .Some(value) = kind else { return "-" }
+    match value {
+        .P => "P"
+        .I => "I"
+        .Header => "Header"
+        .IntraRefresh => "IntraRefresh"
+        .RefPicI => "RefPicI"
+        .NonRefP => "NonRefP"
+        .Unknown(code) => "Unknown$code"
+    }
+}
+
+priv fn timing_text(timing: Option<SenderFrameTiming>) -> str {
+    let .Some(t) = timing else { return "- - -" }
+    let paced = if t.sender_paced is .Some(value) { "$value" } else { "-" }
+    let presentation = if t.presentation_time_us is .Some(value) { "$value" } else { "-" }
+    "${t.capture_time_us} $paced $presentation"
+}
+
+priv fn rtp_error_name(error: RtpParseError) -> str {
+    match error {
+        .TooShort => "TooShort"
+        .InvalidVersion => "InvalidVersion"
+        .InvalidCsrcLength => "InvalidCsrcLength"
+        .InvalidExtensionLength => "InvalidExtensionLength"
+        .InvalidPadding => "InvalidPadding"
+        .MissingNvVideoHeader => "MissingNvVideoHeader"
+    }
+}
+
+priv fn drop_text(reason: DropReason) -> str {
+    match reason {
+        .MalformedRtp(error) => "MalformedRtp ${rtp_error_name(error)}"
+        .StaleRtpPacket(index) => "StaleRtpPacket $index"
+        .DuplicateRtpPacket(index) => "DuplicateRtpPacket $index"
+        .FecRepair => "FecRepair"
+        .AwaitingStartOfFrame => "AwaitingStartOfFrame"
+        .FrameDiscontinuity => "FrameDiscontinuity"
+        .MalformedFrameHeader => "MalformedFrameHeader"
+        .MissingAnnexBStartCode => "MissingAnnexBStartCode"
+        .InvalidLastPacketPayloadLength { reported, frame_header_size, available } => "InvalidLastPacketPayloadLength $reported $frame_header_size $available"
+        .AccessUnitTooLarge(limit) => "AccessUnitTooLarge $limit"
+    }
+}
+
+pub fn Event.describe(event: Event, mut out: std.bytes.Bytes) {
+    match event {
+        .Nack(range) => out.push_str("N ${range.first} ${range.last}\n")
+        .Recovery(range) => out.push_str("R ${range.first} ${range.last}\n")
+        .Dropped(reason) => out.push_str("D ${drop_text(reason)}\n")
+        .Frame(unit) => {
+            out.push_str("F ${unit.timestamp} ${unit.frame_index} ${unit.first_stream_packet_index} ")
+            out.push_str("${frame_type_name(unit.frame_type)} ${timing_text(unit.sender_timing)} ")
+            out.push_str("${unit.keyframe} ${unit.bytes.len()} ")
+            out.push_hex(fnv1a(unit.bytes), 16, .Lower)
+            out.push_byte('\n')
+        }
+    }
+}
