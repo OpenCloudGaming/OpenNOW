@@ -1542,9 +1542,10 @@ if(BUILD_TESTING)
         Qt6::Test Qt6::Core Qt6::Gui SDL3::SDL3)
     add_test(NAME opennow-controllersources-tests
              COMMAND opennow-controllersources-tests -o -,txt)
+    # A failing QTRY check takes 15 seconds to report itself.
     set_tests_properties(opennow-controllersources-tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-        TIMEOUT 20
+        TIMEOUT 40
     )
     qt_add_executable(opennow-controllermetadata-tests
         tests/tst_controllermetadata.cpp
