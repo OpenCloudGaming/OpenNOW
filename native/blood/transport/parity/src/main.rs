@@ -6,6 +6,8 @@
 //!     transport-parity bench FILE N          time N passes over the first trace, in nanoseconds
 //!     transport-parity decrypt FILE N        time N passes of SRTP alone
 //!     transport-parity allocations FILE      heap allocations of one pass
+//!     transport-parity serve CLIENT SCENARIO [SEED]  play one session with a client program
+//!     transport-parity connect FILE          be that client
 #![allow(dead_code, unused_imports)]
 
 include!(concat!(env!("OUT_DIR"), "/transport/lib.rs"));
@@ -34,7 +36,17 @@ fn set_trace_now(ns: u64) {
     CLOCK.with(|clock| clock.set((clock.get().0, ns)));
 }
 
+static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets the transport see the real clock from here on.
+fn go_live() {
+    LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn trace_now() -> Instant {
+    if LIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Instant::now();
+    }
     trace_at(CLOCK.with(|clock| clock.get().1))
 }
 
@@ -99,6 +111,11 @@ fn main() {
             nvst::harness::decrypt(&std::fs::read(file).expect("trace"), text(2).expect("N").parse().expect("N"));
         }
         (Some("allocations"), Some(file)) => nvst::harness::count(&std::fs::read(file).expect("trace")),
-        _ => panic!("usage: generate DIR [SEED] | parity FILE | input FILE | bench FILE N | decrypt FILE N | allocations FILE"),
+        (Some("connect"), Some(file)) => nvst::harness::live::connect(file),
+        (Some("serve"), Some(program)) => {
+            let seed = text(3).map_or(1, |seed| seed.parse().expect("seed"));
+            nvst::harness::live::serve(program, text(2).expect("SCENARIO"), seed);
+        }
+        _ => panic!("usage: generate DIR [SEED] | parity FILE | input FILE | bench FILE N | decrypt FILE N | allocations FILE | serve CLIENT SCENARIO [SEED] | connect FILE"),
     }
 }

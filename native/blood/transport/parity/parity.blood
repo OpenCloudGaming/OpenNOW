@@ -6,6 +6,7 @@
 ///     transport-parity bench FILE N   time N passes over the first trace, in nanoseconds
 ///     transport-parity decrypt FILE N time N passes of SRTP alone
 ///     transport-parity allocations FILE   heap allocations of one pass
+///     transport-parity connect FILE   be the client of `src/live.rs`
 namespace transport.parity
 
 const DATAGRAM: u8 = 0
@@ -347,7 +348,11 @@ priv fn decrypt(trace: Trace, bytes: [u8]) -> str needs { base.crypto.Native } f
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { base.crypto.Native, protocol.log.LogSink } { run(std.os.args()) }
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "connect" {
+        return provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, protocol.log.LogSink } { connect(args[1]) }
+    }
+    provide { base.crypto.Native, protocol.log.LogSink } { run(args) }
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, base.crypto.Native, protocol.log.LogSink } {

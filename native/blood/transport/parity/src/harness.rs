@@ -2,6 +2,10 @@
 //! prints the same text.
 
 use super::*;
+
+#[path = "live.rs"]
+pub mod live;
+
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::io::Write as _;

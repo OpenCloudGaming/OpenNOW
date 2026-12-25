@@ -1,11 +1,12 @@
 # transport
 
-The NVST session transport: a port of `opennow-streamer-transport`. Video receive, loss feedback,
-control messages, input, cursor, the audio jitter buffer and the microphone queue are ported. The audio
-receiver and the socket loops that drive all of these are not yet.
+The session transport: a port of `opennow-streamer-transport`. NVST sessions are complete. The WebRTC
+compatibility session (`src/webrtc/` in Rust) and `bin/nvst_peer_probe.rs` are not ported yet.
 
-Everything that decrypts `needs { base.crypto.Native }`; everything that logs
-`needs { protocol.log.LogSink }`. Provide both once at the root.
+`spawn_nvst_udp_receiver_with_socket` and `spawn_nvst_mjolnir_receiver` in `session.blood` start the two
+receive threads. They take everything handed to them, also when they fail. A root that starts one
+provides `webrtc.Native`, `transport.Native`, the rest of the bundle `Receiving`, `std.sys.Threads` and
+`std.sys.Env`.
 
 ## How it differs from the Rust interface
 
@@ -17,6 +18,9 @@ Everything that decrypts `needs { base.crypto.Native }`; everything that logs
 | `process_datagram(..) -> Vec<Event>` | appends to an `events` list you pass in | no list per packet |
 | `pause()`, `resume()`, `recover()`, `stop(cause)` | also take `now` | no hidden clock |
 | `server_cursor_messages`, `for_each_sony_output`, `for_each_generic_hid_message` copy or lend payloads | `server_cursor_messages`, `sony_outputs`, `generic_hid_messages` return `start..end` into the bytes you passed | nothing is copied and no callback is needed |
+| `spawn_nvst_udp_receiver_with_socket(config, media, events, ..)` | those travel with the feedback handle in `NvstReceiverSetup.new(..)` | one linear value to release when a start fails |
+| `MediaConsumer` | `std.sync.Sink<EncodedMediaFrame>` | Blood has no plain type aliases |
+| `OPENNOW_NVST_VIDEO_UDP_FD` | left out | a legacy parent process used it to hand over its socket; ours runs inside the app |
 | a dropped reply sender tells the caller the worker is gone | `InputReply` is linear and is always answered | no reply can be forgotten |
 | `eprintln!` in the assembler and FEC queue | collected in `notes`, written by the receiver | those types stay free of services |
 
@@ -34,5 +38,15 @@ transport/parity/compare.py transport/parity/target/release/transport-parity /tm
 The Rust program is the shipped crate, compiled from a copy that `build.rs` makes. It writes the traces
 too, so Rust seals every packet Blood decrypts. The comparison covers the video receiver, its feedback
 and handoff, the input encoder and delivery queue, controller and cursor messages, the audio jitter
-buffer and the microphone queue. It does not cover the data channels or the command queue. `bench.py` in the same folder times both. The
-Rust `allocations` command needs `--features count-allocations`.
+buffer and the microphone queue. `bench.py` in the same folder times both. The Rust `allocations` command
+needs `--features count-allocations`.
+
+`live.py` compares whole sessions, over real sockets:
+
+```sh
+cd transport/parity && ./live.py target/release/transport-parity /tmp/transport-parity --seeds 1 2 3
+```
+
+The Rust program plays the server for each client in turn, and the script compares what the server
+received, what the client reported and its log lines. The start of `live.py` says which differences timing
+is allowed to make. Route and VPN detection are not compared, and only Linux has been run.

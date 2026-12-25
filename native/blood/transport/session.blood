@@ -196,7 +196,7 @@ pub fn spawn_nvst_udp_receiver_with_socket(
     let hid = HidEndpoint.open(move hid_runtime)
     let bound: Result<UdpSocket, UdpError> = match move reserved_socket {
         .Some(socket) => {
-            protocol.log.LogSink.stderr("NVST using UDP socket reserved before ANNOUNCE (port ${socket.port_or_zero()})")
+            protocol.log.LogSink.stderr("NVST using UDP socket reserved before ANNOUNCE (${socket.address})")
             .Ok(move socket)
         }
         .None => {

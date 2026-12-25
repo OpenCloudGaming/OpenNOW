@@ -60,8 +60,12 @@ pub fn native_input_type_is_motion(input_type: u32) -> bool {
     input_type == INPUT_MOUSE_ABSOLUTE || input_type == INPUT_MOUSE_RELATIVE
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum NvstInputRoute { ControlReliable, ControlPartial, InputPartial }
+
+impl Show for NvstInputRoute {
+    fn show(r: NvstInputRoute, mut out: str) { out.push(match r { .ControlReliable => "ControlReliable", .ControlPartial => "ControlPartial", .InputPartial => "InputPartial" }) }
+}
 
 @derive(Eq)
 pub struct NvstEncodedInput {

@@ -328,7 +328,7 @@ fn BundleInput.receive_cursor(mut i: BundleInput, w: ReceiverWorker, channels: N
             return
         }
         i.cursor.notify(std.perf.now_ns())
-        protocol.log.LogSink.stderr("NVST cursor-channel raw rx: id=${id.value} $raw type=${bytes[0]} cursorId=${bytes[1]} raw=${diagnostic_hex(bytes, 512)}")
+        protocol.log.LogSink.stderr("NVST cursor-channel raw rx: id=ChannelId(${id.value}) $raw type=Some(${bytes[0]}) cursorId=Some(${bytes[1]}) raw=${diagnostic_hex(bytes, 512)}")
         w.emit(.Cursor { message: bytes.to_vec() })
         return
     }
@@ -338,7 +338,7 @@ fn BundleInput.receive_cursor(mut i: BundleInput, w: ReceiverWorker, channels: N
         let cursor_id = if message.cursor_id is .Some(n) { "Some($n)" } else { "None" }
         let position = if message.position is .Some((x, y)) { "Some(($x, $y))" } else { "None" }
         let visible = if message.visible is .Some(v) { "Some($v)" } else { "None" }
-        protocol.log.LogSink.stderr("NVST cursor wire rx: channel=$label id=${id.value} command=0x${hex_u16(message.command)} offset=${message.start} cursorId=$cursor_id position=$position visible=$visible bytes=${message.end - message.start} raw=${diagnostic_hex(bytes[message.start..message.end], 512)}")
+        protocol.log.LogSink.stderr("NVST cursor wire rx: channel=$label id=ChannelId(${id.value}) command=0x${hex_u16(message.command)} offset=${message.start} cursorId=$cursor_id position=$position visible=$visible bytes=${message.end - message.start} raw=${diagnostic_hex(bytes[message.start..message.end], 512)}")
         if move message.normalized.take() is .Some(cursor) {
             protocol.log.LogSink.stderr("NVST cursor dispatch: source=$label type=${cursor[0]} id=${cursor[1]} bytes=${cursor.len()} raw=${diagnostic_hex(cursor, 512)}")
             w.emit(.Cursor { message: move cursor })

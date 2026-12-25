@@ -294,7 +294,7 @@ priv fn BundleLoop.handle_event(mut b: BundleLoop, w: ReceiverWorker, move event
         }
         .Connected => b.start_channels(w)?
         .ChannelOpen { id, label } => b.channel_opened(id, label)
-        .ChannelData(data) => b.receive_message(w, data.id, data.data)?
+        .ChannelData(data) => b.receive_message(w, data.id, data.binary, data.data)?
         .ChannelClose(id) => b.channel_closed(w, id)?
         .RtpPacket(packet) => b.receive_rtp(w, move packet)?
         _ => {}
@@ -316,7 +316,7 @@ priv fn BundleLoop.start_channels(mut b: BundleLoop, w: ReceiverWorker) needs { 
 }
 
 priv fn BundleLoop.channel_opened(mut b: BundleLoop, id: webrtc.channel.ChannelId, label: str) needs { protocol.log.LogSink } {
-    protocol.log.LogSink.stderr("NVST data channel open: id=${id.value} label=$label")
+    protocol.log.LogSink.stderr("NVST data channel open: id=ChannelId(${id.value}) label=$label")
     let .Some(channels) = b.input.gate.channels else { return }
     if id == channels.control_reliable { b.keepalive_at = std.perf.now_ns() }
     if id == channels.control_partial { b.reports.partial_open = true }
@@ -337,7 +337,7 @@ priv fn BundleLoop.channel_closed(mut b: BundleLoop, w: ReceiverWorker, id: webr
     if channels.rtcp == .Some(id) { b.reports.rtcp_open = false }
 }
 
-priv fn BundleLoop.receive_message(mut b: BundleLoop, w: ReceiverWorker, id: webrtc.channel.ChannelId, bytes: [u8]) needs { Receiving } fails { BundleEnd } {
+priv fn BundleLoop.receive_message(mut b: BundleLoop, w: ReceiverWorker, id: webrtc.channel.ChannelId, binary: bool, bytes: [u8]) needs { Receiving } fails { BundleEnd } {
     b.liveness.last_channel_data = .Some(std.perf.now_ns())
     let .Some(channels) = b.input.gate.channels else { return }
     if channels.contains(id) {
@@ -352,12 +352,12 @@ priv fn BundleLoop.receive_message(mut b: BundleLoop, w: ReceiverWorker, id: web
         if reliable { b.input.receive_controller_output(w, mut b.rtc, channels, bytes)? }
         b.input.receive_cursor(w, channels, id, bytes)
         if channels.cursor == .Some(id) { return }
-        if w.trace { protocol.log.LogSink.stderr("NVST data channel rx: channel=${channels.label(id)} id=${id.value} bytes=${bytes.len()} raw=${diagnostic_hex(bytes, 128)}") }
+        if w.trace { protocol.log.LogSink.stderr("NVST data channel rx: channel=${channels.label(id)} id=ChannelId(${id.value}) bytes=${bytes.len()} raw=${diagnostic_hex(bytes, 128)}") }
     }
     if b.input.gate.state.channel_data(channels, id, bytes) is .Some(version) {
         b.input.pending_version = .Some(version)
     } else if channels.rtcp == .Some(id) {
-        protocol.log.LogSink.stderr("NVST rtcp1 inbound: id=${id.value} bytes=${bytes.len()}")
+        protocol.log.LogSink.stderr("NVST rtcp1 inbound: id=ChannelId(${id.value}) binary=$binary bytes=${bytes.len()}")
     }
 }
 

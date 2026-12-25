@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// SplitMix64.
-struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -16,13 +16,13 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, limit: u64) -> u64 {
+    pub fn below(&mut self, limit: u64) -> u64 {
         self.next() % limit
     }
-    fn chance(&mut self, one_in: u64) -> bool {
+    pub fn chance(&mut self, one_in: u64) -> bool {
         self.below(one_in) == 0
     }
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len() as u64) as usize]
     }
 }
@@ -48,25 +48,25 @@ const SOF: u8 = 4;
 const EOF: u8 = 2;
 const PIC: u8 = 1;
 
-struct Packet {
-    index: u64,
-    bytes: Vec<u8>,
-    data: bool,
-    block: usize,
+pub struct Packet {
+    pub index: u64,
+    pub bytes: Vec<u8>,
+    pub data: bool,
+    pub block: usize,
 }
 
-struct Stream {
-    index: u64,
-    stream_packet_index: u32,
-    frame: u32,
-    blocks: usize,
-    packet_size: usize,
+pub struct Stream {
+    pub index: u64,
+    pub stream_packet_index: u32,
+    pub frame: u32,
+    pub blocks: usize,
+    pub packet_size: usize,
 }
 
 impl Stream {
     /// Splits one frame payload into GS packets with FEC parity, as `reference_fec_block` does in
     /// `nvst_recovery_tests.rs`. `percent == 0` sends no FEC.
-    fn packetize(&mut self, payload: &[u8], percent: usize, max_block: usize, pad: bool) -> Vec<Packet> {
+    pub fn packetize(&mut self, payload: &[u8], percent: usize, max_block: usize, pad: bool) -> Vec<Packet> {
         let media_len = self.packet_size - 16;
         let chunks: Vec<&[u8]> = payload.chunks(media_len).collect();
         // The wire has two bits for the block index, so a frame has at most four blocks.
@@ -132,7 +132,7 @@ impl Stream {
 }
 
 /// Entropy-coded-looking bytes with emulation prevention, so no false start codes appear.
-fn slice_bytes(rng: &mut Rng, len: usize) -> Vec<u8> {
+pub fn slice_bytes(rng: &mut Rng, len: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(len + 8);
     while bytes.len() < len {
         for byte in rng.next().to_le_bytes() {
@@ -150,7 +150,7 @@ fn slice_bytes(rng: &mut Rng, len: usize) -> Vec<u8> {
 }
 
 /// The versioned sender header with capture time, AU length and presentation time.
-fn sender_header(rng: &mut Rng, kind: u8, length: usize, frame: u32) -> Vec<u8> {
+pub fn sender_header(rng: &mut Rng, kind: u8, length: usize, frame: u32) -> Vec<u8> {
     let mut header = vec![0x81, 8, 0, kind];
     header.extend((frame * 8_333).to_le_bytes());
     let mut extensions = Vec::new();
@@ -254,8 +254,8 @@ impl Writer {
     }
 }
 
-const KEY: &str = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F";
-const GCM_SALT: &str = "A0B0C0D0E0F010209ECA935E";
+pub const KEY: &str = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F";
+pub const GCM_SALT: &str = "A0B0C0D0E0F010209ECA935E";
 const CM_SALT: &str = "0EC675AD498AFEEBB6960B3AABE6";
 const CODECS: [&str; 3] = ["H264", "H265", "AV1"];
 
@@ -571,8 +571,8 @@ fn random_bytes(rng: &mut Rng, len: u64) -> Vec<u8> {
     (0..len).map(|_| rng.next() as u8).collect()
 }
 
-/// The shell's packets: every event type, bare or wrapped, now and then cut short or corrupted.
-fn input_packet(rng: &mut Rng) -> Vec<u8> {
+/// The shell's packets: every event type, bare or wrapped.
+pub fn whole_input_packet(rng: &mut Rng) -> Vec<u8> {
     const LENGTHS: &[(u32, u64)] = &[
         (2, 4), (3, 18), (3, 18), (4, 18), (4, 18), (5, 26), (7, 22), (7, 22), (8, 18), (9, 18), (10, 22), (12, 38), (12, 38), (12, 38), (12, 38),
         (13, 6), (19, 5), (23, 0), (25, 20), (99, 8),
@@ -600,7 +600,7 @@ fn input_packet(rng: &mut Rng) -> Vec<u8> {
         }
         event
     };
-    let mut packet = match rng.below(3) {
+    let packet = match rng.below(3) {
         0 => event(rng),
         1 => {
             let mut packet = vec![0x23];
@@ -629,6 +629,12 @@ fn input_packet(rng: &mut Rng) -> Vec<u8> {
             packet
         }
     };
+    packet
+}
+
+/// The same, now and then cut short or corrupted.
+pub fn input_packet(rng: &mut Rng) -> Vec<u8> {
+    let mut packet = whole_input_packet(rng);
     if rng.chance(25) {
         packet.truncate(rng.below(packet.len() as u64 + 1) as usize);
     }
@@ -640,7 +646,7 @@ fn input_packet(rng: &mut Rng) -> Vec<u8> {
 }
 
 /// What a server may put on the control channel: cursors, controller output, and noise.
-fn server_packet(rng: &mut Rng) -> Vec<u8> {
+pub fn server_packet(rng: &mut Rng) -> Vec<u8> {
     if rng.chance(8) {
         let len = rng.below(16);
         return (0..len).map(|_| rng.below(5) as u8).collect();

@@ -14,12 +14,8 @@ const CURSOR: u8 = 9
 const HID: u8 = 10
 const MICROPHONE: u8 = 11
 
-priv fn route_name(route: transport.NvstInputRoute) -> str {
-    match route { .ControlReliable => "ControlReliable", .ControlPartial => "ControlPartial", .InputPartial => "InputPartial" }
-}
-
 priv fn show_message(message: transport.NvstEncodedInput, mut out: str) {
-    out.push(" ${route_name(message.route)}/${if message.meaningful { "1" } else { "0" }}/${hex(message.bytes)}")
+    out.push(" ${message.route}/${if message.meaningful { "1" } else { "0" }}/${hex(message.bytes)}")
 }
 
 /// How the transport answers the writes of one step.
