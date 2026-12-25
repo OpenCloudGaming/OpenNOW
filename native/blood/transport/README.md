@@ -1,7 +1,9 @@
 # transport
 
 The session transport: a port of `opennow-streamer-transport`. The files here run NVST sessions; `peer/`
-runs the WebRTC compatibility session (`src/webrtc/` in Rust). `bin/nvst_peer_probe.rs` is not ported yet.
+runs the WebRTC compatibility session (`src/webrtc/` in Rust). `bin/nvst_peer_probe.rs` stays in Rust: it is
+the server the Qt tests play against, not a part of the backend. `BoundedFrameQueue` is left out because
+nothing in Rust uses it.
 
 `spawn_nvst_udp_receiver_with_socket` and `spawn_nvst_mjolnir_receiver` in `session.blood` start the two
 receive threads. They take everything handed to them, also when they fail. A root that starts one
@@ -59,4 +61,9 @@ cd transport/parity && ./live.py target/release/transport-parity /tmp/transport-
 
 The Rust program plays the server for each client in turn, and the script compares what the server
 received, what the client reported and its log lines. The start of `live.py` says which differences timing
-is allowed to make. Route and VPN detection are not compared, and only Linux has been run.
+is allowed to make.
+
+`peer.py` takes the same arguments and compares the WebRTC session: 1,500 offers a seed, most of them
+damaged, and eighteen kinds of whole session.
+
+Route and VPN detection are not compared, and only Linux has been run.

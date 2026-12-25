@@ -8,6 +8,9 @@
 //!     transport-parity allocations FILE      heap allocations of one pass
 //!     transport-parity serve CLIENT SCENARIO [SEED]  play one session with a client program
 //!     transport-parity connect FILE          be that client
+//!     transport-parity offers FILE           print the answer to every WebRTC offer and candidate
+//!     transport-parity serve-peer CLIENT SCENARIO [SEED]  play one WebRTC session with a client program
+//!     transport-parity peer FILE             be that client
 #![allow(dead_code, unused_imports)]
 
 include!(concat!(env!("OUT_DIR"), "/transport/lib.rs"));
@@ -100,7 +103,9 @@ fn main() {
     let text = |at: usize| args.get(at).map(String::as_str);
     match (text(0), text(1)) {
         (Some("generate"), Some(directory)) => {
-            generate::write(directory, text(2).map_or(1, |seed| seed.parse().expect("seed")));
+            let seed = text(2).map_or(1, |seed| seed.parse().expect("seed"));
+            generate::write(directory, seed);
+            webrtc::harness::write_offers(directory, seed);
         }
         (Some("parity"), Some(file)) => nvst::harness::parity(&std::fs::read(file).expect("traces")),
         (Some("input"), Some(file)) => input::run(&std::fs::read(file).expect("steps")),
@@ -112,6 +117,12 @@ fn main() {
         }
         (Some("allocations"), Some(file)) => nvst::harness::count(&std::fs::read(file).expect("trace")),
         (Some("connect"), Some(file)) => nvst::harness::live::connect(file),
+        (Some("offers"), Some(file)) => webrtc::harness::offers(file),
+        (Some("peer"), Some(file)) => webrtc::harness::connect(file),
+        (Some("serve-peer"), Some(program)) => {
+            let seed = text(3).map_or(1, |seed| seed.parse().expect("seed"));
+            webrtc::harness::serve(program, text(2).expect("SCENARIO"), seed);
+        }
         (Some("serve"), Some(program)) => {
             let seed = text(3).map_or(1, |seed| seed.parse().expect("seed"));
             nvst::harness::live::serve(program, text(2).expect("SCENARIO"), seed);

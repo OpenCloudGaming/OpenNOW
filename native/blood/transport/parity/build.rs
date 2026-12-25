@@ -25,6 +25,9 @@ fn copy_sources(source: &Path, copy: &Path, here: &str) {
             text = replace(&text, "origin.elapsed()", "crate::trace_now().saturating_duration_since(origin)");
             text += &format!("\n#[path = {:?}]\npub mod harness;\n", format!("{here}/src/harness.rs"));
         }
+        if path.ends_with("webrtc/mod.rs") {
+            text += &format!("\n#[path = {:?}]\npub mod harness;\n", format!("{here}/src/peer.rs"));
+        }
         fs::write(copy.join(name), text).unwrap();
     }
 }
