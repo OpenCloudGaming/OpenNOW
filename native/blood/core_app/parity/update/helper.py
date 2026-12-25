@@ -80,7 +80,7 @@ def sign(package, version, seed_file):
     with tempfile.TemporaryDirectory() as work:
         key, text = pathlib.Path(work, "key.der"), pathlib.Path(work, "text")
         key.write_bytes(bytes.fromhex("302e020100300506032b657004220420") + pathlib.Path(seed_file).read_bytes())
-        text.write_text(payload)
+        text.write_bytes(payload.encode())
         signature = subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-keyform", "DER", "-inkey", key, "-in", text],
                                    capture_output=True, check=True).stdout
     fields["signature"] = base64.b64encode(signature).decode()
