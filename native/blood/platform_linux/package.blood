@@ -18,6 +18,7 @@ Package {
             "dup"
             "fcntl"
             "free"
+            "fstat"
             "getenv"
             "ioctl"
             "malloc"

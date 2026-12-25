@@ -31,7 +31,7 @@ for body, name in re.findall(r"typedef\s+enum\s+\w+\s*\{(.*?)\}\s*(\w+)\s*;", te
     for entry in body.split(","):
         m = re.match(r"\s*(\w+)\s*=\s*(\S+)\s*$", entry, flags=re.S)
         if m:
-            values[m[1]] = (m[2], "i32")
+            values[m[1]] = (m[2], "u32" if "FlagBits" in name else "i32")
 for name, value in re.findall(r"static const VkFlagBits64\w*\s+(VK_\w+)\s*=\s*(\w+);", text):
     values[name] = (value, "u64")
 for name, value in re.findall(r"static const Vk\w+FlagBits2\w*\s+(VK_\w+)\s*=\s*(\w+);", text):
@@ -273,8 +273,6 @@ for name in constants:
         print_out.append(f'pub const {name[3:]}: str = "{strings[name]}"')
     else:
         number, ty = value(name)
-        if ty == "i32" and ("_BIT" in name):
-            ty = "u32"
         print_out.append(f"pub const {name[3:]}: {ty} = {number}")
 print_out.append("")
 for name in wanted:

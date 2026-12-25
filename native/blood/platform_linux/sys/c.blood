@@ -51,6 +51,7 @@ pub shareable extern service C {
     fn getenv(name: std.ffi.CStr) -> u64 = "getenv";
     fn open(path: u64, flags: i32, mode: u32) -> i32 = "open";
     fn close(fd: i32) -> i32 = "close";
+    fn fstat(fd: i32, buffer: u64) -> i32 = "fstat";
     fn dup(fd: i32) -> i32 = "dup";
     fn fcntl(fd: i32, command: i32, value: i64) -> i32 = "fcntl";
     fn ioctl(fd: i32, request: u64, argument: u64) -> i32 = "ioctl";
@@ -255,4 +256,11 @@ pub shareable extern service Callback {
     @indirect fn release(fp: u64, context: u64);
     /// FFmpeg's `lock_queue` and `unlock_queue`.
     @indirect fn queue(fp: u64, context: u64, family: u32, index: u32);
+}
+
+/// `value` in lowercase hexadecimal, zero-padded to at least `width` digits.
+pub fn hex(value: u64, width: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(value, width, .Lower)
+    std.text.from_utf8_lossy(out)
 }
