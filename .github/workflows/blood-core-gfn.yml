@@ -5,6 +5,7 @@ on:
     branches: [capy/blood-backend]
     paths:
       - "native/blood/core_gfn/**"
+      - "native/blood/base/**"
       - ".github/workflows/blood-core-gfn.yml"
   workflow_dispatch:
 
