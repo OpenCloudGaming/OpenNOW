@@ -5,25 +5,32 @@ Both make the same requests to server.py. Their results and the bytes they sent 
 headers is ignored, because reqwest's header map shuffles them after a redirect, and so is the order of
 requests, because the server logs each connection when it ends.
 
---system changes the proxy in this machine's own settings, on Windows and macOS, and leaves it changed. It
-is for a throwaway CI machine."""
+--system changes the proxy in this machine's own settings, on Windows and macOS, and turns it off afterwards.
+It is for a throwaway CI machine. Requests that other programs send through that proxy are ignored."""
 import pathlib, subprocess, sys, tempfile, time
 
 here = pathlib.Path(__file__).parent
 
 
+SYSTEM_HOSTS = ("proxied.test", "skipped.test", "10.1.2.3")
+
+
 def set_system_proxy(port):
+    """Turns the proxy on, or off when `port` is None."""
     if sys.platform == "win32":
         import winreg
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as key:
-            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, int(port is not None))
+            if port is None:
+                return
             winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, f"127.0.0.1:{port}")
             winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, "*.skipped.test;10.*;<local>")
     else:
         services = subprocess.run(["networksetup", "-listallnetworkservices"], capture_output=True, text=True, check=True).stdout.splitlines()[1:]
         for service in services:
             for kind in ("-setwebproxy", "-setsecurewebproxy"):
-                subprocess.run(["sudo", "networksetup", kind, service.lstrip("*"), "127.0.0.1", port], check=True)
+                command = [kind + "state", service.lstrip("*"), "off"] if port is None else [kind, service.lstrip("*"), "127.0.0.1", port]
+                subprocess.run(["sudo", "networksetup", *command], check=True)
 
 
 def run(program, scratch):
@@ -37,12 +44,16 @@ def run(program, scratch):
         results = subprocess.run([program, "system" if system else f"http://127.0.0.1:{port}"], capture_output=True, text=True, timeout=120)
         time.sleep(1)
     finally:
+        if system:
+            set_system_proxy(None)
         server.kill()
         server.wait()
     if results.returncode:
         sys.exit(f"{program} failed: {results.stderr}")
     requests = []
     for request in log.read_text().split("\n----\n"):
+        if system and not any(host in request for host in SYSTEM_HOSTS):
+            continue
         head, _, body = request.partition("\n\n")
         first, *headers = head.splitlines() or [""]
         requests.append("\n".join([first, *sorted(headers), "", body]))

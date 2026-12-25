@@ -64,6 +64,10 @@ jobs:
         working-directory: native/blood
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/reqprobe"
+          # Git's own link.exe comes first on bash's PATH.
+          if [ "$RUNNER_OS" = Windows ]; then
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$(cygpath -m "$VCToolsInstallDir")/bin/HostX64/x64/link.exe"
+          fi
           cargo build --release --manifest-path base/parity/Cargo.toml
           blood build base.parity.main -o "$RUNNER_TEMP/blood-http.exe"
           "$(command -v python3 || command -v python)" base/parity/compare.py "$RUNNER_TEMP/reqprobe/release/reqprobe" "$RUNNER_TEMP/blood-http.exe"
