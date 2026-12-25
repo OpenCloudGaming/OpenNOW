@@ -76,7 +76,7 @@ priv fn offer_result(value: std.json.Value, text: str) -> str needs { Live } fai
 /// Prints the result of every case in `file`, one JSON object per line.
 priv fn offers(file: str) -> u8 needs { Live, std.sys.Fs } {
     try {
-        protocol.log.set_log_file("$file.log") catch { _ => return 7 }
+        protocol.log.set_log_file("$file.log") catch { protocol.log.LogFileError { .. } => return 7 }
         let text = std.sys.Fs.read_text(file)?
         for line in std.text.lines(text) {
             let result = case_result(protocol.parse_value(std.bytes.of_str(line))?)?
@@ -149,7 +149,7 @@ priv fn PeerClient.answer(mut c: PeerClient, line: str) -> std.bytes.Bytes needs
 /// Runs a session on the offer in `file` until standard input ends.
 priv fn connect_peer(file: str) -> u8 needs { Live, std.sys.Fs } {
     try {
-        protocol.log.set_log_file("$file.log") catch { _ => return 7 }
+        protocol.log.set_log_file("$file.log") catch { protocol.log.LogFileError { .. } => return 7 }
         let case = protocol.parse_value(std.sys.Fs.read(file)?)?
         let capacity: u64 = match case.get_view("capacity") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
         let session = session_at(case)?
