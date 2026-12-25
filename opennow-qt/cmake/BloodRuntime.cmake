@@ -1,6 +1,6 @@
 # Builds the Blood backend under the names and folder layout that the Rust build uses, so that deployment,
-# packaging and tests do not care which one ran. Cargo still builds the acceptance checker, the license
-# report and the peer probe, which are not part of the backend.
+# packaging and tests do not care which one ran. Cargo still builds the license report and the peer probe,
+# which are not part of the backend.
 if(WIN32 AND NOT MSVC)
     message(FATAL_ERROR "OPENNOW_BLOOD_BACKEND needs the MSVC toolchain on Windows")
 endif()
@@ -12,13 +12,12 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 get_filename_component(OPENNOW_BLOOD_BIN_DIR "${BLOOD_EXECUTABLE}" DIRECTORY)
 
 set(OPENNOW_BLOOD_ARTIFACT_ROOT "${CMAKE_BINARY_DIR}/blood-target")
-set(OPENNOW_CORE_RUST_ARTIFACT_ROOT "${OPENNOW_CORE_ARTIFACT_ROOT}")
 set(OPENNOW_CORE_ARTIFACT_ROOT "${OPENNOW_BLOOD_ARTIFACT_ROOT}")
 # As for the Rust streamer, every configuration gets release builds.
 set(OPENNOW_BLOOD_OUT "${OPENNOW_BLOOD_ARTIFACT_ROOT}/release")
 set(OPENNOW_CORE_PROFILE release)
 
-set(OPENNOW_BLOOD_PROGRAMS opennow-core opennow-update-helper opennow-streamer opennow_streamer_ffi)
+set(OPENNOW_BLOOD_PROGRAMS opennow-core opennow-acceptance-verify opennow-update-helper opennow-streamer opennow_streamer_ffi)
 if(WIN32)
     set(OPENNOW_BLOOD_LIBRARIES "${OPENNOW_BLOOD_OUT}/opennow_streamer_ffi.dll" "${OPENNOW_BLOOD_OUT}/opennow_streamer_ffi.dll.lib")
 elseif(APPLE)
@@ -50,7 +49,7 @@ add_custom_target(opennow-blood-build
     VERBATIM)
 
 set(OPENNOW_BLOOD_DEPLOY)
-foreach(program opennow-core opennow-update-helper)
+foreach(program opennow-core opennow-acceptance-verify opennow-update-helper)
     list(APPEND OPENNOW_BLOOD_DEPLOY COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${OPENNOW_BLOOD_OUT}/${program}${OPENNOW_CORE_SUFFIX}"
         "$<TARGET_FILE_DIR:opennow-qt>/${program}${OPENNOW_CORE_SUFFIX}")
@@ -70,19 +69,6 @@ list(APPEND OPENNOW_BLOOD_DEPLOY COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     ${OPENNOW_BLOOD_RUNTIME_LIBRARIES} "$<TARGET_FILE_DIR:opennow-qt>")
 add_custom_target(opennow-core ALL
     ${OPENNOW_BLOOD_DEPLOY}
-    COMMAND "${CARGO_EXECUTABLE}" build
-            --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core/Cargo.toml"
-            --target-dir "${OPENNOW_CORE_TARGET_DIR}"
-            --bin opennow-acceptance-verify
-            ${OPENNOW_RUST_TARGET_ARGS}
-            --release
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${OPENNOW_CORE_RUST_ARTIFACT_ROOT}/release/opennow-acceptance-verify${OPENNOW_CORE_SUFFIX}"
-            "${OPENNOW_BLOOD_OUT}/opennow-acceptance-verify${OPENNOW_CORE_SUFFIX}"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${OPENNOW_BLOOD_OUT}/opennow-acceptance-verify${OPENNOW_CORE_SUFFIX}"
-            "$<TARGET_FILE_DIR:opennow-qt>/opennow-acceptance-verify${OPENNOW_CORE_SUFFIX}"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core"
     COMMENT "Bundling the OpenNOW Blood application core"
     COMMAND_EXPAND_LISTS
     VERBATIM)
