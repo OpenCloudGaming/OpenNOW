@@ -308,6 +308,7 @@ jobs:
         shell: bash
         working-directory: native/blood
         run: |
+          [ "$RUNNER_OS" != Windows ] || tzutil //g
           blood pkg fetch
           failed=()
           for package in base core_services core_gfn core_app; do
