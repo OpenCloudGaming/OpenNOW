@@ -1,0 +1,465 @@
+/// Typed catalog metadata. Reading accepts what serde accepts: an object, or an array holding
+/// every field in declaration order.
+namespace core_gfn.catalog_types
+
+const MAX_ITEMS: u64 = 512
+const MAX_METADATA_BYTES: u64 = 262144
+const MAX_FILTERS: u64 = 32
+const MAX_FILTER_BYTES: u64 = 8192
+const MAX_FILTER_DEPTH: u64 = 8
+const MAX_FILTER_FIELDS: u64 = 64
+const MAX_FILTER_ITEMS: u64 = 128
+
+/// The value does not have the shape of the type.
+@derive(Copy, Eq, Show)
+pub struct Mismatch {}
+
+pub trait Definition {
+    fn read(value: core_app.json.Value) -> Self fails { Mismatch }
+    fn to_value(definition: Self) -> core_app.json.Value
+}
+
+pub enum StoreFeature {
+    AccountLinkingSso { supported: Option<bool>, display_proposition: Option<str> }
+    AccountGamesSyncing { supported: Option<bool>, display_proposition: Option<str> }
+    AccountSubscriptions { display_proposition: Option<str> }
+    Unknown
+}
+
+impl Definition for StoreFeature {
+    fn read(value: core_app.json.Value) -> Self fails { Mismatch } {
+        let tag = required_text(member(value, "__typename", 0))?
+        if tag == "AccountLinkingSso" {
+            shaped(value, 3)?
+            return .AccountLinkingSso { supported: flag(member(value, "supported", 1))?, display_proposition: text(member(value, "displayProposition", 2))? }
+        }
+        if tag == "AccountGamesSyncing" {
+            shaped(value, 3)?
+            return .AccountGamesSyncing { supported: flag(member(value, "supported", 1))?, display_proposition: text(member(value, "displayProposition", 2))? }
+        }
+        if tag == "AccountSubscriptions" {
+            shaped(value, 2)?
+            return .AccountSubscriptions(text(member(value, "displayProposition", 1))?)
+        }
+        shaped(value, 1)?
+        .Unknown
+    }
+
+    fn to_value(definition: Self) -> core_app.json.Value {
+        match definition {
+            .AccountLinkingSso { supported, display_proposition } => feature_value("AccountLinkingSso", supported, display_proposition)
+            .AccountGamesSyncing { supported, display_proposition } => feature_value("AccountGamesSyncing", supported, display_proposition)
+            .AccountSubscriptions(proposition) => core_app.json.Object.new()
+                .with("__typename", core_app.json.string("AccountSubscriptions"))
+                .with("displayProposition", core_app.json.opt_string(proposition))
+                .into_value()
+            .Unknown => core_app.json.Object.new().with("__typename", core_app.json.string("Unknown")).into_value()
+        }
+    }
+}
+
+priv fn feature_value(tag: str, supported: Option<bool>, proposition: Option<str>) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("__typename", core_app.json.string(tag))
+        .with("supported", opt_bool(supported))
+        .with("displayProposition", core_app.json.opt_string(proposition))
+        .into_value()
+}
+
+@derive(Copy, Eq, Show)
+pub enum GameFeature {
+    Rtx
+    Hdr
+    Reflex
+}
+
+pub fn GameFeature.name(feature: GameFeature) -> str {
+    match feature { .Rtx => "rtx", .Hdr => "hdr", .Reflex => "reflex" }
+}
+
+pub fn GameFeature.from_variant_features(features: core_app.json.Ref) -> Vec<GameFeature> {
+    let entries: Vec<core_app.json.Value> = []
+    if features.is_array() {
+        for i in 0..features.len() { entries.push(features.index_at(i).to_value()) }
+    } else if features.is_object() { entries.push(features.to_value()) }
+    let result: Vec<GameFeature> = []
+    if feature_enabled(entries, "RTX_ENABLED") { result.push(.Rtx) }
+    if feature_enabled(entries, "HDR_ENABLED") || entries.any({ entry => names_hdr_version(entry) }) { result.push(.Hdr) }
+    if feature_enabled(entries, "REFLEX_ENABLED") { result.push(.Reflex) }
+    result
+}
+
+priv fn feature_enabled(entries: Vec<core_app.json.Value>, key: str) -> bool {
+    for entry in entries {
+        if !entry.index("key").is_str(key) { continue }
+        let value = entry.index("value")
+        if value.is_true() || std.text.eq_ignore_ascii_case(value.str_or(""), "true") { return true }
+    }
+    false
+}
+
+priv fn names_hdr_version(entry: core_app.json.Value) -> bool {
+    if !entry.index("key").is_str("SUPPORTED_HDR_VERSION") { return false }
+    for key in ["value", "values"] {
+        let value = entry.index(key)
+        if !value.str_or("").is_empty() { return true }
+        if !value.is_array() { continue }
+        for i in 0..value.len() { if !value.index_at(i).str_or("").is_empty() { return true } }
+    }
+    false
+}
+
+pub struct LinkingMetadata {
+    pub supported_variant_ids: Option<Vec<str>>
+    pub is_supported: Option<bool>
+    pub is_required: Option<bool>
+    pub label: Option<str>
+}
+
+impl Definition for LinkingMetadata {
+    fn read(value: core_app.json.Value) -> Self fails { Mismatch } {
+        shaped(value, 4)?
+        let ids = member(value, "supportedVariantIds", 0)
+        let supported_variant_ids: Option<Vec<str>> = .None
+        if !ids.is_null() {
+            if !ids.is_array() { fail Mismatch {} }
+            let texts: Vec<str> = []
+            for i in 0..ids.len() { texts.push(required_text(ids.index_at(i))?) }
+            supported_variant_ids = .Some(move texts)
+        }
+        LinkingMetadata {
+            supported_variant_ids: move supported_variant_ids
+            is_supported: flag(member(value, "isSupported", 1))?
+            is_required: flag(member(value, "isRequired", 2))?
+            label: text(member(value, "label", 3))?
+        }
+    }
+
+    fn to_value(definition: Self) -> core_app.json.Value {
+        let ids: core_app.json.Value = match definition.supported_variant_ids {
+            .Some(texts) => core_app.json.strings(texts)
+            .None => .Null
+        }
+        core_app.json.Object.new()
+            .with("supportedVariantIds", move ids)
+            .with("isSupported", opt_bool(definition.is_supported))
+            .with("isRequired", opt_bool(definition.is_required))
+            .with("label", core_app.json.opt_string(definition.label))
+            .into_value()
+    }
+}
+
+pub struct StoreDefinition {
+    pub store: str
+    pub label: str
+    pub sort_order: Option<i64>
+    pub small_image_url: Option<str>
+    pub features: Vec<StoreFeature>
+    pub account_linking_metadata: Option<LinkingMetadata>
+}
+
+impl Definition for StoreDefinition {
+    fn read(value: core_app.json.Value) -> Self fails { Mismatch } {
+        shaped(value, 6)?
+        let features: Vec<StoreFeature> = []
+        let listed = member(value, "features", 4)
+        if listed.get().is_some() {
+            if !listed.is_array() { fail Mismatch {} }
+            for i in 0..listed.len() { features.push(StoreFeature.read(listed.index_at(i).to_value())?) }
+        }
+        let linking = member(value, "accountLinkingMetadata", 5)
+        let account_linking_metadata: Option<LinkingMetadata> = .None
+        if !linking.is_null() { account_linking_metadata = .Some(LinkingMetadata.read(linking.to_value())?) }
+        StoreDefinition {
+            store: required_text(member(value, "store", 0))?
+            label: required_text(member(value, "label", 1))?
+            sort_order: whole(member(value, "sortOrder", 2))?
+            small_image_url: text(member(value, "smallImageUrl", 3))?
+            features: move features
+            account_linking_metadata: move account_linking_metadata
+        }
+    }
+
+    fn to_value(definition: Self) -> core_app.json.Value {
+        core_app.json.Object.new()
+            .with("store", core_app.json.string(definition.store))
+            .with("label", core_app.json.string(definition.label))
+            .with("sortOrder", opt_i64(definition.sort_order))
+            .with("smallImageUrl", core_app.json.opt_string(definition.small_image_url))
+            .with("features", features_value(definition.features))
+            .with("accountLinkingMetadata", linking_value(definition.account_linking_metadata))
+            .into_value()
+    }
+}
+
+priv fn features_value(features: Vec<StoreFeature>) -> core_app.json.Value {
+    let values: Vec<core_app.json.Value> = []
+    for feature in features { values.push(StoreFeature.to_value(feature)) }
+    core_app.json.array(move values)
+}
+
+priv fn linking_value(metadata: Option<LinkingMetadata>) -> core_app.json.Value {
+    match metadata { .Some(found) => LinkingMetadata.to_value(found), .None => .Null }
+}
+
+pub fn StoreDefinition.connection_definition(definition: StoreDefinition) -> core_app.json.Value {
+    let provider = normalize_store(definition.store)
+    let known = false
+    for name in ["UPLAY", "BATTLENET", "EPIC", "GAIJIN", "GOG", "STEAM", "XBOX"] { if provider == name { known = true } }
+    let links = false
+    let syncs = false
+    for feature in definition.features {
+        match feature {
+            .AccountLinkingSso { supported, .. } => if supported == .Some(true) { links = true }
+            .AccountGamesSyncing { supported, .. } => if supported == .Some(true) { syncs = true }
+            _ => ()
+        }
+    }
+    let required: Option<bool> = match definition.account_linking_metadata {
+        .Some(metadata) => metadata.is_required
+        .None => .None
+    }
+    core_app.json.Object.new()
+        .with("provider", core_app.json.string(provider))
+        .with("store", core_app.json.string(definition.store))
+        .with("label", core_app.json.string(definition.label))
+        .with("sortOrder", opt_i64(definition.sort_order))
+        .with("supportsLinking", core_app.json.bool(known && links))
+        .with("supportsSync", core_app.json.bool(known && syncs))
+        .with("isRequired", opt_bool(required))
+        .with("accountLinkingMetadata", linking_value(definition.account_linking_metadata))
+        .with("features", features_value(definition.features))
+        .with("capabilitySource", core_app.json.string("server"))
+        .into_value()
+}
+
+pub struct GenreDefinition {
+    pub genre: str
+    pub label: str
+}
+
+impl Definition for GenreDefinition {
+    fn read(value: core_app.json.Value) -> Self fails { Mismatch } {
+        shaped(value, 2)?
+        GenreDefinition {
+            genre: required_text(member(value, "genre", 0))?
+            label: required_text(member(value, "label", 1))?
+        }
+    }
+
+    fn to_value(definition: Self) -> core_app.json.Value {
+        core_app.json.Object.new()
+            .with("genre", core_app.json.string(definition.genre))
+            .with("label", core_app.json.string(definition.label))
+            .into_value()
+    }
+}
+
+pub struct SubscriptionStore {
+    pub store: str
+    pub third_party_linking_redirect_keyword: Option<str>
+    pub third_party_linking_short_url: Option<str>
+}
+
+impl Definition for SubscriptionStore {
+    fn read(value: core_app.json.Value) -> Self fails { Mismatch } {
+        shaped(value, 3)?
+        SubscriptionStore {
+            store: required_text(member(value, "store", 0))?
+            third_party_linking_redirect_keyword: text(member(value, "thirdPartyLinkingRedirectKeyword", 1))?
+            third_party_linking_short_url: text(member(value, "thirdPartyLinkingShortURL", 2))?
+        }
+    }
+
+    fn to_value(definition: Self) -> core_app.json.Value {
+        core_app.json.Object.new()
+            .with("store", core_app.json.string(definition.store))
+            .with("thirdPartyLinkingRedirectKeyword", core_app.json.opt_string(definition.third_party_linking_redirect_keyword))
+            .with("thirdPartyLinkingShortURL", core_app.json.opt_string(definition.third_party_linking_short_url))
+            .into_value()
+    }
+}
+
+pub struct SubscriptionDefinition {
+    pub subscription: str
+    pub label: str
+    pub logo_url: Option<str>
+    pub buy_subscription_url: Option<str>
+    pub primary_store: Option<str>
+    pub additional_stores: Option<Vec<SubscriptionStore>>
+}
+
+impl Definition for SubscriptionDefinition {
+    fn read(value: core_app.json.Value) -> Self fails { Mismatch } {
+        shaped(value, 6)?
+        let listed = member(value, "additionalStores", 5)
+        let additional_stores: Option<Vec<SubscriptionStore>> = .None
+        if !listed.is_null() {
+            if !listed.is_array() { fail Mismatch {} }
+            let stores: Vec<SubscriptionStore> = []
+            for i in 0..listed.len() { stores.push(SubscriptionStore.read(listed.index_at(i).to_value())?) }
+            additional_stores = .Some(move stores)
+        }
+        SubscriptionDefinition {
+            subscription: required_text(member(value, "subscription", 0))?
+            label: required_text(member(value, "label", 1))?
+            logo_url: text(member(value, "logoURL", 2))?
+            buy_subscription_url: text(member(value, "buySubscriptionURL", 3))?
+            primary_store: text(member(value, "primaryStore", 4))?
+            additional_stores: move additional_stores
+        }
+    }
+
+    fn to_value(definition: Self) -> core_app.json.Value {
+        let stores: core_app.json.Value = .Null
+        if definition.additional_stores is .Some(listed) {
+            let values: Vec<core_app.json.Value> = []
+            for store in listed { values.push(SubscriptionStore.to_value(store)) }
+            stores = core_app.json.array(move values)
+        }
+        core_app.json.Object.new()
+            .with("subscription", core_app.json.string(definition.subscription))
+            .with("label", core_app.json.string(definition.label))
+            .with("logoURL", core_app.json.opt_string(definition.logo_url))
+            .with("buySubscriptionURL", core_app.json.opt_string(definition.buy_subscription_url))
+            .with("primaryStore", core_app.json.opt_string(definition.primary_store))
+            .with("additionalStores", move stores)
+            .into_value()
+    }
+}
+
+/// `stateDetails` of a variant, checked and rewritten the way Rust's `PatchDetails` round trip does.
+pub fn patch_details(value: core_app.json.Value) -> core_app.json.Value fails { Mismatch } {
+    let tag = required_text(member(value, "__typename", 0))?
+    let auto = tag == "VariantGfnAutoPatchingMetadata"
+    let manual = tag == "VariantGfnManualPatchingMetadata"
+    if !auto && !manual && tag != "VariantGfnMaintenanceMetadata" {
+        shaped(value, 1)?
+        return core_app.json.Object.new().with("__typename", core_app.json.string("Unknown")).into_value()
+    }
+    shaped(value, if auto { 6 } else if manual { 4 } else { 2 })?
+    let details = core_app.json.Object.new()
+        .with("__typename", core_app.json.string(tag))
+        .with("subType", core_app.json.opt_string(text(member(value, "subType", 1))?))
+    if auto || manual {
+        let _ = details.insert("startTime", core_app.json.opt_string(text(member(value, "startTime", 2))?))
+        let _ = details.insert("endTime", core_app.json.opt_string(text(member(value, "endTime", 3))?))
+    }
+    if auto {
+        let minutes = member(value, "historicalEtaMins", 4)
+        if !minutes.is_null() && !minutes.is_number() { fail Mismatch {} }
+        let eta: core_app.json.Value = match minutes.as_f64() { .Some(n) => core_app.json.f64(n), .None => .Null }
+        let _ = details.insert("historicalEtaMins", move eta)
+        let _ = details.insert("etaPredictionType", core_app.json.opt_string(text(member(value, "etaPredictionType", 5))?))
+    }
+    details.into_value()
+}
+
+pub fn normalize_store(value: str) -> str {
+    let trimmed = core_services.text.trim(value).to_owned()
+    let name = std.text.ascii_upper_str(trimmed).replace(" ", "_").replace("-", "_")
+    if name == "UBISOFT" || name == "UBISOFT_CONNECT" { return "UPLAY" }
+    if name == "BATTLE_NET" || name == "BLIZZARD" { return "BATTLENET" }
+    if name == "EPIC_GAMES" || name == "EPIC_GAMES_STORE" { return "EPIC" }
+    name
+}
+
+/// A list of definitions with every item checked and its unknown fields dropped.
+pub fn parse_list<T: Definition>(value: core_app.json.Ref) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let .Some(items) = value.as_array() else { fail invalid_metadata() }
+    if items.len() > MAX_ITEMS || value.to_value().to_vec().len() > MAX_METADATA_BYTES { fail invalid_metadata() }
+    let parsed: Vec<core_app.json.Value> = []
+    for i in 0..items.len() {
+        match try T.read(items[i]) {
+            .Ok(definition) => parsed.push(T.to_value(definition))
+            .Err(_) => fail invalid_metadata()
+        }
+    }
+    core_app.json.array(move parsed)
+}
+
+pub fn invalid_metadata() -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("invalid_upstream_response", "Catalog metadata is missing, invalid, or exceeds its size limit")
+}
+
+/// One filter object merged from a list of JSON texts; `None` when any of them is unusable.
+pub fn filter_expression(value: core_app.json.Ref) -> Option<core_app.json.Value> {
+    if !value.is_array() || value.len() > MAX_FILTERS { return .None }
+    let output = core_app.json.empty_object()
+    for i in 0..value.len() {
+        let .Some(text) = value.index_at(i).as_str() else { return .None }
+        if text.len() > MAX_FILTER_BYTES { return .None }
+        let parsed = core_app.json.parse_str(text) ?? core_app.json.null()
+        if !parsed.is_object() || !merge(mut output, parsed, 0) { return .None }
+    }
+    .Some(output)
+}
+
+priv fn merge(mut target: core_app.json.Value, source: core_app.json.Value, depth: u64) -> bool {
+    if depth > MAX_FILTER_DEPTH { return false }
+    if target.is_object() {
+        if source.as_object() is .Some(fields) {
+            if fields.len() > MAX_FILTER_FIELDS { return false }
+            for i in 0..fields.len() {
+                let key = fields.key_at(i).to_owned()
+                let incoming = fields.value_at(i)
+                let field = match move target.remove(key) {
+                    .Some(existing) => existing
+                    .None => if incoming.is_object() { core_app.json.empty_object() }
+                        else if incoming.is_array() { core_app.json.empty_array() }
+                        else { core_app.json.null() }
+                }
+                if !merge(mut field, incoming, depth + 1) { return false }
+                target.set(key, move field)
+            }
+            return true
+        }
+    }
+    if target.is_array() {
+        if source.as_array() is .Some(items) {
+            if target.len() + items.len() > MAX_FILTER_ITEMS { return false }
+            for i in 0..items.len() { let _ = target.push(items[i].clone()) }
+            return true
+        }
+    }
+    target = source.clone()
+    true
+}
+
+/// Fails unless `value` is an object, or an array of exactly `count` fields.
+priv fn shaped(value: core_app.json.Value, count: u64) -> () fails { Mismatch } {
+    if value.is_object() || (value.is_array() && value.len() == count) { return }
+    fail Mismatch {}
+}
+
+priv fn member(value: core_app.json.Value, name: str, at: u64) -> core_app.json.Ref from { value } {
+    if value.is_array() { value.index_at(at) } else { value.index(name) }
+}
+
+priv fn required_text(value: core_app.json.Ref) -> str fails { Mismatch } {
+    match value.as_str() { .Some(found) => found.to_owned(), .None => fail Mismatch {} }
+}
+
+priv fn text(value: core_app.json.Ref) -> Option<str> fails { Mismatch } {
+    if value.is_null() { return .None }
+    .Some(required_text(value)?)
+}
+
+priv fn flag(value: core_app.json.Ref) -> Option<bool> fails { Mismatch } {
+    if !value.is_null() && !value.is_bool() { fail Mismatch {} }
+    value.as_bool()
+}
+
+priv fn whole(value: core_app.json.Ref) -> Option<i64> fails { Mismatch } {
+    let number = value.as_i64()
+    if number.is_none() && !value.is_null() { fail Mismatch {} }
+    number
+}
+
+priv fn opt_bool(value: Option<bool>) -> core_app.json.Value {
+    match value { .Some(b) => core_app.json.bool(b), .None => .Null }
+}
+
+priv fn opt_i64(value: Option<i64>) -> core_app.json.Value {
+    match value { .Some(n) => core_app.json.i64(n), .None => .Null }
+}

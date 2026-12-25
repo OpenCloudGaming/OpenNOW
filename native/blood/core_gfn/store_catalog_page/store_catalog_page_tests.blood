@@ -1,0 +1,126 @@
+namespace core_gfn.store_catalog_page
+
+priv fn parsed(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn code<T>(result: Result<T, core_gfn.gfn.ServiceError>) -> str {
+    match result { .Ok(_) => "", .Err(error) => error.code.clone() }
+}
+
+/// A value just over the result budget.
+priv fn oversized() -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("items", core_app.json.strings(["x".repeat(RESULT_BUDGET)]))
+        .into_value()
+}
+
+priv fn page(cursor: str, move games: Vec<core_app.json.Value>, info: str) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> {
+    let value = parsed("{\"info\":$info}")
+    try page_result(cursor, move games, value.index("info"), 0)
+}
+
+test "normal sized pages keep the full hundred game batch" {
+    let request = PageRequest.parse(parsed(r#"{"limit":100}"#))?
+    let calls: u64 = 0
+    provide { core_app.requests.Current.Detached } {
+        let result = fetch_bounded_page(request.limit, { count =>
+            calls += 1
+            assert count == 100
+            let games: Vec<core_app.json.Value> = []
+            for id in 0..count { games.push(parsed("{\"id\":$id}")) }
+            page("", move games, r#"{"hasNextPage":true,"endCursor":"after-100","totalCount":2500}"#)
+        })?
+        assert calls == 1
+        assert result.index("count").as_u64() == .Some(100)
+        assert result.index("nextCursor").is_str("after-100")
+    }
+}
+
+test "cancelled fetch does not retry an oversized page" {
+    let requests = core_app.requests.Requests.new()
+    let calls: u64 = 0
+    match move requests.admit("page", "catalog.store.browse") {
+        .Some(permit) => {
+            provide { core_app.requests.Current.Of(permit.token) } {
+                let result = try fetch_bounded_page(100, { _ =>
+                    calls += 1
+                    requests.cancel("page")
+                    .Ok(oversized())
+                })
+                assert code(result) == "cancelled"
+            }
+            requests.finish(move permit)
+        }
+        .None => assert calls == 1
+    }
+    assert calls == 1
+    requests.release()
+}
+
+test "page requests are bounded and preserve opaque cursors" {
+    let request = PageRequest.parse(parsed(r#"{"limit":2500,"cursor":"opaque+/=cursor","searchQuery":" game "}"#))?
+    assert request.limit == 100
+    assert request.cursor == "opaque+/=cursor"
+    assert request.search == "game"
+    let long = "x".repeat(4097)
+    assert (try PageRequest.parse(parsed("{\"cursor\":\"$long\"}"))).is_err()
+    assert (try PageRequest.parse(parsed(r#"{"searchQuery":5}"#))).is_err()
+}
+
+test "oversized pages refetch smaller without skipping items" {
+    let requested: Vec<u64> = []
+    provide { core_app.requests.Current.Detached } {
+        let result = fetch_bounded_page(100, { count =>
+            requested.push(count)
+            let games: Vec<core_app.json.Value> = []
+            for id in 0..count {
+                games.push(core_app.json.Object.new()
+                    .with("id", core_app.json.u64(id))
+                    .with("title", core_app.json.string("界\"".repeat(4000)))
+                    .into_value())
+            }
+            page("start", move games, "{\"hasNextPage\":true,\"endCursor\":\"offset-$count\",\"totalCount\":2500}")
+        })?
+        assert requested.len() > 1
+        let count = requested[requested.len() - 1]
+        assert result.index("count").as_u64() == .Some(count)
+        assert result.index("nextCursor").is_str("offset-$count")
+        let framed = parsed(r#"{"type":"response","id":"999999","ok":true}"#)
+        framed.set("result", move result)
+        assert framed.to_vec().len() < 1024 * 1024
+    }
+}
+
+test "unpageable records and chrome return scoped errors" {
+    assert code(try bounded_result(oversized())) == "catalog_response_too_large"
+    let attempts: u64 = 0
+    provide { core_app.requests.Current.Detached } {
+        let result = try fetch_bounded_page(100, { _ =>
+            attempts += 1
+            .Ok(oversized())
+        })
+        assert code(result) == "catalog_response_too_large"
+    }
+    assert attempts == 7
+}
+
+test "empty final pages and invalid continuations are distinct" {
+    let end = page("last", [], r#"{"hasNextPage":false,"totalCount":12}"#)?
+    assert end.index("hasNextPage").as_bool() == .Some(false)
+    assert end.index("nextCursor").is_str("")
+    for next in ["", "last"] {
+        assert page("last", [], "{\"hasNextPage\":true,\"endCursor\":\"$next\"}").is_err()
+    }
+    assert page("last", [], "{}").is_err()
+}
+
+test "network errors do not trigger size retries" {
+    let attempts: u64 = 0
+    provide { core_app.requests.Current.Detached } {
+        let result = try fetch_bounded_page(100, { _ =>
+            attempts += 1
+            .Err(core_gfn.gfn.ServiceError.new("upstream_error", "HTTP 503"))
+        })
+        assert code(result) == "upstream_error"
+    }
+    assert attempts == 1
+}

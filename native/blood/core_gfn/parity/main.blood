@@ -28,6 +28,9 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         else if name == "lower" { out.push_str(core_gfn.text.to_lowercase(line)) }
         else if name == "dlss" { dlss(line, mut out) }
         else if name == "frame_rate" { frame_rate(line, mut out) }
+        else if name == "catalog_types" { catalog_types(line, mut out) }
+        else if name == "json" { json(line, mut out) }
+        else if name == "page" { page(line, mut out) }
         else {
             std.sys.Stdio.eprintln("unknown function: $name")
             return 2
@@ -96,5 +99,57 @@ priv fn frame_rate(line: str, mut out: std.bytes.Bytes) {
             core_gfn.frame_rate.frame_rate_choices(settings, params.index("runtimeCapabilities").to_value()).write_to(mut out)
         }
         .Err(_) => out.push_str("ERR")
+    }
+}
+
+priv fn result(outcome: Result<core_app.json.Value, core_gfn.gfn.ServiceError>, mut out: std.bytes.Bytes) {
+    match outcome {
+        .Ok(value) => value.write_to(mut out)
+        .Err(error) => out.push_str("${error.code}: ${error.message}")
+    }
+}
+
+/// `{"value": ..}` in; every catalog type's reading of that value out.
+priv fn catalog_types(line: str, mut out: std.bytes.Bytes) {
+    let document = core_app.json.parse_str(line) ?? core_app.json.null()
+    let value = document.index("value")
+    result(try core_gfn.catalog_types.parse_list<core_gfn.catalog_types.StoreDefinition>(value), mut out)
+    result(try core_gfn.catalog_types.parse_list<core_gfn.catalog_types.GenreDefinition>(value), mut out)
+    result(try core_gfn.catalog_types.parse_list<core_gfn.catalog_types.SubscriptionDefinition>(value), mut out)
+    for i in 0..(if value.is_array() { value.len() } else { 0 }) {
+        let item = value.index_at(i).to_value()
+        match try core_gfn.catalog_types.StoreDefinition.read(item) {
+            .Ok(store) => store.connection_definition().write_to(mut out)
+            .Err(_) => out.push_str("-")
+        }
+        match try core_gfn.catalog_types.patch_details(item) {
+            .Ok(details) => details.write_to(mut out)
+            .Err(_) => out.push_str("-")
+        }
+        if item.as_str() is .Some(text) { out.push_str(core_gfn.catalog_types.normalize_store(text)) }
+    }
+    for feature in core_gfn.catalog_types.GameFeature.from_variant_features(value) { out.push_str(feature.name()) }
+    match core_gfn.catalog_types.filter_expression(value) {
+        .Some(filters) => filters.write_to(mut out)
+        .None => out.push_str("-")
+    }
+}
+
+/// `{"params","cursor","games","info"}` in; the parsed request and the page result out.
+priv fn page(line: str, mut out: std.bytes.Bytes) {
+    let document = core_app.json.parse_str(line) ?? core_app.json.null()
+    match try core_gfn.store_catalog_page.PageRequest.parse(document.index("params").to_value()) {
+        .Ok(request) => out.push_str("${request.limit}|${request.cursor}|${request.search}|")
+        .Err(error) => out.push_str("${error.code}: ${error.message}")
+    }
+    let games = document.index("games").to_value().into_array() ?? []
+    result(try core_gfn.store_catalog_page.page_result(document.index("cursor").str_or(""), move games, document.index("info"), 5), mut out)
+}
+
+/// JSON text in; the text it is written back as, or the parse error, out.
+priv fn json(line: str, mut out: std.bytes.Bytes) {
+    match try core_app.json.parse_str(line) {
+        .Ok(value) => value.write_to(mut out)
+        .Err(error) => out.push_str(error.message())
     }
 }
