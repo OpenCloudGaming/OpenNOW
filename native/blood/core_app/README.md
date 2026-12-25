@@ -17,6 +17,33 @@ updater and helper programs. Each namespace `core_app.<name>` replaces `native/o
 - **`Permit`** gives its place back through `Requests.finish(permit)` instead of `Drop`.
 - A struct that holds a `Mutex` or `Shared` is linear without saying so. Do not add the `linear`
   keyword: a declared linear struct cannot be borrowed by a `fork`.
+- **Threads and the environment.** Threads cannot use the live environment of `std.sys.Host`. `rpc.Core`
+  keeps a copy, and every request runs under `std.sys.Env.Fixed`.
+- **Threads and layers with state.** A `std.sys.Thread` may not use a layer with state when one of its
+  operations can start a thread, which every HTTP request can. `blood check` accepts such code and
+  `blood build` refuses it with `worker_violation`. Pass a function instead, as `push.run(token_for, ..)` does.
+- **SIGPIPE.** Blood does not ignore it, so every program calls `std.sys.Process.ignore_sigpipe()` first.
+- **Order.** Where Rust goes by the order in which the file system lists saved sessions, Blood goes by
+  file name. It shows only in the order of the removed accounts, and in which of two damaged files an
+  error names.
+- **System errors** have Linux's wording on Windows. The number in `(os error N)` can differ too.
+- **Host names** that break IDNA's right-to-left or joiner rules fail at the lookup instead of being refused.
+
+## The program
+
+`bin/opennow_core.blood` is the entry point and `rpc/` the protocol: `program` starts and ends the process,
+`serve` runs each request on its own thread, `dispatch` maps methods to services, and `output` keeps the
+order of messages. A `settings.changed` event goes before its response, every other event after it.
+
+## Comparing with Rust
+
+- `parity/core.py` in `native/blood` compares whole core programs.
+- `parity/core/`: `cli_tests.sh` runs Rust's program tests on the Blood program. `vault_fuzz.py`,
+  `keyring_compare.py`, `settings_fuzz.py` and `json_fuzz.py` compare generated cases; build the Rust side
+  with `build_rust.sh` and the Blood side from `core_app.parity.core.main`. `closed_pipe.py` checks SIGPIPE.
+- `parity/network/` and `parity/update/` do the same for the network code and for updates.
+- GNOME's keyring daemon crashes now and then under these comparisons, with either build. `vault_fuzz.py`
+  says so and stops; run it again with fewer cases.
 
 ## Version and update key
 
