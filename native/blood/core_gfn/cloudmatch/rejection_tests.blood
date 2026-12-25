@@ -1,0 +1,51 @@
+namespace core_gfn.cloudmatch
+
+priv fn error_code_of(value: str) -> Option<u32> {
+    let holder = core_app.json.empty_object()
+    holder.set("v", json(value))
+    gfn_error_code(holder.index("v"))
+}
+
+/// What `validate_cloudmatch_response` refuses this body with.
+priv fn refusal(status: u16, payload: str, allow_not_paused: bool) -> core_gfn.gfn.ServiceError {
+    match move (try validate_cloudmatch_response("create", status, .Ok(json(payload)), allow_not_paused)) { .Ok(_) => error("accepted", ""), .Err(e) => e }
+}
+
+test "GFN error codes parse every upstream representation" {
+    for (value, code) in [
+        ("1257316382", 0x4AF1201Eu32), ("-1024716763", 0xC2EC1025), ("3270250533", 0xC2EC1025), ("\"4AF1201E\"", 0x4AF1201E)
+        ("\"0x4af1201e\"", 0x4AF1201E), ("\" 0XC0F52159 \"", 0xC0F52159), ("\"3237290329\"", 0xC0F52159), ("\"-1024716763\"", 0xC2EC1025)
+    ] { assert error_code_of(value) == .Some(code) }
+    for value in ["\"-3000000000\"", "0", "\"0x\"", "\"0x1FFFFFFFF\"", "4294967296", "\"not a code\"", "null"] { assert error_code_of(value) == .None }
+}
+
+test "CloudMatch errors show the unified code in hex" {
+    let storage = refusal(200, r#"{"requestStatus":{"statusCode":89,"statusDescription":"STORAGE","unifiedErrorCode":"C0F52159"},"session":{"errorCode":7}}"#, false)
+    assert storage.code == "session_error" && storage.message == "STORAGE (Error code: 0xC0F52159)"
+    assert refusal(200, r#"{"requestStatus":{"statusCode":3},"session":{"errorCode":-1024716763}}"#, false).message == "CloudMatch rejected the request (Error code: 0xC2EC1025)"
+    assert refusal(200, r#"{"requestStatus":{"statusCode":3,"statusDescription":"NO_CODE"}}"#, false).message == "NO_CODE"
+    let payload = json(r#"{"requestStatus":{"statusDescription":"SERVER","unifiedErrorCode":3237290244}}"#)
+    let gateway = cloudmatch_http_error("CloudMatch create", 502, .Some(payload))
+    assert gateway.code == "upstream_error" && gateway.message.ends_with("SERVER (Error code: 0xC0F52104)")
+}
+
+test "resume not-paused response continues polling for HTTP and API rejections" {
+    for status in [200u16, 400, 409, 500] {
+        for request_status in [r#"{"statusCode":34}"#, r#"{"statusCode":"34"}"#, r#"{"statusCode":0,"statusDescription":"SESSION_NOT_PAUSED"}"#] {
+            let payload = "{\"requestStatus\":$request_status}"
+            assert refusal(status, payload, true).code == "accepted"
+            assert refusal(status, payload, false).code != "accepted"
+        }
+    }
+}
+
+test "resume response preserves other failures and success" {
+    assert refusal(401, r#"{"requestStatus":{"statusCode":34}}"#, true).code == "http_unauthorized"
+    assert refusal(403, r#"{"requestStatus":{"statusCode":34}}"#, true).code == "authentication_required"
+    let expired = r#"{"requestStatus":{"statusCode":32,"statusDescription":"SESSION_EXPIRED"}}"#
+    assert refusal(200, expired, true).code == "session_error"
+    assert refusal(409, expired, true).code == "upstream_error"
+    match move (try validate_cloudmatch_response("Session claim failed", 502, .Err("expected value"), true)) { .Ok(_) => assert false, .Err(e) => assert e.code == "upstream_error" }
+    let accepted = validate_cloudmatch_response("Session claim failed", 200, .Ok(json(r#"{"requestStatus":{"statusCode":1}}"#)), true)?
+    assert at(accepted, "/requestStatus/statusCode") == "1"
+}

@@ -1,0 +1,204 @@
+namespace core_gfn.cloudmatch
+
+test "allocation uses CloudMatch bit depth enum for both transports" {
+    provide { std.sys.Host, base.crypto.Native } {
+        for mode in ["auto", "on", "off"] {
+            for (color, depth) in [("8bit_420", "0"), ("10bit_420", "1")] {
+                let requested = filled(r#"{"webrtcCompatibilityMode":"@","codec":"h265","colorQuality":"@","resolution":"1920x1200","fps":60}"#, [mode, color])
+                let settings = allocation_settings(requested, test_auth("YES"))
+                assert at(body_for("{}", settings), "$FEATURES/bitDepth") == depth
+                assert settings.index("colorQuality").is_str(color)
+            }
+        }
+    }
+}
+
+test "WebRTC HEVC allocation preserves requested output" {
+    provide { std.sys.Host, base.crypto.Native } {
+        for codec in ["h265", "HEVC"] {
+            for (color, depth) in [("8bit_420", "0"), ("10bit_420", "1")] {
+                let requested = filled(r#"{"webrtcCompatibilityMode":"auto","codec":"@","colorQuality":"@","resolution":"1920x1200","fps":60,"maxBitrateMbps":200,"enableHdr":false}"#, [codec, color])
+                let settings = allocation_settings(requested, test_auth("YES"))
+                assert at(settings, "/codec") == "\"h265\""
+                assert at(settings, "/colorQuality") == "\"$color\""
+                assert at(settings, "/resolution") == "\"1920x1200\""
+                assert at(settings, "/fps") == "60"
+                assert at(settings, "/maxBitrateMbps") == "200"
+                assert requested.index("codec").is_str(codec)
+                let body = body_for("{}", settings)
+                assert reported_webrtc_session(body)
+                assert at(body, "$MONITOR/heightInPixels") == "1200"
+                assert at(body, "$FEATURES/bitDepth") == depth
+                assert at(body, "$FEATURES/chromaFormat") == "0"
+                assert at(body, "$FEATURES/trueHdr") == "false"
+                assert at(body, "/sessionRequestData/sdrHdrMode") == "0"
+            }
+        }
+    }
+}
+
+test "WebRTC profile requires explicit opt in" {
+    let requested = json(r#"{"allianceWebrtcCompatibility":true,"transportMode":"webrtc","codec":"av1","colorQuality":"10bit_444","enableHdr":true,"nativeHdrSupported":true,"resolution":"3840x2160","fps":240,"microphoneMode":"open"}"#)
+    let auth = test_auth("NVIDIA")
+    let compatible = allocation_settings(requested, auth)
+    assert at(compatible, "/codec") == "\"h264\""
+    assert at(compatible, "/colorQuality") == "\"8bit_420\""
+    assert at(compatible, "/enableHdr") == "false"
+    assert at(compatible, "/microphoneMode") == "\"disabled\""
+    assert at(compatible, "/resolution") == "\"1920x1080\""
+    assert at(compatible, "/fps") == "60"
+    assert at(requested, "/codec") == "\"av1\""
+    for (asked, given) in [(0i64, "60"), (30, "30"), (60, "60"), (120, "60")] {
+        let settings = requested.clone()
+        settings.set("fps", core_app.json.i64(asked))
+        assert at(allocation_settings(settings, auth), "/fps") == given
+    }
+    for enabled in ["false", "\"true\"", "null"] {
+        let settings = requested.clone()
+        settings.set("allianceWebrtcCompatibility", json(enabled))
+        let resolved = allocation_settings(settings, auth)
+        assert at(resolved, "/codec") == "\"av1\""
+        assert at(resolved, "/allianceWebrtcCompatibility") == "false"
+    }
+}
+
+test "alliance WebRTC request changes allocation without changing native headers" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let settings = allocation_settings(json(r#"{"allianceWebrtcCompatibility":true,"codec":"h265","enableHdr":true,"nativeHdrSupported":true}"#), test_auth("NVIDIA"))
+        let body = body_for("{}", settings)
+        for (key, value) in [("streamerVersion", "1"), ("sdkVersion", "\"1.0\""), ("enhancedStreamMode", "1"), ("secureRTSPSupported", "false"), ("sdrHdrMode", "0"), ("remoteControllersBitmap", "1")] {
+            assert at(body, "/sessionRequestData/$key") == value
+        }
+        for (key, value) in [("trueHdr", "false"), ("bitDepth", "0"), ("chromaFormat", "0")] { assert at(body, "$FEATURES/$key") == value }
+        assert reported_webrtc_session(body)
+        assert !has(body, "/sessionRequestData/requestedAudioFormat")
+        assert !has(body, "/sessionRequestData/transport")
+        let headers = cloudmatch_headers("test", "device")?
+        assert header_value(headers, "nv-client-streamer") == "NVIDIA-CLASSIC"
+        assert header_value(headers, "nv-client-type") == "NATIVE"
+    }
+}
+
+priv fn header_value(headers: Vec<(str, str)>, name: str) -> str {
+    for header in headers { if header.0 == name { return header.1.clone() } }
+    ""
+}
+
+test "session requests keep the classic NVST client identity" {
+    let headers = cloudmatch_headers("token", "device-id")?
+    assert header_value(headers, "nv-client-type") == "NATIVE"
+    assert header_value(headers, "nv-client-streamer") == "NVIDIA-CLASSIC"
+}
+
+test "alliance WebRTC endpoints preserve authoritative address, port and path" {
+    for (connection, expected) in [
+        (r#"{"usage":14,"appLevelProtocol":4,"ip":"203.0.113.8","port":8443,"resourcePath":"wss://signaling.example:9443/nvst/custom/"}"#, "wss://signaling.example:9443/nvst/custom/")
+        (r#"{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","resourcePath":"/nvst/"}"#, "wss://seat.partner.example/nvst/")
+        (r#"{"usage":14,"resourcePath":"wss://seat.partner.example:9443/custom/"}"#, "wss://seat.partner.example:9443/custom/")
+        (r#"{"usage":14,"appLevelProtocol":4,"ip":"2001:db8::1","port":8443}"#, "wss://[2001:db8::1]:8443/nvst/")
+    ] { assert url_or_none(webrtc_signaling_endpoint(json(connection))) == expected }
+    for connection in [
+        r#"{"usage":2,"ip":"seat.example","port":322}"#
+        r#"{"usage":15,"ip":"seat.example","port":322}"#
+        r#"{"usage":14,"resourcePath":"rtsps://user:password@seat.example:322"}"#
+        r#"{"usage":14,"resourcePath":"wss://user:password@seat.example/nvst/"}"#
+        r#"{"usage":14,"ip":"seat.example","port":65536}"#
+        r#"{"usage":14,"ip":"0.0.0.0","port":443}"#
+    ] { assert webrtc_signaling_endpoint(json(connection)).is_none() }
+
+    let native = info(r#"{"sessionId":"A","status":3,"connectionInfo":[
+        {"usage":14,"appLevelProtocol":4,"ip":"webrtc.example","port":8443,"resourcePath":"/nvst/"},
+        {"usage":16,"ip":"native.example","port":322},
+        {"usage":15,"ip":"203.0.113.15","port":49015},
+        {"usage":17,"ip":"203.0.113.17","port":49017}]}"#)?
+    assert at(native, "/serverIp") == "\"native.example\""
+    assert at(native, "/signalingUrl") == "\"wss://native.example:322\""
+    assert at(native, "/mediaConnectionInfo/port") == "49017"
+    native.set("transportMode", core_app.json.string("webrtc"))
+    select_webrtc_endpoint(mut native)
+    assert at(native, "/serverIp") == "\"webrtc.example\""
+    assert at(native, "/signalingUrl") == "\"wss://webrtc.example:8443/nvst/\""
+    assert at(native, "/mediaConnectionInfo/port") == "49017"
+    let kept: Vec<core_app.json.Value> = []
+    for connection in items_of(native, "connectionInfo") { if at(connection, "/usage") != "17" { kept.push(connection.clone()) } }
+    native.set("connectionInfo", core_app.json.array(kept.clone()))
+    select_webrtc_endpoint(mut native)
+    assert at(native, "/mediaConnectionInfo/port") == "8443"
+    kept[0].set("appLevelProtocol", core_app.json.i64(6))
+    native.set("connectionInfo", core_app.json.array(move kept))
+    select_webrtc_endpoint(mut native)
+    assert at(native, "/mediaConnectionInfo") == "null"
+}
+
+test "owned WebRTC sessions accept legacy RTSP connection descriptors" {
+    for connection in [
+        r#"{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://seat.nvidiagrid.net:48322"}"#
+        r#"{"usage":14,"appLevelProtocol":1,"ip":"seat.nvidiagrid.net","port":48010}"#
+        r#"{"usage":16,"ip":"seat.nvidiagrid.net","port":322}"#
+    ] {
+        let session = info_for(filled(r#"{"sessionId":"owned","status":3,"connectionInfo":[@]}"#, [connection]))?
+        session.set("transportMode", core_app.json.string("webrtc"))
+        select_webrtc_endpoint(mut session)
+        assert at(session, "/signalingUrl") == "\"wss://seat.nvidiagrid.net/nvst/\""
+        assert has_webrtc_endpoint(session)
+        assert at(session, "/mediaConnectionInfo") == "null"
+        session.set("signalingUrl", core_app.json.string("wss://forged.invalid/nvst/"))
+        assert !has_webrtc_endpoint(session)
+    }
+}
+
+test "explicit WebRTC endpoint wins over legacy descriptors" {
+    let session = json(r#"{"transportMode":"webrtc","connectionInfo":[
+        {"usage":16,"ip":"legacy.nvidiagrid.net","port":48322},
+        {"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://legacy.nvidiagrid.net:322"},
+        {"usage":14,"appLevelProtocol":6,"resourcePath":"wss://browser.nvidiagrid.net:9443/custom/"}]}"#)
+    select_webrtc_endpoint(mut session)
+    assert at(session, "/signalingUrl") == "\"wss://browser.nvidiagrid.net:9443/custom/\""
+    assert has_webrtc_endpoint(session)
+    session.set("connectionInfo", json(r#"[
+        {"usage":16,"ip":"legacy.nvidiagrid.net","port":48322},
+        {"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://browser-alias.nvidiagrid.net:322"}]"#))
+    select_webrtc_endpoint(mut session)
+    assert at(session, "/signalingUrl") == "\"wss://browser-alias.nvidiagrid.net/nvst/\""
+}
+
+test "automatic and explicit modes never convert an existing session" {
+    provide { std.sys.Host, base.crypto.Native } {
+        for mode in ["auto", "on", "off"] {
+            for (webrtc, secure, streamer) in [(true, "false", "WebRTC"), (false, "true", "native")] {
+                let session = filled(r#"{"sessionRequestData":{"secureRTSPSupported":@,"metaData":[{"key":"GSStreamerType","value":"@"}]}}"#, [secure, streamer])
+                let settings = filled(r#"{"webrtcCompatibilityMode":"@","codec":"av1","enableHdr":true}"#, [mode])
+                let resumed = build_resume_body("123", session, settings, "device")
+                assert reported_webrtc_session(resumed) == webrtc
+                assert at(resumed, "/sessionRequestData/secureRTSPSupported") == secure
+            }
+        }
+    }
+}
+
+test "alliance WebRTC resume uses existing allocation, not current preference" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let native = resume(r#"{"sessionRequestData":{"secureRTSPSupported":true}}"#, r#"{"allianceWebrtcCompatibility":true,"transportMode":"webrtc"}"#)
+        assert at(native, "/sessionRequestData/secureRTSPSupported") == "true"
+        assert !reported_webrtc_session(native)
+        let resumed = resume(r#"{"sessionRequestData":{"secureRTSPSupported":false,"metaData":[{"key":"GSStreamerType","value":"WebRTC"}]}}"#, r#"{"allianceWebrtcCompatibility":false,"codec":"av1","enableHdr":true}"#)
+        assert reported_webrtc_session(resumed)
+        assert at(resumed, "/sessionRequestData/sdkVersion") == "\"1.0\""
+        assert at(resumed, "/sessionRequestData/enhancedStreamMode") == "1"
+        assert !has(resumed, "/sessionRequestData/clientRequestMonitorSettings")
+        assert !has(resumed, FEATURES)
+    }
+}
+
+test "alliance WebRTC profile preservation never overwrites server acceptance" {
+    let previous = json(r#"{"sessionId":"A","transportMode":"webrtc","negotiatedStreamProfile":{"codec":"H264","codecSource":"request","resolution":"1920x1080","fps":60,"enableHdr":false,"enableHdrSource":"request"}}"#)
+    let next = preserved(json(r#"{"sessionId":"A","transportMode":"nvst","negotiatedStreamProfile":{"codec":"AV1","codecSource":"server","resolution":"1280x720","fps":30,"enableHdr":true,"enableHdrSource":"server"}}"#), previous)
+    assert at(next, "/transportMode") == "\"webrtc\""
+    assert at(next, "$PROFILE/codec") == "\"AV1\""
+    assert at(next, "$PROFILE/resolution") == "\"1280x720\""
+    assert at(next, "$PROFILE/fps") == "30"
+    assert at(next, "$PROFILE/enableHdr") == "true"
+    next.set("sessionId", core_app.json.string("B"))
+    next.set("transportMode", core_app.json.string("nvst"))
+    assert at(preserved(move next, previous), "/transportMode") == "\"nvst\""
+}
