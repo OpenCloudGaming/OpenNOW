@@ -135,14 +135,15 @@ def read(connection, size):
     return data
 
 
-def serve(listener, replies, log):
-    """Every connection gets the replies from the start."""
+def serve(listener, scripts, log, scripted):
+    """Every connection gets the replies from the start, or its own ones when `scripted`."""
     while True:
         try:
             connection, _ = listener.accept()
         except OSError:
             return
         requests = []
+        replies = scripts[min(len(log), len(scripts) - 1)] if scripted else scripts
         log.append(requests)
         with connection:
             at = 0
@@ -153,8 +154,10 @@ def serve(listener, replies, log):
                     if at >= len(replies):
                         break
                     reply = replies[at]
-                    if isinstance(reply, list):
-                        kind = struct.unpack(">I", header[8:12])[0]
+                    kind = struct.unpack(">I", header[8:12])[0]
+                    if isinstance(reply, dict):
+                        reply = reply[kind]
+                    elif isinstance(reply, list):
                         reply = BYE if kind == CLOSE else reply[1 if kind == POLL and len(reply) > 1 else 0]
                     else:
                         at += 1
@@ -166,24 +169,24 @@ def serve(listener, replies, log):
                 requests.append(b"reset")
 
 
-def run(program, commands, replies):
+def run(program, commands, replies, scripted=False):
     with tempfile.TemporaryDirectory(prefix="mc") as directory:
         path = os.path.join(directory, "bridge")
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(path)
         listener.listen()
         log = []
-        thread = threading.Thread(target=serve, args=(listener, replies, log))
+        thread = threading.Thread(target=serve, args=(listener, replies, log, scripted))
         thread.start()
         script = "\n".join(commands).replace("SOCKET", path) + "\n"
-        done = subprocess.run(program, input=script.encode(), capture_output=True, timeout=60,
+        done = subprocess.run([path if part == "SOCKET" else part for part in program], input=script.encode(), capture_output=True, timeout=60,
                               env={**os.environ, "OPENNOW_MEDIACODEC_SOCKET": path})
         listener.shutdown(socket.SHUT_RDWR)
         thread.join()
         listener.close()
         # How often a waiting client polls depends on the clock.
         sent = [[r for i, r in enumerate(one) if i < 2 or r != one[i - 2] or r != one[i - 1]] for one in log]
-        repeats = any(isinstance(reply, list) for reply in replies)
+        repeats = scripted or any(isinstance(reply, list) for reply in replies)
         return done.returncode, done.stdout.decode(), done.stderr.decode(), [sorted(set(one)) for one in sent] if repeats else sent
 
 
@@ -219,4 +222,5 @@ def main():
     sys.exit(failed != 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

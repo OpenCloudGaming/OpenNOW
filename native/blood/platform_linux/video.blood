@@ -12,22 +12,22 @@ priv fn no_frames() -> Result<Vec<DecodedVideoFrame>, Error> { .Ok(Vec.new_linea
 
 /// Feeds one access unit, or with `.None` collects output that arrived without one. Blood cannot change
 /// a value inside an enum, so this takes the decoder and gives it back.
-fn VideoDecoder.decode(move d: VideoDecoder, frame: Option<EncodedVideoFrame>) -> (VideoDecoder, Result<Vec<DecodedVideoFrame>, Error>) needs { Host } {
+fn VideoDecoder.decode(move d: VideoDecoder, frame: Option<Shared<EncodedVideoFrame>>) -> (VideoDecoder, Result<Vec<DecodedVideoFrame>, Error>) needs { Host } {
     match move d {
         .MediaCodec(x) => {
-            let result = match frame { .Some(unit) => try x.decode(unit), .None => try x.poll() }
+            let result = match frame { .Some(unit) => unit.with({ f => try x.decode(f) }), .None => try x.poll() }
             (.MediaCodec(move x), move result)
         },
         .V4l2(x) => {
-            let result = match frame { .Some(unit) => try x.decode(unit), .None => try x.poll() }
+            let result = match frame { .Some(unit) => unit.with({ f => try x.decode(f) }), .None => try x.poll() }
             (.V4l2(move x), move result)
         },
         .Ffmpeg(x) => {
-            let result = match frame { .Some(unit) => try x.decode(unit), .None => no_frames() }
+            let result = match frame { .Some(unit) => unit.with({ f => try x.decode(f) }), .None => no_frames() }
             (.Ffmpeg(move x), move result)
         },
         .VaApi(x) => {
-            let result = match frame { .Some(unit) => try x.decode(unit), .None => no_frames() }
+            let result = match frame { .Some(unit) => unit.with({ f => try x.decode(f) }), .None => no_frames() }
             (.VaApi(move x), move result)
         },
     }
@@ -73,12 +73,14 @@ fn VideoDecoder.close(move d: VideoDecoder) needs { Host } fails { Error } {
     }
 }
 
-fn VideoDecoder.release(move d: VideoDecoder) needs { Host } {
-    match move d {
-        .MediaCodec(x) => x.release(),
-        .Ffmpeg(x) => x.release(),
-        .VaApi(x) => x.release(),
-        .V4l2(x) => x.release(),
+/// What of the decoder can still be closed after it trapped. VA-API surfaces stay, because pictures on their
+/// way to the screen may use them.
+fn VideoDecoder.handles(d: VideoDecoder) -> DecoderHandles {
+    match d {
+        .MediaCodec(x) => x.handles(),
+        .Ffmpeg(x) => x.handles(),
+        .VaApi(_) => .None,
+        .V4l2(x) => .File(x.fd),
     }
 }
 
@@ -137,10 +139,12 @@ priv fn open_first(config: SessionConfig, vulkan_device: Option<SharedVulkanDevi
     .Err(std.text.join(failures, "; "))
 }
 
-fn open_decoder(config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat, backend: DecoderBackend) -> VideoDecoder needs { Host } fails { Error } {
+/// Opens `backend` itself; `open_decoder` does it with a trap contained.
+fn open_video_backend(config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat, backend: DecoderBackend) -> VideoDecoder needs { Host } fails { Error } {
     if HARDWARE_ONLY && backend == .Ffmpeg {
         fail Error.unavailable(.Ffmpeg, "hardware-only build forbids software video decoding")
     }
+    if DecoderFault.for_backend(config.fault, backend) is .Some(_) { return .Ffmpeg(FfmpegDecoder.open(config.codec, format, .Software)?) }
     if config.embedded_presentation && vulkan_device is .None { validate_decoder_presentation(backend)? }
     match backend {
         .MediaCodec => .MediaCodec(MediaCodecDecoder.open(config.codec, format, config.mediacodec_socket)?),

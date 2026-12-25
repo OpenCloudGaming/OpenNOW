@@ -83,6 +83,10 @@ pub fn MediaCodecDecoder.release(move d: MediaCodecDecoder) needs { Host } {
     wire.release()
 }
 
+fn MediaCodecDecoder.handles(d: MediaCodecDecoder) -> DecoderHandles {
+    match d.wire.descriptor() { .Some(fd) => .File(fd), .None => .None }
+}
+
 priv fn MediaCodecDecoder.check_residence(d: MediaCodecDecoder) needs { Host } fails { Error } {
     let now = std.sys.Clock.now()
     for accepted in d.pending.values_view() {

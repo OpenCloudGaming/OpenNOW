@@ -64,6 +64,8 @@ pub struct SessionConfig {
     pub encoded_queue_depth: u64
     pub decoded_queue_depth: u64
     pub audio: Option<AudioConfig>
+    /// Only `parity/crash` sets it.
+    fault: Option<DecoderFault> = .None
 }
 
 pub fn SessionConfig.new(stream_format: StreamFormat) -> SessionConfig {
@@ -360,8 +362,8 @@ pub fn LinuxSession.decode_timings(s: LinuxSession) -> DecodeTimings needs { Hos
 
 priv fn LinuxSession.require_running(s: LinuxSession) fails { Error } {
     if s.state() != .Running { fail Error.NotRunning }
-    // A worker that ends normally leaves `Running` first. Blood cannot catch a decoder that traps, so
-    // without this a session whose worker died would keep taking frames it never shows.
+    // A worker that ends normally leaves `Running` first. `decoder_guard` contains a decoder that traps, but
+    // after a trap in the worker's own code the session would keep taking frames it never shows.
     if s.video_worker.is_finished() {
         s.video.emit(.Error { message: Error.WorkerPanic { worker: "video" }.message() })
         s.video.transition(.Failed)

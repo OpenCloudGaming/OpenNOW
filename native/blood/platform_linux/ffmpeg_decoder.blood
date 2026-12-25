@@ -296,6 +296,8 @@ pub fn FfmpegDecoder.release(move d: FfmpegDecoder) needs { Host } {
     if move shared_device is .Some(device) { device.release() }
 }
 
+fn FfmpegDecoder.handles(d: FfmpegDecoder) -> DecoderHandles { .Context { free: d.library.free_context, context: d.context } }
+
 /// Opens a decoder to learn whether it works, and describes it.
 pub fn FfmpegDecoder.probe(codec: VideoCodec, mode: FfmpegMode) -> str needs { Host } fails { ProbeError } {
     let d = match move (try open_probe(codec, mode)) { .Ok(d) => d, .Err(e) => fail ProbeError { message: e.message() } }

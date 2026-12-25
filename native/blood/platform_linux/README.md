@@ -11,6 +11,7 @@ keeps its Rust name, arguments and error cases.
 |---|---|
 | `error`, `format`, `queue`, `timing`, `owner`, `host` | Types and services every part shares |
 | `session`, `video_worker`, `video` | The session, its video thread, and which decoder it opens |
+| `decoder_guard` | Every call into a decoder, made so that a trap in one does not end the video thread |
 | `presentation` | The window presenter; `capability` reports what works here |
 | `audio*.blood` | Audio settings, the Opus decoder, the ALSA and PipeWire outputs, device listing and the audio thread |
 | `parity/` | Comparisons with the Rust code. `main.blood` is the package's one program and picks a part |
@@ -57,8 +58,12 @@ keeps its Rust name, arguments and error cases.
 - `BoundedQueue` and `FrameOwner` handles are shared with `share()` and given up with `release()`,
   where Rust cloned and dropped an `Arc`.
 - The decoders sit in one linear enum, `VideoDecoder`, because Blood has no trait objects.
-- Rust caught a decoder panic and moved to the next decoder. Blood cannot catch a trap: the worker dies,
-  the process and the other thread live on, and the next `submit_video` fails the session.
+- Rust caught a decoder panic and moved to the next decoder. Blood contains a trap only where C called into a
+  Blood library, so `decoder_guard` takes every decoder call through C and back, and the session goes on as in Rust.
+  In a Blood program, `blood test` included, a trap still ends the process. A decoder that trapped is not reused or
+  freed: its device, socket or `AVCodecContext` is closed, and the rest of its memory stays until the process ends.
+  VA-API keeps its display and surfaces too, because pictures on their way to the screen may use them. A trap while
+  opening any decoder moves on; Rust caught that only for VA-API.
 - `DmaBufFrame.retain_owner` and `VulkanVideoFrame.retain_owner` are the public `owner` field.
 - `LinuxGpuFrameProducer.share` and `release` replace Rust's `Clone` and `Drop`. `LinuxFrameProducer.record_frame`
   borrows a `Shared<Mutex<DecodedVideoFrame>>` instead of taking a cloned frame.
@@ -158,7 +163,8 @@ implement what Rust's trait only defaulted: `V4l2Decoder` has no `close`, and ne
 
 `parity/decoders/` runs both decoders and the probes from the same commands as the Rust crate.
 `compare_mediacodec.py` answers both from a scripted bridge, damaged replies included, and compares what they
-print and send. `compare_v4l2.sh` boots a virtual machine with the kernel's `vicodec` and `visl` test drivers
+print and send. `compare_smoke.py` does that for the `mediacodec_smoke` example, which is the part
+`mediacodec-smoke` here; `scripts/check-mediacodec-bridge.sh SOCKET blood` runs it on a device. `compare_v4l2.sh` boots a virtual machine with the kernel's `vicodec` and `visl` test drivers
 and compares every frame and error; its header says what it needs. It takes about ten minutes without KVM. No test driver decodes H.264, so that
 and a real bridge need a device. The program also runs there, for example
 `echo devices | /tmp/linux-parity decoders`.
@@ -205,3 +211,14 @@ python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
 `--decoder vaapi` (or `vulkan`, `cuda`, `v4l2`, `mediacodec`, `hardware`, `automatic`) does the same on a
 machine's own hardware. A decoder that is missing fails both sessions the same way and counts as equal, so
 check that the summary counts pictures. DMA-BUF pictures are compared by layout only.
+
+## Staged crashes
+
+`parity/crash/run.py` builds a library with a session whose first decoder traps on purpose while opening, decoding,
+polling, flushing, resetting or closing. A C program loads it, as Qt loads the streamer, and the script checks that
+the program lives, that the next decoder takes over, and which pictures and events come out. It needs `cc`,
+`ffmpeg` with libx264, and the FFmpeg libraries in `LD_LIBRARY_PATH`.
+
+```sh
+python3 platform_linux/parity/crash/run.py --rounds 100
+```

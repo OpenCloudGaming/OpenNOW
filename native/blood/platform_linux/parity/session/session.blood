@@ -96,14 +96,19 @@ priv fn settle(session: platform_linux.LinuxSession, mut pictures: Vec<platform_
     }
 }
 
+priv fn Input.submit(mut i: Input, session: platform_linux.LinuxSession) -> platform_linux.PushOutcome needs { platform_linux.Host } fails { platform_linux.Error } {
+    let keyframe = i.number(1) != 0
+    let timestamp = i.number(8)
+    let size = i.number(4)
+    session.submit_video(platform_linux.EncodedVideoFrame.new(i.take(size), timestamp, keyframe)?)?
+}
+
 priv fn command(mut input: Input, session: platform_linux.LinuxSession) -> str needs { platform_linux.Host } fails { platform_linux.Error } {
     match input.number(1) {
-        0 => {
-            let keyframe = input.number(1) != 0
-            let timestamp = input.number(8)
-            let size = input.number(4)
-            let frame = platform_linux.EncodedVideoFrame.new(input.take(size), timestamp, keyframe)?
-            name(session.submit_video(move frame)?)
+        0 => name(input.submit(session)?),
+        3 => {
+            for _ in 0..input.number(1) { let _ = input.submit(session)? }
+            "done"
         },
         1 => {
             session.set_paused(input.number(1) != 0)?
@@ -116,7 +121,7 @@ priv fn command(mut input: Input, session: platform_linux.LinuxSession) -> str n
     }
 }
 
-priv fn play(mut input: Input) needs { platform_linux.Host, std.sys.Stdio } {
+priv fn play(mut input: Input, fault: Option<platform_linux.DecoderFault>) needs { platform_linux.Host, std.sys.Stdio } {
     let codec = [platform_linux.VideoCodec.H264, .H265, .Av1][input.number(1)]
     let preference = PREFERENCES[input.number(1)]
     let format = match try input.format() {
@@ -128,6 +133,8 @@ priv fn play(mut input: Input) needs { platform_linux.Host, std.sys.Stdio } {
     config.decoder_preference = preference
     config.decoded_queue_depth = 16
     config.audio = .None
+    config.fault = fault
+    if fault is .Some(f) { if f.point is .Reset { config.encoded_queue_depth = 1 } }
     let session = match try platform_linux.LinuxSession.start(move config, .None, .None) {
         .Ok(session) => session,
         .Err(e) => { say("start ${e.message()}"); return },
@@ -150,6 +157,26 @@ priv fn play(mut input: Input) needs { platform_linux.Host, std.sys.Stdio } {
 pub fn run() -> u8 needs { platform_linux.Host, std.sys.Stdio } {
     let all = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
     let input = Input { bytes: all.into_vec() }
-    play(mut input)
+    play(mut input, .None)
     0
+}
+
+/// Plays `script` with a crash staged in `backend`, or none when there is no such backend, for
+/// `parity/crash`. A crash in `Decode` comes at `timestamp_us`.
+pub fn crash(script: [u8], backend: str, point: str, timestamp_us: u64) needs { platform_linux.Host, std.sys.Stdio } {
+    let at: platform_linux.DecoderPoint = match point {
+        "Open" => .Open,
+        "Decode" => .Decode { timestamp_us },
+        "Poll" => .Poll,
+        "Flush" => .Flush,
+        "Reset" => .Reset,
+        _ => .Close,
+    }
+    let backends: Vec<platform_linux.DecoderBackend> = [.Vulkan, .Cuda, .VaApi, .V4l2]
+    let fault: Option<platform_linux.DecoderFault> = match backends.find({ b => name(b) == backend }) {
+        .Some(chosen) => .Some(platform_linux.DecoderFault { backend: chosen, point: at }),
+        .None => .None,
+    }
+    let input = Input { bytes: script.to_vec() }
+    play(mut input, fault)
 }

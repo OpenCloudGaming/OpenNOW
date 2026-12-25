@@ -57,7 +57,7 @@ Package {
             "waitpid"
             "write"
         ]
-        linux: Link { c_sources: ["av/state.c"] }
+        linux: Link { c_sources: ["av/state.c", "decoder_guard.c"] }
     }
     batches: [
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["platform_linux/*_tests.blood"] }

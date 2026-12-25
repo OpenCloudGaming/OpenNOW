@@ -90,12 +90,12 @@ priv fn VideoWorker.run(mut w: VideoWorker) needs { Host } fails { Stop } {
         let polling = decoder_needs_poll(w.backend, w.config.codec)
         match w.link.commands.wait_pop(if polling { 5_000_000 } else { 100_000_000 }) {
             .Closed => return,
-            .TimedOut => { if polling { w.decode(.None)? } },
+            .TimedOut => { if polling { w.poll()? } },
             .Item(.Reconfigure { format, generation }) => {
                 if generation >= w.generation { w.reconfigure(format, generation)? }
             },
             .Item(.Decode { frame, generation, reset }) => {
-                if w.accepts(frame.keyframe, generation, reset)? { w.decode(.Some(frame))? }
+                if w.accepts(frame.keyframe, generation, reset)? { w.submit(move frame)? }
             },
         }
     }
@@ -132,9 +132,24 @@ priv fn VideoWorker.reconfigure(mut w: VideoWorker, format: StreamFormat, genera
     w.link.transition(.Running)
 }
 
+priv fn VideoWorker.poll(mut w: VideoWorker) needs { Host } fails { Stop } {
+    let none: Option<Shared<EncodedVideoFrame>> = .None
+    let polled = try w.decode(none)
+    if move none is .Some(unit) { unit.release() }
+    polled?
+}
+
+/// Shares the frame, so that it is there for the next decoder when this one traps.
+priv fn VideoWorker.submit(mut w: VideoWorker, move frame: EncodedVideoFrame) needs { Host } fails { Stop } {
+    w.link.timings.record_submission(frame.timestamp_us)
+    let shared: Option<Shared<EncodedVideoFrame>> = .Some(Shared.new(move frame))
+    let decoded = try w.decode(shared)
+    if move shared is .Some(unit) { unit.release() }
+    decoded?
+}
+
 /// Decodes one frame, or with `.None` collects late output, and publishes what comes back.
-priv fn VideoWorker.decode(mut w: VideoWorker, frame: Option<EncodedVideoFrame>) needs { Host } fails { Stop } {
-    if frame is .Some(unit) { w.link.timings.record_submission(unit.timestamp_us) }
+priv fn VideoWorker.decode(mut w: VideoWorker, frame: Option<Shared<EncodedVideoFrame>>) needs { Host } fails { Stop } {
     let started = std.sys.Clock.now()
     match w.call_decoder(frame) {
         .Ok(frames) => {
@@ -218,7 +233,7 @@ priv fn VideoWorker.recover_reference(mut w: VideoWorker, error: Error) needs { 
 }
 
 /// Moves to the next decoder in the configured order and gives it `frame` when that is a keyframe.
-priv fn VideoWorker.fall_back(mut w: VideoWorker, error: Error, frame: Option<EncodedVideoFrame>) needs { Host } fails { Stop } {
+priv fn VideoWorker.fall_back(mut w: VideoWorker, error: Error, frame: Option<Shared<EncodedVideoFrame>>) needs { Host } fails { Stop } {
     match try open_fallback_decoder(w.config, w.vulkan_device, w.format, w.backend) {
         .Ok(opened) => {
             let (backend, decoder) = move opened
@@ -233,8 +248,9 @@ priv fn VideoWorker.fall_back(mut w: VideoWorker, error: Error, frame: Option<En
     }
     w.link.timings.clear()
     if frame is .Some(unit) {
-        if unit.keyframe {
-            w.link.timings.record_submission(unit.timestamp_us)
+        let (keyframe, timestamp_us) = unit.with({ f => (f.keyframe, f.timestamp_us) })
+        if keyframe {
+            w.link.timings.record_submission(timestamp_us)
             let started = std.sys.Clock.now()
             match w.call_decoder(frame) {
                 .Ok(frames) => w.publish(move frames, started),
@@ -267,17 +283,19 @@ priv fn VideoWorker.set_decoder(mut w: VideoWorker, move next: Option<VideoDecod
     if std.mem.replace(mut w.decoder, move next) is .Some(previous) { previous.release() }
 }
 
-priv fn VideoWorker.call_decoder(mut w: VideoWorker, frame: Option<EncodedVideoFrame>) -> Result<Vec<DecodedVideoFrame>, Error> needs { Host } {
+priv fn VideoWorker.fault(w: VideoWorker) -> Option<DecoderPoint> { DecoderFault.for_backend(w.config.fault, w.backend) }
+
+priv fn VideoWorker.call_decoder(mut w: VideoWorker, frame: Option<Shared<EncodedVideoFrame>>) -> Result<Vec<DecodedVideoFrame>, Error> needs { Host } {
     let .Some(decoder) = std.mem.take(mut w.decoder) else { return .Err(Error.NotRunning) }
-    let (kept, result) = decoder.decode(frame)
-    w.set_decoder(.Some(move kept))
+    let (kept, result) = decoder.guarded_decode(frame, w.fault())
+    w.set_decoder(move kept)
     result
 }
 
 priv fn VideoWorker.reset_in_place(mut w: VideoWorker) -> bool needs { Host } {
     let .Some(decoder) = std.mem.take(mut w.decoder) else { return false }
-    let (kept, reset) = decoder.reset_in_place()
-    w.set_decoder(.Some(move kept))
+    let (kept, reset) = decoder.guarded_reset(w.fault())
+    w.set_decoder(move kept)
     reset
 }
 
@@ -291,8 +309,8 @@ priv fn VideoWorker.take_format_change(mut w: VideoWorker) -> Option<StreamForma
 /// Publishes what the decoder still holds before it goes away.
 priv fn VideoWorker.drain(mut w: VideoWorker, phase: str) needs { Host } {
     let .Some(decoder) = std.mem.take(mut w.decoder) else { return }
-    let (kept, result) = decoder.flush()
-    w.set_decoder(.Some(move kept))
+    let (kept, result) = decoder.guarded_flush(w.fault())
+    w.set_decoder(move kept)
     finish_decoder_drain(move result, w.link, phase)
 }
 
@@ -307,7 +325,7 @@ fn finish_decoder_drain(move result: Result<Vec<DecodedVideoFrame>, Error>, link
 /// Closes the decoder. A failure ends the session and is what `stop` fails with.
 priv fn VideoWorker.close_decoder(mut w: VideoWorker) needs { Host } fails { Stop } {
     let .Some(decoder) = std.mem.take(mut w.decoder) else { return }
-    if (try decoder.close()) is .Err(e) {
+    if (try decoder.guarded_close(w.fault())) is .Err(e) {
         let stop = w.fatal(Error.backend(.Session, e.message()))
         w.close_error = .Some(e)
         fail stop

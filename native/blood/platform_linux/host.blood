@@ -8,6 +8,7 @@ namespace platform_linux
 pub bundle Host = {
     std.sys.Clock.Live,
     std.sys.Threads.Live,
+    platform_linux.DecoderGuard,
     platform_linux.Memory,
     platform_linux.av.Calls,
     platform_linux.av.Memory,

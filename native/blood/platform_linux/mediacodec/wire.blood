@@ -54,6 +54,7 @@ priv fn deadline_expired() -> platform_linux.Error { .Io { subsystem: .MediaCode
 linear struct Wire { priv fd: Option<i32> }
 
 fn Wire.is_open(w: Wire) -> bool { w.fd is .Some(_) }
+fn Wire.descriptor(w: Wire) -> Option<i32> { w.fd }
 
 fn Wire.disconnect(mut w: Wire) needs { platform_linux.sys.C } {
     if std.mem.take(mut w.fd) is .Some(fd) { let _ = platform_linux.sys.C.close(fd) }
