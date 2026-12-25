@@ -163,6 +163,10 @@ pub linear struct NvstReceiverSetup {
     pub events: std.sync.Sink<NvstReceiveEvent>
 }
 
+pub fn NvstReceiverSetup.new(move config: NvstVideoConfig, move feedback: SharedNvstFeedback, move media: std.sync.Sink<EncodedMediaFrame>, move events: std.sync.Sink<NvstReceiveEvent>) -> NvstReceiverSetup {
+    NvstReceiverSetup { config: move config, feedback: move feedback, media: move media, events: move events }
+}
+
 pub fn NvstReceiverSetup.release(move s: NvstReceiverSetup) {
     let NvstReceiverSetup { feedback, media, events, .. } = move s
     (move feedback).release()
