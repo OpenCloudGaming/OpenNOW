@@ -1,0 +1,163 @@
+/// Sends encoded input in order. Pointer movement is dropped when it cannot go out at once; keys,
+/// buttons and text wait in a bounded queue, so a release is never lost behind its press.
+namespace transport
+
+const PENDING_INPUT_MESSAGES: u64 = 256
+const PENDING_INPUT_BYTES: u64 = 65_536
+
+@derive(Eq)
+pub enum NvstInputDeliveryError {
+    Encoding(NvstInputCodecError)
+    Exhausted
+    Closed
+}
+
+/// `text` marks a piece of the paste that [[NvstInputDelivery]] holds the reservation of.
+struct PendingInput { message: NvstEncodedInput, text: bool }
+
+@derive(Copy, Eq, Show)
+pub struct NvstInputDeliverySnapshot {
+    pub pending_messages: u64 = 0
+    pub pending_bytes: u64 = 0
+    pub pending_text_messages: u64 = 0
+    pub pending_text_bytes: u64 = 0
+    pub deferred_writes: u64 = 0
+    pub dropped_motion: u64 = 0
+}
+
+pub linear struct NvstInputDelivery {
+    held: NvstInputHeldState
+    pending: std.VecDeque<PendingInput>
+    /// The paste whose pieces are waiting. No other paste is accepted until it is released.
+    paste: Option<protocol.text_input.UnicodeText>
+    counts: NvstInputDeliverySnapshot
+}
+
+pub fn NvstInputDelivery.new() -> NvstInputDelivery {
+    NvstInputDelivery { held: NvstInputHeldState {}, pending: std.VecDeque.new(), paste: .None, counts: NvstInputDeliverySnapshot {} }
+}
+
+pub fn NvstInputDelivery.release(move d: NvstInputDelivery) {
+    let NvstInputDelivery { paste, .. } = move d
+    if move paste is .Some(text) { text.release() }
+}
+
+priv fn NvstInputDelivery.end_paste(mut d: NvstInputDelivery) {
+    if move d.paste.take() is .Some(text) { text.release() }
+}
+
+/// The releases for everything the server was told is held. Forgets the rest of the state too.
+pub fn NvstInputDelivery.take_neutral_input(mut d: NvstInputDelivery, timestamp_us: u64) -> Vec<NvstEncodedInput> {
+    d.end_paste()
+    d.pending.clear()
+    d.counts = NvstInputDeliverySnapshot {}
+    let held = std.mem.replace(mut d.held, NvstInputHeldState {})
+    held.neutralize(timestamp_us)
+}
+
+pub fn NvstInputDelivery.snapshot(d: NvstInputDelivery) -> NvstInputDeliverySnapshot { d.counts }
+pub fn NvstInputDelivery.is_empty(d: NvstInputDelivery) -> bool { d.pending.is_empty() }
+
+pub fn NvstInputDelivery.submit(mut d: NvstInputDelivery, mut codec: NvstInputCodec, bytes: [u8], timestamp_us: u64, send: |NvstEncodedInput| -> NvstInputWrite) fails { NvstInputDeliveryError } {
+    d.flush(send)?
+    let before = codec
+    let messages = try { codec.encode(bytes, timestamp_us)? } catch { error => {
+        codec = before
+        fail .Encoding(move error)
+    } }
+    if input_is_motion(bytes) {
+        if !d.pending.is_empty() {
+            d.counts.dropped_motion = d.counts.dropped_motion.saturating_add(messages.len())
+            return
+        }
+        for message in messages {
+            match send(message) {
+                .Sent => {}
+                .Deferred => {
+                    d.counts.deferred_writes = d.counts.deferred_writes.saturating_add(1)
+                    d.counts.dropped_motion = d.counts.dropped_motion.saturating_add(1)
+                }
+                .Closed => { fail .Closed }
+            }
+        }
+        return
+    }
+    let total: u64 = 0
+    for message in messages { total += message.bytes.len() }
+    if d.counts.pending_messages + messages.len() > PENDING_INPUT_MESSAGES || d.counts.pending_bytes + total > PENDING_INPUT_BYTES {
+        codec = before
+        fail .Exhausted
+    }
+    d.counts.pending_bytes += total
+    d.counts.pending_messages += messages.len()
+    for message in move messages { d.pending.push_back(PendingInput { message: move message, text: false }) }
+    d.flush(send)?
+}
+
+pub fn NvstInputDelivery.submit_text(mut d: NvstInputDelivery, move text: protocol.text_input.UnicodeText, timestamp_us: u64, send: |NvstEncodedInput| -> NvstInputWrite) fails { NvstInputDeliveryError } {
+    match move (try d.flush(send)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            text.release()
+            fail error
+        }
+    }
+    if text.is_cancelled() {
+        text.release()
+        return
+    }
+    if d.counts.pending_text_messages != 0 {
+        text.release()
+        fail .Exhausted
+    }
+    let messages = unicode_text_messages(text, timestamp_us)
+    let total: u64 = 0
+    for message in messages { total += message.bytes.len() }
+    if total > TEXT_BATCH_GUARD {
+        text.release()
+        fail .Exhausted
+    }
+    if move std.mem.replace(mut d.paste, .Some(move text)) is .Some(older) { older.release() }
+    d.counts.pending_text_messages = messages.len()
+    d.counts.pending_text_bytes = total
+    for message in move messages { d.pending.push_back(PendingInput { message: move message, text: true }) }
+    d.flush(send)?
+}
+
+priv fn NvstInputDelivery.paste_is_cancelled(d: NvstInputDelivery) -> bool {
+    if d.paste is .Some(text) { text.is_cancelled() } else { false }
+}
+
+/// Sends what is waiting until the transport takes no more. A cancelled paste is dropped once its
+/// turn comes; the pieces already sent are not repeated.
+pub fn NvstInputDelivery.flush(mut d: NvstInputDelivery, send: |NvstEncodedInput| -> NvstInputWrite) fails { NvstInputDeliveryError } {
+    loop {
+        let .Some(front) = d.pending.front() else { return }
+        let text = front.text
+        if text && d.paste_is_cancelled() {
+            for _ in 0..d.counts.pending_text_messages { let _ = d.pending.pop_front() }
+            d.counts.pending_text_messages = 0
+            d.counts.pending_text_bytes = 0
+            d.end_paste()
+            continue
+        }
+        match send(front.message) {
+            .Sent => {}
+            .Deferred => {
+                d.counts.deferred_writes = d.counts.deferred_writes.saturating_add(1)
+                return
+            }
+            .Closed => { fail .Closed }
+        }
+        let .Some(sent) = d.pending.pop_front() else { return }
+        d.held.record_sent(sent.message.bytes)
+        if text {
+            d.counts.pending_text_bytes -= sent.message.bytes.len()
+            d.counts.pending_text_messages -= 1
+            if d.counts.pending_text_messages == 0 { d.end_paste() }
+        } else {
+            d.counts.pending_bytes -= sent.message.bytes.len()
+            d.counts.pending_messages -= 1
+        }
+    }
+}

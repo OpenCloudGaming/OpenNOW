@@ -1,0 +1,163 @@
+/// Reorders audio packets and plays them out after a delay that grows when packets arrive late.
+namespace transport
+
+const INITIAL_TARGET_MS: u64 = 45
+const MAX_TARGET_MS: u64 = 200
+const UNDERFLOW_INCREASE_MS: u64 = 20
+const MAX_AUDIO_PACKETS: u64 = 80
+const MAX_AUDIO_PAYLOAD_BYTES: u64 = 9 * 1275 + 33
+
+pub struct AudioPacket {
+    pub ssrc: u32
+    pub payload_type: u8
+    pub sequence_number: u16
+    pub timestamp: u32
+    pub payload: Vec<u8>
+    pub received_at_us: u64
+}
+
+@derive(Copy, Eq)
+pub struct AudioJitterStats {
+    pub reordered: u64 = 0
+    pub stale: u64 = 0
+    pub overflow: u64 = 0
+    pub invalid: u64 = 0
+    pub source_resets: u64 = 0
+    pub underflows: u64 = 0
+    pub playout_resyncs: u64 = 0
+}
+
+/// As Rust's `Debug` prints it, because the once-a-second log line carries it.
+impl Show for AudioJitterStats {
+    fn show(s: AudioJitterStats, mut out: str) {
+        out.push("AudioJitterStats { reordered: ${s.reordered}, stale: ${s.stale}, overflow: ${s.overflow}, invalid: ${s.invalid}, source_resets: ${s.source_resets}, underflows: ${s.underflows}, playout_resyncs: ${s.playout_resyncs} }")
+    }
+}
+
+/// Media time `timestamp` of `ssrc` arrived at `at`; playout runs the target delay behind it.
+@derive(Copy, Eq)
+struct AudioAnchor { ssrc: u32, timestamp: u32, at: u64 }
+
+@derive(Copy)
+struct PlayedPacket { timestamp: u32, sequence: u16 }
+
+pub struct AudioJitterBuffer {
+    clock_rate_hz: u32
+    anchor: Option<AudioAnchor> = .None
+    /// Ascending by timestamp, then sequence number.
+    packets: Vec<AudioPacket>
+    last_played: Option<PlayedPacket> = .None
+    target_ms: u64 = INITIAL_TARGET_MS
+    late_burst: bool = false
+    pub stats: AudioJitterStats = AudioJitterStats {}
+}
+
+pub fn AudioJitterBuffer.new(clock_rate_hz: u32) -> AudioJitterBuffer requires clock_rate_hz > 0 {
+    AudioJitterBuffer { clock_rate_hz, packets: Vec.with_capacity(MAX_AUDIO_PACKETS + 1) }
+}
+
+pub fn AudioJitterBuffer.target_ms(b: AudioJitterBuffer) -> u64 { b.target_ms }
+pub fn AudioJitterBuffer.len(b: AudioJitterBuffer) -> u64 { b.packets.len() }
+
+/// Whether `a` is before `b` on a clock that wraps.
+priv fn timestamp_before(a: u32, b: u32) -> bool { a.wrapping_sub(b) >= 0x8000_0000 }
+
+priv fn deadline(b: AudioJitterBuffer, anchor: AudioAnchor, timestamp: u32) -> u64 {
+    let base = anchor.at + b.target_ms * NS_PER_MS
+    let before = timestamp_before(timestamp, anchor.timestamp)
+    let distance = if before { anchor.timestamp.wrapping_sub(timestamp) } else { timestamp.wrapping_sub(anchor.timestamp) }
+    let duration = distance.to_u64() * 1_000_000 / b.clock_rate_hz.to_u64() * 1_000
+    if !before { return base + duration }
+    if duration > base { base } else { base - duration }
+}
+
+priv fn already_seen(b: AudioJitterBuffer, timestamp: u32, sequence: u16) -> bool {
+    if b.last_played is .Some(played) {
+        let step = sequence.wrapping_sub(played.sequence)
+        if timestamp_before(timestamp, played.timestamp) || step >= 0x8000 || step == 0 { return true }
+    }
+    for queued in b.packets { if queued.sequence_number == sequence { return true } }
+    false
+}
+
+pub fn AudioJitterBuffer.push(mut b: AudioJitterBuffer, move packet: AudioPacket, now: u64) {
+    if packet.payload.is_empty() || packet.payload.len() > MAX_AUDIO_PAYLOAD_BYTES {
+        b.stats.invalid += 1
+        return
+    }
+    let ssrc = packet.ssrc
+    let timestamp = packet.timestamp
+    let sequence = packet.sequence_number
+    let arrival = AudioAnchor { ssrc, timestamp, at: now }
+    let anchor = b.anchor ?? arrival
+    if b.anchor is .None || anchor.ssrc != ssrc {
+        if b.anchor is .Some(_) { b.stats.source_resets += 1 }
+        b.packets.clear()
+        b.last_played = .None
+        anchor = arrival
+        b.target_ms = INITIAL_TARGET_MS
+        b.late_burst = false
+    }
+    b.anchor = .Some(anchor)
+    if already_seen(b, timestamp, sequence) {
+        b.stats.stale += 1
+        return
+    }
+
+    let late = b.last_played is .Some(_) && now > deadline(b, anchor, timestamp)
+    let count = b.packets.len()
+    let has_newer_queued = count > 0 && timestamp_before(timestamp, b.packets[count - 1].timestamp)
+    if late && !b.late_burst {
+        b.stats.underflows += 1
+        b.target_ms = std.num.min(b.target_ms + UNDERFLOW_INCREASE_MS, MAX_TARGET_MS)
+    } else if late && !has_newer_queued {
+        // Lateness that lasts means the anchor no longer tracks arrivals, from a slow sender clock or
+        // a delivery pause. Anchoring on this packet rebuilds the bounded reserve.
+        anchor = arrival
+        b.stats.playout_resyncs += 1
+        late = false
+    }
+    b.late_burst = late
+    if webrtc.since(deadline(b, anchor, timestamp), now) > (b.target_ms + MAX_TARGET_MS) * NS_PER_MS {
+        b.stats.overflow += b.packets.len()
+        b.packets.clear()
+        anchor = arrival
+    }
+    b.anchor = .Some(anchor)
+
+    let at: u64 = 0
+    while at < b.packets.len() {
+        let queued_at = b.packets[at].timestamp
+        if timestamp_before(timestamp, queued_at) { break }
+        if timestamp == queued_at && sequence.wrapping_sub(b.packets[at].sequence_number) >= 0x8000 { break }
+        at += 1
+    }
+    if at < b.packets.len() { b.stats.reordered += 1 }
+    try { b.packets.insert(at, move packet)? } catch { std.NotFound {} => { assert at <= b.packets.len() } }
+    b.drop_excess(anchor, now)
+}
+
+/// Keeps the queue within its packet count and the longest delay.
+priv fn AudioJitterBuffer.drop_excess(mut b: AudioJitterBuffer, anchor: AudioAnchor, now: u64) {
+    let last = b.packets[b.packets.len() - 1].timestamp
+    let excess: u64 = 0
+    while b.packets.len() - excess > MAX_AUDIO_PACKETS
+        || last.wrapping_sub(b.packets[excess].timestamp).to_u64() * 1_000 > b.clock_rate_hz.to_u64() * MAX_TARGET_MS {
+        excess += 1
+    }
+    if excess == 0 { return }
+    b.stats.overflow += excess
+    for _ in 0..excess { let _ = b.packets.try_remove(0) }
+    if now < deadline(b, anchor, b.packets[0].timestamp) {
+        let next = if b.packets.len() > 1 { b.packets[1].timestamp } else { b.packets[0].timestamp }
+        b.anchor = .Some(AudioAnchor { ssrc: anchor.ssrc, timestamp: next, at: now - b.target_ms * NS_PER_MS })
+        b.stats.playout_resyncs += 1
+    }
+}
+
+pub fn AudioJitterBuffer.pop(mut b: AudioJitterBuffer, now: u64) -> Option<AudioPacket> {
+    let .Some(anchor) = b.anchor else { return .None }
+    if b.packets.is_empty() || now < deadline(b, anchor, b.packets[0].timestamp) { return .None }
+    b.last_played = .Some(PlayedPacket { timestamp: b.packets[0].timestamp, sequence: b.packets[0].sequence_number })
+    b.packets.try_remove(0)
+}
