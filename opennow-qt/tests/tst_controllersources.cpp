@@ -43,9 +43,9 @@ public:
 
     // SDL reports the new state only after ControllerInput polled it. A change that is undone
     // before that poll is never seen, so wait for this instead of a fixed time.
-    bool reported(bool pressed) const
+    bool reported(bool pressed, SDL_GamepadButton button = SDL_GAMEPAD_BUTTON_SOUTH) const
     {
-        return SDL_GetJoystickButton(SDL_GetJoystickFromID(id), SDL_GAMEPAD_BUTTON_SOUTH) == pressed;
+        return SDL_GetJoystickButton(SDL_GetJoystickFromID(id), button) == pressed;
     }
 
     bool reportedAxis(Sint16 value) const
@@ -272,6 +272,7 @@ private slots:
         QTRY_COMPARE(input.availableControllers().size(), 2);
         QVERIFY(physical.button(true));
         QVERIFY(reconnected.button(true));
+        QTRY_VERIFY(physical.reported(true) && reconnected.reported(true));
         QTest::qWait(150);
         QCOMPARE(input.controllerCount(), 2);
         QVERIFY(!snapshots.isEmpty());
