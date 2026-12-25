@@ -2,6 +2,6 @@
 Package {
     name: "platform_linux"
     deps: [
-        Dep { name: "protocol" }
+        Dep { name: "protocol", allow_ffi: true }
     ]
 }

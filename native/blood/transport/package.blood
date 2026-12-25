@@ -2,9 +2,9 @@
 Package {
     name: "transport"
     deps: [
-        Dep { name: "base" }
-        Dep { name: "hid" }
-        Dep { name: "protocol" }
-        Dep { name: "webrtc" }
+        Dep { name: "base", allow_ffi: true }
+        Dep { name: "hid", allow_ffi: true }
+        Dep { name: "protocol", allow_ffi: true }
+        Dep { name: "webrtc", allow_ffi: true }
     ]
 }

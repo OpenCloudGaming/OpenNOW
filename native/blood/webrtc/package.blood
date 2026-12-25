@@ -2,6 +2,6 @@
 Package {
     name: "webrtc"
     deps: [
-        Dep { name: "base" }
+        Dep { name: "base", allow_ffi: true }
     ]
 }

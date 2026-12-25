@@ -2,9 +2,9 @@
 Package {
     name: "platform"
     deps: [
-        Dep { name: "platform_linux" }
-        Dep { name: "platform_macos" }
-        Dep { name: "platform_windows" }
-        Dep { name: "protocol" }
+        Dep { name: "platform_linux", allow_ffi: true }
+        Dep { name: "platform_macos", allow_ffi: true }
+        Dep { name: "platform_windows", allow_ffi: true }
+        Dep { name: "protocol", allow_ffi: true }
     ]
 }

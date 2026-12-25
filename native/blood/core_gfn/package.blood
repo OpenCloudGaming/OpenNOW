@@ -3,8 +3,8 @@ Package {
     name: "core_gfn"
     entry: "core_gfn.parity.main"
     deps: [
-        Dep { name: "base" }
-        Dep { name: "core_app" }
-        Dep { name: "core_services" }
+        Dep { name: "base", allow_ffi: true }
+        Dep { name: "core_app", allow_ffi: true }
+        Dep { name: "core_services", allow_ffi: true }
     ]
 }
