@@ -179,6 +179,19 @@ jobs:
           blood check platform
           blood test platform --show-output
 
+      - name: Play a clip in the streamer's own window
+        if: ${{ !cancelled() }}
+        env:
+          SDL_AUDIODRIVER: dummy
+        working-directory: native/blood
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          blood build platform.parity.main --target ${{ matrix.target }} -o "$env:RUNNER_TEMP/window-check.exe"
+          & "$env:RUNNER_TEMP/window-check.exe" window
+          $env:OPENNOW_NATIVE_EXTERNAL_RENDERER = "1"
+          & "$env:RUNNER_TEMP/window-check.exe" window
+
       - name: Build the proof DLL
         if: ${{ !cancelled() }}
         working-directory: native/blood/platform_windows/proof
