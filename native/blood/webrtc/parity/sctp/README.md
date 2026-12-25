@@ -27,9 +27,9 @@ Changing these would change what goes over the wire.
 - `fragments`: only the last fragment of a message can be given up. The others are sent until they arrive.
 - `empty`: an empty message on an ordered channel takes a sequence number but is not sent, so nothing after it is delivered. RFC 8831 asks for one zero byte.
 - `closed`: `shutdown` does not wait for data that is not sent or not acknowledged.
-- `restarted`: the first INIT of a peer that restarted is ignored, and its repetition closes the association.
+- `restarted`: an INIT that reaches an established association closes it. A copy of the peer's own INIT that the network delays or repeats is enough; `mixed` counts those connections apart. The first INIT of a peer that restarted is ignored, and its repetition closes the association.
 - After a shutdown both sides repeat themselves for ever.
 
 ## Left out
 
-SNAP, sending I-DATA (`sctp-proto` rejects packets that contain it), and limits on retransmissions of INIT, COOKIE-ECHO, DATA and RE-CONFIG, which str0m does not set.
+SNAP, sending I-DATA (`sctp-proto` rejects packets that contain it), and limits on how often INIT, COOKIE-ECHO, DATA and RE-CONFIG are retransmitted, which str0m does not set.

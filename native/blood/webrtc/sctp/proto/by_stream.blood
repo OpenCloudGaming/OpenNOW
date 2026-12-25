@@ -38,7 +38,7 @@ pub fn ByStream.remove<T>(mut m: ByStream<T>, id: u16) -> Option<T> {
     let last = m.ids.len() - 1
     if i != last { m.slot[m.ids[last].to_u64()] = (i + 1).to_u32() }
     let _ = m.ids.swap_remove(i) ?? 0
-    try { .Some(m.items.swap_remove(i)?) } catch { _ => .None }
+    (try m.items.swap_remove(i)).ok()
 }
 
 pub fn ByStream.clear<T>(mut m: ByStream<T>) {

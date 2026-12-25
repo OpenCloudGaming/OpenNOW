@@ -40,7 +40,7 @@ priv enum AckState { Idle, Immediate, Delay }
 pub struct Secrets { pub tag: u32, pub initial_tsn: u32, pub cookie: Vec<u8> }
 
 /// Draws them from OpenSSL. The tag and the TSN are never zero.
-pub fn Secrets.random() -> Secrets needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
+pub fn Secrets.random() -> Secrets needs { webrtc.Native } {
     let raw: [u8; 40] = [0; 40]
     base.crypto.random(mut raw)
     let bytes: [u8] = raw
@@ -262,7 +262,7 @@ pub fn Association.handle_timeout(mut a: Association, now: u64) {
 /// Handles a datagram whose checksum is good. A malformed one is ignored; one that breaks the
 /// protocol closes the association.
 pub fn Association.handle_packet(mut a: Association, h: CommonHeader, raw: [u8], now: u64) {
-    let chunks = parse_chunks(raw) catch { _ => return }
+    let .Some(chunks) = (try parse_chunks(raw)).ok() else { return }
     if (try check_packet(h, chunks)).is_err() { return }
     a.delayed_ack_triggered = false
     a.immediate_ack_triggered = false
@@ -500,6 +500,7 @@ priv fn advance_and_acknowledge(mut a: Association, sack_immediately: bool) fail
     }
 }
 
+@derive(Copy)
 priv struct StreamAcked { id: u16, bytes: u64 }
 
 /// What a SACK newly acknowledged, by stream, and the highest TSN among it.

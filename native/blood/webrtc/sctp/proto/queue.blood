@@ -5,18 +5,16 @@ namespace webrtc.sctp.proto
 pub struct PendingQueue {
     priv unordered: std.VecDeque<DataChunk>
     priv ordered: std.VecDeque<DataChunk>
-    priv n_bytes: u64
     /// Set while a split message is partly taken.
     priv selected: bool
     priv unordered_is_selected: bool
 }
 
 pub fn PendingQueue.new() -> PendingQueue {
-    PendingQueue { unordered: std.VecDeque.new(), ordered: std.VecDeque.new(), n_bytes: 0, selected: false, unordered_is_selected: false }
+    PendingQueue { unordered: std.VecDeque.new(), ordered: std.VecDeque.new(), selected: false, unordered_is_selected: false }
 }
 
 pub fn PendingQueue.push(mut q: PendingQueue, move c: DataChunk) {
-    q.n_bytes += c.user_data.len()
     if c.unordered { q.unordered.push_back(move c) } else { q.ordered.push_back(move c) }
 }
 
@@ -34,14 +32,11 @@ pub fn PendingQueue.pop(mut q: PendingQueue) -> Option<DataChunk> {
     let unordered = takes_unordered(q)
     let popped = if unordered { q.unordered.pop_front() } else { q.ordered.pop_front() }
     if popped is .Some(c) {
-        q.n_bytes -= c.user_data.len()
         q.selected = !c.ending_fragment
         q.unordered_is_selected = unordered
     }
     popped
 }
-
-pub fn PendingQueue.n_bytes(q: PendingQueue) -> u64 { q.n_bytes }
 
 pub fn PendingQueue.len(q: PendingQueue) -> u64 { q.unordered.len() + q.ordered.len() }
 

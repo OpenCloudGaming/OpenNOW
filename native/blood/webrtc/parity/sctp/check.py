@@ -10,6 +10,7 @@
 """
 import argparse
 import random
+import signal
 import sys
 
 import build
@@ -158,6 +159,30 @@ def sent_bad_gap_block(link, side):
     return any(line.startswith("tx ") and has_bad_gap_block(line[3:]) for s, _, answer in link.log if s == side for line in answer)
 
 
+def lost_to_late_init(link):
+    """Whether an INIT that came after the handshake closed an association."""
+    for side in (0, 1):
+        last = ""
+        for s, command, answer in link.log:
+            if s != side:
+                continue
+            if command.startswith("input"):
+                last = command.split(" ")[2]
+            if "lost" in answer:
+                return last[24:26] == "01"
+    return False
+
+
+def play(scenario, pair):
+    """The link after the scenario, or none when the endpoints never come to rest."""
+    try:
+        return scenario.play(pair)
+    except RuntimeError as e:
+        if "rest" not in str(e):
+            raise
+        return None
+
+
 def brief(line):
     return line if len(line) < 200 else f"{line[:120]}... ({len(line)})"
 
@@ -203,7 +228,12 @@ def differs(a, b):
     return "\n".join(lines[:4])
 
 
+def stuck(*_):
+    raise RuntimeError("endpoint stuck")
+
+
 def hostile(rust, blood, seeds):
+    signal.signal(signal.SIGALRM, stuck)
     packets_seen = lost = bad = died = 0
     for seed in seeds:
         logs = []
@@ -212,16 +242,18 @@ def hostile(rust, blood, seeds):
             scenario = Scenario(seed, False)
             scenario.net["forged"] = 0.1
             scenario.final = 100_000
+            signal.alarm(60)
             try:
                 link = scenario.play(pair)
                 logs.append(link.log)
             except RuntimeError as e:
                 logs.append(str(e))
+            signal.alarm(0)
             for side in pair:
                 side.process.kill()
                 side.process.wait()
         if isinstance(logs[0], str) or isinstance(logs[1], str):
-            if isinstance(logs[1], str) or "died" not in logs[0]:
+            if isinstance(logs[1], str) or "endpoint" not in logs[0]:
                 print(f"seed {seed}: rust {logs[0] if isinstance(logs[0], str) else 'ran'}; blood {logs[1] if isinstance(logs[1], str) else 'ran'}")
                 bad += logs[0] != logs[1]
             else:
@@ -233,22 +265,29 @@ def hostile(rust, blood, seeds):
             bad += 1
         packets_seen += sum(link.sent)
         lost += any(line == "lost" for side in (0, 1) for _, line in link.events[side])
-    print(f"hostile: {len(seeds)} connections, {packets_seen} packets, {lost} closed, {died} crashed only Rust, {bad} differences")
+    print(f"hostile: {len(seeds)} connections, {packets_seen} packets, {lost} closed, {died} where only Rust crashed or got stuck, {bad} differences")
     return bad
 
 
 def mixed(name, client, server, seeds, wrap, rust_side):
     pair = [Endpoint(client), Endpoint(server)]
-    packets_seen = messages = bad = excused = 0
+    packets_seen = messages = bad = bad_gaps = late_inits = 0
     for seed in seeds:
         scenario = Scenario(seed, wrap)
-        link = scenario.play(pair)
+        link = play(scenario, pair)
+        if link is None:
+            print(f"{name} seed {seed}: never comes to rest")
+            bad += 1
+            continue
         if sent_bad_gap_block(link, 1 - rust_side):
             print(f"{name} seed {seed}: Blood sent a bad gap block")
             bad += 1
         found = problems(scenario, link)
         if found and wrap and sent_bad_gap_block(link, rust_side):
-            excused += 1
+            bad_gaps += 1
+            found = []
+        elif found and lost_to_late_init(link):
+            late_inits += 1
             found = []
         for text in found:
             print(f"{name} seed {seed}: {text}")
@@ -256,7 +295,7 @@ def mixed(name, client, server, seeds, wrap, rust_side):
         n, m = totals(link)
         packets_seen, messages = packets_seen + n, messages + m
     print(f"{name}{' across 2^32' if wrap else ''}: {len(seeds)} connections, {packets_seen} packets, {messages} messages, {bad} faults"
-          + (f", {excused} connections lost to Rust's bad gap blocks" if wrap else ""))
+          f", {late_inits} lost to a late INIT" + (f", {bad_gaps} lost to Rust's bad gap blocks" if wrap else ""))
     return bad
 
 

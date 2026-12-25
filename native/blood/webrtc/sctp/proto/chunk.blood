@@ -205,6 +205,7 @@ pub enum Chunk {
     IForwardTsn(IForwardTsnChunk)
 }
 
+@derive(Copy)
 priv struct Header { typ: u8, flags: u8, end: u64 }
 
 /// Checks the header and that any padding at the end of the packet is zero.

@@ -25,7 +25,12 @@ pub(crate) fn now() -> Instant {
 }
 
 pub(crate) fn tag() -> u32 {
-    SECRETS.with(|s| s.borrow().0)
+    // The endpoint draws until it finds a tag that is free, for associations that str0m drops too.
+    SECRETS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.0 = s.0.wrapping_add(1);
+        s.0.wrapping_sub(1)
+    })
 }
 
 pub(crate) fn tsn() -> u32 {

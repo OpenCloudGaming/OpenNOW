@@ -1,5 +1,6 @@
 namespace webrtc.sctp.proto
 
+@derive(Copy)
 priv enum Piece { Whole, Begin, Middle, End }
 
 priv fn chunk(tsn: u32, bytes: u64) -> DataChunk { DataChunk { tsn, user_data: Vec.filled(bytes, 0) } }
@@ -102,6 +103,14 @@ test "the last tsn received" {
     assert receive(mut q, 19, 0) && q.last() == .Some(21)
 }
 
+/// The payload bytes that wait in the queue.
+priv fn waiting(q: PendingQueue) -> u64 {
+    let n: u64 = 0
+    for i in 0..q.ordered.len() { if q.ordered.get(i) is .Some(c) { n += c.user_data.len() } }
+    for i in 0..q.unordered.len() { if q.unordered.get(i) is .Some(c) { n += c.user_data.len() } }
+    n
+}
+
 /// Takes chunks until the queue is empty and says which they were.
 priv fn drain(mut q: PendingQueue) -> Vec<u32> {
     let order: Vec<u32> = []
@@ -114,23 +123,23 @@ test "the pending queue counts bytes and keeps the order" {
     assert q.pop().is_none() && q.next_len().is_none()
     for i in 0u32..3 {
         q.push(piece(i, false, .Whole))
-        assert q.n_bytes() == 10 * (i.to_u64() + 1)
+        assert waiting(q) == 10 * (i.to_u64() + 1)
     }
     assert q.next_len() == .Some(10)
     assert drain(mut q) == [0, 1, 2]
-    assert q.n_bytes() == 0 && q.is_empty()
+    assert waiting(q) == 0 && q.is_empty()
     q.push(piece(3, false, .Whole))
     q.push(piece(4, false, .Whole))
-    assert q.n_bytes() == 20
+    assert waiting(q) == 20
     assert drain(mut q) == [3, 4]
 }
 
 test "unordered messages go first" {
     let q = PendingQueue.new()
     for i in 0u32..4 { q.push(piece(i, i % 2 == 1, .Whole)) }
-    assert q.n_bytes() == 40
+    assert waiting(q) == 40
     assert drain(mut q) == [1, 3, 0, 2]
-    assert q.n_bytes() == 0
+    assert waiting(q) == 0
 }
 
 test "fragments stay together" {

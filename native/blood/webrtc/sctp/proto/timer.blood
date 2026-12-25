@@ -75,6 +75,7 @@ pub fn TimerTable.take_expired(mut t: TimerTable, timer: Timer, now: u64) -> boo
     true
 }
 
+@derive(Copy)
 pub struct RtoManager { priv srtt: u64, priv rttvar: f64, priv rto: u64 }
 
 pub fn RtoManager.new() -> RtoManager { RtoManager { srtt: 0, rttvar: 0.0, rto: RTO_INITIAL_MS } }

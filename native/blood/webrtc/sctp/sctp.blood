@@ -82,8 +82,8 @@ pub struct RtcSctp {
 }
 
 /// Draws the association's secrets now, so nothing later needs [[webrtc.Native]].
-pub fn RtcSctp.new(mtu: u64) -> RtcSctp needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
-    RtcSctp.with_secrets(mtu, webrtc.sctp.proto.Secrets.random()?)
+pub fn RtcSctp.new(mtu: u64) -> RtcSctp needs { webrtc.Native } {
+    RtcSctp.with_secrets(mtu, webrtc.sctp.proto.Secrets.random())
 }
 
 /// As [[RtcSctp.new]] with given secrets, for tests and replays.
@@ -224,7 +224,7 @@ pub fn RtcSctp.set_buffered_amount_low_threshold(mut s: RtcSctp, id: u16, thresh
 
 /// Takes one decrypted datagram.
 pub fn RtcSctp.handle_input(mut s: RtcSctp, now: u64, data: [u8]) {
-    let d = webrtc.sctp.proto.PartialDecode.parse(data) catch { _ => return }
+    let .Some(d) = (try webrtc.sctp.proto.PartialDecode.parse(data)).ok() else { return }
     let tag = d.common_header.verification_tag
     let is_init = d.first_chunk_type == webrtc.sctp.proto.CT_INIT
     let initiate_tag = d.initiate_tag ?? 0
@@ -362,11 +362,9 @@ priv fn poll_entry(mut s: RtcSctp, i: u64) -> Step {
         s.assoc[0].streams.items[at].buffered_amount_low = x
         s.entries[i].threshold = .Configured(x)
     }
-    let read = s.assoc[0].read_stream(id) catch {
-        _ => {
-            s.entries[i].do_close = true
-            return .Nothing
-        }
+    let .Some(read) = (try s.assoc[0].read_stream(id)).ok() else {
+        s.entries[i].do_close = true
+        return .Nothing
     }
     match move read {
         .Some(m) => {
@@ -421,11 +419,9 @@ priv fn open_entry(mut s: RtcSctp, i: u64) -> Step {
 priv fn handle_dcep(mut s: RtcSctp, i: u64, data: Vec<u8>) -> Step {
     match s.entries[i].state {
         .AwaitConfig => {
-            let open = DcepOpen.parse(data) catch {
-                _ => {
-                    s.entries[i].do_close = true
-                    return .Nothing
-                }
+            let .Some(open) = (try DcepOpen.parse(data)).ok() else {
+                s.entries[i].do_close = true
+                return .Nothing
             }
             if s.entries[i].config.is_none() { s.entries[i].config = .Some(open.to_config()) }
             if !configure_reliability(mut s, i) { return .Nothing }
