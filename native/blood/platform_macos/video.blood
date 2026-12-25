@@ -128,7 +128,7 @@ pub fn InFlight.release(f: InFlight) { let _ = f.count.fetch_sub(1, .AcqRel) }
 priv linear struct CallbackContext {
     output: DecodedFrameOutput
     telemetry: Telemetry
-    in_flight: InFlight
+    in_flight: Shared<InFlight>
     color_space: VideoColorSpace
     bit_depth: VideoBitDepth
     chroma: VideoChroma
@@ -141,6 +141,8 @@ pub linear struct VideoDecoder {
     priv session: Ref
     priv description: Ref
     priv context: u64
+    priv telemetry: Telemetry
+    priv in_flight: Shared<InFlight>
 }
 
 extern service DecoderSymbols {
@@ -156,9 +158,9 @@ pub fn decoded_callback(refcon: Option<std.ffi.Ptr<u8>>, _source: Option<std.ffi
 }
 
 priv fn decoded(handle: u64, status: i32, image: Option<Ref>, presentation: CmTime, duration: CmTime) needs { Cf, Media } {
-    let _ = std.hot.try_with_box<CallbackContext, ()>(handle) { context =>
+    let _ = with_context<CallbackContext, ()>(handle) { context =>
         accept(context, status, image, presentation, duration)
-        context.in_flight.release()
+        context.in_flight.with { f => f.release() }
     }
 }
 
@@ -266,10 +268,11 @@ priv fn described_format(format: VideoFormat, for_presenter: bool) -> (Ref, Vide
 }
 
 priv fn VideoDecoder.open(format: VideoFormat, description: Ref, bit_depth: VideoBitDepth, move output: DecodedFrameOutput, move telemetry: Telemetry, maximum_in_flight: u64) -> VideoDecoder needs { Cf, Media, Toolbox, DecoderSymbols, std.sys.Stdio } fails { BackendError } {
+    let in_flight = Shared.new(InFlight.new(maximum_in_flight))
     let context = std.hot.try_box_new_shared<CallbackContext>(CallbackContext {
         output: move output
-        telemetry: move telemetry
-        in_flight: InFlight.new(maximum_in_flight)
+        telemetry: telemetry.share()
+        in_flight: in_flight.share()
         color_space: format.color_space()
         bit_depth
         chroma: format.chroma()
@@ -281,23 +284,28 @@ priv fn VideoDecoder.open(format: VideoFormat, description: Ref, bit_depth: Vide
                 error => {
                     release_context(handle)
                     Cf.release(description)
+                    Shared.release(move in_flight)
+                    Telemetry.release(move telemetry)
                     fail error
                 }
             }
-            VideoDecoder { session, description, context: handle }
+            VideoDecoder { session, description, context: handle, telemetry: move telemetry, in_flight: move in_flight }
         }
         .Err(refused) => {
             CallbackContext.release(move refused)
             Cf.release(description)
+            Shared.release(move in_flight)
+            Telemetry.release(move telemetry)
             fail .Metal("failed to allocate the VideoToolbox callback context")
         }
     }
 }
 
 priv fn CallbackContext.release(move c: CallbackContext) needs { Cf } {
-    let CallbackContext { output, telemetry, in_flight: _, color_space: _, bit_depth: _, chroma: _, transfer: _ } = move c
+    let CallbackContext { output, telemetry, in_flight, color_space: _, bit_depth: _, chroma: _, transfer: _ } = move c
     DecodedFrameOutput.release(move output)
     Telemetry.release(move telemetry)
+    Shared.release(move in_flight)
 }
 
 priv fn release_context(handle: u64) needs { Cf } {
@@ -333,16 +341,14 @@ priv fn create_session(description: Ref, bit_depth: VideoBitDepth, chroma: Video
 
 /// False when the in-flight limit is reached. The access unit is copied before this returns.
 pub fn VideoDecoder.submit(d: VideoDecoder, access_unit: [u8], timing: FrameTiming) -> bool needs { Media, Toolbox, Cf } fails { BackendError } {
-    let admitted = std.hot.try_with_box<CallbackContext, bool>(d.context) { context => context.in_flight.try_acquire() }
-    if admitted != .Some(true) { return false }
+    let admitted = d.in_flight.with { f => f.try_acquire() }
+    if !admitted { return false }
     submit_admitted(d, access_unit, timing) catch {
         error => {
             let status: Option<i32> = if error is .AppleApi { status, .. } { .Some(status) } else { .None }
-            let _ = std.hot.try_with_box<CallbackContext, ()>(d.context) { context =>
-                context.in_flight.release()
-                context.telemetry.counters.with { c => count(c.video_decode_errors, 1) }
-                context.telemetry.failures.video_decode_failed(status)
-            }
+            d.in_flight.with { f => f.release() }
+            d.telemetry.counters.with { c => count(c.video_decode_errors, 1) }
+            d.telemetry.failures.video_decode_failed(status)
             fail error
         }
     }
@@ -373,12 +379,14 @@ pub fn VideoDecoder.wait(d: VideoDecoder) -> i32 needs { Toolbox } { Toolbox.wai
 
 /// Waits for the callbacks to finish, so the callback context can be freed safely.
 pub fn VideoDecoder.release(move d: VideoDecoder) needs { Cf, Toolbox } {
-    let VideoDecoder { session, description, context } = move d
+    let VideoDecoder { session, description, context, telemetry, in_flight } = move d
     let _ = Toolbox.wait(session)
     Toolbox.invalidate(session)
     Cf.release(session)
     Cf.release(description)
     release_context(context)
+    Telemetry.release(move telemetry)
+    Shared.release(move in_flight)
 }
 
 priv fn bits_per_component(description: Ref) -> Option<i32> needs { Cf, Media } {

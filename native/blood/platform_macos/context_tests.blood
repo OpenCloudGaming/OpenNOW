@@ -1,0 +1,39 @@
+namespace platform_macos
+
+priv struct Visits { count: Atomic<u64> }
+
+priv fn publish_visits() -> u64 {
+    match move std.hot.try_box_new_shared<Visits>(Visits { count: Atomic.new(0) }) {
+        .Ok(handle) => handle
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+test "callbacks that collide on one context all get their turn" {
+    let handle = publish_visits()
+    let served: Atomic<u64> = Atomic.new(0)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for([1u64, 2, 3, 4, 5, 6, 7, 8]) { _ =>
+            for _ in 0..5_000 {
+                let seen = with_context<Visits, u64>(handle) { visits =>
+                    let before = visits.count.load(.Relaxed)
+                    visits.count.store(before + 1, .Relaxed)
+                    before
+                }
+                if seen.is_some() { let _ = served.fetch_add(1, .Relaxed) }
+            }
+        }
+    }
+    assert served.load(.Relaxed) == 40_000
+    assert with_context<Visits, u64>(handle) { visits => visits.count.load(.Relaxed) } == .Some(40_000)
+    assert std.hot.try_box_drop<Visits>(handle)
+}
+
+test "a released context is reported instead of waited for" {
+    let handle = publish_visits()
+    assert std.hot.try_box_drop<Visits>(handle)
+    assert with_context<Visits, u64>(handle) { visits => visits.count.load(.Relaxed) } == .None
+}
