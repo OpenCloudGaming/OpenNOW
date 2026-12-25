@@ -1,0 +1,514 @@
+/// A small backtracking parser that fails exactly like the `combine` 4.6 crate str0m parses SDP with.
+///
+/// Rules live in one list and name each other by index, because the text of a failure comes from asking
+/// the rules around it what they expected. A failure that ate input stops every alternative; one that did
+/// not lets the next alternative try. `offset` is `combine`'s count of rules that still owe an expectation.
+namespace webrtc.sdp
+
+@derive(Copy, Eq)
+priv enum Class { Digit, Cr, Lf, NotSpace, Line, NotColon, ExtId, MapPart, Name, Key, Value }
+
+@derive(Copy, Eq)
+priv enum Conv { U8, U16, U32, U64, Frequency, PayloadType, Ip, Protocol, TcpType, Section }
+
+/// `label` is what a failure says was expected; empty says nothing.
+priv enum Rule {
+    One { class: Class, label: str }
+    Run { class: Class, label: str }
+    Token(u8)
+    Word(str)
+    End
+    Spaces
+    HexPair
+    Seq(Vec<u64>)
+    Choice(Vec<u64>)
+    Maybe(u64)
+    Many(u64)
+    /// `next` is the sequence of `separator` and `item`.
+    SepBy { item: u64, separator: u64, next: u64, required: bool }
+    Attempt(u64)
+    Named { rule: u64, label: str }
+    Noted { rule: u64, text: str }
+    Convert { rule: u64, to: Conv }
+    /// Counts as one rule however many it holds, as a `combine` `parser!` does.
+    Single(u64)
+}
+
+priv struct Grammar { rules: Vec<Rule>, sizes: Vec<u8> }
+
+/// What a rule read. Text is a byte range of the input.
+priv enum Tree {
+    Unit
+    Text { from: u64, to: u64 }
+    Num(u64)
+    List(Vec<Tree>)
+    /// `tree` holds one tree.
+    Pick { which: u64, tree: Vec<Tree> }
+    Ip(std.sys.IpAddr)
+    Protocol(webrtc.net.Protocol)
+    TcpType(webrtc.net.TcpType)
+    Section(MediaLine)
+}
+
+@derive(Copy, Eq)
+priv enum NoteKind { Unexpected, Expected, Message }
+
+/// `token` marks a single character, which prints in backquotes and never equals a word.
+@derive(Eq)
+priv struct Note { kind: NoteKind, token: bool, text: str }
+
+priv struct Fault { at: u64, notes: Vec<Note>, offset: u8 }
+
+priv enum Outcome {
+    Done { tree: Tree, ate: bool }
+    Failed { fault: Fault, ate: bool }
+}
+
+priv fn add_rule(mut g: Grammar, move rule: Rule) -> u64 {
+    let size: u8 = match rule {
+        .Seq(parts) => {
+            let sum: u8 = 0
+            for p in parts { sum += g.sizes[p] }
+            sum
+        }
+        .Maybe(r) | .Many(r) | .Attempt(r) => g.sizes[r]
+        .SepBy { item, .. } => g.sizes[item]
+        .Named { rule: r, .. } | .Noted { rule: r, .. } | .Convert { rule: r, .. } => g.sizes[r]
+        _ => 1
+    }
+    g.rules.push(move rule)
+    g.sizes.push(size)
+    g.rules.len() - 1
+}
+
+priv fn add_note(mut f: Fault, kind: NoteKind, token: bool, move text: str) {
+    let note = Note { kind, token, text }
+    for n in f.notes {
+        if n == note { return }
+    }
+    f.notes.push(move note)
+}
+
+/// Notes the character at `at`, or the end of the input.
+priv fn add_unexpected(mut f: Fault, text: str, at: u64) {
+    if at < text.len() {
+        let len = std.text.decode_char(text, at).len
+        let c: view str = text[at..at + len]
+        add_note(mut f, .Unexpected, true, c.to_owned())
+    } else {
+        add_note(mut f, .Unexpected, false, "end of input")
+    }
+}
+
+priv fn fault_at(at: u64) -> Fault { Fault { at, notes: [], offset: 1 } }
+
+priv fn less(a: u8, b: u8) -> u8 { if a > b { a - b } else { 0 } }
+
+/// Keeps the failure that got further, and the notes of both when they got equally far.
+priv fn merge(move a: Fault, move b: Fault) -> Fault {
+    if a.at > b.at { return a }
+    if a.at < b.at { return b }
+    let Fault { notes, .. } = move b
+    for n in move notes {
+        let Note { kind, token, text } = move n
+        add_note(mut a, kind, token, move text)
+    }
+    a
+}
+
+/// The end of the character at `at` when `class` accepts it.
+priv fn accept(class: Class, text: str, at: u64) -> Option<u64> {
+    if at >= text.len() { return .None }
+    let c = text.byte(at)
+    let ok = match class {
+        .Digit => c >= '0' && c <= '9'
+        .Cr => c == '\r'
+        .Lf => c == '\n'
+        .NotSpace => c != ' ' && c != '\r' && c != '\n'
+        .Line => c != '\r' && c != '\n'
+        .NotColon => c != ':'
+        .ExtId => c != '/' && c != ' '
+        .MapPart => c != '/' && c != '\r' && c != '\n'
+        .Key => c != '=' && c != ' ' && c != '\r' && c != '\n'
+        .Value => c != ';' && c != ' ' && c != '\r' && c != '\n'
+        .Name => return if c < 128 {
+            if std.text.is_ascii_alnum(c) { .Some(at + 1) } else { .None }
+        } else {
+            let d = std.text.decode_char(text, at)
+            if std.text.is_alphanumeric(d.c) { .Some(at + d.len) } else { .None }
+        }
+    }
+    if !ok { return .None }
+    .Some(if c < 128 { at + 1 } else { at + std.text.decode_char(text, at).len })
+}
+
+priv fn hex_digit(text: str, at: u64) -> Option<u8> {
+    if at >= text.len() { return .None }
+    let c = text.byte(at)
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
+/// A failure before anything was read, with a note only at the end of the input.
+priv fn refused(text: str, at: u64) -> Outcome {
+    let fault = fault_at(at)
+    if at >= text.len() { add_unexpected(mut fault, text, at) }
+    .Failed { fault, ate: false }
+}
+
+priv fn run(g: Grammar, text: str, rule: u64, mut at: u64) -> Outcome {
+    match g.rules[rule] {
+        .One { class, .. } => run_class(class, text, false, mut at)
+        .Run { class, .. } => run_class(class, text, true, mut at)
+        .Token(c) => {
+            if at >= text.len() || text.byte(at) != c { return refused(text, at) }
+            at += 1
+            .Done { tree: .Unit, ate: true }
+        }
+        .Word(word) => run_word(word, text, mut at)
+        .End => {
+            if at >= text.len() { .Done { tree: .Unit, ate: false } } else { .Failed { fault: fault_at(at), ate: false } }
+        }
+        .Spaces => {
+            let from = at
+            while at < text.len() {
+                let d = std.text.decode_char(text, at)
+                if !std.text.is_whitespace(d.c) { break }
+                at += d.len
+            }
+            .Done { tree: .Unit, ate: at > from }
+        }
+        .HexPair => run_hex_pair(text, mut at)
+        .Seq(parts) => run_seq(g, text, parts, mut at)
+        .Choice(options) => run_choice(g, text, options, mut at)
+        .Maybe(r) => {
+            let before = at
+            match move run(g, text, r, mut at) {
+                .Done { tree, ate } => {
+                    let items: Vec<Tree> = []
+                    items.push(move tree)
+                    .Done { tree: .List(move items), ate }
+                }
+                .Failed { fault, ate } => {
+                    if ate { return .Failed { fault, ate } }
+                    at = before
+                    .Done { tree: .List([]), ate: false }
+                }
+            }
+        }
+        .Many(r) => run_many(g, text, r, [], false, false, mut at)
+        .SepBy { item, next, required, .. } => {
+            let before = at
+            match move run(g, text, item, mut at) {
+                .Done { tree, ate } => {
+                    let items: Vec<Tree> = []
+                    items.push(move tree)
+                    run_many(g, text, next, move items, ate, true, mut at)
+                }
+                .Failed { fault, ate } => {
+                    if ate || required { return .Failed { fault, ate } }
+                    at = before
+                    .Done { tree: .List([]), ate: false }
+                }
+            }
+        }
+        .Attempt(r) => {
+            let before = at
+            match move run(g, text, r, mut at) {
+                .Done { tree, ate } => .Done { tree, ate }
+                .Failed { fault, ate } => {
+                    if ate {
+                        fault.offset = 1
+                    } else {
+                        add_unexpected(mut fault, text, before)
+                        explain(g, r, mut fault)
+                    }
+                    at = before
+                    .Failed { fault, ate: false }
+                }
+            }
+        }
+        .Named { rule: r, .. } | .Single(r) => run(g, text, r, mut at)
+        .Noted { rule: r, text: note } => {
+            match move run(g, text, r, mut at) {
+                .Done { tree, ate } => .Done { tree, ate }
+                .Failed { fault, ate } => {
+                    if ate { add_note(mut fault, .Message, false, note.clone()) }
+                    .Failed { fault, ate }
+                }
+            }
+        }
+        .Convert { rule: r, to } => {
+            let before = at
+            match move run(g, text, r, mut at) {
+                .Done { tree, ate } => match move convert(to, text, move tree) {
+                    .Ok(value) => .Done { tree: value, ate }
+                    .Err(message) => {
+                        let fault = fault_at(before)
+                        add_note(mut fault, .Message, false, move message)
+                        .Failed { fault, ate }
+                    }
+                }
+                .Failed { fault, ate } => .Failed { fault, ate }
+            }
+        }
+    }
+}
+
+priv fn run_class(class: Class, text: str, repeat: bool, mut at: u64) -> Outcome {
+    let from = at
+    while accept(class, text, at) is .Some(next) {
+        at = next
+        if !repeat { break }
+    }
+    if at == from { return refused(text, at) }
+    .Done { tree: .Text { from, to: at }, ate: true }
+}
+
+/// A word that breaks off fails at its first character, naming the character that broke it.
+priv fn run_word(word: str, text: str, mut at: u64) -> Outcome {
+    for i in 0..word.len() {
+        if at + i < text.len() && text.byte(at + i) == word.byte(i) { continue }
+        if i == 0 { return refused(text, at) }
+        let fault = fault_at(at)
+        add_unexpected(mut fault, text, at + i)
+        return .Failed { fault, ate: true }
+    }
+    at += word.len()
+    .Done { tree: .Unit, ate: true }
+}
+
+priv fn run_hex_pair(text: str, mut at: u64) -> Outcome {
+    let value: u8 = 0
+    for i in 0..2 {
+        let .Some(digit) = hex_digit(text, at) else {
+            let fault = fault_at(at)
+            if at >= text.len() { add_unexpected(mut fault, text, at) }
+            add_note(mut fault, .Message, false, if i == 0 { "expected 2 more elements" } else { "expected 1 more elements" })
+            return .Failed { fault, ate: i > 0 }
+        }
+        value = value * 16 + digit
+        at += 1
+    }
+    .Done { tree: .Num(value.to_u64()), ate: true }
+}
+
+priv fn run_seq(g: Grammar, text: str, parts: Vec<u64>, mut at: u64) -> Outcome {
+    let trees: Vec<Tree> = Vec.with_capacity(parts.len())
+    let first_owing: u64 = 0
+    let offset: u8 = 1
+    for i in 0..parts.len() {
+        let before = at
+        match move run(g, text, parts[i], mut at) {
+            .Done { tree, ate } => {
+                if ate { first_owing = i + 1 }
+                trees.push(move tree)
+            }
+            .Failed { fault, ate } => {
+                if ate || i == 0 { return .Failed { fault, ate } }
+                at = before
+                let inner = fault.offset
+                fault.offset = offset
+                if first_owing == 0 { return .Failed { fault, ate: false } }
+                if at < text.len() { add_unexpected(mut fault, text, at) }
+                explain_rest(g, parts, first_owing, inner, mut fault)
+                return .Failed { fault, ate: true }
+            }
+        }
+        offset += g.sizes[parts[i]]
+    }
+    .Done { tree: .List(move trees), ate: first_owing > 0 }
+}
+
+/// Adds what every rule since the last one that ate input would have taken.
+priv fn explain_rest(g: Grammar, parts: Vec<u64>, first_owing: u64, inner: u8, mut f: Fault) {
+    for i in 0..parts.len() {
+        if i + 1 == first_owing { explain_more(g, parts[i], mut f) }
+        if i >= first_owing {
+            if f.offset <= 1 { f.offset = inner }
+            explain(g, parts[i], mut f)
+            if f.offset <= 1 { return }
+        }
+        f.offset = less(f.offset, g.sizes[parts[i]])
+    }
+}
+
+priv fn run_choice(g: Grammar, text: str, options: Vec<u64>, mut at: u64) -> Outcome {
+    let start = at
+    let merged: Option<Fault> = .None
+    let offsets: Vec<u8> = Vec.with_capacity(options.len())
+    for i in 0..options.len() {
+        match move run(g, text, options[i], mut at) {
+            .Done { tree, ate } => {
+                let one: Vec<Tree> = Vec.with_capacity(1)
+                one.push(move tree)
+                return .Done { tree: .Pick { which: i, tree: move one }, ate }
+            }
+            .Failed { fault, ate } => {
+                if ate { return .Failed { fault, ate } }
+                offsets.push(fault.offset)
+                merged = match move merged {
+                    .Some(before) => .Some(merge(move before, move fault))
+                    .None => .Some(move fault)
+                }
+            }
+        }
+        at = start
+    }
+    let .Some(fault) = move merged else { return refused(text, at) }
+    fault.offset = 1
+    for i in 0..options.len() {
+        if offsets[i] != 1 {
+            fault.offset = offsets[i]
+            explain(g, options[i], mut fault)
+            fault.offset = 0
+        }
+    }
+    .Failed { fault, ate: false }
+}
+
+/// Repeats `rule` until it fails without eating. `paired` keeps only the second half of each round.
+priv fn run_many(g: Grammar, text: str, rule: u64, move items: Vec<Tree>, already: bool, paired: bool, mut at: u64) -> Outcome {
+    let any = already
+    loop {
+        let before = at
+        match move run(g, text, rule, mut at) {
+            .Done { tree, ate } => {
+                any = any || ate
+                items.push(if paired { second(move tree) } else { move tree })
+            }
+            .Failed { fault, ate } => {
+                if ate { return .Failed { fault, ate } }
+                at = before
+                return .Done { tree: .List(move items), ate: any }
+            }
+        }
+    }
+}
+
+priv fn second(move t: Tree) -> Tree {
+    match move t {
+        .List(parts) => parts.try_pop() ?? .Unit
+        other => other
+    }
+}
+
+/// Adds what `rule` expected where the failure happened (`combine`'s `add_error`).
+priv fn explain(g: Grammar, rule: u64, mut f: Fault) {
+    match g.rules[rule] {
+        .One { label, .. } | .Run { label, .. } => {
+            if !label.is_empty() { add_note(mut f, .Expected, false, label.clone()) }
+        }
+        .Token(c) => {
+            let s = ""
+            s.push_byte(c & 127)
+            add_note(mut f, .Expected, true, move s)
+        }
+        .Word(word) => { add_note(mut f, .Expected, false, word.clone()) }
+        .End => { add_note(mut f, .Expected, false, "end of input") }
+        .Spaces => { add_note(mut f, .Expected, false, "whitespaces") }
+        .HexPair => { add_note(mut f, .Expected, false, "hexadecimal digit") }
+        .Seq(parts) => {
+            for i in 0..parts.len() {
+                let before = f.offset
+                explain(g, parts[i], mut f)
+                if f.offset <= 1 {
+                    f.offset = 0
+                    return
+                }
+                if i + 1 < parts.len() && f.offset == before { f.offset = less(f.offset, g.sizes[parts[i]]) }
+            }
+        }
+        .Choice(options) => {
+            let before = f.offset
+            if before != 0 {
+                for o in options {
+                    f.offset = 1
+                    explain(g, o, mut f)
+                }
+            }
+            f.offset = less(before, 1)
+        }
+        .Maybe(r) | .Many(r) | .Attempt(r) | .Single(r) => explain(g, r, mut f)
+        .SepBy { item, .. } => explain(g, item, mut f)
+        .Convert { rule: r, .. } => explain(g, r, mut f)
+        .Named { rule: r, label } => {
+            let kept = f.notes.len()
+            explain(g, r, mut f)
+            let i = kept
+            while i < f.notes.len() {
+                if f.notes[i].kind is .Expected { let _ = f.notes.try_remove(i) } else { i += 1 }
+            }
+            add_note(mut f, .Expected, false, label.clone())
+        }
+        .Noted { rule: r, text } => {
+            explain(g, r, mut f)
+            add_note(mut f, .Message, false, text.clone())
+        }
+    }
+}
+
+/// Adds what could have continued a rule that already succeeded (`add_committed_expected_error`).
+priv fn explain_more(g: Grammar, rule: u64, mut f: Fault) {
+    match g.rules[rule] {
+        .Run { .. } => explain(g, rule, mut f)
+        .Many(r) => explain(g, r, mut f)
+        .SepBy { separator, .. } => explain(g, separator, mut f)
+        .Seq(parts) => explain_more(g, parts[parts.len() - 1], mut f)
+        .Attempt(r) | .Single(r) => explain_more(g, r, mut f)
+        .Named { rule: r, .. } | .Noted { rule: r, .. } | .Convert { rule: r, .. } => explain_more(g, r, mut f)
+        _ => ()
+    }
+}
+
+/// Runs `rule` from the start of `text` as the outermost one.
+priv fn parse_rule(g: Grammar, text: str, rule: u64) -> Result<Tree, Fault> {
+    let at: u64 = 0
+    match move run(g, text, rule, mut at) {
+        .Done { tree, .. } => .Ok(tree)
+        .Failed { fault, ate } => {
+            if !ate {
+                add_unexpected(mut fault, text, 0)
+                explain(g, rule, mut fault)
+            }
+            .Err(fault)
+        }
+    }
+}
+
+/// The text of `combine::easy::Errors`. Rust prints the address of the failing character; this prints its byte offset.
+priv fn fault_text(f: Fault) -> str {
+    let s = "Parse error at PointerOffset(${f.at})\n"
+    for n in f.notes {
+        if n.kind is .Unexpected {
+            s.push("Unexpected ")
+            push_note(n, mut s)
+            s.push("\n")
+        }
+    }
+    let expected = f.notes.fold(0, { (sum: u64, n: Note) -> u64 => if n.kind is .Expected { sum + 1 } else { sum } })
+    let i: u64 = 0
+    for n in f.notes {
+        if n.kind is .Expected {
+            s.push(if i == 0 { "Expected " } else if i + 1 < expected { ", " } else { " or " })
+            push_note(n, mut s)
+            i += 1
+        }
+    }
+    if expected > 0 { s.push("\n") }
+    for n in f.notes {
+        if n.kind is .Message {
+            push_note(n, mut s)
+            s.push("\n")
+        }
+    }
+    s
+}
+
+priv fn push_note(n: Note, mut s: str) {
+    if n.token { s.push("`") }
+    s.push(n.text)
+    if n.token { s.push("`") }
+}

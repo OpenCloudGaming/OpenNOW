@@ -1,0 +1,134 @@
+namespace webrtc.sdp
+
+priv fn uint(s: str, radix: u64, max: u64) -> Option<u64> { match parse_uint(s, radix, max) { .Ok(n) => .Some(n), .Err(_) => .None } }
+
+/// One `key=value` of an `a=fmtp` line. A key or value str0m does not know is [[FormatParam.Unknown]].
+pub fn FormatParam.parse(k: str, v: str) -> FormatParam {
+    let on = v == "1"
+    match k {
+        "useinbandfec" => return .UseInbandFec(on)
+        "usedtx" => return .UseDtx(on)
+        "stereo" => return .Stereo(on)
+        "sprop-stereo" => return .SpropStereo(on)
+        "level-asymmetry-allowed" => return .LevelAsymmetryAllowed(on)
+        "profile-level-id" => {
+            if uint(v, 16, 0xFFFF_FFFF) is .Some(n) { return .ProfileLevelId(n.to_u32()) }
+            if uint(v, 10, 0xFFFF_FFFF) is .Some(n) { return .ProfileLevelId(n.to_u32()) }
+            return .Unknown
+        }
+        "profile-id" => {
+            let .Some(n) = uint(v, 10, 0xFFFF_FFFF) else { return .Unknown }
+            return .ProfileId(n.to_u32())
+        }
+        "sprop-max-don-diff" => {
+            let .Some(n) = uint(v, 10, 32767) else { return .Unknown }
+            return .SpropMaxDonDiff(n.to_u16())
+        }
+        _ => ()
+    }
+    let .Some(n) = uint(v, 10, 255) else { return .Unknown }
+    let small = n.to_u8()
+    match k {
+        "minptime" => .MinPTime(small)
+        "packetization-mode" => .PacketizationMode(small)
+        "profile" => .Profile(small)
+        "level-idx" => .LevelIdx(small)
+        "tier" => .Tier(small)
+        "apt" => .Apt(webrtc.media.Pt.new(small))
+        _ => .Unknown
+    }
+}
+
+/// The last value of `key`, as an unsigned byte.
+priv fn byte_value(pairs: Vec<(str, str)>, key: str) -> Option<u8> {
+    let i = pairs.len()
+    while i > 0 {
+        i -= 1
+        if pairs[i].0 == key {
+            return match uint(pairs[i].1, 10, 255) { .Some(n) => .Some(n.to_u8()), .None => .None }
+        }
+    }
+    .None
+}
+
+/// Reads the pairs of one line. With a `tier-flag` or `level-id` among them the three profile values become
+/// one parameter, H.265 before H.266, and a repeated key keeps its last value; the others stay in the order of
+/// their first appearance, where Rust's order is that of a hash map.
+pub fn FormatParam.parse_pairs(pairs: Vec<(str, str)>) -> Vec<FormatParam> {
+    let out: Vec<FormatParam> = []
+    let grouped = false
+    for p in pairs {
+        if p.0 == "tier-flag" || p.0 == "level-id" { grouped = true }
+    }
+    if !grouped {
+        for p in pairs { out.push(FormatParam.parse(p.0, p.1)) }
+        return out
+    }
+    if byte_value(pairs, "profile-id") is .Some(profile) {
+        if byte_value(pairs, "tier-flag") is .Some(tier) {
+            if byte_value(pairs, "level-id") is .Some(level) {
+                if webrtc.format.H265ProfileTierLevel.new(profile, tier, level) is .Some(ptl) {
+                    out.push(.H265ProfileTierLevel(ptl))
+                } else if webrtc.format.H266ProfileTierLevel.new(profile, tier, level) is .Some(ptl) {
+                    out.push(.H266ProfileTierLevel(ptl))
+                }
+            }
+        }
+    }
+    for i in 0..pairs.len() {
+        let key = pairs[i].0
+        if key == "profile-id" || key == "tier-flag" || key == "level-id" { continue }
+        let seen = false
+        for j in 0..i {
+            if pairs[j].0 == key { seen = true }
+        }
+        if seen { continue }
+        let last = i
+        for j in i + 1..pairs.len() {
+            if pairs[j].0 == key { last = j }
+        }
+        out.push(FormatParam.parse(key, pairs[last].1))
+    }
+    out
+}
+
+priv fn push_pair(mut s: str, key: str, value: u64) {
+    s.push(key)
+    s.push_u64(value)
+}
+
+priv fn bit(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+priv fn push_profile(mut s: str, profile: u8, tier: u8, level: u8) {
+    push_pair(mut s, "profile-id=", profile.to_u64())
+    push_pair(mut s, ";tier-flag=", tier.to_u64())
+    push_pair(mut s, ";level-id=", level.to_u64())
+}
+
+/// Unknown parameters print as nothing.
+impl std.Show for FormatParam {
+    fn show(x: FormatParam, mut s: str) {
+        match x {
+            .MinPTime(v) => push_pair(mut s, "minptime=", v.to_u64())
+            .UseInbandFec(v) => push_pair(mut s, "useinbandfec=", bit(v))
+            .UseDtx(v) => push_pair(mut s, "usedtx=", bit(v))
+            .Stereo(v) => push_pair(mut s, "stereo=", bit(v))
+            .SpropStereo(v) => push_pair(mut s, "sprop-stereo=", bit(v))
+            .LevelAsymmetryAllowed(v) => push_pair(mut s, "level-asymmetry-allowed=", bit(v))
+            .PacketizationMode(v) => push_pair(mut s, "packetization-mode=", v.to_u64())
+            .ProfileLevelId(v) => {
+                s.push("profile-level-id=")
+                s.push_hex_u64(v.to_u64(), 6)
+            }
+            .ProfileId(v) => push_pair(mut s, "profile-id=", v.to_u64())
+            .Profile(v) => push_pair(mut s, "profile=", v.to_u64())
+            .LevelIdx(v) => push_pair(mut s, "level-idx=", v.to_u64())
+            .Tier(v) => push_pair(mut s, "tier=", v.to_u64())
+            .H265ProfileTierLevel(p) => push_profile(mut s, p.profile_id(), p.tier_flag(), p.level_id())
+            .H266ProfileTierLevel(p) => push_profile(mut s, p.profile_id(), p.tier_flag(), p.level_id())
+            .SpropMaxDonDiff(v) => push_pair(mut s, "sprop-max-don-diff=", v.to_u64())
+            .Apt(v) => push_pair(mut s, "apt=", v.value.to_u64())
+            .Unknown => ()
+        }
+    }
+}

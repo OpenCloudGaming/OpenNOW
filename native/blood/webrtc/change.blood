@@ -18,7 +18,7 @@ priv enum PendingChange { Direction { mid: webrtc.media.Mid, dir: webrtc.media.D
 pub fn SdpChange.new() -> SdpChange { SdpChange { changes: [] } }
 pub fn SdpChange.has_changes(c: SdpChange) -> bool { !c.changes.is_empty() }
 
-pub fn SdpOffer.from_sdp_string(_s: str) -> SdpOffer fails { webrtc.sdp.SdpError } { webrtc.not_ported("SdpOffer.from_sdp_string") }
-pub fn SdpAnswer.from_sdp_string(_s: str) -> SdpAnswer fails { webrtc.sdp.SdpError } { webrtc.not_ported("SdpAnswer.from_sdp_string") }
-pub fn SdpOffer.to_sdp_string(_o: SdpOffer) -> str { webrtc.not_ported("SdpOffer.to_sdp_string") }
-pub fn SdpAnswer.to_sdp_string(_a: SdpAnswer) -> str { webrtc.not_ported("SdpAnswer.to_sdp_string") }
+pub fn SdpOffer.from_sdp_string(s: str) -> SdpOffer fails { webrtc.sdp.SdpError } { SdpOffer { sdp: webrtc.sdp.Sdp.parse(s)? } }
+pub fn SdpAnswer.from_sdp_string(s: str) -> SdpAnswer fails { webrtc.sdp.SdpError } { SdpAnswer { sdp: webrtc.sdp.Sdp.parse(s)? } }
+pub fn SdpOffer.to_sdp_string(o: SdpOffer) -> str { o.sdp.to_text() }
+pub fn SdpAnswer.to_sdp_string(a: SdpAnswer) -> str { a.sdp.to_text() }

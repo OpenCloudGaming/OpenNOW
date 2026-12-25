@@ -1,0 +1,184 @@
+namespace webrtc.format
+
+priv const EXACT_MATCH_SCORE: u64 = 100
+priv const PROFILE_ONLY_MATCH_SCORE: u64 = 90
+
+/// The parameters of a bandwidth probe, which has no codec.
+pub fn PayloadParams.new_probe(pt: webrtc.media.Pt) -> PayloadParams {
+    PayloadParams { pt, resend: .None, spec: CodecSpec { codec: .Null, clock_rate: webrtc.media.Frequency.NINETY_KHZ } }
+}
+
+/// How well two descriptions fit, up to 100. `.None` when they are not the same format.
+pub fn PayloadParams.match_score(a: PayloadParams, b: PayloadParams) -> Option<u64> {
+    let c0 = a.spec
+    let c1 = b.spec
+    if c0 == c1 { return .Some(EXACT_MATCH_SCORE) }
+    if c0.codec != c1.codec || c0.codec is .Unknown || c0.clock_rate != c1.clock_rate || c0.channels != c1.channels { return .None }
+    match c0.codec {
+        .Opus => .Some(match_opus(c0.format, c1.format))
+        .H264 => match_h264(c0.format, c1.format)
+        .H265 => match_h265(c0.format, c1.format)
+        .H266 => match_h266(c0.format, c1.format)
+        .Vp9 => if (c0.format.profile_id ?? 0) == (c1.format.profile_id ?? 0) { .Some(EXACT_MATCH_SCORE) } else { .None }
+        .Av1 => {
+            let same = (c0.format.profile ?? 0) == (c1.format.profile ?? 0) && (c0.format.level_idx ?? 5) == (c1.format.level_idx ?? 5)
+                && (c0.format.tier ?? 0) == (c1.format.tier ?? 0)
+            if same { .Some(EXACT_MATCH_SCORE) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn match_opus(a: FormatParams, b: FormatParams) -> u64 {
+    let score = EXACT_MATCH_SCORE
+    if a.min_p_time != b.min_p_time { score -= 1 }
+    if a.use_inband_fec != b.use_inband_fec { score -= 2 }
+    if a.use_dtx != b.use_dtx { score -= 4 }
+    if (a.stereo ?? false) != (b.stereo ?? false) { score -= 8 }
+    if (a.sprop_stereo ?? false) != (b.sprop_stereo ?? false) { score -= 8 }
+    score
+}
+
+priv fn by_level(a: u64, b: u64) -> Option<u64> { .Some(EXACT_MATCH_SCORE - (if a > b { a - b } else { b - a })) }
+
+priv fn h264_level(p: FormatParams) -> Option<H264ProfileLevel> {
+    match p.profile_level_id { .Some(id) => H264ProfileLevel.from_id(id), .None => .Some(H264ProfileLevel.FALLBACK) }
+}
+
+priv fn match_h264(a: FormatParams, b: FormatParams) -> Option<u64> {
+    if (a.packetization_mode ?? 0) != (b.packetization_mode ?? 0) { return .None }
+    let .Some(p0) = h264_level(a) else { return .None }
+    let .Some(p1) = h264_level(b) else { return .None }
+    if p0.profile != p1.profile { return .None }
+    by_level(p0.level_ordinal(), p1.level_ordinal())
+}
+
+priv fn h265_profile(p: FormatParams) -> u8 {
+    if p.h265_profile_tier_level is .Some(ptl) { return ptl.profile_id }
+    if p.profile_id is .Some(id) { id.to_u8() } else { H265ProfileTierLevel.FALLBACK.profile_id }
+}
+
+priv fn match_h265(a: FormatParams, b: FormatParams) -> Option<u64> {
+    if a.h265_profile_tier_level is .Some(p0) {
+        if b.h265_profile_tier_level is .Some(p1) {
+            if p0.profile_id != p1.profile_id || p0.tier_flag != p1.tier_flag { return .None }
+            return by_level(p0.level_ordinal(), p1.level_ordinal())
+        }
+    }
+    if h265_profile(a) == h265_profile(b) { .Some(PROFILE_ONLY_MATCH_SCORE) } else { .None }
+}
+
+priv fn h266_profile(p: FormatParams) -> u8 {
+    if p.h266_profile_tier_level is .Some(ptl) { return ptl.profile_id }
+    if p.profile_id is .Some(id) { id.to_u8() } else { H266ProfileTierLevel.FALLBACK.profile_id }
+}
+
+priv fn match_h266(a: FormatParams, b: FormatParams) -> Option<u64> {
+    if a.h266_profile_tier_level is .Some(p0) {
+        if b.h266_profile_tier_level is .Some(p1) {
+            if p0.profile_id != p1.profile_id || p0.tier_flag != p1.tier_flag { return .None }
+            return by_level(p0.level_ordinal(), p1.level_ordinal())
+        }
+    }
+    if h266_profile(a) == h266_profile(b) { .Some(PROFILE_ONLY_MATCH_SCORE) } else { .None }
+}
+
+/// The best of `all` for `p`; the last one when several score the same.
+priv fn best_match(p: PayloadParams, all: [PayloadParams]) -> Option<PayloadParams> {
+    let best: Option<PayloadParams> = .None
+    let top: u64 = 0
+    for o in all {
+        if p.match_score(o) is .Some(score) {
+            if score >= top {
+                top = score
+                best = .Some(o)
+            }
+        }
+    }
+    best
+}
+
+/// Where payload types are taken from when the peer's collide, in this order.
+priv const PREFERRED_RANGES: [(u8, u8); 4] = [(96, 127), (80, 95), (77, 78), (35, 71)]
+
+/// Payload types that are settled, and those of codecs that are not yet.
+priv struct Claims { taken: [bool; 128], open: [bool; 256] }
+
+priv fn claim(mut c: Claims, pt: webrtc.media.Pt) fails { webrtc.sdp.SdpError } {
+    if c.taken[pt.value] { fail webrtc.sdp.SdpError.Inconsistent("Pt locked multiple times: $pt") }
+    c.taken[pt.value] = true
+}
+
+/// A free payload type, which is then no longer open.
+priv fn take_free(mut c: Claims) -> webrtc.media.Pt fails { webrtc.sdp.SdpError } {
+    for (from, to) in PREFERRED_RANGES {
+        for i in from..to + 1 {
+            if !c.taken[i] && !c.open[i] { return webrtc.media.Pt.new(i) }
+        }
+    }
+    fail webrtc.sdp.SdpError.Inconsistent("Exhausted all PT ranges, inconsistent PayloadParam state")
+}
+
+/// Takes over the payload types and the H.265 or H.266 profile of the best match in `remote`, and locks them.
+priv fn update_param(mut p: PayloadParams, remote: [PayloadParams], controlling: bool, mut c: Claims) fails { webrtc.sdp.SdpError } {
+    let .Some(first) = best_match(p, remote) else { return }
+    let theirs = first.spec.format
+    if p.spec.codec is .H265 {
+        let ptl: Option<H265ProfileTierLevel> = match theirs.h265_profile_tier_level {
+            .Some(r) => .Some(negotiate_h265(p.spec.format.h265_profile_tier_level, r))
+            .None => .None
+        }
+        p.spec.format.h265_profile_tier_level = ptl
+        p.spec.format.profile_id = if ptl.is_some() { .None } else { theirs.profile_id }
+    }
+    if p.spec.codec is .H266 {
+        let ptl: Option<H266ProfileTierLevel> = match theirs.h266_profile_tier_level {
+            .Some(r) => .Some(negotiate_h266(p.spec.format.h266_profile_tier_level, r))
+            .None => .None
+        }
+        p.spec.format.h266_profile_tier_level = ptl
+        p.spec.format.profile_id = if ptl.is_some() { .None } else { theirs.profile_id }
+    }
+    if (p.spec.codec is .H265 | .H266) && theirs.sprop_max_don_diff.is_some() { p.spec.format.sprop_max_don_diff = theirs.sprop_max_don_diff }
+    if p.locked { return }
+
+    let pt = first.pt
+    if controlling && c.taken[pt.value] {
+        pt = if c.taken[p.pt.value] { take_free(mut c)? } else { p.pt }
+        c.open[pt.value] = false
+    }
+    p.pt = pt
+    claim(mut c, pt)?
+    let ours = p.resend
+    p.resend = .None
+    if first.resend is .Some(theirs_rtx) {
+        let rtx = theirs_rtx
+        if controlling && c.taken[rtx.value] {
+            rtx = match ours {
+                .Some(own) => if c.taken[own.value] { take_free(mut c)? } else { own }
+                .None => take_free(mut c)?
+            }
+            c.open[rtx.value] = false
+        }
+        p.resend = .Some(rtx)
+        claim(mut c, rtx)?
+    }
+    p.locked = true
+}
+
+/// Adds the lines that describe this payload type to a section.
+pub fn PayloadParams.as_media_attrs(p: PayloadParams, mut attrs: Vec<webrtc.sdp.MediaAttribute>) {
+    let pt = p.pt
+    attrs.push(.RtpMap { pt, value: webrtc.sdp.RtpMap.from_spec(p.spec) })
+    if p.fb_transport_cc { attrs.push(.RtcpFb { pt, value: "transport-cc" }) }
+    if p.fb_remb { attrs.push(.RtcpFb { pt, value: "goog-remb" }) }
+    if p.fb_fir { attrs.push(.RtcpFb { pt, value: "ccm fir" }) }
+    if p.fb_nack { attrs.push(.RtcpFb { pt, value: "nack" }) }
+    if p.fb_pli { attrs.push(.RtcpFb { pt, value: "nack pli" }) }
+    let values = p.spec.format.to_format_param()
+    if !values.is_empty() { attrs.push(.Fmtp { pt, values }) }
+    if p.resend is .Some(rtx) {
+        attrs.push(.RtpMap { pt: rtx, value: webrtc.sdp.RtpMap { codec: .Rtx, clock_rate: p.spec.rtp_clock_rate(), channels: .None } })
+        attrs.push(.Fmtp { pt: rtx, values: [.Apt(pt)] })
+    }
+}

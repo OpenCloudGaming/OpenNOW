@@ -1,0 +1,291 @@
+/// Turns what the grammar read into SDP values.
+namespace webrtc.sdp
+
+/// Rust's `str::parse` for unsigned integers: an optional `+`, then digits, stopping at the first fault.
+priv fn parse_uint(s: str, radix: u64, max: u64) -> Result<u64, str> {
+    let from: u64 = if s.len() > 1 && s.byte(0) == '+' { 1 } else { 0 }
+    if s.is_empty() { return .Err("cannot parse integer from empty string") }
+    let value: u64 = 0
+    for i in from..s.len() {
+        let digit = hex_digit(s, i) ?? 255
+        if digit.to_u64() >= radix { return .Err("invalid digit found in string") }
+        if value > (max - digit.to_u64()) / radix { return .Err("number too large to fit in target type") }
+        value = value * radix + digit.to_u64()
+    }
+    .Ok(value)
+}
+
+priv fn convert(to: Conv, text: str, move tree: Tree) -> Result<Tree, str> {
+    if to is .Section {
+        let line = media_of(text, tree)
+        return match line.check_consistent() { .Some(message) => .Err(message), .None => .Ok(.Section(move line)) }
+    }
+    // The session id is the third part of the `o=` line; every other conversion reads its whole text.
+    let s = if to is .U64 && tree is .List(_) { text_of(text, child(child(tree, 2), 2)) } else { text_of(text, tree) }
+    match to {
+        .U8 => number(s, 0xFF)
+        .U16 => number(s, 0xFFFF)
+        .U32 => number(s, 0xFFFF_FFFF)
+        .U64 => number(s, 0xFFFF_FFFF_FFFF_FFFF)
+        .Frequency => match move number(s, 0xFFFF_FFFF) {
+            .Ok(.Num(0)) => .Err("number would be zero for non-zero type")
+            other => other
+        }
+        .PayloadType => match move number(s, 0xFF) {
+            .Ok(.Num(n)) => if n > 127 { .Err("payload type out of range (0-127): ${n}") } else { .Ok(.Num(n)) }
+            other => other
+        }
+        .Ip => match try std.sys.IpAddr.parse(s) {
+            .Ok(ip) => .Ok(.Ip(ip))
+            .Err(_) => .Err("invalid IP address syntax")
+        }
+        .Protocol => match webrtc.net.Protocol.parse(s) {
+            .Some(p) => .Ok(.Protocol(p))
+            .None => .Err("invalid protocol: ${s}")
+        }
+        .TcpType => match webrtc.net.TcpType.parse(s) {
+            .Some(t) => .Ok(.TcpType(t))
+            .None => .Err("invalid TCP type (expected: active, passive, or so)")
+        }
+        .Section => .Err("")
+    }
+}
+
+priv fn number(s: str, max: u64) -> Result<Tree, str> {
+    match parse_uint(s, 10, max) { .Ok(n) => .Ok(.Num(n)), .Err(e) => .Err(e) }
+}
+
+/// The tree itself where it has no part `i`.
+priv fn child(t: Tree, i: u64) -> view Tree {
+    match t {
+        .List(parts) => if i < parts.len() { parts[i] } else { t }
+        .Pick { tree, .. } => child(tree[0], i)
+        _ => t
+    }
+}
+
+priv fn size_of(t: Tree) -> u64 { match t { .List(parts) => parts.len(), _ => 0 } }
+
+priv fn which(t: Tree) -> u64 { match t { .Pick { which: w, .. } => w, _ => 0 } }
+
+priv fn text_of(text: str, t: Tree) -> str {
+    match t {
+        .Text { from, to } => {
+            let part: view str = text[from..to]
+            part.to_owned()
+        }
+        _ => ""
+    }
+}
+
+priv fn num_of(t: Tree) -> u64 { match t { .Num(n) => n, _ => 0 } }
+priv fn pt_of(t: Tree) -> webrtc.media.Pt { webrtc.media.Pt.new(num_of(t).to_u8()) }
+priv fn ssrc_of(t: Tree) -> webrtc.rtp.Ssrc { webrtc.rtp.Ssrc.new(num_of(t).to_u32()) }
+
+/// The alternative a choice took.
+priv fn picked(t: Tree) -> view Tree { match t { .Pick { tree, .. } => tree[0], _ => t } }
+
+/// The value of an `a=NAME:VALUE` line, or of an `a=VALUE` line.
+priv fn value_of(t: Tree) -> view Tree { child(child(t, 2), 2) }
+
+/// The single part of an optional rule that matched.
+priv fn present(t: Tree) -> bool { size_of(t) > 0 }
+
+priv fn mid_of(text: str, t: Tree) -> webrtc.media.Mid { webrtc.media.Mid.from_str(text_of(text, t)) }
+
+priv fn fingerprint_of(text: str, t: Tree) -> webrtc.crypto.Fingerprint {
+    let bytes: Vec<u8> = []
+    for i in 0..size_of(child(t, 2)) { bytes.push(num_of(child(child(t, 2), i)).to_u8()) }
+    webrtc.crypto.Fingerprint { hash_func: text_of(text, child(t, 0)), bytes }
+}
+
+priv fn setup_of(t: Tree) -> Setup { match which(t) { 0 => .ActPass, 1 => .Active, _ => .Passive } }
+
+priv fn bandwidth_of(text: str, t: Tree) -> Option<Bandwidth> {
+    if !present(t) { return .None }
+    let body = child(child(t, 0), 2)
+    .Some(Bandwidth { typ: text_of(text, child(body, 0)), val: text_of(text, child(body, 2)) })
+}
+
+priv fn addr_of(ip: Tree, port: Tree) -> std.sys.SocketAddr {
+    match ip {
+        .Ip(v) => std.sys.SocketAddr.from_ip(v, num_of(port).to_u16())
+        _ => std.sys.SocketAddr.unspecified(0)
+    }
+}
+
+/// `Candidate::from_parts`: a candidate as the peer describes it, without a base.
+priv fn candidate_of(text: str, line: Tree) -> webrtc.Candidate {
+    let t = child(line, 1)
+    let addr = addr_of(child(t, 9), child(t, 11))
+    let kind: webrtc.CandidateKind = match which(child(t, 13)) { 0 => .Host, 1 => .PeerReflexive, 2 => .ServerReflexive, _ => .Relayed }
+    let related = child(t, 14)
+    let tcptype = child(t, 15)
+    let ufrag = child(t, 18)
+    webrtc.Candidate {
+        foundation: .Some(text_of(text, child(t, 1)))
+        component_id: num_of(child(t, 3)).to_u16()
+        proto: match child(t, 5) { .Protocol(p) => p, _ => .Udp }
+        prio: .Some(num_of(child(t, 7)).to_u32())
+        addr
+        base: .None
+        kind
+        tcptype: if present(tcptype) { match child(child(tcptype, 0), 1) { .TcpType(x) => .Some(x), _ => .None } } else { .None }
+        raddr: if present(related) { .Some(addr_of(child(child(related, 0), 1), child(child(related, 0), 3))) } else { .None }
+        ufrag: if present(ufrag) { .Some(text_of(text, child(child(ufrag, 0), 1))) } else { .None }
+        local: if kind is .Host { addr } else if addr.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+        local_preference: .None
+        discarded: false
+    }
+}
+
+priv fn session_attribute_of(text: str, t: Tree) -> SessionAttribute {
+    let line = picked(t)
+    let v = value_of(line)
+    match which(t) {
+        0 => {
+            let mids: Vec<webrtc.media.Mid> = []
+            for i in 0..size_of(child(v, 2)) { mids.push(mid_of(text, child(child(v, 2), i))) }
+            .Group { typ: text_of(text, child(v, 0)), mids }
+        }
+        1 => {
+            let stream_ids: Vec<str> = []
+            for i in 0..size_of(child(v, 3)) { stream_ids.push(text_of(text, child(child(v, 3), i))) }
+            .MsidSemantic { semantic: text_of(text, child(v, 1)), stream_ids }
+        }
+        2 => .IceLite
+        3 => .IceUfrag(text_of(text, v))
+        4 => .IcePwd(text_of(text, v))
+        5 => .IceOptions(text_of(text, v))
+        6 => .Fingerprint(fingerprint_of(text, v))
+        7 => .Setup(setup_of(v))
+        8 => .Candidate(candidate_of(text, line))
+        9 => .EndOfCandidates
+        _ => .Unused(text_of(text, v))
+    }
+}
+
+priv fn media_attribute_of(text: str, t: Tree) -> MediaAttribute {
+    let half = picked(t)
+    let line = picked(half)
+    let v = value_of(line)
+    match which(t) {
+        0 => match which(half) {
+            0 => .IceUfrag(text_of(text, v))
+            1 => .IcePwd(text_of(text, v))
+            2 => .IceOptions(text_of(text, v))
+            3 => .Fingerprint(fingerprint_of(text, v))
+            4 => .Setup(setup_of(v))
+            5 => .Mid(mid_of(text, v))
+            6 => .SctpPort(num_of(v).to_u16())
+            7 => .MaxMessageSize(num_of(v))
+            8 => .SctpInit(text_of(text, v))
+            9 => .ExtMap { id: num_of(child(v, 0)).to_u8(), ext: webrtc.rtp.Extension.from_sdp_uri(text_of(text, child(v, 3))) }
+            10 => match which(line) { 0 => .RecvOnly, 1 => .SendRecv, 2 => .SendOnly, _ => .Inactive }
+            11 => .Msid(Msid { stream_id: text_of(text, child(v, 0)), track_id: text_of(text, child(v, 2)) })
+            _ => .Rtcp(text_of(text, v))
+        }
+        1 => match which(half) {
+            0 => .RtcpMux
+            1 => .RtcpMuxOnly
+            2 => .RtcpRsize
+            3 => .Candidate(candidate_of(text, line))
+            4 => .EndOfCandidates
+            5 => {
+                let channels = child(v, 5)
+                .RtpMap { pt: pt_of(child(v, 0)), value: RtpMap {
+                    codec: webrtc.format.Codec.from_str(text_of(text, child(v, 2)))
+                    clock_rate: webrtc.media.Frequency.new(num_of(child(v, 4)).to_u32()) ?? webrtc.media.Frequency.SECONDS
+                    channels: if present(channels) { .Some(num_of(child(child(channels, 0), 1)).to_u8()) } else { .None }
+                } }
+            }
+            6 => .RtcpFb { pt: pt_of(child(v, 0)), value: text_of(text, child(v, 2)) }
+            7 => {
+                let body = value_of(picked(line))
+                let values: Vec<FormatParam> = if which(line) == 0 { FormatParam.parse_pairs(pairs_of(text, child(body, 2))) } else { [.Unknown] }
+                .Fmtp { pt: pt_of(child(body, 0)), values }
+            }
+            8 => rid_of(text, v)
+            9 => .Simulcast(simulcast_of(text, v))
+            10 => {
+                let ssrcs: Vec<webrtc.rtp.Ssrc> = []
+                for i in 0..size_of(child(v, 2)) { ssrcs.push(ssrc_of(child(child(v, 2), i))) }
+                .SsrcGroup { semantics: text_of(text, child(v, 0)), ssrcs }
+            }
+            _ => .Ssrc { ssrc: ssrc_of(child(v, 0)), attr: text_of(text, child(v, 2)), value: text_of(text, child(v, 4)) }
+        }
+        _ => .Unused(text_of(text, child(half, 2)))
+    }
+}
+
+priv fn pairs_of(text: str, t: Tree) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..size_of(t) { out.push((text_of(text, child(child(t, i), 1)), text_of(text, child(child(t, i), 3)))) }
+    out
+}
+
+priv fn rid_of(text: str, v: Tree) -> MediaAttribute {
+    let pt: Vec<webrtc.media.Pt> = []
+    let restriction: Vec<(str, str)> = []
+    let rest = child(v, 3)
+    if present(rest) {
+        let list = child(child(rest, 0), 1)
+        if present(list) {
+            for i in 0..size_of(child(child(list, 0), 1)) { pt.push(pt_of(child(child(child(list, 0), 1), i))) }
+        }
+        restriction = pairs_of(text, child(child(rest, 0), 2))
+    }
+    .Rid { id: RestrictionId { id: text_of(text, child(v, 0)), active: true }, send: which(child(v, 2)) == 0, pt, restriction }
+}
+
+/// Only the first of several alternatives of a layer is kept, as in Rust.
+priv fn layers_of(text: str, t: Tree) -> Vec<SimulcastLayer> {
+    let out: Vec<SimulcastLayer> = []
+    for i in 0..size_of(child(t, 2)) {
+        let group = child(child(t, 2), i)
+        let first = child(group, 0)
+        out.push(SimulcastLayer { restriction_id: RestrictionId { id: text_of(text, child(first, 1)), active: !present(child(first, 0)) } })
+    }
+    out
+}
+
+priv fn simulcast_of(text: str, v: Tree) -> Simulcast {
+    let one = layers_of(text, child(v, 0))
+    let more = child(v, 1)
+    let other: Vec<SimulcastLayer> = if present(more) { layers_of(text, child(child(more, 0), 1)) } else { [] }
+    if which(v) == 0 { Simulcast { send: move one, recv: move other } } else { Simulcast { send: move other, recv: move one } }
+}
+
+priv fn media_of(text: str, t: Tree) -> MediaLine {
+    let head = child(child(t, 0), 2)
+    let kind = child(head, 0)
+    let pts: Vec<webrtc.media.Pt> = []
+    for i in 0..size_of(picked(child(head, 6))) { pts.push(pt_of(child(picked(child(head, 6)), i))) }
+    let attrs: Vec<MediaAttribute> = []
+    for i in 0..size_of(child(t, 3)) { attrs.push(media_attribute_of(text, child(child(t, 3), i))) }
+    MediaLine {
+        typ: match which(kind) { 0 => .Audio, 1 => .Video, 2 => .Application, _ => .Unknown(text_of(text, picked(kind))) }
+        disabled: text_of(text, child(head, 2)) == "0"
+        proto: if which(child(head, 4)) == 0 { .Srtp } else { .Sctp }
+        pts
+        bw: bandwidth_of(text, child(t, 2))
+        attrs
+    }
+}
+
+priv fn sdp_of(text: str, move t: Tree) -> Sdp {
+    let media_lines: Vec<MediaLine> = []
+    let session = Session { id: 0, bw: .None, attrs: [] }
+    if move t is .List(parts) {
+        if parts.try_pop() is .Some(.List(sections)) {
+            for s in move sections {
+                if move s is .Section(line) { media_lines.push(move line) }
+            }
+        }
+        let head = parts[0]
+        session.id = num_of(child(head, 1))
+        session.bw = bandwidth_of(text, child(head, 4))
+        for i in 0..size_of(child(head, 7)) { session.attrs.push(session_attribute_of(text, child(child(head, 7), i))) }
+    }
+    Sdp { session: move session, media_lines }
+}
