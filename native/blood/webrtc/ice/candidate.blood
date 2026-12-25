@@ -1,9 +1,226 @@
+/// Building candidates, their priority and foundation, and their SDP text.
 namespace webrtc
 
-pub fn IceCreds.new() -> IceCreds needs { Native } fails { webrtc.crypto.DtlsError } { not_ported("IceCreds.new") }
-pub fn Candidate.host(_addr: std.sys.SocketAddr, _proto: webrtc.net.Protocol) -> Candidate fails { IceError } { not_ported("Candidate.host") }
-pub fn Candidate.server_reflexive(_addr: std.sys.SocketAddr, _base: std.sys.SocketAddr, _proto: webrtc.net.Protocol) -> Candidate fails { IceError } { not_ported("Candidate.server_reflexive") }
-pub fn Candidate.relayed(_addr: std.sys.SocketAddr, _local: std.sys.SocketAddr, _proto: webrtc.net.Protocol) -> Candidate fails { IceError } { not_ported("Candidate.relayed") }
-/// Reads `candidate:..`, with or without the leading `a=`.
-pub fn Candidate.from_sdp_string(_s: str) -> Candidate fails { IceError } { not_ported("Candidate.from_sdp_string") }
-pub fn Candidate.to_sdp_string(_c: Candidate) -> str { not_ported("Candidate.to_sdp_string") }
+pub fn IceCreds.new() -> IceCreds needs { Native } fails { webrtc.crypto.DtlsError } {
+    IceCreds { ufrag: webrtc.ice.random_id(16)?, pass: webrtc.ice.random_id(22)? }
+}
+
+impl std.Show for CandidateKind {
+    fn show(x: CandidateKind, mut s: str) {
+        s.push(match x { .Host => "host", .PeerReflexive => "prflx", .ServerReflexive => "srflx", .Relayed => "relay" })
+    }
+}
+
+impl std.Show for Candidate { fn show(x: Candidate, mut s: str) { s.push(x.to_sdp_string()) } }
+
+/// The address of a network interface.
+pub fn Candidate.host(addr: std.sys.SocketAddr, proto: webrtc.net.Protocol) -> Candidate fails { IceError } {
+    webrtc.ice.check_ip(addr)?
+    webrtc.ice.candidate(.Host, addr, addr, addr, proto)
+}
+
+/// The address a STUN server saw for `base`.
+pub fn Candidate.server_reflexive(addr: std.sys.SocketAddr, base: std.sys.SocketAddr, proto: webrtc.net.Protocol) -> Candidate fails { IceError } {
+    webrtc.ice.check_ip(addr)?
+    if addr.is_v4() != base.is_v4() { fail .BadCandidate("addr and base are different IP versions") }
+    webrtc.ice.candidate(.ServerReflexive, addr, base, base, proto)
+}
+
+/// An address allocated on a TURN server reached from `local`.
+pub fn Candidate.relayed(addr: std.sys.SocketAddr, local: std.sys.SocketAddr, proto: webrtc.net.Protocol) -> Candidate fails { IceError } {
+    webrtc.ice.check_ip(addr)?
+    webrtc.ice.candidate(.Relayed, addr, addr, local, proto)
+}
+
+/// Reads `candidate:..`. As in Rust, a leading `a=` is refused.
+pub fn Candidate.from_sdp_string(s: str) -> Candidate fails { IceError } {
+    match try webrtc.ice.parse_candidate(s) {
+        .Ok(c) => c.clone(),
+        .Err(e) => { fail .BadCandidate("${s}: ${e.message}") }
+    }
+}
+
+pub fn Candidate.to_sdp_string(c: Candidate) -> str {
+    let s = "candidate:${c.foundation_text()} ${c.component_id} ${c.proto} ${c.priority()} ${c.addr.ip()} ${c.addr.port()} typ ${c.kind}"
+    if c.raddr is .Some(raddr) { s.push(" raddr ${raddr.ip()} rport ${raddr.port()}") }
+    if c.tcptype is .Some(t) { s.push(" tcptype ${t}") }
+    if c.ufrag is .Some(ufrag) { s.push(" ufrag ${ufrag}") }
+    s
+}
+
+pub fn Candidate.set_ufrag(mut c: Candidate, ufrag: str) { c.ufrag = .Some(ufrag.clone()) }
+
+/// The given foundation, or Rust's hash of kind, base, related address and protocol. Text order follows priority.
+pub fn Candidate.foundation_text(c: Candidate) -> str {
+    if c.foundation is .Some(f) { return f.clone() }
+    let out = ""
+    webrtc.ice.push_hex(mut out, c.priority().swap_bytes().to_u64(), 8)
+    webrtc.ice.push_hex(mut out, webrtc.ice.foundation_hash(c), 1)
+    out
+}
+
+/// The given priority, or the one of RFC 8445 section 5.1.2.1.
+pub fn Candidate.priority(c: Candidate) -> u32 { webrtc.ice.priority_as(c, c.kind) }
+
+/// The priority a peer reflexive candidate found from here would have.
+pub fn Candidate.priority_prflx(c: Candidate) -> u32 { webrtc.ice.priority_as(c, .PeerReflexive) }
+
+pub fn Candidate.base_addr(c: Candidate) -> std.sys.SocketAddr { c.base ?? c.addr }
+
+pub fn Candidate.local_preference_or_default(c: Candidate) -> u32 {
+    c.local_preference ?? (if c.addr.is_v6() { 65_535 } else { 65_534 })
+}
+
+namespace webrtc.ice
+
+/// Rust's alphabet, which leaves out `w` and `W`.
+priv const ID_CHARS: [u8; 60] = b"abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVXYZ0123456789"
+
+/// `len` characters that are safe in an ICE credential, from OpenSSL's generator.
+pub fn random_id(len: u64) -> str needs { webrtc.Native } fails { webrtc.crypto.DtlsError } {
+    let out = ""
+    let pool: [u8; 32] = [0; 32]
+    while out.len() < len {
+        webrtc.random_bytes(mut pool)?
+        for b in pool {
+            // 240 is the largest multiple of 60 in a byte, so every character is equally likely.
+            if b < 240 && out.len() < len { out.push_byte(ID_CHARS[(b % 60).to_u64()]) }
+        }
+    }
+    out
+}
+
+/// A candidate for this side, before the agent gives it a preference.
+pub fn candidate(kind: webrtc.CandidateKind, addr: std.sys.SocketAddr, base: std.sys.SocketAddr, local: std.sys.SocketAddr, proto: webrtc.net.Protocol) -> webrtc.Candidate {
+    webrtc.Candidate {
+        foundation: .None
+        component_id: 1
+        proto
+        prio: .None
+        addr
+        base: .Some(base)
+        kind
+        tcptype: .None
+        raddr: if kind is .ServerReflexive | .Relayed { .Some(unspecified(addr)) } else { .None }
+        ufrag: .None
+        local
+        local_preference: .None
+        discarded: false
+    }
+}
+
+/// A candidate learned from a STUN message instead of signalling.
+pub fn peer_reflexive(proto: webrtc.net.Protocol, addr: std.sys.SocketAddr, base: std.sys.SocketAddr, prio: u32, foundation: Option<str>, ufrag: str) -> webrtc.Candidate {
+    let c = candidate(.PeerReflexive, addr, base, base, proto)
+    c.prio = .Some(prio)
+    c.foundation = foundation.clone()
+    c.ufrag = .Some(ufrag.clone())
+    c
+}
+
+/// Stands in for the real base address, which must not leave this machine.
+pub fn unspecified(addr: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    if addr.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+}
+
+pub fn check_ip(addr: std.sys.SocketAddr) fails { webrtc.IceError } {
+    let ok = match addr.ip() {
+        .V4(ip) => {
+            let b = ip.bits()
+            b >> 16 != 0xA9FE && b != 0xFFFF_FFFF && b >> 28 != 0xE && b != 0
+        }
+        .V6(ip) => ip.octets()[0] != 0xFF && ip != std.sys.Ipv6Addr.UNSPECIFIED,
+    }
+    if !ok { fail .BadCandidate("invalid ip ${addr.ip()}") }
+}
+
+pub fn priority_as(c: webrtc.Candidate, kind: webrtc.CandidateKind) -> u32 {
+    if c.prio is .Some(p) { return p }
+    let udp = c.proto is .Udp
+    let type_preference: u32 = match kind {
+        .Host => if udp { 126 } else { 90 },
+        .PeerReflexive => if udp { 110 } else { 80 },
+        .ServerReflexive => 100,
+        .Relayed => if udp { 2 } else if c.proto is .Tcp { 1 } else { 0 },
+    }
+    let prio = type_preference << 24 | c.local_preference_or_default() << 8 | (256 - c.component_id.to_u32())
+    assert prio >= 1 && prio < 0x8000_0000
+    prio
+}
+
+priv fn protocol_index(p: webrtc.net.Protocol) -> u8 { match p { .Udp => 0, .Tcp => 1, .SslTcp => 2, .Tls => 3 } }
+
+priv fn push_index(mut out: Vec<u8>, index: u8) {
+    out.push(index)
+    for _ in 0..7 { out.push(0) }
+}
+
+priv fn push_ip(mut out: Vec<u8>, ip: std.sys.IpAddr) {
+    match ip {
+        .V4(v) => {
+            push_index(mut out, 0)
+            for b in v.octets() { out.push(b) }
+        }
+        .V6(v) => {
+            push_index(mut out, 1)
+            for b in v.octets() { out.push(b) }
+        }
+    }
+}
+
+/// What Rust's `DefaultHasher` answers after hashing the same fields on a 64-bit little-endian machine.
+pub fn foundation_hash(c: webrtc.Candidate) -> u64 {
+    let data: Vec<u8> = Vec.with_capacity(64)
+    push_index(mut data, match c.kind { .Host => 0, .PeerReflexive => 1, .ServerReflexive => 2, .Relayed => 3 })
+    push_ip(mut data, c.base_addr().ip())
+    if c.raddr is .Some(raddr) { push_ip(mut data, raddr.ip()) }
+    push_index(mut data, protocol_index(c.proto))
+    siphash13(data)
+}
+
+/// SipHash-1-3 with a zero key.
+@overflow(wrap)
+priv fn siphash13(data: [u8]) -> u64 {
+    let v: [u64; 4] = [0x736F_6D65_7073_6575, 0x646F_7261_6E64_6F6D, 0x6C79_6765_6E65_7261, 0x7465_6462_7974_6573]
+    let at: u64 = 0
+    while at + 8 <= data.len() {
+        let m = std.bytes.load_u64_le(data, at)
+        v[3] ^= m
+        sip_round(mut v)
+        v[0] ^= m
+        at += 8
+    }
+    let last = data.len() << 56
+    for i in at..data.len() { last |= data[i].to_u64() << (8 * (i - at)) }
+    v[3] ^= last
+    sip_round(mut v)
+    v[0] ^= last
+    v[2] ^= 0xFF
+    for _ in 0..3 { sip_round(mut v) }
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+@overflow(wrap)
+priv fn sip_round(mut v: [u64; 4]) {
+    v[0] += v[1]
+    v[1] = v[1].rotate_left(13) ^ v[0]
+    v[0] = v[0].rotate_left(32)
+    v[2] += v[3]
+    v[3] = v[3].rotate_left(16) ^ v[2]
+    v[0] += v[3]
+    v[3] = v[3].rotate_left(21) ^ v[0]
+    v[2] += v[1]
+    v[1] = v[1].rotate_left(17) ^ v[2]
+    v[2] = v[2].rotate_left(32)
+}
+
+/// Lowercase hexadecimal with at least `width` digits.
+pub fn push_hex(mut out: str, v: u64, width: u64) {
+    let digits: view str = "0123456789abcdef"
+    let n: u64 = 16
+    while n > width && n > 1 && v >> (4 * (n - 1)) == 0 { n -= 1 }
+    while n > 0 {
+        n -= 1
+        out.push_byte(digits.byte((v >> (4 * n)) & 15))
+    }
+}

@@ -1,0 +1,13 @@
+namespace webrtc.ice
+
+/// The local preference Rust gives a candidate: 65535, 65533, .. for IPv6 and one less for IPv4, each
+/// kind in its own range. `same_kind` is how many of its kind and IP version there already are.
+pub fn default_local_preference(c: webrtc.Candidate, same_kind: u64) -> u32 {
+    let ipv6 = c.addr.is_v6()
+    let start: u32 = match c.kind {
+        .Host => 65_535, .PeerReflexive => 49_151, .ServerReflexive => 32_767, .Relayed => 16_383,
+    }
+    // A relay reached over the other IP version is likely to be translated on the way.
+    let crossing: u32 = if c.kind is .Relayed && c.local.is_v4() == ipv6 { 1000 } else { 0 }
+    start - (if ipv6 { 0 } else { 1 }) - same_kind.to_u32() * 2 - crossing
+}

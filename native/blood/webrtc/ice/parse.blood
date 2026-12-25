@@ -1,0 +1,106 @@
+/// Reading a candidate line. The messages are Rust's, because they are shown to people.
+namespace webrtc.ice
+
+pub struct BadLine { pub message: str }
+
+priv fn is_whitespace(c: u32) -> bool {
+    if c < 0x80 { return c == ' ' || (c >= '\t' && c <= '\r') }
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028
+        || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// The next word at or after `at`, which moves past it.
+priv fn next_word(s: str, mut at: u64) -> Option<view str> from { s } {
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !is_whitespace(d.c) { break }
+        at += d.len
+    }
+    if at >= s.len() { return .None }
+    let from = at
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if is_whitespace(d.c) { break }
+        at += d.len
+    }
+    .Some(s[from..at])
+}
+
+priv fn word(s: str, mut at: u64, missing: str) -> view str from { s } fails { BadLine } {
+    let .Some(w) = next_word(s, mut at) else { fail BadLine { message: "missing ${missing}" } }
+    w
+}
+
+/// Rust's `parse` for unsigned integers: decimal, with an optional `+`.
+priv fn number(s: str, max: u64, what: str) -> u64 fails { BadLine } {
+    let from: u64 = if s.len() > 1 && s.byte(0) == '+' { 1 } else { 0 }
+    let v: u64 = 0
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail BadLine { message: "bad ${what}: invalid digit found in string" } }
+        v = v * 10 + (c - '0').to_u64()
+        if v > max { fail BadLine { message: "bad ${what}: number too large to fit in target type" } }
+    }
+    v
+}
+
+priv fn ip_addr(s: str, what: str) -> std.sys.IpAddr fails { BadLine } {
+    std.sys.IpAddr.parse(s) catch { _ => fail BadLine { message: "bad ${what}: invalid IP address syntax" } }
+}
+
+pub fn parse_candidate(line: str) -> webrtc.Candidate fails { BadLine } {
+    if !line.starts_with("candidate:") { fail BadLine { message: "missing 'candidate:' prefix" } }
+    let s: view str = line[10..]
+    let at: u64 = 0
+    let foundation = word(s, mut at, "foundation")?
+    let component_id = number(word(s, mut at, "component-id")?, 0xFFFF, "component-id")?.to_u16()
+    let proto_text = word(s, mut at, "protocol")?
+    let .Some(proto) = webrtc.net.Protocol.parse(proto_text) else { fail BadLine { message: "invalid protocol: ${proto_text}" } }
+    let prio = number(word(s, mut at, "priority")?, 0xFFFF_FFFF, "priority")?.to_u32()
+    let ip = ip_addr(word(s, mut at, "address")?, "address")?
+    let port = number(word(s, mut at, "port")?, 0xFFFF, "port")?.to_u16()
+    match next_word(s, mut at) {
+        .Some(w) => { if w != "typ" { fail BadLine { message: "expected 'typ', got: Some(${quoted(w)})" } } }
+        .None => { fail BadLine { message: "expected 'typ', got: None" } }
+    }
+    let kind_text = word(s, mut at, "candidate type")?
+    let kind: webrtc.CandidateKind = match kind_text {
+        "host" => .Host, "prflx" => .PeerReflexive, "srflx" => .ServerReflexive, "relay" => .Relayed,
+        _ => { fail BadLine { message: "unknown candidate type: ${kind_text}" } }
+    }
+
+    let raddr: Option<std.sys.IpAddr> = .None
+    let rport: Option<u16> = .None
+    let tcptype: Option<webrtc.net.TcpType> = .None
+    let ufrag: Option<str> = .None
+    while next_word(s, mut at) is .Some(key) {
+        match key {
+            "raddr" => { raddr = .Some(ip_addr(word(s, mut at, "raddr value")?, "raddr")?) }
+            "rport" => { rport = .Some(number(word(s, mut at, "rport value")?, 0xFFFF, "rport")?.to_u16()) }
+            "tcptype" => {
+                tcptype = webrtc.net.TcpType.parse(word(s, mut at, "tcptype value")?)
+                if tcptype.is_none() { fail BadLine { message: "bad tcptype: invalid TCP type (expected: active, passive, or so)" } }
+            }
+            "ufrag" => { ufrag = .Some(word(s, mut at, "ufrag value")?.to_owned()) }
+            // An extension is a name and a value.
+            _ => { let _ = next_word(s, mut at) }
+        }
+    }
+
+    let addr = std.sys.SocketAddr.from_ip(ip, port)
+    webrtc.Candidate {
+        foundation: .Some(foundation.to_owned())
+        component_id
+        proto
+        prio: .Some(prio)
+        addr
+        base: .None
+        kind
+        tcptype
+        raddr: match (raddr, rport) { (.Some(i), .Some(p)) => .Some(std.sys.SocketAddr.from_ip(i, p)), _ => .None }
+        ufrag: move ufrag
+        local: if kind is .Host { addr } else { unspecified(addr) }
+        local_preference: .None
+        discarded: false
+    }
+}

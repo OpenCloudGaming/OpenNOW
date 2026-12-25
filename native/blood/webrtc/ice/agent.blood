@@ -1,0 +1,516 @@
+/// The ICE agent of RFC 8445: candidates, pairs, nomination and connection state, without sockets.
+///
+/// Feed it with [[IceAgent.handle_packet]] and [[IceAgent.handle_timeout]], then empty
+/// [[IceAgent.poll_event]] and [[IceAgent.poll_transmit]] and sleep until [[IceAgent.poll_timeout]].
+namespace webrtc.ice
+
+/// The foundation of a remote candidate that only a STUN request has told us about.
+priv const DISCOVERED_FOUNDATION: str = "tmp_prflx"
+priv const MAX_QUEUED_REQUESTS: u64 = 100
+priv const DEFAULT_MAX_PAIRS: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub struct IceAgentStats {
+    pub bind_request_sent: u64 = 0
+    pub bind_success_recv: u64 = 0
+    pub bind_request_recv: u64 = 0
+    pub discovered_recv_count: u64 = 0
+    pub nomination_send_count: u64 = 0
+}
+
+@derive(Eq)
+pub enum IceAgentEvent {
+    /// The local credentials to signal, at the start and after a restart.
+    IceRestart(webrtc.IceCreds)
+    IceConnectionStateChange(webrtc.IceConnectionState)
+    /// A source address the peer has proven to be its own; traffic from it belongs to this agent.
+    DiscoveredRecv { proto: webrtc.net.Protocol, source: std.sys.SocketAddr }
+    /// Where to send from now on.
+    NominatedSend { proto: webrtc.net.Protocol, source: std.sys.SocketAddr, destination: std.sys.SocketAddr }
+}
+
+/// A binding request, kept while the remote credentials are not known yet.
+priv struct StunRequest {
+    now: u64
+    proto: webrtc.net.Protocol
+    source: std.sys.SocketAddr
+    destination: std.sys.SocketAddr
+    trans_id: TransId
+    prio: u32
+    use_candidate: bool
+    remote_ufrag: Vec<u8>
+    ice_controlling: Option<u64>
+    ice_controlled: Option<u64>
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Source { proto: u8, addr: std.sys.SocketAddr }
+
+pub struct IceAgent {
+    priv rng: webrtc.Rng
+    priv last_now: Option<u64> = .None
+    priv timing_advance: u64 = 50_000_000
+    priv ice_lite: bool = false
+    priv max_candidate_pairs: u64 = DEFAULT_MAX_PAIRS
+    priv local_credentials: webrtc.IceCreds
+    priv remote_credentials: Option<webrtc.IceCreds>
+    priv controlling: bool = false
+    priv control_tie_breaker: u64
+    priv state: webrtc.IceConnectionState = .New
+    /// Candidates are never removed, only marked `discarded`, because pairs refer to them by index.
+    priv local_candidates: Vec<webrtc.Candidate>
+    priv remote_candidates: Vec<webrtc.Candidate>
+    /// Highest priority first.
+    priv candidate_pairs: Vec<CandidatePair>
+    priv next_pair_id: u64 = 0
+    priv transmit: std.VecDeque<webrtc.net.Transmit>
+    priv events: std.VecDeque<IceAgentEvent>
+    priv stun_server_queue: std.VecDeque<StunRequest>
+    /// Sorted.
+    priv discovered_recv: Vec<Source>
+    priv nominated_send: Option<u64> = .None
+    priv stats: IceAgentStats
+    priv timing: StunTiming
+    priv local_preference: fn(webrtc.Candidate, u64) -> u32
+    priv mtu: u64 = webrtc.net.DATAGRAM_MTU_TARGET
+    priv mtu_warn: u64 = webrtc.net.DATAGRAM_MTU_WARN
+}
+
+/// `rng` makes the tie-breaker and the transaction ids; a fixed seed replays a connection.
+pub fn IceAgent.new(move local_credentials: webrtc.IceCreds, move rng: webrtc.Rng) -> IceAgent {
+    let control_tie_breaker = rng.next_u64()
+    IceAgent {
+        rng: move rng
+        local_credentials: move local_credentials
+        remote_credentials: .None
+        control_tie_breaker
+        local_candidates: []
+        remote_candidates: []
+        candidate_pairs: []
+        transmit: std.VecDeque.new()
+        events: std.VecDeque.new()
+        stun_server_queue: std.VecDeque.new()
+        discovered_recv: []
+        stats: IceAgentStats {}
+        timing: StunTiming {}
+        local_preference: default_local_preference
+    }
+}
+
+/// No message is longer than `mtu`. `warn` is only kept for the caller.
+pub fn IceAgent.set_mtu(mut a: IceAgent, mtu: u64, warn: u64) {
+    a.mtu = mtu
+    a.mtu_warn = warn
+}
+pub fn IceAgent.mtu(a: IceAgent) -> u64 { a.mtu }
+pub fn IceAgent.mtu_warn(a: IceAgent) -> u64 { a.mtu_warn }
+pub fn IceAgent.set_control_tie_breaker(mut a: IceAgent, tie_breaker: u64) { a.control_tie_breaker = tie_breaker }
+pub fn IceAgent.set_max_candidate_pairs(mut a: IceAgent, max: u64) { a.max_candidate_pairs = max }
+pub fn IceAgent.ice_lite(a: IceAgent) -> bool { a.ice_lite }
+pub fn IceAgent.set_ice_lite(mut a: IceAgent, enabled: bool) { a.ice_lite = enabled }
+/// The shortest wait between two calls of [[IceAgent.handle_timeout]].
+pub fn IceAgent.set_timing_advance(mut a: IceAgent, duration: u64) { a.timing_advance = duration }
+pub fn IceAgent.local_credentials(a: IceAgent) -> view webrtc.IceCreds { a.local_credentials }
+pub fn IceAgent.set_local_credentials(mut a: IceAgent, move creds: webrtc.IceCreds) { a.local_credentials = move creds }
+pub fn IceAgent.remote_credentials(a: IceAgent) -> Option<webrtc.IceCreds> { a.remote_credentials.clone() }
+pub fn IceAgent.set_remote_credentials(mut a: IceAgent, move creds: webrtc.IceCreds) { a.remote_credentials = .Some(move creds) }
+
+pub fn IceAgent.set_initial_stun_rto(mut a: IceAgent, timeout: u64) {
+    if a.timing.initial_rto == timeout { return }
+    a.timing.initial_rto = timeout
+    a.forget_next_attempts()
+}
+
+pub fn IceAgent.set_max_stun_rto(mut a: IceAgent, timeout: u64) {
+    if a.timing.max_rto == timeout { return }
+    a.timing.max_rto = timeout
+    a.forget_next_attempts()
+}
+
+pub fn IceAgent.set_max_stun_retransmits(mut a: IceAgent, num: u64) { a.timing.max_retransmits = num }
+
+/// Replaces [[default_local_preference]] for candidates added from now on.
+pub fn IceAgent.set_local_preference(mut a: IceAgent, f: fn(webrtc.Candidate, u64) -> u32) { a.local_preference = f }
+
+priv fn IceAgent.forget_next_attempts(mut a: IceAgent) {
+    for p in mut a.candidate_pairs { p.next_attempt = .None }
+}
+
+/// How long a peer can stay silent before the agent gives up on it.
+pub fn IceAgent.ice_timeout(a: IceAgent) -> u64 { a.timing.timeout() }
+
+pub fn IceAgent.controlling(a: IceAgent) -> bool { a.controlling }
+pub fn IceAgent.set_controlling(mut a: IceAgent, v: bool) { a.controlling = v }
+pub fn IceAgent.state(a: IceAgent) -> webrtc.IceConnectionState { a.state }
+pub fn IceAgent.stats(a: IceAgent) -> IceAgentStats { a.stats }
+
+priv fn in_use(cs: Vec<webrtc.Candidate>) -> Vec<webrtc.Candidate> {
+    let out: Vec<webrtc.Candidate> = []
+    for c in cs { if !c.discarded { out.push(c.clone()) } }
+    out
+}
+
+/// The candidates that are not invalidated.
+pub fn IceAgent.local_candidates(a: IceAgent) -> Vec<webrtc.Candidate> { in_use(a.local_candidates) }
+pub fn IceAgent.remote_candidates(a: IceAgent) -> Vec<webrtc.Candidate> { in_use(a.remote_candidates) }
+
+/// Whether a check to `addr` has succeeded.
+pub fn IceAgent.has_viable_remote_candidate(a: IceAgent, addr: std.sys.SocketAddr) -> bool {
+    for p in a.candidate_pairs {
+        if p.state is .Succeeded && a.remote_candidates[p.remote_idx].addr == addr { return true }
+    }
+    false
+}
+
+/// Adds a candidate of this side and pairs it. `.None` when it is redundant or not usable, else its
+/// index for [[IceAgent.local_candidate]], where it has its priority and ufrag.
+pub fn IceAgent.add_local_candidate(mut a: IceAgent, move c: webrtc.Candidate) -> Option<u64> {
+    let ipv6 = c.addr.is_v6()
+    if a.ice_lite && !(c.kind is .Host) { return .None }
+    let same_kind: u64 = 0
+    for v in a.local_candidates { if v.kind == c.kind && v.addr.is_v6() == ipv6 { same_kind += 1 } }
+    let calculate = a.local_preference
+    let pref = calculate(c, same_kind)
+    c.local_preference = .Some(pref)
+    c.set_ufrag(a.local_credentials.ufrag)
+
+    let idx = a.local_candidates.len()
+    let existing: Option<u64> = .None
+    for i in 0..a.local_candidates.len() {
+        let v = a.local_candidates[i]
+        if v.addr == c.addr && v.base_addr() == c.base_addr() && v.proto == c.proto {
+            existing = .Some(i)
+            break
+        }
+    }
+    let revived = false
+    if existing is .Some(i) {
+        let other = a.local_candidates[i]
+        if other.discarded && c.kind == other.kind && c.raddr == other.raddr {
+            revived = true
+            idx = i
+        } else if c.priority() < other.priority() {
+            return .None
+        }
+        a.local_candidates[i].discarded = !revived
+        if !revived { a.candidate_pairs.retain { p => p.local_idx != i } }
+    }
+    if !revived { a.local_candidates.push(move c) }
+
+    let remotes: Vec<u64> = []
+    for i in 0..a.remote_candidates.len() {
+        let v = a.remote_candidates[i]
+        if !v.discarded && v.addr.is_v6() == ipv6 { remotes.push(i) }
+    }
+    a.form_pairs([idx], remotes)
+    .Some(idx)
+}
+
+pub fn IceAgent.local_candidate(a: IceAgent, idx: u64) -> view webrtc.Candidate { a.local_candidates[idx] }
+
+priv fn equivalent(a: webrtc.Candidate, b: webrtc.Candidate) -> bool {
+    a.addr == b.addr && a.base_addr() == b.base_addr() && a.kind == b.kind && a.raddr == b.raddr
+}
+
+/// Adds a candidate the peer signalled, and pairs it.
+pub fn IceAgent.add_remote_candidate(mut a: IceAgent, move c: webrtc.Candidate) {
+    if c.component_id != 1 { return }
+    if a.remote_credentials is .Some(creds) {
+        if c.ufrag is .Some(ufrag) {
+            if ufrag != creds.ufrag { return }
+        }
+    }
+    c.ufrag = .None
+
+    let idx: Option<u64> = .None
+    for p in a.candidate_pairs {
+        let o = a.remote_candidates[p.remote_idx]
+        if equivalent(c, o) && c.proto == o.proto {
+            if !o.discarded { return }
+            idx = .Some(p.remote_idx)
+            break
+        }
+    }
+    let discovered: Option<u64> = .None
+    for i in 0..a.remote_candidates.len() {
+        let v = a.remote_candidates[i]
+        if v.kind is .PeerReflexive && v.addr == c.addr && v.foundation == .Some(DISCOVERED_FOUNDATION) {
+            discovered = .Some(i)
+            break
+        }
+    }
+
+    let ipv6 = c.addr.is_v6()
+    let remote_idx = a.remote_candidates.len()
+    if discovered is .Some(i) {
+        a.remote_candidates[i] = move c
+        remote_idx = i
+    } else if idx is .Some(i) {
+        a.remote_candidates[i].discarded = false
+        remote_idx = i
+    } else {
+        a.remote_candidates.push(move c)
+    }
+
+    let locals: Vec<u64> = []
+    for i in 0..a.local_candidates.len() {
+        let v = a.local_candidates[i]
+        if !v.discarded && v.addr.is_v6() == ipv6 { locals.push(i) }
+    }
+    a.form_pairs(locals, [remote_idx])
+}
+
+/// The pair for two candidates as they are now.
+priv fn new_pair(mut a: IceAgent, local_idx: u64, remote_idx: u64) -> CandidatePair {
+    let prio = pair_prio(a.controlling, a.remote_candidates[remote_idx].priority(), a.local_candidates[local_idx].priority())
+    a.next_pair_id += 1
+    CandidatePair.new(a.next_pair_id, local_idx, remote_idx, prio)
+}
+
+/// The first pair that sends the same packets as these two candidates would.
+priv fn IceAgent.redundant_pair(a: IceAgent, local_idx: u64, remote_idx: u64) -> Option<u64> {
+    let local = a.local_candidates[local_idx]
+    let remote = a.remote_candidates[remote_idx]
+    for i in 0..a.candidate_pairs.len() {
+        let l = a.local_candidates[a.candidate_pairs[i].local_idx]
+        let r = a.remote_candidates[a.candidate_pairs[i].remote_idx]
+        if local.base_addr() == l.base_addr() && remote.addr == r.addr && local.proto == l.proto && remote.proto == r.proto {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sort_pairs(mut a: IceAgent) {
+    a.candidate_pairs.sort_by { x, y => y.prio.cmp(x.prio) }
+}
+
+priv fn IceAgent.form_pairs(mut a: IceAgent, local_idxs: Vec<u64>, remote_idxs: Vec<u64>) {
+    for l in local_idxs {
+        for r in remote_idxs {
+            if a.local_candidates[l].proto != a.remote_candidates[r].proto { continue }
+            let pair = new_pair(mut a, l, r)
+            let .Some(i) = a.redundant_pair(l, r) else {
+                a.candidate_pairs.push(move pair)
+                continue
+            }
+            if a.candidate_pairs[i].prio >= pair.prio { continue }
+            pair.copy_nomination(a.candidate_pairs[i])
+            if a.ice_lite {
+                pair.remote_binding_requests = a.candidate_pairs[i].remote_binding_requests
+                pair.remote_binding_request_time = a.candidate_pairs[i].remote_binding_request_time
+            }
+            a.candidate_pairs[i] = move pair
+        }
+    }
+    sort_pairs(mut a)
+    a.candidate_pairs.truncate(a.max_candidate_pairs)
+}
+
+/// Stops using a candidate of either side. False when there is none like it in use.
+pub fn IceAgent.invalidate_candidate(mut a: IceAgent, c: webrtc.Candidate) -> bool {
+    for i in 0..a.local_candidates.len() {
+        if !equivalent(a.local_candidates[i], c) { continue }
+        if a.local_candidates[i].discarded { break }
+        a.local_candidates[i].discarded = true
+        a.candidate_pairs.retain { p => p.local_idx != i }
+        return true
+    }
+    for i in 0..a.remote_candidates.len() {
+        if !equivalent(a.remote_candidates[i], c) { continue }
+        if a.remote_candidates[i].discarded { break }
+        a.remote_candidates[i].discarded = true
+        a.candidate_pairs.retain { p => p.remote_idx != i }
+        return true
+    }
+    false
+}
+
+/// Starts over with new credentials. The remote credentials and candidates have to be signalled again.
+pub fn IceAgent.ice_restart(mut a: IceAgent, move local_credentials: webrtc.IceCreds, keep_local_candidates: bool) {
+    a.remote_credentials = .None
+    a.remote_candidates.clear()
+    a.candidate_pairs.clear()
+    a.transmit.clear()
+    a.events.clear()
+    a.discovered_recv.clear()
+    if keep_local_candidates {
+        for c in mut a.local_candidates { c.set_ufrag(local_credentials.ufrag) }
+    } else {
+        a.local_candidates.clear()
+    }
+    a.local_credentials = move local_credentials
+    emit(mut a, .IceRestart(a.local_credentials.clone()))
+    set_state(mut a, .Checking)
+}
+
+/// Pairs all candidates in use again, for when timeouts have removed pairs.
+pub fn IceAgent.recreate_candidate_pairs(mut a: IceAgent) {
+    a.candidate_pairs.clear()
+    let locals: Vec<u64> = []
+    for i in 0..a.local_candidates.len() { if !a.local_candidates[i].discarded { locals.push(i) } }
+    let remotes: Vec<u64> = []
+    for i in 0..a.remote_candidates.len() { if !a.remote_candidates[i].discarded { remotes.push(i) } }
+    a.form_pairs(locals, remotes)
+    set_state(mut a, .Checking)
+}
+
+/// Whether a message is for this agent and signed with the right password.
+pub fn IceAgent.accepts_message(a: IceAgent, m: StunMessage) -> bool needs { webrtc.Native } {
+    if !(m.method is .Binding) { return false }
+    match m.class {
+        .Indication => false,
+        .Request => {
+            let .Some((local, remote)) = m.split_username() else { return false }
+            if local != std.bytes.of_str(a.local_credentials.ufrag)[..] { return false }
+            if a.remote_credentials is .Some(creds) {
+                if remote != std.bytes.of_str(creds.ufrag)[..] { return false }
+            }
+            m.verify(a.local_credentials.pass)
+        }
+        .Success | .Failure => {
+            if pair_of(a, m.trans_id).is_none() { return false }
+            let .Some(creds) = a.remote_credentials else { return false }
+            m.verify(creds.pass)
+        }
+    }
+}
+
+/// The pair that sent a check with this id.
+priv fn pair_of(a: IceAgent, id: TransId) -> Option<u64> {
+    for i in 0..a.candidate_pairs.len() {
+        if a.candidate_pairs[i].binding_attempt(id).is_some() { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes a message in. False when it is not accepted.
+pub fn IceAgent.handle_packet(mut a: IceAgent, now: u64, packet: StunPacket) -> bool needs { webrtc.Native } {
+    let m = packet.message
+    if !a.accepts_message(m) { return false }
+    match m.class {
+        .Request => { receive_request(mut a, now, packet) }
+        .Success => { receive_response(mut a, now, m) }
+        .Failure => { receive_error(mut a, m) }
+        .Indication => {}
+    }
+    emit(mut a, .DiscoveredRecv { proto: packet.proto, source: packet.source })
+    true
+}
+
+/// Moves time on: gives up on dead pairs and sends at most one message.
+pub fn IceAgent.handle_timeout(mut a: IceAgent, now: u64) needs { webrtc.Native } {
+    if a.state is .New { emit(mut a, .IceRestart(a.local_credentials.clone())) }
+    evaluate_state(mut a, now)
+
+    if a.remote_credentials.is_some() {
+        let timeout = a.timing.timeout()
+        while a.stun_server_queue.front() is .Some(r) {
+            if webrtc.since(now, r.now) < timeout { break }
+            let _ = a.stun_server_queue.pop_front()
+        }
+        if a.stun_server_queue.pop_front() is .Some(request) {
+            answer_request(mut a, request)
+            return
+        }
+    }
+
+    a.last_now = .Some(now)
+    evaluate_nomination(mut a)
+
+    let before = a.candidate_pairs.len()
+    let ice_lite = a.ice_lite
+    let timing = a.timing
+    a.candidate_pairs.retain { p => if ice_lite { p.is_ice_lite_alive(now) } else { p.is_still_possible(now, timing) } }
+    if a.candidate_pairs.len() != before {
+        evaluate_nomination(mut a)
+        evaluate_state(mut a, now)
+    }
+
+    if a.remote_credentials.is_none() { return }
+    if ice_lite {
+        // Starts the clock of a pair the peer has not used yet.
+        for p in mut a.candidate_pairs {
+            if p.remote_binding_request_time.is_none() { p.increase_remote_binding_requests(now) }
+        }
+        return
+    }
+    if a.next_attempt(now) is .Some((idx, deadline)) {
+        if now >= deadline { send_request(mut a, now, idx) }
+    }
+}
+
+/// The pair whose check is due first; the first of equals.
+priv fn IceAgent.next_attempt(mut a: IceAgent, now: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for i in 0..a.candidate_pairs.len() {
+        let at = a.candidate_pairs[i].next_binding_attempt(now, a.timing)
+        let sooner = match best { .Some((_, t)) => at < t, .None => true }
+        if sooner { best = .Some((i, at)) }
+    }
+    best
+}
+
+pub fn IceAgent.poll_transmit(mut a: IceAgent) -> Option<webrtc.net.Transmit> { a.transmit.pop_front() }
+
+/// When to call [[IceAgent.handle_timeout]] next. `.None` before its first call.
+pub fn IceAgent.poll_timeout(mut a: IceAgent) -> Option<u64> {
+    let .Some(last_now) = a.last_now else { return .None }
+    let soonest = webrtc.after(last_now, a.timing_advance)
+    if !a.stun_server_queue.is_empty() || !a.transmit.is_empty() { return .Some(soonest) }
+    let next: Option<(u64, u64)> = if a.ice_lite { .None } else { a.next_attempt(last_now) }
+    match next {
+        .Some((_, at)) => .Some(std.num.max(at, soonest)),
+        .None => .Some(webrtc.after(last_now, 3 * webrtc.NS_PER_SEC)),
+    }
+}
+
+pub fn IceAgent.poll_event(mut a: IceAgent) -> Option<IceAgentEvent> { a.events.pop_front() }
+
+priv fn emit(mut a: IceAgent, move event: IceAgentEvent) {
+    match event {
+        .DiscoveredRecv { proto, source } => {
+            if !a.discover(proto, source) { return }
+            a.stats.discovered_recv_count += 1
+        }
+        .NominatedSend { .. } => { a.stats.nomination_send_count += 1 }
+        _ => {}
+    }
+    a.events.push_back(move event)
+}
+
+/// False when the source is known already.
+priv fn IceAgent.discover(mut a: IceAgent, proto: webrtc.net.Protocol, addr: std.sys.SocketAddr) -> bool {
+    let source = Source { proto: protocol_index(proto), addr }
+    let lo: u64 = 0
+    let hi = a.discovered_recv.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.discovered_recv[mid] < source { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < a.discovered_recv.len() && a.discovered_recv[lo] == source { return false }
+    (try a.discovered_recv.insert(lo, source)) is .Ok(_)
+}
+
+/// Round trip of the newest answered check of the nominated pair.
+pub fn IceAgent.nominated_pair_rtt(a: IceAgent) -> Option<u64> {
+    let .Some(i) = nominated_pair(a) else { return .None }
+    a.candidate_pairs[i].last_successful_rtt()
+}
+
+/// Sum of the round trips of the nominated pair.
+pub fn IceAgent.nominated_pair_total_rtt(a: IceAgent) -> Option<u64> {
+    let .Some(i) = nominated_pair(a) else { return .None }
+    .Some(a.candidate_pairs[i].total_round_trip_time)
+}
+
+pub fn IceAgent.nominated_pair_responses_received(a: IceAgent) -> Option<u64> {
+    let .Some(i) = nominated_pair(a) else { return .None }
+    .Some(a.candidate_pairs[i].responses_received)
+}
+
+priv fn nominated_pair(a: IceAgent) -> Option<u64> {
+    let .Some(id) = a.nominated_send else { return .None }
+    for i in 0..a.candidate_pairs.len() { if a.candidate_pairs[i].id == id { return .Some(i) } }
+    .None
+}
