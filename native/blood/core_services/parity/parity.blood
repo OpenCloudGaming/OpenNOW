@@ -26,11 +26,12 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Onl
         std.Malformed { .. } => 3
         NotFound { .. } => 4
         core_app.Failure { .. } => 5
+        core_app.json.Error { .. } => 6
     }
 }
 
 priv fn answer(operation: str, input: str, mut redactor: core_services.diagnostics.Redactor) -> Option<str>
-    needs { std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, base.net.Online, std.os.Libc, core_services.media.Sys } fails { std.sys.IoError, std.Malformed, NotFound, core_app.Failure, core_app.json.Error } {
     if operation == "redact-trace" { return .Some(redactor.redact_trace(input, std.u64.MAX)) }
     if operation == "redact-480" { return .Some(redactor.redact_trace(input, 480)) }
     if operation == "redact-20" { return .Some(redactor.redact_trace(input, 20)) }
@@ -50,6 +51,7 @@ priv fn answer(operation: str, input: str, mut redactor: core_services.diagnosti
     if operation == "log-files" { return .Some(log_files(value)?) }
     if operation == "analytics" { return .Some(analytics(value)?) }
     if operation == "thanks" { return .Some(thanks(value)) }
+    if operation == "artwork" { return .Some(artwork(value)?) }
     if operation == "media" { return .Some(media(value)?) }
     if operation == "reports" { return .Some(reports(value)?) }
     if operation == "profiles" { return .Some(profiles(value)?) }
@@ -308,4 +310,46 @@ priv fn media(input: core_app.json.Value) -> str needs { core_services.media.Hos
         out.push(core_app.json.strings(left).to_text())
         "${std.text.join(out, "\n").replace(root, "ROOT")}\n"
     }
+}
+
+priv fn artwork(input: core_app.json.Value) -> str
+    needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, core_app.json.Error } {
+    let root = "${std.sys.Fs.resolve(".")?}/${input.index("root").str_or("")}"
+    let version = "$root/artwork-cache/v1"
+    std.sys.Fs.make_dir_all("$version/objects")?
+    let files = input.index("files")
+    for i in 0..files.len() {
+        let file = files.index_at(i)
+        core_services.files.write("$version/${file.index("name").str_or("")}", file.index("text").str_or(""))?
+    }
+    let out = ""
+    let cache = core_services.artwork_cache.ArtworkCache.new(root)
+    defer core_services.artwork_cache.ArtworkCache.release(move cache)
+    let urls = input.index("urls")
+    for i in 0..urls.len() {
+        // Without a download loop, a miss stays pending.
+        let request = core_app.json.Object.new().with("sourceUrl", urls.index_at(i).to_value()).into_value()
+        let answer = match try cache.resolve(request, .Null) {
+            .Ok(found) => {
+                let start = "${found.index("status").str_or("")} ${found.index("sourceUrl").str_or("")}"
+                if found.index("cached").is_true() { "$start ${found.index("artworkUrl").str_or("")} ${found.index("filePath").str_or("")}" } else { start }
+            }
+            .Err(e) => e.message.clone()
+        }
+        out.push("${answer.replace(root, "ROOT")}\n")
+    }
+    cache.close()
+    let saved = core_app.json.parse(std.sys.Fs.read("$version/index.json")?)?.index("entries").to_value().into_object() ?? core_app.json.Object.new()
+    for i in 0..saved.len() {
+        let entry = saved.value_at(i)
+        let old = (entry.index("lastAccessMs").as_u64() ?? 0) > 1 << 50
+        out.push("${saved.key_at(i)} ${entry.index("extension").to_value().to_text()} ${entry.index("sizeBytes").to_value().to_text()} $old\n")
+    }
+    for part in [version.clone(), "$version/objects"] {
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list(part)? { names.push(entry.name.clone()) }
+        names.sort()
+        out.push("${std.text.join(names, " ")}\n")
+    }
+    out
 }

@@ -273,6 +273,54 @@ mod media {
     }
 }
 
+mod proxy {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/proxy.rs"));
+}
+
+mod artwork_cache {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/artwork_cache.rs"));
+
+    /// Opens a cache on the given files and looks each URL up without downloading any.
+    pub fn parity(input: &str) -> String {
+        let input: Value = serde_json::from_str(input).unwrap();
+        let root = std::env::current_dir().unwrap().join(input["root"].as_str().unwrap());
+        let version = root.join("artwork-cache/v1");
+        fs::create_dir_all(version.join("objects")).unwrap();
+        for file in input["files"].as_array().unwrap() {
+            fs::write(version.join(file["name"].as_str().unwrap()), file["text"].as_str().unwrap()).unwrap();
+        }
+        let cache = ArtworkCache::new(&root, mpsc::channel().0);
+        let mut output = String::new();
+        for url in input["urls"].as_array().unwrap() {
+            let answer = match validate_source_url(url.as_str().unwrap(), false) {
+                Err(error) => error,
+                Ok(url) => cache.state.lookup(&cache_key(&url), None).map_or_else(
+                    || format!("pending {url}"),
+                    |cached| format!("ready {url} {} {}", cached.file_url, cached.file_path),
+                ),
+            };
+            output.push_str(&answer.replace(root.to_str().unwrap(), "ROOT"));
+            output.push('\n');
+        }
+        drop(cache);
+        let saved: Value = serde_json::from_slice(&fs::read(version.join("index.json")).unwrap()).unwrap();
+        for (key, entry) in saved["entries"].as_object().unwrap() {
+            let old = entry["lastAccessMs"].as_u64().unwrap() > 1 << 50;
+            output.push_str(&format!("{key} {} {} {old}\n", entry["extension"], entry["sizeBytes"]));
+        }
+        for part in [&version, &version.join("objects")] {
+            let mut names = fs::read_dir(part)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            names.sort();
+            output.push_str(&names.join(" "));
+            output.push('\n');
+        }
+        output
+    }
+}
+
 mod console_profiles {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/console_profiles.rs"));
 
@@ -329,6 +377,7 @@ fn main() {
         let answer = match operation {
             "analytics" => analytics::parity(&text),
             "thanks" => thanks::parity(&text),
+            "artwork" => artwork_cache::parity(&text),
             "media" => media::parity(&text),
             "reports" => reports::parity(&text),
             "profiles" => console_profiles::parity(&text),

@@ -245,6 +245,37 @@ def thanks(rng):
     return {"payload": payload, "user": rng.choice(NAMES), "password": rng.choice(NAMES), "url": url, "html": html, "people": people}
 
 
+HOSTS = ["127.0.0.1", "[::1]", "[::ffff:10.0.0.1]", "[::ffff:8.8.8.8]", "[2001:db8::1]", "[2606:4700::1]", "[fe80::1]", "[febf::1]", "[fec0::1]", "[fdff::1]", "[ff02::1]",
+         "[::]", "[::2]", "2130706433", "0x7f.1", "8.8.8.8", "8.8.8.8.", "100.63.0.1", "100.64.0.1", "100.127.0.1", "100.128.0.1", "172.15.0.1", "172.16.0.1", "172.31.0.1",
+         "172.32.0.1", "192.0.2.1", "192.0.3.1", "192.168.0.1", "198.17.0.1", "198.18.0.1", "198.19.0.1", "198.51.100.1", "203.0.113.1", "169.254.1.1", "169.253.1.1",
+         "223.0.0.1", "224.0.0.1", "239.0.0.1", "240.0.0.1", "255.255.255.255", "255.255.255.254", "0.0.0.0", "10.1.1.1", "localhost", "LOCALHOST.", "a.localhost", "x.local",
+         "x.local..", "local", "img.nvidiagrid.net", "\u00e9.example", "a b", ""]
+
+
+def artwork(rng, number):
+    good = ["https://img.nvidiagrid.net/a.jpg", "https://cdn.example/b?x=1#y", "http://8.8.8.8/\u00e9"]
+    urls = [rng.choice(good + [f"{rng.choice(['http', 'https', 'ftp', 'HTTP'])}://{rng.choice(HOSTS)}{rng.choice(['', '/', '/x y', ':80/x'])}"] * 6
+                       + ["https://u:p@cdn.example/x", "https://u@cdn.example/x", " https://cdn.example/b ", "https://cdn.example/" + "x" * rng.choice([4076, 4077]), "../x", "", "\u00a0"])
+            for _ in range(8)] + good
+    key = lambda: hashlib.sha256(rng.choice(good).encode()).hexdigest() if rng.random() < 0.8 else rng.choice(["a" * 64, "F" * 64, "g" * 64, "a" * 63])
+    ends = [".jpg", ".png", ".webp", ".gif", ".avif", ".JPG", ".part", "", ".jpg.png"]
+    names = {f"objects/{key()}{rng.choice(ends[:5] + ends)}" for _ in range(rng.randint(0, 5))}
+    seen, files = set(), []
+    for name in sorted(names):
+        # Which of two files for one key wins depends on the directory order.
+        if name[:72] not in seen:
+            seen.add(name[:72])
+            files.append({"name": name, "text": "x" * rng.randint(0, 40)})
+    entries = {rng.choice(files)["name"][8:72] if files else key(): {"extension": "jpg", "sizeBytes": 1, "lastAccessMs": rng.choice([5, 2**52, 2**52, 2**52])} for _ in range(2)}
+    index = {"version": rng.choice([1, 1, 1, 2]), "entries": entries}
+    if rng.random() < 0.1:
+        next(iter(entries.values())).update(rng.choice([{"extension": 1}, {"sizeBytes": -1}, {"lastAccessMs": 1.5}]))
+    for name in ("index.json", "index.json.backup"):
+        if rng.random() < 0.6:
+            files.append({"name": name, "text": rng.choice([json.dumps(index)] * 4 + ["", "{}", "["])})
+    return {"root": f"artwork-{number}", "files": files, "urls": urls}
+
+
 def media(rng, number):
     stems = ["shot", "OpenNOW-game-1", "OpenNOW-game-1-thumb", "a b%#", "\u00e9", ".hidden", "x.y", "", "Game-Two", "q?^"]
     ends = [".png", ".PNG", ".jpg", ".webp", ".mkv", ".mp4", ".MKV", ".txt", "", ".", "-thumb.jpg", ".mkv.part"]
@@ -343,6 +374,7 @@ def cases(rng, count):
         yield "reports", json.dumps(reports(rng, number))
         yield "thanks", json.dumps(thanks(rng))
         yield "media", json.dumps(media(rng, number))
+        yield "artwork", json.dumps(artwork(rng, number))
     for operation, fields in FIELDS.items():
         for _ in range(count // 4):
             yield operation, json.dumps(document(rng, fields))
