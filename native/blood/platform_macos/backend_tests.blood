@@ -104,7 +104,11 @@ test "reports which video profiles this Mac decodes and imports" {
     provide { Host } {
         std.sys.Stdio.eprintln("hardware decode: H.264 ${probe_h264_hardware()}, H.265 ${probe_h265_hardware()}, AV1 ${probe_av1_hardware()}")
         std.sys.Stdio.eprintln("H.265 profiles: 4:4:4 ten-bit ${probe_h265_444_ten_bit_hardware()}, HDR ${probe_h265_hdr_hardware()}, HDR 4:4:4 ${probe_h265_hdr_444_hardware()}")
+        let started = std.sys.Clock.now()
         assert probe_h264_hardware()
+        let codec = std.sys.Clock.now()
+        let _ = probe_h265_hdr_444_hardware()
+        std.sys.Stdio.eprintln("one codec probe took ${(codec - started) / 1000} us, one profile probe ${(std.sys.Clock.now() - codec) / 1000} us")
     }
 }
 
