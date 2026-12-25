@@ -29,11 +29,18 @@ final class NativeStreamTextTypist {
     private struct Item {
         enum Step {
             case text(Data)
-            /// A key going down, with the packet that lets it go.
-            case keyDown(() -> Data, release: () -> Data)
-            case keyUp
-            /// A frame in which nothing is sent.
-            case hold
+            /// A key going down, with the packet that lets it go. Keys pressed together share a press.
+            case keyDown(() -> Data, release: () -> Data, press: Int)
+            case keyUp(press: Int)
+            /// A frame in which nothing is sent, so the press before it is seen.
+            case hold(press: Int)
+
+            var press: Int? {
+                switch self {
+                case .text: return nil
+                case .keyDown(_, _, let press), .keyUp(let press), .hold(let press): return press
+                }
+            }
         }
         let step: Step
         /// The last scalar of a character, so the character has been typed once it is sent.
@@ -47,7 +54,8 @@ final class NativeStreamTextTypist {
     private var next = 0
     private var stopTicker: (() -> Void)?
     /// Lets go of each key that is down, in the order they went down.
-    private var heldKeys: [() -> Data] = []
+    private var heldKeys: [(press: Int, release: () -> Data)] = []
+    private var lastPress = 0
 
     /// Called once each character has been sent whole, with whether it came from a paste.
     var onCharacterSent: ((_ paste: Bool) -> Void)?
@@ -83,10 +91,38 @@ final class NativeStreamTextTypist {
     /// Presses keys together, behind anything still being typed: down in order, held for
     /// `keyHoldFrames`, up in reverse. Packets are made as they are sent, for their timestamps.
     func press(_ keys: [(down: () -> Data, up: () -> Data)]) {
-        queue += keys.map { Item(step: .keyDown($0.down, release: $0.up)) }
-        queue += Array(repeating: Item(step: .hold), count: Self.keyHoldFrames - 1)
-        queue += keys.map { _ in Item(step: .keyUp) }
+        release(hold(keys))
+    }
+
+    /// Puts keys down together, behind anything still being typed, until `release` is called with
+    /// the returned press. They stay down for `frames` even when that is at once.
+    func hold(_ keys: [(down: () -> Data, up: () -> Data)], frames: Int = keyHoldFrames) -> Int {
+        lastPress += 1
+        queue += keys.map { Item(step: .keyDown($0.down, release: $0.up, press: lastPress)) }
+        queue += Array(repeating: Item(step: .hold(press: lastPress)), count: frames)
         start()
+        return lastPress
+    }
+
+    /// Lets a press go as soon as it has been down long enough, ahead of any text still being
+    /// typed, or once every key already waiting has been pressed too.
+    func release(_ press: Int, afterWaitingKeys: Bool = false) {
+        let last = queue[next...].lastIndex { afterWaitingKeys ? $0.step.press != nil : $0.step.press == press }
+        let keyUp = Item(step: .keyUp(press: press))
+        if let last, case .hold(press) = queue[last].step {
+            // Its last frame, in which it may go up.
+            queue[last] = keyUp
+        } else if let last {
+            queue.insert(keyUp, at: last + 1)
+        } else {
+            letGo(press)
+        }
+    }
+
+    private func letGo(_ press: Int) {
+        let keys = heldKeys.filter { $0.press == press }
+        heldKeys.removeAll { $0.press == press }
+        for key in keys.reversed() { send(key.release()) }
     }
 
     private func start() {
@@ -103,31 +139,34 @@ final class NativeStreamTextTypist {
 
     /// Drops whatever has not been sent yet, and returns what lets go of the keys still down.
     func drain() -> [Data] {
+        finish()
+        defer { heldKeys.removeAll() }
+        return heldKeys.reversed().map { $0.release() }
+    }
+
+    private func finish() {
         stopTicker?()
         stopTicker = nil
         queue.removeAll()
         next = 0
-        defer { heldKeys.removeAll() }
-        return heldKeys.reversed().map { $0() }
     }
 
     private func sendNext() {
         guard next < queue.count else {
-            cancel()
+            finish()
             return
         }
         let item = queue[next]
         next += 1
         switch item.step {
         case .text(let packet): send(packet)
-        case .keyDown(let packet, let release):
-            heldKeys.append(release)
+        case .keyDown(let packet, let release, let press):
+            heldKeys.append((press, release))
             send(packet())
-        case .keyUp:
-            if let release = heldKeys.popLast() { send(release()) }
+        case .keyUp(let press): letGo(press)
         case .hold: break
         }
         if item.endsCharacter { onCharacterSent?(item.paste) }
-        if next == queue.count { cancel() }
+        if next == queue.count { finish() }
     }
 }
