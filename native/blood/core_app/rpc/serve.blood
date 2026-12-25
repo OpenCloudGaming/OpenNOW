@@ -130,6 +130,7 @@ pub fn Core.run(c: Core, move request: Request, token: core_app.requests.Cancell
         })
     } else {
         c.publish_update_state(method, result, output)
+        if core_services.push.is_reconciled_after(method) { c.reconcile_push() }
         if !cancelled && !published { output.publish(id, move result) }
     }
     output.release()

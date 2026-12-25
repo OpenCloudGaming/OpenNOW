@@ -24,6 +24,8 @@ pub fn run_core(data_dir: str) -> () needs { Machine, std.sys.Env } fails { core
     let events = start_analytics(core, delivered)
     let artwork = start_artwork(core, output)
     let discord = start_discord(core)
+    let push = start_push(core, output)
+    core.with { c => c.reconcile_push() }
     let workers = Workers.new()
     let served = if writer.is_some() { try serve(core, output, mut workers) } else { Result<(), core_app.Failure>.Err(core_app.Failure.new("Could not start the output thread")) }
     if served.is_ok() {
@@ -48,8 +50,12 @@ pub fn run_core(data_dir: str) -> () needs { Machine, std.sys.Env } fails { core
     join(move events)
     Shared.release(move delivered)
     artwork.join()
-    core.with { c => c.discord.shutdown() }
+    core.with { c =>
+        c.discord.shutdown()
+        c.push.shutdown()
+    }
     join(move discord)
+    join(move push)
     workers.join()
     output.release()
     join(move writer)
@@ -133,13 +139,13 @@ priv fn start_log(core: Shared<Core>, stop: Shared<std.sync.WaitFlag>) -> Option
     }
 }
 
-priv struct ArtworkJob {
+priv struct OutputJob {
     core: Shared<Core>
     output: Output
 }
 
-priv fn ArtworkJob.release(move j: ArtworkJob) needs { base.net.Online } {
-    let ArtworkJob { core, output } = move j
+priv fn OutputJob.release(move j: OutputJob) needs { base.net.Online } {
+    let OutputJob { core, output } = move j
     output.release()
     Shared.release_with(move core) { move last => last.release() }
 }
@@ -148,7 +154,7 @@ priv fn ArtworkJob.release(move j: ArtworkJob) needs { base.net.Online } {
 priv fn start_artwork(core: Shared<Core>, output: Output) -> Workers needs { Machine } {
     let running = Workers.new()
     for i in 0..core_services.artwork_cache.WORKERS {
-        let job = ArtworkJob { core: core.share(), output: output.share() }
+        let job = OutputJob { core: core.share(), output: output.share() }
         match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-artwork-$i") }, { move work =>
             work.core.with { c => c.artwork.work({ event => { let _ = work.output.send(event.clone()) } }) }
             work.release()
@@ -179,4 +185,21 @@ priv fn start_discord(core: Shared<Core>) -> Option<std.sys.Thread<()>> needs { 
             .None
         }
     }
+}
+
+priv fn start_push(core: Shared<Core>, output: Output) -> Option<std.sys.Thread<()>> needs { Machine } {
+    let job = OutputJob { core: core.share(), output: output.share() }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-push") }, { move work => run_push(move work) }) {
+        .Ok(thread) => .Some(move thread)
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            arg.release()
+            .None
+        }
+    }
+}
+
+priv fn run_push(move work: OutputJob) needs { Machine } {
+    work.core.with { c => c.run_push(work.output) }
+    work.release()
 }

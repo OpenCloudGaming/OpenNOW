@@ -32,6 +32,7 @@ pub struct Core {
     priv settings: Mutex<core_app.settings.SettingsStore>
     priv gfn: core_gfn.gfn.GfnService
     priv streamer: core_gfn.streamer.StreamerService
+    pub push: core_services.push.PushRegistry
     pub artwork: core_services.artwork_cache.ArtworkCache
     priv media: core_services.media.MediaService
     priv updater: core_app.updater.UpdaterService
@@ -52,6 +53,8 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
         e => fail core_app.Failure.new(e.message())
     }
     errdefer core_gfn.gfn.GfnService.release(move gfn)
+    let push = core_services.push.PushRegistry.new(data_dir)?
+    errdefer core_services.push.PushRegistry.release(move push)
     let artwork = core_services.artwork_cache.ArtworkCache.new(data_dir)
     errdefer core_services.artwork_cache.ArtworkCache.release(move artwork)
     let settings = core_app.settings.SettingsStore.load(data_dir)?
@@ -91,6 +94,7 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
         settings: Mutex.new(move settings)
         gfn: move gfn
         streamer: core_gfn.streamer.StreamerService.new()
+        push: move push
         artwork: move artwork
         media: move media
         updater: move updater
@@ -107,10 +111,11 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
 
 /// Call once no request and no background work is left.
 pub fn Core.release(move c: Core) needs { base.net.Online } {
-    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, artwork, updater, community, thanks, discord, analytics, reports, bug_reports, background, .. } = move c
+    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, push, artwork, updater, community, thanks, discord, analytics, reports, bug_reports, background, .. } = move c
     core_app.requests.Requests.release(move requests)
     core_gfn.streamer.StreamerService.release(move streamer)
     core_gfn.gfn.GfnService.release(move gfn)
+    core_services.push.PushRegistry.release(move push)
     core_services.artwork_cache.ArtworkCache.release(move artwork)
     core_app.updater.UpdaterService.release(move updater)
     core_services.community.CommunityService.release(move community)
@@ -128,3 +133,13 @@ pub fn Core.release(move c: Core) needs { base.net.Online } {
 
 /// The settings as they are now.
 pub fn Core.settings_now(c: Core) -> core_app.json.Value { c.settings.with { mut store => store.all() } }
+
+/// Listens for changes to the account that is signed in now, or to none.
+pub fn Core.reconcile_push(c: Core) needs { std.sys.Fs } { c.push.reconcile(c.gfn.accounts.identity(), c.gfn.accounts.device_id()) }
+
+/// Announces changes to the account until push is shut down.
+pub fn Core.run_push(c: Core, output: Output) needs { Machine } {
+    provide { core_app.requests.Current.Detached, core_app.keyring.Keyring.System(c.bus), core_services.push.Account.Of(c.gfn.accounts) } {
+        c.push.run({ expected => c.gfn.accounts.token_for(expected) }) { event => { let _ = output.send(event.clone()) } }
+    }
+}
