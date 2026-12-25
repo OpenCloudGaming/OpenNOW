@@ -53,6 +53,19 @@ fn VideoProbes.mac_decoders(p: VideoProbes) -> MacDecoders needs { Host } {
     }
 }
 
+/// Whether the streamer's own window would show and play through the system's hardware path rather than SDL.
+fn VideoProbes.window_hardware(p: VideoProbes) -> bool needs { Host } {
+    match std.os.target() {
+        .MacOs => {
+            if !policy_allows(p.policy, "videotoolbox") { return false }
+            let found = p.mac_decoders()
+            found.h264 || found.h265 || found.av1
+        }
+        .Windows => policy_allows(p.policy, "d3d12") || policy_allows(p.policy, "d3d11"),
+        _ => false,
+    }
+}
+
 /// The decoders of the streamer's own window.
 fn VideoProbes.standalone(p: VideoProbes) -> Vec<protocol.VideoBackendCapability> needs { Host } {
     let backends: Vec<protocol.VideoBackendCapability> = []

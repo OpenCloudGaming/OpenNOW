@@ -166,6 +166,11 @@ priv fn CapturedState.admit(mut s: CapturedState, sample: CapturedInputSample) {
 }
 
 priv fn CapturedState.drop_oldest_move(mut s: CapturedState) -> bool {
+    // Usually nothing but motion fills the queue, and moving every entry costs 2 us for each new one.
+    if s.pending.front() is .Some(oldest) && oldest.input is .MouseMove { .. } | .MouseAbsolute { .. } {
+        let _ = s.pending.pop_front()
+        return true
+    }
     let dropped = false
     for _ in 0..s.pending.len() {
         let .Some(sample) = s.pending.pop_front() else { break }

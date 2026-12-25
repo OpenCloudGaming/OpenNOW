@@ -33,6 +33,16 @@ test "a full queue gives up its oldest mouse move and keeps the order" {
     assert queue.take() == .None
 }
 
+test "a queue full of motion keeps the newest of it" {
+    let queue = CapturedInputQueue.new()
+    defer queue.release()
+    let capacity = CAPTURED_INPUT_CAPACITY.to_i32()
+    for step in 0..capacity + 3 { queue.push(.MouseMove { delta_x: step.to_i16(), delta_y: 0 }, NOW) }
+    assert !queue.take_overflowed()
+    for step in 3..capacity + 3 { assert queue.take() == .Some(.MouseMove { delta_x: step.to_i16(), delta_y: 0 }) }
+    assert queue.take() == .None
+}
+
 test "only the newest of two absolute positions in a row is sent" {
     let queue = CapturedInputQueue.new()
     defer queue.release()

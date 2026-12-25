@@ -228,6 +228,58 @@ test "a session starts paused when the runtime is paused" {
     } }
 }
 
+test "a sound device that is gone or doubled is refused" {
+    let device = protocol.AudioDevice { id: "speakers", name: "Speakers" }
+    let refused = MediaError { message: "The selected audio output device is unavailable or ambiguous. Select another device or System default." }
+    assert (try require_one_device("speakers", [device.clone()])).is_ok()
+    assert (try require_one_device("Speakers", [device.clone()])) == .Err(refused.clone())
+    assert (try require_one_device("speakers", [])) == .Err(refused.clone())
+    assert (try require_one_device("speakers", [device.clone(), device.clone()])) == .Err(refused.clone())
+}
+
+test "the streamer's own program describes the machine and says it has no window" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let device = protocol.AudioOutputDevice.new("")?
+        let created = match move (try create_runtime()) {
+            .Ok(pair) => pair,
+            .Err(e) => return assert std.os.target() is .MacOs && e.message.contains("process main thread"),
+        }
+        let (host, runtime) = move created
+        defer runtime.release()
+        assert !runtime.is_embedded() && runtime.published_video_frames().is_none()
+        let names: Vec<str> = []
+        for backend in runtime.video_backends() { names.push(backend.backend.clone()) }
+        let expected: Vec<str> = match std.os.target() {
+            .Linux => ["vulkan", "cuda", "vaapi", "v4l2", "ffmpeg", "software"], .Windows => ["d3d12", "d3d11", "software"], _ => ["videotoolbox", "software"]
+        }
+        assert names == expected
+        // The window takes any decoder by name, and falls back by itself.
+        if !platform_linux.HARDWARE_ONLY { for name in ["auto", "software", "invalid"] { assert (try runtime.validate_backend(name)).is_ok() } }
+        let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+        defer feedback.release()
+        let to_feedback = feedback.sink()
+        defer to_feedback.release()
+        for (stream, reason) in [(MediaStreamConfig.new(), "cannot open its own stream window yet"), (colored(.H265, .TenBit420, true), "color-managed embedded Qt stream view")] {
+            match move (try runtime.start_with_audio_device(to_feedback, stream, "auto", device)) {
+                .Ok(session) => {
+                    session.stop()
+                    assert false
+                }
+                .Err(e) => assert e.message.contains(reason),
+            }
+        }
+        // The program's main thread works off what the protocol thread asked, and ends when told.
+        let microphone = MicrophoneSession { link: MicrophoneLink.new(std.time.Instant { ns: 0 }) }
+        defer microphone.release()
+        runtime.output.set_microphone(microphone.link)
+        assert ask_host(runtime.commands, .Pause { paused: true })
+        runtime.shutdown()
+        host.run()
+        assert microphone.link.is_stopped()
+        assert (try runtime.audio_devices()) == .Err(MediaError { message: "native media host is no longer running" })
+    } }
+}
+
 test "one unanswered list of sound outputs blocks the next, and an ended host says so" {
     provide { std.sys.Host, std.Unsafe } { provide { Host } {
         let b = Bench.new(false)

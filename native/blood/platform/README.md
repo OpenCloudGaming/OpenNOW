@@ -1,8 +1,9 @@
 # platform
 
 Port of `native/opennow-streamer/crates/opennow-streamer-platform`. Names, limits and messages match
-the Rust crate. It covers what the Qt application uses inside its own process. The separate
-`opennow-streamer` program and its SDL window are not ported yet.
+the Rust crate. It covers what the Qt application uses inside its own process, and what the separate
+`opennow-streamer` program needs to describe the machine. That program's SDL window is not ported yet, so
+starting a session in it fails with a message.
 
 ## Libraries to ship
 
@@ -36,6 +37,9 @@ missing one, except that Linux then tries the system's own SDL2 and Opus.
   share needs a `release()`. `MediaSession` ends with `stop`, which waits for its threads.
 - **Creating a runtime gives two values,** `(MediaRuntimeHost, MediaRuntime)`. Rust leaves the host
   thread running on its own. Here, call `runtime.shutdown()`, then `host.join()`.
+- **`create_runtime` is for the `opennow-streamer` program.** Call it on the main thread. It gives
+  `(MainThreadHost, MediaRuntime)`; the main thread then calls `host.run()`, which returns after
+  `runtime.shutdown()` from any other thread.
 - **`create_embedded_runtime` takes the options one by one:** the frame publisher, the captured input,
   a `Sink<CursorUpdate>` in place of the cursor callback, Qt's Vulkan device, and the Windows adapter.
 - **`start_with_audio_device` borrows the feedback sink** and keeps its own share. There is no

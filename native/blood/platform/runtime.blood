@@ -1,4 +1,5 @@
 /// What the engine starts sessions through, and the one thread that owns the microphone and lists sound outputs.
+/// Inside Qt that is a thread of its own. The `opennow-streamer` program gives its main thread.
 namespace platform
 
 priv const START_TIMEOUT_NS: u64 = 10_000_000_000
@@ -54,7 +55,7 @@ fn ask_host(commands: std.sync.Sink<HostCommand>, move command: HostCommand) -> 
 }
 
 @derive(Copy, Eq, Show)
-priv enum RuntimeMode { Embedded, Test }
+priv enum RuntimeMode { Embedded, Standalone, Test }
 
 /// A handle for each thread that starts or steers sessions. Release every share.
 pub linear struct MediaRuntime {
@@ -78,11 +79,22 @@ pub fn MediaRuntimeHost.join(move h: MediaRuntimeHost) needs { std.sys.Threads }
     worker.drain_with { move thread => std.sys.Thread.join(move thread) }
 }
 
+/// What `opennow-streamer` runs on its main thread until the runtime shuts down.
+pub linear struct MainThreadHost { priv host: HostLoop }
+
+pub fn MainThreadHost.run(move h: MainThreadHost) needs { Host } {
+    let MainThreadHost { host } = move h
+    host.run()
+    host.release()
+}
+
 priv linear struct HostLoop {
     commands: std.sync.Channel<HostCommand>
     output: OutputBuffers
     cursors: Option<std.sync.Sink<CursorUpdate>>
     mode: RuntimeMode
+    /// The streamer's own window plays through the system instead of SDL.
+    window_hardware: bool
 }
 
 priv fn HostLoop.release(move h: HostLoop) {
@@ -139,7 +151,11 @@ priv fn HostLoop.apply(h: HostLoop, mut devices: HostDevices, move command: Host
             std.sync.Sink.release(move reply)
         }
         .AudioDevices { reply, pending } => {
-            let _ = reply.try_send(if h.mode == .Test { .Ok([]) } else { try list_audio_devices() })
+            let _ = reply.try_send(match h.mode {
+                .Test => .Ok([]),
+                .Embedded => try list_audio_devices(),
+                .Standalone => try list_window_audio_devices(h.window_hardware),
+            })
             finish_query(move reply, move pending)
         }
         .Stop => {
@@ -169,13 +185,25 @@ priv fn list_audio_devices() -> Vec<protocol.AudioDevice> needs { Host } fails {
     found
 }
 
-priv fn start_runtime(move frames: GraphicsFramePublisher, move captured_input: CapturedInputQueue, move cursors: Option<std.sync.Sink<CursorUpdate>>, move vulkan: Option<platform_linux.SharedVulkanDevice>, adapter: Option<platform_windows.WindowsAdapterLuid>, mode: RuntimeMode) -> (MediaRuntimeHost, MediaRuntime) needs { Host, std.sys.Env } {
+/// The sound outputs of the streamer's own window.
+priv fn list_window_audio_devices(hardware: bool) -> Vec<protocol.AudioDevice> needs { Host } fails { MediaError } {
+    if !hardware { return sdl_audio_devices()? }
+    if std.os.target() is .Windows { fail MediaError { message: "Fixed audio output selection is unavailable in the standalone Windows native output. Use the Qt embedded stream view." } }
+    list_audio_devices()?
+}
+
+priv fn new_runtime(move frames: GraphicsFramePublisher, move captured_input: CapturedInputQueue, move cursors: Option<std.sync.Sink<CursorUpdate>>, move vulkan: Option<platform_linux.SharedVulkanDevice>, adapter: Option<platform_windows.WindowsAdapterLuid>, mode: RuntimeMode) -> (HostLoop, MediaRuntime) needs { Host, std.sys.Env } {
     let commands = std.sync.Channel.unbounded<HostCommand>()
     let runtime = MediaRuntime {
         commands: commands.sink(), query_pending: Shared.new_atomic<bool>(false), output: OutputBuffers.new(move captured_input)
         paused: Shared.new_atomic<bool>(false), replay_bytes: Shared.new_atomic<u64>(0), probes: VideoProbes.new(), frames: move frames, vulkan: move vulkan, adapter, mode
     }
-    let host = HostLoop { commands: move commands, output: runtime.output.share(), cursors: move cursors, mode }
+    let window_hardware = mode == .Standalone && runtime.probes.window_hardware()
+    (HostLoop { commands: move commands, output: runtime.output.share(), cursors: move cursors, mode, window_hardware }, move runtime)
+}
+
+priv fn start_runtime(move frames: GraphicsFramePublisher, move captured_input: CapturedInputQueue, move cursors: Option<std.sync.Sink<CursorUpdate>>, move vulkan: Option<platform_linux.SharedVulkanDevice>, adapter: Option<platform_windows.WindowsAdapterLuid>, mode: RuntimeMode) -> (MediaRuntimeHost, MediaRuntime) needs { Host, std.sys.Env } {
+    let (host, runtime) = new_runtime(move frames, move captured_input, move cursors, move vulkan, adapter, mode)
     let worker = Vec.new_linear<std.sys.Thread<()>>()
     let options = std.sys.Thread.Options { name: .Some("opennow-embedded-host") }
     let spawned = std.sys.Thread.spawn<HostLoop, ()>(move host, options) { move h =>
@@ -198,6 +226,30 @@ priv fn start_runtime(move frames: GraphicsFramePublisher, move captured_input: 
 /// `adapter` its Windows graphics card.
 pub fn create_embedded_runtime(move frames: GraphicsFramePublisher, move captured_input: CapturedInputQueue, move cursors: Option<std.sync.Sink<CursorUpdate>>, move vulkan: Option<platform_linux.SharedVulkanDevice>, adapter: Option<platform_windows.WindowsAdapterLuid>) -> (MediaRuntimeHost, MediaRuntime) needs { Host, std.sys.Env } {
     start_runtime(move frames, move captured_input, move cursors, move vulkan, adapter, .Embedded)
+}
+
+/// The runtime of the `opennow-streamer` program. Create it on the main thread and give that thread to `run`.
+/// It answers what this machine decodes and plays. Its window is not ported, so starting a session fails.
+pub fn create_runtime() -> (MainThreadHost, MediaRuntime) needs { Host, std.sys.Env } fails { MediaError } {
+    if std.os.target() is .MacOs && (try platform_macos.require_main_thread()) is .Err(_) {
+        fail MediaError { message: "the macOS native media host must be created and run on the process main thread" }
+    }
+    let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+    graphics.release()
+    let (host, runtime) = new_runtime(move frames, CapturedInputQueue.new(), .None, .None, .None, .Standalone)
+    if platform_linux.HARDWARE_ONLY && std.os.target() is .Linux && runtime.hardware_refusal() is .Some(reason) {
+        host.release()
+        runtime.release()
+        fail MediaError { message: reason }
+    }
+    (MainThreadHost { host: move host }, move runtime)
+}
+
+/// Why a build without software decoding cannot open a window here.
+priv fn MediaRuntime.hardware_refusal(r: MediaRuntime) -> Option<str> needs { Host } {
+    let selection = r.probes.linux_capabilities().select(r.probes.policy, r.probes.window_system)
+    if !(selection.path is .Software) && selection.use_vulkan_output { return .None }
+    .Some("$HARDWARE_ONLY_ERROR: ${selection.fallback_reason ?? "hardware Vulkan presentation is unavailable"}")
 }
 
 /// A runtime whose sessions have real queues, recording and replay, but no decoder and no sound device.
@@ -307,6 +359,7 @@ priv fn MediaRuntime.validate_color(r: MediaRuntime, stream: MediaStreamConfig) 
         if is_444 && !r.supports_hdr_444(stream) {
             fail MediaError { message: "HDR requires a negotiated 10-bit 4:2:0 stream unless HEVC 10-bit 4:4:4 hardware decode and GPU output are supported" }
         }
+        if r.mode == .Standalone { fail MediaError { message: "HDR requires the color-managed embedded Qt stream view" } }
         if std.os.target() is .MacOs && (stream.codec != .H265 || !(if is_444 { platform_macos.probe_h265_hdr_444_hardware() } else { platform_macos.probe_h265_hdr_hardware() })) {
             fail MediaError { message: "HDR requires a verified HEVC VideoToolbox and Metal output path" }
         }
@@ -342,7 +395,9 @@ pub fn MediaRuntime.start_with_audio_device(r: MediaRuntime, feedback: std.sync.
 
 priv fn MediaRuntime.start_media(r: MediaRuntime, feedback: std.sync.Sink<MediaFeedback>, stream: MediaStreamConfig, requested: str, audio_device: protocol.AudioOutputDevice) -> MediaSession needs { Host } fails { MediaError } {
     if r.mode == .Test { return r.start_test(feedback, stream)? }
+    if r.mode == .Standalone { fail MediaError { message: "the Blood backend cannot open its own stream window yet" } }
     let device = (audio_device.device_name() ?? "").to_owned()
+    if std.os.target() is .MacOs && device != "" { require_one_device(device, r.audio_devices()?)? }
     if std.os.target() is .Linux {
         let selection = select_embedded_path(requested, r.probes.policy, shares_vulkan(r.vulkan, stream), stream, r.video_backends())
         return MediaSession.start_embedded_linux(r.output, feedback, r.commands, r.replay_bytes, stream, device, r.frames, selection, r.vulkan)?
@@ -353,6 +408,13 @@ priv fn MediaRuntime.start_media(r: MediaRuntime, feedback: std.sync.Sink<MediaF
         return MediaSession.start_embedded_windows(r.output, feedback, r.commands, r.replay_bytes, stream, r.frames)?
     }
     fail MediaError { message: "embedded video is not available on this system" }
+}
+
+/// macOS would play on the default device when the chosen one is gone.
+fn require_one_device(id: str, devices: [protocol.AudioDevice]) fails { MediaError } {
+    let matching = 0u32
+    for device in devices { if device.id == id { matching += 1 } }
+    if matching != 1 { fail MediaError { message: "The selected audio output device is unavailable or ambiguous. Select another device or System default." } }
 }
 
 /// Opens the sound device on the host thread. It plays until `.Stop`.
