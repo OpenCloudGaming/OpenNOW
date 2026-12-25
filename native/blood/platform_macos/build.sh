@@ -20,8 +20,9 @@ export OPENNOW_CLANG=${OPENNOW_CLANG:-$(xcrun --find clang)}
 export SDKROOT=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
 export OPENNOW_MACOS_TARGET=$arch-apple-macosx${MACOSX_DEPLOYMENT_TARGET:-13.0}
 export OPENNOW_LINK_FLAGS="-L$root/base/vendor/lib -L$here/opus/lib"
-if [ "$kind" = cdylib ]; then OPENNOW_LINK_FLAGS+=" -Wl,-install_name,@rpath/$(basename "$output")"; fi
 export BLOOD_CC=$here/os/cc.sh
+# Blood links some outputs with ld itself, which would skip cc.sh.
+export BLOOD_DIRECT_LD=0
 export BLOOD_CPU=${BLOOD_CPU:-generic}
 # Objects from cc.sh must never mix with the ones a plain `blood build` caches.
 export BLOOD_CACHE_DIR=${BLOOD_CACHE_DIR:-$HOME/.cache/opennow-blood}/$OPENNOW_MACOS_TARGET${OPENNOW_OS_SYNC_PRIVATE:+-private}
