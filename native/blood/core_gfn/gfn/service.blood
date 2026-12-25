@@ -84,7 +84,7 @@ priv fn service_with(move client: base.http.Client, endpoints: Endpoints, data_d
             move vault,
             core_services.console_profiles.ConsoleProfiles.load(data_dir),
         )
-        cloudmatch: core_gfn.cloudmatch.CloudMatchService.with_cleanup_path(client.share(), std.path.join(data_dir, "pending-session-cleanup.json"))
+        cloudmatch: core_gfn.cloudmatch.CloudMatchService.with_cleanup_path(client.share(), core_app.files.join(data_dir, "pending-session-cleanup.json"))
         storage: core_app.persistent_storage.PersistentStorageService.new(client)
         dlss_games: core_gfn.gfn.dlss_support.DlssCatalog.new(client.share(), endpoints.dlss_games, store_cache.share())
         client: move client

@@ -40,7 +40,7 @@ pub struct StoreCache {
 
 pub fn StoreCache.new(data_dir: str) -> StoreCache {
     StoreCache {
-        root: std.path.join(data_dir, "store-cache-v2")
+        root: core_app.files.join(data_dir, "store-cache-v2")
         index: Mutex.new<Option<CachedIndex>>(.None)
         epoch: Mutex.new<u64>(0)
         fetches: Mutex.new(Vec.new_linear<Fetch>())
@@ -68,7 +68,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 }
 
 priv fn response_path(cache: StoreCache, scope_key: str, key: core_app.json.Value) -> str needs { base.crypto.Native } {
-    std.path.join(cache.root, "$scope_key-${digest(key)}.json")
+    core_app.files.join(cache.root, "$scope_key-${digest(key)}.json")
 }
 
 pub fn StoreCache.load_or_fetch(
@@ -84,7 +84,7 @@ pub fn StoreCache.load_or_fetch(
 /// The newest catalog revision seen by any run; the current time when it cannot be read, so pages
 /// saved under an unknown revision are never reused.
 pub fn StoreCache.catalog_revision(cache: StoreCache) -> u64 needs { std.sys.Clock, std.sys.Fs } {
-    let path = std.path.join(cache.root, "revision")
+    let path = core_app.files.join(cache.root, "revision")
     match try read_prefix(path, 32) {
         .Ok(found) => {
             let .Some(bytes) = found else { return now_ms() }
@@ -113,7 +113,7 @@ pub fn StoreCache.invalidate(cache: StoreCache, revision: u64) -> () needs { bas
         epoch = epoch.wrapping_add(1)
         cache.index.with { mut index => index = .None }
         let newest = core_app.json.u64(std.num.max(revision, cache.catalog_revision()))
-        (try save(cache, std.path.join(cache.root, "revision"), newest)).is_ok()
+        (try save(cache, core_app.files.join(cache.root, "revision"), newest)).is_ok()
     }
     if !saved {
         fail core_gfn.gfn.ServiceError.new("catalog_cache_invalidation_failed", "The catalog cache revision could not be saved. Retry the refresh.")
@@ -195,7 +195,7 @@ priv fn StoreCache.remove_scope(cache: StoreCache, scope_key: str) needs { std.s
     match try std.sys.Fs.list_lossless(cache.root) {
         .Ok(listing) => for entry in listing.entries {
             if entry.name.starts_with(prefix) && entry.name.ends_with(".json") {
-                let _ = try core_app.files.remove_file(std.path.join(cache.root, entry.name))
+                let _ = try core_app.files.remove_file(core_app.files.join(cache.root, entry.name))
             }
         }
         .Err(_) => ()
@@ -408,7 +408,7 @@ priv fn prune(cache: StoreCache) needs { std.sys.Fs } {
     match try std.sys.Fs.list_lossless(cache.root) {
         .Ok(listing) => for entry in listing.entries {
             if !entry.name.ends_with(".json") && !entry.name.ends_with(".tmp") { continue }
-            let path = std.path.join(cache.root, entry.name)
+            let path = core_app.files.join(cache.root, entry.name)
             match try std.sys.Fs.lstat(path) {
                 .Ok(stat) => if stat.kind == .File {
                     bytes += stat.len

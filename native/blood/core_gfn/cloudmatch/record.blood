@@ -115,19 +115,17 @@ priv fn read_record(path: str) -> Option<core_app.json.Value> needs { std.sys.Fs
 
 /// Replaces the record so that a crash leaves either the old one or the new one.
 priv fn save_record(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
-    if parent_of(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
-    let temporary = std.path.with_extension(path, "tmp") ?? path
+    if core_app.files.parent(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    let temporary = std.path.with_extension_in(std.path.host_flavor(), path, "tmp") ?? path
     core_app.files.write_synced(temporary, 0o666, std.bytes.of_str(text))?
     std.sys.Fs.rename(temporary, path)?
-    if parent_of(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
+    if core_app.files.parent(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
 }
 
 /// Removes the record for good; one that is already gone is fine.
 priv fn remove_record(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     try { core_app.files.remove_file(path)? } catch { e => if !(e.kind is .NotFound) { fail e } }
-    if parent_of(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
+    if core_app.files.parent(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
 }
 
-priv fn parent_of(path: str) -> Option<str> { (try std.path.parent_in(std.path.host_flavor(), path)).ok() }
-
-priv fn sibling(path: str, name: str) -> str { std.path.join(parent_of(path) ?? "", name) }
+priv fn sibling(path: str, name: str) -> str { core_app.files.join(core_app.files.parent(path) ?? "", name) }
