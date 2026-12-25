@@ -1,0 +1,211 @@
+namespace core_gfn.gfn
+
+/// Accounts signed in as "account-a", discovering providers at `url/providers`.
+priv fn routed_accounts(url: str, dir: str) -> Accounts needs { base.net.Online, std.sys.Env, std.sys.Fs } fails { base.http.Error } {
+    let a = open_accounts(url, dir)?
+    a.api.endpoints.service_urls = "$url/providers"
+    let session = auth_fixture("account-a")
+    a.state.with { s =>
+        s.session = .Some(session.clone())
+        s.generation = 7
+        s.restore_attempted = true
+        s.providers_expire_ns = .None
+    }
+    a
+}
+
+priv fn expire_discovery(a: Accounts) {
+    a.state.with { s =>
+        s.providers_expire_ns = .None
+        s.providers_retry_ns = .None
+    }
+}
+
+priv fn directory(id: str, host: str) -> str {
+    "{\"gfnServiceInfo\":{\"gfnServiceEndpoints\":[{\"idpId\":\"$id\",\"loginProviderCode\":\"ALLIANCE\",\"loginProviderDisplayName\":\"Alliance fixture\",\"streamingServiceUrl\":\"https://$host/\",\"loginProviderPriority\":1}]}}"
+}
+
+/// Answers one request per reply, in order.
+priv fn answer_each(server: base.fixture.Server, replies: Vec<str>) -> Vec<str> needs { base.net.Online } {
+    let next: Mutex<u64> = Mutex.new(0)
+    let requests = server.answer(replies.len()) { _ => next.with { i => i += 1; replies[i - 1].clone() } }
+    let _ = Mutex.into_inner(move next)
+    requests
+}
+
+test "failed discovery is degraded and retries without remapping explicit identity" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = routed_accounts(server.url(), temp.path())?
+        defer Accounts.release(move a)
+        a.state.with { s => s.providers = [] }
+        scope {
+            let serving = fork { answer_each(server, [answered(503, "{}"), answered(200, directory("alliance", "alliance.nvidiagrid.net"))]) }
+            let first = discovered(a)
+            assert first.index("discovery").index("state").is_str("degraded")
+            assert a.state.with { s => s.providers.is_empty() }
+            assert (first.index("discovery").index("retryAfterMs").as_u64() ?? 0) > 0
+            assert discovered(a).index("discovery").index("state").is_str("degraded")
+            assert code_of(try a.start_device_login(js("{\"providerIdpId\":\"missing-alliance\"}"))) == "provider_unavailable"
+            expire_discovery(a)
+            let recovered = discovered(a)
+            assert recovered.index("discovery").index("state").is_str("ready")
+            assert recovered.index("providers").index_at(0).index("idpId").is_str("alliance")
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert requests.len() == 2
+            for request in requests {
+                assert request.starts_with("GET /providers ")
+                assert !std.text.lower(request).contains("authorization:")
+            }
+        }
+    }
+}
+
+test "advertised default provider does not replace an explicit selection" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = routed_accounts(server.url(), temp.path())?
+        defer Accounts.release(move a)
+        let payload = js(directory("alliance", "alliance.nvidiagrid.net"))
+        let info = payload.index("gfnServiceInfo").to_value()
+        info.set("defaultProvider", core_app.json.string("ALLIANCE"))
+        payload.set("gfnServiceInfo", move info)
+        scope {
+            let serving = fork { answer_each(server, [answered(200, payload.to_text())]) }
+            let result = discovered(a)
+            assert result.index("defaultProviderIdpId").is_str("alliance")
+            assert code_of(try a.start_device_login(js("{\"providerIdpId\":\"deleted\"}"))) == "provider_unavailable"
+            let _ = std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "discovery reconciles only matching provider and fences changed or removed routes" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = routed_accounts(server.url(), temp.path())?
+        defer Accounts.release(move a)
+        a.state.with { s =>
+            if s.session is .Some(found) {
+                let session = found.clone()
+                session.provider.idp_id = "alliance"
+                session.provider.streaming_service_url = "https://old.nvidiagrid.net/"
+                s.session = .Some(move session)
+            }
+            s.providers = []
+        }
+        scope {
+            let serving = fork { answer_each(server, [answered(503, "{}"), answered(200, directory("alliance", "new.nvidiagrid.net")), answered(200, directory("another", "other.nvidiagrid.net"))]) }
+            assert discovered(a).index("providers").index_at(0).index("idpId").is_str("alliance")
+            let old = viewed(a)
+            assert old.session.provider.streaming_service_url == "https://old.nvidiagrid.net/"
+            expire_discovery(a)
+            let _ = discovered(a)
+            assert scope_code(a, old) == "stale_account"
+            let moved = viewed(a)
+            assert moved.session.provider.streaming_service_url == "https://new.nvidiagrid.net/"
+            expire_discovery(a)
+            let _ = discovered(a)
+            assert scope_code(a, moved) == "stale_account"
+            assert view_code(try a.authenticated(.ServiceId, false)) == "provider_unavailable"
+            let _ = std.tasks.Task.join_ok(move serving)
+        }
+    }
+}
+
+test "discovery transport schema and untrusted endpoints remain retryable failures" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = routed_accounts(server.url(), temp.path())?
+        defer Accounts.release(move a)
+        for payload in ["\"invalid discovery\"", "{\"gfnServiceInfo\":{\"gfnServiceEndpoints\":[]}}", directory("local", "localhost")] {
+            expire_discovery(a)
+            scope {
+                let serving = fork { answer_each(server, [answered(200, payload)]) }
+                assert discovered(a).index("discovery").index("state").is_str("degraded")
+                let _ = std.tasks.Task.join_ok(move serving)
+            }
+            let (expires, retry) = a.state.with { s => (s.providers_expire_ns, s.providers_retry_ns) }
+            assert expires.is_none() && retry.is_some()
+        }
+    }
+}
+
+test "discovery honors bounded retry after and rejects malformed json" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = routed_accounts(server.url(), temp.path())?
+        defer Accounts.release(move a)
+        for (status, body, retry) in [(429u16, "{}", "120"), (429, "{}", http_date(now_ms() + 125_000)), (200, "{", "")] {
+            expire_discovery(a)
+            scope {
+                let serving = fork { answer_each(server, [base.fixture.response(status, "retry-after: $retry\r\nconnection: close\r\n", body)]) }
+                let result = discovered(a)
+                let _ = std.tasks.Task.join_ok(move serving)
+                assert result.index("discovery").index("state").is_str("degraded")
+                let .Some(delay) = result.index("discovery").index("retryAfterMs").as_u64() else { assert false; return }
+                assert delay <= 3_600_000
+                assert if status == 429 { delay > 115_000 } else { delay <= 30_000 }
+            }
+        }
+    }
+}
+
+test "transient fallback failure does not revoke saved session" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = routed_accounts(server.url(), temp.path())?
+        defer Accounts.release(move a)
+        scope {
+            let serving = fork { answer_each(server, [answered(400, "{\"error\":\"invalid_grant\"}"), answered(503, "{\"error\":\"temporarily_unavailable\"}")]) }
+            let renewed = try a.api.refresh(auth_fixture("test-account"))
+            let _ = std.tasks.Task.join_ok(move serving)
+            match renewed {
+                .Ok(_) => assert false
+                .Err(e) => { assert e.code == "session_refresh_failed" && !is_definitive_auth_revocation(e) }
+            }
+        }
+    }
+}
+
+priv fn scope_code(a: Accounts, view: AccountView) -> str needs { core_app.requests.Current } {
+    match try a.check_scope(view) { .Ok(_) => "ok", .Err(e) => e.code.clone() }
+}
+
+/// What the app is told about providers; null when asking failed.
+priv fn discovered(a: Accounts) -> core_app.json.Value needs { AccountWork } { match try a.providers() { .Ok(value) => value.clone(), .Err(_) => .Null } }
+
+/// The signed-in account; an empty one when it cannot be used.
+priv fn viewed(a: Accounts) -> AccountView needs { AccountWork } {
+    match try a.authenticated(.ServiceId, false) { .Ok(view) => view.clone(), .Err(_) => AccountView { session: holding(no_tokens(), no_user()), generation: 0 } }
+}

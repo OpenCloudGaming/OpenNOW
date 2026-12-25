@@ -1,0 +1,150 @@
+/// Requests made for one account. Their answers are dropped when another account takes over
+/// meanwhile, which `generation` and the account's identity show.
+namespace core_gfn.gfn
+
+/// An account a request works for, as it was when the request started.
+pub struct AccountView {
+    pub session: AuthSession
+    pub generation: u64
+}
+
+/// Identifies an account's sign-in without its tokens.
+@derive(Eq, Show)
+pub struct AccountIdentity {
+    pub user_id: str
+    pub provider_idp_id: str
+    pub generation: u64
+}
+
+priv fn stale(message: str) -> ServiceError { ServiceError.new("stale_account", message) }
+
+priv fn same_account(a: AuthSession, b: AuthSession) -> bool {
+    a.user.user_id == b.user.user_id && a.provider.idp_id == b.provider.idp_id
+}
+
+/// The signed-in account with a usable credential for `purpose`.
+pub fn Accounts.authenticated(a: Accounts, purpose: TokenPurpose, force: bool) -> AccountView needs { AccountWork } fails { ServiceError } {
+    a.operation.with { _ => authenticated_locked(a, purpose, force)? }
+}
+
+priv fn authenticated_locked(a: Accounts, purpose: TokenPurpose, force: bool) -> AccountView needs { AccountWork } fails { ServiceError } {
+    core_app.requests.check()?
+    let resolved = resolve_locked(a, purpose, force)
+    let .Some(session) = resolved.session else { fail ServiceError.new("authentication_required", "Sign in to renew authentication") }
+    let (known, provider, generation) = a.state.with { s => (s.providers_expire_ns.is_some(), find_provider(s.providers, session.provider.idp_id), s.generation) }
+    let current = session.clone()
+    if known {
+        let .Some(listed) = provider else { fail ServiceError.new("provider_unavailable", "The signed-in provider is no longer in the provider directory") }
+        current.provider = listed.clone()
+    }
+    let _ = provider_streaming_base(current.provider)?
+    AccountView { session: current, generation }
+}
+
+/// The signed-in account for managing its cloud sessions. Unlike `authenticated_locked` it still
+/// answers for a provider that left the directory, so a running session can be ended.
+priv fn session_view_locked(a: Accounts, force: bool, missing: str) -> AccountView needs { AccountWork } fails { ServiceError } {
+    let .Some(session) = resolve_locked(a, .ServiceId, force).session else { fail ServiceError.new("authentication_required", missing) }
+    let (provider, generation) = a.state.with { s => (find_provider(s.providers, session.provider.idp_id), s.generation) }
+    let current = session.clone()
+    if provider is .Some(listed) { current.provider = listed.clone() }
+    let _ = provider_streaming_base(current.provider)?
+    AccountView { session: current, generation }
+}
+
+/// Fails once the request is cancelled or `view` is no longer the signed-in account.
+pub fn Accounts.check_scope(a: Accounts, view: AccountView) -> () needs { core_app.requests.Current } fails { ServiceError } {
+    core_app.requests.check()?
+    let current = a.state.with { s =>
+        s.generation == view.generation && match s.session { .Some(session) => same_account(session, view.session), .None => false }
+    }
+    if !current { fail stale("The account or provider changed. Retry this request.") }
+}
+
+/// The same account's credential for `purpose`, for a request already under way.
+pub fn Accounts.authenticated_for(a: Accounts, owner: AccountView, purpose: TokenPurpose) -> AuthSession needs { AccountWork } fails { ServiceError } {
+    a.check_scope(owner)?
+    let current = a.authenticated(purpose, false)?
+    if current.generation != owner.generation || !same_account(current.session, owner.session) { fail stale("The account or provider changed. Retry this request.") }
+    a.check_scope(owner)?
+    current.session
+}
+
+/// Runs `read` for the signed-in account and marks the result with it. When the service refuses the
+/// credential, it is renewed and `read` runs once more.
+pub fn Accounts.authenticated_read(a: Accounts, read: (AccountView) -> Result<core_app.json.Value, ServiceError>) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let _ = a.providers()?
+    let first = a.authenticated(.ServiceId, false)?
+    a.check_scope(first)?
+    let result = read(first)
+    a.check_scope(first)?
+    let refused = match result { .Err(e) => e.code == "http_unauthorized", .Ok(_) => false }
+    if !refused {
+        return match result { .Ok(value) => scoped_result(value.clone(), first.session, first.generation), .Err(e) => fail e.clone() }
+    }
+    let renewed = a.authenticated(.ServiceId, true)?
+    a.check_scope(first)?
+    if renewed.generation != first.generation || !same_account(renewed.session, first.session) { fail stale("The account changed during authentication renewal") }
+    let again = read(renewed)
+    a.check_scope(renewed)?
+    match again { .Ok(value) => scoped_result(value.clone(), renewed.session, renewed.generation), .Err(e) => fail e.clone() }
+}
+
+/// The account a change the person confirmed applies to. `params` names the account they saw.
+priv fn mutation_view_locked(a: Accounts, params: core_app.json.Value) -> AccountView needs { AccountWork } fails { ServiceError } {
+    let changed = "This action belongs to a different account context. Review it again."
+    let scope = params.index("scope").to_value()
+    let (known, generation) = a.state.with { s => (s.session.clone(), s.generation) }
+    if known is .Some(session) { if scope != account_scope(session, generation) { fail stale(changed) } }
+    let view = authenticated_locked(a, .ServiceId, false)?
+    if scope != account_scope(view.session, view.generation) { fail stale(changed) }
+    view
+}
+
+/// Runs `write` while `provider` is the signed-in one, so a region is never saved for another.
+pub fn Accounts.with_region_provider(a: Accounts, provider: str, write: () -> Result<core_app.json.Value, ServiceError>) -> core_app.json.Value needs { core_app.requests.Current } fails { ServiceError } {
+    let written = core_gfn.store_requests.lock(a.operation, { _ =>
+        let current = match current_session(a) { .Some(session) => session.provider.idp_id == provider, .None => false }
+        if current { write() } else { Result<core_app.json.Value, ServiceError>.Err(stale("The provider changed before saving the region")) }
+    })?
+    match written { .Ok(value) => value.clone(), .Err(e) => fail e.clone() }
+}
+
+/// Who is signed in, for the push registry.
+pub fn Accounts.identity(a: Accounts) -> Option<AccountIdentity> {
+    a.state.with { s =>
+        match s.session {
+            .Some(session) => Option<AccountIdentity>.Some(AccountIdentity {
+                user_id: session.user.user_id.clone()
+                provider_idp_id: session.provider.idp_id.clone()
+                generation: s.generation
+            })
+            .None => Option<AccountIdentity>.None
+        }
+    }
+}
+
+/// The service token of `expected`, or `None` once another account is signed in.
+pub fn Accounts.token_for(a: Accounts, expected: AccountIdentity) -> Option<str> needs { AccountWork } {
+    let .Ok(view) = try a.authenticated(.ServiceId, false) else { return .None }
+    let current = AccountIdentity { user_id: view.session.user.user_id.clone(), provider_idp_id: view.session.provider.idp_id.clone(), generation: view.generation }
+    if current == expected { .Some(view.session.tokens.service_token().to_owned()) } else { .None }
+}
+
+/// Who a bug report comes from; null when nobody is signed in.
+pub fn Accounts.bug_report_identity(a: Accounts) -> core_app.json.Value {
+    match current_session(a) { .Some(session) => bug_report_identity(session.user, session.provider), .None => .Null }
+}
+
+/// Forgets the discovered providers and returns how many there were.
+pub fn Accounts.clear_providers(a: Accounts) -> u64 {
+    a.state.with { s =>
+        let count = s.providers.len()
+        s.providers = []
+        s.providers_expire_ns = .None
+        s.providers_retry_ns = .None
+        s.providers_error = .None
+        s.generation += 1
+        count
+    }
+}

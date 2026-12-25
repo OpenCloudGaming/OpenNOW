@@ -1,0 +1,147 @@
+/// What the tests of [[GfnService]] share: a service signed in as "account-a" whose every request goes
+/// to a local server.
+namespace core_gfn.gfn
+
+/// Every service a test may use from any thread, on a machine without a session proxy.
+priv bundle Bench = {
+    base.net.Live,
+    base.tls.Issuer,
+    core_app.requests.Current.Detached,
+    std.sys.Env.Empty,
+    std.sys.SystemFs,
+    std.sys.SystemStdio,
+    std.tasks.PoolTasks,
+}
+
+priv linear struct Rig {
+    temp: std.r#test.TempDir
+    server: base.fixture.Server
+    s: GfnService
+}
+
+priv fn open_rig() -> Rig needs { ServiceWork } fails { base.http.Error, std.sys.IoError } {
+    let client = local_client()?
+    match move (try std.r#test.TempDir.with_prefix("service")) {
+        .Ok(temp) => {
+            match move (try base.fixture.Server.new()) {
+                .Ok(server) => {
+                    let s = service_from(move client, server.url(), temp.path())
+                    Rig { temp: move temp, server: move server, s: move s }
+                }
+                .Err(e) => {
+                    std.r#test.TempDir.close_quiet(move temp)
+                    base.http.Client.release(move client)
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            base.http.Client.release(move client)
+            fail e
+        }
+    }
+}
+
+priv fn local_client() -> base.http.Client needs { ServiceWork } fails { base.http.Error } {
+    base.http.Client.new(base.http.Options { proxy: .Direct, redirects: 0, timeout: .Some(std.time.seconds(5)) })?
+}
+
+priv fn close_rig(move r: Rig) needs { ServiceWork } {
+    let Rig { temp, server, s } = move r
+    GfnService.release(move s)
+    base.fixture.Server.release(move server)
+    std.r#test.TempDir.close_quiet(move temp)
+}
+
+/// A service over `dir` that sends everything to `url`.
+priv fn service_at(url: str, dir: str) -> GfnService needs { ServiceWork } fails { base.http.Error } { service_from(local_client()?, url, dir) }
+
+priv fn service_from(move client: base.http.Client, url: str, dir: str) -> GfnService needs { ServiceWork } {
+    let endpoints = Endpoints {
+        service_urls: "$url/providers"
+        token: url.clone()
+        client_token: url.clone()
+        userinfo: url.clone()
+        device_authorize: url.clone()
+        revoke: "$url/assets/v2/Tokens?level=client"
+        public_catalog: "$url/public"
+        graphql: "$url/graphql"
+        subscription: "$url/subscription"
+        account_linking: "$url/als"
+        dlss_games: "$url/dlss"
+        server_info: .Some("$url/v2/serverInfo")
+    }
+    let s = service_with(move client, endpoints, dir)
+    if (try s.cloudmatch.set_test_control_base(url)).is_err() { assert false }
+    sign_in_as(s, "account-a")
+    let until = std.sys.Clock.now() + 900 * SECOND_NS
+    s.accounts.state.with { a =>
+        a.generation = 7
+        a.restore_attempted = true
+        a.providers = [LoginProvider.default_nvidia()]
+        a.providers_expire_ns = .Some(until)
+    }
+    s
+}
+
+priv fn sign_in_as(s: GfnService, user: str) needs { std.sys.Clock } { put_session(s.accounts, auth_fixture(user)) }
+
+/// The value of a call, or its error as an object with `code` and `message`.
+priv fn settled(move result: Result<core_app.json.Value, ServiceError>) -> core_app.json.Value {
+    match move result {
+        .Ok(value) => value
+        .Err(e) => core_app.json.Object.new().with("code", core_app.json.string(e.code)).with("message", core_app.json.string(e.message)).into_value()
+    }
+}
+
+priv fn failed_with(value: core_app.json.Value, code: str) -> bool { value.index("code").is_str(code) }
+
+/// Runs `work` while the server answers one request per reply, and returns the requests it got.
+@inline
+priv fn serve(server: base.fixture.Server, replies: Vec<(u16, str)>, work: () -> Vec<core_app.json.Value>) -> (Vec<str>, Vec<core_app.json.Value>) needs { ServiceWork, std.tasks.Tasks } {
+    scope {
+        let serving = fork {
+            let next: Mutex<u64> = Mutex.new(0)
+            let requests = server.answer(replies.len()) { _ =>
+                let i = next.with { n => n += 1; n - 1 }
+                answered(replies[i].0, replies[i].1)
+            }
+            let _ = Mutex.into_inner(move next)
+            requests
+        }
+        let results = work()
+        (std.tasks.Task.join_ok(move serving), move results)
+    }
+}
+
+priv fn owner_known(s: GfnService) -> bool { s.routing.with { mut routing => routing.active_owner.is_some() } }
+
+/// Lets "account-a" use the sessions a discovery found.
+priv fn own_discovery(s: GfnService) {
+    s.routing.with { mut routing => routing.discovery_owner = .Some(AccountIdentity { user_id: "account-a", provider_idp_id: DEFAULT_IDP_ID, generation: 7 }) }
+}
+
+priv fn seat_named(id: str) -> core_app.json.Value { js("{\"sessionId\":\"$id\"}") }
+
+priv fn admits(s: GfnService) -> bool needs { core_app.requests.Current } {
+    match move (try s.cloudmatch.admit_create()) {
+        .Ok(admission) => {
+            core_gfn.cloudmatch.CreateAdmission.release(move admission)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn reconciliation_hint() -> core_app.json.Value {
+    js("{\"sessionId\":\"seat-a\",\"ownerScope\":{\"userId\":\"account-a\",\"providerIdpId\":\"$DEFAULT_IDP_ID\",\"generation\":999},\"streamingBaseUrl\":\"https://forged.nvidiagrid.net/\"}")
+}
+
+priv fn reconciliation_discovery() -> Vec<(u16, str)> {
+    [
+        (200, "{\"metaData\":[]}")
+        (200, r#"{"requestStatus":{"statusCode":1},"sessions":[{"sessionId":"seat-a","status":3,"sessionRequestData":{"appId":"123"}}]}"#)
+    ]
+}
+
+const DEFAULT_SESSION_BASE: str = "https://prod.cloudmatchbeta.nvidiagrid.net"

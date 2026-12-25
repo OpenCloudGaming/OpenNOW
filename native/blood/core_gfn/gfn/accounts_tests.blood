@@ -193,7 +193,7 @@ test "bug reports use the username then the email and name alliance partners" {
 /// The credential store compares this text with what it saved, so the order is part of the format.
 test "a stored sign in keeps the member order of the rust struct" {
     let text = "{\"provider\":{\"idpId\":\"i\",\"code\":\"NVIDIA\",\"displayName\":\"NVIDIA\",\"streamingServiceUrl\":\"https://a.example/\",\"priority\":-1},\"tokens\":{\"accessToken\":\"a\",\"idToken\":\"i\",\"expiresAt\":5,\"authClientId\":\"c\",\"clientTokenExpiresAt\":6},\"user\":{\"userId\":\"u\",\"displayName\":\"d\",\"email\":\"e\",\"membershipTier\":\"\"}}"
-    let .Some(session) = AuthSession.from_value(core_app.json.literal(text)) else { assert false; return }
-    assert session.to_text() == text
+    let .Some(session) = read_session(core_app.json.literal(text).root()) else { assert false; return }
+    assert stored_text(session) == text
     assert !session.public().to_text().contains("accessToken")
 }

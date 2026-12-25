@@ -1,0 +1,68 @@
+namespace core_gfn.gfn
+
+priv layer NoSuchHost: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { fail std.sys.DnsError.NotFound { host: host.clone() } }
+}
+
+/// The error of a GET that must fail.
+priv fn failure(url: str, patience: std.time.Duration) -> ServiceError needs { base.net.Online, std.sys.Env } fails { base.http.Error } {
+    let client = base.http.Client.new(base.http.Options { proxy: .Direct, timeout: .Some(patience) })?
+    defer base.http.Client.release(move client)
+    match move (try client.send(base.http.Request.get(url))) {
+        .Ok(response) => {
+            base.http.Response.release(move response)
+            ServiceError.invalid("the request went through")
+        }
+        .Err(e) => ServiceError.network("Server info failed", e)
+    }
+}
+
+test "network errors name the failed transport stage without the host" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let unresolved = provide { NoSuchHost } { failure("https://prod.partner.geforcenow.nvidiagrid.net/v2/serverInfo", std.time.seconds(10))? }
+        assert unresolved.code == "network_error"
+        assert unresolved.message == "Server info failed: error sending request (dns)"
+
+        let closed = base.fixture.Server.new()?
+        let gone = closed.url()
+        base.fixture.Server.release(move closed)
+        assert failure("$gone/v2/serverInfo", std.time.seconds(10))?.message == "Server info failed: error sending request (connect)"
+
+        let plaintext = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move plaintext)
+        let address = plaintext.url().replace("http://", "https://")
+        scope {
+            let serving = fork {
+                match move (try plaintext.accept()) {
+                    .Ok(accepted) => {
+                        let stream = move accepted
+                        let reply: [u8] = "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"
+                        let _ = try stream.write_all(reply, base.net.Deadline.never(), { => false })
+                        base.net.Stream.close(move stream)
+                    }
+                    .Err(_) => ()
+                }
+            }
+            let handshake = try failure("$address/v2/serverInfo", std.time.seconds(10))
+            std.tasks.Task.join_ok(move serving)
+            assert handshake?.message == "Server info failed: error sending request (tls)"
+        }
+
+        let silent = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move silent)
+        let quiet = silent.url()
+        assert failure("$quiet/v2/serverInfo", std.time.millis(500))?.message == "Server info failed: error sending request (timeout)"
+    }
+}
+
+test "network errors do not include request urls" {
+    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let closed = base.fixture.Server.new()?
+        let address = closed.url()
+        base.fixture.Server.release(move closed)
+        let error = failure("$address/?access_token=test-secret-token", std.time.seconds(1))?
+        assert error.code == "network_error"
+        assert !error.message.contains("test-secret-token")
+        assert !error.message.contains(address.replace("http://", ""))
+    }
+}

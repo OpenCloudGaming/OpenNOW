@@ -22,6 +22,9 @@ pub struct Endpoints {
     pub public_graphql: str = "https://public.games.geforce.com/graphql"
     pub account_linking: str = "https://als.geforcenow.com/v1"
     pub subscription: str = "https://mes.geforcenow.com/v4/subscriptions"
+    pub dlss_games: str = core_gfn.gfn.dlss_support.LIST_URL
+    /// Always `None` in the program: tests read server info from a local server instead.
+    priv server_info: Option<str> = .None
 }
 
 /// Sends the sign-in requests of one installation.
@@ -29,6 +32,11 @@ pub struct AuthApi {
     client: base.http.Client
     endpoints: Endpoints
     device_id: str
+}
+
+pub fn AuthApi.release(move api: AuthApi) needs { base.net.Online } {
+    let AuthApi { client, .. } = move api
+    base.http.Client.release(move client)
 }
 
 /// `ServiceError.response` for an answer still to be read.

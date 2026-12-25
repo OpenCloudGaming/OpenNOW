@@ -1,0 +1,948 @@
+namespace core_gfn.gfn
+
+const NOWHERE: str = "http://127.0.0.1:1"
+const PATIENCE_NS: u64 = 5 * SECOND_NS
+
+priv bundle Machine = {
+    std.sys.Host,
+    base.net.WithHost,
+    base.tls.Issuer,
+    core_app.requests.Current.Detached,
+}
+
+/// Accounts that talk to `url` and know only NVIDIA as a provider.
+priv fn open_accounts(url: str, dir: str) -> Accounts needs { base.net.Online, std.sys.Env, std.sys.Fs } fails { base.http.Error } {
+    let client = base.http.Client.new(base.http.Options { proxy: .Direct, timeout: .Some(std.time.seconds(5)) })?
+    let endpoints = Endpoints {
+        service_urls: url.clone()
+        token: url.clone()
+        client_token: url.clone()
+        userinfo: url.clone()
+        device_authorize: url.clone()
+        revoke: "$url/assets/v2/Tokens?level=client"
+    }
+    let a = Accounts.new(
+        AuthApi { client: move client, endpoints, device_id: "device" },
+        .None,
+        core_app.credential_vault.CredentialVault.new(dir),
+        core_services.console_profiles.ConsoleProfiles.load(dir),
+    )
+    let until = std.sys.Clock.now() + 900 * SECOND_NS
+    a.state.with { s =>
+        s.providers = [LoginProvider.default_nvidia()]
+        s.providers_expire_ns = .Some(until)
+    }
+    a
+}
+
+priv fn auth_fixture(user: str) -> AuthSession needs { std.sys.Clock } {
+    let tokens = no_tokens()
+    tokens.access_token = "test-access"
+    tokens.refresh_token = .Some("test-refresh")
+    tokens.client_token = .Some("test-client")
+    tokens.expires_at = now_ms() + 3_600_000
+    tokens.client_token_expires_at = .Some(now_ms() + 3_600_000)
+    tokens.auth_client_id = "test-client-id"
+    AuthSession {
+        provider: LoginProvider.default_nvidia()
+        tokens
+        user: AuthUser { user_id: user.clone(), display_name: "Test", email: .None, avatar_url: .None, membership_tier: "FREE" }
+    }
+}
+
+priv fn mail_jwt(user: str, expiry_ms: u64) -> str {
+    jwt_with("{\"sub\":\"$user\",\"email\":\"fixture@example.invalid\",\"exp\":${expiry_ms / 1000}}")
+}
+
+priv fn attempt_fixture(id: str, session: Option<AuthSession>) -> DeviceAttempt needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    DeviceAttempt {
+        id: id.clone()
+        provider: LoginProvider.default_nvidia()
+        device_code: "private-device-sentinel"
+        expires_at: now_ms() + 60_000
+        deadline_ns: now + 60 * SECOND_NS
+        interval_s: 7
+        next_poll_ns: now
+        in_flight: false
+        pending_session: session.clone()
+    }
+}
+
+priv fn put_attempt(a: Accounts, id: str, session: Option<AuthSession>) needs { std.sys.Clock } {
+    let attempt = attempt_fixture(id, session)
+    a.state.with { s => s.attempt = .Some(attempt.clone()) }
+}
+
+priv fn put_session(a: Accounts, session: AuthSession) { a.state.with { s => s.session = .Some(session.clone()) } }
+
+priv fn has_attempt(a: Accounts) -> bool { a.state.with { s => s.attempt.is_some() } }
+
+priv fn current_user(a: Accounts) -> str { match current_session(a) { .Some(session) => session.user.user_id.clone(), .None => "" } }
+
+priv fn js(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+/// The code of a refusal, or `ok`.
+priv fn code_of(result: Result<core_app.json.Value, ServiceError>) -> str { match result { .Ok(_) => "ok", .Err(e) => e.code.clone() } }
+
+priv fn view_code(result: Result<AccountView, ServiceError>) -> str { match result { .Ok(_) => "ok", .Err(e) => e.code.clone() } }
+
+priv fn is_public(value: core_app.json.Value) -> bool {
+    let encoded = value.to_text()
+    for secret in ["accessToken", "idToken", "refreshToken", "clientToken", "authClientId", "deviceCode", "test-access", "test-refresh", "test-client", "private-device-sentinel"] {
+        if encoded.contains(secret) { return false }
+    }
+    true
+}
+
+priv fn answered(status: u16, body: str) -> str { base.fixture.response(status, "connection: close\r\n", body) }
+
+const CHALLENGE: str = "{\"device_code\":\"private-device-sentinel\",\"user_code\":\"ABCD\",\"verification_uri\":\"https://example.invalid\",\"verification_uri_complete\":\"https://example.invalid/code\",\"expires_in\":600,\"interval\":0}"
+
+priv fn saved_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(std.path.join(dir, "fallback-sessions")) ?? []
+    entries.len()
+}
+
+test "cancelled authorization does not install a late challenge" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let .Some(permit) = requests.admit("start", "auth.device.start") else { assert false; return }
+        scope {
+            let serving = fork {
+                server.answer(1) { _ =>
+                    requests.cancel("start")
+                    answered(200, CHALLENGE)
+                }
+            }
+            let started = provide { core_app.requests.Current.Of(permit.token) } { try a.start_device_login(js("{}")) }
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert code_of(started) == "cancelled"
+        }
+        requests.finish(move permit)
+        assert !has_attempt(a)
+    }
+}
+
+test "device login refuses to start when the local clock is wrong" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let date = http_date(now_ms() - 7 * 3_600_000)
+        scope {
+            let serving = fork { server.answer(1) { _ => base.fixture.response(200, "date: $date\r\nconnection: close\r\n", CHALLENGE) } }
+            let started = try a.start_device_login(js("{}"))
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert code_of(started) == "system_clock_wrong"
+        }
+        assert !has_attempt(a)
+        assert (a.providers()?.index("clockSkewMs").as_i64() ?? 0) > 6 * 3_600_000
+    }
+}
+
+test "device login starts when the local clock matches the server" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let date = http_date(now_ms())
+        scope {
+            let serving = fork { server.answer(1) { _ => base.fixture.response(200, "date: $date\r\nconnection: close\r\n", CHALLENGE) } }
+            let started = try a.start_device_login(js("{}"))
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert code_of(started) == "ok"
+        }
+        assert a.providers()?.index("clockSkewMs").is_null()
+    }
+}
+
+test "challenge hides device grant and defaults zero interval" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        scope {
+            let serving = fork { server.answer(1) { _ => answered(200, CHALLENGE) } }
+            let started = try a.start_device_login(js("{}"))
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert requests[0].contains("device_id=") && requests[0].contains("client_id=")
+            let result = started?
+            assert result.index("intervalSeconds").as_u64() == .Some(5)
+            assert is_public(result)
+            assert result.index("qrRows").len() > 20
+            let .Some(attempt) = a.state.with { s => s.attempt.clone() } else { assert false; return }
+            assert result.index("attemptId").is_str(attempt.id)
+            assert attempt.device_code == "private-device-sentinel"
+        }
+    }
+}
+
+test "expiration during profile io prevents completion" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        put_attempt(a, "login", .None)
+        scope {
+            let step: Mutex<u64> = Mutex.new(0)
+            let serving = fork {
+                server.answer(3) { request =>
+                    if request.contains("grant_type") { answered(200, "{\"access_token\":\"test-access\",\"expires_in\":3600}") }
+                    else if (step.with { n => { n += 1; n } }) == 1 { answered(200, "{\"client_token\":\"test-client\",\"expires_in\":3600}") }
+                    else {
+                        let expired = std.sys.Clock.now()
+                        a.state.with { s => if s.attempt is .Some(found) { let late = found.clone(); late.deadline_ns = expired; s.attempt = .Some(move late) } }
+                        answered(200, "{\"sub\":\"user\",\"email\":\"fixture@example.invalid\"}")
+                    }
+                }
+            }
+            let polled = try a.poll_device_login(js("{\"attemptId\":\"login\"}"))
+            assert std.tasks.Task.join_ok(move serving).len() == 3
+            let _ = Mutex.into_inner(move step)
+            assert code_of(polled) != "ok"
+        }
+        assert code_of(try a.complete_device_login(js("{\"attemptId\":\"login\"}"))) != "ok"
+        assert current_session(a).is_none()
+        assert !std.sys.Fs.exists(std.path.join(dir, "accounts.json"))?
+    }
+}
+
+test "public auth is token free and temporary intent survives refresh" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        a.vault.save(auth_fixture("user"))?
+        put_attempt(a, "login", .Some(auth_fixture("user")))
+        let response = a.complete_device_login(js("{\"attemptId\":\"login\",\"staySignedIn\":false}"))?
+        assert is_public(response)
+        assert response.index("persistence").is_str("memory-only")
+        assert response.index("generation").as_u64() == .Some(1)
+        store_refreshed(a, auth_fixture("user"))
+        assert a.vault.load("user")?.is_none()
+        let refreshed = a.session()?
+        assert refreshed.index("persistence").is_str("memory-only")
+        assert is_public(refreshed)
+        assert view_code(try a.authenticated(.ServiceId, false)) == "ok"
+    }
+}
+
+test "automatic account restoration requires profile pin after signing out" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    memory.fail_with(core_app.keyring.Faults { unavailable: true })
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        a.vault.save(auth_fixture("protected"))?
+        a.vault.save(auth_fixture("current"))?
+        let _ = a.profiles.set_pin("protected", "1234", .None)?
+        put_session(a, auth_fixture("current"))
+        a.state.with { s => s.restore_attempted = true }
+        assert code_of(try a.switch_account(js("{\"userId\":\"protected\"}"))) == "profile_pin_required"
+        let result = a.logout()?
+        assert result.index("session").is_null()
+        assert view_code(try a.authenticated(.StarfleetAccess, false)) == "authentication_required"
+        assert a.vault.load("protected")?.is_some()
+        assert a.profiles.has_pin("protected")
+        let restarted = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move restarted)
+        assert restarted.session()?.index("session").is_null()
+        assert restarted.vault.load("protected")?.is_some()
+        assert code_of(try restarted.switch_account(js("{\"userId\":\"protected\"}"))) == "profile_pin_required"
+        let switched = restarted.switch_account(js("{\"userId\":\"protected\",\"pin\":\"1234\"}"))?
+        assert switched.index("session").index("user").index("userId").is_str("protected")
+        assert restarted.session()?.index("session").index("user").index("userId").is_str("protected")
+    }
+}
+
+test "automatic account restoration requires profile pin after removing the account" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    memory.fail_with(core_app.keyring.Faults { unavailable: true })
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        a.vault.save(auth_fixture("protected"))?
+        a.vault.save(auth_fixture("current"))?
+        let _ = a.profiles.set_pin("protected", "1234", .None)?
+        put_session(a, auth_fixture("current"))
+        a.state.with { s => s.restore_attempted = true }
+        assert code_of(try a.switch_account(js("{\"userId\":\"protected\"}"))) == "profile_pin_required"
+        let result = a.remove_account(js("{\"userId\":\"current\"}"))?
+        assert result.index("session").is_null()
+        assert view_code(try a.authenticated(.StarfleetAccess, false)) == "authentication_required"
+        assert a.vault.load("protected")?.is_some()
+        assert a.profiles.has_pin("protected")
+        let restarted = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move restarted)
+        assert restarted.session()?.index("session").is_null()
+        assert restarted.vault.load("protected")?.is_some()
+        assert code_of(try restarted.switch_account(js("{\"userId\":\"protected\"}"))) == "profile_pin_required"
+        let switched = restarted.switch_account(js("{\"userId\":\"protected\",\"pin\":\"1234\"}"))?
+        assert switched.index("session").index("user").index("userId").is_str("protected")
+        assert restarted.session()?.index("session").index("user").index("userId").is_str("protected")
+    }
+}
+
+test "logout all cleans partial json saves after restart" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    memory.fail_with(core_app.keyring.Faults { unavailable: true })
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        {
+            let a = open_accounts(NOWHERE, dir)?
+            defer Accounts.release(move a)
+            std.sys.Fs.make_dir_all(std.path.join(dir, "accounts.json.tmp"))?
+            put_attempt(a, "login", .Some(auth_fixture("orphan")))
+            let login = a.complete_device_login(js("{\"attemptId\":\"login\",\"staySignedIn\":true}"))?
+            assert login.index("persistence").is_str("local-file")
+            assert !std.sys.Fs.exists(std.path.join(dir, "accounts.json"))?
+        }
+        std.sys.Fs.remove(std.path.join(dir, "accounts.json.tmp"))?
+        let reopened = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move reopened)
+        assert reopened.session()?.index("session").is_null()
+        assert reopened.logout_all()?.index("localCleanup").is_str("pending")
+        assert saved_files(dir) == 0
+        assert reopened.vault.load("orphan")?.is_none()
+        let restarted = core_app.credential_vault.CredentialVault.new(dir)
+        defer core_app.credential_vault.CredentialVault.release(move restarted)
+        assert restarted.load("orphan")?.is_none()
+    }
+}
+
+test "partial json login and refresh keep plaintext warning and hide tokens" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    memory.fail_with(core_app.keyring.Faults { unavailable: true })
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        std.sys.Fs.make_dir_all(std.path.join(dir, "accounts.json.tmp"))?
+        let session = auth_fixture("user")
+        put_attempt(a, "login", .Some(session.clone()))
+        let response = a.complete_device_login(js("{\"attemptId\":\"login\",\"staySignedIn\":true}"))?
+        assert response.index("persistence").is_str("local-file")
+        assert response.index("warnings").len() > 0
+        assert is_public(response)
+        assert a.vault.durable(session)
+        assert !std.sys.Fs.exists(std.path.join(dir, "accounts.json"))?
+        let renewed = auth_fixture("user")
+        renewed.tokens.refresh_token = .Some("renewed-private-refresh-sentinel")
+        store_refreshed(a, renewed)
+        let refreshed = a.session()?
+        assert refreshed.index("persistence").is_str("local-file")
+        assert refreshed.index("warnings").len() > 0
+        assert is_public(refreshed)
+        assert !refreshed.to_text().contains("renewed-private-refresh-sentinel")
+        assert a.vault.durable(renewed)
+        let .Some(saved) = a.vault.load("user")? else { assert false; return }
+        assert saved.tokens.refresh_token == renewed.tokens.refresh_token
+    }
+}
+
+test "unavailable vault keeps temporary login and refresh out of json" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    memory.fail_with(core_app.keyring.Faults { unavailable: true })
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        put_attempt(a, "login", .Some(auth_fixture("user")))
+        let response = a.complete_device_login(js("{\"attemptId\":\"login\",\"staySignedIn\":false}"))?
+        assert response.index("persistence").is_str("memory-only")
+        assert is_public(response)
+        store_refreshed(a, auth_fixture("user"))
+        let refreshed = a.session()?
+        assert refreshed.index("persistence").is_str("memory-only")
+        assert is_public(refreshed)
+        assert !std.sys.Fs.exists(std.path.join(dir, "fallback-sessions"))?
+        let reopened = core_app.credential_vault.CredentialVault.new(dir)
+        defer core_app.credential_vault.CredentialVault.release(move reopened)
+        assert reopened.load("user")?.is_none()
+        assert reopened.load_active()?.is_none()
+    }
+}
+
+test "unavailable vault keeps temporary login and refresh out of json for a saved account" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    memory.fail_with(core_app.keyring.Faults { unavailable: true })
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        a.vault.save(auth_fixture("user"))?
+        assert saved_files(dir) == 1
+        put_attempt(a, "login", .Some(auth_fixture("user")))
+        let response = a.complete_device_login(js("{\"attemptId\":\"login\",\"staySignedIn\":false}"))?
+        assert response.index("persistence").is_str("memory-only")
+        assert is_public(response)
+        store_refreshed(a, auth_fixture("user"))
+        let refreshed = a.session()?
+        assert refreshed.index("persistence").is_str("memory-only")
+        assert is_public(refreshed)
+        assert saved_files(dir) == 0
+        let reopened = core_app.credential_vault.CredentialVault.new(dir)
+        defer core_app.credential_vault.CredentialVault.release(move reopened)
+        assert reopened.load("user")?.is_none()
+        assert reopened.load_active()?.is_none()
+    }
+}
+
+test "renewal survives a local clock running ahead of the issuer" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let server_now = now_ms() - 7 * 3_600_000
+        let token = jwt_issued_at("user", server_now, server_now + 3_600_000)
+        let session = auth_fixture("user")
+        session.tokens.id_token = .Some(mail_jwt("user", 1000))
+        put_session(a, session)
+        scope {
+            let serving = fork { server.answer(2) { request => if request.starts_with("POST") { answered(200, "{\"access_token\":\"renewed\",\"id_token\":\"$token\",\"expires_in\":3600}") } else { answered(404, "") } } }
+            let view = try a.authenticated(.ServiceId, false)
+            let _ = std.tasks.Task.join_ok(move serving)
+            let found = view?
+            assert found.session.tokens.access_token == "renewed"
+            assert found.session.tokens.expiry(.ServiceId) > now_ms()
+        }
+    }
+}
+
+test "expired id renews with issuing client even when access is valid" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let token = mail_jwt("user", now_ms() + 3_600_000)
+        let session = auth_fixture("user")
+        session.tokens.id_token = .Some(mail_jwt("user", 1000))
+        put_session(a, session)
+        scope {
+            let serving = fork { server.answer(1) { _ => answered(200, "{\"access_token\":\"renewed\",\"id_token\":\"$token\",\"expires_in\":3600}") } }
+            let view = try a.authenticated(.ServiceId, false)
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert requests[0].contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Aclient_token")
+            assert requests[0].contains("client_id=test-client-id") && requests[0].contains("sub=user")
+            let found = view?
+            assert found.session.tokens.access_token == "renewed"
+            assert found.session.tokens.expiry(.ServiceId) > now_ms()
+            assert found.session.tokens.auth_client_id == "test-client-id"
+        }
+    }
+}
+
+test "omitted id refresh does not extend old id or hammer auth" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let session = auth_fixture("user")
+        session.tokens.id_token = .Some(mail_jwt("user", 1000))
+        put_session(a, session)
+        scope {
+            let serving = fork { server.answer(1) { _ => answered(200, "{\"access_token\":\"renewed\",\"expires_in\":3600}") } }
+            let first = view_code(try a.authenticated(.ServiceId, false))
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert first == "authentication_required"
+        }
+        assert view_code(try a.authenticated(.ServiceId, false)) == "authentication_required"
+        assert view_code(try a.authenticated(.StarfleetAccess, false)) == "ok"
+        let .Some(kept) = current_session(a) else { assert false; return }
+        assert kept.tokens.id_token_expires_at == .Some(1000)
+    }
+}
+
+test "expired client grant uses refresh token and transient errors are paced" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let session = auth_fixture("user")
+        session.tokens.expires_at = 0
+        session.tokens.client_token_expires_at = .Some(1)
+        a.vault.save(session)?
+        put_session(a, session)
+        scope {
+            let serving = fork { server.answer(1) { _ => answered(503, "{\"error\":\"temporarily_unavailable\"}") } }
+            let first = view_code(try a.authenticated(.StarfleetAccess, false))
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert requests[0].contains("grant_type=refresh_token") && !requests[0].contains("client_token=")
+            assert first == "authentication_required"
+        }
+        assert view_code(try a.authenticated(.StarfleetAccess, false)) == "authentication_required"
+        assert a.vault.load("user")?.is_some()
+    }
+}
+
+test "device slow down is cumulative and early polls stay local" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        put_attempt(a, "login", .None)
+        let params = js("{\"attemptId\":\"login\"}")
+        scope {
+            let serving = fork { server.answer(2) { _ => answered(400, "{\"error\":\"slow_down\",\"error_description\":\"private-device-sentinel\"}") } }
+            let first = try a.poll_device_login(params)
+            let early = try a.poll_device_login(params)
+            let now = std.sys.Clock.now()
+            a.state.with { s => if s.attempt is .Some(found) { let due = found.clone(); due.next_poll_ns = now; s.attempt = .Some(move due) } }
+            let third = try a.poll_device_login(params)
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert requests.len() == 2 && requests[0].contains("device_code=private-device-sentinel")
+            let slowed = first?
+            assert slowed.index("intervalSeconds").as_u64() == .Some(12)
+            assert is_public(slowed)
+            let waiting = early?
+            assert waiting.index("status").is_str("pending")
+            assert (waiting.index("retryAfterMs").as_u64() ?? 0) >= 11_000
+            assert third?.index("intervalSeconds").as_u64() == .Some(17)
+        }
+    }
+}
+
+test "cancellation during device token io cannot authorize or publish" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        put_attempt(a, "login", .None)
+        let params = js("{\"attemptId\":\"login\"}")
+        scope {
+            let during: Mutex<str> = Mutex.new("")
+            let serving = fork {
+                server.answer(1) { _ =>
+                    let status: str = match try a.poll_device_login(params) { .Ok(value) => value.index("status").str_or(""), .Err(e) => e.code.clone() }
+                    during.with { seen => seen = status.clone() }
+                    let _ = try a.cancel_device_login(params)
+                    answered(200, "{\"access_token\":\"test-access\",\"expires_in\":3600}")
+                }
+            }
+            let polled = code_of(try a.poll_device_login(params))
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert Mutex.into_inner(move during) == "pending"
+            assert polled != "ok"
+        }
+        assert current_session(a).is_none()
+        assert code_of(try a.complete_device_login(params)) != "ok"
+        assert !std.sys.Fs.exists(std.path.join(dir, "accounts.json"))?
+    }
+}
+
+test "revoke uses selected access grant and local logout survives rejection" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        a.vault.save(auth_fixture("next"))?
+        a.vault.save(auth_fixture("current"))?
+        put_session(a, auth_fixture("current"))
+        put_attempt(a, "stale", .Some(auth_fixture("late")))
+        scope {
+            let serving = fork { server.answer(1) { _ => answered(401, "{\"error\":\"invalid_token\"}") } }
+            let signed_out = try a.logout()
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert requests[0].starts_with("DELETE /assets/v2/Tokens?level=client HTTP/1.1")
+            assert requests[0].contains("authorization: Bearer test-access") && !requests[0].contains("test-client")
+            let result = signed_out?
+            assert result.index("session").index("user").index("userId").is_str("next")
+            assert result.index("cleanup").index("remoteRevoke").is_str("failed")
+            assert result.index("cleanup").index("localCleanup").is_str("complete")
+            assert is_public(result)
+        }
+        assert a.vault.load("current")?.is_none()
+        assert !has_attempt(a)
+    }
+}
+
+test "refresh cannot overwrite a new login" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let a = open_accounts(server.url(), dir)?
+        defer Accounts.release(move a)
+        let old = auth_fixture("old-account")
+        old.tokens.client_token_expires_at = .None
+        put_session(a, old)
+        a.state.with { s => s.persistence = "none" }
+        put_attempt(a, "new-login", .Some(auth_fixture("new-account")))
+        let entered = std.sync.WaitFlag.new()
+        let proceed = std.sync.WaitFlag.new()
+        let done = std.sync.WaitFlag.new()
+        scope {
+            let serving = fork {
+                server.answer(1) { _ =>
+                    entered.notify_all()
+                    let _ = proceed.wait_timeout(PATIENCE_NS)
+                    answered(200, "{\"client_token\":\"updated\",\"expires_in\":3600}")
+                }
+            }
+            let refreshing = fork { code_of(try a.session()) }
+            assert entered.wait_timeout(PATIENCE_NS)
+            let signing_in = fork {
+                let code = code_of(try a.complete_device_login(js("{\"attemptId\":\"new-login\",\"staySignedIn\":false}")))
+                done.notify_all()
+                code
+            }
+            let completed_during_refresh = done.wait_timeout(100_000_000)
+            proceed.notify_all()
+            assert std.tasks.Task.join_ok(move refreshing) == "ok"
+            assert std.tasks.Task.join_ok(move signing_in) == "ok"
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert !completed_during_refresh
+        }
+        assert current_user(a) == "new-account"
+    }
+}
+
+test "cancelled auth mutations do not run after waiting for refresh" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        put_session(a, auth_fixture("old-account"))
+        a.state.with { s => s.persistence = "none" }
+        put_attempt(a, "pending", .Some(auth_fixture("new-account")))
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        for step in 0..5u64 {
+            let .Some(permit) = requests.admit("mutation", "auth.mutation") else { assert false; return }
+            let held = std.sync.WaitFlag.new()
+            let started = std.sync.WaitFlag.new()
+            scope {
+                let holding = fork {
+                    a.operation.with { _ =>
+                        held.notify_all()
+                        let begun = started.wait_timeout(PATIENCE_NS)
+                        requests.cancel("mutation")
+                        begun
+                    }
+                }
+                assert held.wait_timeout(PATIENCE_NS)
+                let code = provide { core_app.requests.Current.Of(permit.token) } {
+                    started.notify_all()
+                    code_of(match step {
+                        0 => try a.complete_device_login(js("{\"attemptId\":\"pending\",\"staySignedIn\":false}"))
+                        1 => try a.logout()
+                        2 => try a.logout_all()
+                        3 => try a.switch_account(js("{\"userId\":\"new-account\"}"))
+                        _ => try a.remove_account(js("{\"userId\":\"old-account\"}"))
+                    })
+                }
+                assert std.tasks.Task.join_ok(move holding)
+                assert code == "cancelled"
+            }
+            requests.finish(move permit)
+            assert current_user(a) == "old-account"
+            assert has_attempt(a)
+            assert !std.sys.Fs.exists(std.path.join(dir, "accounts.json"))?
+        }
+    }
+}
+
+test "saved accounts name partners and report expired sign ins" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        let partner = auth_fixture("partner")
+        partner.provider.code = "BPC"
+        partner.provider.idp_id = "bpc-idp"
+        partner.provider.display_name = "bro.game"
+        a.vault.save(partner)?
+        a.vault.save(auth_fixture("nvidia"))?
+        a.vault.mark_needs_sign_in("partner")?
+        a.state.with { s => s.providers.push(LoginProvider { idp_id: "dig-idp", code: "DIG", display_name: "Digevo", streaming_service_url: "https://dig.example/", priority: 3 }) }
+        let legacy = auth_fixture("legacy")
+        legacy.provider.code = "DIG"
+        legacy.provider.display_name = ""
+        a.vault.save(legacy)?
+        let result = a.saved_accounts()?
+        let seen: u64 = 0
+        for i in 0..result.index("accounts").len() {
+            let account = result.index("accounts").index_at(i)
+            assert account.index("tokens").is_null()
+            let name = account.index("providerName").str_or("")
+            let needs = account.index("needsSignIn").as_bool() ?? false
+            let alliance = account.index("alliance").as_bool() ?? false
+            match account.index("userId").str_or("") {
+                "partner" => { assert name == "bro.game" && account.index("providerIdpId").is_str("bpc-idp") && alliance && needs }
+                "nvidia" => { assert name == "NVIDIA" && !alliance && !needs }
+                "legacy" => { assert name == "Digevo" }
+                _ => { assert false }
+            }
+            seen += 1
+        }
+        assert seen == 3
+        assert !result.to_text().contains("test-access")
+    }
+}
+
+test "cached provider lookup does not reenter state lock" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        assert a.providers()?.index("providers").index_at(0).index("code").is_str("NVIDIA")
+    }
+}
+
+priv fn fail_restore(a: Accounts, now: u64) needs { AccountWork } { restore_locked(a, now, { => .Err(core_app.Failure.new("fixture store is locked")) }) }
+
+/// Whether a restore at `now` asked the credential store at all.
+priv fn restores(a: Accounts, now: u64, user: str) -> bool needs { AccountWork } {
+    let asked: Mutex<bool> = Mutex.new(false)
+    let found: Option<AuthSession> = if user.is_empty() { .None } else { .Some(auth_fixture(user)) }
+    restore_locked(a, now, { =>
+        asked.with { seen => seen = true }
+        .Ok(found.clone())
+    })
+    Mutex.into_inner(move asked)
+}
+
+test "unavailable restore retries after backoff and installs the saved scope" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        let now = std.sys.Clock.now()
+        fail_restore(a, now)
+        assert a.state.with { s => s.persistence == "unavailable" }
+        assert !restores(a, now + 999_000_000, "saved-account")
+        assert restores(a, now + SECOND_NS, "saved-account")
+        assert current_user(a) == "saved-account"
+        assert a.generation() == 1
+        assert !restores(a, now + 100 * SECOND_NS, "other")
+    }
+}
+
+test "explicit logout suppresses pending restore retry" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        let now = std.sys.Clock.now()
+        fail_restore(a, now)
+        invalidate_work(a, true)
+        assert !restores(a, now + 100 * SECOND_NS, "saved")
+        assert current_session(a).is_none()
+    }
+}
+
+test "repeated restore failures use capped backoff" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        let now = std.sys.Clock.now()
+        for seconds in [1u64, 2, 4, 8, 16, 30, 30] {
+            fail_restore(a, now)
+            assert a.state.with { s => s.restore_retry_ns } == .Some(now + seconds * SECOND_NS)
+            assert a.generation() == 0
+            assert !restores(a, now + seconds * SECOND_NS - 1, "early")
+            now += seconds * SECOND_NS
+        }
+        assert restores(a, now, "recovered")
+        assert current_user(a) == "recovered"
+    }
+}
+
+test "successful empty restore is not retried" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        let now = std.sys.Clock.now()
+        fail_restore(a, now)
+        assert restores(a, now + SECOND_NS, "")
+        assert !restores(a, now + 100 * SECOND_NS, "other")
+        assert current_session(a).is_none()
+    }
+}
+
+test "successful pin protected restore is not retried" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        assert a.profiles.set_pin("saved", "1234", .None)?.index("ok").is_true()
+        let now = std.sys.Clock.now()
+        fail_restore(a, now)
+        assert restores(a, now + SECOND_NS, "saved")
+        assert !restores(a, now + 100 * SECOND_NS, "other")
+        assert current_session(a).is_none()
+    }
+}
+
+test "retry keeps vault tombstones suppressed" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        a.vault.save(auth_fixture("removed"))?
+        a.vault.remove("removed")?
+        let now = std.sys.Clock.now()
+        fail_restore(a, now)
+        restore_locked(a, now + SECOND_NS, { => try a.vault.load_active() })
+        assert current_session(a).is_none()
+    }
+}
+
+test "a refused operation leaves the account usable" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Machine, core_app.keyring.Keyring.Memory(memory.share()), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("accounts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let a = open_accounts(NOWHERE, dir)?
+        defer Accounts.release(move a)
+        put_session(a, auth_fixture("user"))
+        assert code_of(try a.switch_account(js("{}"))) == "invalid_params"
+        assert code_of(try a.remove_account(js("{}"))) == "invalid_params"
+        assert a.session()?.index("session").index("user").index("userId").is_str("user")
+    }
+}

@@ -25,6 +25,10 @@ test "every recorded account answer matches the Rust function's" {
     }
 }
 
+priv fn read_session(at: core_app.json.Ref) -> Option<AuthSession> { (try core_app.credential_vault.session_from(at)).ok() }
+
+priv fn stored_text(session: AuthSession) -> str { core_app.credential_vault.session_text(session) }
+
 priv fn error_text(e: ServiceError) -> str { "E ${e.code} ${e.message}" }
 
 priv fn text_answer(r: Result<str, ServiceError>) -> str { match r { .Ok(text) => text.clone(), .Err(e) => error_text(e) } }
@@ -69,13 +73,13 @@ priv fn needs_text(tokens: AuthTokens, purpose: TokenPurpose) -> str {
 }
 
 priv fn session_answer(a: core_app.json.Value) -> str {
-    let .Some(s) = AuthSession.from_value(a.index("session").to_value()) else { return "none" }
+    let .Some(s) = read_session(a.index("session")) else { return "none" }
     let scoped = scoped_result(a.index("result").to_value(), s, 7)
     let renewed: str = match try refreshed_tokens(s.tokens, a.index("payload").to_value(), NOW_MS) {
-        .Ok(tokens) => AuthSession { provider: s.provider.clone(), tokens: tokens.clone(), user: s.user.clone() }.to_text()
+        .Ok(tokens) => stored_text(AuthSession { provider: s.provider.clone(), tokens: tokens.clone(), user: s.user.clone() })
         .Err(e) => error_text(e)
     }
-    "${s.to_text()} ${s.public().to_text()} ${s.tokens.service_token()} ${s.tokens.expiry(.StarfleetAccess)} ${s.tokens.expiry(.ServiceId)} ${needs_text(s.tokens, .StarfleetAccess)} ${needs_text(s.tokens, .ServiceId)} ${scoped.to_text()} $renewed"
+    "${stored_text(s)} ${s.public().to_text()} ${s.tokens.service_token()} ${s.tokens.expiry(.StarfleetAccess)} ${s.tokens.expiry(.ServiceId)} ${needs_text(s.tokens, .StarfleetAccess)} ${needs_text(s.tokens, .ServiceId)} ${scoped.to_text()} $renewed"
 }
 
 priv fn headers_answer(r: Result<Vec<(str, str)>, ServiceError>) -> str {
@@ -113,7 +117,7 @@ priv fn account_answer(name: str, a: core_app.json.Value) -> str needs { base.cr
         "regions" => "${values_text(provider_region_entries(a))} ${text_answer(try verified_vpc(a))}"
         "session" => session_answer(a)
         "login" => match try login_tokens(a, STEAM_DECK_CLIENT_ID, NOW_MS) {
-            .Ok(tokens) => holding(tokens, no_user()).to_text()
+            .Ok(tokens) => stored_text(holding(tokens, no_user()))
             .Err(e) => error_text(e)
         }
         "jwt" => {

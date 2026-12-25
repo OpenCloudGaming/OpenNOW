@@ -30,7 +30,7 @@ priv fn replay(case: core_app.json.Value) -> (Vec<str>, str) needs { base.net.On
     defer base.fixture.Server.release(move server)
     let client = base.http.Client.new(base.http.Options { proxy: .Direct, redirects: 0, timeout: .Some(std.time.seconds(20)) })?
     let api = AuthApi { client: move client, endpoints: local_endpoints(server.url()), device_id: "dev ice/1" }
-    defer release_api(move api)
+    defer AuthApi.release(move api)
     let responses = case.index("responses")
     let expected = case.index("requests").len()
     let next: Mutex<u64> = Mutex.new(0)
@@ -48,11 +48,6 @@ priv fn replay(case: core_app.json.Value) -> (Vec<str>, str) needs { base.net.On
         for request in std.tasks.Task.join_ok(move serving) { requests.push(request.replace(":${server.port}", ":0")) }
         (requests, result)
     }
-}
-
-priv fn release_api(move api: AuthApi) needs { base.net.Online } {
-    let AuthApi { client, .. } = move api
-    base.http.Client.release(move client)
 }
 
 priv fn dispose_count(move count: Mutex<u64>) { let _ = Mutex.into_inner(move count) }
@@ -97,7 +92,7 @@ priv fn near(now: u64, at: u64) -> u64 { if at > 0 && at < 1_000_000_000_000 { n
 
 /// The recorded session; its times near 500,000,000 mean that far from now.
 priv fn recorded_session(case: core_app.json.Value, now: u64) -> AuthSession {
-    let .Some(session) = AuthSession.from_value(case.index("session").to_value()) else { return holding(no_tokens(), no_user()) }
+    let .Some(session) = read_session(case.index("session")) else { return holding(no_tokens(), no_user()) }
     session.tokens.expires_at = near(now, session.tokens.expires_at)
     if session.tokens.client_token_expires_at is .Some(at) { session.tokens.client_token_expires_at = .Some(near(now, at)) }
     if session.tokens.id_token_expires_at is .Some(at) { session.tokens.id_token_expires_at = .Some(near(now, at)) }

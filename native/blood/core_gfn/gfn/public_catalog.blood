@@ -1,0 +1,56 @@
+/// The list of games GeForce NOW publishes for everyone.
+namespace core_gfn.gfn
+
+/// Up to `limit` public games whose text contains `searchQuery`, from memory unless `refresh` is set.
+pub fn GfnService.public_catalog(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let limit = std.num.clamp(params.index("limit").as_u64() ?? 240, 1, 1000)
+    let query = core_gfn.text.to_lowercase(core_services.text.trim(params.index("searchQuery").str_or("")))
+    let proxy = proxy_config(settings)?
+    let (scope, private_proxy) = match proxy { .Some(config) => (config.cache_scope.clone(), config.has_credentials), .None => ("direct", false) }
+    let cached: Vec<core_app.json.Value> = s.public_games.with { known => if known.proxy_scope == scope { known.games.clone() } else { [] } }
+    if cached.is_empty() || private_proxy || (params.index("refresh").as_bool() ?? false) {
+        let client = s.client_for(settings)?
+        defer base.http.Client.release(move client)
+        cached = fetch_public_games(s, client)?
+        if !private_proxy {
+            s.public_games.with { known =>
+                known.games = cached.clone()
+                known.proxy_scope = scope.clone()
+            }
+        }
+    }
+    let games: Vec<core_app.json.Value> = []
+    for game in cached {
+        if games.len() >= limit { break }
+        if query.is_empty() || game.index("searchText").str_or("").contains(query) { games.push(game.clone()) }
+    }
+    core_app.json.Object.new()
+        .with("count", core_app.json.u64(games.len()))
+        .with("games", core_app.json.array(move games))
+        .with("totalCount", core_app.json.u64(cached.len()))
+        .with("fetchedAt", core_app.json.u64(now_ms()))
+        .into_value()
+}
+
+/// The published games, by title.
+priv fn fetch_public_games(s: GfnService, client: base.http.Client) -> Vec<core_app.json.Value> needs { base.net.Online } fails { ServiceError } {
+    let request = base.http.Request.get(s.endpoints.public_catalog)
+    request.header("accept", "application/json")
+    request.header("user-agent", GFN_USER_AGENT)
+    let response = client.send(request) catch { e => fail ServiceError.network("Public games fetch failed", e) }
+    if !response.is_success() { fail refused("Public games fetch failed", move response) }
+    let payload = json_body("Invalid public games response", move response)?
+    let .Some(raw) = payload.as_array() else { fail ServiceError.new("network_error", "Invalid public games response: error decoding response body") }
+    let games: Vec<core_app.json.Value> = []
+    let order: Vec<(str, u64)> = []
+    for item in raw.view_of() {
+        if public_game_to_info(item) is .Some(game) {
+            order.push((core_gfn.text.to_lowercase(game.index("title").str_or("")), games.len()))
+            games.push(game.clone())
+        }
+    }
+    order.sort_by { a, b => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), other => other } }
+    let sorted: Vec<core_app.json.Value> = []
+    for (_, i) in order { sorted.push(games[i].clone()) }
+    sorted
+}
