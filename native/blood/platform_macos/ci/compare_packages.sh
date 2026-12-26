@@ -30,6 +30,8 @@ streamer=../opennow-streamer
 if check cargo build --quiet --release --manifest-path $streamer/Cargo.toml --target-dir "$work/streamer" -p opennow-streamer -p opennow-streamer-ffi; then
     rust=$work/streamer/release
     answers() { "$1" < platform_macos/ci/streamer_commands.jsonl | python3 -m json.tool --json-lines --sort-keys --no-indent | sed 's/"processId": [0-9]*/"processId": 0/' | sort; } # Events come from a thread of their own.
+    # The first program that asks a hosted Mac for its sound devices can wait longer than the streamer allows.
+    answers "$rust/opennow-streamer" > /dev/null
     answers "$rust/opennow-streamer" > "$work/rust-answers"
     answers "$blood/opennow-streamer" > "$work/blood-answers"
     wc -l "$work"/*-answers
