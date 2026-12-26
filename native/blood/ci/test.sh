@@ -30,7 +30,7 @@ case "$(uname -s)" in
         # A sound device that plays nothing.
         printf 'pcm.!default { type null }\nctl.!default { type null }\n' >"$work/silent.conf"
         export LD_LIBRARY_PATH=$PWD/out/ffmpeg:$work/libraries/lib
-        silent=ALSA_CONFIG_PATH=$work/silent.conf
+        silent=$work/silent.conf
         ;;
     # macOS drops this variable when it starts bash, so it is set here and not in the workflow.
     Darwin) export DYLD_LIBRARY_PATH=$work/libraries/lib ;;
@@ -44,9 +44,9 @@ failed=()
 for package in "${packages[@]}"; do
     echo "== $package"
     # The tests of platform_linux bring a sound setup of their own.
-    settings=()
-    [[ $package != platform || -z ${silent:-} ]] || settings=("$silent")
-    env "${settings[@]}" "${run[@]}" blood test "$package" --slowest 3 --timeout=120 --show-output 2>&1 | tee "$work/tests.log" || failed+=("$package")
+    if [[ $package == platform && -n ${silent:-} ]]; then export ALSA_CONFIG_PATH=$silent; else unset ALSA_CONFIG_PATH; fi
+    # The bash of macOS calls an empty list an unset variable.
+    ${run[@]+"${run[@]}"} blood test "$package" --slowest 3 --timeout=120 --show-output 2>&1 | tee "$work/tests.log" || failed+=("$package")
     # On Linux only the tests that blood.yml runs with a sound server and a mock driver may skip themselves.
     if [[ $package == platform_linux && $(uname -s) == Linux ]] && grep -a SKIPPED "$work/tests.log" | grep -av "parity/audio/pipewire.sh\|tools/run_cuda_mock.py"; then
         failed+=("$package skipped tests")
