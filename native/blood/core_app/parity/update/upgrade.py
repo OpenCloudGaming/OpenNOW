@@ -4,7 +4,8 @@
 usage: upgrade.py KIND RELEASED_PACKAGE BLOOD_PACKAGE [--work FOLDER]
 
 KIND is appimage, deb, zip or dmg. RELEASED_PACKAGE is the 1.0.8 package of that kind from the release page (the
-ZIP on macOS) and BLOOD_PACKAGE what blood.yml built from this branch (the .deb on Linux, the ZIP elsewhere).
+ZIP on macOS). BLOOD_PACKAGE is a finished package of that kind, or what blood.yml built: its .deb, whose files then
+replace those in the 1.0.8 package, or on macOS its ZIP.
 
 Both applications run as they were built, but their core and update helper are built here with a key of this test and
 with GitHub's address replaced by a server of this script: a released core accepts nothing else. The 1.0.8 ones
@@ -310,12 +311,17 @@ class AppImage(Installation):
 
     @staticmethod
     def unpack(released, blood, folder):
-        """The files of the released AppImage, and the same with every program of the Blood build in its place."""
-        offset = subprocess.run([released, "--appimage-offset"], capture_output=True, text=True, check=True).stdout.strip()
-        run("unsquashfs", "-quiet", "-no-progress", "-offset", offset, "-dest", folder / OLD, released, stdout=subprocess.DEVNULL)
-        with open(released, "rb") as image, open(folder / "runtime", "wb") as runtime:
-            runtime.write(image.read(int(offset)))
-        replace_programs(folder / OLD, blood, folder)
+        """The files of both AppImages, or for a Blood build that is not one the released ones with its programs in their place."""
+        for version, image in ((OLD, released), (NEW, blood)):
+            if image.suffix == ".deb":
+                replace_programs(folder / OLD, image, folder)
+                shutil.copyfile(folder / f"runtime-{OLD}", folder / f"runtime-{NEW}")
+                continue
+            image.chmod(0o755)
+            offset = subprocess.run([image, "--appimage-offset"], capture_output=True, text=True, check=True).stdout.strip()
+            run("unsquashfs", "-quiet", "-no-progress", "-offset", offset, "-dest", folder / version, image, stdout=subprocess.DEVNULL)
+            with open(image, "rb") as whole:
+                (folder / f"runtime-{version}").write_bytes(whole.read(int(offset)))
 
     @staticmethod
     def pack(files, package, version):
@@ -323,7 +329,7 @@ class AppImage(Installation):
         squashed.unlink(missing_ok=True)
         run("mksquashfs", files, squashed, "-quiet", "-no-progress", "-root-owned", "-noappend", "-comp", "zstd", "-Xcompression-level", "3", stdout=subprocess.DEVNULL)
         with open(package, "wb") as image:
-            image.write((files.parent / "runtime").read_bytes())
+            image.write((files.parent / f"runtime-{files.name}").read_bytes())
             image.write(squashed.read_bytes())
         squashed.unlink()
         package.chmod(0o755)
@@ -345,8 +351,7 @@ def replace_programs(old, blood, folder):
     new, build = folder / NEW, folder / "build"
     shutil.copytree(old, new, symlinks=True)
     run("dpkg-deb", "-x", blood, build)
-    for name in ("libopennow_streamer_ffi.so",):
-        (new / "usr/lib" / name).unlink()
+    (new / "usr/lib/libopennow_streamer_ffi.so").unlink()
     for part in ("bin", "lib"):
         for path in (build / "usr" / part).iterdir():
             target = new / "usr" / part / path.name
@@ -380,6 +385,10 @@ class Deb(Installation):
     @staticmethod
     def unpack(released, blood, folder):
         run("dpkg-deb", "-R", released, folder / OLD)
+        run("dpkg-deb", "-R", blood, folder / NEW)
+        if (folder / NEW / "opt/opennow").exists():
+            return
+        shutil.rmtree(folder / NEW)
         shutil.copytree(folder / OLD, folder / NEW, symlinks=True)
         replaced = folder / "appdir"
         replaced.mkdir()
@@ -462,12 +471,7 @@ class Bundle(Installation):
     def install(self, package):
         self.place().mkdir(exist_ok=True)
         shutil.rmtree(self.place() / "OpenNOW.app", ignore_errors=True)
-        mount = self.root / "mount"
-        run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", mount, package)
-        try:
-            run("ditto", mount / "OpenNOW.app", self.place() / "OpenNOW.app")
-        finally:
-            run("hdiutil", "detach", "-quiet", "-force", mount)
+        self.copy_out(package, self.place())
 
     def installed(self):
         return b"".join(self.executable().with_name(name).read_bytes() for name in ("OpenNOW", CORE, HELPER))
@@ -476,7 +480,20 @@ class Bundle(Installation):
     def unpack(released, blood, folder):
         for version, package in ((OLD, released), (NEW, blood)):
             (folder / version).mkdir()
-            run("ditto", "-x", "-k", package, folder / version)
+            if package.suffix == ".dmg":
+                Bundle.copy_out(package, folder / version)
+            else:
+                run("ditto", "-x", "-k", package, folder / version)
+
+    @staticmethod
+    def copy_out(package, folder):
+        mount = folder / "mount"
+        run("hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint", mount, package)
+        try:
+            run("ditto", mount / "OpenNOW.app", folder / "OpenNOW.app")
+        finally:
+            run("hdiutil", "detach", "-quiet", "-force", mount)
+        shutil.rmtree(mount, ignore_errors=True)
 
     @staticmethod
     def pack(files, package, version):

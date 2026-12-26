@@ -1,13 +1,14 @@
 #!/bin/bash
 # Runs a command with a private session bus, home folder and unlocked GNOME keyring, so that nothing of the person's own
-# is touched. Usage: with_keyring.sh COMMAND [ARGUMENT...]
+# is touched. Without a display, so that a locked keyring refuses at once instead of asking the person.
+# Usage: with_keyring.sh COMMAND [ARGUMENT...]
 # Needs dbus-x11, gnome-keyring and libsecret-tools.
 set -euo pipefail
 HOME=$(mktemp -d)
 XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
 export HOME XDG_RUNTIME_DIR
-unset DBUS_SESSION_BUS_ADDRESS
+unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY
 exec dbus-run-session -- bash -c '
     for try in 1 2 3 4 5; do
         echo -n test | gnome-keyring-daemon --replace --unlock --components=secrets >/dev/null 2>&1 || true
