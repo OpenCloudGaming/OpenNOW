@@ -184,9 +184,13 @@ priv fn Backend.take_idle(mut b: Backend, size: platform_linux.h264.Resolution) 
         s.size == size && (match s.export { .Some(export) => export.strong_count() == 1, .None => true })
     })
     let .Some(at) = found else { return .None }
-    let Surface { id, export, .. } = b.idle.remove(at) catch { _ => return .None }
-    if move export is .Some(e) { release_export(move e) }
-    .Some(id)
+    let taken: Option<u32> = .None
+    if move (try b.idle.remove(at)) is .Ok(surface) {
+        let Surface { id, export, .. } = move surface
+        if move export is .Some(e) { release_export(move e) }
+        taken = .Some(id)
+    }
+    taken
 }
 
 priv fn Backend.drop_idle(mut b: Backend) needs { Raw, platform_linux.sys.C } {

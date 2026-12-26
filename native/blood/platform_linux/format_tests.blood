@@ -132,7 +132,7 @@ test "a GPU frame needs real handles and describes itself" {
             timestamp_us: 9
         }
         let valid = (try frame.validate()) is .Ok(_)
-        let gpu = frame.is_gpu_only() && frame.is_vulkan()
+        let gpu = frame.is_vulkan()
         frame.release()
         assert valid && gpu
     } }

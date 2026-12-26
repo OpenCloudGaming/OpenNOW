@@ -80,7 +80,7 @@ test "software decoders open with low delay and a bounded thread pool" {
             assert threads >= 2 && threads <= 4
             assert flags & av.AV_CODEC_FLAG_LOW_DELAY != 0
             assert kind & av.FF_THREAD_SLICE != 0 && kind & av.FF_THREAD_FRAME == 0
-            assert probe_ffmpeg_software(codec)?.starts_with("FFmpeg software ${codec.label()} via libavcodec ")
+            assert FfmpegDecoder.probe(codec, .Software)?.starts_with("FFmpeg software ${codec.label()} via libavcodec ")
         }
     } }
 }
@@ -436,7 +436,7 @@ test "a request frame keeps its DRM memory until the picture is released" {
         let count = ff_symbol(c"av_buffer_get_ref_count")
         let buffer = sys.load_u64(frame.raw + av.AVFRAME_BUF)
         let output = retain_request_frame(l, frame.raw, 999, format)?
-        assert output.timestamp_us == 123_456 && output.format == format && output.is_gpu_only() && !output.is_vulkan()
+        assert output.timestamp_us == 123_456 && output.format == format && output.planes.is_empty() && output.dmabuf is .Some(_) && !output.is_vulkan()
         assert av.Calls.on(count, buffer) == 2
         output.release()
         assert av.Calls.on(count, buffer) == 1

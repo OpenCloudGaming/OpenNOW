@@ -316,11 +316,6 @@ priv fn open_probe(codec: VideoCodec, mode: FfmpegMode) -> FfmpegDecoder needs {
     FfmpegDecoder.open(codec, StreamFormat.video_default(1920, 1080)?, mode)?
 }
 
-pub fn probe_ffmpeg_software(codec: VideoCodec) -> str needs { Host } fails { ProbeError } {
-    if HARDWARE_ONLY { fail ProbeError { message: "hardware-only build forbids software video decoding" } }
-    FfmpegDecoder.probe(codec, .Software)?
-}
-
 pub fn vaapi_color_support(codec: VideoCodec) -> VaapiColorSupport needs { Host } {
     let library = match try av.Library.load() { .Ok(l) => l, .Err(_) => return VaapiColorSupport {} }
     let definition = find_native(library, codec)

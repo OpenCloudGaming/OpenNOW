@@ -244,11 +244,6 @@ pub fn DecodedVideoFrame.timestamp_us(f: DecodedVideoFrame) -> u64 { f.timestamp
 pub fn DecodedVideoFrame.planes(f: DecodedVideoFrame) -> [FramePlane] { f.planes.view_of() }
 pub fn DecodedVideoFrame.is_vulkan(f: DecodedVideoFrame) -> bool { f.vulkan is .Some(_) }
 
-/// Whether the picture is only on the GPU.
-pub fn DecodedVideoFrame.is_gpu_only(f: DecodedVideoFrame) -> bool {
-    f.planes.is_empty() && (f.dmabuf is .Some(_) || f.vulkan is .Some(_))
-}
-
 pub fn DecodedVideoFrame.release(move f: DecodedVideoFrame) needs { Host } {
     let DecodedVideoFrame { dmabuf, vulkan, .. } = move f
     if move dmabuf is .Some(frame) { frame.release() }

@@ -371,7 +371,8 @@ test "libva has every function this backend calls" {
     provide { std.Unsafe } { provide { Host } {
         if vaapi.Functions.load() is .Err(reason) { sys.log("SKIPPED the libva symbol test: $reason") }
         // Whatever this machine has, the probe answers.
-        if (try probe_vaapi()) is .Err(e) { assert !e.message.is_empty() }
+        let answer = match try probe_vaapi() { .Ok(vendor) => vendor, .Err(e) => e.message }
+        assert !answer.is_empty()
     } }
 }
 
