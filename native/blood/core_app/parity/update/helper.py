@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,8 @@ from workspace import copy_workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
+sys.path.insert(0, str(ROOT / "native/blood"))
+from build import architecture, build_windows_helper
 OUT = pathlib.Path(tempfile.gettempdir()) / "opennow-update-helper-parity"
 SUFFIX = ".exe" if os.name == "nt" else ""
 DRIVER = ROOT / "opennow-qt/tests/run_update_helper_integration.py"
@@ -55,6 +58,10 @@ def build_blood(key):
     built = []
     for program in ("update_helper", "update_candidate", "update_core"):
         built.append(str(OUT / f"{program}{SUFFIX}"))
+        if os.name == "nt" and program == "update_helper":
+            # As we ship it, with the C runtime inside.
+            build_windows_helper(built[-1], copy, architecture(platform.machine()))
+            continue
         subprocess.run(["blood", "build", f"core_app.{program}.main", "-o", built[-1]], cwd=copy, check=True)
     return built
 

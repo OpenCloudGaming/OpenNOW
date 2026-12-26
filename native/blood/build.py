@@ -5,6 +5,8 @@ It works in a copy of the workspace, because the version and the update key are 
 builds everything for the oldest processors we support. The C libraries and the Blood programs are built side by side."""
 import argparse, concurrent.futures, os, pathlib, platform, re, shutil, subprocess, sys
 
+import static_crt
+
 HERE = pathlib.Path(__file__).resolve().parent
 PROGRAMS = {
     "opennow-core": "core_app.opennow_core.main",
@@ -15,6 +17,10 @@ PROGRAMS = {
 LIBRARY = "opennow_streamer_ffi"
 # A small C program that starts the Blood code in LIBRARY. CMake builds it with the C libraries.
 LAUNCHER = "opennow-streamer"
+# The update helper runs outside the installation, so on Windows it carries the C runtime. These are the `windows`
+# libraries of core_app's package.blood and of the packages it uses.
+HELPER = "opennow-update-helper"
+HELPER_LIBRARIES = ("libssl", "libcrypto", "advapi32", "crypt32", "user32", "msi", "ntdll")
 # Blood builds a program on all processors but leaves many idle, and more than two at once gain nothing.
 AT_ONCE = 2
 OPENSSL = {
@@ -84,6 +90,11 @@ def build_libraries(out, libraries, arch, env):
         shutil.copy2(libraries / "lib" / file, out)
 
 
+def build_windows_helper(file, work, arch, slot=(), env=None):
+    triple = f"{'aarch64' if arch == 'arm64' else 'x86_64'}-pc-windows-msvc"
+    static_crt.build(PROGRAMS[HELPER], triple, file, HELPER_LIBRARIES, folders=[work / "base/vendor/lib"], slot=slot, cwd=work, env=env)
+
+
 def build_program(name, out, work, arch, dev, env):
     if name == LIBRARY:
         file, entry, kind = SHARED.format(name), "streamer_ffi", "cdylib"
@@ -100,6 +111,10 @@ def build_program(name, out, work, arch, dev, env):
             target = ["--target", "aarch64-pc-windows-msvc"]
         elif arch != architecture(platform.machine()):
             target = ["--target", CROSS[arch][0]]
+        if SYSTEM == "Windows" and name == HELPER:
+            print("+ static_crt.py", entry, arch, file=sys.stderr, flush=True)
+            build_windows_helper(out / file, work, arch, slot[:2], env)
+            return
         # By default Blood optimizes a library at link time only where it finds ld.lld, so say what we ship.
         run("blood", "build", entry, "--emit", kind, *target, *slot, *([] if dev else ["--lto", "off"]), "-o", out / file, cwd=work, env=env)
     if name == LIBRARY and SYSTEM == "Windows":

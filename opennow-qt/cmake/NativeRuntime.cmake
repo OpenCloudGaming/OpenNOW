@@ -245,10 +245,11 @@ endif()
 
 # The Rust target determines its import-library format, not the Qt compiler.
 # MinGW can consume the MSVC COFF import library for our C-only FFI.
-if(WIN32 AND MINGW AND OPENNOW_RUST_EFFECTIVE_TARGET MATCHES "-msvc$")
-    # windeployqt sees the MinGW Qt toolchain, not the MSVC Rust toolchain.
-    # Bundle the redistributable CRT as well; a developer's System32 can mask
-    # this missing dependency until the package reaches a clean machine.
+if(WIN32 AND (MSVC OR MINGW) AND OPENNOW_RUST_EFFECTIVE_TARGET MATCHES "-msvc$")
+    # A clean Windows has no Visual C++ runtime, and nothing runs the installer
+    # that windeployqt adds for MSVC builds. Bundle the redistributable CRT; a
+    # developer's System32 can mask this missing dependency until the package
+    # reaches a clean machine.
     set(OPENNOW_MSVC_REDIST_DIR "" CACHE PATH "MSVC CRT redistributable directory for the Rust target")
     if(NOT OPENNOW_MSVC_REDIST_DIR)
         find_program(OPENNOW_VSWHERE_EXECUTABLE NAMES vswhere
@@ -280,7 +281,7 @@ if(WIN32 AND MINGW AND OPENNOW_RUST_EFFECTIVE_TARGET MATCHES "-msvc$")
     add_custom_target(opennow-msvc-runtime ALL
         COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:opennow-qt>"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${OPENNOW_MSVC_RUNTIME_FILES} "$<TARGET_FILE_DIR:opennow-qt>"
-        COMMENT "Deploying the MSVC runtime required by the Rust core and streamer"
+        COMMENT "Deploying the MSVC runtime required by the core, the streamer and Qt"
         COMMAND_EXPAND_LISTS)
     add_dependencies(opennow-qt opennow-msvc-runtime)
     install(FILES ${OPENNOW_MSVC_RUNTIME_FILES} DESTINATION "${CMAKE_INSTALL_BINDIR}")

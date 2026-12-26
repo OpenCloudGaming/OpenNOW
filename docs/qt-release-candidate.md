@@ -57,8 +57,10 @@ the update-signing seed, and does not require a manually registered runner.
   diagnostics, telemetry and updater selection.
 - Windows x64/ARM64 packages use the explicit `windows_signing_mode` choice, defaulting to
   `unsigned`. Both modes require the binaries listed in
-  `opennow-qt/packaging/windows-release-binaries.txt`, including the capability probe, standalone
-  update helper, and embedded streamer DLL. The extracted ZIP payload must match the deployment
+  `opennow-qt/packaging/windows-release-binaries.txt` and `windows-blood-binaries.txt`, including the
+  capability probe, standalone update helper, embedded streamer DLL, and the SDL2, Opus and OpenH264
+  DLLs of the Blood streamer. The package must also hold the Visual C++ runtime, which a clean Windows
+  does not have. The extracted ZIP payload must match the deployment
   copies byte-for-byte, and the helper must depend only on system DLLs. In `authenticode` mode,
   first-party binaries and setup.exe are signed and timestamped, and the extracted payload also
   pass signature verification. Every nonzero `signtool` exit fails the workflow. In `unsigned` mode,

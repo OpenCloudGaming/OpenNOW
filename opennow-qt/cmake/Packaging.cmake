@@ -59,7 +59,8 @@ else()
     install(FILES packaging/opennow-awdl.plist
         DESTINATION "${OPENNOW_EXECUTABLE_NAME}.app/Contents/Resources")
 endif()
-if(OPENNOW_BLOOD_BACKEND)
+# Windows gets them from the deployment folder, by the release list above, because that folder is what gets signed.
+if(OPENNOW_BLOOD_BACKEND AND NOT WIN32)
     # The streamer library opens these from its own folder, and opennow-streamer opens the library. On Linux the library
     # and the program each have a folder, and the program's holds links.
     if(APPLE)
@@ -68,7 +69,7 @@ if(OPENNOW_BLOOD_BACKEND)
         set(OPENNOW_BLOOD_PROGRAM_FOLDER "${CMAKE_INSTALL_BINDIR}")
     endif()
     install(FILES "${OPENNOW_BLOOD_OPENH264}" DESTINATION "${OPENNOW_BLOOD_PROGRAM_FOLDER}")
-    if(APPLE OR WIN32)
+    if(APPLE)
         install(FILES ${OPENNOW_BLOOD_RUNTIME_LIBRARIES} DESTINATION "${OPENNOW_BLOOD_PROGRAM_FOLDER}")
     else()
         install(FILES ${OPENNOW_BLOOD_RUNTIME_LIBRARIES} DESTINATION "${CMAKE_INSTALL_LIBDIR}")

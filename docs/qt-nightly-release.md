@@ -103,7 +103,8 @@ to repeat these checks locally with Docker. Direct developer CPack builds withou
 macOS checks mount the actual DMG, copy the app out, detach the image, and smoke both that app
 and the validation ZIP with development Qt, SDL3, and build directories hidden. Windows checks
 extract the ZIP payload and compare every binary in the
-[Windows release list](../opennow-qt/packaging/windows-release-binaries.txt) against the deployment
+[Windows release list](../opennow-qt/packaging/windows-release-binaries.txt) and the
+[Blood list](../opennow-qt/packaging/windows-blood-binaries.txt) against the deployment
 copies, including the update helper. Windows ARM64 still requires runtime testing on hardware.
 
 ## Updates and signed candidates
