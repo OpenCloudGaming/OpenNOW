@@ -10,8 +10,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use anyhow::Context as AnyhowContext;
 use libva::{
-    Buffer, Context, Display, Picture, PictureEnd, PictureNew, PictureSync, Surface,
-    SurfaceMemoryDescriptor, VaError,
+    Buffer, Context, Display, Picture, PictureEnd, PictureNew, PictureSync, Surface, VaError,
 };
 
 use crate::decoder::stateless::StatelessBackendResult;
@@ -84,14 +83,14 @@ pub(crate) trait VaStreamInfo {
 }
 
 /// Rendering state of a VA picture.
-enum PictureState<M: SurfaceMemoryDescriptor> {
-    Ready(Picture<PictureSync, Surface<M>>),
-    Pending(Picture<PictureEnd, Surface<M>>),
+enum PictureState<V: VideoFrame> {
+    Ready(Picture<PictureSync, V::NativeHandle>),
+    Pending(Picture<PictureEnd, V::NativeHandle>),
     // Only set in sync when we take ownership of the VA picture.
     Invalid,
 }
 
-impl<M: SurfaceMemoryDescriptor> PictureState<M> {
+impl<V: VideoFrame> PictureState<V> {
     /// Make sure that all pending operations on the picture have completed.
     fn sync(&mut self) -> Result<(), VaError> {
         let res;
@@ -108,7 +107,7 @@ impl<M: SurfaceMemoryDescriptor> PictureState<M> {
         res
     }
 
-    fn surface(&self) -> &Surface<M> {
+    fn surface(&self) -> &Surface<V::MemDescriptor> {
         match self {
             PictureState::Ready(picture) => picture.surface(),
             PictureState::Pending(picture) => picture.surface(),
@@ -135,7 +134,7 @@ impl<M: SurfaceMemoryDescriptor> PictureState<M> {
         }
     }
 
-    fn new_from_same_surface(&self, timestamp: u64) -> Picture<PictureNew, Surface<M>> {
+    fn new_from_same_surface(&self, timestamp: u64) -> Picture<PictureNew, V::NativeHandle> {
         match &self {
             PictureState::Ready(picture) => Picture::new_from_same_surface(timestamp, picture),
             PictureState::Pending(picture) => Picture::new_from_same_surface(timestamp, picture),
@@ -150,7 +149,7 @@ impl<M: SurfaceMemoryDescriptor> PictureState<M> {
 /// meta-information.
 pub struct VaapiDecodedHandle<V: VideoFrame> {
     backing_frame: Arc<V>,
-    state: PictureState<<V as VideoFrame>::MemDescriptor>,
+    state: PictureState<V>,
     /// Actual resolution of the visible rectangle in the decoded buffer.
     display_resolution: Resolution,
 }
@@ -298,7 +297,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
 
 /// Shortcut for pictures used for the VAAPI backend.
 pub struct VaapiPicture<V: VideoFrame> {
-    picture: Picture<PictureNew, Surface<V::MemDescriptor>>,
+    picture: Picture<PictureNew, V::NativeHandle>,
     backing_frame: Arc<V>,
 }
 
@@ -307,8 +306,7 @@ impl<V: VideoFrame> VaapiPicture<V> {
         let display = context.display();
         let surface = backing_frame
             .to_native_handle(display)
-            .expect("Failed to export video frame to vaapi picture!")
-            .into();
+            .expect("Failed to export video frame to vaapi picture!");
         Self {
             backing_frame: Arc::new(backing_frame),
             picture: Picture::new(timestamp, context, surface),

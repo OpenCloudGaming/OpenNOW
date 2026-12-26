@@ -74,3 +74,6 @@ references, gap pictures, non-reference cleanup, and incomplete field pairs.
 OpenNOW's capability probe reported VA-API as unavailable on those GPUs. The
 placeholder is replaced by `new_sequence` once the SPS arrives, so its size is
 arbitrary; it is now `INITIAL_CONTEXT_SIZE` (64), which OpenNOW's probe shares.
+
+`VideoFrame::NativeHandle` for VA-API may be any type that borrows a `Surface`, and the decoder keeps that
+type. OpenNOW uses it to decode into surfaces used before instead of making one per picture.

@@ -7,7 +7,7 @@ import tempfile
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 FIXTURE = Path(__file__).resolve().parent / "fixtures/vaapi_mock.c"
-PREFIX = "video::vaapi::tests::mocked_driver_h264_probe_"
+PREFIX = "video::vaapi::tests::mocked_driver_h264_"
 
 
 def main():
@@ -31,15 +31,16 @@ def main():
         dri = root / "dev/dri"
         dri.mkdir(parents=True)
         cases = [
-            ("sparse render nodes", [129], {}, "accepts_a_usable_device"),
+            ("sparse render nodes", [129], {}, "probe_accepts_a_usable_device"),
             ("first node lacks H.264", [128, 129], {"MOCK_FIRST_UNSUPPORTED": "1"},
-             "accepts_a_usable_device"),
+             "probe_accepts_a_usable_device"),
             ("first node rejects the constructor", [128, 129], {"MOCK_FIRST_TINY": "1"},
-             "accepts_a_usable_device"),
+             "probe_accepts_a_usable_device"),
             ("all nodes reject the constructor", [128, 129], {"MOCK_REJECT_TINY": "1"},
-             "rejects_the_initial_context_without_panicking"),
+             "probe_rejects_the_initial_context_without_panicking"),
             ("unguarded dependency still rejects the constructor", [128], {"MOCK_REJECT_TINY": "1"},
-             "constructor_still_requires_the_initial_context"),
+             "probe_constructor_still_requires_the_initial_context"),
+            ("surfaces are used again", [128], {}, "decode_reuses_surfaces_nobody_shows"),
         ]
         for name, nodes, settings, test in cases:
             for node in dri.iterdir():

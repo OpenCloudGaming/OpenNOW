@@ -1,6 +1,7 @@
+use std::borrow::Borrow;
 use std::fmt;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use cros_codecs::backend::vaapi::decoder::{INITIAL_CONTEXT_SIZE, VaapiBackend};
 use cros_codecs::decoder::stateless::h264::H264;
@@ -109,16 +110,96 @@ fn export_prime(
     Ok(ExportedSurface { objects, layers })
 }
 
+/// Surfaces kept for later pictures, those still on screen included. More than a
+/// full queue and the pictures a presenter works on never wait here.
+const MOST_IDLE_SURFACES: usize = 8;
+
+struct IdleSurface {
+    surface: Surface<()>,
+    size: Resolution,
+    /// Shared with the `VaFrame` that shows this surface.
+    shown: Arc<()>,
+}
+
+/// Surfaces no picture of the decoder uses, oldest first.
+///
+/// A new surface costs the kernel fresh memory, most of a 4K picture's time, so
+/// the next picture takes one of these once nobody shows it.
+#[derive(Default)]
+struct SurfacePool(Mutex<Vec<IdleSurface>>);
+
+impl SurfacePool {
+    fn take(&self, size: Resolution) -> Option<Surface<()>> {
+        let mut idle = self.0.lock().ok()?;
+        let at = idle
+            .iter()
+            .position(|kept| kept.size == size && Arc::strong_count(&kept.shown) == 1)?;
+        Some(idle.remove(at).surface)
+    }
+
+    fn put(&self, kept: IdleSurface) {
+        let Ok(mut idle) = self.0.lock() else {
+            return;
+        };
+        idle.push(kept);
+        let oldest = (idle.len() > MOST_IDLE_SURFACES).then(|| idle.remove(0));
+        drop(idle);
+        drop(oldest);
+    }
+
+    fn clear(&self) {
+        if let Ok(mut idle) = self.0.lock() {
+            idle.clear();
+        }
+    }
+}
+
+/// A decode surface that returns to its pool when the decoder drops it.
+struct PooledSurface {
+    kept: Option<IdleSurface>,
+    pool: Weak<SurfacePool>,
+}
+
+impl Borrow<Surface<()>> for PooledSurface {
+    fn borrow(&self) -> &Surface<()> {
+        &self
+            .kept
+            .as_ref()
+            .expect("a pooled surface is taken once")
+            .surface
+    }
+}
+
+impl From<PooledSurface> for Surface<()> {
+    fn from(mut pooled: PooledSurface) -> Self {
+        pooled
+            .kept
+            .take()
+            .expect("a pooled surface is taken once")
+            .surface
+    }
+}
+
+impl Drop for PooledSurface {
+    fn drop(&mut self) {
+        if let (Some(kept), Some(pool)) = (self.kept.take(), self.pool.upgrade()) {
+            pool.put(kept);
+        }
+    }
+}
+
 struct VaFrame {
     visible: Resolution,
     coded: Resolution,
     stride: usize,
     surface: Mutex<Option<(Arc<Display>, libva::VASurfaceID)>>,
     exported: Mutex<Option<Arc<ExportedSurface>>>,
+    shown: Arc<()>,
+    pool: Weak<SurfacePool>,
 }
 
 impl VaFrame {
-    fn new(visible: Resolution, coded: Resolution) -> Self {
+    fn new(visible: Resolution, coded: Resolution, pool: Weak<SurfacePool>) -> Self {
         let coded_width = align(coded.width.max(visible.width), 16);
         let coded_height = align(coded.height.max(visible.height), 16);
         let stride = align(coded_width, 64) as usize;
@@ -128,6 +209,8 @@ impl VaFrame {
             stride,
             surface: Mutex::new(None),
             exported: Mutex::new(None),
+            shown: Arc::new(()),
+            pool,
         }
     }
 
@@ -173,7 +256,7 @@ impl fmt::Debug for VaFrame {
 
 impl VideoFrame for VaFrame {
     type MemDescriptor = ();
-    type NativeHandle = Surface<()>;
+    type NativeHandle = PooledSurface;
 
     fn fourcc(&self) -> Fourcc {
         Fourcc::from(b"NV12")
@@ -206,18 +289,22 @@ impl VideoFrame for VaFrame {
         &self,
         display: &Arc<Display>,
     ) -> std::result::Result<Self::NativeHandle, String> {
-        let surface = display
-            .create_surfaces(
-                libva::VA_RT_FORMAT_YUV420,
-                Some(libva::VA_FOURCC_NV12),
-                self.coded.width,
-                self.coded.height,
-                Some(UsageHint::USAGE_HINT_DECODER | UsageHint::USAGE_HINT_EXPORT),
-                vec![()],
-            )
-            .map_err(|error| error.to_string())?
-            .pop()
-            .ok_or_else(|| "VA-API did not create a decode surface".to_owned())?;
+        let reused = self.pool.upgrade().and_then(|pool| pool.take(self.coded));
+        let surface = match reused {
+            Some(surface) => surface,
+            None => display
+                .create_surfaces(
+                    libva::VA_RT_FORMAT_YUV420,
+                    Some(libva::VA_FOURCC_NV12),
+                    self.coded.width,
+                    self.coded.height,
+                    Some(UsageHint::USAGE_HINT_DECODER | UsageHint::USAGE_HINT_EXPORT),
+                    vec![()],
+                )
+                .map_err(|error| error.to_string())?
+                .pop()
+                .ok_or_else(|| "VA-API did not create a decode surface".to_owned())?,
+        };
         // The export is deferred to `exported()`; see its documentation for why
         // it cannot be taken here.
         *self
@@ -225,12 +312,20 @@ impl VideoFrame for VaFrame {
             .lock()
             .map_err(|_| "VA-API surface state was poisoned".to_owned())? =
             Some((display.clone(), surface.id()));
-        Ok(surface)
+        Ok(PooledSurface {
+            kept: Some(IdleSurface {
+                surface,
+                size: self.coded,
+                shown: self.shown.clone(),
+            }),
+            pool: self.pool.clone(),
+        })
     }
 }
 
 pub(crate) struct VaApiDecoder {
     decoder: H264VaapiDecoder,
+    surfaces: Arc<SurfacePool>,
     requested_format: StreamFormat,
     allocation_visible: Resolution,
     allocation_coded: Resolution,
@@ -243,6 +338,7 @@ impl VaApiDecoder {
         let probe_frame = VaFrame::new(
             Resolution::from((INITIAL_CONTEXT_SIZE, INITIAL_CONTEXT_SIZE)),
             Resolution::from((INITIAL_CONTEXT_SIZE, INITIAL_CONTEXT_SIZE)),
+            Weak::new(),
         );
         drop(
             probe_frame
@@ -271,6 +367,7 @@ impl VaApiDecoder {
         let resolution = Resolution::from((format.width, format.height));
         Ok(Self {
             decoder,
+            surfaces: Arc::default(),
             requested_format: format,
             allocation_visible: resolution,
             allocation_coded: resolution,
@@ -286,6 +383,7 @@ impl VaApiDecoder {
                     let info = self.decoder.stream_info().ok_or_else(|| {
                         Error::backend(Subsystem::VaApi, "format change had no stream info")
                     })?;
+                    self.surfaces.clear();
                     self.allocation_visible = info.display_resolution;
                     self.allocation_coded = info.coded_resolution;
                     self.requested_format.width = info.display_resolution.width;
@@ -417,7 +515,8 @@ impl VideoDecoder for VaApiDecoder {
         while offset < data.len() {
             let visible = self.allocation_visible;
             let coded = self.allocation_coded;
-            let mut allocate = || Some(VaFrame::new(visible, coded));
+            let pool = Arc::downgrade(&self.surfaces);
+            let mut allocate = || Some(VaFrame::new(visible, coded, pool.clone()));
             match self
                 .decoder
                 .decode(frame.timestamp_us, &data[offset..], &mut allocate)
@@ -539,6 +638,47 @@ mod tests {
         for encoded in [&[0, 0, 0, 0][..], &[0x65, 0x80, 0, 0][..], &[0, 0, 1][..]] {
             assert!(Nalu::next(&mut Cursor::new(h264_access_unit_payload(encoded))).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires the isolated VA-API mock driver harness"]
+    fn mocked_driver_h264_decode_reuses_surfaces_nobody_shows() {
+        const SHOWN: usize = 4;
+        let display = Display::open_drm_display("/dev/dri/renderD128").unwrap();
+        // The mock driver numbers its surfaces in the order it makes them.
+        let next_surface = || {
+            display
+                .create_surfaces(libva::VA_RT_FORMAT_YUV420, None, 64, 64, None, vec![()])
+                .unwrap()[0]
+                .id() as usize
+        };
+        let stream = include_bytes!("../../tests/fixtures/software_decode_64x64.h264");
+        let mut starts = (0..stream.len() - 3)
+            .filter(|&at| stream[at..at + 3] == [0, 0, 1])
+            .collect::<Vec<_>>();
+        starts.push(stream.len());
+        let mut decoder = VaApiDecoder::open(StreamFormat::video_default(64, 64).unwrap()).unwrap();
+        let before = next_surface();
+        let mut shown = std::collections::VecDeque::new();
+        let mut decoded = 0;
+        let mut most_made = 0;
+        for unit in starts.windows(2) {
+            let frame =
+                EncodedVideoFrame::new(&stream[unit[0]..unit[1]], decoded, decoded == 0).unwrap();
+            for picture in decoder.decode(&frame).unwrap() {
+                decoded += 1;
+                shown.push_back(picture);
+                if decoded as usize == 2 * SHOWN {
+                    most_made = next_surface() - before;
+                    assert!(most_made > 2 * SHOWN, "a surface on screen was used again");
+                }
+                if decoded as usize > 2 * SHOWN {
+                    shown.drain(..shown.len() - SHOWN);
+                }
+            }
+        }
+        assert!(decoded > 20);
+        assert!(next_surface() - before <= most_made + 3);
     }
 
     #[test]
