@@ -287,8 +287,7 @@ QtObject {
             settingWrites = writes
             return writes[key].id
         }
-        const id = coreClient.request("settings.set", Object.assign({key:key, value:value, providerIdpId:providerIdpId},
-            source ? {source:source} : {}), 15000)
+        const id = coreClient.request("settings.set", {key:key, value:value, providerIdpId:providerIdpId}, 15000)
         if (id === "") { errorReported(qsTr("The setting could not be saved.")); return "" }
         const coupledKeys = previousWrite ? previousWrite.coupledKeys
             : Object.keys(settingValues(key, value)).filter(changedKey => changedKey !== key)

@@ -126,8 +126,10 @@ impl SettingsStore {
                                 value
                             };
                             values.insert(key, value);
-                        } else if !matches!(key.as_str(), "nativeHdrSupported" | "nativeHdrDisplay")
-                        {
+                        } else if !matches!(
+                            key.as_str(),
+                            "nativeHdrSupported" | "nativeHdrDisplay" | "telemetryInstallId"
+                        ) {
                             if policy == LoadPolicy::ReadWrite
                                 && key == "sessionTimeRemainingDisplay"
                                 && matches!(value.as_str(), Some("stats" | "both"))
@@ -559,18 +561,6 @@ impl SettingsStore {
                 &["auto", "hardware", "software"],
                 "auto",
             );
-        }
-        normalize_choice(
-            &mut self.values,
-            "automaticBugReports",
-            &["unset", "enabled", "disabled"],
-            "unset",
-        );
-        if self.values["errorReportingConsent"] == "denied"
-            && self.values["automaticBugReports"] == "unset"
-        {
-            self.values
-                .insert("automaticBugReports".to_owned(), json!("disabled"));
         }
         normalize_choice(
             &mut self.values,
@@ -1096,7 +1086,6 @@ fn normalize_bounded_strings(values: &mut Map<String, Value>) {
         ("sessionProxyUrl", 2_048),
         ("nativeStreamerExecutablePath", 2_048),
         ("microphoneDeviceId", 512),
-        ("telemetryInstallId", 128),
         ("lastSeenReleaseHighlightsVersion", 128),
     ] {
         let value = values
@@ -1465,8 +1454,7 @@ fn defaults() -> Map<String, Value> {
         "updateChannel":crate::version::update_channel(crate::version::APPLICATION_VERSION),
         "allowEscapeToExitFullscreen":false, "lastSeenReleaseHighlightsVersion":"",
         "videoShader":{"enabled":false,"sharpen":40,"saturation":100,"contrast":100,"brightness":100,"vibrance":0,"filmGrain":0},
-        "frameInterpolation":{"enabled":false,"factor":2,"quality":480},
-        "errorReportingConsent":"unset", "automaticBugReports":"unset", "telemetryInstallId":""
+        "frameInterpolation":{"enabled":false,"factor":2,"quality":480}
     })
     .as_object()
     .cloned()
@@ -2498,53 +2486,36 @@ mod tests {
     }
 
     #[test]
-    fn automatic_bug_report_choice_starts_unset_and_rejects_unknown_values() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = env::temp_dir().join(format!("opennow-bug-report-choice-{unique}"));
-        let mut store = SettingsStore::load(Some(directory.clone())).unwrap();
-        assert_eq!(store.all()["automaticBugReports"], json!("unset"));
-        assert_eq!(
-            store.set("automaticBugReports", json!("disabled")).unwrap(),
-            json!("disabled")
-        );
-        assert_eq!(
-            SettingsStore::load(Some(directory.clone())).unwrap().all()["automaticBugReports"],
-            json!("disabled")
-        );
-        assert_eq!(
-            store.set("automaticBugReports", json!("always")).unwrap(),
-            json!("unset")
-        );
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn denied_crash_reports_migrate_to_disabled_usage_and_bug_reports() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        for (legacy, choice, expected) in [
-            ("denied", "unset", "disabled"),
-            ("denied", "enabled", "enabled"),
-            ("granted", "unset", "unset"),
+    fn retired_reporting_settings_still_load_and_cannot_be_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            json!({"errorReportingConsent":"denied", "automaticBugReports":"disabled",
+                "telemetryInstallId":"0123456789abcdef0123456789abcdef", "fps":120})
+            .to_string(),
+        )
+        .unwrap();
+        let mut store = SettingsStore::load(Some(directory.path().to_owned())).unwrap();
+        assert_eq!(store.all()["fps"], 120);
+        for key in [
+            "errorReportingConsent",
+            "automaticBugReports",
+            "telemetryInstallId",
         ] {
-            let directory = env::temp_dir().join(format!(
-                "opennow-consent-migration-{unique}-{legacy}-{choice}"
-            ));
-            fs::create_dir_all(&directory).unwrap();
-            fs::write(
-                directory.join("settings.json"),
-                json!({"errorReportingConsent":legacy, "automaticBugReports":choice}).to_string(),
-            )
-            .unwrap();
-            let store = SettingsStore::load(Some(directory.clone())).unwrap();
-            assert_eq!(store.all()["automaticBugReports"], json!(expected));
-            fs::remove_dir_all(directory).unwrap();
+            assert_eq!(store.all().get(key), None, "{key}");
+            assert!(store.set(key, json!("enabled")).is_err(), "{key}");
         }
+        store.set("fps", json!(60)).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["automaticBugReports"], "disabled");
+        assert_eq!(saved.get("telemetryInstallId"), None);
+        assert_eq!(
+            SettingsStore::load(Some(directory.path().to_owned()))
+                .unwrap()
+                .all()["fps"],
+            60
+        );
     }
 
     #[test]

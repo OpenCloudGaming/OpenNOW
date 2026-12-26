@@ -448,6 +448,7 @@ impl VideoDecoder for VaApiDecoder {
                 }
             }
         }
+        self.decoder.end_access_unit().map_err(decode_error)?;
         output.extend(self.drain_events()?);
         Ok(output)
     }
@@ -579,6 +580,36 @@ mod tests {
         let error = VaApiDecoder::probe().unwrap_err();
         assert!(error.contains("initial H.264 decoder context"), "{error}");
         assert!(VaApiDecoder::open(StreamFormat::video_default(1920, 1080).unwrap()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the isolated VA-API mock driver harness"]
+    fn mocked_driver_h264_decode_returns_each_picture_from_its_own_access_unit() {
+        let stream = include_bytes!("../../tests/fixtures/software_decode_64x64.h264");
+        let slices = (0..stream.len() - 4)
+            .filter(|&at| stream[at..at + 3] == [0, 0, 1] && matches!(stream[at + 3] & 0x1f, 1 | 5))
+            .collect::<Vec<_>>();
+        let mut decoder = VaApiDecoder::open(StreamFormat::video_default(64, 64).unwrap()).unwrap();
+        let mut start = 0;
+        for (index, &slice) in slices.iter().enumerate() {
+            let end = (slice + 3..stream.len() - 3)
+                .find(|&at| stream[at..at + 3] == [0, 0, 1])
+                .unwrap_or(stream.len());
+            let pictures = decoder
+                .decode(
+                    &EncodedVideoFrame::new(
+                        &stream[start..end],
+                        index as u64,
+                        stream[slice + 3] & 0x1f == 5,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let shown = pictures.iter().map(|picture| picture.timestamp_us);
+            assert_eq!(shown.collect::<Vec<_>>(), [index as u64]);
+            start = end;
+        }
+        assert!(decoder.flush().unwrap().is_empty());
     }
 
     #[test]

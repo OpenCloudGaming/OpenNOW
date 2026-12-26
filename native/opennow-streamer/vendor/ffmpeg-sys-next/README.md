@@ -17,6 +17,10 @@ With the `build` feature, all targets build the FFmpeg `n9.0.3` release
   stored `pic->flags & HEVC_FRAME_FLAG_LONG_REF` (0 or 4) in a one-bit field,
   so every reference reached the driver as short-term and pictures predicted
   from a long-term reference decoded wrongly.
+- `0002-vulkan-no-internally-synchronized-queues.patch`: with drivers that offer
+  `VK_KHR_internally_synchronized_queues` (Mesa 26.1 and later), FFmpeg created its queues
+  with a flag for which `vkGetDeviceQueue` returns null, so OpenNOW and Qt could
+  not use the shared device.
 - `0003-vulkan-release-frames-mapped-to-drm.patch`: after a picture's DMA-BUF
   mapping was gone, the frames context still held the picture. Releasing it later
   could wait for the picture pool's lock while holding it, which hung decoding.

@@ -25,12 +25,8 @@ bool prepareLaunchGuards(QJSEngine &engine)
         var nativeEndedSessionId='';
         var pendingSessionEnd=null, sessionEndRequestId='';
         var queueSelector={opened:false,begin:function(title){return false}};
-        var bugReports={observeTelemetry:function(){},observeFrameDrops:function(){},reportStreamError:function(){}};
-        var launchRequestedAtMs=0;
         var overlayRequestGeneration=0, screenshotRequestGeneration=0;
         var recordingToggleRequestGeneration=0, shortcutActionGeneration=0;
-        function reportSessionStart() {}
-        function reportSessionEnd() {}
     )JS")).isError()) return false;
     const auto shell = source(QStringLiteral("qml/state/ShellStore.qml"));
     for (const auto &name : {"launchIntentCurrent", "inspectLaunch", "invalidateLaunchInspection",
@@ -112,10 +108,6 @@ bool prepareAuthentication(QJSEngine &engine)
             goBack:function() {}};
         var settingsOwner = {settingWrites:{},acceptResponse:function() {return false;},acceptFailure:function() {return false;}};
         var onboardingOwner = {acceptResponse:function() {return false;},acceptFailure:function() {return false;}};
-        var bugReports = {observeTelemetry:function() {},observeFrameDrops:function() {},reportStreamError:function() {}};
-        var launchRequestedAtMs = 0;
-        function reportSessionStart() {}
-        function reportSessionEnd() {}
         function ownedSessionTermination() {return null;}
         function finishArtworkRequest() {return false;}
         function acceptAuthEnvelope() {return true;}
@@ -255,8 +247,7 @@ private slots:
             var streamState='streaming', streamMessage='Playing', lastError='';
             var streamControlMessage='', accessibilityMessage='', streamerStopExpected=false;
             var desiredStreamInputPaused=false, streamInputStateKnown=true;
-            var updates=0, reports=0, telemetry=0, announced=[];
-            var bugReports={reportStreamError:function(){reports++;},observeTelemetry:function(){telemetry++;}};
+            var updates=0, announced=[];
             function updateStreamerFields(fields) {updates++;}
             function textInputErrorAnnounced(message) {announced.push(message);}
             function qsTr(text) {return text;}
@@ -270,30 +261,29 @@ private slots:
                 && streamer.status === 'streaming' && streamer.inputReady && streamState === 'streaming'
                 && streamMessage === 'Playing' && !streamerStopExpected
                 && !desiredStreamInputPaused && streamInputStateKnown
-                && updates === 0 && reports === 0 && telemetry === 0
+                && updates === 0
                 && announced.length === 1 && announced[0] === streamControlMessage;
         )JS"));
         QVERIFY2(!result.isError(), qPrintable(result.toString()));
         QVERIFY(result.toBool());
     }
 
-    void nativeErrorReportingExcludesAuthoritativeSessionEnds_data()
+    void nativeErrorsKeepTheirCodeMessageAndTermination_data()
     {
         QTest::addColumn<QString>("termination");
-        QTest::addColumn<bool>("expectedReport");
         QTest::newRow("idle-ended") << QStringLiteral(
-            "{source:'nvst-server',code:'server-terminated',wireCode:2147680291,reason:56,extendedCode:2147680263,resumable:false}") << false;
+            "{source:'nvst-server',code:'server-terminated',wireCode:2147680291,reason:56,extendedCode:2147680263,resumable:false}");
         QTest::newRow("server-ended") << QStringLiteral(
-            "{source:'nvst-server',code:'server-terminated',resumable:false}") << false;
+            "{source:'nvst-server',code:'server-terminated',resumable:false}");
         QTest::newRow("cloudmatch-ended") << QStringLiteral(
-            "{source:'cloudmatch-session-status',status:7,resumable:false}") << false;
+            "{source:'cloudmatch-session-status',status:7,resumable:false}");
         QTest::newRow("server-resumable") << QStringLiteral(
-            "{source:'nvst-server',code:'server-terminated',resumable:true}") << true;
+            "{source:'nvst-server',code:'server-terminated',resumable:true}");
         QTest::newRow("server-unknown") << QStringLiteral(
-            "{source:'nvst-server',code:'server-terminated',resumable:null}") << true;
+            "{source:'nvst-server',code:'server-terminated',resumable:null}");
         QTest::newRow("transport-failed") << QStringLiteral(
-            "{source:'nvst-transport',resumable:null}") << true;
-        QTest::newRow("decoder-failed") << QStringLiteral("null") << true;
+            "{source:'nvst-transport',resumable:null}");
+        QTest::newRow("decoder-failed") << QStringLiteral("null");
     }
 
     void textInputRetryUsesExistingPassiveNoticeOnBothSurfaces()
@@ -315,31 +305,16 @@ private slots:
             QVERIFY2(!notice.contains(QString::fromLatin1(input)), input);
     }
 
-    void nativeErrorReportingExcludesAuthoritativeSessionEnds()
+    void nativeErrorsKeepTheirCodeMessageAndTermination()
     {
         QFETCH(QString, termination);
-        QFETCH(bool, expectedReport);
         QJSEngine engine;
         QVERIFY(!engine.evaluate(QStringLiteral(R"JS(
             var activeSession={sessionId:'seat'}, streamer={status:'streaming',sessionId:'seat'};
-            var streamerStopExpected=false, streamMessage='', snapshot=null, calls=[];
-            var ready=true, signedIn=true, enabled=true, gameId='fixture-game', uiSurface='desktop';
-            var coreClient={request:function(method,params,timeout) {
-                calls.push({method:method,params:params,timeout:timeout}); return 'fixture-request';
-            }};
+            var streamerStopExpected=false, streamMessage='', snapshot=null;
             function updateStreamerFields(fields) {snapshot=fields;}
             function qsTr(text) {return text;}
         )JS")).isError());
-        const auto reporting = source(QStringLiteral("qml/state/reporting/BugReportState.qml"));
-        for (const auto &name : {"normalizedCode", "reportStreamError", "track", "report"}) {
-            const auto match = QRegularExpression(QStringLiteral(
-                "    function %1\\([^\\n]*\\) \\{.*?\\n    \\}").arg(QString::fromLatin1(name)),
-                QRegularExpression::DotMatchesEverythingOption).match(reporting);
-            QVERIFY2(match.hasMatch(), name);
-            QVERIFY(!engine.evaluate(match.captured()).isError());
-        }
-        QVERIFY(!engine.evaluate(QStringLiteral("var bugReports={reportStreamError:reportStreamError};")).isError());
-        QVERIFY(loadShellFunction(engine, QStringLiteral("isRemoteSessionTermination")));
         QVERIFY(loadShellFunction(engine, QStringLiteral("acceptNativeEvent")));
         const auto delivered = engine.evaluate(QStringLiteral(R"JS(
             var termination=%1;
@@ -349,15 +324,6 @@ private slots:
         )JS").arg(termination));
         QVERIFY2(!delivered.isError(), qPrintable(delivered.toString()));
         QVERIFY(delivered.toBool());
-        QCOMPARE(engine.evaluate(QStringLiteral("calls.length")).toInt(), expectedReport ? 2 : 0);
-        if (expectedReport) {
-            QVERIFY(engine.evaluate(QStringLiteral(R"JS(
-                calls[0].method === 'analytics.track' && calls[0].params.event === 'session_error'
-                    && calls[0].params.props.stage === 'stream' && calls[0].params.props.code === 'native_failure'
-                    && calls[1].method === 'bug_report.incident' && calls[1].params.kind === 'stream_error'
-                    && calls[1].params.code === 'native_failure' && calls[1].params.message === 'Original native message';
-            )JS")).toBool());
-        }
     }
 
     void localFilePersistenceWarnsAboutUnencryptedTokens()
@@ -1166,7 +1132,7 @@ private slots:
         const auto result = engine.evaluate(QStringLiteral(R"JS(
             var pendingLaunchParams = {appId:'123'}, settings = {}, nativeRuntimeCapabilities = {};
             var streamState = 'checking', streamMessage = '', streamCreateRequestId = '';
-            var pendingRequestedColorQuality = '', launchRequestedAtMs = 0;
+            var pendingRequestedColorQuality = '';
             var settingsOwner = {maxEntitledFps:function(){return 60;}};
             var AppController = {screenDpi:function(){return 96;}};
             var Screen = {devicePixelRatio:1};
@@ -2727,8 +2693,7 @@ private slots:
             var AppController = {route:'stream', showOverlay:function() {},
                 navigateFromLastPrimary:function(route) {this.route = route;}};
             function qsTr(text) {return text;}
-            function reportSessionEnd() {ended++;}
-            function acceptStreamingSession(session) {activeSession = session;}
+            function acceptStreamingSession(session) {activeSession = session; ended++;}
         )JS"));
         QVERIFY2(!setup.isError(), qPrintable(setup.toString()));
         for (const auto &name : {"isRemoteSessionTermination", "finishRemoteSession", "flushPendingSessionEnd"}) {
