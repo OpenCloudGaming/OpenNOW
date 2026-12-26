@@ -625,6 +625,13 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
           cpack --config build/app/CPackConfig.cmake -C Release -G ${{ matrix.generator }} -B build/packages
           ls -l build/packages
+      - name: Run what is in the package
+        if: ${{ !cancelled() && matrix.label != 'windows-arm64' }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
+          native/blood/ci/check_package.sh build/unpacked build/packages/*.*
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -650,10 +657,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: blood-app-windows-arm64-tests
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-app-windows-arm64
+          path: arm64-package
+      - name: Run what is in the package
+        timeout-minutes: 5
+        shell: bash
+        run: native/blood/ci/check_package.sh arm64-unpacked arm64-package/*.zip
       - name: Map the workspace to the path the tests were built in
         shell: pwsh
         run: .github/scripts/map-windows-workspace.ps1
       - name: Test
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           # One test starts copies of itself from other folders, which find Qt's plugins only through this.
