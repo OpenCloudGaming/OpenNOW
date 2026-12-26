@@ -39,6 +39,7 @@ priv fn Seen.note(mut s: Seen, report: platform.MediaFeedback) needs { std.sys.S
         .VideoFrameAccepted { .. } => s.accepted += 1
         .PlaybackStarted { backend } => s.shown.push(backend.clone())
         .OutputError { message } => s.problems.push("output: $message")
+        .BackendFallback { from, to, reason } if !s.shown.is_empty() => s.problems.push("changed from $from to $to: $reason")
         .DecoderError { codec, message } => s.problems.push("$codec: $message")
         other => std.sys.Stdio.eprintln("report: $other")
     }

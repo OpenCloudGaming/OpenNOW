@@ -47,8 +47,40 @@ priv fn Asker.play(a: Asker, sink: MediaSink, mut showing: Showing) needs { Host
     showing.problems.push("no picture")
 }
 
-/// One session, using all that a player can use. `breaks` makes its Linux decoder fail half way.
-priv fn Asker.watch(a: Asker, breaks: bool) -> Showing needs { Host } {
+/// What befalls a session half way: nothing, a picture no decoder takes, or one pause after another.
+@derive(Copy, Eq)
+priv enum Midway { Nothing, Breaks, Pauses }
+
+/// Pictures go on arriving while the decoder opens again after each pause.
+priv fn Asker.pause_often(a: Asker, session: MediaSession, sink: MediaSink, mut showing: Showing) needs { Host } fails { std.Malformed } {
+    let unit: Vec<u8> = []
+    unit.push_hex_decoded(CLIP[0])?
+    for turn in 0..40u32 {
+        session.set_paused(true)
+        session.set_paused(false)
+        for at in 0..100u32 {
+            let _ = sink.push(frame_of(.H264, 100 + turn * 100 + at, unit, true))
+            std.sys.Clock.sleep(std.time.nanos(200_000))
+            while a.feedback.try_recv() is .Ok(report) {
+                if report is .BackendFallback { from, to, reason } { return showing.notes.push("pause $turn: $from -> $to: $reason") }
+            }
+        }
+    }
+}
+
+/// Sends a keyframe, and another whenever one is asked for, as the server does. True once the decoder has taken one.
+priv fn Asker.answers_keyframe_requests(a: Asker, sink: MediaSink) -> bool needs { Host } {
+    let unit: Vec<u8> = []
+    if (try unit.push_hex_decoded(CLIP[0])).is_err() { return false }
+    loop {
+        let _ = sink.push(frame_of(.H264, 20, unit, true))
+        let answer = next_of(a.feedback, { report => report is .VideoFrameAccepted { frame_index: .Some(20), .. } | .RequestKeyframe { .. } })
+        if !(answer is .Some(.RequestKeyframe { .. })) { return answer.is_some() }
+    }
+}
+
+/// One session, using all that a player can use.
+priv fn Asker.watch(a: Asker, midway: Midway) -> Showing needs { Host } {
     let showing = Showing { backends: [], notes: [], problems: [] }
     if (try a.runtime.toggle_pointer_lock()) != .Err(MediaError { message: "native media output is not active" }) { showing.problems.push("locked the mouse without a window") }
     let surface = protocol.RenderSurface { rect: .Some(protocol.RenderSurfaceRect { x: 10, y: 20, width: 320, height: 240 }), visible: true }
@@ -63,10 +95,11 @@ priv fn Asker.watch(a: Asker, breaks: bool) -> Showing needs { Host } {
     }
     let sink = session.sink()
     a.play(sink, mut showing)
-    if breaks {
+    if midway == .Breaks {
         let _ = sink.push(frame_of(.H264, 9, [], true))
         a.play(sink, mut showing)
     }
+    if midway == .Pauses && (try a.pause_often(session, sink, mut showing)).is_err() { showing.problems.push("the clip is not hexadecimal") }
     let control = session.control()
     control.update_cursor("start", [0u8, 0])
     showing.require("pointer lock", try a.runtime.toggle_pointer_lock())
@@ -75,9 +108,7 @@ priv fn Asker.watch(a: Asker, breaks: bool) -> Showing needs { Host } {
     showing.require("hiding", try a.runtime.update_surface(protocol.RenderSurface {}))
     showing.require("showing again", try a.runtime.update_surface(surface))
     while a.feedback.try_recv().is_ok() { () }
-    let unit: Vec<u8> = []
-    if (try unit.push_hex_decoded(CLIP[0])).is_ok() { let _ = sink.push(frame_of(.H264, 20, unit, true)) }
-    if next_of(a.feedback, { report => report is .VideoFrameAccepted { frame_index: .Some(20), .. } }).is_none() { showing.problems.push("nothing decoded after the pause") }
+    if !a.answers_keyframe_requests(sink) { showing.problems.push("nothing decoded after the pause") }
     control.release()
     sink.release()
     session.stop()
@@ -86,7 +117,7 @@ priv fn Asker.watch(a: Asker, breaks: bool) -> Showing needs { Host } {
 }
 
 /// Runs a session on SDL's `driver`, or says why this machine cannot.
-priv fn show_session(driver: std.ffi.CStr, selection: LinuxVideoSelection, breaks: bool) -> Option<Showing> needs { SessionBench, std.sys.Env, std.test.Asserts } fails { MediaError } {
+priv fn show_session(driver: std.ffi.CStr, selection: LinuxVideoSelection, midway: Midway) -> Option<Showing> needs { SessionBench, std.sys.Env, std.test.Asserts } fails { MediaError } {
     let .Some(_) = probe(driver)? else { return .None }
     if openh264_library().is_none() { return .None }
     let created = match move (try create_runtime()) {
@@ -107,9 +138,9 @@ priv fn show_session(driver: std.ffi.CStr, selection: LinuxVideoSelection, break
     host.window.host.window_hardware = false
     let feedback = std.sync.Channel.unbounded<MediaFeedback>()
     let asker = Asker { runtime: move runtime, to_feedback: feedback.sink(), feedback: move feedback, stream: MediaStreamConfig { width: 64, height: 64, ..MediaStreamConfig.new() } }
-    let spawned = std.sys.Thread.spawn<(Asker, bool), Showing>((move asker, breaks), std.sys.Thread.Options { name: .Some("asker") }) { move job =>
-        let (asking, breaking) = move job
-        let showing = asking.watch(breaking)
+    let spawned = std.sys.Thread.spawn<(Asker, Midway), Showing>((move asker, midway), std.sys.Thread.Options { name: .Some("asker") }) { move job =>
+        let (asking, happening) = move job
+        let showing = asking.watch(happening)
         asking.release()
         showing
     }
@@ -134,7 +165,7 @@ priv fn log_showing(s: Showing) needs { platform_linux.sys.C } {
 
 test "a session decodes in software and shows in a window of its own" {
     provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
-        let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Software, use_vulkan_output: false, fallback_reason: .None }, false)? else { return }
+        let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Software, use_vulkan_output: false, fallback_reason: .None }, .Nothing)? else { return }
         log_showing(s)
         assert s.problems.is_empty() && s.backends == ["OpenH264/SDL"] && s.notes.is_empty()
     } }
@@ -144,7 +175,7 @@ test "a session decodes in software and shows in a window of its own" {
 test "a session's Linux decoder may fail to start, or half way, and software goes on" {
     provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
         for (preference, breaks) in [(platform_linux.DecoderPreference.VaApiOnly, false), (.SoftwareOnly, true)] {
-            let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Hardware(preference), use_vulkan_output: false, fallback_reason: .None }, breaks)? else { return }
+            let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Hardware(preference), use_vulkan_output: false, fallback_reason: .None }, if breaks { .Breaks } else { .Nothing })? else { return }
             log_showing(s)
             assert s.problems.is_empty() && s.notes.len() == 1
             if breaks {
@@ -159,6 +190,15 @@ test "a session's Linux decoder may fail to start, or half way, and software goe
 }
 
 @target(os: "linux")
+test "pausing again and again keeps the Linux decoder" {
+    provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
+        let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Hardware(.SoftwareOnly), use_vulkan_output: false, fallback_reason: .None }, .Pauses)? else { return }
+        log_showing(s)
+        assert s.problems.is_empty() && s.notes.is_empty() && s.backends == ["Linux decoder/SDL NV12"]
+    } }
+}
+
+@target(os: "linux")
 test "a session shows on a real X server, through Vulkan where it can" {
     provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
         let turn = x_server_turn()
@@ -168,7 +208,7 @@ test "a session shows on a real X server, through Vulkan where it can" {
             return
         }
         defer end_turn(move turn)
-        let .Some(s) = show_session(c"x11", LinuxVideoSelection { path: .Hardware(.SoftwareOnly), use_vulkan_output: true, fallback_reason: .None }, false)? else { return }
+        let .Some(s) = show_session(c"x11", LinuxVideoSelection { path: .Hardware(.SoftwareOnly), use_vulkan_output: true, fallback_reason: .None }, .Nothing)? else { return }
         log_showing(s)
         // Without a Vulkan driver SDL draws instead, and the session says so.
         assert s.problems.is_empty() && (s.backends == ["Linux decoder/Vulkan"] && s.notes.is_empty() || s.backends == ["Linux decoder/SDL NV12"] && s.notes.len() == 1)

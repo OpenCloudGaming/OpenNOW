@@ -3,6 +3,7 @@
 # Needs an X server of SCREEN_SIZE (1280x720) on DISPLAY with nothing on it, FFmpeg's programs and Python's cryptography.
 # BACKEND names the decoder. Both programs decode with OpenH264 unless their FFmpeg has every codec: Rust's own has no AV1
 # decoder, so to compare `software` through Vulkan, build it with `ffmpeg-sys-next/build-lib-dav1d` as well.
+# Rust decodes with `vulkan` and `cuda` only when built with `--features linux-ffmpeg-bundled`; else it uses OpenH264.
 # PEER is nvst-peer-probe from Qt's build. Usage: window_session.sh WORK RUST_PROGRAM BLOOD_PROGRAM PEER
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

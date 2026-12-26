@@ -41,6 +41,11 @@ fn LinuxMedia.set_paused(m: LinuxMedia, paused: bool) needs { MediaHost } {
     m.session.with_mutex { session => if session.len() != 0 { let _ = try session[0].set_paused(paused) } }
 }
 
+/// Whether the decoder is only opening again, as it does after a pause, and will take pictures once it has.
+priv fn LinuxMedia.is_reopening(m: LinuxMedia) -> bool {
+    m.session.with_mutex { session => session.len() != 0 && session[0].state() is .Reconfiguring | .Running }
+}
+
 /// Every picture and event the decoder has made since the last call.
 fn LinuxMedia.take_output(m: LinuxMedia) -> (Vec<platform_linux.DecodedVideoFrame>, Vec<platform_linux.BackendEvent>) needs { MediaHost } {
     let pictures = Vec.new_linear<platform_linux.DecodedVideoFrame>()
@@ -109,8 +114,8 @@ fn LinuxFeed.release(move f: LinuxFeed) needs { MediaHost } {
     media.release()
 }
 
-/// What became of a frame. The other two say why the decoder did not take it.
-enum LinuxOffer { Taken(platform_linux.PushOutcome), Unframed(str), Refused(str) }
+/// What became of a frame. The others say why the decoder did not take it.
+enum LinuxOffer { Taken(platform_linux.PushOutcome), Unframed(str), Reopening(str), Refused(str) }
 
 fn LinuxFeed.offer(f: LinuxFeed, move frame: EncodedFrame) -> LinuxOffer needs { MediaHost } {
     let EncodedFrame { mid: name, data, timestamp, clock_rate_hz, keyframe, .. } = move frame
@@ -119,7 +124,10 @@ fn LinuxFeed.offer(f: LinuxFeed, move frame: EncodedFrame) -> LinuxOffer needs {
         .Ok(encoded) => encoded,
         .Err(e) => return .Unframed(e.message()),
     }
-    match try f.media.submit_video(move encoded) { .Ok(outcome) => .Taken(outcome), .Err(e) => .Refused(e.message()) }
+    match try f.media.submit_video(move encoded) {
+        .Ok(outcome) => .Taken(outcome),
+        .Err(e) => if e == .NotRunning && f.media.is_reopening() { .Reopening(e.message()) } else { .Refused(e.message()) },
+    }
 }
 
 fn LinuxFeed.run_video(f: LinuxFeed) needs { MediaHost } {
@@ -146,7 +154,7 @@ fn LinuxFeed.run_video(f: LinuxFeed) needs { MediaHost } {
                 p.report(.DecoderError { codec: p.stream.codec.label(), message: message.clone() })
                 p.request_linux_keyframe(f.media, "Linux decoder rejected encoded video framing")
             }
-            .Refused(message) => {
+            .Reopening(message) | .Refused(message) => {
                 p.report(.DecoderError { codec: p.stream.codec.label(), message: message.clone() })
                 p.request_linux_keyframe(f.media, "embedded Linux video submission failed")
             }

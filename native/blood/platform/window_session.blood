@@ -517,6 +517,11 @@ fn WindowFeed.run_video(f: WindowFeed) needs { MediaHost, OpenH264Calls } {
             .Taken(.DroppedOldest) => if keyframe { p.allow_keyframe_request() }
             .Taken(.Paused | .AudioDisabled) => ()
             .Unframed(message) => f.give_up("Linux decoder rejected encoded video framing: $message")
+            // The decoder waits for a keyframe once it is open, and this one is lost.
+            .Reopening(_) => if keyframe {
+                p.allow_keyframe_request()
+                p.request_linux_keyframe(f.feed.media, "Linux decoder was still opening when its keyframe came")
+            }
             .Refused(message) => f.give_up("Linux hardware video submission failed: $message")
         }
     }
