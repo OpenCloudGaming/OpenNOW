@@ -8766,7 +8766,7 @@ fn run_nvst_webrtc_bundle(
                 );
                 break 'bundle;
             }
-            match socket.recv_from(&mut datagram) {
+            match crate::udp_receive::recv_from(&socket, &mut datagram) {
                 Ok((length, source)) => {
                     inbound_datagrams += 1;
                     liveness.last_inbound = Some(Instant::now());
@@ -9152,7 +9152,7 @@ fn run_nvst_video_receiver(
         }
 
         let inbound_before = inbound_datagrams;
-        match socket.recv_from(&mut datagram) {
+        match crate::udp_receive::recv_from(&socket, &mut datagram) {
             Ok((length, source)) => 'datagram: {
                 inbound_datagrams += 1;
                 if inbound_datagrams == 1 {
