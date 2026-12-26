@@ -10,7 +10,8 @@ its log lines.
 
 Hidden before comparing: random credentials, fingerprints, stream ids and ports, the numbers in log lines,
 and where the SDP parser stopped, which Rust reports as a memory address. Keyframe requests, statistics and
-heartbeats follow timers, so their counts may differ by 3 and 15%. As in live.py, both clients play a
+heartbeats follow timers, so their counts may differ by 3 and 15%. Reports of dropped frames follow a timer
+too, so what they add up to is compared instead of each report. As in live.py, both clients play a
 session up to three times and any equal pair counts.
 """
 import argparse
@@ -19,11 +20,12 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 SCENARIOS = ["full", "hevc", "hevc10", "high", "microphone", "lite", "trickle", "legacy", "odd", "late", "loss",
              "overload", "malformed", "candidates", "close", "silence", "mute", "absent"]
 PLAYS = 3
+DROPS = re.compile(r"WebRTC media dropped video=(\d+) audio=(\d+) awaiting_keyframe=(\w+)")
 RANDOM = [(re.compile(pattern, re.M), text) for pattern, text in [
     (r"^(a=ice-ufrag:|a=ice-pwd:|a=fingerprint:sha-256 ).*$", r"\1#"),
     (r"^(o=\S+ )\d+", r"\1#"),
@@ -89,6 +91,7 @@ def compare_offers(rust, blood, seed):
 def play(server, client, scenario, seed):
     run = subprocess.run([server, "serve-peer", client, scenario, str(seed)], capture_output=True, text=True)
     exact, timed = defaultdict(list), defaultdict(int)
+    dropped = Counter()
     if run.returncode != 0:
         exact["failed"].append(run.stderr[-600:])
     for line in run.stdout.splitlines():
@@ -97,6 +100,8 @@ def play(server, client, scenario, seed):
             exact["failed"].append(line)
         elif kind == "keyframe" or kind == "stats":
             timed[line.split(" ", 1)[1]] += 1
+        elif report := DROPS.search(line):
+            dropped.update({"video": int(report[1]), "audio": int(report[2]), f"reports awaiting_keyframe={report[3]}": 0})
         elif kind == "data" and rest[2] == "02000000" and rest[0] == "input_channel_v1":
             timed["heartbeat"] += 1
         elif kind == "data" and rest[2].startswith("23"):
@@ -104,6 +109,8 @@ def play(server, client, scenario, seed):
         elif kind != "section":
             name = {"event": "events", "open": "opened"}.get(kind, rest[0] if kind == "data" else kind)
             exact[name].append(line.split(" ", 1)[1])
+    if dropped:
+        exact["dropped"] = [f"{name} {count}" for name, count in sorted(dropped.items())]
     notes = {re.sub(r"\d+", "#", line) for line in run.stderr.splitlines()}
     return exact, timed, notes
 

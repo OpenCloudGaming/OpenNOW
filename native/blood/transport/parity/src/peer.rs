@@ -675,6 +675,8 @@ pub fn serve(program: &str, scenario: &str, seed: u64) {
         "overload" => {
             for _ in 0..3 {
                 server.frame(rng, true, 500);
+                // Still in the client's queue, it would take the place of one of the frames below.
+                server.until(5, &format!(" {} 90000 ", server.timestamp));
                 server.polling = false;
                 for _ in 0..10 {
                     server.frame(rng, false, 500);
@@ -685,7 +687,8 @@ pub fn serve(program: &str, scenario: &str, seed: u64) {
                 for _ in 0..5 {
                     server.frame(rng, false, 500);
                 }
-                server.run(700);
+                // Dropped frames are reported once a second.
+                server.run(1_200);
             }
             server.frame(rng, true, 500);
         }
