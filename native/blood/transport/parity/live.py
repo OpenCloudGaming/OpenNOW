@@ -14,8 +14,8 @@ up to four audio frames or acknowledgements still on their way. On Windows, Rust
 packets that Blood has, but not the other way round; `lost_by_rust` says why.
 
 Two sessions of the same client can differ: a stop can lose the last key releases, in Rust more often than in
-Blood. That Rust lost them is allowed; Blood must send them in one of its plays. On a difference both clients play again, up to three times, and any equal pair counts; the plays it
-took are printed.
+Blood. That Rust lost them is allowed; Blood must send them in one of its plays. On a difference both clients
+play again, up to three times, and any equal pair counts; the plays it took are printed.
 """
 import argparse
 import re
