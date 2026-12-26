@@ -55,7 +55,7 @@ priv fn read_start(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { st
 }
 
 priv fn parse(text: std.bytes.Bytes) -> Option<str> {
-    let identity = core_app.json.parse(text) catch { _ => return .None }
+    let identity = core_app.json.parse(text) catch { core_app.json.Error { .. } => return .None }
     let is_list = identity.is_array()
     if is_list && identity.len() != 2 { return .None }
     let version = if is_list { identity.index_at(0) } else { identity.index("version") }

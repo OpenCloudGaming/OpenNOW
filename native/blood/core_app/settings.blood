@@ -365,15 +365,13 @@ priv fn tighten_settings_files(path: str) -> () needs { std.sys.Fs } fails { cor
     for suffix in ["", ".tmp", ".bak", ".corrupt"] {
         let destination: str = "$path$suffix"
         if is_directory(destination) { continue }
-        try {
-            let fd = open_settings_file(destination, false)?
-            defer std.sys.Fs.close_quiet(move fd)
-            tighten_settings_permissions(fd)?
-        } catch {
-            std.sys.IoError { kind: .NotFound, .. } => ()
-            std.sys.IoError { path: failed, kind } => fail core_app.Failure { message: core_app.io_text(std.sys.IoError { path: failed, kind }) }
+        let fd = open_settings_file(destination, false) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { path: failed, kind } => fail core_app.Failure.new(core_app.io_text(std.sys.io(kind, failed)))
             _ => ?
         }
+        defer std.sys.Fs.close_quiet(move fd)
+        tighten_settings_permissions(fd) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
     }
 }
 

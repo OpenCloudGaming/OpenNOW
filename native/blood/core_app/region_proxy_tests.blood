@@ -86,15 +86,13 @@ const FALLBACK: u64 = 2
 
 /// An origin, a session proxy and a proxy only the environment names. Both proxies lead to the origin.
 priv fn open_sites(origin: Role, stalled: bool) -> Vec<Site> needs { std.sys.Net } fails { std.sys.IoError } {
+    let first = open_site(origin)?
+    let port = first.port
     let sites = Vec.new_linear<Site>()
-    let port: u16 = 0
-    for i in 0..3u64 {
-        let role = if i == ORIGIN { origin.clone() } else if i == PROXY && stalled { Role.Stall } else { Role.Proxy(port) }
+    sites.push_linear(move first)
+    for role in [if stalled { Role.Stall } else { Role.Proxy(port) }, Role.Proxy(port)] {
         match move try open_site(role) {
-            .Ok(site) => {
-                if i == ORIGIN { port = site.port }
-                sites.push_linear(move site)
-            }
+            .Ok(site) => sites.push_linear(move site)
             .Err(error) => {
                 close_sites(move sites)
                 fail error.clone()

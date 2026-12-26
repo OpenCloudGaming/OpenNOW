@@ -153,5 +153,5 @@ priv fn keyring(line: str) -> str needs { core_app.keyring.Keyring } {
             else { core_app.keyring.Keyring.delete(service, account)? }
             "ok null"
         }
-    } catch { _ => "err failed" }
+    } catch { core_app.keyring.Error.Unavailable | core_app.keyring.Error.Ambiguous | core_app.keyring.Error.NotText => "err failed" }
 }

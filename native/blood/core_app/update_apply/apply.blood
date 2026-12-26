@@ -27,8 +27,7 @@ priv fn is_in_bundle(application: str) -> bool {
     let path = application.clone()
     loop {
         if extension(path) == "app" { return true }
-        path = parent(path, "") catch { _ => return false }
-        continue
+        path = core_app.files.parent(path) ?? return false
     }
 }
 

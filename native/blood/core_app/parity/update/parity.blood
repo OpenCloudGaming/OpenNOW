@@ -130,7 +130,13 @@ priv fn tree(root: str, prefix: str, mut out: str) needs { std.sys.Fs } fails { 
 /// Holds the transaction in a directory until standard input ends, or says whether someone does.
 priv fn lock(mode: str, directory: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if mode == "is-held" {
-        std.sys.Stdio.write_out("${core_app.update_apply.is_held(directory) catch { _ => return 1 }}\n")?
+        let held = core_app.update_apply.is_held(directory) catch {
+            core_app.Failure { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("$held\n")?
         return 0
     }
     let .Some(held) = core_app.update_apply.hold(directory)? else { return 1 }

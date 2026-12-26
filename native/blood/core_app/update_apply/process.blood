@@ -277,7 +277,7 @@ priv fn group_is_running_linux(group: u32) -> bool needs { std.sys.Fs } fails { 
 
 /// The fields after the process name, which may itself hold spaces and brackets.
 priv fn stat_fields(stat: str) -> Option<Vec<str>> {
-    let end = std.text.rfind(stat, ")") catch { _ => return .None }
+    let end = std.text.rfind(stat, ")") catch { std.NotFound => return .None }
     .Some(std.text.split_whitespace(stat[end + 1..].clone()))
 }
 
