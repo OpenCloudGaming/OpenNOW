@@ -197,16 +197,26 @@ fn LinuxMonitor.release(move m: LinuxMonitor) needs { MediaHost } {
 
 /// What one look at the session found.
 priv linear struct LinuxOutput {
-    frame: Option<(platform_linux.DecodedVideoFrame, u64)>
+    frame: Option<platform_linux.DecodedVideoFrame>
+    /// Older pictures dropped for `frame`.
+    skipped: u64
     events: Vec<platform_linux.BackendEvent>
     timings: Option<platform_linux.DecodeTimings>
 }
 
 priv fn collect(session: platform_linux.LinuxSession, with_timings: bool) -> LinuxOutput needs { MediaHost } {
-    let frame = session.try_recv_latest_frame()
+    let skipped: u64 = 0
+    let frame = match move session.try_recv_latest_frame() {
+        .Some(latest) => {
+            let (picture, older) = move latest
+            skipped = older
+            Option<platform_linux.DecodedVideoFrame>.Some(move picture)
+        }
+        .None => Option<platform_linux.DecodedVideoFrame>.None,
+    }
     let events: Vec<platform_linux.BackendEvent> = []
     while session.try_recv_event() is .Some(event) { events.push(event) }
-    LinuxOutput { frame: move frame, events, timings: if with_timings { .Some(session.decode_timings()) } else { .None } }
+    LinuxOutput { frame: move frame, skipped, events, timings: if with_timings { .Some(session.decode_timings()) } else { .None } }
 }
 
 fn LinuxMonitor.run(m: LinuxMonitor) needs { MediaHost } {
@@ -220,13 +230,13 @@ fn LinuxMonitor.run(m: LinuxMonitor) needs { MediaHost } {
         if p.is_stopped() { return }
         let due = std.sys.Clock.now().saturating_sub(last_report) >= DECODE_REPORT_NS
         let .Some(output) = m.feed.media.session.with_mutex({ session => if session.len() == 0 { Option<LinuxOutput>.None } else { Option<LinuxOutput>.Some(collect(session[0], due)) } }) else { return }
-        let LinuxOutput { frame, events, timings } = move output
+        let LinuxOutput { frame, skipped, events, timings } = move output
         if timings is .Some(t) {
             last_report = std.sys.Clock.now()
             if t.has_observable_state() { p.report(.DecodeTimings(timings_report(t))) }
         }
         match move frame {
-            .Some((decoded, skipped)) => if p.is_paused() { decoded.release() } else {
+            .Some(decoded) => if p.is_paused() { decoded.release() } else {
                 if skipped != 0 { p.report(.QueueDropped { media: "decoded-video", count: skipped }) }
                 m.show(move decoded, mut playing)
             },
