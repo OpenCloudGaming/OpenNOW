@@ -42,13 +42,13 @@ for both workspaces, including Git dependencies and their submodules. Downloads 
 compilation. The Flatpak build has no network access and uses the generated sources under
 `build/flatpak/cargo`. Do not commit that directory.
 
-The build uses the Blood backend in `native/blood` and needs Cargo only for the license report. The
-manifest names everything Blood needs, so `flatpak-builder` downloads it before entering the build
+The build uses the Blood backend in `native/blood` and compiles no Rust. The manifest names everything Blood needs, so `flatpak-builder` downloads it before entering the build
 sandbox: the Blood compiler for each architecture, its packages, OpenSSL, SDL2 and OpenH264.
 Each has a checksum, or a commit in the case of the packages, whose content the compiler checks
 against `native/blood/package.lock`. `test_flatpak.py` fails when one of these versions differs from
-the one the other builds use. To package the Rust backend instead, add
-`-DOPENNOW_BLOOD_BACKEND=OFF` to the `config-opts` of the `opennow` module.
+the one the other builds use. The vendored Rust crates serve the Rust
+backend. To package that one instead, add `-DOPENNOW_BLOOD_BACKEND=OFF` to the `config-opts` of the
+`opennow` module.
 
 The package also downloads a checksum-pinned FFmpeg source archive. Both architectures use the
 FFmpeg 9.0.3 release tarball. On ARM64 the build applies the V4L2 request hwaccel patches from `native/opennow-streamer/vendor/ffmpeg-sys-next/patches`,
