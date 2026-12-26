@@ -670,6 +670,124 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+  updates:
+    name: Update from 1.0.8 and back (${{ matrix.kind }})
+    needs: application
+    if: ${{ !cancelled() && needs.application.result != 'skipped' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: appimage
+            os: blacksmith-8vcpu-ubuntu-2404
+            app: blood-app-linux-x64
+            released: OpenNOW-Qt-1.0.8-Linux-x64.AppImage
+          - kind: deb
+            os: blacksmith-8vcpu-ubuntu-2404
+            app: blood-app-linux-x64
+            released: OpenNOW-Qt-1.0.8-Linux-x64.deb
+          - kind: zip
+            os: blacksmith-8vcpu-windows-2025
+            app: blood-app-windows-x64
+            released: OpenNOW-Qt-1.0.8-Windows-x64.zip
+          - kind: dmg
+            os: blacksmith-6vcpu-macos-15
+            app: blood-app-macos-arm64
+            released: OpenNOW-Qt-1.0.8-Darwin-arm64.zip
+    env:
+      BLOOD_CPU: generic
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git fetch --depth 1 origin tag v1.0.8
+      - name: Install Windows Media Foundation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .github/scripts/windows-media-foundation-background.ps1 Start
+          .github/scripts/windows-media-foundation-background.ps1 Wait
+          .github/scripts/ensure-windows-media-foundation.ps1
+      - uses: ./.github/actions/setup-blood
+      - name: Prepare Cargo and Python
+        run: |
+          echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+          case "$RUNNER_OS" in
+            Windows) echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$VCToolsInstallDir/bin/Hostx64/x64/link.exe")" >> "$GITHUB_ENV" ;;
+            Linux) sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config dbus-x11 gnome-keyring libsecret-tools squashfs-tools xvfb mesa-vulkan-drivers libopengl0 libegl1 libgl1 pkexec polkitd ;;
+            macOS) echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH" ;;
+          esac
+          cd native/blood && blood pkg fetch
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.app }}
+          path: update/blood
+      - name: Download the released package
+        run: curl -fsSL --retry 5 --retry-all-errors -o "update/${{ matrix.released }}" "https://github.com/OpenCloudGaming/OpenNOW/releases/download/v1.0.8/${{ matrix.released }}"
+      - name: Let the update install a system package without asking
+        if: matrix.kind == 'deb'
+        run: |
+          echo "polkit.addRule(function(action, subject) { if (action.id == \"org.freedesktop.policykit.exec\" && subject.user == \"$USER\") return polkit.Result.YES; });" |
+            sudo tee /etc/polkit-1/rules.d/00-opennow-test.rules > /dev/null
+          sudo chmod 644 /etc/polkit-1/rules.d/00-opennow-test.rules
+          sudo apt-get install -y "./update/${{ matrix.released }}"
+          sudo systemctl restart polkit
+          pkexec /usr/bin/true
+      - name: Make a temporary keychain the default
+        if: runner.os == 'macOS'
+        run: |
+          keychain="$RUNNER_TEMP/update.keychain"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+      - name: Update, go back and update again
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then run=(native/blood/core_app/parity/core/with_keyring.sh xvfb-run -a); fi
+          "${run[@]}" "$PYTHON" native/blood/core_app/parity/update/upgrade.py ${{ matrix.kind }} "update/${{ matrix.released }}" update/blood/* --work "$RUNNER_TEMP/upgrade"
+      - name: Show the logs
+        if: failure()
+        run: tail -n 60 "$RUNNER_TEMP"/upgrade/core.log "$RUNNER_TEMP/upgrade/installed here"/*.log || true
+
+  keyrings:
+    name: Credential stores compared with Rust (Linux)
+    if: *wanted
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    env:
+      CORE: native/blood/core_app/parity/core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Build both
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config dbus-x11 gnome-keyring libsecret-tools libkf5wallet-bin libglib2.0-bin
+          "$CORE/build_rust.sh" "$RUNNER_TEMP/core"
+          cd native/blood && blood pkg fetch
+          blood build core_app.parity.core.main -o "$RUNNER_TEMP/core/blood-core-parity"
+      # Short runs, because GNOME's daemon crashes now and then in long ones, with either build.
+      - name: GNOME Keyring
+        run: |
+          for seed in 1 2 3; do
+            "$CORE/with_keyring.sh" python3 "$CORE/keyring_compare.py" "$RUNNER_TEMP"/core/{rust,blood}-core-parity 12 $seed
+          done
+          "$CORE/with_keyring.sh" python3 "$CORE/vault_fuzz.py" "$RUNNER_TEMP"/core/{rust,blood}-core-parity "$RUNNER_TEMP/vault" 40
+      - name: KWallet
+        run: |
+          "$CORE/with_kwallet.sh" python3 "$CORE/kwallet_compare.py" "$RUNNER_TEMP"/core/{rust,blood}-core-parity 300
+
   windows-arm64-tests:
     name: Application tests (windows-arm64)
     needs: application
