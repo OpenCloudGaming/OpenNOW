@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use anyhow::Context as AnyhowContext;
 use libva::{
-    Buffer, Context, Display, Picture, PictureNew, Surface, SurfaceMemoryDescriptor, VaError,
+    Buffer, Context, Display, Picture, PictureNew, Surface, VaError,
 };
 
 use crate::decoder::stateless::StatelessBackendResult;
@@ -88,14 +88,14 @@ pub(crate) trait VaStreamInfo {
 /// buffers are still alive while those of the next picture are created. `Picture` only destroys its
 /// buffers when it is dropped, so this drops the submitted picture and keeps a buffer-less one on
 /// the same surface.
-struct SubmittedPicture<M: SurfaceMemoryDescriptor> {
-    picture: Picture<PictureNew, Surface<M>>,
+struct SubmittedPicture<V: VideoFrame> {
+    picture: Picture<PictureNew, V::NativeHandle>,
     synced: bool,
 }
 
-impl<M: SurfaceMemoryDescriptor> SubmittedPicture<M> {
+impl<V: VideoFrame> SubmittedPicture<V> {
     /// Submits `picture` to the driver and destroys its buffers.
-    fn submit(picture: Picture<PictureNew, Surface<M>>) -> Result<Self, VaError> {
+    fn submit(picture: Picture<PictureNew, V::NativeHandle>) -> Result<Self, VaError> {
         let submitted = picture.begin()?.render()?.end()?;
         Ok(Self {
             picture: Picture::new_from_same_surface(submitted.timestamp(), &submitted),
@@ -126,7 +126,7 @@ impl<M: SurfaceMemoryDescriptor> SubmittedPicture<M> {
 /// meta-information.
 pub struct VaapiDecodedHandle<V: VideoFrame> {
     backing_frame: Arc<V>,
-    submitted: SubmittedPicture<<V as VideoFrame>::MemDescriptor>,
+    submitted: SubmittedPicture<V>,
     /// Actual resolution of the visible rectangle in the decoded buffer.
     display_resolution: Resolution,
 }
@@ -274,7 +274,7 @@ impl<V: VideoFrame> VaapiBackend<V> {
 
 /// Shortcut for pictures used for the VAAPI backend.
 pub struct VaapiPicture<V: VideoFrame> {
-    picture: Picture<PictureNew, Surface<V::MemDescriptor>>,
+    picture: Picture<PictureNew, V::NativeHandle>,
     backing_frame: Arc<V>,
 }
 
@@ -283,8 +283,7 @@ impl<V: VideoFrame> VaapiPicture<V> {
         let display = context.display();
         let surface = backing_frame
             .to_native_handle(display)
-            .expect("Failed to export video frame to vaapi picture!")
-            .into();
+            .expect("Failed to export video frame to vaapi picture!");
         Self {
             backing_frame: Arc::new(backing_frame),
             picture: Picture::new(timestamp, context, surface),
