@@ -79,7 +79,7 @@ test "a stop does not wait for a server that never answers the sign-in" {
         let started = b.ask(seat.start_command("silent", "")?)
         let capabilities = started.get_view("capabilities") ?? std.json.Value.Null
         assert said(started, "transport") == "webrtc" && std.json.encode(capabilities) == r#"{"supportsAudioDecode":true,"supportsAudioOutput":true,"supportsInput":true,"supportsMicrophone":false}"#
-        let stream = seat.server.accept()?
+        let stream = engine.webrtc.arrival(seat.server)?
         defer base.net.Stream.close(move stream)
         assert said(b.send(r#"{"id":"pulse","type":"anti-afk-pulse"}"#)?, "code") == "webrtc-input-unavailable"
         let before = std.perf.now_ns()

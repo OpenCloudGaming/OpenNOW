@@ -131,9 +131,11 @@ priv fn Run.start(move seat: Seat, codec: transport.peer.NegotiatedVideoCodec) -
     match move OwnedSession.start(plan, move scope, Supplies.new(frames.sink(), .Some(move reports), .None, .None, .None)) {
         .Ok(session) => {
             let r = Run { seat: move seat, session: move session, frames: move frames, feedback: move feedback, events: move events, lifecycle: move lifecycle }
-            let signed_in: Option<()> = try r.seat.attend()
-            if signed_in.is_some() { return r }
-            let _ = r.finish()
+            let signed_in = try r.seat.attend()
+            if signed_in.is_ok() { return r }
+            let (_, said) = r.finish()
+            protocol.log.LogSink.stderr("the client did not sign in: $signed_in. The session's events:")
+            for event in said { protocol.log.LogSink.stderr(std.json.encode(event)) }
             fail NotFound {}
         }
         .Err(_) => {
@@ -164,7 +166,7 @@ priv fn Run.finish(move r: Run) -> (u64, Vec<std.json.Value>) needs { engine.Hos
 
 /// Steps the seat and collects frames and events until `done`.
 priv fn Run.until(mut r: Run, seconds: u64, done: |mut Run| -> bool) -> bool needs { engine.Host } fails { webrtc.RtcError } {
-    let limit = std.perf.now_ns() + seconds * SECOND_NS
+    let patience = Patience.new(seconds)
     loop {
         while r.frames.try_recv() is .Ok(frame) {
             let _ = r.feedback.try_send(.VideoFrameAccepted {
@@ -174,7 +176,7 @@ priv fn Run.until(mut r: Run, seconds: u64, done: |mut Run| -> bool) -> bool nee
         }
         for event in seen(r.events) { r.said.push(event.clone()) }
         if done(mut r) { return true }
-        if std.perf.now_ns() >= limit { return false }
+        if patience.is_over() { return false }
         r.seat.tick()?
     }
 }

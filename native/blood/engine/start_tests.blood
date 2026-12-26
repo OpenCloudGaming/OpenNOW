@@ -199,7 +199,7 @@ priv fn Silent.release(move s: Silent) needs { base.net.Online } {
 
 /// How long the client stayed after the cancellation, in milliseconds.
 priv fn Silent.attend(s: Silent) -> u64 needs { base.net.Online } {
-    let stream = match move try s.server.accept() { .Ok(found) => move found, .Err(_) => return 9_999 }
+    let stream = match move try engine.webrtc.arrival(s.server) { .Ok(found) => move found, .Err(_) => return 9_999 }
     let data = std.bytes.Bytes.new()
     let limit = base.net.Deadline.after(std.time.seconds(5))
     let _ = try stream.read(mut data, 4096, limit, { => false })

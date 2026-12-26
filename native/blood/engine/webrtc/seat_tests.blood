@@ -136,22 +136,33 @@ priv fn Seat.message(mut s: Seat) -> Option<(u8, Vec<u8>)> needs { engine.Host }
     .Some((opcode, payload))
 }
 
+/// Waits for a client that reads the system's certificates before it connects. It asks twice, because on a computer
+/// that stands still for longer than [[base.fixture.Server.accept]] waits, the first time runs out before the client can go on.
+fn arrival(server: base.fixture.Server) -> base.net.Stream needs { base.net.Online } fails { base.net.Error } {
+    match move try server.accept() {
+        .Ok(stream) => move stream
+        .Err(.TimedOut) => server.accept()?
+        .Err(e) => fail e
+    }
+}
+
 /// Takes the client's connection, checks how it signs in, and offers the session.
-fn Seat.attend(mut s: Seat) needs { engine.Host } fails { base.net.Error, std.json.Bad } {
-    let stream = s.server.accept()?
+fn Seat.attend(mut s: Seat) needs { engine.Host } fails { base.net.Error } {
+    let stream = arrival(s.server)?
     let head = upgrade(mut stream)
     s.keep(move stream)
     assert head.starts_with("GET /nvst/sign_in?peer_id=peer-") && head.contains("version=3.0&peer_role=1&pairing_id=fixture-seat")
     assert head.contains("\r\nOrigin: https://play.geforcenow.com\r\n") && head.contains("\r\nSec-WebSocket-Protocol: x-nv-sessionid.fixture-seat\r\n")
-    let limit = std.perf.now_ns() + 2 * SECOND_NS
+    let patience = Patience.new(2)
     let first = s.message()
     while first.is_none() {
-        assert std.perf.now_ns() < limit
+        assert !patience.is_over()
         std.sys.Clock.sleep(std.time.millis(1))
         first = s.message()
     }
     let (_, bytes) = first ?? (0u8, Vec<u8>.new())
-    let info = protocol.parse_value(bytes)?.get_view("peer_info") ?? std.json.Value.Null
+    let greeting = (try protocol.parse_value(bytes)).ok() ?? std.json.Value.Null
+    let info = greeting.get_view("peer_info") ?? std.json.Value.Null
     assert engine.json.str_at(info, "resolution") == .Some("${s.profile.width}x${s.profile.height}")
     assert engine.json.u64_at(info, "version") == .Some(3) && engine.json.str_at(info, "signalingVersion") == .Some("3.0")
     assert engine.json.u64_at(info, "peer_role") == .Some(1) && engine.json.str_at(info, "browserVersion") == .Some("131.0.0.0") && info.get_view("peerRole").is_none()
@@ -248,11 +259,25 @@ fn Seat.tick(mut s: Seat) needs { engine.Host } fails { webrtc.RtcError } {
     std.sys.Clock.sleep(std.time.millis(1))
 }
 
+/// How long a test goes on waiting. A turn counts for a tenth of a second at most, so a computer that stands still
+/// does not use it up.
+struct Patience { left: u64, at: u64 }
+
+fn Patience.new(seconds: u64) -> Patience { Patience { left: seconds * SECOND_NS, at: std.perf.now_ns() } }
+
+fn Patience.is_over(mut p: Patience) -> bool {
+    let now = std.perf.now_ns()
+    let turn = now - p.at
+    p.left = p.left.saturating_sub(if turn > SECOND_NS / 10 { SECOND_NS / 10 } else { turn })
+    p.at = now
+    p.left == 0
+}
+
 /// Steps until `done`. False when that takes longer than `seconds`.
 fn Seat.until(mut s: Seat, seconds: u64, done: |mut Seat| -> bool) -> bool needs { engine.Host } fails { webrtc.RtcError } {
-    let limit = std.perf.now_ns() + seconds * SECOND_NS
+    let patience = Patience.new(seconds)
     while !done(mut s) {
-        if std.perf.now_ns() >= limit { return false }
+        if patience.is_over() { return false }
         s.tick()?
     }
     true

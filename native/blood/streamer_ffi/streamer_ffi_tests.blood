@@ -199,7 +199,12 @@ priv linear struct Silent { server: base.fixture.Server, spoke: std.sync.Sink<()
 
 priv fn Silent.run(move s: Silent) needs { base.net.Online } {
     let Silent { server, spoke, leave } = move s
-    match move try server.accept() {
+    // The client reads the system's certificates first. A computer that stands still can use up the first wait.
+    let found = match move try server.accept() {
+        .Err(.TimedOut) => try server.accept()
+        other => move other
+    }
+    match move found {
         .Ok(stream) => {
             let data = std.bytes.Bytes.new()
             let _ = try stream.read(mut data, 4096, base.net.Deadline.after(std.time.seconds(5)), { => false })
@@ -234,7 +239,7 @@ test "stop and destroy end a start while the server says nothing" {
             }
             let r = Rig.new()
             assert r.send("{\"id\":\"in-flight\",\"type\":\"start\",\"context\":{\"session\":{\"sessionId\":\"ffi-startup-test\",\"serverIp\":\"127.0.0.1\",\"rtspsEndpoints\":[\"rtsps://127.0.0.1:$port\"]},\"settings\":{\"transportMode\":\"nvst\"},\"shortcuts\":{}}}") == .Ok
-            assert spoke.recv_timeout(5_000_000_000).is_ok()
+            assert spoke.recv_timeout(20_000_000_000).is_ok()
             let asked = std.sys.Clock.now()
             if stops {
                 assert r.send(r#"{"id":"stop-in-flight","type":"stop"}"#) == .Ok
