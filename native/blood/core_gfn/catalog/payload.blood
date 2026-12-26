@@ -15,7 +15,7 @@ pub fn catalog_payload(move response: base.http.Response, token: Option<str>) ->
 pub fn catalog_payload_with_budget(move response: base.http.Response, token: Option<str>, max_bytes: u64) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
     let status = response.status
     if !response.is_success() {
-        let body = (base.http.Response.bytes_within(move response, ERROR_BUDGET) catch { _ => .None }) ?? []
+        let body = (base.http.Response.bytes_within(move response, ERROR_BUDGET) catch { base.http.Error { .. } => .None }) ?? []
         fail payload_error(status, core_gfn.cloudmatch.status_text(status), body, token)
     }
     let read = base.http.Response.bytes_within(move response, max_bytes) catch { _ => fail core_gfn.gfn.ServiceError.new("network_error", "Catalog response could not be read") }

@@ -59,11 +59,6 @@ pub struct CloudMatchService {
     priv test_control_base: Option<std.url.Url>
 }
 
-/// A service that keeps no recovery records.
-pub fn CloudMatchService.new(move client: base.http.Client) -> CloudMatchService {
-    service_from(move client, .None, .None, .None, .None)
-}
-
 /// A service whose recovery records live beside `path`, starting from the ones already there.
 pub fn CloudMatchService.with_cleanup_path(move client: base.http.Client, path: str) -> CloudMatchService needs { std.sys.Fs } {
     let unresolved: Option<UnresolvedAllocation> = match read_record(sibling(path, UNRESOLVED_FILE)) {
@@ -257,8 +252,6 @@ priv fn store_active(
     drop_active(move old)
     info = stored
 }
-
-pub fn CloudMatchService.clear_active(s: CloudMatchService, session_id: str) needs { base.net.Online } { clear_active(s, session_id) }
 
 priv fn clear_active(s: CloudMatchService, session_id: str) needs { base.net.Online } {
     let old: Option<ActiveSession> = s.active.with { mut active =>

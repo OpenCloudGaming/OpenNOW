@@ -35,7 +35,7 @@ priv fn close_rig(move r: Rig) needs { base.net.Online } {
 }
 
 /// A service that keeps no records.
-priv fn plain_service(r: Rig) -> CloudMatchService { CloudMatchService.new(r.client.share()) }
+priv fn plain_service(r: Rig) -> CloudMatchService { service_from(r.client.share(), .None, .None, .None, .None) }
 
 /// A service that keeps its records beside `path`, as after a start of the program.
 priv fn kept_service(r: Rig, path: str) -> CloudMatchService needs { std.sys.Fs } { CloudMatchService.with_cleanup_path(r.client.share(), path) }

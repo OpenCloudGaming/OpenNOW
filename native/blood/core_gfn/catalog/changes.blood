@@ -83,7 +83,7 @@ priv fn send_mutation(s: GfnService, client: base.http.Client, request: base.htt
     match move (try s.requests.send(client, request, "Catalog update could not be confirmed")) {
         .Ok(response) => {
             let status = response.status
-            let body = base.http.Response.bytes_within(move response, core_gfn.gfn.catalog_actions.MUTATION_BUDGET) catch { _ => .None }
+            let body = base.http.Response.bytes_within(move response, core_gfn.gfn.catalog_actions.MUTATION_BUDGET) catch { base.http.Error { .. } => .None }
             let answer = match body {
                 .Some(bytes) => {
                     let read = bytes.view_of()

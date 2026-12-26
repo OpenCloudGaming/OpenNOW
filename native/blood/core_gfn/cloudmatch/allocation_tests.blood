@@ -257,18 +257,17 @@ test "fresh allocation uses validated response control host" {
         for (control, expected) in [
             (r#"{"ip":"control.partner.example","port":443}"#, "https://control.partner.example")
             (r#"{"ip":"forwarded.partner.example"}"#, "https://forwarded.partner.example")
-            (r#"{"ip":"localhost","port":443}"#, "")
-            (r#"{"ip":"control.partner.example","port":8443}"#, "")
-            (r#"{"ip":"https://user@control.partner.example"}"#, "")
-            ("null", "")
+            (r#"{"ip":"localhost","port":443}"#, rig.url.clone())
+            (r#"{"ip":"control.partner.example","port":8443}"#, rig.url.clone())
+            (r#"{"ip":"https://user@control.partner.example"}"#, rig.url.clone())
+            ("null", rig.url.clone())
         ] {
             let s = plain_service(rig)
             defer CloudMatchService.release(move s)
             let reply = reply_with("{\"sessionId\":\"fresh-seat\",\"status\":1,\"sessionControlInfo\":$control}")
             let (created, seen) = exchange(rig, [reply], { => value_or_null(try create_seat(s, GAME, rig.client, rig.url)) })
-            let origin = if expected.is_empty() { rig.url.clone() } else { expected }
-            assert created.index("session").index("streamingBaseUrl").is_str(origin)
-            assert s.fresh.with { mut fresh => match fresh { .Some(held) => held.server.text == "$origin/", .None => false } }
+            assert created.index("session").index("streamingBaseUrl").is_str(expected)
+            assert s.fresh.with { mut fresh => match fresh { .Some(held) => held.server.text == "$expected/", .None => false } }
             s.finish_create("fresh-seat", true)?
             assert seen.len() == 1
         }
@@ -385,7 +384,7 @@ test "accepted allocation is not deleted and unrelated terminal keeps active slo
             code_of(try s.finish_create("A", true))
         })
         assert settled == "ok" && seen.len() == 1 && fresh_id(s) == .None
-        s.clear_active("B")
+        clear_active(s, "B")
         assert at(s.active(), "/session/sessionId") == "\"A\""
         let server = std.url.parse("${rig.url}/")?
         let finished = session_info(json(r#"{"session":{"sessionId":"B","status":7}}"#), server, "", "", "device")?
@@ -393,7 +392,7 @@ test "accepted allocation is not deleted and unrelated terminal keeps active slo
         assert at(finished, "/termination/source") == "\"cloudmatch-session-status\""
         store_active(s, mut finished, server, "", "", rig.client)?
         assert at(s.active(), "/session/sessionId") == "\"A\""
-        s.clear_active("A")
+        clear_active(s, "A")
         assert is_idle(s)
     }
 }

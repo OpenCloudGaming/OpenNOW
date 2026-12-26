@@ -42,7 +42,7 @@ pub fn AuthApi.release(move api: AuthApi) needs { base.net.Online } {
 /// `ServiceError.response` for an answer still to be read.
 pub fn refused(context: str, move response: base.http.Response) -> ServiceError needs { base.net.Online } {
     let status = response.status
-    let body = (base.http.Response.bytes_within(move response, MAX_ERROR_BODY_BYTES) catch { _ => .None }) ?? []
+    let body = (base.http.Response.bytes_within(move response, MAX_ERROR_BODY_BYTES) catch { base.http.Error { .. } => .None }) ?? []
     ServiceError.response(context, status, body)
 }
 
