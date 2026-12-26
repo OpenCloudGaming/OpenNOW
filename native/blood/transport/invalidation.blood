@@ -88,6 +88,7 @@ pub fn FrameInvalidation.poll_backstop(mut v: FrameInvalidation, now: u64, coold
         let never = v.last_retry_at is .None && feedback.frame_invalidation.last_sent_at is .None
         if never || webrtc.since(now, std.num.max(retried, sent)) >= RFI_RETRY_INTERVAL_NS {
             feedback.frame_invalidation.queue(range)
+            feedback.urgent = true
             v.last_retry_at = .Some(now)
         }
     }
@@ -150,6 +151,7 @@ priv fn FrameInvalidation.invalidate(mut v: FrameInvalidation, previous: Option<
     }
     v.pending = .Some(range)
     feedback.frame_invalidation.queue(range)
+    feedback.urgent = true
     v.last_retry_at = .Some(now)
 }
 

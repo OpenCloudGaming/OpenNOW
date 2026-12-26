@@ -24,6 +24,7 @@ provides `webrtc.Native`, `transport.Native`, the rest of the bundle `Receiving`
 | `MediaConsumer` | `std.sync.Sink<EncodedMediaFrame>` | Blood has no plain type aliases |
 | `OPENNOW_NVST_VIDEO_UDP_FD` | left out | a legacy parent process used it to hand over its socket; ours runs inside the app |
 | a dropped reply sender tells the caller the worker is gone | `InputReply` is linear and is always answered | no reply can be forgotten |
+| the bundle thread looks for work every millisecond, later when the system rounds that up | a command, a microphone frame or a new request about lost video wakes it; otherwise it waits up to 10 ms for the next thing due | input leaves sooner with as few wakes as in Rust |
 | `eprintln!` in the assembler and FEC queue | collected in `notes`, written by the receiver | those types stay free of services |
 
 `peer/` is the namespace `transport.peer`, because `transport.webrtc` would hide the package `webrtc`:

@@ -161,6 +161,9 @@ pub struct NvstFeedbackState {
     frame_packet_timings: Vec<FramePacketTiming> = []
     stage_timings: FrameStageTimingsAccumulator = FrameStageTimingsAccumulator {}
     video_startup: VideoStartup = .Immediate
+    /// Something new for the server should not wait for the bundle thread's next look; see
+    /// [[SharedNvstFeedback.wake_sender_if_urgent]].
+    urgent: bool = false
 }
 
 pub fn NvstFeedbackState.pacing_feedback_mode(f: NvstFeedbackState) -> u32 { if f.frame_pacing_enabled { 1 } else { 0 } }
@@ -300,7 +303,10 @@ priv fn ReceptionTiming.observe(mut t: ReceptionTiming, ssrc: u32, highest_seque
     t.jitter += (delta - t.jitter) / 16.0
 }
 
-pub fn NvstFeedbackState.request_keyframe(mut f: NvstFeedbackState) { f.keyframe_needed = true }
+pub fn NvstFeedbackState.request_keyframe(mut f: NvstFeedbackState) {
+    if !f.keyframe_needed { f.urgent = true }
+    f.keyframe_needed = true
+}
 
 pub fn NvstFeedbackState.keyframe_request_pending(f: NvstFeedbackState) -> bool { f.keyframe_needed }
 
@@ -337,6 +343,7 @@ pub fn NvstFeedbackState.request_nack(mut f: NvstFeedbackState, first_missing: u
                 f.request_keyframe()
                 return
             }
+            f.urgent = true
         }
         if index == last_missing { return }
         index += 1
@@ -572,29 +579,53 @@ pub fn NvstFeedbackState.keyframe_request_routes(f: NvstFeedbackState, now: u64,
     KeyframeRequestRoutes { rtcp: rtcp_open && f.video_ssrc != 0, control: control_open }
 }
 
+priv linear struct SenderWaker { waker: Option<std.sys.Waker> }
+
+priv fn SenderWaker.release(move s: SenderWaker) {
+    let SenderWaker { waker } = move s
+    if move waker is .Some(w) { w.release() }
+}
+
 /// The feedback state and the presentation timing of one session, for each thread that needs them.
 pub linear struct SharedNvstFeedback {
     priv state: Shared<Mutex<NvstFeedbackState>>
+    /// Wakes the bundle thread, which does the sending.
+    priv sender: Shared<Mutex<SenderWaker>>
     pub presentation: PresentationTimingState
 }
 
 pub fn SharedNvstFeedback.new(frame_pacing_enabled: bool, move presentation: PresentationTimingState) -> SharedNvstFeedback {
-    SharedNvstFeedback { state: Shared.new_mutex(NvstFeedbackState { frame_pacing_enabled }), presentation: move presentation }
+    SharedNvstFeedback { state: Shared.new_mutex(NvstFeedbackState { frame_pacing_enabled }), sender: Shared.new_mutex(SenderWaker { waker: .None }), presentation: move presentation }
 }
 
 pub fn SharedNvstFeedback.share(s: SharedNvstFeedback) -> SharedNvstFeedback {
-    SharedNvstFeedback { state: s.state.share(), presentation: s.presentation.share() }
+    SharedNvstFeedback { state: s.state.share(), sender: s.sender.share(), presentation: s.presentation.share() }
 }
 
 pub fn SharedNvstFeedback.release(move s: SharedNvstFeedback) {
-    let SharedNvstFeedback { state, presentation } = move s
+    let SharedNvstFeedback { state, sender, presentation } = move s
     Shared.release_mutex(move state)
+    Shared.release_mutex_with(move sender) { move last => last.release() }
     (move presentation).release()
 }
 
 /// Runs `body` with the state locked. Do no slow work in it: the input path waits on the same lock.
 pub fn SharedNvstFeedback.with<R>(s: SharedNvstFeedback, body: |mut NvstFeedbackState| -> R) -> R {
     Shared.with_mutex(s.state, body)
+}
+
+/// Wakes the bundle thread when there is a new loss report, keyframe request or invalidation to send.
+fn SharedNvstFeedback.wake_sender_if_urgent(s: SharedNvstFeedback) {
+    if !s.with({ mut f => std.mem.replace(mut f.urgent, false) }) { return }
+    if Shared.with_mutex(s.sender, { mut sender => share_waker(sender.waker) }) is .Some(waker) {
+        waker.wake()
+        waker.release()
+    }
+}
+
+fn SharedNvstFeedback.wake_when_urgent(s: SharedNvstFeedback, move waker: Option<std.sys.Waker>) {
+    let older = Shared.with_mutex(s.sender, { mut sender => std.mem.replace(mut sender.waker, move waker) })
+    if move older is .Some(w) { w.release() }
 }
 
 pub fn SharedNvstFeedback.activate_presentation(s: SharedNvstFeedback, generation: u64, fps: u32, cloud_gsync: bool, windows_pts: bool) {

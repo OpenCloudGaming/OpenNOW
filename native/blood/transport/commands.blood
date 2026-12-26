@@ -70,13 +70,19 @@ priv fn Mailbox.drop_motion(mut m: Mailbox, move command: UdpReceiverCommand) ne
     }
 }
 
-pub linear struct CommandSender { mailbox: Shared<std.sync.Mutex<Mailbox>> }
+pub linear struct CommandSender {
+    mailbox: Shared<std.sync.Mutex<Mailbox>>
+    /// Ends the receive thread's wait, so that a command need not sit until its next look.
+    waker: Option<std.sys.Waker>
+}
 pub linear struct CommandReceiver { mailbox: Shared<std.sync.Mutex<Mailbox>> }
 
-pub fn command_queue() -> (CommandSender, CommandReceiver) {
+pub fn command_queue() -> (CommandSender, CommandReceiver) { waking_command_queue(.None) }
+
+fn waking_command_queue(move waker: Option<std.sys.Waker>) -> (CommandSender, CommandReceiver) {
     let mailbox = Shared.new_mutex(Mailbox { pending: Vec.new_linear<QueuedCommand>(), bytes: 0, stop: .None, closed: false, dropped_motion: 0, senders: 1 })
     let receiver = CommandReceiver { mailbox: mailbox.share() }
-    (CommandSender { mailbox: move mailbox }, move receiver)
+    (CommandSender { mailbox: move mailbox, waker: move waker }, move receiver)
 }
 
 priv fn release_mailbox(move m: Shared<std.sync.Mutex<Mailbox>>) {
@@ -91,13 +97,24 @@ priv fn release_mailbox(move m: Shared<std.sync.Mutex<Mailbox>>) {
 
 pub fn CommandSender.share(s: CommandSender) -> CommandSender {
     Shared.with_mutex(s.mailbox) { mut m => m.senders += 1 }
-    CommandSender { mailbox: s.mailbox.share() }
+    CommandSender { mailbox: s.mailbox.share(), waker: share_waker(s.waker) }
 }
 
+fn share_waker(waker: Option<std.sys.Waker>) -> Option<std.sys.Waker> {
+    match waker { .Some(w) => .Some(w.share()), .None => .None }
+}
+
+/// Makes the receive thread look at what it has to do now.
+fn CommandSender.wake(s: CommandSender) { if s.waker is .Some(w) { w.wake() } }
+
 pub fn CommandSender.release(move s: CommandSender) {
-    let CommandSender { mailbox } = move s
+    let CommandSender { mailbox, waker } = move s
     Shared.with_mutex(mailbox) { mut m => m.senders -= 1 }
     release_mailbox(move mailbox)
+    if move waker is .Some(w) {
+        w.wake()
+        w.release()
+    }
 }
 
 pub fn CommandSender.send(s: CommandSender, move command: UdpReceiverCommand) needs { protocol.log.LogSink } fails { TransportError } {
@@ -109,6 +126,7 @@ pub fn CommandSender.send(s: CommandSender, move command: UdpReceiverCommand) ne
         motion = bytes <= COMMAND_BYTES && input_is_motion(packet)
     }
     let accepted = Shared.with_mutex(s.mailbox) { mut m => m.admit(move command, bytes, motion) }
+    s.wake()
     if !accepted { fail .Closed }
 }
 

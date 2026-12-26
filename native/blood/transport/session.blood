@@ -44,6 +44,7 @@ pub fn NvstUdpReceiverControl.send_microphone_opus(c: NvstUdpReceiverControl, mo
     let now = std.perf.now_ns()
     let queued: Result<(), NvstUdpReceiverError> = Shared.with_mutex(c.microphone, { mut q => try q.push(move payload, rtp_timestamp, now) })
     queued?
+    c.commands.wake()
 }
 
 pub fn NvstUdpReceiverControl.microphone_dropped_frames(c: NvstUdpReceiverControl) -> u64 {
@@ -273,7 +274,9 @@ fn receiver_worker(move reader: UdpReader, move setup: NvstReceiverSetup, move c
     let Connection { rtc, hid, upstream_ready } = move connection
     let bundled = rtc.is_some()
     if bundled && upstream_ready.is_some() { feedback.with({ mut f => f.wait_for_play() }) }
-    let (commands, receiver) = command_queue()
+    let reader = move reader
+    let (commands, receiver) = waking_command_queue(reader.waker())
+    if bundled { feedback.wake_when_urgent(share_waker(commands.waker)) }
     let input_ready = Shared.new_atomic(false)
     let microphone = Shared.new_mutex(MicrophoneQueue.new(config.microphone_available && bundled))
     let worker = ReceiverWorker {

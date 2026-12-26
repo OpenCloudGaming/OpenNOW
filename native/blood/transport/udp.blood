@@ -206,6 +206,11 @@ fn UdpReader.new(move socket: UdpSocket) -> UdpReader needs { std.os.Libc, std.s
     UdpReader { socket: move socket, poller: move opened, ready: [], datagram: std.bytes.Bytes.with_capacity(MAX_DATAGRAM_BYTES + 1) }
 }
 
+/// Ends a wait in [[UdpReader.receive]] from another thread. `None` when the system refuses one.
+fn UdpReader.waker(mut r: UdpReader) -> Option<std.sys.Waker> {
+    match move try r.poller.waker(std.sys.Token { raw: 2 }) { .Ok(waker) => .Some(move waker), .Err(_) => .None }
+}
+
 fn UdpReader.release(move r: UdpReader) needs { std.os.Libc, std.sys.Poll } {
     let UdpReader { socket, poller, .. } = move r
     let _ = try std.sys.Poll.close(mut poller)

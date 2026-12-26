@@ -408,11 +408,22 @@ priv fn BundleLoop.play_audio(mut b: BundleLoop, w: ReceiverWorker) needs { prot
     }
 }
 
-/// Waits for a datagram until `next`, a millisecond at most, and takes it in. False when it was dealt
+/// How long the thread may wait when no datagram comes. Input and requests about lost video end the wait.
+/// While the session starts, input is held up or controllers are plugged in, there is something to look at
+/// every millisecond.
+priv fn BundleLoop.longest_wait(b: BundleLoop, w: ReceiverWorker, now: u64) -> u64 {
+    if !b.input.is_settled() || w.config.unified_socket { return CONTROL_RECEIVE_POLL_INTERVAL_NS }
+    let until = b.reports.next_due(now)
+    if b.last_ping + PING_INTERVAL_AFTER_CONNECTION_NS > now { until = std.num.min(until, b.last_ping + PING_INTERVAL_AFTER_CONNECTION_NS) }
+    if b.audio.jitter.next_due() is .Some(at) { until = std.num.min(until, at) }
+    std.num.max(webrtc.since(until, now), 1)
+}
+
+/// Waits for a datagram until `next` at most, and takes it in. False when it was dealt
 /// with here and the timers can wait.
 priv fn BundleLoop.wait_for_datagram(mut b: BundleLoop, mut w: ReceiverWorker, next: u64) -> bool needs { Receiving } fails { BundleEnd } {
     let now = std.perf.now_ns()
-    let wait = std.num.min(webrtc.since(next, now), CONTROL_RECEIVE_POLL_INTERVAL_NS)
+    let wait = std.num.min(webrtc.since(next, now), b.longest_wait(w, now))
     if wait == 0 {
         b.rtc.handle_timeout(now) catch { error => {
             protocol.log.LogSink.stderr("NVST WebRTC timer failed: $error")

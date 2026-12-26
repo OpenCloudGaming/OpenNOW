@@ -13,6 +13,9 @@ struct BundleReports {
     partial_open: bool = false
     rtcp_open: bool = false
     pacing_sent: u64 = 0
+    last_pacing: u64 = 0
+    /// Lost packets, or a keyframe, that the server may have to be asked for again.
+    awaiting_repair: bool = false
     receiver_reports: u64 = 0
     last_receiver_report: u64
     last_recovery: u64
@@ -50,7 +53,10 @@ fn BundleReports.send_control_reports(mut r: BundleReports, w: ReceiverWorker, c
         r.batch.append_ack(frame, frame.command(w.origin).encoded, now)
         if !r.batch.fits(FRAME_ACK_RECORD_LEN) && !r.flush(w, channels, mut rtc, now) { return }
     }
-    if w.feedback.presentation.send_due(now, { report => channels.send_partial_control(mut rtc, frame_pacing_report(report).encoded) }) { r.pacing_sent = r.pacing_sent.saturating_add(1) }
+    if w.feedback.presentation.send_due(now, { report => channels.send_partial_control(mut rtc, frame_pacing_report(report).encoded) }) {
+        r.pacing_sent = r.pacing_sent.saturating_add(1)
+        r.last_pacing = now
+    }
     if r.batch.last_qos_send is .Some(last) && webrtc.since(now, last) < QOS_REPORT_INTERVAL_NS { return }
     let previous = r.batch.last_qos_report
     let report = w.feedback.with({ mut f => f.qos_report_at(previous, webrtc.since(now, w.origin), now) })
@@ -121,7 +127,8 @@ fn send_pending_frame_invalidation(feedback: SharedNvstFeedback, now: u64, mut r
 fn BundleReports.request_keyframe(mut r: BundleReports, w: ReceiverWorker, gate: InputGate, mut rtc: webrtc.Rtc, now: u64) needs { protocol.log.LogSink } {
     let last_attempt = r.last_keyframe_attempt
     let rtcp = r.uses_rtcp(w)
-    let (routes, ssrc, needed) = w.feedback.with({ mut f => (f.keyframe_request_routes(now, last_attempt, rtcp, gate.state.control_is_open()), f.stream_ssrc(), f.keyframe_request_pending()) })
+    let (routes, ssrc, needed, missing) = w.feedback.with({ mut f => (f.keyframe_request_routes(now, last_attempt, rtcp, gate.state.control_is_open()), f.stream_ssrc(), f.keyframe_request_pending(), !f.pending_nacks.is_empty()) })
+    r.awaiting_repair = needed || missing
     if !gate.allowed || (!routes.rtcp && !routes.control) {
         if !needed { r.last_keyframe_log = .None }
         return
@@ -137,6 +144,18 @@ fn BundleReports.request_keyframe(mut r: BundleReports, w: ReceiverWorker, gate:
     if r.last_keyframe_log is .Some(last) && webrtc.since(now, last) < STATS_LOG_INTERVAL_NS { return }
     protocol.log.log_async("INFO", "nvst-keyframe", "attempt=${r.keyframe_attempts} pli_queued=$pli_queued idr_queued=$idr_queued stream_known=${ssrc.is_some()} awaiting_assembled_keyframe=true")
     r.last_keyframe_log = .Some(now)
+}
+
+/// When there may be something to send again, a millisecond from now at the earliest and
+/// `UDP_RECEIVE_POLL_INTERVAL_NS` at the latest.
+fn BundleReports.next_due(r: BundleReports, now: u64) -> u64 {
+    let due = now + UDP_RECEIVE_POLL_INTERVAL_NS
+    if r.awaiting_repair { due = std.num.min(due, r.last_recovery + RTCP_RECOVERY_INTERVAL_NS) }
+    if r.partial_open {
+        if r.batch.last_qos_send is .Some(last) { due = std.num.min(due, last + QOS_REPORT_INTERVAL_NS) }
+        if r.last_pacing + FRAME_PACING_INTERVAL_NS > now { due = std.num.min(due, r.last_pacing + FRAME_PACING_INTERVAL_NS) }
+    }
+    std.num.max(due, now + CONTROL_RECEIVE_POLL_INTERVAL_NS)
 }
 
 /// Whether the ten-second statistics are due.

@@ -170,6 +170,7 @@ priv fn video_loop(mut w: ReceiverWorker, mut receiver: NvstVideoReceiver, local
         } else {
             forward_frame_progress(w, mut receiver, now)
         }
+        w.feedback.wake_sender_if_urgent()
     }
 }
 

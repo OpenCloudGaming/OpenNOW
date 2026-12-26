@@ -32,6 +32,8 @@ linear struct BundleInput {
     rich_slots: u16 = 0
     generic: hid.GenericSession
     release_epoch: u64 = 0
+    /// Controllers whose reports this thread has to fetch are plugged in.
+    controllers: bool = false
     /// What the trace logged last, so that movement does not fill it.
     traced_types: Vec<u32> = []
     motion_packets: u64 = 0
@@ -179,8 +181,13 @@ fn BundleInput.pump_controllers(mut i: BundleInput, w: ReceiverWorker, mut rtc: 
         if !pump_generic_hid_pending(endpoint.runtime.generic, mut i.generic, mut i.release_epoch, { command, teardown => channels.send_hid(mut rtc, command, teardown) }) {
             fail w.input_lost("generic hid output could not be queued; stopping to prevent stuck input", .HidOutputBlocked)
         }
+        let (generic, _) = endpoint.runtime.generic.inventory_snapshot()
+        i.controllers = i.rich_slots != 0 || !generic.is_empty()
     }
 }
+
+/// Nothing here needs a look before something else wakes the thread.
+fn BundleInput.is_settled(i: BundleInput) -> bool { i.gate.ready_channels().is_some() && i.delivery.is_empty() && !i.controllers }
 
 fn NvstInputChannels.send_hid(c: NvstInputChannels, mut rtc: webrtc.Rtc, bytes: [u8], teardown: bool) -> bool {
     if teardown { c.send_control_teardown(mut rtc, bytes) } else { c.send_control(mut rtc, bytes) }

@@ -155,6 +155,12 @@ priv fn AudioJitterBuffer.drop_excess(mut b: AudioJitterBuffer, anchor: AudioAnc
     }
 }
 
+/// When [[AudioJitterBuffer.pop]] next has a packet to give, if one is waiting.
+fn AudioJitterBuffer.next_due(b: AudioJitterBuffer) -> Option<u64> {
+    let .Some(anchor) = b.anchor else { return .None }
+    if b.packets.is_empty() { .None } else { .Some(deadline(b, anchor, b.packets[0].timestamp)) }
+}
+
 pub fn AudioJitterBuffer.pop(mut b: AudioJitterBuffer, now: u64) -> Option<AudioPacket> {
     let .Some(anchor) = b.anchor else { return .None }
     if b.packets.is_empty() || now < deadline(b, anchor, b.packets[0].timestamp) { return .None }
