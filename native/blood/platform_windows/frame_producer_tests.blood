@@ -1,0 +1,257 @@
+namespace platform_windows
+
+fn encoded_frame(sequence: i64, key_frame: bool) -> EncodedVideoFrame {
+    EncodedVideoFrame {
+        codec: .H264, data: [0, 0, 0, 1, if key_frame { 0x65 } else { 0x41 }]
+        timestamp_100ns: sequence * 166_667, duration_100ns: 166_667, key_frame, reset_decoder: key_frame
+    }
+}
+
+fn test_submitter(encoded: BoundedQueue<EncodedVideoFrame>, events: BoundedQueue<BackendEvent>) -> D3d11FrameSubmitter {
+    D3d11FrameSubmitter { encoded: encoded.share(), events: events.share() }
+}
+
+test "a full decode queue keeps an incoming recovery keyframe" {
+    let encoded = BoundedQueue.new<EncodedVideoFrame>(2)
+    defer BoundedQueue.release(move encoded)
+    let events = BoundedQueue.new<BackendEvent>(8)
+    defer BoundedQueue.release(move events)
+    let submitter = test_submitter(encoded, events)
+    defer D3d11FrameSubmitter.release(move submitter)
+    assert submitter.submit_video(encoded_frame(0, false))? == .Queued
+    assert submitter.submit_video(encoded_frame(1, false))? == .Queued
+    assert !submitter.holds_keyframe()
+    assert submitter.submit_video(encoded_frame(2, true))? == .DroppedOldest
+    assert submitter.holds_keyframe()
+    assert encoded.len() == 1
+    assert events.try_pop() == .Some(.QueueOverflow { subsystem: .VideoDecode })
+    assert events.try_pop() is .None
+}
+
+test "a full decode queue reports loss at once and asks for no second keyframe" {
+    let encoded = BoundedQueue.new<EncodedVideoFrame>(2)
+    defer BoundedQueue.release(move encoded)
+    let events = BoundedQueue.new<BackendEvent>(8)
+    defer BoundedQueue.release(move events)
+    let submitter = test_submitter(encoded, events)
+    defer D3d11FrameSubmitter.release(move submitter)
+    for i in 0i64..2 { assert submitter.submit_video(encoded_frame(i, false))? == .Queued }
+    assert submitter.submit_video(encoded_frame(2, false))? == .DroppedOldest
+    assert encoded.len() == 0
+    assert events.try_pop() == .Some(.QueueOverflow { subsystem: .VideoDecode })
+    assert events.try_pop() is .None
+    encoded.close()
+    assert (try submitter.submit_video(encoded_frame(3, true))) == .Err(BackendError.WorkerDisconnected)
+}
+
+test "a decoder reset keeps the keyframe and its queued descendants in order" {
+    let encoded = BoundedQueue.new<EncodedVideoFrame>(2)
+    defer BoundedQueue.release(move encoded)
+    let pending: Option<EncodedVideoFrame> = .Some(encoded_frame(10, true))
+    let _ = encoded.push(encoded_frame(11, false))
+    let _ = encoded.push(encoded_frame(12, false))
+    for sequence in 10i64..13 {
+        let frame = next_encoded_frame(mut pending, encoded).get()?
+        assert frame.timestamp_100ns == sequence * 166_667
+        assert frame.key_frame == (sequence == 10)
+    }
+    assert next_encoded_frame(mut pending, encoded) is .None
+}
+
+test "decoder startup does not block and reports a failure once" {
+    let pending = Startup.Pending
+    assert take_startup(mut pending, false) == .Pending
+    assert take_startup(mut pending, true) == .Pending
+    assert take_startup(mut pending, true) == .Ready
+    let failed = Startup.Failed { message: "driver refused codec" }
+    assert take_startup(mut failed, false) == .Failed { message: "driver refused codec" }
+    assert take_startup(mut failed, false) == .Ready
+}
+
+test "a decoder subresource keeps its array slice" {
+    assert decoder_array_slice(0, 1, 8)? == 0
+    assert decoder_array_slice(5, 1, 8)? == 5
+    assert decoder_array_slice(7, 1, 8)? == 7
+    assert decoder_array_slice(6, 3, 4)? == 2
+    assert (try decoder_array_slice(12, 3, 4)) is .Err(_)
+}
+
+test "decoder surfaces convert to render targets Qt can sample" {
+    let desc = frame_slot_description(1920, 1080, win.DXGI_FORMAT_R8G8B8A8_UNORM)
+    assert desc.width == 1920 && desc.height == 1080 && desc.format == win.DXGI_FORMAT_R8G8B8A8_UNORM
+    assert desc.bind_flags & win.D3D11_BIND_SHADER_RESOURCE != 0
+    assert desc.bind_flags & win.D3D11_BIND_RENDER_TARGET != 0
+    for pixel_format in PIXEL_FORMATS {
+        assert pixel_format_from_dxgi(decoder_surface_format(pixel_format)) == .Some(pixel_format)
+    }
+    assert pixel_format_from_dxgi(win.DXGI_FORMAT_R8G8B8A8_UNORM) is .None
+}
+
+fn sdr_ten_bit() -> VideoFormat {
+    VideoFormat { pixel_format: .P010, width: 1920, height: 1080, ..sdr_stream(.H265) }
+}
+
+test "4:4:4 conversion ignores chroma siting" {
+    for pixel_format in [VideoPixelFormat.Ayuv, VideoPixelFormat.Y410] {
+        for full_range in [false, true] {
+            let format = VideoFormat { pixel_format, chroma_format: .Cs444, full_range, ..sdr_ten_bit() }
+            assert input_color_space(format)? == input_color_space(VideoFormat { chroma_siting: .TopLeft, ..format })?
+        }
+    }
+    assert (try input_color_space(VideoFormat { chroma_siting: .TopLeft, ..sdr_ten_bit() })) is .Err(_)
+}
+
+test "HDR keeps its transfer function, range and ten bits" {
+    let pq = hdr_stream()
+    let hlg = VideoFormat { transfer_function: .Hlg, chroma_siting: .TopLeft, ..pq }
+    for format in [pq, hlg] {
+        assert output_dxgi_format(format) == win.DXGI_FORMAT_R10G10B10A2_UNORM
+        assert output_color_space(format.transfer_function) == win.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    }
+    assert input_color_space(pq)? == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+    assert input_color_space(VideoFormat { chroma_siting: .TopLeft, ..pq })?
+        == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020
+    assert (try input_color_space(VideoFormat { full_range: true, ..pq })) is .Err(_)
+    assert (try input_color_space(VideoFormat { chroma_siting: .Left, ..hlg })) is .Err(_)
+    assert input_color_space(hlg)? == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
+    assert input_color_space(VideoFormat { full_range: true, ..hlg })?
+        == win.DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+    assert (try input_color_space(VideoFormat { pixel_format: .Nv12, ..pq })) is .Err(_)
+}
+
+test "SDR conversion keeps decoder precision and expands only limited range" {
+    let cases: [(VideoPixelFormat, u32); 4] = [
+        (.Nv12, win.DXGI_FORMAT_R8G8B8A8_UNORM), (.Ayuv, win.DXGI_FORMAT_R8G8B8A8_UNORM)
+        (.P010, win.DXGI_FORMAT_R10G10B10A2_UNORM), (.Y410, win.DXGI_FORMAT_R10G10B10A2_UNORM)
+    ]
+    for (pixel_format, output) in cases {
+        let limited = VideoFormat { pixel_format, chroma_format: chroma_format(pixel_format), ..sdr_ten_bit() }
+        assert output_dxgi_format(limited) == output
+        assert output_color_space(.Sdr) == win.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        assert input_color_space(limited)? == win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+        assert input_color_space(VideoFormat { full_range: true, ..limited })?
+            == win.DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+    }
+}
+
+test "vendor numbers print like the Rust log" {
+    assert hex4(0x10DE) == "10de"
+    assert hex4(0x2) == "0002"
+    assert hex4(0x12345) == "12345"
+}
+
+/// A device manager whose `OpenDeviceHandle` does not return until its gate opens, like a driver that
+/// hangs. `memory` is the COM object: method table, whether a call arrived, gate, then the methods.
+struct StuckDriver { memory: Vec<u8> }
+
+const STUCK_METHODS: u64 = 24
+
+fn StuckDriver.new() -> StuckDriver needs { Host, FakeMethods } {
+    let driver = StuckDriver { memory: Vec.filled(STUCK_METHODS + 8 * 8, 0) }
+    let address = driver.address()
+    store_word(address, address + STUCK_METHODS)
+    for slot in 1u64..3 { store_word(address + STUCK_METHODS + slot * 8, FakeMethods.count().raw()) }
+    store_word(address + STUCK_METHODS + 6 * 8, FakeMethods.open_device_handle().raw())
+    driver
+}
+
+fn StuckDriver.address(mut d: StuckDriver) -> u64 needs { Host } { win.Memory.copy_out(mut d.memory.view_of_mut(), 0, 0) }
+
+fn store_word(address: u64, value: u64) needs { win.Memory } {
+    let bytes: Vec<u8> = []
+    for i in 0u64..8 { bytes.push(((value >> (i * 8)) & 255).to_u8()) }
+    let _ = win.Memory.copy_in(address, bytes.view_of(), 8)
+}
+
+shareable extern service FakeMethods {
+    @c_symbol("on_windows_fake_count")
+    fn count() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("on_windows_fake_open_device_handle")
+    fn open_device_handle() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+}
+
+@target(os: "windows")
+@c_fn("on_windows_fake_count")
+priv fn fake_count(this: u64) -> u32 { 1 }
+
+@target(os: "windows")
+@c_fn("on_windows_fake_open_device_handle")
+priv fn fake_open_device_handle(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { win.Memory, std.sys.Clock.Live } {
+        store_word(this + 8, 1)
+        while win.load_u64(this + 16) == 0 { std.time.sleep(std.time.millis(1)) }
+    } }
+    win.E_POINTER
+}
+
+test "a decoder thread stuck in the driver holds up neither stopping nor the next start" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host, FakeMethods } {
+        let drivers: Vec<StuckDriver> = []
+        for _ in 0..4 { drivers.push(StuckDriver.new()) }
+        let slowest: u64 = 0
+        for i in 0u64..4 {
+            let address = drivers[i].address()
+            let started = std.sys.Clock.now()
+            let (link, thread, runtime) = start_stuck_worker(address)?
+            let start_time = std.sys.Clock.now() - started
+            let stuck = wait_until({ => win.load_u64(address + 8) == 1 })
+            let still_starting = (try link.poll_startup(thread.is_finished())) is .Ok(false)
+            let stopping = std.sys.Clock.now()
+            link.stop()
+            link.discard_decoded()
+            DecoderThread.release(move thread)
+            DecodeLink.release(move link)
+            MediaRuntime.stop(move runtime)
+            assert stuck && still_starting
+            slowest = std.num.max(slowest, std.num.max(start_time, std.sys.Clock.now() - stopping))
+        }
+        protocol.log.LogSink.stderr("stuck decoder threads: slowest start or stop took ${slowest / 1000} us")
+        assert slowest < 1_000_000_000
+        assert (try acquire_decoder_worker()) is .Err(_)
+        for driver in mut drivers { store_word(driver.address() + 16, 1) }
+        // Each thread gives its place back once the driver returns.
+        for _ in 0..4 { assert wait_until({ => (try acquire_decoder_worker()) is .Ok(_) }) }
+        for _ in 0..4 { win.State.release_worker() }
+        for driver in drivers { win.keep_alive(driver.memory) }
+    } }
+}
+
+/// Whether `ready` comes true within five seconds.
+fn wait_until(ready: () -> bool) -> bool needs { Host } {
+    for _ in 0..5000 {
+        if ready() { return true }
+        std.time.sleep(std.time.millis(1))
+    }
+    false
+}
+
+fn start_stuck_worker(manager: u64) -> (DecodeLink, DecoderThread, MediaRuntime) needs { Host } fails { BackendError } {
+    acquire_decoder_worker()?
+    errdefer win.State.release_worker()
+    let runtime = MediaRuntime.start()?
+    errdefer MediaRuntime.stop(move runtime)
+    let ready = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move ready)
+    let link = DecodeLink.new()
+    errdefer DecodeLink.release(move link)
+    let thread = DecodeWorker.start(stuck_worker(link, ready.sink(), manager)?)?
+    (move link, move thread, move runtime)
+}
+
+fn stuck_worker(link: DecodeLink, move frame_ready: std.sync.Sink<()>, manager: u64) -> DecodeWorker
+    needs { Host } fails { BackendError } {
+    errdefer std.sync.Sink.release(move frame_ready)
+    let runtime = MediaRuntime.start()?
+    DecodeWorker {
+        link: link.share(), runtime: move runtime, manager: adopt_manager(manager), adapter_luid: 0
+        format: sdr_stream(.H264), mode: .Hardware, frame_ready: move frame_ready
+    }
+}
+
+fn adopt_manager(address: u64) -> win.Com<win.IMFDXGIDeviceManager> {
+    match move try win.Com.adopt<win.IMFDXGIDeviceManager>(address) {
+        .Ok(manager) => move manager
+        .Err(_) => assert false
+    }
+}

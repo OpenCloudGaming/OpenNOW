@@ -51,7 +51,7 @@ elseif(TARGET SDL3::SDL3-static)
 else()
     set(OPENNOW_SDL3_RUNTIME_TARGET SDL3::SDL3)
 endif()
-find_program(CARGO_EXECUTABLE cargo REQUIRED)
+find_program(CARGO_EXECUTABLE cargo)
 set(OPENNOW_UPDATE_ED25519_PUBLIC_KEY "" CACHE STRING
     "Base64 Ed25519 public key pinned into release builds for update manifests")
 set(OPENNOW_RUST_TARGET "" CACHE STRING
@@ -113,6 +113,9 @@ set_source_files_properties(src/app/ApplicationStartup.cpp src/core/CoreClient.c
     PROPERTIES COMPILE_DEFINITIONS "OPENNOW_VERSION=\"${OPENNOW_BUILD_VERSION}\"")
 
 include(cmake/NativeRuntime.cmake)
+if(NOT CARGO_EXECUTABLE AND (NOT DEFINED BUILD_TESTING OR BUILD_TESTING OR NOT OPENNOW_BLOOD_BACKEND))
+    message(FATAL_ERROR "Cargo is required for the Rust backend and for the tests")
+endif()
 
 if(MSVC)
     target_compile_options(opennow-qt PRIVATE /W4 /permissive-)

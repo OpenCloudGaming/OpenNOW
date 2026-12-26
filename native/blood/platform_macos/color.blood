@@ -1,0 +1,44 @@
+/// YCbCr to RGB parameters for the Metal fragment shader.
+namespace platform_macos
+
+/// Uniform buffer layout: nine packed floats, matching `ConversionParameters` in the shader.
+@derive(Copy, Eq)
+@repr(C)
+pub struct ConversionParameters {
+    pub sample_scale: f32
+    pub luma_offset: f32
+    pub luma_scale: f32
+    pub chroma_offset: f32
+    pub chroma_scale: f32
+    pub red_cr: f32
+    pub green_cb: f32
+    pub green_cr: f32
+    pub blue_cb: f32
+}
+
+pub fn ConversionParameters.new(bit_depth: VideoBitDepth, full_range: bool, color_space: VideoColorSpace) -> ConversionParameters {
+    let ten = bit_depth == .Ten
+    let maximum: f32 = if ten { 1023.0 } else { 255.0 }
+    let black: f32 = if ten { 64.0 } else { 16.0 }
+    let luma_range: f32 = if ten { 876.0 } else { 219.0 }
+    let midpoint: f32 = if ten { 512.0 } else { 128.0 }
+    let chroma_range: f32 = if ten { 896.0 } else { 224.0 }
+    let sample_scale: f32 = if ten { 65535.0 / 65472.0 } else { 1.0 }
+    let (kr, kb): (f32, f32) = match color_space {
+        .Bt601 => (0.299, 0.114)
+        .Bt709 => (0.2126, 0.0722)
+        .Bt2020 => (0.2627, 0.0593)
+    }
+    let kg: f32 = 1.0 - kr - kb
+    ConversionParameters {
+        sample_scale
+        luma_offset: if full_range { 0.0 } else { black / maximum }
+        luma_scale: if full_range { 1.0 } else { maximum / luma_range }
+        chroma_offset: midpoint / maximum
+        chroma_scale: if full_range { 1.0 } else { maximum / chroma_range }
+        red_cr: 2.0 * (1.0 - kr)
+        green_cb: -2.0 * kb * (1.0 - kb) / kg
+        green_cr: -2.0 * kr * (1.0 - kr) / kg
+        blue_cb: 2.0 * (1.0 - kb)
+    }
+}

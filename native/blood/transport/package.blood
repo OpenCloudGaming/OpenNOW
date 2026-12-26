@@ -1,0 +1,28 @@
+/// Port of opennow-streamer-transport.
+Package {
+    name: "transport"
+    entry: "transport.parity.main"
+    deps: [
+        Dep { name: "base", allow_ffi: true }
+        Dep { name: "hid", allow_ffi: true }
+        Dep { name: "protocol", allow_ffi: true }
+        Dep { name: "webrtc", allow_ffi: true }
+    ]
+    test_caps: [.Net, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "socket"
+            "ioctl"
+            "if_indextoname"
+            "getpid"
+            "connect"
+            "getsockname"
+            "closesocket"
+            "GetBestInterfaceEx"
+            "GetIpInterfaceEntry"
+            "GetIfEntry2"
+            "timeBeginPeriod"
+        ]
+        windows: Link { libs: ["iphlpapi", "winmm", "ws2_32"] }
+    }
+}

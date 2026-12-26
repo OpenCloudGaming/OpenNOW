@@ -1,0 +1,110 @@
+namespace base.ws
+
+priv fn soon() -> base.net.Deadline needs { std.sys.Clock } { base.net.Deadline.after(std.time.seconds(10)) }
+priv fn never() -> bool { false }
+
+/// Accepts one WebSocket and returns every message as text until the client closes. The answer to
+/// "big" is a message over the client's limit.
+priv fn echo_once(s: base.fixture.Server, protocol: str) -> Vec<str> needs { base.net.Online } {
+    let seen: Vec<str> = []
+    match try serve(s, protocol, mut seen) { .Ok(_) => {}, .Err(e) => seen.push(e.detail()) }
+    seen
+}
+
+priv fn serve(s: base.fixture.Server, protocol: str, mut seen: Vec<str>) needs { base.net.Online } fails { Error } {
+    let stream = match try s.accept() { .Ok(x) => x, .Err(e) => fail .Net(e) }
+    match try upgrade_client(mut stream, protocol) {
+        .Ok(_) => {}
+        .Err(e) => { base.net.Stream.close(move stream); fail e }
+    }
+    let ws = Socket.over(move stream, false, Options {}, std.bytes.Bytes.new())
+    defer Socket.release(move ws)
+    while true {
+        match ws.read(soon(), never)? {
+            .Text(text) => {
+                seen.push(text.clone())
+                let _ = ws.send(if text == "big" { .Text(std.text.from_utf8_lossy(Vec.filled<u8>(2000, 'b'))) } else { .Text(text) })?
+            }
+            .Binary(data) => { seen.push("${data.len()} bytes"); let _ = ws.send(.Binary(data))? }
+            .Close(frame) => seen.push("$frame")
+            _ => {}
+        }
+    }
+}
+
+priv fn upgrade_client(mut stream: base.net.Stream, protocol: str) needs { base.net.Online } fails { Error } {
+    let head = std.bytes.Bytes.new()
+    let text = ""
+    while !text.contains("\r\n\r\n") {
+        match try stream.read(mut head, 4096, soon(), never) { .Ok(_) => {}, .Err(e) => fail .Net(e) }
+        text = std.text.from_utf8_lossy(head)
+    }
+    let key = ""
+    for line in text.split("\r\n") { if line.starts_with("Sec-WebSocket-Key: ") { key = line["Sec-WebSocket-Key: ".len()..].clone() } }
+    let answer = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept_key(key)}\r\n$protocol\r\n"
+    match try stream.write_all(answer, soon(), never) { .Ok(_) => {}, .Err(e) => fail .Net(e) }
+}
+
+priv fn chat(url: str, tls: base.tls.Config) needs { base.net.Online } fails { Error } {
+    let headers: Vec<base.http.Header> = [base.http.Header { name: "Sec-WebSocket-Protocol", value: "a, b" }]
+    let ws = Socket.connect(url, Options { headers, max_message: 1000 }, tls, soon(), never)?
+    defer Socket.release(move ws)
+    let _ = ws.send(.Text("héllo"))?
+    assert ws.read(soon(), never)? == Message.Text("héllo")
+    // Nothing is coming, and the socket still works afterwards.
+    match try ws.read(base.net.Deadline.after(std.time.millis(30)), never) { .Ok(_) => assert false, .Err(e) => assert e == Error.Net(.TimedOut) }
+    let data = Vec.filled<u8>(700, 7)
+    let _ = ws.send(.Binary(data.clone()))?
+    assert ws.read(soon(), never)? == Message.Binary(data)
+    let _ = ws.send(.Ping([1u8]))?
+    assert ws.read(soon(), never)? == Message.Pong([1u8])
+    ws.close(.Some(CloseFrame { code: 1000, reason: "bye" }))?
+    assert ws.read(soon(), never)? == Message.Close(.Some(CloseFrame { code: 1000, reason: "bye" }))
+    match try ws.read(soon(), never) { .Ok(_) => assert false, .Err(e) => assert e == Error.ConnectionClosed }
+    match try ws.read(soon(), never) { .Ok(_) => assert false, .Err(e) => assert e == Error.AlreadyClosed }
+}
+
+priv fn too_big(url: str, tls: base.tls.Config) needs { base.net.Online } fails { Error } {
+    let ws = Socket.connect(url, Options { max_message: 1000, max_queue: 100 }, tls, soon(), never)?
+    defer Socket.release(move ws)
+    match try ws.send(.Text(std.text.from_utf8_lossy(Vec.filled<u8>(100, 'x')))) { .Ok(_) => assert false, .Err(e) => assert e == Error.WriteBufferFull }
+    let _ = ws.send(.Text("big"))?
+    let _ = ws.read(soon(), never)?
+}
+
+test "messages, control frames and closing work over TLS" {
+    provide { base.net.Live, base.tls.Issuer, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let id = base.tls.self_signed("DNS:localhost")?
+        let s = base.fixture.Server.new_tls(id)?
+        defer base.fixture.Server.release(move s)
+        let tls = base.tls.Config.client(.Pem(id.cert))?
+        defer base.tls.Config.release(move tls)
+        scope {
+            let server = fork { echo_once(s, "sec-websocket-protocol: b\r\n") }
+            let result = try chat("wss://localhost:${s.port}/a?b", tls)
+            let seen = std.tasks.Task.join_ok(move server)
+            result?
+            assert seen == ["héllo", "700 bytes", "Option.Some { value: CloseFrame { code: 1000, reason: bye } }", "connection-closed"]
+        }
+    }
+}
+
+test "size limits stop a message in both directions" {
+    provide { base.net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let tls = base.tls.Config.client(.Webpki)?
+        defer base.tls.Config.release(move tls)
+        scope {
+            let server = fork { echo_once(s, "") }
+            let result = try too_big("ws://127.0.0.1:${s.port}/", tls)
+            let _ = std.tasks.Task.join_ok(move server)
+            assert result == .Err(.Capacity { size: 2000, limit: 1000 })
+        }
+    }
+}
+
+test "the accept key matches RFC 6455 and Host keeps the port as written" {
+    provide { base.crypto.Native } { assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" }
+    assert authority("wss://u:p@h.test:443/a@b?c") == "h.test:443" && authority("ws://[::1]:9?x") == "[::1]:9"
+}

@@ -1,0 +1,286 @@
+/// Runs the same script of media operations as `src/main.rs`, which drives the Rust modules, so that
+/// `compare.py` can hold the two sets of answers against each other.
+namespace platform.parity
+
+/// The words of one script line. A malformed number is a bug in the script and stops the program.
+priv struct Args {
+    words: Vec<str>
+    at: u64 = 1
+}
+
+priv fn word(mut a: Args) -> str {
+    a.at += 1
+    a.words[a.at - 1].clone()
+}
+
+priv fn int(mut a: Args) -> u64 {
+    let value: Option<u64> = try std.num.parse_u64(word(mut a))
+    assert value.is_some()
+    value ?? 0
+}
+
+priv fn flag(mut a: Args) -> bool { int(mut a) != 0 }
+
+priv fn hex(mut a: Args) -> Vec<u8> {
+    let text = word(mut a)
+    if text == "-" { [] } else { std.enc.hex_decode_vec(text) ?? [] }
+}
+
+priv fn text(mut a: Args) -> str { str.from_utf8(hex(mut a)) ?? "" }
+
+priv fn show_hex(bytes: [u8]) -> str { if bytes.len == 0 { "-" } else { std.enc.hex_str(bytes) } }
+
+priv fn video(mut a: Args) -> platform.MediaVideoCodec { match int(mut a) { 0 => .H264, 1 => .H265, _ => .Av1 } }
+
+priv fn stream(mut a: Args) -> platform.MediaStreamConfig {
+    let config = platform.MediaStreamConfig.new()
+    config.codec = video(mut a)
+    config.width = int(mut a).to_u32()
+    config.height = int(mut a).to_u32()
+    config
+}
+
+priv fn blank() -> platform.EncodedFrame {
+    platform.EncodedFrame {
+        mid: "video", codec: .H264, data: [], frame_index: .None, timestamp: 0, clock_rate_hz: 90_000, keyframe: true, contiguous: true, ssrc: .None
+    }
+}
+
+priv struct Arrival {
+    ms: u64
+    frame: platform.EncodedFrame
+}
+
+priv fn arrival(mut a: Args) -> Arrival {
+    let ms = int(mut a)
+    let frame = blank()
+    frame.codec = match int(mut a) {
+        0 => .H264
+        1 => .H265
+        2 => .Av1
+        3 => .Unsupported("vp9")
+        channels => .Opus { channels: (channels - 4).to_u8() }
+    }
+    if frame.is_audio() { frame.mid = "audio" }
+    frame.timestamp = int(mut a)
+    frame.clock_rate_hz = int(mut a).to_u32()
+    frame.keyframe = flag(mut a)
+    frame.contiguous = flag(mut a)
+    frame.data = hex(mut a)
+    Arrival { ms, frame: move frame }
+}
+
+priv fn ending(completion: protocol.RecordingCompletion) -> str {
+    match completion {
+        .Complete => "complete"
+        .Cut { reason } => match reason { .Discontinuity => "discontinuity", .QueueOverflow => "queue-overflow", .Interrupted => "interrupted" }
+    }
+}
+
+priv fn saved(directory: str, output: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(output) ?? []
+    assert (try std.sys.Fs.remove(output)).is_ok()
+    assert (std.sys.Fs.list(directory) ?? []).is_empty()
+    show_hex(bytes)
+}
+
+priv fn record(directory: str, frames: Vec<Arrival>, mut a: Args) -> str needs { platform.RecordingFiles, std.sys.Fs } {
+    let config = stream(mut a)
+    let completion: protocol.RecordingCompletion = match int(mut a) {
+        0 => .Complete
+        1 => .Cut { reason: .Discontinuity }
+        _ => .Cut { reason: .Interrupted }
+    }
+    let tap = platform.RecordingTap.new()
+    defer platform.RecordingTap.release(move tap)
+    let receiver = tap.subscribe() ?? return "busy"
+    for sent in frames { tap.publish(sent.frame) }
+    tap.close(completion)
+    let output = "$directory/parity.mkv"
+    match try platform.record_matroska(output, config, move receiver) {
+        .Ok(done) => "ok ${done.media.video_packets} ${done.media.audio_packets} ${ending(done.completion)} ${saved(directory, output)}"
+        .Err(e) => {
+            let why = match e.completion { .Some(completion) => ending(completion), .None => "none" }
+            "error $why ${e.message}"
+        }
+    }
+}
+
+priv fn clip(directory: str, frames: Vec<Arrival>, mut a: Args) -> str needs { platform.RecordingFiles, std.sys.Fs, std.sys.Clock } {
+    let config = stream(mut a)
+    let limits = protocol.ReplayBufferConfig { enabled: true, duration_secs: int(mut a), memory_bytes: int(mut a) }
+    let reserved = int(mut a)
+    let buffer = platform.ReplayBuffer.new(limits, std.time.Instant { ns: 0 })
+    for sent in frames { buffer.push(sent.frame, reserved, std.time.Instant { ns: sent.ms * 1_000_000 }) }
+    let kept = "${buffer.bytes}"
+    for at in 0..buffer.frames.len() {
+        if buffer.frames.get(at) is .Some(held) { kept.push(" ${held.time_ns}:${held.frame.timestamp}") }
+    }
+    let tap = platform.ReplayTap.new(Shared.new_atomic<u64>(0))
+    defer platform.ReplayTap.release(move tap)
+    tap.buffer.with_mutex { mut held => held = move buffer }
+    let snapshot = tap.snapshot() ?? return "not-ready $kept"
+    let cancelled = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move cancelled)
+    let output = "$directory/parity.mkv"
+    match try platform.record_replay_matroska(output, config, move snapshot, cancelled) {
+        .Ok(done) => "ok ${done.video_packets} ${done.audio_packets} ${saved(directory, output)} $kept"
+        .Err(e) => "error ${e.message} $kept"
+    }
+}
+
+priv fn floats(bytes: Vec<u8>) -> Vec<f32> {
+    let samples: Vec<f32> = []
+    for at in 0..bytes.len() / 4 {
+        let bits: u32 = 0
+        for byte in 0..4u64 { bits |= bytes[at * 4 + byte].to_u32() << (byte * 8).to_u32() }
+        samples.push(std.f32.from_bits(bits))
+    }
+    samples
+}
+
+priv fn bindings(json: str) -> str {
+    let bindings = platform.StreamShortcutBindings.from_json(std.json.Value.parse(json) ?? std.json.Value.Null)
+    let out = ""
+    for virtual_key in 0..256u64 {
+        for modifiers in 0..16u64 {
+            if bindings.action(virtual_key.to_u16(), modifiers.to_u16()) is .Some(action) {
+                out.push("$virtual_key:$modifiers:${action.protocol_name()} ")
+            }
+        }
+    }
+    out
+}
+
+priv struct World {
+    frames: Vec<Arrival> = []
+    sets: platform.H264ParameterSets = platform.H264ParameterSets {}
+    playout: platform.AudioPlayoutBuffer
+}
+
+priv fn run_queue(q: platform.VideoQueue, operation: str, mut a: Args) -> str {
+    match operation {
+        "queue-push" => {
+            let frame = blank()
+            frame.timestamp = int(mut a)
+            frame.keyframe = flag(mut a)
+            frame.contiguous = flag(mut a)
+            match q.push(move frame) { .Some(pushed) => "${pushed.dropped} ${pushed.request_keyframe}", .None => "closed" }
+        }
+        "queue-pop" => {
+            if q.state.with_mutex({ state => state.frames.is_empty() }) { return "empty" }
+            match q.pop_packet() { .Some(packet) => "${packet.frame.timestamp} ${packet.generation} ${packet.reset_decoder}", .None => "closed" }
+        }
+        "queue-submit" => {
+            let generation = int(mut a)
+            "${q.submit_if_current(generation, 0u64, { move _ => true }).is_some()}"
+        }
+        "queue-clear" => {
+            q.clear()
+            "ok"
+        }
+        "queue-hold" => {
+            q.hold_keyframe_request()
+            "ok"
+        }
+        _ => {
+            assert operation == "queue-close"
+            q.close()
+            "ok"
+        }
+    }
+}
+
+priv fn run(mut w: World, directory: str, operation: str, mut a: Args) -> str needs { platform.RecordingFiles, std.sys.Fs, std.sys.Clock } {
+    match operation {
+        "frame" => {
+            w.frames.push(arrival(mut a))
+            "ok"
+        }
+        "record" => {
+            let frames = std.mem.replace(mut w.frames, [])
+            record(directory, frames, mut a)
+        }
+        "clip" => {
+            let frames = std.mem.replace(mut w.frames, [])
+            clip(directory, frames, mut a)
+        }
+        "avc" => {
+            let repacked = platform.repack_h264(hex(mut a))
+            "${show_hex(repacked.config)} ${show_hex(repacked.packet)}"
+        }
+        "hevc" => match try platform.repack_h265(hex(mut a)) {
+            .Ok(repacked) => "${show_hex(repacked.config)} ${show_hex(repacked.packet)}"
+            .Err(e) => "error ${e.message}"
+        }
+        "av1" => match try platform.av1_codec_private(hex(mut a)) { .Ok(config) => show_hex(config), .Err(e) => "error ${e.message}" }
+        "picture" => {
+            let codec = video(mut a)
+            "${platform.has_video_picture(hex(mut a), codec)}"
+        }
+        "sets-new" => {
+            w.sets = platform.H264ParameterSets {}
+            "ok"
+        }
+        "sets-retain" => {
+            let kept = match try w.sets.retain(hex(mut a)) { .Ok(_) => "ok", .Err(e) => e.message }
+            "$kept ${show_hex(w.sets.replay())}"
+        }
+        "playout-new" => {
+            w.playout = platform.AudioPlayoutBuffer.new(int(mut a))
+            "ok"
+        }
+        "playout-push" => "${w.playout.push(floats(hex(mut a)))}"
+        "playout-fill" => {
+            let samples: Vec<f32> = []
+            for _ in 0..int(mut a) { samples.push(9.0) }
+            w.playout.fill(mut samples)
+            let bytes: Vec<u8> = []
+            for sample in samples { bytes.push_u32_le(std.f32.to_bits(sample)) }
+            show_hex(bytes)
+        }
+        "playout-clear" => {
+            w.playout.clear()
+            "ok"
+        }
+        "chord" => match platform.ShortcutChord.parse(text(mut a)) { .Some(c) => "${c.virtual_key} ${c.modifiers}", .None => "none" }
+        _ => {
+            assert operation == "bindings"
+            bindings(text(mut a))
+        }
+    }
+}
+
+priv fn answer_script() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, platform.RecordingFiles } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    let lines = input.to_str() ?? ""
+    let directory = "${std.sys.temp_dir()}/opennow-platform-parity-blood-${std.sys.Clock.now()}"
+    assert (try std.sys.Fs.create_dir(directory)).is_ok()
+    let out = std.bytes.Bytes.new()
+    let world = World { playout: platform.AudioPlayoutBuffer.new(2) }
+    let queue = platform.VideoQueue.new(1)
+    for line in lines.lines() {
+        let args = Args { words: line.split(" ") }
+        let operation = args.words[0].clone()
+        if operation == "queue-new" {
+            queue.release()
+            queue = platform.VideoQueue.new(int(mut args))
+            out.push_str("ok")
+        } else if operation.starts_with("queue-") {
+            out.push_str(run_queue(queue, operation, mut args))
+        } else {
+            out.push_str(run(mut world, directory, operation, mut args))
+        }
+        out.push_byte('\n')
+    }
+    queue.release()
+    let _ = try std.sys.Fs.remove(directory)
+    if (try std.sys.Stdio.write_out(out)).is_ok() { 0 } else { 2 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe } {
+        if std.os.args().contains("window") { return provide { platform.Host, platform.StreamWindowCalls } { check_window() } }
+        provide { std.os.Libc, platform.Rename, platform.DiskFiles } { answer_script() }
+    }
+}

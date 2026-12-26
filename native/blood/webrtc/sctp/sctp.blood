@@ -1,0 +1,470 @@
+/// Data channels over one SCTP association, mirroring `str0m::sctp::RtcSctp`. SNAP is left out.
+namespace webrtc.sctp
+
+/// Bytes that can wait to be sent across all streams.
+priv const MAX_BUFFERED_ACROSS_STREAMS: u64 = 128 * 1024
+
+/// The largest message we accept, for the SDP.
+pub const LOCAL_MAX_MESSAGE_SIZE: u32 = 256 * 1024
+
+/// The largest message we send when the peer's SDP does not say.
+pub const DEFAULT_REMOTE_MAX_MESSAGE_SIZE: u32 = 64 * 1024
+
+priv const MAX_DTLS_OVERHEAD: u64 = 48
+priv const SCTP_OVERHEAD: u64 = 40
+priv const STREAM_OPEN_TIMEOUT: u64 = 10 * webrtc.NS_PER_SEC
+priv const STREAM_OPEN_RETRY_INTERVAL: u64 = 500 * webrtc.NS_PER_MS
+
+@derive(Copy, Eq)
+priv enum RtcSctpState { Uninited, AwaitRemoteAssociation, AwaitAssociationEstablished, Established }
+
+@derive(Copy, Eq)
+priv enum StreamEntryState {
+    /// Declared here, not open yet.
+    AwaitOpen
+    /// Seen from the peer: either a DCEP open or a local [[RtcSctp.open_stream]] follows.
+    AwaitConfig
+    AwaitDcepAck
+    Open
+    Closed
+}
+
+@derive(Copy, Eq)
+priv enum Threshold { Unconfigured, Desired(u64), Configured(u64) }
+
+priv struct StreamEntry {
+    id: u16
+    state: StreamEntryState
+    config: Option<webrtc.channel.ChannelConfig> = .None
+    do_close: bool = false
+    /// When to stop trying to open a stream whose id is still being reset.
+    open_deadline: Option<u64> = .None
+    threshold: Threshold = .Unconfigured
+}
+
+pub enum SctpEvent {
+    /// Datagrams to encrypt and send. Give back what does not fit with [[RtcSctp.push_back_transmit]].
+    Transmit(std.VecDeque<Vec<u8>>)
+    Open { id: u16, label: str }
+    /// `reset_pending` says that a [[SctpEvent.StreamResetComplete]] for the id will follow.
+    Close { id: u16, reset_pending: bool }
+    StreamResetComplete(u16)
+    Data { id: u16, binary: bool, data: Vec<u8> }
+    BufferedAmountLow(u16)
+    AssociationLost
+    /// The peer started again. No reset can finish any more, and a [[SctpEvent.Close]] follows for every
+    /// stream that was open.
+    Restarted
+}
+
+pub struct RtcSctp {
+    priv state: RtcSctpState
+    priv client: bool
+    priv last_now: u64
+    priv remote_max_message_size: u32
+    priv max_payload_size: u32
+    priv secrets: Option<webrtc.sctp.proto.Secrets>
+    /// None or one: Blood cannot change a value inside an `Option`.
+    priv assoc: Vec<webrtc.sctp.proto.Association>
+
+    /// Set when `assoc` starts to shut down. It gets no more datagrams then, as in Rust.
+    priv forgotten: bool
+
+    priv entries: Vec<StreamEntry>
+    /// Streams that still owe a `ResetComplete`.
+    priv reset_pending: webrtc.sctp.proto.StreamCounts
+    /// Finished resets, reported after every `Close`.
+    priv reset_complete: std.VecDeque<u16>
+    /// Streams of an association that a restart replaced, whose `Close` is due.
+    priv replaced: std.VecDeque<u16>
+    priv pushed_back: Option<std.VecDeque<Vec<u8>>>
+}
+
+/// Draws the association's secrets now, so nothing later needs [[webrtc.Native]].
+pub fn RtcSctp.new(mtu: u64) -> RtcSctp needs { webrtc.Native } {
+    RtcSctp.with_secrets(mtu, webrtc.sctp.proto.Secrets.random())
+}
+
+/// As [[RtcSctp.new]] with given secrets, for tests and replays.
+pub fn RtcSctp.with_secrets(mtu: u64, move secrets: webrtc.sctp.proto.Secrets) -> RtcSctp {
+    RtcSctp {
+        state: .Uninited, client: false, last_now: 0, remote_max_message_size: DEFAULT_REMOTE_MAX_MESSAGE_SIZE
+        max_payload_size: webrtc.since(mtu, MAX_DTLS_OVERHEAD + SCTP_OVERHEAD).to_u32()
+        secrets: .Some(move secrets), assoc: [], forgotten: false
+        entries: [], reset_pending: webrtc.sctp.proto.StreamCounts.new(), reset_complete: std.VecDeque.new(), replaced: std.VecDeque.new(), pushed_back: .None
+    }
+}
+
+pub fn RtcSctp.is_inited(s: RtcSctp) -> bool { s.state != .Uninited }
+
+pub fn RtcSctp.is_closing(s: RtcSctp) -> bool { !s.assoc.is_empty() && s.assoc[0].is_closing() }
+
+/// Also true before there is an association, and for a server until its handshake ends.
+pub fn RtcSctp.is_closed(s: RtcSctp) -> bool { s.assoc.is_empty() || s.assoc[0].is_closed() }
+
+pub fn RtcSctp.is_client(s: RtcSctp) -> bool { s.client }
+
+/// Starts SCTP. A client sends its INIT with the next poll; a server waits for one.
+pub fn RtcSctp.init(mut s: RtcSctp, client: bool, now: u64, remote_max_message_size: Option<u32>) fails { SctpError } {
+    if s.state != .Uninited { fail .Proto("SCTP already initialized") }
+    s.client = client
+    s.last_now = now
+    s.remote_max_message_size = remote_max_message_size ?? s.remote_max_message_size
+    if client {
+        create_association(mut s, true, s.remote_max_message_size, now)
+        s.state = .AwaitAssociationEstablished
+    } else {
+        s.state = .AwaitRemoteAssociation
+    }
+}
+
+priv fn create_association(mut s: RtcSctp, client: bool, max_send_message_size: u32, now: u64) {
+    match move std.mem.replace(mut s.secrets, .None) {
+        .Some(secrets) => {
+            s.assoc.push(webrtc.sctp.proto.Association.new(client, s.max_payload_size, max_send_message_size, LOCAL_MAX_MESSAGE_SIZE, move secrets, now))
+        }
+        .None => {}
+    }
+}
+
+/// Declares a channel on a stream id. It opens on a later poll.
+pub fn RtcSctp.open_stream(mut s: RtcSctp, id: u16, move config: webrtc.channel.ChannelConfig) {
+    let i = entry_for(mut s, id, .AwaitOpen)
+    if s.entries[i].config.is_some() {
+        s.entries[i].do_close = true
+        return
+    }
+    let in_band = config.negotiated.is_none()
+    s.entries[i].config = .Some(move config)
+    if s.entries[i].state != .AwaitConfig { return }
+    if in_band {
+        s.entries[i].do_close = true
+    } else if configure_reliability(mut s, i) {
+        s.entries[i].state = .Open
+    }
+}
+
+priv fn find_entry(s: RtcSctp, id: u16) -> Option<u64> { s.entries.find_index { e => e.id == id } }
+
+priv fn entry_for(mut s: RtcSctp, id: u16, state: StreamEntryState) -> u64 {
+    if find_entry(s, id) is .Some(i) { return i }
+    s.entries.push(StreamEntry { id, state })
+    s.entries.len() - 1
+}
+
+/// Applies the entry's config to its stream. The entry is to close when that fails.
+priv fn configure_reliability(mut s: RtcSctp, i: u64) -> bool {
+    let .Some(config) = s.entries[i].config else { return false }
+    let open = DcepOpen.from_config(config)
+    let done = !s.assoc.is_empty() && (try s.assoc[0].set_reliability(s.entries[i].id, open.unordered, open.channel_type, open.reliability_parameter)).is_ok()
+    if !done { s.entries[i].do_close = true }
+    done
+}
+
+pub fn RtcSctp.close_stream(mut s: RtcSctp, id: u16) {
+    let .Some(i) = find_entry(s, id) else { return }
+    s.entries[i].do_close = true
+    let _ = propagate_close(mut s, id)
+}
+
+/// Resets the stream so its id can be used again. Returns whether a reset is outstanding.
+priv fn propagate_close(mut s: RtcSctp, id: u16) -> bool {
+    if !s.assoc.is_empty() && (try s.assoc[0].close_stream(id)).is_ok() { mark_reset_pending(mut s, id) }
+    s.reset_pending.contains(id)
+}
+
+priv fn mark_reset_pending(mut s: RtcSctp, id: u16) { if !s.reset_pending.contains(id) { s.reset_pending.add(id) } }
+
+/// Starts the SCTP shutdown. Fails while the handshake is still going on, as in Rust.
+pub fn RtcSctp.close(mut s: RtcSctp) fails { SctpError } {
+    if s.is_closed() || s.is_closing() { return }
+    s.assoc[0].shutdown() catch { e => fail .Proto("$e") }
+}
+
+pub fn RtcSctp.is_open(s: RtcSctp, id: u16) -> bool {
+    if s.state != .Established { return false }
+    match find_entry(s, id) { .Some(i) => s.entries[i].state == .Open, .None => false }
+}
+
+/// How many more bytes can be buffered. One message may be larger than the limit, and then Rust
+/// underflows; this is zero.
+pub fn RtcSctp.available(s: RtcSctp) -> u64 {
+    if s.assoc.is_empty() { return 0 }
+    let total: u64 = 0
+    for e in s.entries { total += s.buffered_amount(e.id) }
+    webrtc.since(MAX_BUFFERED_ACROSS_STREAMS, total)
+}
+
+/// Queues one message. Returns its length.
+pub fn RtcSctp.write(mut s: RtcSctp, id: u16, binary: bool, buf: [u8]) -> u64 fails { SctpError } {
+    if s.state != .Established || s.is_closing() || s.is_closed() { fail .WriteBeforeEstablished }
+    if !s.is_open(id) { fail .WriteBeforeEstablished }
+    let ppi: webrtc.sctp.proto.PayloadProtocolIdentifier = if binary {
+        if buf.is_empty() { .BinaryEmpty } else { .Binary }
+    } else {
+        if buf.is_empty() { .StringEmpty } else { .String }
+    }
+    s.assoc[0].write_stream(id, buf, ppi) catch { e => fail .Proto("$e") }
+}
+
+/// Bytes of the stream that the peer has not acknowledged.
+pub fn RtcSctp.buffered_amount(s: RtcSctp, id: u16) -> u64 {
+    if s.assoc.is_empty() { return 0 }
+    match s.assoc[0].streams.find(id) { .Some(i) => s.assoc[0].streams.items[i].buffered_amount, .None => 0 }
+}
+
+/// Asks for a [[SctpEvent.BufferedAmountLow]] when the buffered amount falls to `threshold`.
+pub fn RtcSctp.set_buffered_amount_low_threshold(mut s: RtcSctp, id: u16, threshold: u64) {
+    let .Some(i) = find_entry(s, id) else { return }
+    if s.entries[i].threshold != .Configured(threshold) { s.entries[i].threshold = .Desired(threshold) }
+}
+
+/// Fixes the values of the next INIT ACK to an unexpected INIT. [[RtcSctp.handle_input]] draws them otherwise.
+pub fn RtcSctp.set_next_secrets(mut s: RtcSctp, move secrets: webrtc.sctp.proto.Secrets) {
+    if !s.assoc.is_empty() { s.assoc[0].fresh = .Some(move secrets) }
+}
+
+/// Takes one decrypted datagram.
+pub fn RtcSctp.handle_input(mut s: RtcSctp, now: u64, data: [u8]) needs { webrtc.Native } {
+    let .Some(d) = (try webrtc.sctp.proto.PartialDecode.parse(data)).ok() else { return }
+    let tag = d.common_header.verification_tag
+    let is_init = d.first_chunk_type == webrtc.sctp.proto.CT_INIT
+    if s.assoc.is_empty() {
+        if !is_init { return }
+        create_association(mut s, false, DEFAULT_REMOTE_MAX_MESSAGE_SIZE, now)
+        s.state = .AwaitAssociationEstablished
+    } else if s.forgotten {
+        return
+    } else if tag > 0 {
+        if tag != s.assoc[0].my_verification_tag && !s.assoc[0].has_offered(tag) { return }
+    } else {
+        if !is_init { return }
+        if s.assoc[0].fresh.is_none() { s.assoc[0].fresh = .Some(webrtc.sctp.proto.Secrets.random()) }
+    }
+    s.assoc[0].handle_packet(d.common_header, data, now)
+}
+
+pub fn RtcSctp.handle_timeout(mut s: RtcSctp, now: u64) {
+    if s.state == .Uninited { return }
+    s.last_now = now
+    remove_closed(mut s)
+    if s.assoc.is_empty() { return }
+    s.assoc[0].handle_timeout(now)
+    if s.assoc[0].drained {
+        // Rust's endpoint forgets the association here, so the peer's SHUTDOWN-ACK is not seen.
+        s.assoc[0].drained = false
+        s.forgotten = true
+    }
+}
+
+priv fn remove_closed(mut s: RtcSctp) { s.entries.retain { e => e.state != .Closed } }
+
+/// The next thing to do, or none until the next input, write or timeout.
+pub fn RtcSctp.poll(mut s: RtcSctp) -> Option<SctpEvent> {
+    if s.state == .Uninited { return .None }
+    loop {
+        remove_closed(mut s)
+        if s.pushed_back.is_some() {
+            match move std.mem.replace(mut s.pushed_back, .None) {
+                .Some(packets) => { return .Some(.Transmit(move packets)) }
+                .None => {}
+            }
+        }
+        if !s.assoc.is_empty() {
+            match move s.assoc[0].poll_transmit(s.last_now) {
+                .Some(packets) => { return .Some(.Transmit(move packets)) }
+                .None => {}
+            }
+        }
+        if s.state != .AwaitAssociationEstablished && s.state != .Established { return .None }
+        if s.assoc.is_empty() { return .None }
+        match move poll_association(mut s) {
+            .Again => { continue }
+            .Event(e) => { return .Some(move e) }
+            .Nothing => {}
+        }
+        if s.state != .Established { return .None }
+        if s.replaced.pop_front() is .Some(id) { return .Some(.Close { id, reset_pending: false }) }
+        let again = for i in 0..s.entries.len() {
+            match move poll_entry(mut s, i) {
+                .Again => { break true }
+                .Event(e) => { return .Some(move e) }
+                .Nothing => {}
+            }
+        } else { false }
+        if again { continue }
+        // Every `Close` is out by now, so the end of a reset is always reported after it.
+        if s.reset_complete.pop_front() is .Some(id) { return .Some(.StreamResetComplete(id)) }
+        return .None
+    }
+}
+
+priv enum Step { Nothing, Again, Event(SctpEvent) }
+
+priv fn poll_association(mut s: RtcSctp) -> Step {
+    while s.assoc[0].poll() is .Some(e) {
+        match e {
+            .Connected => {
+                s.assoc[0].max_send_message_size = s.remote_max_message_size
+                s.state = .Established
+                return .Again
+            }
+            .Restarted => {
+                s.assoc[0].max_send_message_size = s.remote_max_message_size
+                s.state = .Established
+                s.reset_pending.clear()
+                s.reset_complete.clear()
+                for e in s.entries { if e.state != .AwaitOpen { s.replaced.push_back(e.id) } }
+                s.entries.retain { e => e.state == .AwaitOpen }
+                return .Event(.Restarted)
+            }
+            .AssociationLost => {
+                s.reset_pending.clear()
+                s.reset_complete.clear()
+                return .Event(.AssociationLost)
+            }
+            .Readable(id) => { let _ = entry_for(mut s, id, .AwaitConfig) }
+            .Finished(id) => {
+                mark_reset_pending(mut s, id)
+                if find_entry(s, id) is .Some(i) {
+                    // An entry that waits to open is the next user of this id, not the one that ended.
+                    if s.entries[i].state != .Closed && s.entries[i].state != .AwaitOpen { s.entries[i].do_close = true }
+                }
+            }
+            .ResetComplete(id) => {
+                s.reset_pending.remove_all(id)
+                s.reset_complete.push_back(id)
+            }
+            .ResetFailed(_) => {}
+            .BufferedAmountLow(id) => { return .Event(.BufferedAmountLow(id)) }
+        }
+    }
+    .Nothing
+}
+
+priv fn close_entry(mut s: RtcSctp, i: u64) -> Step {
+    s.entries[i].do_close = true
+    s.entries[i].state = .Closed
+    let id = s.entries[i].id
+    let reset_pending = propagate_close(mut s, id)
+    .Event(.Close { id, reset_pending })
+}
+
+priv fn open_event(mut s: RtcSctp, i: u64) -> Step {
+    s.entries[i].state = .Open
+    let label = match s.entries[i].config { .Some(c) => c.label.clone(), .None => "" }
+    .Event(.Open { id: s.entries[i].id, label })
+}
+
+priv fn poll_entry(mut s: RtcSctp, i: u64) -> Step {
+    if s.entries[i].state == .AwaitOpen { return open_entry(mut s, i) }
+    if s.entries[i].do_close && s.entries[i].state != .Closed { return close_entry(mut s, i) }
+    let id = s.entries[i].id
+    let .Some(at) = s.assoc[0].streams.find(id) else {
+        s.entries[i].do_close = true
+        return .Nothing
+    }
+    if s.entries[i].threshold is .Desired(x) {
+        s.assoc[0].streams.items[at].buffered_amount_low = x
+        s.entries[i].threshold = .Configured(x)
+    }
+    let .Some(read) = (try s.assoc[0].read_stream(id)).ok() else {
+        s.entries[i].do_close = true
+        return .Nothing
+    }
+    match move read {
+        .Some(m) => {
+            let data = std.mem.replace(mut m.data, [])
+            match m.payload_type {
+                .Dcep => handle_dcep(mut s, i, data),
+                .String => .Event(.Data { id, binary: false, data }),
+                .Binary => .Event(.Data { id, binary: true, data }),
+                .StringEmpty => .Event(.Data { id, binary: false, data: [] }),
+                .BinaryEmpty => .Event(.Data { id, binary: true, data: [] }),
+                .Unknown => {
+                    s.entries[i].do_close = true
+                    .Nothing
+                }
+            }
+        }
+        .None => .Nothing,
+    }
+}
+
+priv fn open_entry(mut s: RtcSctp, i: u64) -> Step {
+    let id = s.entries[i].id
+    let in_band = match s.entries[i].config { .Some(c) => c.negotiated.is_none(), .None => true }
+    match try s.assoc[0].open_stream(id) {
+        .Ok(_) => {
+            s.entries[i].open_deadline = .None
+            if !configure_reliability(mut s, i) { return close_entry(mut s, i) }
+            if !in_band { return open_event(mut s, i) }
+            let open = match s.entries[i].config { .Some(c) => DcepOpen.from_config(c), .None => DcepOpen {} }
+            if (try s.assoc[0].write_stream(id, open.write(), .Dcep)).is_err() { return close_entry(mut s, i) }
+            s.entries[i].state = .AwaitDcepAck
+            .Again
+        }
+        .Err(e) => {
+            // The id is taken either by a stream the peer started, or by one that is still being reset.
+            let old_stream = match s.assoc[0].streams.find(id) {
+                .Some(at) => !s.assoc[0].streams.items[at].readable && !s.assoc[0].is_writable(id),
+                .None => false,
+            }
+            if in_band || old_stream || e == .StreamResetPending {
+                let deadline = s.entries[i].open_deadline ?? webrtc.after(s.last_now, STREAM_OPEN_TIMEOUT)
+                s.entries[i].open_deadline = .Some(deadline)
+                if s.last_now < deadline { return .Nothing }
+                return close_entry(mut s, i)
+            }
+            if !configure_reliability(mut s, i) { return close_entry(mut s, i) }
+            open_event(mut s, i)
+        }
+    }
+}
+
+priv fn handle_dcep(mut s: RtcSctp, i: u64, data: Vec<u8>) -> Step {
+    match s.entries[i].state {
+        .AwaitConfig => {
+            let .Some(open) = (try DcepOpen.parse(data)).ok() else {
+                s.entries[i].do_close = true
+                return .Nothing
+            }
+            if s.entries[i].config.is_none() { s.entries[i].config = .Some(open.to_config()) }
+            if !configure_reliability(mut s, i) { return .Nothing }
+            if (try s.assoc[0].write_stream(s.entries[i].id, dcep_ack(), .Dcep)).is_err() { return close_entry(mut s, i) }
+            s.entries[i].state = .Open
+            .Event(.Open { id: s.entries[i].id, label: open.label.clone() })
+        }
+        .AwaitDcepAck => {
+            if (try check_dcep_ack(data)).is_err() {
+                s.entries[i].do_close = true
+                return .Nothing
+            }
+            open_event(mut s, i)
+        }
+        _ => {
+            s.entries[i].do_close = true
+            .Nothing
+        }
+    }
+}
+
+pub fn RtcSctp.poll_timeout(s: RtcSctp) -> Option<u64> {
+    let next: Option<u64> = if s.assoc.is_empty() { .None } else { s.assoc[0].poll_timeout() }
+    for e in s.entries {
+        if e.state == .AwaitOpen && e.open_deadline.is_some() { return webrtc.earliest(next, .Some(webrtc.after(s.last_now, STREAM_OPEN_RETRY_INTERVAL))) }
+    }
+    next
+}
+
+/// Takes back datagrams of a [[SctpEvent.Transmit]] that could not be sent yet.
+pub fn RtcSctp.push_back_transmit(mut s: RtcSctp, move packets: std.VecDeque<Vec<u8>>) {
+    assert s.pushed_back.is_none()
+    s.pushed_back = .Some(move packets)
+}
+
+/// The config of a channel, once it is known.
+pub fn RtcSctp.config(s: RtcSctp, id: u16) -> Option<view webrtc.channel.ChannelConfig> {
+    let .Some(i) = find_entry(s, id) else { return .None }
+    match s.entries[i].config { .Some(c) => .Some(c), .None => .None }
+}

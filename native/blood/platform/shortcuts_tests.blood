@@ -1,0 +1,40 @@
+namespace platform
+
+priv fn bindings(json: str) -> StreamShortcutBindings { StreamShortcutBindings.from_json(std.json.Value.parse(json) ?? std.json.Value.Null) }
+
+test "chords parse supported keys and reject ambiguous input" {
+    assert ShortcutChord.parse("Ctrl+Shift+Q") == .Some(ShortcutChord { virtual_key: 'Q', modifiers: 0x03 })
+    assert ShortcutChord.parse("command+f24") == .Some(ShortcutChord { virtual_key: 0x87, modifiers: 0x08 })
+    assert ShortcutChord.parse("Ctrl") == .None
+    assert ShortcutChord.parse("Ctrl+Control+Q") == .None
+    assert ShortcutChord.parse("Ctrl+Q+W") == .None
+    assert ShortcutChord.parse("Ctrl+") == .None
+    assert ShortcutChord.parse("F25") == .None
+    assert ShortcutChord.parse("\u{3000}Ctrl + \u{a0}q\t") == .Some(ShortcutChord { virtual_key: 'Q', modifiers: 0x02 })
+}
+
+test "bindings use custom values, defaults and a stable conflict order" {
+    let custom = bindings("{\"toggleStats\":\"Alt+S\",\"togglePointerLock\":\"Alt+S\",\"toggleFullscreen\":\"not-a-key\"}")
+    assert custom.action('S', 0x04) == .Some(.ToggleStats)
+    assert custom.action(0x7a, 0) == .Some(.ToggleFullscreen)
+    assert StreamShortcutBindings.new().action(0x7a, 0x02) == .Some(.Screenshot)
+}
+
+test "cleared shortcuts do not capture gameplay keys" {
+    let cleared = bindings("{\"toggleStats\":\"\",\"toggleRecording\":\"\",\"saveClip\":\"\"}")
+    assert cleared.action('N', 0x02) == .None
+    assert cleared.action(0x7b, 0) == .None
+    assert cleared.action(0x7b, 0x02) == .None
+    assert cleared.action(0x7a, 0) == .Some(.ToggleFullscreen)
+}
+
+test "the replay shortcut and Qt's portable key names are supported" {
+    assert StreamShortcutBindings.new().action(0x7b, 0x02) == .Some(.SaveClip)
+    assert StreamShortcutBindings.new().action(0x7b, 0) == .Some(.ToggleRecording)
+    assert bindings("{\"saveClip\":\"Alt+C\"}").action('C', 0x04) == .Some(.SaveClip)
+    assert StreamShortcutAction.SaveClip.protocol_name() == "save-clip"
+    for (portable, native) in [("Ctrl+PgUp", "Ctrl+PageUp"), ("Alt+PgDown", "Alt+PageDown"), ("Print", "PrintScreen")] {
+        assert ShortcutChord.parse(portable).is_some()
+        assert ShortcutChord.parse(portable) == ShortcutChord.parse(native)
+    }
+}

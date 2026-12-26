@@ -1,0 +1,257 @@
+namespace webrtc.streams
+
+@derive(Copy)
+priv struct LastSenderInfo { received_at: u64, info: webrtc.rtp.SenderInfo, emitted: bool }
+
+priv const PAUSE_THRESHOLD: u64 = 1_500 * webrtc.NS_PER_MS
+
+/// One incoming stream: its main SSRC and the SSRC of its retransmissions. Mirrors
+/// `str0m::streams::StreamRx`.
+pub struct StreamRx {
+    pub ssrc: webrtc.rtp.Ssrc
+    pub rtx: Option<webrtc.rtp.Ssrc>
+    pub midrid: webrtc.media.MidRid
+    pub nack_enabled: bool
+    priv last_clock_rate: Option<(webrtc.media.Pt, webrtc.media.Frequency)>
+    priv sender_info: Option<LastSenderInfo>
+    priv register: ReceiverRegister
+    priv register_rtx: ReceiverRegister
+    priv previous_ssrc: Option<webrtc.rtp.Ssrc>
+    priv last_time: Option<webrtc.media.MediaTime>
+    priv pending_request_keyframe: Option<webrtc.media.KeyframeRequestKind>
+    priv fir_seq_no: u8
+    priv last_receiver_report: u64
+    priv check_paused_at: Option<u64>
+    priv paused: bool
+    priv need_paused_event: bool
+    priv bytes: u64
+    priv packets: u64
+    priv firs: u64
+    priv plis: u64
+    priv nacks: u64
+    priv jitter: u32
+    priv rtt: Option<u64>
+    priv loss: Option<f32>
+}
+
+pub fn StreamRx.new(ssrc: webrtc.rtp.Ssrc, midrid: webrtc.media.MidRid, suppress_nack: bool) -> StreamRx {
+    StreamRx {
+        ssrc, rtx: .None, midrid, nack_enabled: !suppress_nack, last_clock_rate: .None, sender_info: .None
+        register: ReceiverRegister.new(.None), register_rtx: ReceiverRegister.new(.None), previous_ssrc: .None, last_time: .None, pending_request_keyframe: .None, fir_seq_no: 0
+        last_receiver_report: webrtc.ALREADY_HAPPENED, check_paused_at: .None, paused: true, need_paused_event: false
+        bytes: 0, packets: 0, firs: 0, plis: 0, nacks: 0, jitter: 0, rtt: .None, loss: .None
+    }
+}
+
+/// What [[StreamRx.update_register]] learned about a packet.
+@derive(Copy)
+pub struct Receipt { pub time: webrtc.media.MediaTime, pub is_new_packet: bool }
+
+pub fn StreamRx.request_keyframe(mut s: StreamRx, kind: webrtc.media.KeyframeRequestKind) { s.pending_request_keyframe = .Some(kind) }
+
+/// The RTCP intervals, by [[StreamRx.is_audio]] and the like.
+@derive(Copy)
+pub struct ReportIntervals { pub audio: u64, pub video: u64 }
+
+/// A stream without retransmissions counts as audio, as in str0m.
+fn StreamRx.receiver_report_at(s: StreamRx, i: ReportIntervals) -> u64 {
+    webrtc.due(s.last_receiver_report, if s.rtx.is_none() { i.audio } else { i.video })
+}
+
+fn StreamRx.need_rr(s: StreamRx, now: u64, i: ReportIntervals) -> bool { !s.ssrc.is_probe() && now >= s.receiver_report_at(i) }
+
+/// Takes in a sender report or an answer to our receiver reference time.
+pub fn StreamRx.handle_rtcp(mut s: StreamRx, now: u64, now_unix: u64, fb: webrtc.rtp.RtcpFb) {
+    match fb {
+        .SenderInfo(v) => {
+            let prev: Option<u64> = .None
+            if s.sender_info is .Some(last) { prev = .Some(last.info.rtp_time.numer()) }
+            let rate = webrtc.media.Frequency.SECONDS
+            if s.last_clock_rate is .Some((_, r)) { rate = r }
+            let info = v
+            info.rtp_time = webrtc.media.MediaTime.new(webrtc.rtp.extend_u32(prev, v.rtp_time.numer().to_u32()), rate)
+            s.sender_info = .Some(LastSenderInfo { received_at: now, info, emitted: false })
+        }
+        .DlrrItem(v) => { s.rtt = calculate_rtt(now_unix, v.last_rr_delay, v.last_rr_time) }
+        _ => {}
+    }
+}
+
+fn StreamRx.handle_timeout(mut s: StreamRx, now: u64) {
+    let .Some(at) = s.check_paused_at else { return }
+    if now < at { return }
+    s.check_paused_at = .None
+    s.paused = true
+    s.need_paused_event = true
+}
+
+/// The packet's full sequence number. `highest` is the highest one ever seen for its SSRC.
+pub fn StreamRx.extend_seq(mut s: StreamRx, header: webrtc.rtp.RtpHeader, is_repair: bool, highest: Option<webrtc.rtp.SeqNo>) -> webrtc.rtp.SeqNo {
+    if is_repair {
+        s.register_rtx.start_from(highest)
+        return header.extend_sequence_number(s.register_rtx.max_seq())
+    }
+    s.register.start_from(highest)
+    header.extend_sequence_number(s.register.max_seq())
+}
+
+/// Whether the packet is worth decrypting: not seen before and not too old.
+pub fn StreamRx.is_new_packet(s: StreamRx, is_repair: bool, seq_no: webrtc.rtp.SeqNo) -> bool {
+    if is_repair { s.register_rtx.accepts(seq_no) } else { s.register.accepts(seq_no) }
+}
+
+/// Counts a packet that passed authentication. Call [[StreamRx.extend_seq]] for it first.
+@overflow(wrap)
+pub fn StreamRx.update_register(mut s: StreamRx, now: u64, header: webrtc.rtp.RtpHeader, clock_rate: webrtc.media.Frequency, is_repair: bool, seq_no: webrtc.rtp.SeqNo) -> Receipt {
+    let was_paused = s.paused
+    if was_paused {
+        s.paused = false
+        s.need_paused_event = true
+    }
+    s.check_paused_at = .Some(webrtc.after(now, PAUSE_THRESHOLD))
+    let is_new_packet = if is_repair {
+        s.register_rtx.update(seq_no, now, header.timestamp, clock_rate.get())
+    } else {
+        s.register.update(seq_no, now, header.timestamp, clock_rate.get())
+    }
+    let previous: Option<u64> = .None
+    if s.last_time is .Some(t) { previous = .Some(t.numer()) }
+    let ticks = webrtc.rtp.extend_u32(previous, header.timestamp)
+    if previous is .Some(prev) {
+        // A long pause can move the timestamp more than half its range, which looks like going back.
+        if was_paused && ticks < prev {
+            let adjusted = webrtc.rtp.extend_u32(previous, header.timestamp + (1u32 << 31))
+            ticks = if adjusted > prev { adjusted } else { header.timestamp.to_u64() }
+        }
+    }
+    let time = webrtc.media.MediaTime.new(ticks, clock_rate)
+    if !is_repair { s.last_time = .Some(time) }
+    Receipt { time, is_new_packet }
+}
+
+/// The packet to hand on, counted in the stream's statistics.
+pub fn StreamRx.handle_rtp(mut s: StreamRx, now: u64, header: webrtc.rtp.RtpHeader, move payload: Vec<u8>, seq_no: webrtc.rtp.SeqNo, time: webrtc.media.MediaTime) -> webrtc.rtp.RtpPacket {
+    let known: Option<webrtc.media.Pt> = .None
+    if s.last_clock_rate is .Some((pt, _)) { known = .Some(pt) }
+    let last_sender_info: Option<webrtc.rtp.SenderInfo> = .None
+    if known != .Some(header.payload_type) {
+        s.last_clock_rate = .Some((header.payload_type, time.frequency()))
+        if s.sender_info is .Some(i) {
+            let info = i.info
+            info.rtp_time = webrtc.media.MediaTime.new(info.rtp_time.numer(), time.frequency())
+            s.sender_info = .Some(LastSenderInfo { received_at: i.received_at, info, emitted: i.emitted })
+        }
+    }
+    if s.sender_info is .Some(i) { last_sender_info = .Some(i.info) }
+    s.bytes += payload.len()
+    s.packets += 1
+    webrtc.rtp.RtpPacket { seq_no, time, header, payload, timestamp: now, last_sender_info }
+}
+
+/// Turns a retransmission's header back into the header of the packet it repeats.
+pub fn StreamRx.un_rtx(s: StreamRx, mut header: webrtc.rtp.RtpHeader, original_seq_no: u16, pt: webrtc.media.Pt) {
+    header.sequence_number = original_seq_no
+    header.ssrc = s.ssrc
+    header.payload_type = pt
+    header.ext_vals.rid = header.ext_vals.rid_repair
+    header.ext_vals.rid_repair = .None
+}
+
+@overflow(wrap)
+fn StreamRx.push_keyframe_request(mut s: StreamRx, sender_ssrc: webrtc.rtp.Ssrc, mut feedback: std.VecDeque<webrtc.rtp.Rtcp>) {
+    let .Some(kind) = s.pending_request_keyframe else { return }
+    s.pending_request_keyframe = .None
+    match kind {
+        .Pli => {
+            s.plis += 1
+            feedback.push_back(.Pli(webrtc.rtp.Pli { sender_ssrc, ssrc: s.ssrc }))
+        }
+        .Fir => {
+            s.firs += 1
+            feedback.push_back(.Fir(webrtc.rtp.Fir { sender_ssrc, reports: [webrtc.rtp.FirEntry { ssrc: s.ssrc, seq_no: s.fir_seq_no }] }))
+            s.fir_seq_no += 1
+        }
+    }
+}
+
+fn StreamRx.push_receiver_report(mut s: StreamRx, now: u64, now_unix: u64, sender_ssrc: webrtc.rtp.Ssrc, mut feedback: std.VecDeque<webrtc.rtp.Rtcp>) {
+    let reports: Vec<webrtc.rtp.ReceptionReport> = []
+    if s.register.reception_report() is .Some(found) {
+        let report = found
+        report.ssrc = s.ssrc
+        if s.sender_info is .Some(l) {
+            report.last_sr_time = webrtc.compact_ntp(l.info.ntp_time)
+            report.last_sr_delay = webrtc.compact_ntp_delay(webrtc.since(now, l.received_at))
+        }
+        s.loss = .Some(report.fraction_lost.to_f32() / 255.0)
+        s.jitter = report.jitter
+        reports.push(report)
+    }
+    feedback.push_back(.ReceiverReport(webrtc.rtp.ReceiverReport { sender_ssrc, reports }))
+    feedback.push_back(.ExtendedReport(webrtc.rtp.ExtendedReport { ssrc: sender_ssrc, blocks: [.Rrtr(webrtc.rtp.Rrtr { ntp_time: now_unix })] }))
+    s.last_receiver_report = now
+}
+
+fn StreamRx.push_nack(mut s: StreamRx, sender_ssrc: webrtc.rtp.Ssrc, mut feedback: std.VecDeque<webrtc.rtp.Rtcp>) {
+    if !s.nack_enabled { return }
+    let entries = s.register.nack_entries()
+    if entries.is_empty() { return }
+    for reports in move webrtc.rtp.split_reports(move entries) {
+        feedback.push_back(.Nack(webrtc.rtp.Nack { sender_ssrc, ssrc: s.ssrc, reports }))
+        s.nacks += 1
+    }
+}
+
+fn StreamRx.poll_paused(mut s: StreamRx) -> Option<webrtc.media.StreamPaused> {
+    if s.ssrc.is_probe() || !s.need_paused_event { return .None }
+    s.need_paused_event = false
+    .Some(webrtc.media.StreamPaused { ssrc: s.ssrc, mid: s.midrid.mid, rid: s.midrid.rid, paused: s.paused })
+}
+
+fn StreamRx.poll_sender_feedback(mut s: StreamRx) -> Option<webrtc.media.SenderFeedback> {
+    let .Some(i) = s.sender_info else { return .None }
+    if i.emitted { return .None }
+    s.sender_info = .Some(LastSenderInfo { received_at: i.received_at, info: i.info, emitted: true })
+    .Some(webrtc.media.SenderFeedback { mid: s.midrid.mid, rid: s.midrid.rid, received_at: i.received_at, sender_info: i.info })
+}
+
+fn StreamRx.reset_buffers(mut s: StreamRx, highest: Option<webrtc.rtp.SeqNo>, highest_rtx: Option<webrtc.rtp.SeqNo>) {
+    s.register = ReceiverRegister.new(highest)
+    s.register_rtx = ReceiverRegister.new(highest_rtx)
+    s.pending_request_keyframe = .None
+}
+
+/// Moves the stream to another main SSRC. False, and no change, for the one it has or just left, so
+/// that a stray packet cannot move it back.
+fn StreamRx.change_ssrc(mut s: StreamRx, ssrc: webrtc.rtp.Ssrc) -> bool {
+    if ssrc == s.ssrc || s.previous_ssrc == .Some(ssrc) { return false }
+    s.previous_ssrc = .Some(s.ssrc)
+    s.ssrc = ssrc
+    s.register = ReceiverRegister.new(.None)
+    s.last_time = .None
+    s.last_clock_rate = .None
+    s.sender_info = .None
+    s.last_receiver_report = webrtc.ALREADY_HAPPENED
+    s.fir_seq_no = 0
+    s.pending_request_keyframe = .None
+    true
+}
+
+fn StreamRx.set_rtx(mut s: StreamRx, rtx: webrtc.rtp.Ssrc) {
+    if s.rtx == .Some(rtx) { return }
+    s.rtx = .Some(rtx)
+    s.register_rtx = ReceiverRegister.new(.None)
+}
+
+/// Its statistics, or `.None` before the first media byte.
+pub fn StreamRx.stats(s: StreamRx, now: u64) -> Option<webrtc.stats.MediaIngressStats> {
+    if s.ssrc.is_probe() || s.bytes == 0 { return .None }
+    let remote: Option<webrtc.stats.RemoteEgressStats> = .None
+    if s.sender_info is .Some(l) {
+        remote = .Some(webrtc.stats.RemoteEgressStats { bytes: l.info.sender_octet_count.to_u64(), packets: l.info.sender_packet_count.to_u64() })
+    }
+    .Some(webrtc.stats.MediaIngressStats {
+        mid: s.midrid.mid, rid: s.midrid.rid, bytes: s.bytes, packets: s.packets, firs: s.firs, plis: s.plis, nacks: s.nacks
+        jitter: s.jitter, rtt: s.rtt, loss: s.loss, timestamp: now, remote
+    })
+}

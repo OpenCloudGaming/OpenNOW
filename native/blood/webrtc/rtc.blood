@@ -1,0 +1,38 @@
+/// One peer connection without sockets or threads, mirroring `str0m::Rtc`.
+///
+/// The calls Rust reaches through `direct_api()`, `sdp_api()`, `channel(id)` and `stream_tx(..)` are
+/// methods here, because Blood cannot return a mutable borrow. README.md lists the pairs.
+namespace webrtc
+
+/// Something that happened on the connection.
+pub enum Event {
+    /// ICE and DTLS are both up.
+    Connected
+    IceConnectionStateChange(IceConnectionState)
+    MediaAdded(webrtc.media.MediaAdded)
+    /// One frame, outside RTP mode.
+    MediaData(webrtc.media.MediaData)
+    MediaChanged(webrtc.media.MediaChanged)
+    ChannelOpen { id: webrtc.channel.ChannelId, label: str }
+    ChannelData(webrtc.channel.ChannelData)
+    ChannelClose(webrtc.channel.ChannelId)
+    ChannelBufferedAmountLow(webrtc.channel.ChannelId)
+    PeerStats(webrtc.stats.PeerStats)
+    MediaIngressStats(webrtc.stats.MediaIngressStats)
+    MediaEgressStats(webrtc.stats.MediaEgressStats)
+    KeyframeRequest(webrtc.media.KeyframeRequest)
+    StreamPaused(webrtc.media.StreamPaused)
+    SenderFeedback(webrtc.media.SenderFeedback)
+    /// One packet, in RTP mode.
+    RtpPacket(webrtc.rtp.RtpPacket)
+    /// The peer closed the connection.
+    Closed
+}
+
+/// What to do next. Keep polling until [[Output.Timeout]].
+pub enum Output {
+    /// Call [[Rtc.handle_timeout]] at this instant, or [[Rtc.handle_receive]] before it.
+    Timeout(u64)
+    Transmit(webrtc.net.Transmit)
+    Event(Event)
+}

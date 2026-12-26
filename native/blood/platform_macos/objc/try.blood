@@ -1,0 +1,165 @@
+/// Objective-C `@try / @catch` bridge over `blood_objc_try`, the guard the compiler writes into a
+/// Darwin program's runtime (`compiler/llvm/objc/try.blood`). Catches Objective-C exceptions
+/// (and foreign/C++ exceptions under Darwin's unified unwind ABI) before they unwind across Blood's
+/// frames and translates them into Blood `fails { objc.Exception }`, preserving `defer` and
+/// `linear` invariants.
+namespace objc;
+
+/// Sealed linear retained `id` (the object an Objective-C `@throw` raised) consumed by `finish_try`
+/// so a caught exception can neither be forged, double-released, nor silently leaked on any branch
+/// (including `rc == 0`).
+@repr(transparent) pub linear struct RawException { priv raw: u64 }
+/// Internal `const void **` out-slot required by `extern service` `mut Option<...>` ABI check.
+@derive(Copy)
+@repr(transparent) priv struct RawExceptionSlot { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct TryArgPtr { priv raw: u64 }
+/// A borrowed Objective-C object pointer a guarded send reads; never released through it.
+@derive(Copy)
+@repr(transparent) priv struct ObjPtr { priv raw: u64 }
+
+/// An Objective-C `NSException` caught at the FFI boundary.
+@derive(Eq, Show)
+pub struct Exception { pub name: str, pub reason: str }
+
+/// The name a thrown object that is not an `NSException` is reported under.
+pub const UNKNOWN_EXCEPTION: str = "BloodObjcUnknownException"
+/// The reason reported for a thrown non-`NSException` object without a `description`.
+pub const NON_NSEXCEPTION_REASON: str = "<non-NSException Objective-C object>"
+
+pub shareable extern service TryRuntime {
+    /// `body` receives the opaque `void *` context as a nullable pointer, matching the C signature
+    /// `void (*body)(void *)` where `ctx` may be `NULL` (when `arg == 0`).
+    fn run_try_c_fn(body: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, arg: Option<TryArgPtr>, mut out_exc: Option<RawExceptionSlot>) -> i32 = "blood_objc_try";
+    // The runtime's guarded sends: each sends from inside its own `@catch (...)`, so whatever a send
+    // throws ends there and the op answers `nil`, `0` or nothing. Private to this namespace: no
+    // other code releases or messages through them.
+    priv fn send_obj(obj: ObjPtr, sel: ObjcSel) -> Option<ObjPtr> = "blood_objc_try_msg0_ptr";
+    priv fn send_utf8(text: ObjPtr, sel: ObjcSel) -> Option<str> = "blood_objc_try_msg0_ptr";
+    priv fn send_is_kind(obj: ObjPtr, sel: ObjcSel, cls: ObjcClass) -> i32 = "blood_objc_try_msg1_bool";
+    priv fn send_responds(obj: ObjPtr, sel: ObjcSel, query: ObjcSel) -> i32 = "blood_objc_try_msg1_bool";
+    priv fn release(obj: ObjPtr) = "blood_objc_try_release";
+    priv fn pool_pop(token: PoolToken) = "blood_objc_try_pool_pop";
+}
+
+priv fn objc_sel(name: std.ffi.CStr) -> ObjcSel needs { Runtime } { Runtime.sel_register(name) }
+
+/// `[[obj sel] UTF8String]` copied into an owned `str`; `None` when either send answers `nil` or throws.
+priv fn send_text(obj: ObjPtr, sel: ObjcSel) -> Option<str> needs { TryRuntime, Runtime } {
+    match TryRuntime.send_obj(obj, sel) {
+        .Some(text) => TryRuntime.send_utf8(text, objc_sel(std.ffi.cstr_static("UTF8String")))
+        .None => .None
+    }
+}
+
+/// The report for a thrown `obj`: an `NSException`'s own `name` and `reason` (`""` for either that is
+/// `nil` or throws, each read on its own), or `BloodObjcUnknownException` with the object's
+/// `description` (`<non-NSException Objective-C object>` when it has none).
+priv fn exception_report(obj: ObjPtr) -> Exception needs { TryRuntime, Runtime } {
+    let is_exc: bool = match Runtime.get_class(std.ffi.cstr_static("NSException")) {
+        .Some(cls) => TryRuntime.send_is_kind(obj, objc_sel(std.ffi.cstr_static("isKindOfClass:")), cls) != 0i32
+        .None => false
+    }
+    if is_exc {
+        let name = send_text(obj, objc_sel(std.ffi.cstr_static("name"))) ?? ""
+        let reason = send_text(obj, objc_sel(std.ffi.cstr_static("reason"))) ?? ""
+        return Exception { name, reason }
+    }
+    let describe = objc_sel(std.ffi.cstr_static("description"))
+    let described: Option<str> = if TryRuntime.send_responds(obj, objc_sel(std.ffi.cstr_static("respondsToSelector:")), describe) != 0i32 { send_text(obj, describe) } else { .None }
+    Exception { name: UNKNOWN_EXCEPTION, reason: described ?? NON_NSEXCEPTION_REASON }
+}
+
+/// Pop an autorelease pool through `blood_objc_try_pool_pop` so a throwing `-dealloc` is swallowed
+/// and (under `HostExport` / `Shared`) a reentrant trapping callback during drain exits 101 instead
+/// of `_longjmp`ing past enclosing `release_exception` / `copy_into_sendable` defers.
+priv fn pop_pool_guarded(move token: PoolToken) needs { TryRuntime } {
+    let valid: bool = token.raw != 0u64
+    if valid { TryRuntime.pool_pop(token) }
+    let PoolToken { raw } = token
+    let _ = raw
+    objc_check(valid)
+}
+
+/// Release a caught exception inside a fresh autorelease pool; a throwing `dealloc` is swallowed so
+/// cleanup never unwinds across Blood frames.
+priv fn release_exception(move raw: RawException) needs { TryRuntime, Runtime } {
+    let RawException { raw: bits } = raw
+    if bits == 0u64 { return () }
+    let pool = push_pool_raw()
+    defer pop_pool_guarded(move pool)
+    TryRuntime.release(ObjPtr { raw: bits })
+}
+
+priv fn wrap_raw_exception(slot: Option<RawExceptionSlot>) -> Option<RawException> {
+    match slot {
+        .Some(v) => if v.raw == 0u64 { .None } else { .Some(RawException { raw: v.raw }) }
+        .None => .None
+    }
+}
+
+/// Read the report for a retained thrown object inside a fresh autorelease pool (its strings copied
+/// out before the pool pops), then release it via `defer`. Under `HostExport` / `Shared`, the
+/// guarded `TryRuntime` helpers clear `@__blood_export_jmp` around each Objective-C send and
+/// release so a reentrant trapping callback exits 101 instead of `_longjmp`ing past these defers.
+priv fn take_exception(move raw: RawException) -> Exception needs { TryRuntime, Runtime } {
+    let obj = ObjPtr { raw: raw.raw }
+    defer release_exception(move raw)
+    let pool = push_pool_raw()
+    defer pop_pool_guarded(move pool)
+    exception_report(obj)
+}
+
+/// `[obj copy]` (a `+1` object, by `-copy`'s own convention) when `obj` answers `copyWithZone:`;
+/// `None` for `nil`, an object that cannot copy, or a `-copy` that throws or returns `nil`.
+priv fn immutable_copy(raw: u64) -> Option<ObjPtr> needs { TryRuntime, Runtime } {
+    if raw == 0u64 { return .None }
+    let pool = push_pool_raw()
+    defer pop_pool_guarded(move pool)
+    let obj = ObjPtr { raw }
+    if TryRuntime.send_responds(obj, objc_sel(std.ffi.cstr_static("respondsToSelector:")), objc_sel(std.ffi.cstr_static("copyWithZone:"))) == 0i32 { return .None }
+    TryRuntime.send_obj(obj, objc_sel(std.ffi.cstr_static("copy")))
+}
+
+/// Inspect the status returned by `TryRuntime.run_try_c_fn` and convert any caught exception into
+/// `fails { objc.Exception }`, releasing the retained object cleanly on every path.
+pub fn finish_try(rc: i32, move raw_exc: Option<RawException>) needs { TryRuntime, Runtime } fails { Exception } {
+    match raw_exc {
+        .Some(value) => if rc != 0 {
+            fail take_exception(move value)
+        } else {
+            release_exception(move value)
+        }
+        .None => if rc != 0 {
+            fail Exception { name: UNKNOWN_EXCEPTION, reason: "" }
+        }
+    }
+}
+
+/// Run a `@c_fn` with explicit C-ABI signature `CFn<fn(Option<Ptr<u8>>) -> ()>` and an opaque
+/// `arg` (`0` passes `NULL` / `Option.None`) inside Objective-C `@try / @catch`, converting any
+/// thrown exception into `fails { objc.Exception }`.
+///
+/// Does not open a `std.mem.Arena` or `AutoreleasePool` scope around `body` (the C-ABI callback
+/// receives no `Arena` capability, so callers manage scratch and pool lifetimes directly).
+/// Objective-C unwinding does not run Blood `defer`s inside `body`. Keep `body` scoped to the
+/// throwing call and place cleanup in the caller. Under an embedding runtime (`--cdylib`,
+/// `--export-rt`, `--dylib`), each unwound `@export` / `@c_fn` wrapper runs
+/// `@__blood_export_unwind_frame` in phase-2 unwind via `@__blood_export_personality` before its
+/// callee frames are discarded, poisoning held mutexes, cancelling task scopes, restoring callback
+/// contexts and budgets, and rewinding or resetting the arena.
+///
+/// Standalone executables (`RtMode.Program`, i.e. `blood build` / `blood test` without `--cdylib`,
+/// `--export-rt`, or `--dylib`) emit no-op export frames (`@__blood_export_enter`/`leave`) with no
+/// compiler check on `body`, so `Mutex.with` (skipping unlock, poison, and writeback), task scopes,
+/// `defer`, and linear values held inside `body` are not unwound when an exception is thrown. Never
+/// acquire a `Mutex` or hold linear cleanup inside `body`; acquire locks outside `try_c_fn`.
+pub fn try_c_fn(body: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, arg: u64) needs { TryRuntime, Runtime } fails { Exception } {
+    if body.is_null() {
+        fail Exception { name: "BloodObjcNullCallback", reason: "try_c_fn received a null CFn" }
+    }
+    let raw_slot: Option<RawExceptionSlot> = .None
+    let ctx: Option<TryArgPtr> = if arg == 0 { .None } else { .Some(TryArgPtr { raw: arg }) }
+    let rc: i32 = TryRuntime.run_try_c_fn(body, ctx, mut raw_slot)
+    finish_try(rc, move wrap_raw_exception(raw_slot))?
+}

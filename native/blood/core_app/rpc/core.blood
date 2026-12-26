@@ -1,0 +1,120 @@
+/// The services behind the protocol, opened once per data directory.
+namespace core_app.rpc
+
+/// What the program provides to every thread. The environment is missing because threads cannot
+/// share it: each request reads the copy in `Core`.
+pub bundle Machine = {
+    base.net.Online,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.tasks.Tasks,
+    std.os.Libc,
+    std.sys.ProcSys,
+    core_app.update_apply.Sys,
+    core_app.dbus.Sockets,
+    core_app.keyring.Credentials,
+    core_app.keyring.Keychain,
+    core_services.media.Sys,
+    core_services.discord.Sys,
+}
+
+/// What a request runs with: the machine, its own cancellation and the credential store.
+pub bundle Work = { Machine, std.sys.Env, core_app.requests.Current, core_app.keyring.Keyring }
+
+pub struct Core {
+    pub requests: core_app.requests.Requests
+    pub diagnostics: core_services.diagnostics.DiagnosticsService
+    priv environment: std.sys.EnvMap
+    priv bus: core_app.dbus.SessionBus
+    /// Held while a session starts or an update is prepared, so that neither runs into the other.
+    priv session_update_gate: Mutex<bool>
+    priv settings: Mutex<core_app.settings.SettingsStore>
+    priv gfn: core_gfn.gfn.GfnService
+    priv streamer: core_gfn.streamer.StreamerService
+    pub push: core_services.push.PushRegistry
+    pub artwork: core_services.artwork_cache.ArtworkCache
+    priv media: core_services.media.MediaService
+    priv updater: core_app.updater.UpdaterService
+    priv community: core_services.community.CommunityService
+    priv thanks: core_services.thanks.ThanksService
+    pub discord: core_services.discord.DiscordService
+}
+
+pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { core_app.Failure } {
+    let bus = core_app.dbus.SessionBus.from_env()
+    let gfn = try { provide { core_app.requests.Current.Detached, core_app.keyring.Keyring.System(bus) } { core_gfn.gfn.GfnService.new(data_dir)? } } catch {
+        e => fail core_app.Failure.new(e.message())
+    }
+    errdefer core_gfn.gfn.GfnService.release(move gfn)
+    let push = core_services.push.PushRegistry.new(data_dir)?
+    errdefer core_services.push.PushRegistry.release(move push)
+    let artwork = core_services.artwork_cache.ArtworkCache.new(data_dir)
+    errdefer core_services.artwork_cache.ArtworkCache.release(move artwork)
+    let settings = core_app.settings.SettingsStore.load(data_dir)?
+    let diagnostics = core_services.diagnostics.DiagnosticsService.new(data_dir) catch {
+        e => fail core_app.Failure.new("Could not initialize diagnostics: ${core_app.io_text(e)}")
+    }
+    errdefer core_services.diagnostics.DiagnosticsService.close(move diagnostics)
+    let media = core_services.media.MediaService.new() catch {
+        e => fail core_app.Failure.new("Could not initialize media library: ${core_app.io_text(e)}")
+    }
+    let updater = core_app.updater.UpdaterService.new(data_dir) catch {
+        core_app.Failure { message } => fail core_app.Failure.new("Could not initialize updater: $message")
+    }
+    errdefer core_app.updater.UpdaterService.release(move updater)
+    let community = core_services.community.CommunityService.new() catch {
+        core_app.Failure { message } => fail core_app.Failure.new("Could not initialize community services: $message")
+    }
+    errdefer core_services.community.CommunityService.release(move community)
+    let thanks = core_services.thanks.ThanksService.new() catch {
+        core_app.Failure { message } => fail core_app.Failure.new("Could not initialize acknowledgements: $message")
+    }
+    Core {
+        requests: core_app.requests.Requests.new()
+        diagnostics: move diagnostics
+        environment: std.sys.Env.snapshot()
+        bus: move bus
+        session_update_gate: Mutex.new(false)
+        settings: Mutex.new(move settings)
+        gfn: move gfn
+        streamer: core_gfn.streamer.StreamerService.new()
+        push: move push
+        artwork: move artwork
+        media: move media
+        updater: move updater
+        community: move community
+        thanks: move thanks
+        discord: core_services.discord.DiscordService.new()
+    }
+}
+
+/// Call once no request is left.
+pub fn Core.release(move c: Core) needs { base.net.Online } {
+    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, push, artwork, updater, community, thanks, discord, .. } = move c
+    core_app.requests.Requests.release(move requests)
+    core_gfn.streamer.StreamerService.release(move streamer)
+    core_gfn.gfn.GfnService.release(move gfn)
+    core_services.push.PushRegistry.release(move push)
+    core_services.artwork_cache.ArtworkCache.release(move artwork)
+    core_app.updater.UpdaterService.release(move updater)
+    core_services.community.CommunityService.release(move community)
+    core_services.thanks.ThanksService.release(move thanks)
+    core_services.discord.DiscordService.release(move discord)
+    let _ = Mutex.into_inner(move session_update_gate)
+    let _ = Mutex.into_inner(move settings)
+    core_services.diagnostics.DiagnosticsService.close(move diagnostics)
+}
+
+/// The settings as they are now.
+pub fn Core.settings_now(c: Core) -> core_app.json.Value { c.settings.with { mut store => store.all() } }
+
+/// Listens for changes to the account that is signed in now, or to none.
+pub fn Core.reconcile_push(c: Core) needs { std.sys.Fs } { c.push.reconcile(c.gfn.accounts.identity(), c.gfn.accounts.device_id()) }
+
+/// Announces changes to the account until push is shut down.
+pub fn Core.run_push(c: Core, output: Output) needs { Machine } {
+    provide { core_app.requests.Current.Detached, core_app.keyring.Keyring.System(c.bus), core_services.push.Account.Of(c.gfn.accounts) } {
+        c.push.run({ expected => c.gfn.accounts.token_for(expected) }) { event => { let _ = output.send(event.clone()) } }
+    }
+}

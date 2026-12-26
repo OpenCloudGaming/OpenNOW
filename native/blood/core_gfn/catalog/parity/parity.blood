@@ -1,0 +1,226 @@
+/// The Blood half of the catalog parity check; see compare.py. Reads lines of
+/// `operation<TAB>JSON` and prints one result per line, as parity.rs does.
+namespace core_gfn.gfn.parity
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("input or output failed: $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("input is not UTF-8")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(4096 * 1024 * 1024)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < input.len() {
+        let to = input.find_from("\n", from) ?? input.len()
+        let tab = input.find_from("\t", from) ?? to
+        let operation: view str = input[from..tab]
+        let document: view str = input[tab + 1..to]
+        match try core_app.json.parse_str(document) {
+            .Ok(value) => result(operation, value, mut out)
+            .Err(_) => {
+                std.sys.Stdio.eprintln("not JSON: $document")
+                return 1
+            }
+        }
+        out.push_byte('\n')
+        from = to + 1
+    }
+    for point in 0u32..=0x10ffff {
+        if point >= 0xd800 && point <= 0xdfff { continue }
+        let folded = core_gfn.gfn.dlss_support.normalize_title("a${std.text.from_scalar(point)}b")
+        out.push_str("${hex(point)} $folded\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn hex(n: u32) -> str {
+    let text = ""
+    let shift: u32 = 24
+    while shift > 0 {
+        shift -= 4
+        if text.is_empty() && shift > 0 && (n >> shift) == 0 { continue }
+        let digit = ((n >> shift) & 15).to_u64()
+        text.push("0123456789abcdef"[digit..digit + 1])
+    }
+    text
+}
+
+priv fn failure(error: core_gfn.gfn.ServiceError) -> str {
+    "error ${error.code}: ${core_app.json.string(error.message).to_text()}"
+}
+
+priv fn optional(move value: Option<core_app.json.Value>) -> core_app.json.Value {
+    match move value { .Some(found) => found, .None => .Null }
+}
+
+priv fn games_by_id(games: core_app.json.Ref) -> Map<str, core_app.json.Value> {
+    let out: Map<str, core_app.json.Value> = Map.new()
+    if games.as_object() is .Some(members) {
+        for i in 0..members.len() { out.insert(members.key_at(i).to_owned(), members.value_at(i).to_owned()) }
+    }
+    out
+}
+
+priv fn list(move values: Vec<core_app.json.Value>) -> str { core_app.json.array(move values).to_text() }
+
+priv fn result(operation: str, input: core_app.json.Value, mut out: std.bytes.Bytes) {
+    out.push_str(match operation {
+        "public" => optional(core_gfn.gfn.public_game_to_info(input)).to_text()
+        "game" => optional(core_gfn.gfn.catalog.app_to_game(input)).to_text()
+        "games" => try { list(core_gfn.gfn.catalog.complete_games(input.index("items"))?) } catch { e => failure(e) }
+        "feature" => "${core_gfn.gfn.gfn_feature_enabled(input.index("features"), input.index("key").str_or(""))}"
+        "images" => list([
+            core_app.json.strings(core_gfn.gfn.image_values(input.index("value"), 900)),
+            core_app.json.strings(core_gfn.gfn.string_array(input.index("value"))),
+            core_app.json.opt_string(core_gfn.gfn.graphql_error_message(input)),
+            core_app.json.opt_string(core_gfn.gfn.game_identity(input)),
+            core_app.json.opt_string(core_gfn.gfn.marquee_hero_image(input)),
+        ])
+        "url" => core_app.json.string(core_gfn.gfn.sized_artwork_url(input.str_or(""), 1920)).to_text()
+        "marquee" => list(core_gfn.gfn.parse_store_marquee(input.index("payload").to_value(), games_by_id(input.index("browse"))))
+        "panels" => list(core_gfn.gfn.parse_store_panels(input.index("payload").to_value(), games_by_id(input.index("browse"))))
+        "definitions" => list(core_gfn.gfn.parse_store_definitions(input))
+        "projection" => projection(input)
+        "id" => try { core_app.json.string(core_gfn.gfn.catalog.bounded_id(input, "id", input.index("mode").is_str("required"))?).to_text() } catch { e => failure(e) }
+        "launch" => launch(input)
+        "store" => store(input)
+        "title" => title(input.str_or(""))
+        "dlss" => dlss(input)
+        "payload" => payload(input)
+        "panels_url" => panels_url(input)
+        "request" => try { request(input)?.to_text() } catch { e => failure(e) }
+        _ => "unknown operation"
+    })
+}
+
+priv fn projection(input: core_app.json.Value) -> str {
+    let panels = core_gfn.gfn.parse_store_panels(input.index("payload").to_value(), Map.new())
+    let whole = core_app.json.Object.new().with("items", core_app.json.array(move panels)).into_value()
+    core_gfn.gfn.catalog.store_panel_projection(move whole, input.index("section").str_or("")).to_text()
+}
+
+priv fn membership(value: core_app.json.Ref) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    if value.is_str("unavailable") { fail core_gfn.gfn.ServiceError.invalid("membership") }
+    value.to_value()
+}
+
+priv fn launch(input: core_app.json.Value) -> str {
+    let game = input.index("game").to_value()
+    let access = input.index("access").to_value()
+    try {
+        core_gfn.gfn.catalog_actions.launch_decision(game, input.index("appId").str_or(""), input.index("variantId").str_or(""), access) {
+            => membership(input.index("membership"))?
+        }?.to_value().to_text()
+    } catch { e => failure(e) }
+}
+
+priv fn store(input: core_app.json.Value) -> str {
+    let games = input.index("games").to_value().into_array() ?? []
+    let app_id = input.index("appId").str_or("")
+    let variant_id = input.index("variantId").str_or("")
+    let exact = input.index("exact").is_true()
+    let wanted: Option<(str, str)> = if exact { .Some((app_id.clone(), variant_id.clone())) } else { .None }
+    let chosen: core_app.json.Value = match core_gfn.gfn.store_launch.resolved_store_target(games, "STEAM", wanted) {
+        .Some(found) => core_app.json.array([
+            games[found.game].index("id").to_value(),
+            games[found.game].index("variants").index_at(found.variant).index("id").to_value(),
+        ])
+        .None => .Null
+    }
+    let intent = try { "${core_gfn.gfn.store_launch.store_launch_intent(input)?}" } catch { e => failure(e) }
+    let name = try { core_gfn.gfn.store_launch.requested_store(input)? } catch { e => failure(e) }
+    let decided = core_gfn.gfn.store_launch.store_launch_decision(
+        input.index("game").to_value()
+        app_id
+        variant_id
+        "STEAM"
+        input.index("membership").to_value()
+        input.index("access").to_value()
+        exact
+    )
+    "$intent $name ${chosen.to_text()} ${decided.to_value().to_text()}"
+}
+
+priv fn title(text: str) -> str {
+    let normalized = core_gfn.gfn.dlss_support.normalize_title(text)
+    "$normalized|${core_gfn.gfn.dlss_support.loose_title(normalized)}"
+}
+
+priv fn dlss(input: core_app.json.Value) -> str {
+    try {
+        let rows = core_gfn.gfn.dlss_support.parse_list(input.index("list").str_or(""))?
+        let index = core_gfn.gfn.dlss_support.DlssIndex.from_rows(rows)
+        let response = input.index("response").to_value()
+        core_gfn.gfn.dlss_support.annotate(mut response, .Some(index))
+        let annotated = response.to_text()
+        core_gfn.gfn.dlss_support.annotate(mut response, .None)
+        "${core_gfn.gfn.dlss_support.rows_to_value(rows).to_text()} $annotated ${response.to_text()}"
+    } catch { e => failure(e) }
+}
+
+priv fn payload(input: core_app.json.Value) -> str {
+    let body = if input.index("body").as_str() is .Some(text) { text.to_owned() } else { input.index("body").to_value().to_text() }
+    let status = (input.index("status").as_u64() ?? 0).to_u16()
+    if status < 200 || status > 299 {
+        let token: Option<str> = match input.index("token").as_str() { .Some(text) => .Some(text.to_owned()), .None => .None }
+        return failure(core_gfn.gfn.catalog.payload_error(status, input.index("statusText").str_or(""), body, token))
+    }
+    try { core_gfn.gfn.catalog.payload_from_body(body, input.index("budget").as_u64() ?? 0)?.to_text() } catch { e => failure(e) }
+}
+
+priv fn panels_url(input: core_app.json.Value) -> str {
+    let url = core_gfn.gfn.panels_url(
+        "https://games.geforce.com/graphql"
+        input.index("variables").to_value()
+        input.index("type").str_or("")
+        input.index("sha").str_or("")
+        input.index("id").str_or("")
+    )
+    "$url ${core_gfn.gfn.panels_fallback_url(url, input.index("query").str_or(""))}"
+}
+
+/// The body the builders give for one service call.
+priv fn request(input: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let vpc = input.index("vpc").str_or("")
+    let params = input.index("params").to_value()
+    let app_id = params.index("appId").str_or("")
+    let variant_id = params.index("variantId").str_or("")
+    let call = input.index("call").str_or("")
+    match call {
+        "game" => {
+            let lookup: core_gfn.gfn.catalog.GameLookup = if variant_id.is_empty() { .App(app_id) } else { .Variant(std.text.parse_i64(variant_id) ?? 0) }
+            core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.exact_game_query(lookup), core_gfn.gfn.catalog.exact_game_variables(vpc, lookup))
+        }
+        "library" => {
+            let page = core_gfn.store_catalog_page.PageRequest.parse(params)?
+            core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.LIBRARY_QUERY, core_gfn.gfn.catalog.library_variables(vpc, page.limit, page.cursor))
+        }
+        "store" => {
+            let page = core_gfn.store_catalog_page.PageRequest.parse(params)?
+            let query = if page.search.is_empty() { core_gfn.gfn.catalog.STORE_BROWSE_QUERY } else { core_gfn.gfn.catalog.STORE_SEARCH_QUERY }
+            let filters = core_app.json.Object.new().into_value()
+            core_gfn.gfn.catalog.graphql_body(query, core_gfn.gfn.catalog.store_variables(vpc, page.limit, page, core_gfn.gfn.catalog.STORE_ORDER, filters))
+        }
+        "presentation" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.STORE_PANELS_QUERY, core_gfn.gfn.catalog.panel_variables(vpc, "MAIN"))
+        "favorites" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog_actions.favorites_query(), core_gfn.gfn.catalog.panel_variables(vpc, "FAVORITES"))
+        "definitions" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.catalog.definitions_query(input.index("section").str_or("")), core_gfn.gfn.catalog.locale_variables())
+        "languages" => core_gfn.gfn.catalog.languages_body()
+        "store_launch" => core_gfn.gfn.catalog.graphql_body(core_gfn.gfn.store_launch.STORE_GAME_QUERY, core_gfn.gfn.catalog.store_games_variables(vpc))
+        _ => {
+            let mutation = core_gfn.gfn.catalog_actions.Mutation.parse(call)?
+            core_gfn.gfn.catalog.graphql_body(mutation.query(), mutation.variables(app_id, variant_id))
+        }
+    }
+}

@@ -1,0 +1,59 @@
+namespace webrtc.rtp
+
+test "known extensions round trip through their uri" {
+    let all: Vec<Extension> = [.AbsoluteSendTime, .AbsoluteCaptureTime, .AudioLevel, .TransmissionTimeOffset, .VideoOrientation,
+        .TransportSequenceNumber, .PlayoutDelay, .VideoContentType, .VideoTiming, .RtpStreamId, .RepairedRtpStreamId, .RtpMid, .FrameMarking, .ColorSpace]
+    for e in all { assert Extension.from_sdp_uri(e.as_uri()) == e }
+    let other = Extension.from_sdp_uri("urn:example:custom")
+    assert other == .UnknownUri("urn:example:custom")
+    assert other.as_uri() == "urn:example:custom"
+    assert !other.is_audio() && !other.is_video()
+}
+
+test "remap exts audio" {
+    let e1 = ExtensionMap.standard()
+    let e2 = ExtensionMap.empty()
+    e2.set(14, .TransportSequenceNumber)
+    e1.remap(e2.by_media_type(true))
+    assert e1.by_media_type(true) == [(1, Extension.AudioLevel), (2, .AbsoluteSendTime), (4, .RtpMid), (10, .RtpStreamId), (11, .RepairedRtpStreamId), (14, .TransportSequenceNumber)]
+    assert e1.by_media_type(false) == [(2, Extension.AbsoluteSendTime), (4, .RtpMid), (10, .RtpStreamId), (11, .RepairedRtpStreamId), (13, .VideoOrientation), (14, .TransportSequenceNumber)]
+}
+
+test "remap exts video" {
+    let e1 = ExtensionMap.empty()
+    e1.set(3, .TransportSequenceNumber)
+    e1.set(4, .VideoOrientation)
+    e1.set(5, .VideoContentType)
+    let e2 = ExtensionMap.empty()
+    e2.set(14, .TransportSequenceNumber)
+    e2.set(12, .VideoOrientation)
+    e1.remap(e2.by_media_type(false))
+    assert e1.by_media_type(false) == [(5, Extension.VideoContentType), (12, .VideoOrientation), (14, .TransportSequenceNumber)]
+}
+
+test "remap exts swaparoo" {
+    let e1 = ExtensionMap.empty()
+    e1.set(12, .TransportSequenceNumber)
+    e1.set(14, .VideoOrientation)
+    let e2 = ExtensionMap.empty()
+    e2.set(14, .TransportSequenceNumber)
+    e2.set(12, .VideoOrientation)
+    e1.remap(e2.by_media_type(false))
+    assert e1.by_media_type(false) == [(12, Extension.VideoOrientation), (14, .TransportSequenceNumber)]
+}
+
+test "remap exts illegal" {
+    let e1 = ExtensionMap.empty()
+    e1.set(12, .TransportSequenceNumber)
+    e1.set(14, .VideoOrientation)
+    let e2 = ExtensionMap.empty()
+    e2.set(14, .TransportSequenceNumber)
+    e2.set(12, .VideoOrientation)
+    let e3 = ExtensionMap.empty()
+    e3.set(1, .TransportSequenceNumber)
+    e3.set(12, .AudioLevel)
+    e1.remap(e2.by_media_type(false))
+    assert e1.by_media_type(false) == [(12, Extension.VideoOrientation), (14, .TransportSequenceNumber)]
+    e1.remap(e3.by_media_type(true))
+    assert e1.by_media_type(false) == [(12, Extension.VideoOrientation), (14, .TransportSequenceNumber)]
+}

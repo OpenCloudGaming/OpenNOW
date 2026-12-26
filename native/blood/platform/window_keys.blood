@@ -1,0 +1,121 @@
+/// SDL's keys and events, in the terms the stream uses.
+namespace platform
+
+priv const LETTER_A: u32 = 4
+priv const SCANCODE_G: u32 = 10
+priv const DIGIT_1: u32 = 30
+priv const F1: u32 = 58
+priv const F13: u32 = 104
+priv const KEYPAD_1: u32 = 89
+
+/// The Windows virtual-key code for an SDL scancode, which names a place on the keyboard.
+fn sdl_virtual_key(scancode: u32) -> Option<u16> {
+    if scancode >= LETTER_A && scancode < LETTER_A + 26 { return .Some((0x41 + scancode - LETTER_A).to_u16()) }
+    if scancode >= DIGIT_1 && scancode < DIGIT_1 + 9 { return .Some((0x31 + scancode - DIGIT_1).to_u16()) }
+    if scancode >= F1 && scancode < F1 + 12 { return .Some((0x70 + scancode - F1).to_u16()) }
+    if scancode >= F13 && scancode < F13 + 12 { return .Some((0x7c + scancode - F13).to_u16()) }
+    if scancode >= KEYPAD_1 && scancode < KEYPAD_1 + 9 { return .Some((0x61 + scancode - KEYPAD_1).to_u16()) }
+    let key: u16 = match scancode {
+        39 => 0x30 // 0
+        40 | 88 => 0x0d // Return and the keypad's Enter
+        41 => 0x1b // Escape
+        42 => 0x08 // Backspace
+        43 => 0x09 // Tab
+        44 => 0x20 // Space
+        45 => 0xbd // Minus
+        46 | 103 => 0xbb // Equals, also on the keypad
+        47 => 0xdb // [
+        48 => 0xdd // ]
+        49 => 0xdc // Backslash
+        51 => 0xba // Semicolon
+        52 => 0xde // Apostrophe
+        53 => 0xc0 // Grave
+        54 => 0xbc // Comma
+        55 => 0xbe // Period
+        56 => 0xbf // Slash
+        57 => 0x14 // Caps Lock
+        70 => 0x2a // Print Screen
+        71 => 0x91 // Scroll Lock
+        72 => 0x13 // Pause
+        73 => 0x2d // Insert
+        74 => 0x24 // Home
+        75 => 0x21 // Page Up
+        76 => 0x2e // Delete
+        77 => 0x23 // End
+        78 => 0x22 // Page Down
+        79 => 0x27 // Right
+        80 => 0x25 // Left
+        81 => 0x28 // Down
+        82 => 0x26 // Up
+        83 => 0x90 // Num Lock
+        84 => 0x6f // Keypad /
+        85 => 0x6a // Keypad *
+        86 => 0x6d // Keypad -
+        87 => 0x6b // Keypad +
+        98 => 0x60 // Keypad 0
+        99 => 0x6e // Keypad .
+        100 => 0xe2 // The key beside the left Shift on ISO keyboards
+        101 => 0x5d // Menu
+        224 => 0xa2 // Left Ctrl
+        225 => 0xa0 // Left Shift
+        226 => 0xa4 // Left Alt
+        227 => 0x5b // Left Windows key
+        228 => 0xa3 // Right Ctrl
+        229 => 0xa1 // Right Shift
+        230 => 0xa5 // Right Alt
+        231 => 0x5c // Right Windows key
+        _ => return .None
+    }
+    .Some(key)
+}
+
+/// The modifiers held with a key, in GFN's bits: Shift, Ctrl, Alt and the Windows key. A modifier key does not
+/// count itself.
+fn sdl_modifiers(scancode: u32, held: u16) -> u16 {
+    let flags: u16 = 0
+    for (left, right, mask, flag) in [(225u32, 229u32, 0x0003u16, 1u16), (224, 228, 0x00c0, 2), (226, 230, 0x0300, 4), (227, 231, 0x0c00, 8)] {
+        if scancode != left && scancode != right && held & mask != 0 { flags |= flag }
+    }
+    flags
+}
+
+/// Ctrl+G opens the stream menu of the shell and never reaches the game, as in NVIDIA's client.
+fn is_guide_chord(scancode: u32, held: u16) -> bool { scancode == SCANCODE_G && sdl_modifiers(scancode, held) == 2 }
+
+@derive(Copy, Eq, Show)
+enum SdlEvent {
+    Quit
+    ControllerAdded { index: i32 }
+    ControllerRemoved { instance: i32 }
+    ControllerButton { instance: i32, button: u8, pressed: bool }
+    ControllerAxis { instance: i32, axis: u8, value: i16 }
+    KeyDown { scancode: u32, held: u16 }
+    KeyUp { scancode: u32, held: u16 }
+    MouseMotion { x: i32, y: i32, delta_x: i32, delta_y: i32 }
+    MouseButton { button: u8, pressed: bool }
+    MouseWheel { x: i32, y: i32, flipped: bool }
+    FocusGained { window: u32 }
+    FocusLost { window: u32 }
+    Other
+}
+
+priv fn signed(word: u32) -> i32 { word.to_i64().wrapping_sub(if word >= 0x8000_0000 { 0x1_0000_0000 } else { 0 }).to_i32() }
+
+/// Reads the words of an `SDL_Event`. Repeated key presses are left out.
+fn SdlEvent.read(e: [u32; 14]) -> SdlEvent {
+    let low = (e[3] & 0xff).to_u8()
+    match e[0] {
+        0x100 => .Quit
+        0x200 => if low == 12 { .FocusGained { window: e[2] } } else if low == 13 { .FocusLost { window: e[2] } } else { .Other }
+        0x300 => if e[3] >> 8 & 0xff != 0 { .Other } else { .KeyDown { scancode: e[4], held: (e[6] & 0xffff).to_u16() } }
+        0x301 => .KeyUp { scancode: e[4], held: (e[6] & 0xffff).to_u16() }
+        0x400 => .MouseMotion { x: signed(e[5]), y: signed(e[6]), delta_x: signed(e[7]), delta_y: signed(e[8]) }
+        0x401 | 0x402 => .MouseButton { button: (e[4] & 0xff).to_u8(), pressed: e[0] == 0x401 }
+        0x403 => .MouseWheel { x: signed(e[4]), y: signed(e[5]), flipped: e[6] == 1 }
+        0x650 => .ControllerAxis { instance: signed(e[2]), axis: low, value: (signed((e[4] & 0xffff) << 16) >> 16).to_i16() }
+        0x651 | 0x652 => .ControllerButton { instance: signed(e[2]), button: low, pressed: e[0] == 0x651 }
+        0x653 => .ControllerAdded { index: signed(e[2]) }
+        0x654 => .ControllerRemoved { instance: signed(e[2]) }
+        _ => .Other
+    }
+}

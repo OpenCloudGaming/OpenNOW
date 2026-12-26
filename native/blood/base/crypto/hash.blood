@@ -1,0 +1,123 @@
+namespace base.crypto
+
+@derive(Copy, Eq, Show)
+pub enum Hash { Md5, Sha1, Sha256, Sha384, Sha512 }
+
+pub fn Hash.size(h: Hash) -> u64 {
+    match h { .Md5 => 16, .Sha1 => 20, .Sha256 => 32, .Sha384 => 48, .Sha512 => 64 }
+}
+
+priv fn md_of(h: Hash) -> Md needs { Native } {
+    match h {
+        .Md5 => Native.md5()
+        .Sha1 => Native.sha1()
+        .Sha256 => Native.sha256()
+        .Sha384 => Native.sha384()
+        .Sha512 => Native.sha512()
+    }
+}
+
+/// A digest taken over data that arrives in pieces: `new`, `update`, then `finish`.
+pub linear struct Hasher {
+    priv ctx: MdCtx
+    priv hash: Hash
+}
+
+pub fn Hasher.new(hash: Hash) -> Hasher needs { Native } {
+    let ctx = Native.md_ctx_new()
+    assert Native.digest_init(ctx, md_of(hash), .None) == 1
+    Hasher { ctx, hash }
+}
+
+pub fn Hasher.update(mut h: Hasher, data: [u8]) needs { Native } {
+    assert Native.digest_update(h.ctx, data) == 1
+}
+
+/// Writes the digest to `out`, which must be exactly `Hash.size()` bytes.
+pub fn Hasher.finish_into(move h: Hasher, mut out: [u8]) needs { Native } {
+    let Hasher { ctx, hash } = move h
+    assert out.len() == hash.size()
+    assert Native.digest_final(ctx, mut out, .None) == 1
+    Native.md_ctx_free(ctx)
+}
+
+pub fn Hasher.finish(move h: Hasher) -> Vec<u8> needs { Native } {
+    let out = Vec.filled<u8>(h.hash.size(), 0)
+    Hasher.finish_into(move h, mut out)
+    out
+}
+
+/// Lowercase hex of the digest, as `format!("{:x}", ..)` prints it.
+pub fn Hasher.finish_hex(move h: Hasher) -> str needs { Native } { std.enc.hex_str(Hasher.finish(move h)) }
+
+priv fn digest(hash: Hash, data: [u8], mut out: [u8]) needs { Native } {
+    let h = Hasher.new(hash)
+    h.update(data)
+    Hasher.finish_into(move h, mut out)
+}
+
+pub fn md5(data: [u8]) -> [u8; 16] needs { Native } {
+    let out: [u8; 16] = [0u8; 16]
+    digest(.Md5, data, mut out)
+    out
+}
+
+pub fn sha1(data: [u8]) -> [u8; 20] needs { Native } {
+    let out: [u8; 20] = [0u8; 20]
+    digest(.Sha1, data, mut out)
+    out
+}
+
+pub fn sha256(data: [u8]) -> [u8; 32] needs { Native } {
+    let out: [u8; 32] = [0u8; 32]
+    digest(.Sha256, data, mut out)
+    out
+}
+
+
+pub fn sha256_hex(data: [u8]) -> str needs { Native } { std.enc.hex_str(sha256(data)) }
+
+/// HMAC with one key, reusable for many messages: `update` any number of times, then `finish_into`,
+/// which also readies it for the next message.
+pub linear struct Hmac {
+    priv ctx: HmacCtx
+    priv hash: Hash
+}
+
+pub fn Hmac.new(hash: Hash, key: [u8]) -> Hmac needs { Native } {
+    let ctx = Native.hmac_new()
+    let empty: [u8; 1] = [0u8; 1]
+    let ok = if key.len() == 0 {
+        Native.hmac_init(ctx, .Some(empty), 0, .Some(md_of(hash)), .None)
+    } else {
+        Native.hmac_init(ctx, .Some(key), c_len(key.len()), .Some(md_of(hash)), .None)
+    }
+    assert ok == 1
+    Hmac { ctx, hash }
+}
+
+pub fn Hmac.update(mut h: Hmac, data: [u8]) needs { Native } {
+    assert Native.hmac_update(h.ctx, data) == 1
+}
+
+/// Writes the tag to `out`, which must be exactly `Hash.size()` bytes.
+pub fn Hmac.finish_into(mut h: Hmac, mut out: [u8]) needs { Native } {
+    assert out.len() == h.hash.size()
+    let len: u32 = 0
+    assert Native.hmac_final(h.ctx, mut out, mut len) == 1
+    assert Native.hmac_init(h.ctx, .None, 0, .None, .None) == 1
+}
+
+pub fn Hmac.release(move h: Hmac) needs { Native } {
+    let Hmac { ctx, .. } = move h
+    Native.hmac_free(ctx)
+}
+
+pub fn hmac(hash: Hash, key: [u8], data: [u8]) -> Vec<u8> needs { Native } {
+    let h = Hmac.new(hash, key)
+    h.update(data)
+    let out = Vec.filled<u8>(hash.size(), 0)
+    h.finish_into(mut out)
+    Hmac.release(move h)
+    out
+}

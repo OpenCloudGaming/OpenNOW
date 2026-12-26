@@ -1,0 +1,50 @@
+/// What the media layer reports, mirroring the event types of `str0m::media`.
+namespace webrtc.media
+
+@derive(Eq)
+pub struct MediaAdded { pub mid: Mid, pub kind: MediaKind, pub direction: Direction, pub simulcast: Option<Simulcast> }
+
+@derive(Copy, Eq)
+pub struct MediaChanged { pub mid: Mid, pub direction: Direction }
+
+@derive(Eq)
+pub struct Simulcast { pub send: Vec<SimulcastLayer>, pub recv: Vec<SimulcastLayer> }
+
+@derive(Eq)
+pub struct SimulcastLayer { pub rid: Rid, pub attributes: Option<Vec<(str, str)>> = .None }
+
+/// One frame put back together from its packets.
+pub struct MediaData {
+    pub mid: Mid
+    pub pt: Pt
+    pub rid: Option<Rid>
+    pub params: webrtc.format.PayloadParams
+    pub time: MediaTime
+    /// When the frame's first packet arrived.
+    pub network_time: u64
+    pub seq_start: webrtc.rtp.SeqNo
+    pub seq_end: webrtc.rtp.SeqNo
+    /// False when packets before this frame are missing.
+    pub contiguous: bool
+    pub data: Vec<u8>
+    pub ext_vals: webrtc.rtp.ExtensionValues
+    pub codec_extra: webrtc.format.CodecExtra
+    pub last_sender_info: Option<webrtc.rtp.SenderInfo>
+    pub audio_start_of_talk_spurt: bool
+}
+
+pub fn MediaData.is_keyframe(d: MediaData) -> bool {
+    match d.codec_extra { .None => false, .H264(k) => k, .H265(k) => k }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyframeRequestKind { Pli, Fir }
+
+@derive(Copy, Eq)
+pub struct KeyframeRequest { pub mid: Mid, pub rid: Option<Rid>, pub kind: KeyframeRequestKind }
+
+@derive(Copy, Eq)
+pub struct SenderFeedback { pub mid: Mid, pub rid: Option<Rid>, pub received_at: u64, pub sender_info: webrtc.rtp.SenderInfo }
+
+@derive(Copy, Eq)
+pub struct StreamPaused { pub ssrc: webrtc.rtp.Ssrc, pub mid: Mid, pub rid: Option<Rid>, pub paused: bool }

@@ -1,0 +1,137 @@
+namespace core_gfn.gfn
+
+/// Each line of testdata/service.jsonl holds a few calls on one service, the answers a local server
+/// gave the Rust service, every request Rust sent and every result it returned. Blood must send the
+/// same requests and return the same text. `compare.py --record` writes such a file, and
+/// CATALOG_SERVICE_PARITY names a longer one.
+test "every catalog service call matches the recorded rust one" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("CATALOG_SERVICE_PARITY") } ?? "core_gfn/catalog/testdata/service.jsonl"
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let seen: u64 = 0
+        let bad: u64 = 0
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
+            if line.is_empty() { continue }
+            seen += 1
+            let got = replayed(js(line))?
+            if !line.ends_with(",\"rust\":$got}") {
+                bad += 1
+                if bad <= 200 { std.sys.Stdio.eprintln("case $seen\nrust  ${js(line).index("rust").to_value().to_text()}\nblood $got") }
+            }
+        }
+        std.sys.Stdio.eprintln("$seen catalog scenarios compared, $bad differ")
+        assert bad == 0 && seen >= 40
+    }
+}
+
+/// What the recorded calls send and return here.
+priv fn replayed(recorded: core_app.json.Value) -> str needs { ServiceWork, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError } {
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    let url = rig.server.url()
+    rig.s.endpoints.public_graphql = "$url/public"
+    rig.s.endpoints.account_linking = "$url/linking"
+    rig.s.endpoints.server_info = .Some("$url/vpc")
+    sign_in_as(rig.s, "fixture-account")
+    rig.s.accounts.state.with { a => a.generation = 0 }
+    let (requests, results) = answered_by(rig.server, recorded.index("case").index("routes").to_value(), recorded.index("rust").index("sent").len()) { =>
+        let calls = recorded.index("case").index("calls")
+        let results: Vec<core_app.json.Value> = []
+        for i in 0..calls.len() { results.push(steady(recorded_call(rig.s, calls.index_at(i).index("call").str_or(""), calls.index_at(i).index("params").to_value()))) }
+        results
+    }
+    let sent: Vec<core_app.json.Value> = []
+    for request in requests { sent.push(sent_parts(request)) }
+    core_app.json.Object.new().with("results", core_app.json.array(move results)).with("sent", core_app.json.array(move sent)).into_value().to_text().replace(url, "URL")
+}
+
+/// Runs `work` while the server answers `count` requests by `routes`, a list of `[text in the
+/// request, status, body]`: the first unused match answers, then the last match, then `{}`.
+@inline
+priv fn answered_by(server: base.fixture.Server, routes: core_app.json.Value, count: u64, work: () -> Vec<core_app.json.Value>) -> (Vec<str>, Vec<core_app.json.Value>) needs { ServiceWork, std.tasks.Tasks } {
+    scope {
+        let serving = fork {
+            let used: Mutex<Vec<u64>> = Mutex.new([])
+            let requests = server.answer(count) { request => used.with { mut used => routed(routes, request, mut used) } }
+            let _ = Mutex.into_inner(move used)
+            requests
+        }
+        let results = work()
+        (std.tasks.Task.join_ok(move serving), move results)
+    }
+}
+
+priv fn routed(routes: core_app.json.Value, request: str, mut used: Vec<u64>) -> str {
+    let last: Option<u64> = .None
+    for i in 0..routes.len() {
+        if !request.contains(routes.index_at(i).index_at(0).str_or("")) { continue }
+        last = .Some(i)
+        if !used.contains(i) { break }
+    }
+    let .Some(place) = last else { return answered(200, "{}") }
+    used.push(place)
+    answered((routes.index_at(place).index_at(1).as_u64() ?? 0).to_u16(), routes.index_at(place).index_at(2).to_value().to_text())
+}
+
+priv fn recorded_call(s: GfnService, name: str, move params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } {
+    let settings = js("{}")
+    if params.index("scope").is_null() { params = scoped(s, params.to_text()) }
+    let called = match name {
+        "languages" => try s.catalog_languages(params, settings)
+        "definitions" => try s.catalog_definitions(params, settings)
+        "game" => try s.catalog_game(params, settings)
+        "library" => try s.library_catalog(params, settings)
+        "local" => try s.store_local_catalog(params, settings)
+        "store" => try s.store_catalog(params, settings)
+        "presentation" => try s.store_presentation(params, settings)
+        "favorites" => try s.catalog_favorites(settings)
+        "inspect" => try s.catalog_launch_inspect(params, settings)
+        "store_launch" => try s.store_launch_inspect(params, .None, settings)
+        _ => try s.catalog_mutate(name, params, settings)
+    }
+    match move called { .Ok(value) => value, .Err(e) => core_app.json.array([core_app.json.string(e.code), core_app.json.string(e.message)]) }
+}
+
+/// `value` without the times and the hash that differ from run to run.
+priv fn steady(move value: core_app.json.Value) -> core_app.json.Value {
+    match move value {
+        .Array(items) => {
+            let out: Vec<core_app.json.Value> = []
+            for item in items { out.push(steady(item.clone())) }
+            core_app.json.array(move out)
+        }
+        .Object(members) => {
+            let out = core_app.json.Object.new()
+            for i in 0..members.len() {
+                let key = members.key_at(i)
+                let member = members.value_at(i).to_owned()
+                let kept: core_app.json.Value = if key == "catalogContext" { core_app.json.string("HASH") } else if (key == "fetchedAt" || key == "expiresAt") && member.as_u64().is_some() { core_app.json.string("TIME") } else { steady(move member) }
+                out.insert(key.to_owned(), move kept)
+            }
+            out.into_value()
+        }
+        other => other
+    }
+}
+
+/// `line` without the random `huId` of a storefront request.
+priv fn without_attempt(line: str) -> str {
+    let at = line.find("&huId=") ?? return line.clone()
+    "${line[0..at]}&huId=ID${line[at + 38..line.len()]}"
+}
+
+/// A request as `[first line, headers in order, body]`, without its host.
+priv fn sent_parts(request: str) -> core_app.json.Value {
+    let body = base.fixture.body_of(request)
+    let head: str = request[0..request.len() - body.len()].clone()
+    let lines = head.split("\r\n")
+    let headers: Vec<str> = []
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let name = std.text.ascii_lower_str(lines[i][0..colon].clone())
+        if name != "host" { headers.push("$name:${lines[i][colon + 1..lines[i].len()].trim()}") }
+    }
+    headers.sort()
+    core_app.json.array([core_app.json.string(without_attempt(lines[0])), core_app.json.strings(headers), core_app.json.string(body)])
+}

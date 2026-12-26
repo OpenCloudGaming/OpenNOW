@@ -1,0 +1,155 @@
+/// A Vulkan device, buffers and readback for the frame producer's tests and `parity/frames/`.
+namespace platform_linux
+
+/// A device of the test's own standing in for Qt's.
+pub struct Bench {
+    pub gpu: RenderGpu
+    pub render: VulkanRenderDevice
+    pub pool: u64
+    pub command: u64
+}
+
+pub fn Bench.open() -> Option<Bench> needs { Host } fails { vk.Failure } {
+    let entry = match vk.Entry.load() {
+        .Ok(loaded) => loaded,
+        .Err(reason) => {
+            sys.log("skipped, no Vulkan loader: $reason")
+            return .None
+        },
+    }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let app = vk.ApplicationInfo { api_version: vk.API_VERSION_1_2 }.put(mut s)
+    let instance = entry.create_instance(vk.InstanceCreateInfo { p_application_info: app })?
+    let devices = instance.physical_devices()?
+    devices.retain { d => platform_linux.physical_device_allowed(instance.get_physical_device_properties(d).device_type) }
+    if devices.is_empty() {
+        sys.log("skipped, no Vulkan device")
+        instance.destroy_instance()
+        return .None
+    }
+    let physical = devices[0]
+    let families = instance.queue_families(physical)
+    let family: u32 = 0
+    while families[family].queue_flags & vk.QUEUE_GRAPHICS_BIT == 0 { family += 1 }
+    let queues = vk.DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: s.put_f32s([1.0]) }
+    let extensions = [vk.KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, vk.EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        vk.EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, vk.EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME]
+    let offered = instance.device_extension_names(physical)?
+    let wanted: Vec<str> = []
+    for name in extensions { if offered.contains(name) { wanted.push(name.clone()) } }
+    let handle = instance.create_device(physical, vk.DeviceCreateInfo {
+        p_next: vk.PhysicalDeviceTimelineSemaphoreFeatures { timeline_semaphore: 1 }.put(mut s)
+        queue_create_info_count: 1
+        p_queue_create_infos: queues.put(mut s)
+        enabled_extension_count: wanted.len().to_u32()
+        pp_enabled_extension_names: s.put_strs(wanted)
+    })?
+    let device = instance.device(handle)
+    let pool = device.create_command_pool(vk.CommandPoolCreateInfo {
+        flags: vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+        queue_family_index: family
+    })?
+    let command = device.allocate_command_buffer(pool)?
+    let render = VulkanRenderDevice {
+        instance: instance.handle, physical_device: physical, device: handle
+        queue: device.get_device_queue(family, 0), queue_family: family
+        dmabuf_import_enabled: wanted.len() == 4, dmabuf_buffer_import_enabled: false
+    }
+    .Some(Bench { gpu: RenderGpu { instance, physical, device }, render, pool, command })
+}
+
+pub fn Bench.close(b: Bench) needs { Host } {
+    b.gpu.device.destroy_command_pool(b.pool)
+    b.gpu.device.destroy_device()
+    b.gpu.instance.destroy_instance()
+}
+
+pub fn Bench.begin(b: Bench) needs { Host } fails { vk.Failure } {
+    b.gpu.device.reset_command_buffer(b.command, 0)?
+    b.gpu.device.begin_command_buffer(b.command, vk.CommandBufferBeginInfo {})?
+}
+
+/// Runs what was recorded and waits for it.
+pub fn Bench.finish(b: Bench) needs { Host } fails { vk.Failure } {
+    b.gpu.device.end_command_buffer(b.command)?
+    let s = sys.Scratch.new()
+    defer s.release()
+    b.gpu.device.queue_submit(b.render.queue, [vk.SubmitInfo { command_buffer_count: 1, p_command_buffers: s.put_u64s([b.command]) }], 0)?
+    b.gpu.device.queue_wait_idle(b.render.queue)?
+}
+
+pub fn Bench.buffer(b: Bench, size: u64, usage: u32) -> SandBuffer needs { Host } fails { vk.Failure, Error } {
+    let device = b.gpu.device
+    let buffer = device.create_buffer(vk.BufferCreateInfo { size, usage })?
+    let needs_bytes = device.get_buffer_memory_requirements(buffer)
+    let memory_type = b.gpu.memory_type(needs_bytes.memory_type_bits, vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT)?
+    let memory = device.allocate_memory(vk.MemoryAllocateInfo { allocation_size: needs_bytes.size, memory_type_index: memory_type })?
+    device.bind_buffer_memory(buffer, memory, 0)?
+    SandBuffer { buffer, memory }
+}
+
+pub fn Bench.write(b: Bench, to: SandBuffer, bytes: [u8]) needs { Host } fails { vk.Failure } {
+    let mapped = b.gpu.device.map_memory(to.memory, 0, bytes.len(), 0)?
+    let _ = sys.C.copy_in(mapped, bytes, bytes.len())
+    b.gpu.device.unmap_memory(to.memory)
+}
+
+pub fn Bench.read(b: Bench, from: SandBuffer, count: u64) -> Vec<u8> needs { Host } fails { vk.Failure } {
+    let mapped = b.gpu.device.map_memory(from.memory, 0, count, 0)?
+    let bytes = sys.load_bytes(mapped, count)
+    b.gpu.device.unmap_memory(from.memory)
+    bytes
+}
+
+pub fn Bench.barrier(b: Bench, image: u64, old_layout: i32, new_layout: i32) needs { Host } {
+    let any_access = vk.ACCESS_MEMORY_READ_BIT | vk.ACCESS_MEMORY_WRITE_BIT
+    b.gpu.image_barriers(b.command, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, [vk.ImageMemoryBarrier {
+        old_layout, new_layout, image
+        src_access_mask: if old_layout == vk.IMAGE_LAYOUT_UNDEFINED { 0 } else { any_access }
+        dst_access_mask: any_access
+        src_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        subresource_range: GPU_COLOR_RANGE
+    }])
+}
+
+pub fn whole_image(offset: u64, width: u32, height: u32) -> vk.BufferImageCopy {
+    vk.BufferImageCopy { buffer_offset: offset, image_subresource: GPU_COLOR_LAYER, image_extent: vk.Extent3D { width, height, depth: 1 } }
+}
+
+/// Records a copy of a sampled image into `to`.
+pub fn Bench.copy_out(b: Bench, image: u64, to: SandBuffer, offset: u64, width: u32, height: u32) needs { Host } {
+    b.barrier(image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    b.gpu.device.cmd_copy_image_to_buffer(b.command, image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.buffer, [whole_image(offset, width, height)])
+    b.barrier(image, vk.IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    b.gpu.device.cmd_pipeline_barrier(b.command, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_HOST_BIT, 0, [], [vk.BufferMemoryBarrier {
+        src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT
+        dst_access_mask: vk.ACCESS_HOST_READ_BIT
+        src_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        buffer: to.buffer
+        size: vk.WHOLE_SIZE
+    }], [])
+}
+
+/// Gives `slot` an output like the producer's own that can also be read back.
+pub fn Bench.make_readable(
+    b: Bench, mut p: LinuxFrameProducer, slot: u64, width: u32, height: u32, texture_format: GpuTextureFormat,
+) -> GpuImage needs { Host } fails { Error } {
+    p.ensure_renderer(texture_format)?
+    let .Some(index) = p.renderer_index(texture_format) else { fail Error.NotRunning }
+    let usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT
+    let output = b.gpu.create_image(width, height, texture_format.vulkan_format(), usage)?
+    let framebuffer = b.gpu.create_framebuffer(p.renderers[index].render_pass, output.view, width, height)?
+    p.slots[slot].resources = .Some(SlotResources { width, height, texture_format, output, framebuffer })
+    output
+}
+
+/// A timeline semaphore already at 1.
+pub fn Bench.signaled(b: Bench) -> u64 needs { Host } fails { vk.Failure } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let kind = vk.SemaphoreTypeCreateInfo { semaphore_type: vk.SEMAPHORE_TYPE_TIMELINE, initial_value: 1 }
+    b.gpu.device.create_semaphore(vk.SemaphoreCreateInfo { p_next: kind.put(mut s) })?
+}

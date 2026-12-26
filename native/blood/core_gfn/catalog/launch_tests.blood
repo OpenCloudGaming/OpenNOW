@@ -1,0 +1,143 @@
+/// The tests of `catalog_actions/tests.rs` that need no server, under their Rust names.
+namespace core_gfn.gfn.catalog_actions
+
+priv fn app(status: str, selected: bool, favorite: bool) -> core_app.json.Value {
+    core_app.json.literal("{\"id\":\"parent-app\",\"title\":\"Fixture game\",\"library\":{\"favorited\":$favorite},\"gfn\":{\"playabilityState\":\"PLAYABLE\"},\"variants\":[{\"id\":\"123\",\"appStore\":\"STEAM\",\"gfn\":{\"status\":\"AVAILABLE\",\"library\":{\"status\":\"$status\",\"selected\":$selected,\"playStatus\":\"PLAYABLE\"}}},{\"id\":\"456\",\"appStore\":\"EPIC\",\"gfn\":{\"status\":\"AVAILABLE\",\"library\":{\"status\":\"NOT_OWNED\",\"selected\":false,\"playStatus\":\"UNKNOWN\"}}}]}")
+}
+
+priv fn mapped(app: core_app.json.Value) -> core_app.json.Value { core_gfn.gfn.catalog.app_to_game(app) ?? core_app.json.null() }
+
+priv fn access() -> core_app.json.Value {
+    core_app.json.literal(r#"{"definitions":{"stores":{"status":"success"}},"accounts":[{"provider":"STEAM","isRequired":false,"supportsLinking":true,"isConnected":false}],"subscriptions":[]}"#)
+}
+
+priv fn decided(game: core_app.json.Value, app_id: str, variant_id: str, account: core_app.json.Value, subscription: core_app.json.Value) -> LaunchStatus {
+    let decision = launch_decision(game, app_id, variant_id, account) { => subscription.clone() }
+    decision.status
+}
+
+priv fn status_of(game: core_app.json.Value, app_id: str, variant_id: str, subscription: core_app.json.Value) -> LaunchStatus {
+    decided(game, app_id, variant_id, access(), subscription)
+}
+
+priv fn text(value: str) -> core_app.json.Value { core_app.json.string(value) }
+
+test "selected store link and subscription requirements use current account metadata" {
+    let game = mapped(app("MANUAL", true, false))
+    let none = core_app.json.null()
+    let account = access()
+    core_gfn.gfn.catalog.put(mut account, "accounts/0/isRequired", core_app.json.bool(true))
+    assert decided(game, "parent-app", "123", account, none) == .LinkRequired
+    core_gfn.gfn.catalog.put(mut account, "accounts/0/isConnected", core_app.json.bool(true))
+    assert decided(game, "parent-app", "123", account, none) == .Ready
+    core_gfn.gfn.catalog.put(mut account, "accounts/0/status", text("expired"))
+    assert decided(game, "parent-app", "123", account, none) == .LinkRequired
+    core_gfn.gfn.catalog.put(mut account, "accounts/0/status", text("connected"))
+    core_gfn.gfn.catalog.put(mut game, "variants/0/subscription", text("STORE_PASS"))
+    assert decided(game, "parent-app", "123", account, none) == .SubscriptionRequired
+    core_gfn.gfn.catalog.put(mut account, "subscriptions", core_app.json.literal(r#"[{"id":"STORE_PASS"}]"#))
+    assert decided(game, "parent-app", "123", account, none) == .Ready
+    core_gfn.gfn.catalog.put(mut account, "definitions/stores/status", text("stale"))
+    assert decided(game, "parent-app", "123", account, none) == .MetadataUnconfirmed
+}
+
+test "nullable variant scope preserves required account linking" {
+    let game = mapped(app("PLATFORM_SYNC", true, false))
+    for required in [false, true] {
+        let definition = core_gfn.catalog_types.StoreDefinition.read(core_app.json.literal("{\"store\":\"STEAM\",\"label\":\"Steam\",\"features\":[],\"accountLinkingMetadata\":{\"supportedVariantIds\":null,\"isRequired\":$required}}"))?
+        let account = access()
+        core_gfn.gfn.catalog.put(mut account, "accounts/0", definition.connection_definition())
+        assert decided(game, "parent-app", "123", account, core_app.json.null()) == (if required { LaunchStatus.LinkRequired } else { LaunchStatus.Ready })
+    }
+}
+
+test "no subscription sentinel is normalized without bypassing real subscriptions" {
+    for subscription in ["null", "\"NONE\"", "\"STORE_PASS\"", "\"UNKNOWN_PASS\""] {
+        let metadata = app("PLATFORM_SYNC", true, false)
+        core_gfn.gfn.catalog.put(mut metadata, "variants/0/gfn/library/subscription", core_app.json.literal(subscription))
+        let game = mapped(metadata)
+        let required = subscription != "null" && subscription != "\"NONE\""
+        assert core_gfn.gfn.catalog.at(game, "variants/0/subscription") == (if required { subscription.clone() } else { "null" })
+        assert status_of(game, "parent-app", "123", core_app.json.null()) == (if required { LaunchStatus.SubscriptionRequired } else { LaunchStatus.Ready })
+    }
+}
+
+test "exact selected variant policy never infers ownership from aggregate or labels" {
+    let game = mapped(app("MANUAL", true, true))
+    let none = core_app.json.null()
+    for key in ["isInLibrary", "accountLinked", "favorited"] { game.set(key, core_app.json.bool(true)) }
+    game.set("paymentModels", core_app.json.literal(r#"[{"__typename":"FreeToPlayPaymentModel"}]"#))
+    core_gfn.gfn.catalog.put(mut game, "variants/1/subscription", text("GAME_PASS"))
+    assert status_of(game, "parent-app", "123", none) == .Ready
+    assert status_of(game, "parent-app", "456", none) == .OwnershipRequired
+    for id in ["789", "0", "2147483648", "parent-app"] { assert status_of(game, "parent-app", id, none) == .MetadataUnconfirmed }
+    assert status_of(game, "other-app", "123", none) == .MetadataUnconfirmed
+}
+
+test "library status and missing readiness are explicit" {
+    let none = core_app.json.null()
+    let cases: [(str, LaunchStatus); 5] = [
+        ("MANUAL", .Ready), ("PLATFORM_SYNC", .Ready), ("NOT_OWNED", .OwnershipRequired)
+        ("IN_LIBRARY", .MetadataUnconfirmed), ("UNKNOWN", .MetadataUnconfirmed)
+    ]
+    for case in cases {
+        let game = mapped(app(case.0, true, false))
+        for play in ["null", "\"UNKNOWN\"", "\"PLAYABLE\""] {
+            core_gfn.gfn.catalog.put(mut game, "variants/0/playStatus", core_app.json.literal(play))
+            assert status_of(game, "parent-app", "123", none) == case.1
+        }
+        core_gfn.gfn.catalog.put(mut game, "variants/0/playStatus", text("NOT_PLAYABLE"))
+        assert status_of(game, "parent-app", "123", none) == .Unavailable
+    }
+    for key in ["libraryStatus", "gfnStatus", "librarySelected"] {
+        let game = mapped(app("MANUAL", true, false))
+        core_gfn.gfn.catalog.put(mut game, "variants/0/$key", .Null)
+        assert status_of(game, "parent-app", "123", none) == .MetadataUnconfirmed
+    }
+    assert status_of(mapped(app("MANUAL", false, false)), "parent-app", "123", none) == .SelectionRequired
+}
+
+test "patch maintenance membership and missing app metadata block launch" {
+    let baseline = mapped(app("MANUAL", true, false))
+    let none = core_app.json.null()
+    let statuses: [(str, LaunchStatus); 4] = [
+        ("PATCHING", .Patching), ("SERVER_MAINTENANCE", .Maintenance), ("UNAVAILABLE", .Unavailable), ("UNKNOWN", .MetadataUnconfirmed)
+    ]
+    for case in statuses {
+        let game = baseline.clone()
+        core_gfn.gfn.catalog.put(mut game, "variants/0/gfnStatus", text(case.0))
+        assert status_of(game, "parent-app", "123", none) == case.1
+    }
+    let states: [(str, LaunchStatus); 4] = [
+        ("null", .MetadataUnconfirmed), ("\"UNKNOWN\"", .MetadataUnconfirmed)
+        ("\"UNPLAYABLE_DUE_TO_UPGRADE\"", .SubscriptionRequired), ("\"UNPLAYABLE_DUE_TO_TIME_CAPPED_LIMIT\"", .SubscriptionRequired)
+    ]
+    for case in states {
+        let game = baseline.clone()
+        game.set("playabilityState", core_app.json.literal(case.0))
+        assert status_of(game, "parent-app", "123", none) == case.1
+    }
+    let game = baseline.clone()
+    game.set("membershipTierLabel", text("Performance"))
+    let memberships: [(str, LaunchStatus); 4] = [
+        ("null", .MetadataUnconfirmed), (r#"{"membershipTier":"FREE"}"#, .SubscriptionRequired)
+        (r#"{"membershipTier":"ULTIMATE","isGamePlayAllowed":true}"#, .Ready)
+        (r#"{"membershipTier":"ULTIMATE","isGamePlayAllowed":false}"#, .SubscriptionRequired)
+    ]
+    for case in memberships { assert status_of(game, "parent-app", "123", core_app.json.literal(case.0)) == case.1 }
+}
+
+test "membership requirements preserve all existing tier cases in the shared policy" {
+    let cases: [(str, str, LaunchStatus); 12] = [
+        ("Premium", "FREE", .SubscriptionRequired), ("Performance", " Free Tier ", .SubscriptionRequired)
+        ("Ultimate", "free-tier", .SubscriptionRequired), ("Premium", "PERFORMANCE", .Ready), ("Premium", "Priority", .Ready)
+        ("", "FREE", .Ready), ("  ", "", .Ready), (" FREE ", "FREE", .Ready), ("Free Tier", "", .Ready), ("free-tier", "", .Ready)
+        ("Premium", "", .MetadataUnconfirmed), ("Premium", " ", .MetadataUnconfirmed)
+    ]
+    for case in cases {
+        let game = mapped(app("MANUAL", true, false))
+        game.set("membershipTierLabel", text(case.0))
+        let subscription = core_app.json.Object.new().with("membershipTier", text(case.1)).into_value()
+        assert status_of(game, "parent-app", "123", subscription) == case.2
+    }
+}

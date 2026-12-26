@@ -1,0 +1,288 @@
+/// Writes the one shape of Matroska file OpenNOW records: a video track and an Opus track, in clusters
+/// of at most five seconds, with an index at the end.
+namespace platform
+
+priv const CLUSTER_MS: u64 = 5_000
+priv const OPUS_PRE_SKIP: u64 = 312
+/// The one-byte element size that means "until the parent ends".
+priv const UNKNOWN_SIZE: u8 = 0xff
+/// Every entry of the seek table takes this many bytes, so it can be filled in later.
+priv const SEEK_ENTRY_BYTES: u64 = 21
+/// Where an entry's position is within it.
+priv const SEEK_POSITION_AT: u64 = 13
+
+@derive(Copy)
+enum MkvTrack { Video, Audio }
+
+priv fn MkvTrack.number(t: MkvTrack) -> u8 { match t { .Video => 1, .Audio => 2 } }
+
+struct MkvVideo {
+    codec_id: str
+    codec_private: Vec<u8>
+    width: u32
+    height: u32
+    /// Ticks per second of the video timestamps.
+    clock_rate: u32
+}
+
+@derive(Copy)
+priv struct Cue {
+    time_ms: u64
+    track: u8
+    /// The cluster's place in the segment, and the block's place in the cluster.
+    cluster: u64
+    block: u64
+}
+
+linear struct MkvWriter {
+    file: std.os.Fd
+    video_clock_rate: u32
+    position: u64
+    segment_start: u64
+    /// Where the seek table's entry for the index is.
+    cues_entry: u64
+    cues: Vec<Cue> = []
+    cluster_ms: Option<u64> = .None
+    /// Offset of the open cluster in the segment, and of its contents in the file.
+    cluster: u64 = 0
+    cluster_body: u64 = 0
+    video_cued: bool = false
+    audio_cued: bool = false
+}
+
+priv fn push_id(mut out: Vec<u8>, id: u32) {
+    for shift in [24u32, 16, 8, 0] { if id >> shift != 0 { out.push(((id >> shift) & 0xff).to_u8()) } }
+}
+
+/// The shortest size field that does not read as "unknown", which is every value bit set.
+priv fn push_size(mut out: Vec<u8>, size: u64) {
+    let width: u64 = 1
+    while size >= (1u64 << (width * 7)) - 1 { width += 1 }
+    let marked = size | (1u64 << (width * 7))
+    for at in 0..width { out.push(((marked >> ((width - 1 - at) * 8)) & 0xff).to_u8()) }
+}
+
+priv fn push_element(mut out: Vec<u8>, id: u32, body: [u8]) {
+    push_id(mut out, id)
+    push_size(mut out, body.len)
+    out.push_bytes(body)
+}
+
+priv fn push_uint(mut out: Vec<u8>, id: u32, value: u64) {
+    let width: u64 = 1
+    while width < 8 && value >> (width * 8) != 0 { width += 1 }
+    push_id(mut out, id)
+    push_size(mut out, width)
+    for at in 0..width { out.push(((value >> ((width - 1 - at) * 8)) & 0xff).to_u8()) }
+}
+
+/// An element that starts with the checksum of the rest of it.
+priv fn push_checked_element(mut out: Vec<u8>, id: u32, body: [u8]) {
+    push_id(mut out, id)
+    push_size(mut out, body.len + 6)
+    out.push(0xbf)
+    out.push(0x84)
+    out.push_u32_le(std.hash.crc32(body))
+    out.push_bytes(body)
+}
+
+priv fn push_seek_entry(mut out: Vec<u8>, id: u32) {
+    out.push_bytes([0x4du8, 0xbb, 0x92, 0x53, 0xab, 0x84])
+    out.push_u32_be(id)
+    out.push_bytes([0x53u8, 0xac, 0x88])
+    out.push_u64_be(0)
+}
+
+/// Fills a seek entry's place with an element readers skip.
+priv fn empty_seek_entry() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(SEEK_ENTRY_BYTES, 0u8)
+    out[0] = 0xec
+    out[1] = 0x93
+    out
+}
+
+fn opus_head(channels: u8) -> Vec<u8> {
+    let out = b"OpusHead\x01".to_vec()
+    out.push(std.num.clamp(channels, 1, 2))
+    out.push_u16_le(OPUS_PRE_SKIP.to_u16())
+    out.push_u32_le(48_000)
+    out.push_bytes([0u8, 0, 0])
+    out
+}
+
+priv fn track_start(track: MkvTrack, kind: u64, codec_id: str, codec_private: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_uint(mut out, 0xd7, track.number().to_u64())
+    push_uint(mut out, 0x73c5, track.number().to_u64())
+    push_uint(mut out, 0x83, kind)
+    push_uint(mut out, 0x9c, 0)
+    push_element(mut out, 0x86, codec_id)
+    if codec_private.len > 0 { push_element(mut out, 0x63a2, codec_private) }
+    out
+}
+
+priv fn video_track(video: MkvVideo) -> Vec<u8> {
+    let out = track_start(.Video, 1, video.codec_id, video.codec_private)
+    let picture: Vec<u8> = []
+    push_uint(mut picture, 0xb0, video.width.to_u64())
+    push_uint(mut picture, 0xba, video.height.to_u64())
+    push_element(mut out, 0xe0, picture)
+    out
+}
+
+priv fn audio_track(channels: u8) -> Vec<u8> {
+    let out = track_start(.Audio, 2, "A_OPUS", opus_head(channels))
+    push_uint(mut out, 0x56aa, OPUS_PRE_SKIP * 1_000_000_000 / 48_000)
+    push_uint(mut out, 0x56bb, 80_000_000)
+    let sound: Vec<u8> = [0xb5, 0x88]
+    sound.push_u64_be(std.f64.to_bits(48_000.0))
+    push_uint(mut sound, 0x9f, std.num.clamp(channels, 1, 2).to_u64())
+    push_element(mut out, 0xe1, sound)
+    out
+}
+
+priv struct MkvHeader {
+    bytes: Vec<u8>
+    segment_start: u64
+    cues_entry: u64
+}
+
+fn mkv_header(video: MkvVideo, channels: u8) -> MkvHeader {
+    let ebml: Vec<u8> = []
+    push_uint(mut ebml, 0x4286, 1)
+    push_uint(mut ebml, 0x42f7, 1)
+    push_uint(mut ebml, 0x42f2, 4)
+    push_uint(mut ebml, 0x42f3, 8)
+    push_element(mut ebml, 0x4282, "matroska")
+    push_uint(mut ebml, 0x4287, 4)
+    push_uint(mut ebml, 0x4285, 2)
+    let out: Vec<u8> = []
+    push_element(mut out, 0x1a45_dfa3, ebml)
+    push_id(mut out, 0x1853_8067)
+    out.push(UNKNOWN_SIZE)
+    let segment_start = out.len()
+
+    let seeks: Vec<u8> = []
+    push_seek_entry(mut seeks, 0x1549_a966)
+    push_seek_entry(mut seeks, 0x1654_ae6b)
+    seeks.push_bytes(empty_seek_entry())
+    seeks.push_bytes(empty_seek_entry())
+    push_seek_entry(mut seeks, 0x1c53_bb6b)
+    push_element(mut out, 0x114d_9b74, seeks)
+    let first_entry = out.len() - seeks.len()
+
+    let info_at = out.len() - segment_start
+    let info: Vec<u8> = []
+    push_uint(mut info, 0x2a_d7b1, 1_000_000)
+    push_element(mut info, 0x4d80, "oxideav")
+    push_element(mut info, 0x5741, "oxideav")
+    push_checked_element(mut out, 0x1549_a966, info)
+
+    let tracks_at = out.len() - segment_start
+    let tracks: Vec<u8> = []
+    push_element(mut tracks, 0xae, video_track(video))
+    push_element(mut tracks, 0xae, audio_track(channels))
+    push_checked_element(mut out, 0x1654_ae6b, tracks)
+
+    out.put_u64_be(first_entry + SEEK_POSITION_AT, info_at)
+    out.put_u64_be(first_entry + SEEK_ENTRY_BYTES + SEEK_POSITION_AT, tracks_at)
+    MkvHeader { bytes: move out, segment_start, cues_entry: first_entry + 4 * SEEK_ENTRY_BYTES }
+}
+
+/// Takes over `file`, also when the header cannot be written.
+fn MkvWriter.start(move file: std.os.Fd, video: MkvVideo, channels: u8) -> MkvWriter needs { RecordingFiles } fails { std.sys.IoError } {
+    let header = mkv_header(video, channels)
+    match try RecordingFiles.append(file, header.bytes) {
+        .Ok(_) => MkvWriter {
+            file: move file, video_clock_rate: std.num.max(video.clock_rate, 1), position: header.bytes.len(), segment_start: header.segment_start
+            cues_entry: header.cues_entry
+        }
+        .Err(error) => {
+            RecordingFiles.close(move file)
+            fail error
+        }
+    }
+}
+
+fn MkvWriter.close(move w: MkvWriter) needs { RecordingFiles } {
+    let MkvWriter { file, .. } = move w
+    RecordingFiles.close(move file)
+}
+
+/// `ticks / rate` in milliseconds, rounded down.
+priv fn ticks_to_ms(ticks: u64, rate: u32) -> u64 {
+    let per_second = rate.to_u64()
+    (ticks / per_second).saturating_mul(1_000).saturating_add(ticks % per_second * 1_000 / per_second)
+}
+
+fn MkvWriter.write(mut w: MkvWriter, track: MkvTrack, pts: u64, keyframe: bool, data: [u8]) needs { RecordingFiles } fails { std.sys.IoError } {
+    let time_ms = ticks_to_ms(pts, if track is .Video { w.video_clock_rate } else { 48_000 })
+    let out: Vec<u8> = Vec.with_capacity(data.len + 32)
+    let start = w.cluster_ms ?? 0
+    if w.cluster_ms.is_none() || time_ms < start || time_ms - start > CLUSTER_MS {
+        w.cluster = w.position - w.segment_start
+        push_id(mut out, 0x1f43_b675)
+        out.push(UNKNOWN_SIZE)
+        w.cluster_body = w.position + out.len()
+        push_uint(mut out, 0xe7, time_ms)
+        w.cluster_ms = .Some(time_ms)
+        w.video_cued = false
+        w.audio_cued = false
+        start = time_ms
+    }
+    let indexed = match track { .Video => w.video_cued || !keyframe, .Audio => w.audio_cued }
+    if !indexed {
+        w.cues.push(Cue { time_ms, track: track.number(), cluster: w.cluster, block: w.position + out.len() - w.cluster_body })
+        match track { .Video => { w.video_cued = true }, .Audio => { w.audio_cued = true } }
+    }
+    push_id(mut out, 0xa3)
+    push_size(mut out, data.len + 4)
+    out.push(0x80 | track.number())
+    out.push_u16_be((time_ms - start).to_u16())
+    out.push(if keyframe { 0x80 } else { 0 })
+    out.push_bytes(data)
+    RecordingFiles.append(w.file, out)?
+    w.position += out.len()
+}
+
+/// The index, with every cue of one time under the same point.
+priv fn cue_points(cues: Vec<Cue>) -> Vec<u8> {
+    let sorted: Vec<Cue> = Vec.with_capacity(cues.len())
+    for cue in cues {
+        let at = sorted.len()
+        while at > 0 && sorted[at - 1].time_ms > cue.time_ms { at -= 1 }
+        let _ = try sorted.insert(at, cue)
+    }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < sorted.len() {
+        let time_ms = sorted[at].time_ms
+        let point: Vec<u8> = []
+        push_uint(mut point, 0xb3, time_ms)
+        while at < sorted.len() && sorted[at].time_ms == time_ms {
+            let place: Vec<u8> = []
+            push_uint(mut place, 0xf7, sorted[at].track.to_u64())
+            push_uint(mut place, 0xf1, sorted[at].cluster)
+            push_uint(mut place, 0xf0, sorted[at].block)
+            push_element(mut point, 0xb7, place)
+            at += 1
+        }
+        push_element(mut out, 0xbb, point)
+    }
+    out
+}
+
+/// Adds the index and points the seek table at it.
+fn MkvWriter.finish(mut w: MkvWriter) needs { RecordingFiles } fails { std.sys.IoError } {
+    if w.cues.is_empty() {
+        RecordingFiles.overwrite(w.file, w.cues_entry, empty_seek_entry())?
+        return
+    }
+    let index: Vec<u8> = []
+    push_checked_element(mut index, 0x1c53_bb6b, cue_points(w.cues))
+    RecordingFiles.append(w.file, index)?
+    let place: Vec<u8> = []
+    place.push_u64_be(w.position - w.segment_start)
+    w.position += index.len()
+    RecordingFiles.overwrite(w.file, w.cues_entry + SEEK_POSITION_AT, place)?
+}

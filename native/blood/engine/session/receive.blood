@@ -1,0 +1,113 @@
+/// What each event from the transport means for the session.
+namespace engine.session
+
+/// Handles one transport event. `true` means the loop is over.
+fn FeedbackState.forward(mut st: FeedbackState, s: SessionScope, event: transport.NvstReceiveEvent) -> bool needs { SessionLink, protocol.log.LogSink } {
+    if !s.is_current() { return true }
+    match event {
+        .MicrophoneError { message } => protocol.log.log_line("WARN", "microphone", message)
+        .FrameProgressStall { idle_for, recovery_required, .. } => {
+            if !recovery_required { s.log("warn", "Produced-frame stall for ${engine.time.debug(idle_for)}; requested a fresh keyframe") }
+        }
+        .RecoveryNeeded { recovery } => {
+            // The receiver repairs a gap itself. A keyframe request here would turn every repair by
+            // reference invalidation back into a keyframe.
+            if recovery is .PacketGap { missing } {
+                s.log("warn", "Recovering NVST packet gap: ${missing.first}..=${missing.last}")
+            } else {
+                return s.attempt_recovery(mut st.recovery_attempts, recovery_debug(recovery))
+            }
+        }
+        .Lifecycle { state } => match state {
+            .RecoveryRequired => return s.attempt_recovery(mut st.recovery_attempts, "authenticated media timeout")
+            .Stopped { cause } => {
+                s.terminate("nvst-transport-stopped", "NVST receiver stopped unexpectedly (${cause.text()})")
+                return true
+            }
+            .Running => {
+                s.lifecycle.with({ mut current => current.state = .Connected })
+                report_status(s, "streaming", "NVST SRTP video receiver is running")
+            }
+            .Paused => report_status(s, "paused", "NVST SRTP video receiver is paused")
+        }
+        .Dropped { reason } => match reason {
+            // The decode queue is short on purpose. A full one means this frame is late, not that the
+            // session is dead.
+            .MediaConsumerBackpressured => {
+                SessionLink.request_keyframe()
+                s.log("warn", "Dropped a backpressured NVST video frame and requested a fresh keyframe")
+            }
+            .MediaConsumerClosed => {
+                let after = match st.last_decoder_error { .Some(error) => " after $error", .None => "" }
+                s.terminate("media-consumer-closed", "NVST receiver stopped because the decoded media path closed$after")
+                return true
+            }
+            // Expected while a gap waits for its keyframe; one message per datagram would flood the shell.
+            .AwaitingStartOfFrame | .StaleRtpPacket { .. } | .DuplicateRtpPacket { .. } => {}
+            _ => s.log("debug", "Dropped NVST datagram: ${drop_debug(reason)}")
+        }
+        .TransportReady { stage } => {
+            let out = engine.json.Object.new()
+            out.set_str("phase", stage)
+            let _ = s.send("nvst-transport-ready", move out)
+        }
+        .InputReady { version } => {
+            let out = engine.json.Object.new()
+            out.set_u64("protocolVersion", version.to_u64())
+            let _ = s.send("input-ready", move out)
+        }
+        .InputUnavailable { reason } => {
+            protocol.log.log_line("WARN", "nvst-input", "input-unavailable reason=$reason")
+            let out = engine.json.Object.new()
+            out.set_str("reason", reason)
+            let _ = s.send("input-unavailable", move out)
+        }
+        .UserInput => {
+            st.control.timer = .Some(transport.NvstSessionTimer { timer_type: 4, seconds_left: 0, active: false })
+            st.control.flush(s, st.start_id)
+        }
+        .SessionTimer { timer } => {
+            st.control.timer = .Some(timer)
+            st.control.flush(s, st.start_id)
+        }
+        .TextRejected { reason } => {
+            st.control.text_error = .Some(reason.clone())
+            st.control.flush(s, st.start_id)
+        }
+        .CursorCapture { captured } => {
+            st.control.composited = .Some(captured)
+            st.control.flush(s, st.start_id)
+        }
+        .Cursor { message } => SessionLink.apply_cursor(st.start_id, message)
+        .ServerTermination { termination } => {
+            end_by_server(s, st.start_id, termination)
+            return true
+        }
+        .FrameProgressResumed | .Frame { .. } => {}
+    }
+    false
+}
+
+priv fn report_status(s: SessionScope, status: str, message: str) {
+    let out = engine.json.Object.new()
+    out.set_str("status", status)
+    out.set_str("message", message)
+    let _ = s.send("status", move out)
+}
+
+priv fn end_by_server(s: SessionScope, start_id: str, t: transport.NvstServerTermination) needs { SessionLink, protocol.log.LogSink } {
+    let code = ""
+    std.text.push_hex_u64(mut code, t.extended_code.to_u64(), 8)
+    let out = engine.json.Object.new()
+    out.set_str("source", "nvst-server")
+    out.set_str("startId", start_id)
+    out.set_str("code", "server-terminated")
+    out.set_u64("wireCode", t.wire_code.to_u64())
+    out.set("shutdownReason", match t.shutdown_reason { .Some(n) => std.json.Value.from_u64(n.to_u64()), .None => .Null })
+    out.set_u64("reason", t.reason.to_u64())
+    out.set_bool("sessionAlive", t.session_alive)
+    out.set_u64("extendedCode", t.extended_code.to_u64())
+    out.set_bool("resumable", t.resumable())
+    out.set_str("disposition", t.disposition())
+    s.terminate_with("server-terminated", "The server ended the streaming session (0x$code)", out.finish())
+}

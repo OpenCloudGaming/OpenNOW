@@ -1,0 +1,174 @@
+namespace core_gfn.gfn
+
+/// Each case of testdata/flows.jsonl is a run of calls on one Rust service, with the answers a local
+/// server gave to each call. For every call it holds the result, the requests Rust sent, the owner of
+/// the running session and its ID. Blood must give the same text. GFN_SESSION_FLOWS names a longer
+/// recording. Random IDs are recorded as "*", the device ID as "DEVICE" and times as 0.
+test "runs of session calls match the recorded rust ones" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("GFN_SESSION_FLOWS") } ?? "core_gfn/gfn/testdata/flows.jsonl"
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()), core_gfn.text.UtcClock } {
+        let (seen, calls, bad) = (0u64, 0u64, 0u64)
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
+            if line.is_empty() { continue }
+            seen += 1
+            let case = js(line)
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let signed_in = auth_fixture("account-a")
+            if case.index("provider").is_object() {
+                signed_in.provider = recorded_provider(case.index("provider"))
+                rig.s.accounts.state.with { a => a.providers = [signed_in.provider.clone()] }
+                put_session(rig.s.accounts, signed_in)
+            }
+            let host = rig.server.url().replace("http://", "")
+            for i in 0..case.index("steps").len() {
+                calls += 1
+                let step = case.index("steps").index_at(i).to_value()
+                let expected = case.index("rust").index_at(i).str_or("")
+                let count = js(expected).index_at(1).len()
+                let (requests, results) = serve(rig.server, step_replies(step, count)) { => [flow_result(rig.s, step, signed_in)] }
+                let sent: Vec<str> = []
+                for request in requests { sent.push(without_random_id(request)) }
+                let got = core_app.json.array([results[0].clone(), core_app.json.strings(sent), owner_value(rig.s), running(rig.s).index("sessionId").to_value()]).to_text().replace(host, "HOST").replace(rig.s.accounts.device_id(), "DEVICE")
+                got = without_times(got)
+                if got != expected {
+                    bad += 1
+                    if bad <= 20 {
+                        let at = first_difference(expected, got)
+                        std.sys.Stdio.eprintln("case $seen call $i ${step.index("op").str_or("")} ${step.index("params").to_value().to_text()}\n  rust  ${around(expected, at)}\n  blood ${around(got, at)}")
+                    }
+                    break
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("$seen runs, $calls calls compared, $bad runs differ")
+        assert bad == 0 && seen >= 60
+    }
+}
+
+priv fn recorded_provider(value: core_app.json.Ref) -> LoginProvider {
+    LoginProvider {
+        idp_id: value.index("idpId").str_or("")
+        code: value.index("code").str_or("")
+        display_name: value.index("displayName").str_or("")
+        streaming_service_url: value.index("streamingServiceUrl").str_or("")
+        priority: value.index("priority").as_i64() ?? 0
+    }
+}
+
+/// The first `count` answers of `step`, and 404 where Rust asked for more.
+priv fn step_replies(step: core_app.json.Value, count: u64) -> Vec<(u16, str)> {
+    let replies: Vec<(u16, str)> = []
+    for i in 0..count {
+        let reply = step.index("replies").index_at(i)
+        if reply.is_null() { replies.push((404, "{}")) } else { replies.push(((reply.index_at(0).as_u64() ?? 0).to_u16(), reply.index_at(1).str_or(""))) }
+    }
+    replies
+}
+
+priv fn without_random_id(request: str) -> str {
+    let marker = "\"SubSessionId\",\"value\":\""
+    let .Ok(at) = try request.find(marker) else { return request.clone() }
+    let start = at + marker.len()
+    "${request[0..start]}*${request[start + 36..request.len()]}"
+}
+
+/// Replaces every current time in milliseconds by 0.
+priv fn without_times(text: str) -> str {
+    let kept: Vec<u8> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = i
+        while end < bytes.len() && bytes[end] >= '0' && bytes[end] <= '9' { end += 1 }
+        if end - i == 13 && bytes[i] == '1' && (bytes[i + 1] == '7' || bytes[i + 1] == '8') { kept.push('0') } else {
+            if end == i { end = i + 1 }
+            for k in i..end { kept.push(bytes[k]) }
+        }
+        i = end
+    }
+    std.text.from_utf8_lossy(kept)
+}
+
+priv fn first_difference(a: str, b: str) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let i: u64 = 0
+    while i < x.len() && i < y.len() && x[i] == y[i] { i += 1 }
+    i
+}
+
+/// `text` from a little before `at`.
+priv fn around(text: str, at: u64) -> str {
+    let bytes: [u8] = text
+    let from = at.saturating_sub(160)
+    std.text.from_utf8_lossy(bytes[from..std.num.min(bytes.len(), at + 240)])
+}
+
+priv fn owner_value(s: GfnService) -> core_app.json.Value {
+    s.routing.with { mut routing => match routing.active_owner {
+        .Some(owner) => core_app.json.array([
+            core_app.json.string(owner.auth.user.user_id)
+            core_app.json.string(owner.session_id)
+            core_app.json.u64(owner.last_published_generation)
+            match owner.allocation_generation { .Some(generation) => core_app.json.u64(generation), .None => core_app.json.null() }
+        ])
+        .None => core_app.json.null()
+    } }
+}
+
+/// Signs in another account, or the same one with an expired credential.
+priv fn change_owner(s: GfnService, params: core_app.json.Value, signed_in: AuthSession) -> core_app.json.Value needs { std.sys.Clock } {
+    let next = signed_in.clone()
+    next.user.user_id = params.index("userId").str_or("")
+    next.tokens.access_token = params.index("token").str_or("")
+    if params.index("expired").as_str() is .Some(id) {
+        next.tokens.id_token = .Some(id.to_owned())
+        next.tokens.id_token_expires_at = .Some(now_ms() - 1)
+    }
+    s.accounts.state.with { a =>
+        a.session = .Some(next.clone())
+        a.generation += 1
+        a.refresh_retry_ns = .None
+    }
+    core_app.json.empty_object()
+}
+
+priv fn flow_result(s: GfnService, step: core_app.json.Value, signed_in: AuthSession) -> core_app.json.Value needs { SessionWork } {
+    let params = step.index("params").to_value()
+    let settings = step.index("settings").to_value()
+    if params.index("scope").is_str("CURRENT") {
+        let (session, generation) = s.accounts.state.with { a => (a.session.clone(), a.generation) }
+        params.set("scope", account_scope(match session { .Some(current) => current.clone(), .None => signed_in.clone() }, generation))
+    }
+    let called = match step.index("op").str_or("") {
+        "create" => try s.create_session(params, settings, { profile => Result<core_app.json.Value, ServiceError>.Ok(profile.clone()) })
+        "finish" => match try s.finish_session_create(params.index("sessionId").str_or(""), params.index("accepted").is_true()) {
+            .Ok(outcome) => Result<core_app.json.Value, ServiceError>.Ok(core_app.json.string(if outcome == .HandedOff { "HandedOff" } else { "Cleaned" }))
+            .Err(e) => Result<core_app.json.Value, ServiceError>.Err(e.clone())
+        }
+        "poll" => try s.poll_session(params)
+        "stop" => try s.stop_session(params, settings)
+        "ack" => try s.acknowledge_session_end(params)
+        "active" => try s.active_session()
+        "reconcile" => try s.reconcile_active_session(params, settings)
+        "remote" => try s.remote_sessions(params, settings)
+        "claim" => try s.claim_session(params, settings)
+        "ad" => try s.report_session_ad(params)
+        "prepare" => try s.prepare_owned_stream(params, { given => Result<core_app.json.Value, ServiceError>.Ok(given.clone()) })
+        "connections" => try s.account_connections(settings)
+        "sync" => try s.sync_account_connection(params, settings)
+        "unlink" => try s.unlink_account_connection(params, settings)
+        "clear" => Result<core_app.json.Value, ServiceError>.Ok(s.clear_cache())
+        _ => Result<core_app.json.Value, ServiceError>.Ok(change_owner(s, params, signed_in))
+    }
+    match move called {
+        .Ok(value) => {
+            if value.index("operationId").is_string() { value.set("operationId", core_app.json.string("*")) }
+            core_app.json.Object.new().with("ok", move value).into_value()
+        }
+        .Err(e) => settled(.Err(move e))
+    }
+}

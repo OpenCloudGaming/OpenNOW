@@ -1,0 +1,135 @@
+namespace platform_macos
+
+priv fn convert_codes(p: ConversionParameters, depth: VideoBitDepth, codes: [f32; 3]) -> [f32; 3] {
+    let storage: f32 = if depth == .Ten { 64.0 / 65535.0 } else { 1.0 / 255.0 }
+    let y = (codes[0] * storage * p.sample_scale - p.luma_offset) * p.luma_scale
+    let cb = (codes[1] * storage * p.sample_scale - p.chroma_offset) * p.chroma_scale
+    let cr = (codes[2] * storage * p.sample_scale - p.chroma_offset) * p.chroma_scale
+    [y + p.red_cr * cr, y + p.green_cb * cb + p.green_cr * cr, y + p.blue_cb * cb]
+}
+
+priv fn near(actual: [f32; 3], expected: [f32; 3]) -> bool {
+    for i in 0..3 {
+        let difference = actual[i] - expected[i]
+        if difference >= 0.000002 || difference <= -0.000002 { return false }
+    }
+    true
+}
+
+priv struct CodeRange { black: f32, luma: f32, chroma: f32, midpoint: f32 }
+
+priv fn code_range(depth: VideoBitDepth, full_range: bool) -> CodeRange {
+    if depth == .Ten {
+        if full_range { CodeRange { black: 0.0, luma: 1023.0, chroma: 1023.0, midpoint: 512.0 } } else { CodeRange { black: 64.0, luma: 876.0, chroma: 896.0, midpoint: 512.0 } }
+    } else if full_range {
+        CodeRange { black: 0.0, luma: 255.0, chroma: 255.0, midpoint: 128.0 }
+    } else {
+        CodeRange { black: 16.0, luma: 219.0, chroma: 224.0, midpoint: 128.0 }
+    }
+}
+
+priv const DEPTHS: [VideoBitDepth; 2] = [.Eight, .Ten]
+priv const RANGES: [bool; 2] = [false, true]
+
+test "exact neutral chroma and black white endpoints in both ranges and depths" {
+    let levels: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0]
+    let matrices: [VideoColorSpace; 2] = [.Bt601, .Bt709]
+    for depth in DEPTHS {
+        for full_range in RANGES {
+            let range = code_range(depth, full_range)
+            for matrix in matrices {
+                let parameters = ConversionParameters.new(depth, full_range, matrix)
+                for level in levels {
+                    assert near(convert_codes(parameters, depth, [range.black + level * range.luma, range.midpoint, range.midpoint]), [level, level, level])
+                }
+            }
+        }
+    }
+}
+
+test "bt709 color vectors use range specific chroma gain" {
+    let colors: [[f32; 3]; 3] = [[0.8, 0.1, 0.2], [0.1, 0.8, 0.2], [0.2, 0.1, 0.8]]
+    for depth in DEPTHS {
+        for full_range in RANGES {
+            let range = code_range(depth, full_range)
+            let parameters = ConversionParameters.new(depth, full_range, .Bt709)
+            for rgb in colors {
+                let y: f32 = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+                let cb: f32 = (rgb[2] - y) / 1.8556
+                let cr: f32 = (rgb[0] - y) / 1.5748
+                assert near(convert_codes(parameters, depth, [range.black + y * range.luma, range.midpoint + cb * range.chroma, range.midpoint + cr * range.chroma]), rgb)
+            }
+        }
+    }
+}
+
+test "bt2020 pq code values preserve matrix precision in both ranges" {
+    let colors: [[f32; 3]; 5] = [[0.5080784, 0.5080784, 0.5080784], [0.7518271, 0.7518271, 0.7518271], [1.0, 1.0, 1.0], [0.7, 0.2, 0.4], [0.2, 0.8, 0.4]]
+    for full_range in RANGES {
+        let range = code_range(.Ten, full_range)
+        let parameters = ConversionParameters.new(.Ten, full_range, .Bt2020)
+        for rgb in colors {
+            let y: f32 = 0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2]
+            let cb: f32 = (rgb[2] - y) / 1.8814
+            let cr: f32 = (rgb[0] - y) / 1.4746
+            assert near(convert_codes(parameters, .Ten, [range.black + y * range.luma, 512.0 + cb * range.chroma, 512.0 + cr * range.chroma]), rgb)
+        }
+    }
+}
+
+test "p010 retains every legal luma step in rgb10 output" {
+    for full_range in RANGES {
+        let black: u32 = if full_range { 0 } else { 64 }
+        let white: u32 = if full_range { 1023 } else { 940 }
+        let parameters = ConversionParameters.new(.Ten, full_range, .Bt709)
+        let previous: i64 = -1
+        for code in black..=white {
+            let rgb = convert_codes(parameters, .Ten, [code.to_f32(), 512.0, 512.0])
+            let expected = (code - black).to_f32() / (white - black).to_f32()
+            assert near(rgb, [expected, expected, expected])
+            let quantized = (rgb[0] * 1023.0 + 0.5).to_i64()
+            assert quantized > previous
+            previous = quantized
+        }
+        assert previous == 1023
+    }
+}
+
+test "metal uniform layouts are packed floats" {
+    assert std.mem.size_of<ConversionParameters>() == 36 && std.mem.align_of<ConversionParameters>() == 4
+    assert std.mem.size_of<SpatialControls>() == 8
+}
+
+test "hdr never enters the perceptual sdr scaler" {
+    assert SpatialConfig.new(1920, 1080, 3840, 2160, .Rgba16Float).is_none()
+}
+
+test "spatial controls match mac source stage uniforms" {
+    let cases: [(u32, u32, f32, f32); 7] = [(0, 0, 0.0, 0.0), (10, 0, 1.0, 0.0), (15, 10, 1.5, 0.65), (5, 15, 0.5, 0.975), (15, 16, 1.5, 1.0), (15, 20, 1.5, 1.0), (std.u32.MAX, std.u32.MAX, 1.5, 1.0)]
+    for case in cases {
+        let controls = SpatialControls.new(case.0, case.1)
+        assert near([controls.sharpness, controls.denoise, 0.0], [case.2, case.3, 0.0])
+    }
+}
+
+test "spatial scaling requires enlargement on at least one axis" {
+    let refused: [(u32, u32); 6] = [(0, 0), (0, 1440), (2560, 0), (1920, 1080), (1280, 720), (2560, 720)]
+    for size in refused { assert SpatialConfig.new(1920, 1080, size.0, size.1, .Rgba8Unorm).is_none() }
+    let accepted: [(u32, u32); 4] = [(2560, 1440), (3840, 2160), (2560, 1080), (1920, 1440)]
+    for size in accepted { assert SpatialConfig.new(1920, 1080, size.0, size.1, .Rgba8Unorm).is_some() }
+}
+
+test "spatial allocations are bounded and reject invalid source sizes" {
+    let refused: [(u64, u64, u32, u32); 5] = [(0, 1080, 3840, 2160), (1920, 0, 3840, 2160), (1920, 1080, std.u32.MAX, std.u32.MAX), (1920, 1080, 8192, 8192), (std.u64.MAX, 1080, 3840, 2160)]
+    for size in refused { assert SpatialConfig.new(size.0, size.1, size.2, size.3, .Rgba8Unorm).is_none() }
+    assert SpatialConfig.new(3840, 2160, 7680, 4320, .Rgba8Unorm).is_some()
+}
+
+test "spatial configuration preserves sdr bit depth and keys size changes" {
+    let eight = SpatialConfig.new(1920, 1080, 3840, 2160, .Rgba8Unorm)
+    let ten = SpatialConfig.new(1920, 1080, 3840, 2160, .Rgb10a2Unorm)
+    assert eight.is_some() && ten.is_some() && eight != ten
+    if ten is .Some(config) { assert config.format == .Rgb10a2Unorm }
+    assert eight != SpatialConfig.new(1920, 1080, 2560, 1440, .Rgba8Unorm)
+    assert eight != SpatialConfig.new(1280, 720, 3840, 2160, .Rgba8Unorm)
+}

@@ -1,0 +1,20 @@
+/// Callback contexts: values a C callback finds again from the handle Apple passes back.
+namespace platform_macos
+
+/// Lends the boxed value to `f`, waiting when another callback holds it at this moment. `.None`
+/// means the handle was already released. `f` must be short and must not use the same handle.
+pub fn with_context<T: std.Storable + ?Discard, R>(handle: u64, f: |T| -> R from { f }) -> Option<R> {
+    let key = std.hot.box_key<T>()
+    loop {
+        match move std.hot.try_box_lease<T>(handle, key) {
+            .Claimed(held) => {
+                let (lease, value) = move held
+                let result = f(value)
+                std.hot.box_restore<T>(move lease, move value)
+                return .Some(result)
+            }
+            .Invalid => return .None
+            .Busy => ()
+        }
+    }
+}

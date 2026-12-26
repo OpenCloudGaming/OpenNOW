@@ -1,0 +1,44 @@
+namespace platform
+
+test "large movements are split without loss" {
+    provide { std.sys.Clock.Live } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let mouse = RawMouse.new(queue.share())
+        defer mouse.release()
+        mouse.motion(40_000, -40_000)
+        assert queue.take() == .Some(.MouseMove { delta_x: 32_767, delta_y: -32_768 })
+        assert queue.take() == .Some(.MouseMove { delta_x: 7_233, delta_y: -7_232 })
+        assert queue.take() == .None
+    }
+}
+
+test "a button is sent only when it changes, and only while capture is on" {
+    provide { std.sys.Clock.Live } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let mouse = RawMouse.new(queue.share())
+        defer mouse.release()
+        mouse.button(1, true)
+        assert queue.take() == .None
+        assert mouse.set_enabled(true)
+        assert !mouse.set_enabled(true)
+        for (button, pressed) in [(1u8, true), (3, true), (1, true), (1, false), (1, false)] { mouse.button(button, pressed) }
+        assert queue.take() == .Some(.MouseButton { button: 1, pressed: true })
+        assert queue.take() == .Some(.MouseButton { button: 3, pressed: true })
+        assert queue.take() == .Some(.MouseButton { button: 1, pressed: false })
+        assert mouse.holds_any()
+        assert mouse.set_enabled(false)
+        mouse.release_buttons()
+        assert queue.take() == .Some(.MouseButton { button: 3, pressed: false })
+        assert queue.take() == .None
+        assert !mouse.holds_any()
+    }
+}
+
+test "parts of a pixel add up to whole ones" {
+    let rest = Residual {}
+    assert rest.add(0.6, -0.5) == (0, 0)
+    assert rest.add(0.6, -0.5) == (1, -1)
+    assert rest.add(-0.5, 0.25) == (0, 0)
+}

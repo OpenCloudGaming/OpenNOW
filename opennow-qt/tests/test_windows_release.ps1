@@ -31,11 +31,20 @@ $root = Join-Path ([IO.Path]::GetTempPath()) "opennow-package-test-$([Guid]::New
 try {
     $deployment = New-Item -ItemType Directory "$root/deployment"
     $package = New-Item -ItemType Directory "$root/package/bin"
-    $names = @(Get-Content "$PSScriptRoot/../packaging/windows-release-binaries.txt")
-    $expected = @("OpenNOW.exe", "opennow-core.exe", "opennow-acceptance-verify.exe", "opennow-update-helper.exe", "opennow-streamer.exe", "opennow_streamer_ffi.dll")
+    $bloodNames = @(Get-Content "$PSScriptRoot/../packaging/windows-blood-binaries.txt")
+    $names = @(Get-Content "$PSScriptRoot/../packaging/windows-release-binaries.txt") + $bloodNames
+    $expected = @("OpenNOW.exe", "opennow-core.exe", "opennow-acceptance-verify.exe", "opennow-update-helper.exe", "opennow-streamer.exe", "opennow_streamer_ffi.dll",
+        "opennow-sdl2.dll", "opennow-opus.dll", "opennow-openh264.dll")
     if (Compare-Object $names $expected) { throw "Unexpected first-party binary contract" }
     foreach ($name in $names) {
         Set-Content "$deployment/$name" "signed $name"
+        Copy-Item "$deployment/$name" $package
+    }
+    $runtime = @("vcruntime140.dll", "msvcp140.dll")
+    foreach ($name in $runtime) {
+        Assert-Fails { Assert-OpenNowPackagePayload -Root "$root/package" -DeploymentRoot $deployment } "beside OpenNOW.exe: $name"
+        Assert-Fails { Assert-OpenNowSignedPackage -Root "$root/package" -SignedRoot $deployment } "beside OpenNOW.exe: $name"
+        Set-Content "$deployment/$name" "Microsoft's $name"
         Copy-Item "$deployment/$name" $package
     }
     Assert-OpenNowSignedPackage -Root "$root/package" -SignedRoot $deployment
@@ -85,10 +94,12 @@ cmake_minimum_required(VERSION 3.24)
 project(PackageContract NONE)
 set(OPENNOW_EXECUTABLE_NAME OpenNOW)
 set(CMAKE_INSTALL_BINDIR bin)
+option(OPENNOW_BLOOD_BACKEND "" ON)
 add_executable(opennow-qt IMPORTED)
 set_target_properties(opennow-qt PROPERTIES IMPORTED_LOCATION "$deployPath/OpenNOW.exe")
 include("$module")
 install(PROGRAMS "$deployPath/OpenNOW.exe" DESTINATION bin)
+install(FILES "$deployPath/vcruntime140.dll" "$deployPath/msvcp140.dll" DESTINATION bin)
 set(CPACK_PACKAGE_NAME PackageContract)
 set(CPACK_PACKAGE_VERSION 1.0.0)
 set(CPACK_GENERATOR ZIP)
@@ -102,6 +113,14 @@ include(CPack)
         if ((Get-FileHash "$root/installed/bin/$name").Hash -ne (Get-FileHash "$deployment/$name").Hash) {
             throw "CMake did not install the deployment copy of $name"
         }
+    }
+    cmake -S $source -B "$root/rust-build" -DOPENNOW_BLOOD_BACKEND=OFF
+    if ($LASTEXITCODE -ne 0) { throw "Rust fixture configuration failed" }
+    cmake --install "$root/rust-build" --prefix "$root/rust-installed"
+    if ($LASTEXITCODE -ne 0) { throw "Rust fixture installation failed" }
+    $rustNames = @((Get-ChildItem "$root/rust-installed/bin").Name)
+    if (Compare-Object $rustNames (@($names | Where-Object { $_ -notin $bloodNames }) + $runtime)) {
+        throw "Unexpected files in a Rust package: $rustNames"
     }
     cpack --config "$root/build/CPackConfig.cmake" -B "$root/archives"
     if ($LASTEXITCODE -ne 0) { throw "Fixture packaging failed" }
@@ -148,7 +167,8 @@ include(CPack)
     $verifyPackages = Get-CandidateStep "Verify portable ZIP payload"
     $signBinaries = Get-CandidateStep "Authenticode-sign application binaries"
     New-Item -ItemType Directory "$root/opennow-qt/packaging", "$root/build/release-artifacts", "$root/build/opennow-qt-release/Release" | Out-Null
-    Copy-Item "$PSScriptRoot/../packaging/windows-release.ps1", "$PSScriptRoot/../packaging/windows-release-binaries.txt" "$root/opennow-qt/packaging"
+    Copy-Item "$PSScriptRoot/../packaging/windows-release.ps1", "$PSScriptRoot/../packaging/windows-release-binaries.txt",
+        "$PSScriptRoot/../packaging/windows-blood-binaries.txt" "$root/opennow-qt/packaging"
     Copy-Item "$deployment/*" "$root/build/opennow-qt-release/Release"
     Copy-Item $zip.FullName "$root/build/release-artifacts/fixture.zip"
     $savedEnvironment = @{}

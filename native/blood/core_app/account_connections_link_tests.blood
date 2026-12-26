@@ -1,0 +1,186 @@
+namespace core_app.account_connections
+
+priv fn release_barrier(move barrier: Shared<std.sync.Barrier>) { Shared.release(move barrier) }
+
+/// Holds the second check, which comes after admission, until both callers are there.
+priv layer Account.Meeting(move admitted: Shared<std.sync.Barrier>, move calls: std.sync.Atomic<u64>): Account {
+    defer release_barrier(move admitted)
+    fn check() -> () fails { core_gfn.gfn.ServiceError } {
+        if calls.fetch_add(1, .AcqRel) == 1 { let _ = admitted.with { barrier => barrier.wait() } }
+    }
+}
+
+/// Adds attempts with nobody listening, and returns their cancellation flags.
+priv fn seed_link_attempts(service: AccountConnectionsService, count: u64) -> Vec<Shared<std.sync.WaitFlag>> needs { std.sys.Clock } {
+    let flags = Vec.new_linear<Shared<std.sync.WaitFlag>>()
+    for i in 0..count {
+        let cancelled = Shared.new(std.sync.WaitFlag.new())
+        flags.push_linear(cancelled.share())
+        let now = std.sys.Clock.now()
+        service.links.with { links => links.attempts.push_linear(LinkAttempt {
+            id: "abandoned-$i", provider: "STEAM", scope: "fixture", worker: .None, cancelled: move cancelled
+            expires_ns: now + LINK_LIFETIME_NS, callback: false, next_check_ns: now
+        }) }
+    }
+    flags
+}
+
+test "abandoned link attempts are pruned before admission" {
+    provide { Machine, Account.Same } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = server.url()
+        let known = definitions("STEAM", LINKING)
+        let context = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: known, requests }
+        let flags = seed_link_attempts(service, 8)
+        let params = json(r#"{"provider":"STEAM"}"#)
+        scope {
+            let serving = fork { server.answer(1) { _ => reply(200, r#"{"login_url":"https://example.com/link"}"#) } }
+            let full = refusal(try service.start_link(params, context))
+            service.links.with { links => for i in 0..8u64 { edit_attempt(mut links, attempt_position(links, "abandoned-$i") ?? 8, { mut attempt => attempt.expires_ns = 0 }) } }
+            let started = try service.start_link(params, context)
+            let _ = std.tasks.Task.join_ok(move serving)
+            let cancelled: u64 = 0
+            for flag in flags.view_linear() { if flag.with({ f => f.is_set() }) { cancelled += 1 } }
+            Vec.drain_with(move flags) { move flag => Shared.release(move flag) }
+            assert full == "Too many account-link attempts"
+            assert refusal(started) == "ok"
+            assert link_count(service) == 1
+            assert cancelled == 8
+        }
+        service.cancel_pending()
+        assert link_count(service) == 0
+    }
+}
+
+test "cancellation during the link URL fetch cannot install an attempt" {
+    provide { Machine, Account.Same } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = server.url()
+        let known = definitions("STEAM", LINKING)
+        let context = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: known, requests }
+        scope {
+            let serving = fork { server.answer(1) { _ =>
+                service.cancel_pending()
+                reply(200, r#"{"login_url":"https://example.com/link"}"#)
+            } }
+            let started = try service.start_link(json(r#"{"provider":"STEAM"}"#), context)
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert refusal(started) == "Account-link attempt was cancelled"
+        }
+        assert link_count(service) == 0
+    }
+}
+
+test "overlapping link admission never exceeds the limit" {
+    provide { Machine, Account.Same } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = server.url()
+        let known = definitions("STEAM", LINKING)
+        let context = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: known, requests }
+        let flags = seed_link_attempts(service, 7)
+        Vec.drain_with(move flags) { move flag => Shared.release(move flag) }
+        let params = json(r#"{"provider":"STEAM"}"#)
+        let admitted = Shared.new(std.sync.Barrier.new(2))
+        defer Shared.release(move admitted)
+        scope {
+            let serving = fork { server.answer(2) { _ => reply(200, r#"{"login_url":"https://example.com/link"}"#) } }
+            let one = fork { provide { Account.Meeting(admitted.share(), std.sync.Atomic.new(0u64)) } { refusal(try service.start_link(params, context)) } }
+            let two = fork { provide { Account.Meeting(admitted.share(), std.sync.Atomic.new(0u64)) } { refusal(try service.start_link(params, context)) } }
+            let outcomes: Vec<str> = [std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two)]
+            let _ = std.tasks.Task.join_ok(move serving)
+            assert outcomes.contains("ok")
+            assert outcomes.contains("Too many account-link attempts")
+        }
+        assert link_count(service) == 8
+    }
+}
+
+priv fn signed_in(move provider: str) -> Result<core_app.json.Value, core_app.Failure> {
+    .Ok(core_app.json.Object.new().with("platform", core_app.json.string(provider)).into_value())
+}
+
+/// Adds an attempt whose browser has come back.
+priv fn seed_signed_in(mut links: Links, scope_text: str) -> bool needs { std.sys.Threads, std.sys.Clock } {
+    match move std.sys.Thread.spawn("STEAM", std.sys.Thread.Options {}, { move provider => signed_in(move provider) }) {
+        .Ok(thread) => {
+            while !thread.is_finished() { std.sys.Clock.sleep(std.time.millis(1)) }
+            let now = std.sys.Clock.now()
+            links.attempts.push_linear(LinkAttempt {
+                id: "fixture", provider: "STEAM", scope: scope_text.clone(), worker: .Some(move thread), cancelled: Shared.new(std.sync.WaitFlag.new())
+                expires_ns: now + LINK_LIFETIME_NS, callback: false, next_check_ns: now
+            })
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+test "a link callback survives an unauthorized answer and waits for the authoritative connection" {
+    provide { Machine, Account.Same } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = server.url()
+        let known = definitions("STEAM", "[]")
+        let context = AccountContext { client, auth, generation: 4, graphql: url, als: url, definitions: known, requests }
+        let scope_text = scope_of(context)
+        assert service.links.with { links => seed_signed_in(mut links, scope_text) }
+        let served = std.sync.Atomic.new(0u64)
+        scope {
+            let serving = fork { server.answer(3) { _ => match served.fetch_add(1, .AcqRel) {
+                0 => reply(401, "{}")
+                1 => reply(200, r#"{"data":{"userAccount":{"subscriptions":[],"storesData":[]}}}"#)
+                _ => reply(200, account("2026-09-14T01:00:00Z", "SYNC_SUCCESS"))
+            } } }
+            let params = json(r#"{"attemptId":"fixture"}"#)
+            let refused = try service.poll_link(params, context)
+            let pending = try service.poll_link(params, context)
+            let soon = try service.poll_link(params, context)
+            service.links.with { links => edit_attempt(mut links, 0, { mut attempt => attempt.next_check_ns = 0 }) }
+            let done = try service.poll_link(params, context)
+            let seen = std.tasks.Task.join_ok(move serving)
+            assert seen.len() == 3
+            for request in seen { assert request.contains("userAccount") }
+            let .Err(error) = refused else { assert false; return }
+            assert error.code == "http_unauthorized"
+            let .Ok(value) = pending else { assert false; return }
+            assert value.index("status").is_str("pending")
+            assert value.index("phase").is_str("verifying_account")
+            let .Ok(second) = soon else { assert false; return }
+            assert second.index("status").is_str("pending")
+            let .Ok(last) = done else { assert false; return }
+            assert last.index("status").is_str("complete")
+        }
+        assert link_count(service) == 0
+    }
+}

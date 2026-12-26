@@ -1,0 +1,5 @@
+/// Port of opennow-streamer-hid.
+Package {
+    name: "hid"
+    entry: "hid.parity.main"
+}

@@ -1,0 +1,168 @@
+namespace platform
+
+priv const FRAME_BYTES: u64 = 16 + FRAME_OVERHEAD + 5
+
+priv fn limits(memory_bytes: u64, duration_secs: u64) -> protocol.ReplayBufferConfig {
+    protocol.ReplayBufferConfig { enabled: true, duration_secs, memory_bytes }
+}
+
+priv fn replayed(timestamp: u64, keyframe: bool, clock_rate_hz: u32 = 1, contiguous: bool = true, bytes: u64 = 16) -> EncodedFrame {
+    EncodedFrame {
+        mid: "video", codec: .H264, data: Vec.filled(bytes, 0u8), frame_index: .Some((timestamp & 0xFFFF_FFFF).to_u32()), timestamp
+        clock_rate_hz, keyframe, contiguous, ssrc: .None
+    }
+}
+
+priv fn started(memory_bytes: u64, duration_secs: u64) -> ReplayTap needs { std.sys.Clock } {
+    let tap = ReplayTap.new(Shared.new_atomic<u64>(0))
+    tap.start(limits(memory_bytes, duration_secs))
+    tap
+}
+
+/// The timestamps a snapshot holds now, or why there is none.
+priv fn exported(tap: ReplayTap) -> Vec<u64> needs { std.sys.Clock } fails { ReplayRefusal } {
+    let snapshot = tap.snapshot()?
+    let stamps: Vec<u64> = []
+    for at in 0..snapshot.frames.len() { if snapshot.frames.get(at) is .Some(kept) { stamps.push(kept.frame.timestamp) } }
+    snapshot.release()
+    stamps
+}
+
+priv fn refusal(tap: ReplayTap) -> Option<ReplayRefusal> needs { std.sys.Clock } {
+    match try exported(tap) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+test "a long chain is discarded until a new source keyframe" {
+    provide { std.sys.Clock.Live } {
+        let tap = started(100_000, 2)
+        for index in 0..10u64 { tap.publish(replayed(index, index == 0)) }
+        assert refusal(tap) == .Some(.NotReady)
+        tap.publish(replayed(10, true))
+        assert (try exported(tap)).ok() == .Some([10u64])
+        tap.release()
+    }
+}
+
+priv fn after(origin: std.time.Instant, millis: u64) -> std.time.Instant { std.time.Instant { ns: origin.ns + millis * 1_000_000 } }
+
+test "the audio offset uses its arrival once and then the source clock" {
+    let origin = std.time.Instant { ns: 5_000_000_000 }
+    let buffer = ReplayBuffer.new(limits(100_000, 30), origin)
+    let video = replayed(9_000_000, true, 90_000)
+    let audio = replayed(400_000, false, 48_000)
+    audio.codec = .Opus { channels: 2 }
+    buffer.push(video, 0, after(origin, 1_000))
+    buffer.push(audio, 0, after(origin, 1_100))
+    audio.timestamp += 960
+    buffer.push(audio, 0, after(origin, 1_500))
+    video.timestamp += 18_000
+    video.keyframe = false
+    buffer.push(video, 0, after(origin, 1_600))
+    let times: Vec<(u64, u64)> = []
+    for index in 0..buffer.frames.len() { if buffer.frames.get(index) is .Some(kept) { times.push((kept.time_ns / 1_000_000, kept.frame.timestamp)) } }
+    assert times == [(1_000u64, 9_000_000u64), (1_100, 400_000), (1_120, 400_960), (1_200, 9_018_000)]
+}
+
+test "a cancelled session keeps its reservation until its export is released" {
+    provide { std.sys.Clock.Live } {
+        let budget = Shared.new_atomic<u64>(0)
+        let old = ReplayTap.new(budget.share())
+        old.start(limits(FRAME_BYTES, 30))
+        old.publish(replayed(0, true))
+        let snapshot = match move (try old.snapshot()) { .Ok(s) => s, .Err(why) => {
+            old.release()
+            Shared.release_atomic(move budget)
+            fail why
+        } }
+        assert !snapshot.cancelled()
+        old.stop()
+        assert snapshot.cancelled()
+        let new = ReplayTap.new(budget.share())
+        new.start(limits(FRAME_BYTES, 30))
+        new.publish(replayed(0, true))
+        assert new.buffer.with_mutex({ b => b.frames.is_empty() })
+        snapshot.release()
+        new.publish(replayed(1, true))
+        assert refusal(new) == .None
+        new.release()
+        old.release()
+        Shared.release_atomic(move budget)
+    }
+}
+
+test "disabled replay keeps nothing" {
+    provide { std.sys.Clock.Live } {
+        let tap = ReplayTap.new(Shared.new_atomic<u64>(0))
+        tap.start(protocol.ReplayBufferConfig.from_settings(std.json.Value.Null))
+        tap.publish(replayed(0, true))
+        assert tap.buffer.with_mutex({ b => b.frames.capacity() }) == 0
+        assert refusal(tap) == .Some(.NotEnabled)
+        tap.release()
+    }
+}
+
+test "whole chains go at the byte limit and at the time limit" {
+    provide { std.sys.Clock.Live } {
+        for (memory_bytes, duration_secs) in [(3 * FRAME_BYTES, 100u64), (100_000, 2)] {
+            let tap = started(memory_bytes, duration_secs)
+            for index in 0..6u64 { tap.publish(replayed(index, index % 2 == 0)) }
+            assert (try exported(tap)).ok() == .Some([4u64, 5])
+            tap.release()
+        }
+    }
+}
+
+test "a discontinuity and a busy buffer both start over at a keyframe" {
+    provide { std.sys.Clock.Live } {
+        let tap = started(100_000, 30)
+        tap.publish(replayed(0, true))
+        tap.publish(replayed(1, false, 1, false))
+        tap.publish(replayed(2, false))
+        assert refusal(tap) == .Some(.NotReady)
+        tap.publish(replayed(3, true))
+        tap.buffer.with_mutex { _ => tap.publish(replayed(4, false)) }
+        assert refusal(tap) == .Some(.NotReady)
+        tap.publish(replayed(5, true))
+        assert (try exported(tap)).ok() == .Some([5u64])
+        tap.release()
+    }
+}
+
+test "an export reserves its bytes and blocks a second one" {
+    provide { std.sys.Clock.Live } {
+        let tap = started(2 * FRAME_BYTES, 30)
+        tap.publish(replayed(0, true))
+        let snapshot = match move (try tap.snapshot()) { .Ok(s) => s, .Err(why) => {
+            tap.release()
+            fail why
+        } }
+        for index in 1..5u64 { tap.publish(replayed(index, true)) }
+        assert refusal(tap) == .Some(.AlreadySaving)
+        assert tap.buffer.with_mutex({ b => b.bytes }) + tap.reserved.with({ r => r.load(.Acquire) }) <= 2 * FRAME_BYTES
+        snapshot.release()
+        assert (try exported(tap)).ok() == .Some([4u64])
+        tap.stop()
+        assert refusal(tap) == .Some(.NotEnabled)
+        tap.release()
+    }
+}
+
+test "oversized frames, clock changes and backward timestamps start over" {
+    provide { std.sys.Clock.Live } {
+        let tap = started(FRAME_BYTES, 30)
+        tap.publish(replayed(10, true))
+        tap.publish(replayed(9, false))
+        assert refusal(tap) == .Some(.NotReady)
+        tap.publish(replayed(10, true))
+        tap.publish(replayed(11, false, 2))
+        assert refusal(tap) == .Some(.NotReady)
+        tap.publish(replayed(0, true, 1, true, 17))
+        assert refusal(tap) == .Some(.NotReady)
+        tap.release()
+    }
+}
+
+test "a wrapped source clock keeps its elapsed time" {
+    let clock = ReplayClock { timestamp: 0xFFFF_FFFF, rate: 1, time_ns: 5_000_000_000, codec: .H264 }
+    assert clock.advance(replayed(1, true)) == .Some(7_000_000_000)
+}

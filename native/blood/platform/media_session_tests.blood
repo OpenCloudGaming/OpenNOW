@@ -1,0 +1,315 @@
+/// The session's queues and reports, and a whole Linux session that decodes a real stream in software.
+namespace platform
+
+/// A session without threads or a decoder, and the far ends of its channels.
+linear struct Rig {
+    session: MediaSession
+    media: LinuxMedia
+    graphics: RenderThreadGraphics
+    feedback: std.sync.Channel<MediaFeedback>
+    commands: std.sync.Channel<HostCommand>
+}
+
+fn Rig.new(stream: MediaStreamConfig) -> Rig needs { std.sys.Clock } {
+    let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+    let commands = std.sync.Channel.unbounded<HostCommand>()
+    let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+    let media = LinuxMedia.new(Vec.new_linear<platform_linux.LinuxSession>())
+    let pipeline = MediaPipeline.new(
+        OutputBuffers.new(CapturedInputQueue.new()), feedback.sink(), commands.sink(), Shared.new_atomic<u64>(0), stream.clone(), .Linux(media.share()),
+    )
+    let session = MediaSession { pipeline: move pipeline, frames: move frames, workers: Vec.new_linear<std.sys.Thread<()>>() }
+    Rig { session: move session, media: move media, graphics: move graphics, feedback: move feedback, commands: move commands }
+}
+
+fn Rig.release(move r: Rig) needs { MediaHost } {
+    let Rig { session, media, graphics, feedback, commands } = move r
+    session.stop()
+    media.release()
+    graphics.release()
+    feedback.release()
+    std.sync.Channel.close_drain(move commands) { move command => command.release() }
+}
+
+/// The next request to the host thread, in short.
+priv fn Rig.command(r: Rig) -> str {
+    match move r.commands.try_recv() {
+        .Err(_) => "",
+        .Ok(command) => match move command {
+            .Pause { paused } => "pause $paused",
+            .Stop => "stop",
+            other => {
+                other.release()
+                "other"
+            }
+        },
+    }
+}
+
+fn Rig.next(r: Rig) -> Option<MediaFeedback> { match r.feedback.try_recv() { .Ok(found) => .Some(found), .Err(_) => .None } }
+
+priv fn next_of(feedback: std.sync.Channel<MediaFeedback>, wanted: MediaFeedback -> bool) -> Option<MediaFeedback> {
+    for _ in 0..200 {
+        match feedback.recv_timeout(50_000_000) { .Ok(found) => if wanted(found) { return .Some(found) }, .Err(_) => () }
+    }
+    .None
+}
+
+priv fn frame_of(codec: MediaCodec, index: u32, data: [u8], keyframe: bool) -> EncodedFrame {
+    let audio = codec is .Opus(_)
+    EncodedFrame {
+        mid: if audio { "audio" } else { "video" }, codec: codec.clone(), data: data.to_vec(), frame_index: .Some(index)
+        timestamp: index.to_u64() * 3000, clock_rate_hz: if audio { 48_000 } else { 90_000 }, keyframe, contiguous: true, ssrc: .None
+    }
+}
+
+test "the video queue holds a quarter second within its limits" {
+    assert video_queue_capacity(0) == 2
+    for (fps, held) in [(30u32, 8u64), (60, 15), (120, 30), (240, 60)] { assert video_queue_capacity(fps) == held }
+    assert video_queue_capacity(u32.MAX) == 60
+}
+
+test "a session refuses frames while paused, once stopped, and in unknown codecs" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let sink = r.session.sink()
+        defer sink.release()
+        assert sink.push(frame_of(.Unsupported("vp9"), 1, [], true)) == .Unsupported
+        r.session.set_paused(true)
+        assert sink.push(frame_of(.H264, 1, [], false)) == .Paused
+        assert r.command() == "pause true"
+        r.session.set_paused(false)
+        assert sink.push(frame_of(.H264, 1, [0, 0, 0, 1, 0x65], true)) == .Queued
+        let control = r.session.control()
+        defer control.release()
+        control.stop()
+        assert sink.push(frame_of(.H264, 2, [], false)) == .Closed
+    } }
+}
+
+test "a stream that starts between keyframes asks for one" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let sink = r.session.sink()
+        defer sink.release()
+        assert sink.push(frame_of(.H264, 1, [0, 0, 0, 1, 1], false)) == .DroppedOldest
+        assert r.next() is .Some(.RequestKeyframe { mid, .. }) && mid == "video"
+        assert r.next() == .Some(.QueueDropped { media: "video", count: 1 })
+        for index in 0..10u32 { assert sink.push(frame_of(.Opus { channels: 2 }, index, [0xf8], true)) == .Queued }
+        assert sink.push(frame_of(.Opus { channels: 2 }, 10, [0xf8], true)) == .DroppedOldest
+        assert r.next() == .Some(.QueueDropped { media: "audio", count: 1 })
+    } }
+}
+
+test "stopping twice acts on the window and the sound once" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let control = r.session.control()
+        defer control.release()
+        control.stop()
+        assert r.command() == "stop"
+        assert r.session.pipeline.audio.pop().is_none() && r.session.pipeline.video.pop().is_none()
+        let _ = r.session.pipeline.output.push_audio([0.25, -0.25])
+        control.stop()
+        assert r.command().is_empty()
+        assert !r.session.pipeline.output.audio.with_mutex { audio => audio.len == 0 }
+    } }
+}
+
+test "a stopped session cuts its recording" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let sink = r.session.sink()
+        defer sink.release()
+        let control = r.session.control()
+        defer control.release()
+        let (_, receiver) = control.subscribe_recording()?
+        defer receiver.release()
+        assert sink.push(frame_of(.H264, 7, [0, 0, 0, 1, 0x65], true)) == .Queued
+        assert receiver.recv()?.frame_index == .Some(7)
+        control.stop()
+        assert (try receiver.recv()) == .Err(.Cut { reason: .Interrupted })
+    } }
+}
+
+priv fn at_ms(ms: u64) -> std.time.Instant { std.time.Instant { ns: ms * 1_000_000 } }
+
+test "keyframe requests repeat only after an unanswered interval" {
+    let waiting: Option<std.time.Instant> = .None
+    assert !keyframe_retry_due(mut waiting, at_ms(1000))
+    assert !keyframe_retry_due(mut waiting, at_ms(1249))
+    assert keyframe_retry_due(mut waiting, at_ms(1250))
+    assert !keyframe_retry_due(mut waiting, at_ms(1499))
+    assert keyframe_retry_due(mut waiting, at_ms(1500))
+}
+
+test "timestamps convert to microseconds without overflow" {
+    assert media_timestamp_us(180_000, 90_000) == 2_000_000
+    assert media_timestamp_us(48_000, 48_000) == 1_000_000
+    assert media_timestamp_us(u64.MAX, 90_000) == u64.MAX / 90_000
+    assert media_timestamp_us(42, 0) == 0
+}
+
+test "audio needs a sender and an RTP timestamp" {
+    let frame = frame_of(.Opus { channels: 2 }, 1, [0xf8], true)
+    assert linux_audio_packet(frame.clone()) is .Err(message) && message.contains("no sender source identifier")
+    assert linux_audio_packet(EncodedFrame { ssrc: .Some(7), timestamp: 0x1_0000_0000, ..frame.clone() }) is .Err(message) && message.contains("out-of-range")
+    assert linux_audio_packet(EncodedFrame { ssrc: .Some(7), ..frame }) is .Ok(_)
+}
+
+test "a decoded colour format is reported once per change" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig { codec: .H265, color_quality: .TenBit420, ..MediaStreamConfig.new() })
+        defer r.release()
+        let feed = LinuxFeed { pipeline: r.session.pipeline.share(), media: r.media.share() }
+        defer feed.release()
+        let reported: Option<MediaColorQuality> = .None
+        let small = platform_linux.StreamFormat.video_default(1280, 720)?
+        let large = platform_linux.StreamFormat.video_default(1920, 1080)?
+        let ten = platform_linux.StreamFormat { pixel_format: .P010, ..large }
+        let guess = platform_linux.StreamFormat { pixel_format: .Bgra8, ..large }
+        for (format, actual) in [
+            (large, Option<MediaColorQuality>.Some(.EightBit420)), (large, .None), (small, .None), (guess, .None), (ten, .Some(.TenBit420)), (ten, .None),
+        ] {
+            assert feed.handle_event(.FormatChanged { format }, mut reported)
+            assert r.next() == actual.map({ move quality => MediaFeedback.ColorFormatChanged { requested: .TenBit420, actual: quality } })
+        }
+    } }
+}
+
+test "a lost sound device is reported lost and then recovered" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        for (to, message) in [
+            (platform_linux.AudioBackend.Alsa, "ALSA accepted audio output after the PipeWire sink failed")
+            (.PipeWire, "PipeWire accepted audio output after the PipeWire sink failed")
+        ] {
+            let r = Rig.new(MediaStreamConfig.new())
+            defer r.release()
+            let feed = LinuxFeed { pipeline: r.session.pipeline.share(), media: r.media.share() }
+            defer feed.release()
+            let reported: Option<MediaColorQuality> = .None
+            assert feed.handle_event(.AudioOutputError { backend: .PipeWire, message: "Broken pipe" }, mut reported)
+            assert feed.handle_event(.AudioOutputRecovered { from: .PipeWire, to }, mut reported)
+            assert r.next() == .Some(.DeviceLost { subsystem: "PipeWire", recovered: false, message: .Some("Broken pipe") })
+            assert r.next() == .Some(.DeviceLost { subsystem: "PipeWire", recovered: true, message: .Some(message.clone()) })
+            assert r.next().is_none()
+            assert !feed.pipeline.is_stopped() && feed.pipeline.claim_keyframe_request()
+        }
+    } }
+}
+
+test "a failed decoder ends the session, and a lost one asks for a keyframe" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let feed = LinuxFeed { pipeline: r.session.pipeline.share(), media: r.media.share() }
+        defer feed.release()
+        let reported: Option<MediaColorQuality> = .None
+        r.media.mid.with_mutex { mut mid => mid = "video" }
+        assert feed.handle_event(.DeviceLost { subsystem: .Vulkan, reason: "gone" }, mut reported)
+        assert r.next() == .Some(.DeviceLost { subsystem: "Vulkan", recovered: false, message: .Some("gone") })
+        assert r.next() == .Some(.RequestKeyframe { mid: "video", reason: "Linux decoder device was lost" })
+        assert feed.handle_event(.NeedKeyframe, mut reported)
+        assert r.next().is_none()
+        assert !feed.handle_event(.Error { message: "broken" }, mut reported)
+        assert r.next() == .Some(.DecoderError { codec: "h264", message: "broken" })
+        assert feed.pipeline.is_stopped() && feed.pipeline.video.pop().is_none()
+    } }
+}
+
+test "colour is never reduced to fit a decoder" {
+    provide { std.Unsafe } { provide { MediaHost } {
+        let device: Option<platform_linux.SharedVulkanDevice> = .None
+        defer { if move device is .Some(d) { foreign(move d) } }
+        for (color_quality, preference, expected) in [
+            (MediaColorQuality.EightBit444, platform_linux.DecoderPreference.VulkanOnly, "4:4:4")
+            (.TenBit444, .VulkanOnly, "4:4:4"), (.TenBit420, .CudaOnly, "10-bit"), (.EightBit420, .VulkanOnly, "attached shared device")
+            (.TenBit420, .VulkanOnly, "attached shared device"), (.TenBit420, .SoftwareOnly, "8-bit 4:2:0 SDR only")
+            (.EightBit444, .SoftwareOnly, "8-bit 4:2:0 SDR only"), (.TenBit444, .SoftwareOnly, "8-bit 4:2:0 SDR only")
+        ] {
+            let stream = MediaStreamConfig { color_quality, ..MediaStreamConfig.new() }
+            match try linux_session_config(stream, "", preference, device) { .Ok(_) => assert false, .Err(e) => assert e.message.contains(expected) }
+        }
+        let hdr = MediaStreamConfig { codec: .H265, color_quality: .TenBit420, hdr: true, ..MediaStreamConfig.new() }
+        let config = linux_session_config(hdr, "speakers", .VaApiOnly, device)?
+        assert config.stream_format.color_transfer == .Pq && config.stream_format.pixel_format == .P010
+        assert config.audio is .Some(audio) && audio.output_device == "speakers"
+    } }
+}
+
+/// Three grey 64x64 keyframes from x264.
+priv const CLIP: [str; 3] = [
+    "000000016742c00adc426c0440000003004000000f23c489e00000000168ce0fc80000016588843a26280c9c9c9d75d75d75d75d75d75e"
+    "000000016742c00adc426c0440000003004000000f23c489e00000000168ce0fc8000001658882032898a0006e4e4e4ebaebaebaebaebaebaf"
+    "000000016742c00adc426c0440000003004000000f23c489e00000000168ce0fc80000016588840ca2628001b939393aebaebaebaebaebaebc"
+]
+
+test "a Linux session decodes a stream and hands its pictures to Qt" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.Unsafe } { provide { MediaHost } {
+        let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+        defer feedback.release()
+        let commands = std.sync.Channel.unbounded<HostCommand>()
+        defer std.sync.Channel.close_drain(move commands) { move command => command.release() }
+        let output = OutputBuffers.new(CapturedInputQueue.new())
+        defer output.release()
+        let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+        defer graphics.release()
+        defer frames.release()
+        graphics.initialize(GraphicsContext {
+            api: .Vulkan, instance: 1, physical_device: 2, device: 3, queue: 4, queue_family_index: 5
+            vulkan_dmabuf_import_enabled: false, vulkan_dmabuf_buffer_import_enabled: false
+        })?
+        let to_feedback = feedback.sink()
+        defer std.sync.Sink.release(move to_feedback)
+        let to_commands = commands.sink()
+        defer std.sync.Sink.release(move to_commands)
+        let replay_bytes = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move replay_bytes)
+        let stream = MediaStreamConfig { width: 64, height: 64, ..MediaStreamConfig.new() }
+        let selection = LinuxVideoSelection { path: .Hardware(.SoftwareOnly), use_vulkan_output: true, fallback_reason: .None }
+        let units: Vec<Vec<u8>> = []
+        for text in CLIP {
+            let unit: Vec<u8> = []
+            unit.push_hex_decoded(text)?
+            units.push(unit)
+        }
+        let device: Option<platform_linux.SharedVulkanDevice> = .None
+        defer { if move device is .Some(d) { d.release() } }
+        let session = match try MediaSession.start_embedded_linux(output, to_feedback, to_commands, replay_bytes, stream, "", frames, selection, device) {
+            .Ok(running) => running,
+            .Err(e) => {
+                // This machine has no FFmpeg 9 or no sound output.
+                std.test.skip(e.message)
+                graphics.shutdown()?
+                return
+            }
+        }
+        let sink = session.sink()
+        let outcomes: Vec<PushOutcome> = []
+        for index in 0..3u64 { outcomes.push(sink.push(frame_of(.H264, index.to_u32() + 1, units[index], true))) }
+        let accepted = next_of(feedback, { f => f is .VideoFrameAccepted { .. } })
+        let started = next_of(feedback, { f => f is .PlaybackStarted { .. } })
+        let published = frames.published_frames()
+        let picture = match try graphics.acquire_latest() {
+            .Ok(token) => {
+                let info = token.info()
+                token.release()
+                Option<GraphicsFrameInfo>.Some(info)
+            }
+            .Err(_) => Option<GraphicsFrameInfo>.None,
+        }
+        sink.release()
+        session.stop()
+        graphics.shutdown()?
+        assert outcomes == [PushOutcome.Queued, .Queued, .Queued]
+        assert accepted is .Some(.VideoFrameAccepted { bytes, keyframe: true, .. }) && bytes == CLIP[0].len().to_u32() / 2
+        assert started == .Some(.PlaybackStarted { backend: "FFmpeg software/Vulkan" })
+        assert published >= 1
+        assert picture is .Some(info) && info.width == 64 && info.height == 64
+    } }
+}

@@ -1,0 +1,51 @@
+/// Rust's `{:?}` for text, which its error messages use.
+namespace webrtc.ice
+
+/// `s` in quotes, with the escapes Rust would write.
+pub fn quoted(s: str) -> str {
+    let out = "\""
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let raw: view str = s[at..at + d.len]
+        at += d.len
+        match c {
+            0 => { out.push("\\0") }
+            '\t' => { out.push("\\t") }
+            '\n' => { out.push("\\n") }
+            '\r' => { out.push("\\r") }
+            '"' => { out.push("\\\"") }
+            '\\' => { out.push("\\\\") }
+            _ => {
+                if is_escaped(c) { push_unicode_escape(mut out, c) } else { out.push(raw) }
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn push_unicode_escape(mut out: str, c: u32) {
+    let digits: view str = "0123456789abcdef"
+    out.push("\\u{")
+    let shift: u32 = 20
+    while shift > 0 && c >> shift == 0 { shift -= 4 }
+    while true {
+        out.push_byte(digits.byte(((c >> shift) & 15).to_u64()) & 127)
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push_byte('}')
+}
+
+priv fn is_escaped(c: u32) -> bool {
+    if c < 0x80 { return c < 0x20 || c == 0x7F }
+    let lo: u64 = 0
+    let hi: u64 = ESCAPED.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > ESCAPED[mid * 2 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    lo < ESCAPED.len() / 2 && c >= ESCAPED[lo * 2]
+}

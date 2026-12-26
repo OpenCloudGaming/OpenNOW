@@ -1,0 +1,147 @@
+namespace base.net
+
+priv fn never() -> bool { false }
+
+priv fn soon() -> Deadline needs { std.sys.Clock } { Deadline.after(std.time.seconds(10)) }
+
+/// Accepts one connection and answers every line with its upper-case form until the client closes.
+priv fn echo_server(listener: std.os.Fd, identity: Option<base.tls.SelfSigned>, version: i64) -> str needs { Online } {
+    match try serve(listener, identity, version) { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+priv fn serve(listener: std.os.Fd, identity: Option<base.tls.SelfSigned>, version: i64) needs { Online } fails { Error } {
+    let fd = try { std.sys.Net.accept(listener)? } catch { e => fail io(e) }
+    let s = Stream.wrap(move fd, std.sys.SocketAddr.localhost(0))?
+    defer Stream.close(move s)
+    if identity is .Some(id) {
+        let config = base.tls.Config.server(id.cert, id.key) catch { base.tls.Error { reason } => fail .Tls(reason.clone()) }
+        defer base.tls.Config.release(move config)
+        config.set_versions(version, version)
+        s.accept_tls(config, soon())?
+    }
+    let got = std.bytes.Bytes.new()
+    while s.read(mut got, 65536, soon(), never)? is .Data(_) {
+        s.write_all(got, soon(), never)?
+        got.clear()
+    }
+}
+
+priv fn exchange(identity: Option<base.tls.SelfSigned>, version: i64, trust: str, host: str) -> Result<str, Error> needs { Online, std.tasks.Tasks } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch { e => return .Err(io(e)) }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    scope {
+        let server = fork { echo_server(listener, identity, version) }
+        let result = try talk(port, identity.is_some(), trust, host)
+        let _ = std.tasks.Task.join_ok(move server)
+        result
+    }
+}
+
+priv fn talk(port: u16, tls: bool, trust: str, host: str) -> str needs { Online } fails { Error } {
+    let s = Stream.connect([std.sys.SocketAddr.localhost(port)], soon(), never)?
+    defer Stream.close(move s)
+    if tls {
+        let config = base.tls.Config.client(.Pem(trust.clone())) catch { base.tls.Error { reason } => fail .Tls(reason.clone()) }
+        defer base.tls.Config.release(move config)
+        s.start_tls(config, host, ["http/1.1"], soon(), never)?
+    }
+    let sent = Vec.filled<u8>(300_000, 'x')
+    s.write_all(sent[..10], soon(), never)?
+    let got = std.bytes.Bytes.new()
+    while got.len() < 10 { let _ = s.read(mut got, 4, soon(), never)? }
+    assert got.view_of() == sent[..10]
+    let before = std.sys.Clock.now()
+    match try s.read(mut got, 1, Deadline.after(std.time.millis(60)), never) {
+        .Ok(_) => fail .Connect(.Invalid)
+        .Err(e) => assert e == Error.TimedOut
+    }
+    assert std.sys.Clock.now() - before >= 55_000_000
+    assert (try s.read(mut got, 1, soon(), { => true })) is .Err(.Cancelled)
+    assert !s.is_stale()
+    s.tls_version()
+}
+
+test "a plain stream carries data, times out and cancels" {
+    provide { Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert exchange(.None, 0, "", "") is .Ok("")
+    }
+}
+
+test "TLS 1.2 and 1.3 carry data once the certificate and name match" {
+    provide { Live, base.tls.Issuer, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let id = base.tls.self_signed("DNS:localhost,IP:127.0.0.1")?
+        assert exchange(.Some(id.clone()), base.tls.TLS1_3, id.cert, "localhost") is .Ok("TLSv1.3")
+        assert exchange(.Some(id.clone()), base.tls.TLS1_2, id.cert, "127.0.0.1") is .Ok("TLSv1.2")
+    }
+}
+
+test "TLS refuses a wrong name and an unknown issuer" {
+    provide { Live, base.tls.Issuer, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let id = base.tls.self_signed("DNS:localhost")?
+        let other = base.tls.self_signed("DNS:localhost")?
+        for host in ["example.com", "127.0.0.1", "sub.localhost"] {
+            assert exchange(.Some(id.clone()), base.tls.TLS1_3, id.cert, host) is .Err(.Tls(_))
+        }
+        let refused = exchange(.Some(id.clone()), base.tls.TLS1_3, other.cert, "localhost")
+        assert refused is .Err(.Tls("self-signed certificate"))
+    }
+}
+
+test "a refused port, an unknown host and an expired deadline fail as themselves" {
+    provide { Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        std.sys.Net.close_quiet(move listener)
+        match try Stream.connect([std.sys.SocketAddr.localhost(port)], soon(), never) {
+            .Ok(s) => { Stream.close(move s); assert false }
+            .Err(e) => assert e is .Connect(_)
+        }
+        match try Stream.connect([std.sys.SocketAddr.localhost(port)], Deadline.after(std.time.millis(0)), never) {
+            .Ok(s) => { Stream.close(move s); assert false }
+            .Err(e) => assert e == Error.TimedOut
+        }
+        assert (try resolve("does-not-exist.invalid", 443, soon(), never)) is .Err(.Dns)
+        assert resolve("[::1]", 443, soon(), never)?[0].is_v6() && resolve("127.0.0.1", 80, soon(), never)?.len() == 1
+    }
+}
+
+test "the compiled-in and system roots load" {
+    provide { Live } {
+        for roots in [base.tls.Roots.Webpki, base.tls.Roots.System] {
+            let c = base.tls.Config.client(roots)?
+            defer base.tls.Config.release(move c)
+            let d = c.share()
+            defer base.tls.Config.release(move d)
+            base.tls.Conn.release(base.tls.Conn.client(c, "opennow.invalid", [])?)
+            base.tls.Conn.release(base.tls.Conn.client(d, "opennow.invalid", [])?)
+        }
+        match try base.tls.Config.client(.Pem("nothing")) {
+            .Ok(c) => { base.tls.Config.release(move c); assert false }
+            .Err(e) => assert e.reason == "no trusted root certificates"
+        }
+    }
+}
+
+priv layer SlowDns: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.time.sleep(std.time.millis(if host == "slow.test" { 300 } else { 40 }))
+        ["192.0.2.7"]
+    }
+}
+
+test "a lookup that hangs ends at the deadline or when cancelled" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live, Detach, SlowDns } {
+        for _ in 0..20 {
+            let start = std.sys.Clock.now()
+            assert (try resolve("slow.test", 1, Deadline.after(std.time.millis(5)), never)) is .Err(.TimedOut)
+            assert std.sys.Clock.now() - start < 290_000_000
+        }
+        let start = std.sys.Clock.now()
+        assert (try resolve("slow.test", 1, soon(), { => true })) is .Err(.Cancelled)
+        assert std.sys.Clock.now() - start < 290_000_000
+        assert resolve("quick.test", 1, soon(), never)?.len() == 1
+        // The threads left behind find their caller gone.
+        std.time.sleep(std.time.millis(350))
+    }
+}

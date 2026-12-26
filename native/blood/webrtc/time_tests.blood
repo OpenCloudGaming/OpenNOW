@@ -1,0 +1,8 @@
+namespace webrtc
+
+test "NTP times round trip to the nanosecond scale of 32 fraction bits" {
+    let t: u64 = 1_766_688_460_500_000_000
+    let back = ntp_64_to_unix(unix_to_ntp_64(t))
+    assert back <= t && t - back < 2
+    assert ntp_64_to_unix(0) == 0
+}

@@ -1,0 +1,113 @@
+/// When the streamer's own Linux window shows a decoded frame, and which one.
+///
+/// Decoding runs on its own, but only one frame goes to the display per interval. A stream much faster than
+/// the display shows its newest frame, because the window system would throw a backlog away later.
+namespace platform
+
+priv const PACING_OUTLIER_NS: u64 = 75_000_000
+priv const MAX_ADAPTIVE_DEPTH: u64 = 2
+priv const JITTER_QUEUE_THRESHOLD: f64 = 0.25
+
+@derive(Copy, Eq, Show)
+struct PacingDecision {
+    /// Show the newest frame and drop the rest, instead of the oldest.
+    latest: bool
+    /// Show nothing until more frames than this wait.
+    target_queue_depth: u64
+}
+
+priv const LATEST: PacingDecision = PacingDecision { latest: true, target_queue_depth: 0 }
+
+@derive(Copy, Eq, Show)
+struct PacingMode { interval_ns: u64, fast_stream: bool, framerate_mismatch: bool }
+
+struct LinuxFramePacer {
+    stream_ns: u64
+    display_ns: Option<u64>
+    mode: PacingMode
+    vrr_enabled: bool
+    last_arrival: Option<(std.time.Instant, u64)> = .None
+    jitter_ema_ns: f64 = 0.0
+    jitter_bound_ns: f64 = 0.0
+    next_deadline: Option<std.time.Instant> = .None
+}
+
+priv fn frame_interval(fps: u32) -> u64 { (1e9 / std.num.max(fps, 1).to_f64()).round().to_u64() }
+
+fn PacingMode.of(stream_ns: u64, display_ns: Option<u64>) -> PacingMode {
+    let .Some(display) = display_ns else { return PacingMode { interval_ns: stream_ns, fast_stream: false, framerate_mismatch: false } }
+    PacingMode {
+        interval_ns: std.num.max(stream_ns, display), fast_stream: 3 * stream_ns < 2 * display
+        framerate_mismatch: 4 * stream_ns < 3 * display || 2 * stream_ns > 3 * display
+    }
+}
+
+fn LinuxFramePacer.new(stream_fps: u32, display_hz: Option<u32>, vrr_enabled: bool) -> LinuxFramePacer {
+    let stream_ns = frame_interval(stream_fps)
+    let display_ns = display_hz.map { move hz => frame_interval(hz) }
+    LinuxFramePacer { stream_ns, display_ns, mode: PacingMode.of(stream_ns, display_ns), vrr_enabled }
+}
+
+/// False when nothing changed.
+fn LinuxFramePacer.reconfigure(mut p: LinuxFramePacer, stream_fps: u32, display_hz: Option<u32>) -> bool {
+    let next = LinuxFramePacer.new(stream_fps, display_hz, p.vrr_enabled)
+    if next.stream_ns == p.stream_ns && next.display_ns == p.display_ns { return false }
+    p = next
+    true
+}
+
+fn LinuxFramePacer.reset(mut p: LinuxFramePacer) {
+    p.last_arrival = .None
+    p.jitter_ema_ns = 0.0
+    p.jitter_bound_ns = 0.0
+    p.next_deadline = .None
+}
+
+fn LinuxFramePacer.is_due(p: LinuxFramePacer, now: std.time.Instant) -> bool {
+    if p.vrr_enabled { return true }
+    if p.next_deadline is .Some(deadline) { now.ns >= deadline.ns } else { true }
+}
+
+fn LinuxFramePacer.decision(p: LinuxFramePacer, now: std.time.Instant) -> PacingDecision {
+    let stalled = if p.next_deadline is .Some(deadline) { now.ns.saturating_sub(deadline.ns) > PACING_OUTLIER_NS } else { false }
+    // With a variable refresh rate the display follows the server, so a burst after a hitch is never replayed.
+    if p.vrr_enabled || p.mode.fast_stream || p.mode.framerate_mismatch || stalled { return LATEST }
+    PacingDecision { latest: false, target_queue_depth: p.adaptive_depth() }
+}
+
+fn LinuxFramePacer.observe_frame(mut p: LinuxFramePacer, arrived_at: std.time.Instant, timestamp_us: u64) {
+    let last = std.mem.replace(mut p.last_arrival, .Some((arrived_at, timestamp_us)))
+    let .Some((previous_at, previous_us)) = last else { return }
+    let arrival = arrived_at.ns.saturating_sub(previous_at.ns)
+    let media = timestamp_us.saturating_sub(previous_us).saturating_mul(1_000)
+    if arrival == 0 || media == 0 || arrival > PACING_OUTLIER_NS || media > PACING_OUTLIER_NS {
+        p.reset()
+        return
+    }
+    let jitter = (if arrival > media { arrival - media } else { media - arrival }).to_f64()
+    p.jitter_ema_ns = if p.jitter_ema_ns == 0.0 { jitter } else { p.jitter_ema_ns * 0.90 + jitter * 0.10 }
+    // It decays, so one burst does not leave the stream delayed for good.
+    p.jitter_bound_ns = std.num.max(p.jitter_bound_ns * 0.98, jitter)
+}
+
+/// Missed deadlines are not made up for: after a hitch the clock starts again from `now`.
+fn LinuxFramePacer.mark_presented(mut p: LinuxFramePacer, now: std.time.Instant) {
+    if p.vrr_enabled { return }
+    let interval = p.mode.interval_ns
+    let next = (if p.next_deadline is .Some(deadline) { deadline.ns } else { now.ns }) + interval
+    p.next_deadline = .Some(std.time.Instant { ns: if next <= now.ns { now.ns + interval } else { next } })
+}
+
+fn LinuxFramePacer.presentation_hz(p: LinuxFramePacer) -> f64 { 1e9 / p.mode.interval_ns.to_f64() }
+
+fn LinuxFramePacer.mode_name(p: LinuxFramePacer) -> str {
+    if p.vrr_enabled { return "cloud-gsync-vrr" }
+    if p.mode.fast_stream { "nonblocking-fast-stream" } else { "adaptive-timestamp" }
+}
+
+priv fn LinuxFramePacer.adaptive_depth(p: LinuxFramePacer) -> u64 {
+    let target = (p.jitter_ema_ns + p.jitter_bound_ns * 0.5) * 1.25
+    let interval = p.mode.interval_ns.to_f64()
+    if p.jitter_bound_ns == 0.0 || target < interval * JITTER_QUEUE_THRESHOLD { return 0 }
+    std.num.min((target / interval).ceil().to_u64(), MAX_ADAPTIVE_DEPTH)
+}

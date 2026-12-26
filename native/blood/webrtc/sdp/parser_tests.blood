@@ -1,0 +1,493 @@
+namespace webrtc.sdp
+
+/// The lines of a block string, each ended the way SDP asks.
+priv fn crlf(text: str) -> str { "${text.replace("\n", "\r\n")}\r\n" }
+priv fn lf(text: str) -> str { "${text}\n" }
+
+/// Reads `input` with `rule`, giving what was read and what is left.
+priv fn reads(g: Grammar, input: str, rule: u64) -> (Option<Tree>, str) {
+    let at: u64 = 0
+    match move run(g, input, rule, mut at) {
+        .Done { tree, .. } => {
+            let rest: view str = input[at..]
+            (.Some(move tree), rest.to_owned())
+        }
+        .Failed { .. } => (.None, "")
+    }
+}
+
+priv enum Missing { Missing }
+
+priv fn session_attribute_in(input: str) -> SessionAttribute fails { Missing } {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    let rule = session_attribute_line(mut g, s)
+    let .Some(tree) = reads(g, input, rule).0 else { fail .Missing }
+    session_attribute_of(input, tree)
+}
+
+priv fn media_attribute_in(input: str) -> MediaAttribute fails { Missing } {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    let rule = media_attribute_line(mut g, s)
+    let .Some(tree) = reads(g, input, rule).0 else { fail .Missing }
+    media_attribute_of(input, tree)
+}
+
+/// The session part, and what comes after it.
+priv fn session_in(input: str) -> (Session, str) fails { Missing } {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    let (tree, rest) = reads(g, input, session_rule(mut g, s))
+    let .Some(head) = tree else { fail .Missing }
+    (session_of(input, head), rest)
+}
+
+test "line end crlf, lf and end of input" {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    for end in ["\r\n", "\n", ""] {
+        let (tree, rest) = reads(g, end, s.line_end)
+        assert tree.is_some() && rest == ""
+    }
+}
+
+test "typed line v" {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    let zero = token(mut g, '0')
+    let (tree, rest) = reads(g, "v=0", typed_line(mut g, s, 'v', zero))
+    assert tree.is_some() && rest == ""
+}
+
+test "attribute line flag foo" {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    let (tree, rest) = reads(g, "a=foo", flag(mut g, s, "foo"))
+    assert tree.is_some() && rest == ""
+}
+
+test "attribute line values" {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    let mid = "a=mid:0"
+    let any = typed_line(mut g, s, 'a', s.any)
+    let (tree, rest) = reads(g, mid, any)
+    assert text_of(mid, child(tree ?? .Unit, 2)) == "mid:0" && rest == ""
+    let foo = "a=foo:bar"
+    let (tree2, rest2) = reads(g, foo, attribute(mut g, s, "foo", s.any))
+    assert text_of(foo, value_of(tree2 ?? .Unit)) == "bar" && rest2 == ""
+}
+
+test "session attribute lines" {
+    assert session_attribute_in("a=ice-lite")? == .IceLite
+    let expected = webrtc.crypto.Fingerprint { hash_func: "sha-256", bytes: [69, 173, 92, 130, 248, 190] }
+    assert session_attribute_in("a=fingerprint:sha-256 45:AD:5C:82:F8:BE")? == .Fingerprint(expected)
+}
+
+test "rid and simulcast lines" {
+    let cases: [(str, str); 8] = [
+        ("a=rid:lo send", "a=rid:lo send")
+        ("a=rid:lo send pt=99,100", "a=rid:lo send pt=99,100")
+        ("a=rid:lo send max-br=64000;max-height=360", "a=rid:lo send max-br=64000;max-height=360")
+        ("a=rid:lo send pt=99,100;max-br=64000;max-height=360", "a=rid:lo send pt=99,100;max-br=64000;max-height=360")
+        ("a=simulcast:send 3;4", "a=simulcast:send 3;4")
+        ("a=simulcast:send 2,3;4", "a=simulcast:send 2;4")
+        ("a=simulcast:send 2;3 recv 4", "a=simulcast:send 2;3 recv 4")
+        ("a=simulcast:recv 2;3 send 4", "a=simulcast:send 4 recv 2;3")
+    ]
+    for (input, expected) in cases {
+        let line = media_attribute_in(input)?
+        // As in str0m, a rid with payload types is kept as text only.
+        assert (line is .Unused(_)) == input.contains("pt=")
+        assert "$line" == "$expected\r\n"
+    }
+}
+
+test "media line simple" {
+    let head = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+    let sdp = Sdp.parse("${head}m=audio 9 UDP/TLS/RTP/SAVPF 10\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:10 x/1\r\n")?
+    let line = sdp.media_lines[0].clone()
+    assert line.typ is .Audio && !line.disabled && line.proto is .Srtp
+    assert line.pts == [webrtc.media.Pt.new(10)]
+}
+
+test "rtpmap payload type over 127 is rejected" {
+    assert !(media_attribute_in("a=rtpmap:200 opus/48000/2")? is .RtpMap { .. })
+    assert media_attribute_in("a=rtpmap:127 opus/48000/2")? is .RtpMap { .. }
+}
+
+test "session parser simple" {
+    let (session, rest) = session_in(lf("""
+    v=0
+    o=- 6564425948916445306 2 IN IP4 127.0.0.1
+    s=-
+    t=0 0
+    a=group:BUNDLE 0
+    a=msid-semantic: WMS
+    m=application 9 DTLS/SCTP 5000
+    """))?
+    let group = SessionAttribute.Group { typ: "BUNDLE", mids: [webrtc.media.Mid.from_str("0")] }
+    assert session == Session { id: 6564425948916445306, bw: .None, attrs: [group, .Unused("msid-semantic: WMS")] }
+    assert rest == "m=application 9 DTLS/SCTP 5000\n"
+}
+
+test "session parser named session" {
+    let (session, rest) = session_in(crlf("""
+    v=0
+    o=publisher 4489045141692799359 2 IN IP4 127.0.0.1
+    s=NamedPublishSession
+    t=0 0
+    a=group:BUNDLE 0 1
+    a=extmap-allow-mixed
+    a=msid-semantic: WMS
+    """))?
+    let group = SessionAttribute.Group { typ: "BUNDLE", mids: [webrtc.media.Mid.from_str("0"), webrtc.media.Mid.from_str("1")] }
+    assert session == Session { id: 4489045141692799359, bw: .None, attrs: [group, .Unused("extmap-allow-mixed"), .Unused("msid-semantic: WMS")] }
+    assert rest == ""
+}
+
+test "session parser space session name" {
+    let (session, rest) = session_in(lf("""
+    v=0
+    o=- 6564425948916445306 2 IN IP4 127.0.0.1
+    s= 
+    t=0 0
+    """))?
+    assert session == Session { id: 6564425948916445306, bw: .None, attrs: [] }
+    assert rest == ""
+}
+
+test "parse sdp firefox" {
+    let _ = Sdp.parse(crlf("""
+    v=0
+    o=mozilla...THIS_IS_SDPARTA-83.0 7052848360639826063 0 IN IP4 0.0.0.0
+    s=-
+    t=0 0
+    a=fingerprint:sha-256 37:FC:96:B5:73:98:E6:F9:C5:0B:D9:EE:B1:F8:D0:01:07:2E:75:E8:6C:A4:32:A7:DC:63:99:5E:68:5C:BF:FB
+    a=ice-options:trickle
+    a=msid-semantic:WMS *
+    """))?
+}
+
+test "parse offer sdp firefox" {
+    let _ = Sdp.parse(crlf("""
+    v=0
+    o=mozilla...THIS_IS_SDPARTA-84.0 9033133899747520364 1 IN IP4 0.0.0.0
+    s=-
+    t=0 0
+    a=fingerprint:sha-256 AE:DC:49:AE:CA:55:35:CB:4E:FA:FE:70:99:30:C0:14:C3:B8:06:80:1F:A9:DA:9A:7C:FB:B7:20:AB:83:60:45
+    a=group:BUNDLE 0
+    a=ice-options:trickle
+    a=msid-semantic:WMS *
+    m=audio 9 UDP/TLS/RTP/SAVPF 109 9 0 8 101
+    c=IN IP4 0.0.0.0
+    a=sendonly
+    a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level
+    a=extmap:2/recvonly urn:ietf:params:rtp-hdrext:csrc-audio-level
+    a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:mid
+    a=fmtp:109 maxplaybackrate=48000;stereo=1;useinbandfec=1
+    a=fmtp:101 0-15
+    a=ice-pwd:cd25258044061ec2ecc73378eb3dc6a3
+    a=ice-ufrag:c1e284ad
+    a=mid:0
+    a=msid:- {5c7f12e5-b4bd-7142-9a06-2885a2d1cb66}
+    a=rtcp-mux
+    a=rtpmap:109 opus/48000/2
+    a=rtpmap:9 G722/8000/1
+    a=rtpmap:0 PCMU/8000
+    a=rtpmap:8 PCMA/8000
+    a=rtpmap:101 telephone-event/8000/1
+    a=setup:actpass
+    a=ssrc:1481683531 cname:{326ec0d2-d1ae-974c-b1ad-aea85cdfa0ad}
+    """))?
+}
+
+test "parse offer sdp chrome" {
+    let _ = Sdp.parse(crlf("""
+    v=0
+    o=- 5058682828002148772 3 IN IP4 127.0.0.1
+    s=-
+    t=0 0
+    a=group:BUNDLE 0
+    a=msid-semantic: WMS 5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK
+    m=audio 9 UDP/TLS/RTP/SAVPF 111 103 104 9 0 8 106 105 13 110 112 113 126
+    c=IN IP4 0.0.0.0
+    a=rtcp:9 IN IP4 0.0.0.0
+    a=ice-ufrag:S5hk
+    a=ice-pwd:0zV/Yu3y8aDzbHgqWhnVQhqP
+    a=ice-options:trickle
+    a=fingerprint:sha-256 8C:64:ED:03:76:D0:3D:B4:88:08:91:64:08:80:A8:C6:5A:BF:8B:4E:38:27:96:CA:08:49:25:73:46:60:20:DC
+    a=setup:actpass
+    a=mid:0
+    a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level
+    a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time
+    a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+    a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid
+    a=extmap:5 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id
+    a=extmap:6 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id
+    a=sendrecv
+    a=msid:5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK f78dde68-7055-4e20-bb37-433803dd1ed1
+    a=rtcp-mux
+    a=rtpmap:111 opus/48000/2
+    a=rtcp-fb:111 transport-cc
+    a=fmtp:111 minptime=10;useinbandfec=1
+    a=rtpmap:103 ISAC/16000
+    a=rtpmap:104 ISAC/32000
+    a=rtpmap:9 G722/8000
+    a=rtpmap:0 PCMU/8000
+    a=rtpmap:8 PCMA/8000
+    a=rtpmap:106 CN/32000
+    a=rtpmap:105 CN/16000
+    a=rtpmap:13 CN/8000
+    a=rtpmap:110 telephone-event/48000
+    a=rtpmap:112 telephone-event/32000
+    a=rtpmap:113 telephone-event/16000
+    a=rtpmap:126 telephone-event/8000
+    a=ssrc:3948621874 cname:xeXs3aE9AOBn00yJ
+    a=ssrc:3948621874 msid:5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK f78dde68-7055-4e20-bb37-433803dd1ed1
+    a=ssrc:3948621874 mslabel:5UUdwiuY7OML2EkQtF38pJtNP5v7In1LhjEK
+    a=ssrc:3948621874 label:f78dde68-7055-4e20-bb37-433803dd1ed1
+    """))?
+}
+
+test "parse offer sdp ffmpeg whip" {
+    let sdp = Sdp.parse(crlf("""
+    v=0
+    o=FFmpeg 4489045141692799359 2 IN IP4 127.0.0.1
+    s=FFmpegPublishSession
+    t=0 0
+    a=group:BUNDLE 0 1
+    a=extmap-allow-mixed
+    a=msid-semantic: WMS
+    m=audio 9 UDP/TLS/RTP/SAVPF 111
+    c=IN IP4 0.0.0.0
+    a=ice-ufrag:08a9c3f4
+    a=ice-pwd:a202d23be47d1decaa6f67d04d4e6c16
+    a=fingerprint:sha-256 21:69:7C:46:D3:DC:4D:D3:66:61:5C:C5:6A:0B:F7:36:BD:91:A9:2A:FF:BC:1A:59:D9:38:38:C8:E2:A4:8D:AF
+    a=setup:passive
+    a=mid:0
+    a=sendonly
+    a=msid:FFmpeg audio
+    a=rtcp-mux
+    a=rtpmap:111 opus/48000/2
+    a=ssrc:3166090378 cname:FFmpeg
+    a=ssrc:3166090378 msid:FFmpeg audio
+    m=video 9 UDP/TLS/RTP/SAVPF 106 105
+    c=IN IP4 0.0.0.0
+    a=ice-ufrag:08a9c3f4
+    a=ice-pwd:a202d23be47d1decaa6f67d04d4e6c16
+    a=fingerprint:sha-256 21:69:7C:46:D3:DC:4D:D3:66:61:5C:C5:6A:0B:F7:36:BD:91:A9:2A:FF:BC:1A:59:D9:38:38:C8:E2:A4:8D:AF
+    a=setup:passive
+    a=mid:1
+    a=sendonly
+    a=msid:FFmpeg video
+    a=rtcp-mux
+    a=rtcp-rsize
+    a=rtpmap:106 H264/90000
+    a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001e
+    a=rtcp-fb:106 nack
+    a=rtpmap:105 rtx/90000
+    a=fmtp:105 apt=106
+    a=ssrc-group:FID 3166090379 3166090380
+    a=ssrc:3166090379 cname:FFmpeg
+    a=ssrc:3166090379 msid:FFmpeg video
+    """))?
+    assert sdp.media_lines.len() == 2
+    assert "${sdp.media_lines[0].mid()}" == "0"
+    assert "${sdp.media_lines[1].mid()}" == "1"
+}
+
+test "parse safari data channel" {
+    let sdp = Sdp.parse(crlf("""
+    v=0
+    o=- 4611516372927609806 2 IN IP4 127.0.0.1
+    s=-
+    t=0 0
+    a=group:BUNDLE 0
+    a=extmap-allow-mixed
+    a=msid-semantic: WMS
+    m=application 9 UDP/DTLS/SCTP webrtc-datachannel
+    c=IN IP4 0.0.0.0
+    a=ice-ufrag:HhS+
+    a=ice-pwd:FhYTGhlAtKCe6KFIX8b+AThW
+    a=ice-options:trickle
+    a=fingerprint:sha-256 B4:12:1C:7C:7D:ED:F1:FA:61:07:57:9C:29:BE:58:E3:BC:41:E7:13:8E:7D:D3:9D:1F:94:6E:A5:23:46:94:23
+    a=setup:actpass
+    a=mid:0
+    a=sctp-port:5000
+    a=max-message-size:262144
+    """))?
+    assert !sdp.media_lines.is_empty()
+    assert "${sdp.media_lines[0].mid()}" == "0"
+}
+
+test "parse minimal" {
+    let _ = Sdp.parse(crlf("""
+    v=0
+    o=- 5058682828002148772 3 IN IP4 127.0.0.1
+    s=-
+    t=0 0
+    m=audio 9 UDP/TLS/RTP/SAVPF
+    c=IN IP4 0.0.0.0
+    a=rtcp:9 IN IP4 0.0.0.0
+    a=setup:actpass
+    a=inactive
+    a=mid:0
+    """))?
+}
+
+test "bare static audio pts are resolved" {
+    let sdp = Sdp.parse(crlf("""
+    v=0
+    o=- 1 1 IN IP4 127.0.0.1
+    s=-
+    t=0 0
+    a=group:BUNDLE 0
+    m=audio 9 UDP/TLS/RTP/SAVPF 0 8 9 13
+    c=IN IP4 0.0.0.0
+    a=setup:actpass
+    a=sendrecv
+    a=mid:0
+    """))?
+    sdp.assert_consistency()?
+    let found: Vec<(u8, webrtc.format.Codec, webrtc.media.Frequency)> = []
+    for p in sdp.media_lines[0].rtp_params() { found.push((p.pt.value, p.spec.codec, p.spec.clock_rate)) }
+    let eight = webrtc.media.Frequency.EIGHT_KHZ
+    assert found == [(0, webrtc.format.Codec.PCMU, eight), (8, .PCMA, eight), (9, .G722, webrtc.media.Frequency.SIXTEEN_KHZ), (13, .CN, eight)]
+}
+
+priv fn candidate_in(input: str) -> webrtc.Candidate fails { Missing } {
+    match move media_attribute_in(input)? { .Candidate(c) => c, _ => { fail .Missing } }
+}
+
+test "parse candidates" {
+    assert candidate_in("a=candidate:1 1 udp 1845494015 198.51.100.100 11100 typ srflx raddr 203.0.113.100 rport 10100 ufrag abc\r\n")?.ufrag == .Some("abc")
+    assert candidate_in("a=candidate:1 1 udp 1845494015 198.51.100.100 11100 typ host ufrag abc\r\n")?.ufrag == .Some("abc")
+    let addresses: [(str, str); 8] = [
+        ("a=candidate:3684617590 1 udp 2122260223 10.217.229.219 50028 typ host generation 0 network-id 1 network-cost 900", "10.217.229.219:50028")
+        ("a=candidate:387183333 1 udp 1686052607 113.185.55.72 31267 typ srflx raddr 10.217.229.219 rport 50028 generation 0 network-id 1 network-cost 900", "113.185.55.72:31267")
+        ("a=candidate:2501718406 1 tcp 1518280447 10.217.229.219 9 typ host tcptype active generation 0 network-id 1 network-cost 900", "10.217.229.219:9")
+        ("a=candidate:387183333 1 udp 1686052607 113.185.55.72 41775 typ srflx raddr 10.217.229.219 rport 50028 generation 0 network-id 1 network-cost 900", "113.185.55.72:41775")
+        ("a=candidate:3936339338 1 udp 2122265343 fd00:f8aa:3ff5:5914:90bf:3c5:3378:9d4b 59125 typ host generation 0 network-id 4 network-cost 50", "[fd00:f8aa:3ff5:5914:90bf:3c5:3378:9d4b]:59125")
+        ("a=candidate:2113932030 1 tcp 2113932030 142.250.82.253 19305 typ host tcptype passive generation 0", "142.250.82.253:19305")
+        ("a=candidate:2113932029 1 ssltcp 2113932029 142.250.82.252 443 typ host generation 0", "142.250.82.252:443")
+        ("a=candidate:1 1 udp 1845494015 198.51.100.100 11100 typ host", "198.51.100.100:11100")
+    ]
+    for (line, addr) in addresses { assert "${candidate_in(line)?.addr}" == addr }
+    assert candidate_in(addresses[4].0)?.proto is .Udp
+    let passive = candidate_in(addresses[5].0)?
+    assert passive.proto is .Tcp && passive.tcptype == .Some(.Passive)
+    let ssl = candidate_in(addresses[6].0)?
+    assert ssl.proto is .SslTcp && ssl.tcptype.is_none()
+}
+
+test "parse firefox missing setup on mid 1" {
+    let sdp = Sdp.parse(crlf("""
+    v=0
+    o=mozilla...THIS_IS_SDPARTA-99.0 7710052215259647220 2 IN IP4 0.0.0.0
+    s=-
+    t=0 0
+    a=fingerprint:sha-256 A6:64:23:37:94:7E:4B:40:F6:62:86:8C:DD:09:D5:08:7E:D4:0E:68:58:93:45:EC:99:F2:91:F7:19:72:E7:BB
+    a=group:BUNDLE 0 hxI i1X mxk B3D kNI nbB xIZ bKm Hkn
+    a=ice-options:trickle
+    a=msid-semantic:WMS *
+    m=audio 0 UDP/TLS/RTP/SAVPF 0
+    c=IN IP4 0.0.0.0
+    a=inactive
+    a=mid:1
+    a=rtpmap:0 PCMU/8000
+    """))?
+    assert sdp.media_lines[0].setup().is_none()
+}
+
+test "parse no media c line" {
+    let _ = Sdp.parse(crlf("""
+    v=0
+    o=- 0 0 IN IP4 172.17.0.1
+    s=-
+    c=IN IP4 172.17.0.1
+    t=0 0
+    m=application 9999 UDP/DTLS/SCTP webrtc-datachannel
+    a=mid:0
+    a=ice-options:ice2
+    a=ice-ufrag:libp2p+webrtc+v1/a75469cf670c4079f8c06af4a963c8a1:libp2p+webrtc+v1/a75469cf670c4079f8c06af4a963c8a1
+    a=ice-pwd:libp2p+webrtc+v1/a75469cf670c4079f8c06af4a963c8a1:libp2p+webrtc+v1/a75469cf670c4079f8c06af4a963c8a1
+    a=fingerprint:sha-256 FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF
+    a=setup:actpass
+    a=sctp-port:5000
+    a=max-message-size:16384
+    """))?
+}
+
+test "parse sdp h265 with sprop max don diff" {
+    let sdp = Sdp.parse(crlf("""
+    v=0
+    o=- 1234567890 2 IN IP4 127.0.0.1
+    s=-
+    t=0 0
+    a=group:BUNDLE 0
+    a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99
+    a=msid-semantic: WMS
+    m=video 9 UDP/TLS/RTP/SAVPF 102 103
+    c=IN IP4 0.0.0.0
+    a=rtcp:9 IN IP4 0.0.0.0
+    a=ice-ufrag:abcd
+    a=ice-pwd:abcdefghijklmnopqrstuv
+    a=ice-options:trickle
+    a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99
+    a=setup:actpass
+    a=mid:0
+    a=sendrecv
+    a=rtpmap:102 H265/90000
+    a=fmtp:102 profile-id=1;tier-flag=0;level-id=93;sprop-max-don-diff=32
+    a=rtpmap:103 rtx/90000
+    a=fmtp:103 apt=102
+    """))?
+    assert sdp.media_lines.len() == 1
+    let ptl = webrtc.format.H265ProfileTierLevel.new(1, 0, 93)
+    let found = false
+    for a in sdp.media_lines[0].attrs {
+        if a is .Fmtp { pt, values } {
+            if pt.value == 102 {
+                found = true
+                assert values.find_index({ v => v is .H265ProfileTierLevel(p) && Option.Some(p) == ptl }).is_some()
+                assert values.contains(.SpropMaxDonDiff(32))
+            }
+        }
+    }
+    assert found
+}
+
+test "parse error" {
+    match try Sdp.parse(crlf("""
+    v=0
+    o=mozilla...THIS_IS_SDPARTA-99.0 7710052215259647220 2 IN IP4 0.0.0.0
+    s=-
+    t=0 0
+    a=fingerprint:sha-256 A6:64:23:37:94:7E:4B:40:F6:62:86:8C:DD:09:D5:08:7E:D4:0E:68:58:93:45:EC:99:F2:91:F7:19:72:E7:BB
+    a=group:BUNDLE 0 hxI i1X mxk B3D kNI nbB xIZ bKm Hkn
+    a=ice-options:trickle
+    a=msid-semantic:WMS *
+    m=audio 0 UDP/TLS/RTP/SAVPF 0
+    c=IN IP4 0.0.0.0
+    a=setup:actpass
+    a=mid:1
+    a=rtpmap:0 PCMU/8000
+    """)) {
+        .Err(.ParseError(message)) => {
+            assert message.starts_with("Parse error at ")
+            assert message.contains("Expected exactly one of a=sendrecv, a=sendonly, a=recvonly, a=inactive for mid: 1")
+        }
+        _ => assert false
+    }
+}
+
+test "a cut or broken line is an error, not a trap" {
+    let whole = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=mid:0\r\na=sendrecv\r\na=candidate:1 1 udp 1 1.2.3.4 9 typ host\r\n"
+    for n in 0..whole.len() {
+        let part: view str = whole[0..n]
+        let _ = try Sdp.parse(part.to_owned())
+    }
+    assert Sdp.parse(whole)?.media_lines.len() == 1
+}

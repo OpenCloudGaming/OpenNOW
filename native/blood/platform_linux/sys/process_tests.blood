@@ -1,0 +1,96 @@
+namespace platform_linux.sys
+
+priv fn shell(script: str) -> Command {
+    Command { program: std.bytes.of_str("/bin/sh"), args: ["-c", script.clone()] }
+}
+
+priv fn finished(mut child: Child) -> ExitStatus needs { C, Process, std.sys.Clock } {
+    for _ in 0..1000 {
+        if child.try_wait() is .Ok(.Some(status)) { return status }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+    ExitStatus { raw: -1 }
+}
+
+/// Whether `pid` is no longer a child of this process.
+priv fn is_reaped(pid: i32) -> bool needs { C, Process } {
+    let status: i32 = 0
+    Process.waitpid(pid, mut status, 1) == -1 && errno() == 10
+}
+
+test "exit statuses read like Rust's" {
+    assert ExitStatus { raw: 0 }.message() == "exit status: 0"
+    assert ExitStatus { raw: 7 << 8 }.message() == "exit status: 7"
+    assert ExitStatus { raw: 9 }.message() == "signal: 9 (SIGKILL)"
+    assert ExitStatus { raw: 11 | 0x80 }.message() == "signal: 11 (SIGSEGV) (core dumped)"
+    assert ExitStatus { raw: 40 }.message() == "signal: 40"
+    assert ExitStatus { raw: (19 << 8) | 0x7f }.message() == "stopped (not terminated) by signal: 19 (SIGSTOP)"
+    assert ExitStatus { raw: 0xffff }.message() == "continued (WIFCONTINUED)"
+}
+
+test "a child reads its input pipe, inherits the environment and reports its exit" {
+    provide { std.sys.Clock.Live, C, Process } {
+        let made = shell("read line; [ \"$$line\" = hello ] && [ -n \"$$PATH\" ] && exit 7").spawn(.Input)
+        let .Ok(child) = move made else { fail std.NotFound {} }
+        defer child.release()
+        assert C.write(child.pipe, std.bytes.of_str("hello\n"), 6) == 6
+        let status = finished(mut child)
+        assert status.message() == "exit status: 7" && !status.success()
+        assert is_reaped(child.pid)
+    }
+}
+
+test "a child's other streams are closed off and SIGPIPE is at its default" {
+    provide { std.sys.Clock.Live, C, Process } {
+        let made = shell("cat; kill -PIPE $$$$; exit 3").spawn(.Output)
+        let .Ok(child) = move made else { fail std.NotFound {} }
+        defer child.release()
+        assert finished(mut child).message() == "signal: 13 (SIGPIPE)"
+        let buffer = Scratch.new()
+        defer buffer.release()
+        assert C.read(child.pipe, buffer.reserve(16), 16) == 0
+    }
+}
+
+test "releasing a running child ends and reaps it" {
+    provide { C, Process } {
+        let .Ok(child) = shell("exec sleep 30").spawn(.Input) else { fail std.NotFound {} }
+        let pid = child.pid
+        child.release()
+        assert is_reaped(pid)
+    }
+}
+
+test "a missing program fails without leaving a pipe behind" {
+    provide { C, Process } {
+        let before = C.dup(0)
+        let _ = C.close(before)
+        for _ in 0..64 {
+            match (Command { program: std.bytes.of_str("opennow-no-such-program"), args: [] }).spawn(.Output) {
+                .Ok(child) => {
+                    child.release()
+                    assert false
+                },
+                .Err(code) => assert errno_text(code) == "No such file or directory (os error 2)",
+            }
+        }
+        let after = C.dup(0)
+        let _ = C.close(after)
+        // Other tests may hold a few descriptors of their own at the same time.
+        assert after < before + 48
+    }
+}
+
+test "paths join and look up like Rust's" {
+    provide { C, Process } {
+        assert join_path("/run/user", "a") == std.bytes.of_str("/run/user/a")
+        assert join_path("/run/", "a") == std.bytes.of_str("/run/a")
+        assert join_path("", "a") == std.bytes.of_str("a")
+        let .Some(found) = find_in_path("sh") else { fail std.NotFound {} }
+        assert is_regular_file(found)
+        assert find_in_path("opennow-no-such-program") is .None
+        assert path_exists("/tmp") && !is_regular_file("/tmp") && !path_exists("/no/such/path")
+        assert env_bytes(c"OPENNOW_NO_SUCH_VARIABLE") is .None
+    }
+}

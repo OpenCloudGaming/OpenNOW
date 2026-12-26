@@ -1,0 +1,251 @@
+/// Every call into a decoder, made so that a trap in one ends the call and not the video worker.
+///
+/// Blood catches a trap in one place: where C called into a Blood library. So each call goes out to C and
+/// back in. A decoder that trapped is lost with whatever it was changing; `VideoDecoder.kept_open` is what
+/// can still be closed. In a Blood program, and so in `blood test`, a trap still ends the process.
+/// `parity/crash` checks all this from C.
+namespace platform_linux
+
+/// A failure to stage: a software decoder takes the place of `backend`, and at `point` it traps or never returns.
+@derive(Copy, Eq)
+struct DecoderFault { backend: DecoderBackend, point: DecoderPoint, hangs: bool = false }
+
+@derive(Copy, Eq)
+enum DecoderPoint {
+    Open
+    Decode { timestamp_us: u64 }
+    Poll
+    Flush
+    Reset
+    Close
+}
+
+fn DecoderFault.for_backend(f: Option<DecoderFault>, backend: DecoderBackend) -> Option<DecoderFault> {
+    if f is .Some(fault) { if fault.backend == backend { return f } }
+    .None
+}
+
+priv fn DecoderFault.strike(f: DecoderFault) needs { Host } {
+    while f.hangs { std.sys.Clock.sleep(std.time.millis(1000)) }
+    let nothing: Vec<u8> = []
+    let _ = nothing[std.u64.black_box(0)]
+}
+
+priv linear enum DecoderCall {
+    Open { config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat, backend: DecoderBackend }
+    Decode { decoder: VideoDecoder, frame: Option<Shared<EncodedVideoFrame>> }
+    Flush { decoder: VideoDecoder }
+    Reset { decoder: VideoDecoder }
+    Close { decoder: VideoDecoder }
+}
+
+priv linear enum DecoderAnswer {
+    Opened { result: Result<VideoDecoder, Error> }
+    Frames { decoder: VideoDecoder, result: Result<Vec<DecodedVideoFrame>, Error> }
+    Reset { decoder: VideoDecoder, reset: bool }
+    Closed { failure: Option<Error> }
+    Trapped { reason: str }
+}
+
+priv linear struct StagedCall { call: DecoderCall, fault: Option<DecoderFault> }
+
+priv const CALL: std.hot.BoxKey<StagedCall> = std.hot.box_key<StagedCall>()
+priv const ANSWER: std.hot.BoxKey<DecoderAnswer> = std.hot.box_key<DecoderAnswer>()
+
+priv fn DecoderCall.point(c: DecoderCall) -> DecoderPoint {
+    match c {
+        .Open { .. } => .Open,
+        .Decode { frame, .. } => match frame {
+            .Some(unit) => .Decode { timestamp_us: unit.with({ f => f.timestamp_us }) },
+            .None => .Poll,
+        },
+        .Flush { .. } => .Flush,
+        .Reset { .. } => .Reset,
+        .Close { .. } => .Close,
+    }
+}
+
+priv fn DecoderCall.run(move c: DecoderCall) -> DecoderAnswer needs { Host } {
+    match move c {
+        .Open { config, vulkan_device, format, backend } => {
+            let result = try open_video_backend(config, vulkan_device, format, backend)
+            if move vulkan_device is .Some(device) { device.release() }
+            .Opened { result: move result }
+        },
+        .Decode { decoder, frame } => {
+            let (kept, result) = decoder.decode(frame)
+            if move frame is .Some(unit) { unit.release() }
+            .Frames { decoder: move kept, result: move result }
+        },
+        .Flush { decoder } => {
+            let (kept, result) = decoder.flush()
+            .Frames { decoder: move kept, result: move result }
+        },
+        .Reset { decoder } => {
+            let (kept, reset) = decoder.reset_in_place()
+            .Reset { decoder: move kept, reset }
+        },
+        .Close { decoder } => .Closed { failure: match try decoder.close() { .Ok(_) => .None, .Err(e) => .Some(e) } },
+    }
+}
+
+priv fn DecoderAnswer.release(move a: DecoderAnswer) needs { Host } {
+    match move a {
+        .Opened { result } => if move result is .Ok(decoder) { decoder.release() },
+        .Frames { decoder, result } => {
+            if move result is .Ok(frames) { release_frames(move frames) }
+            decoder.release()
+        },
+        .Reset { decoder, .. } => decoder.release(),
+        .Closed { .. } | .Trapped { .. } => {},
+    }
+}
+
+shareable extern service DecoderGuard {
+    fn contain(entry: u64, call: u64, mut reason: [u8]) -> u64 = "opennow_linux_contain";
+    @c_symbol("opennow_linux_run_decoder")
+    @target(os: "linux")
+    fn run_decoder() -> std.ffi.CFn<fn(u64) -> u64>;
+}
+
+/// Takes the call out of its box, runs it, and returns the box its answer is in.
+@target(os: "linux")
+@c_fn("opennow_linux_run_decoder")
+priv fn run_decoder(box: u64) -> u64 {
+    provide { std.Unsafe } { provide { Host } {
+        match move std.hot.try_box_lease<StagedCall>(box, CALL) {
+            .Claimed { value } => {
+                let (lease, staged) = move value
+                std.hot.box_retire(move lease)
+                let StagedCall { call, fault } = move staged
+                if fault is .Some(staged_fault) { if staged_fault.point == call.point() { staged_fault.strike() } }
+                match move std.hot.try_box_new_shared_with_key<DecoderAnswer>(call.run(), ANSWER) {
+                    .Ok(answer) => answer,
+                    .Err(answer) => {
+                        answer.release()
+                        0
+                    },
+                }
+            },
+            .Busy => 0,
+            .Invalid => 0,
+        }
+    } }
+}
+
+priv fn contained(move call: DecoderCall, fault: Option<DecoderFault>) -> DecoderAnswer needs { Host } {
+    let box = match move std.hot.try_box_new_shared_with_key<StagedCall>(StagedCall { call: move call, fault }, CALL) {
+        .Ok(box) => box,
+        .Err(refused) => {
+            let StagedCall { call: back, .. } = move refused
+            return back.run()
+        },
+    }
+    let reason: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let answer = DecoderGuard.contain(DecoderGuard.run_decoder().raw(), box, mut reason)
+    match move std.hot.try_box_lease<DecoderAnswer>(answer, ANSWER) {
+        .Claimed { value } => {
+            let (lease, given) = move value
+            std.hot.box_retire(move lease)
+            given
+        },
+        .Busy | .Invalid => {
+            reason.truncate(reason.find_index({ b => b == 0 }) ?? 0)
+            .Trapped { reason: std.text.from_utf8_lossy(reason) }
+        },
+    }
+}
+
+/// What of a decoder survives a trap in it. None of the calls that can trap replaces these.
+@derive(Copy)
+enum DecoderHandles {
+    None
+    /// A device or a socket that one decoder at a time can use.
+    File(i32)
+    /// An `AVCodecContext` and the function that frees it.
+    Context { free: u64, context: u64 }
+}
+
+priv fn DecoderHandles.close(h: DecoderHandles) needs { Host } {
+    match h {
+        .None => {},
+        .File(fd) => { let _ = sys.C.close(fd) },
+        .Context { free, context } => av.dispose(free, context),
+    }
+}
+
+priv fn trapped(doing: str, reason: str) -> Error { Error.backend(.Session, "decoder panicked$doing: $reason") }
+
+fn open_decoder(config: SessionConfig, vulkan_device: Option<SharedVulkanDevice>, format: StreamFormat, backend: DecoderBackend) -> VideoDecoder needs { Host } fails { Error } {
+    let device: Option<SharedVulkanDevice> = if vulkan_device is .Some(d) { .Some(d.share()) } else { .None }
+    let answer = contained(.Open { config: config.clone(), vulkan_device: move device, format, backend }, DecoderFault.for_backend(config.fault, backend))
+    match move answer {
+        .Opened { result } => result?,
+        .Trapped { reason } => fail trapped(" while opening", reason),
+        other => {
+            other.release()
+            fail Error.NotRunning
+        },
+    }
+}
+
+/// Feeds one access unit, or with `.None` collects output that arrived without one. The decoder comes back
+/// unless it trapped.
+fn VideoDecoder.guarded_decode(move d: VideoDecoder, frame: Option<Shared<EncodedVideoFrame>>, fault: Option<DecoderFault>) -> (Option<VideoDecoder>, Result<Vec<DecodedVideoFrame>, Error>) needs { Host } {
+    let polling = frame is .None
+    let unit: Option<Shared<EncodedVideoFrame>> = if frame is .Some(f) { .Some(f.share()) } else { .None }
+    let handles = d.handles()
+    frames_answer(contained(.Decode { decoder: move d, frame: move unit }, fault), handles, if polling { " while polling" } else { "" })
+}
+
+fn VideoDecoder.guarded_flush(move d: VideoDecoder, fault: Option<DecoderFault>) -> (Option<VideoDecoder>, Result<Vec<DecodedVideoFrame>, Error>) needs { Host } {
+    let handles = d.handles()
+    frames_answer(contained(.Flush { decoder: move d }, fault), handles, " while flushing")
+}
+
+priv fn frames_answer(move answer: DecoderAnswer, handles: DecoderHandles, doing: str) -> (Option<VideoDecoder>, Result<Vec<DecodedVideoFrame>, Error>) needs { Host } {
+    match move answer {
+        .Frames { decoder, result } => (.Some(move decoder), move result),
+        .Trapped { reason } => {
+            handles.close()
+            (.None, .Err(trapped(doing, reason)))
+        },
+        other => {
+            other.release()
+            (.None, .Err(Error.NotRunning))
+        },
+    }
+}
+
+/// Drops the decoder's state so the next keyframe starts clean. False when only a reopen will do.
+fn VideoDecoder.guarded_reset(move d: VideoDecoder, fault: Option<DecoderFault>) -> (Option<VideoDecoder>, bool) needs { Host } {
+    let handles = d.handles()
+    match move contained(.Reset { decoder: move d }, fault) {
+        .Reset { decoder, reset } => (.Some(move decoder), reset),
+        .Trapped { reason } => {
+            handles.close()
+            sys.log("Linux ${trapped(" while resetting", reason).message()}")
+            (.None, false)
+        },
+        other => {
+            other.release()
+            (.None, false)
+        },
+    }
+}
+
+/// Closes and frees the decoder. One that traps here may have freed its handles already, so they stay open.
+fn VideoDecoder.guarded_close(move d: VideoDecoder, fault: Option<DecoderFault>) needs { Host } fails { Error } {
+    match move contained(.Close { decoder: move d }, fault) {
+        .Closed { failure } => if failure is .Some(e) { fail e.clone() },
+        .Trapped { reason } => fail trapped(" while closing", reason),
+        other => other.release(),
+    }
+}
+
+/// Closes a decoder nobody waits for.
+fn VideoDecoder.guarded_release(move d: VideoDecoder, fault: Option<DecoderFault>) needs { Host } {
+    if (try d.guarded_close(fault)) is .Err(e) { sys.log("Linux decoder did not close: ${e.message()}") }
+}
+
+fn VideoDecoder.release(move d: VideoDecoder) needs { Host } { d.guarded_release(.None) }

@@ -1,0 +1,28 @@
+namespace core_gfn.gfn
+
+/// The part of `optional definition failure does not hide server disabled store actions` that does
+/// not need the account's connections.
+test "one failed definitions section leaves the others and is asked for again" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let stores = r#"{"data":{"appStoreDefinitions":[{"store":"STEAM","label":"Steam","features":[{"__typename":"AccountGamesSyncing","supported":false}]}]}}"#
+        let subscriptions = r#"{"data":{"subscriptionDefinitions":[{"subscription":"GAMEPASS","label":"Game Pass","primaryStore":"XBOX"}]}}"#
+        let genres = r#"{"data":{"genreDefinitions":[{"genre":"PUZZLE","label":"Puzzle"}]}}"#
+        let (requests, results) = serve(rig.server, [(200, stores), (503, "{}"), (200, subscriptions), (200, genres)]) { =>
+            [settled(try rig.s.catalog_definitions(js("{}"), js("{}"))), settled(try rig.s.catalog_definitions(js("{}"), js("{}")))]
+        }
+        assert requests.len() == 4
+        for request in requests { assert request.starts_with("POST /graphql ") && request.contains("GFNJWT test-access") }
+        assert requests[3].contains("genreDefinitions")
+        assert results[0].index("stores").index("items").index_at(0).index("store").is_str("STEAM")
+        assert results[0].index("genres").index("status").is_str("error")
+        assert results[0].index("genres").index("error").index("code").is_str("upstream_error")
+        assert results[0].index("subscriptions").index("status").is_str("success")
+        assert results[1].index("stores").index("cacheHit").is_true()
+        assert results[1].index("genres").index("items").index_at(0).index("genre").is_str("PUZZLE")
+        assert results[1].index("scope").index("generation").as_u64() == .Some(7)
+    }
+}

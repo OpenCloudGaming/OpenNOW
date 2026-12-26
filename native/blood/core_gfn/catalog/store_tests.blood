@@ -1,0 +1,84 @@
+namespace core_gfn.gfn
+
+test "local store refresh revalidates a warm disk chain and reports coverage" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies: Vec<(u16, str)> = [
+            (200, VPC)
+            (200, apps([fixture_app("app-1")], r#"{"hasNextPage":true,"endCursor":"more","totalCount":50}"#))
+            (200, apps([fixture_app("app-2")], r#"{"hasNextPage":false,"totalCount":1}"#))
+        ]
+        let (requests, results) = serve(rig.server, replies) { =>
+            [settled(try rig.s.store_local_catalog(js("{}"), js("{}"))), settled(try rig.s.store_local_catalog(js(r#"{"refresh":true}"#), js("{}")))]
+        }
+        assert requests.len() == 3
+        assert results[0].index("games").index_at(0).index("id").is_str("app-1")
+        assert results[0].index("cacheComplete").as_bool() == .Some(false)
+        assert results[0].index("upstreamCoverage").is_str("partial")
+        assert results[0].index("localHasNextPage").as_bool() == .Some(false)
+        assert results[0].get("upstreamCursor").is_none()
+        assert results[1].index("games").index_at(0).index("id").is_str("app-2")
+        assert results[1].index("cacheComplete").is_true()
+    }
+}
+
+test "local store bootstrap uses scope refreshed during nested read" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for params in ["{}", "{\"refresh\":true}"] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let renewed = mail_jwt("account-a", now_ms() + 7_200_000)
+            let replies: Vec<(u16, str)> = [
+                (200, r#"{"requestStatus":{"serverId":"old-vpc"}}"#)
+                (401, "{}")
+                (200, "{\"access_token\":\"renewed-access\",\"id_token\":\"$renewed\",\"expires_in\":7200}")
+                (200, r#"{"requestStatus":{"serverId":"new-vpc"}}"#)
+                (200, apps([fixture_app("app-1")], r#"{"hasNextPage":false,"totalCount":1}"#))
+            ]
+            let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.store_local_catalog(js(params), js("{}")))] }
+            assert requests.len() == 5
+            assert requests[1].contains("old-vpc") && requests[4].contains("new-vpc")
+            assert results[0].index("games").index_at(0).index("id").is_str("app-1")
+            assert results[0].index("scope").index("generation").as_u64() == .Some(7)
+        }
+    }
+}
+
+const DEFINITIONS: str = r#"{"data":{"filterGroupDefinitions":[{"id":"stores","label":"Stores","filters":[{"id":"steam","label":"Steam","filters":["{\"variants\":{\"appStore\":{\"in\":[\"STEAM\"]}}}"]}]}],"sortOrderDefinitions":[{"id":"last_added","label":"Last added","orderBy":"itemMetadata.addedDate:DESC"}]}}"#
+
+/// Rust has no test of this: its definitions request only ever goes to the live service.
+test "a store page is filtered and sorted by the options the service defines" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies: Vec<(u16, str)> = [(200, VPC), (200, DEFINITIONS), (200, apps([fixture_app("app-1")], r#"{"hasNextPage":false,"totalCount":1}"#))]
+        let asked = js(r#"{"filterId":"steam","sortId":"last_added","limit":5}"#)
+        let (requests, results) = serve(rig.server, replies) { =>
+            [
+                settled(try rig.s.store_catalog(asked, js("{}")))
+                settled(try rig.s.store_catalog(asked, js("{}")))
+                settled(try rig.s.store_catalog(js(r#"{"filterId":"gone"}"#), js("{}")))
+                settled(try rig.s.store_catalog(js(r#"{"sortId":"gone"}"#), js("{}")))
+                settled(try rig.s.store_presentation(js(r#"{"section":"other"}"#), js("{}")))
+            ]
+        }
+        assert requests.len() == 3
+        assert requests[1].starts_with("GET /graphql?extensions=") && requests[1].contains("&requestType=filterGroupAndSortOrderDefinitions ")
+        let variables = sent_json(requests[2]).index("variables").to_value()
+        assert variables.index("filters").to_value().to_text() == r#"{"variants":{"appStore":{"in":["STEAM"]}}}"#
+        assert variables.index("sortString").is_str("itemMetadata.addedDate:DESC")
+        assert variables.index("fetchCount").as_u64() == .Some(5)
+        assert results[0].index("games").index_at(0).index("id").is_str("app-1")
+        assert results[1].index("cacheHit").is_true()
+        assert results[2].index("message").is_str("The server filter expression is unavailable")
+        assert results[3].index("message").is_str("The server sort expression is unavailable")
+        assert results[4].index("message").is_str("Store presentation requires marquee, panels, filters or newlyAdded")
+    }
+}

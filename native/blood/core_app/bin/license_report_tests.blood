@@ -1,0 +1,35 @@
+namespace core_app.license_report
+
+priv fn package(name: str, directory: str) -> Package {
+    Package { name: name.clone(), version: "1.0.0", license: "MIT", source: "https://example.invalid", directory: directory.clone(), license_file: .None }
+}
+
+test "packages with the same license text share a group" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("licenses")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let packages: Vec<Package> = []
+        for name in ["beta", "alpha", "bare"] {
+            let directory = core_app.files.join(root.path(), name)
+            std.sys.Fs.make_dir_all(directory)?
+            if name != "bare" { std.sys.write_text(core_app.files.join(directory, "LICENSE"), "\nshared text\n")? }
+            packages.push(package(name, directory))
+            packages.push(package(name, directory))
+        }
+        let base = core_app.files.join(root.path(), "NOTICE")
+        std.sys.write_text(base, "base")?
+        let report = report_text(base, sorted_packages(move packages))?
+        let line = "1.0.0 — MIT — https://example.invalid\n"
+        assert report.starts_with("base\n\nGenerated Rust dependency notices\n")
+        assert report.contains("\nLicense text group 1\n---------------------\n- alpha ${line}- beta $line\nshared text\n\nSPDX metadata-only packages\n")
+        assert report.ends_with("resolved source archive:\n- bare $line")
+        assert !report.contains("group 2")
+    }
+}
+
+test "own packages are left out and a package without a manifest path is refused" {
+    let own = core_app.json.parse_str("{\"packages\":[{\"name\":\"opennow-core\"},{\"name\":\"opennow-streamer-ffi\"}]}")?
+    assert packages_in(own)?.is_empty()
+    let other = core_app.json.parse_str("{\"packages\":[{\"name\":\"serde\"}]}")?
+    assert (try packages_in(other)) is .Err(e) && e.message == "package serde has no manifest path"
+}

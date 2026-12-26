@@ -1,0 +1,241 @@
+/// Admission and cancellation for protocol requests.
+///
+/// The Rust module keeps the running request's token in a thread-local. Here it is the `Current`
+/// service: the request worker provides `Current.Of(token)`, code below asks with
+/// `needs { core_app.requests.Current }`, and work with its own lifetime runs under
+/// `Current.Detached`.
+namespace core_app.requests
+
+const MAX_ACTIVE: u64 = 8
+const MAX_BACKGROUND: u64 = 4
+const MAX_ARTWORK: u64 = 2
+
+@derive(Copy, Eq)
+priv enum RequestClass {
+    Control
+    Background
+    Artwork
+}
+
+priv fn class_for_method(method: str) -> RequestClass {
+    if method == "artwork.resolve" { return .Artwork }
+    if method.starts_with("catalog.") || method == "network.regions.ping" || method == "queue.servers.list" {
+        return .Background
+    }
+    .Control
+}
+
+/// Cancelled is final and wins over acceptance; both flags only ever get set.
+priv struct RequestState {
+    cancelled: std.sync.WaitFlag
+    /// Set by either a cancellation or an acceptance, for `await_acceptance`.
+    settled: std.sync.WaitFlag
+    accepted: std.sync.WaitFlag
+}
+
+/// One request's cancellation and receipt, shared by its worker and the protocol reader.
+pub struct Cancellation {
+    priv state: Shared<RequestState>
+}
+
+pub fn Cancellation.new() -> Cancellation {
+    Cancellation {
+        state: Shared.new(RequestState {
+            cancelled: std.sync.WaitFlag.new()
+            settled: std.sync.WaitFlag.new()
+            accepted: std.sync.WaitFlag.new()
+        })
+    }
+}
+
+/// Another handle to the same request.
+pub fn Cancellation.share(c: Cancellation) -> Cancellation { Cancellation { state: c.state.share() } }
+
+pub fn Cancellation.release(move c: Cancellation) {
+    let Cancellation { state } = move c
+    Shared.release(move state)
+}
+
+pub fn Cancellation.cancelled(c: Cancellation) -> bool { c.state.with { s => s.cancelled.is_set() } }
+
+pub fn Cancellation.check(c: Cancellation) -> () fails { core_gfn.gfn.ServiceError } {
+    if c.cancelled() { fail cancelled_error() }
+}
+
+/// Runs `work` unless the request is already cancelled. A cancellation that arrives once `work`
+/// has started does not interrupt it.
+pub fn Cancellation.commit<T>(c: Cancellation, work: () -> T fails E) -> T fails { core_gfn.gfn.ServiceError, E } {
+    c.check()?
+    work()?
+}
+
+/// Waits for the shell to accept the response; false on a timeout or a cancellation.
+pub fn Cancellation.await_acceptance(c: Cancellation, timeout_ns: u64) -> bool {
+    c.state.with { s =>
+        let _ = s.settled.wait_timeout(timeout_ns)
+        s.accepted.is_set() && !s.cancelled.is_set()
+    }
+}
+
+/// Waits for `duration_ns`, returning early with `cancelled` if the request is cancelled.
+pub fn Cancellation.sleep(c: Cancellation, duration_ns: u64) -> () fails { core_gfn.gfn.ServiceError } {
+    let _ = c.state.with { s => s.cancelled.wait_timeout(duration_ns) }
+    c.check()?
+}
+
+priv fn cancelled_error() -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("cancelled", "Request cancelled")
+}
+
+/// The request the calling code works for.
+pub service Current {
+    /// Whether the request has been cancelled.
+    fn cancelled() -> bool
+    /// Waits `duration_ns` or until the request is cancelled.
+    fn pause(duration_ns: u64)
+    /// A handle for a child thread that must observe the same cancellation.
+    fn token() -> Cancellation
+}
+
+pub layer Current.Of(token: view Cancellation): Current {
+    fn cancelled() -> bool { token.cancelled() }
+    fn pause(duration_ns: u64) {
+        let _ = token.state.with { s => s.cancelled.wait_timeout(duration_ns) }
+    }
+    fn token() -> Cancellation { token.share() }
+}
+
+/// Work no request can cancel, such as cache and download workers.
+pub layer Current.Detached: Current {
+    fn cancelled() -> bool { false }
+    fn pause(duration_ns: u64) {
+        let _ = std.sync.WaitFlag.new().wait_timeout(duration_ns)
+    }
+    fn token() -> Cancellation { Cancellation.new() }
+}
+
+/// Fails with `cancelled` once the current request is cancelled.
+pub fn check() -> () needs { Current } fails { core_gfn.gfn.ServiceError } {
+    if Current.cancelled() { fail cancelled_error() }
+}
+
+pub fn sleep(duration_ns: u64) -> () needs { Current } fails { core_gfn.gfn.ServiceError } {
+    Current.pause(duration_ns)
+    check()?
+}
+
+/// A handle to the current request's token. Release it when done.
+pub fn current() -> Cancellation needs { Current } { Current.token() }
+
+priv struct Entry {
+    id: str
+    class: RequestClass
+    token: Cancellation
+}
+
+/// The requests in flight. Threads borrow it across a task scope.
+pub struct Requests {
+    priv active: Mutex<Vec<Entry>>
+}
+
+pub fn Requests.new() -> Requests { Requests { active: Mutex.new(Vec.new_linear<Entry>()) } }
+
+/// Call once no permit is left.
+pub fn Requests.release(move r: Requests) {
+    let Requests { active } = move r
+    let entries = Mutex.into_inner(move active)
+    Vec.drain_with(move entries) { move entry => entry_release(move entry) }
+}
+
+priv fn entry_release(move entry: Entry) {
+    let Entry { token, .. } = move entry
+    token.release()
+}
+
+/// A place among the active requests, held until `Requests.finish`.
+pub struct Permit {
+    priv id: str
+    pub token: Cancellation
+}
+
+/// Admits a request, or `None` when `id` is already active or its class is at capacity.
+///
+/// Artwork lookups consult the disk index and queue misses onto a separate download pool, so they
+/// have their own small limit and never use session or catalog capacity.
+pub fn Requests.admit(r: Requests, id: str, method: str) -> Option<Permit> {
+    let class = class_for_method(method)
+    r.active.with { mut active =>
+        let artwork: u64 = 0
+        let background: u64 = 0
+        let known = false
+        for entry in active {
+            if entry.id == id { known = true }
+            if entry.class == .Artwork { artwork += 1 }
+            if entry.class == .Background { background += 1 }
+        }
+        let busy = active.len() - artwork >= MAX_ACTIVE
+        let full = match class {
+            .Artwork => artwork >= MAX_ARTWORK
+            .Control => busy
+            .Background => busy || background >= MAX_BACKGROUND
+        }
+        if known || full {
+            Option<Permit>.None
+        } else {
+            let token = Cancellation.new()
+            active.push_linear(Entry { id: id.clone(), class, token: token.share() })
+            Option<Permit>.Some(Permit { id: id.clone(), token: move token })
+        }
+    }
+}
+
+/// Gives a permit's place back.
+pub fn Requests.finish(r: Requests, move permit: Permit) {
+    r.vacate(permit)
+    permit.release()
+}
+
+/// Gives a permit's place back while something still borrows its token. Release the permit after.
+pub fn Requests.vacate(r: Requests, permit: Permit) {
+    r.active.with { mut active =>
+        for i in 0..active.len() {
+            if active[i].id == permit.id {
+                match move (try active.swap_remove(i)) { .Ok(entry) => entry_release(move entry), .Err(_) => () }
+                break
+            }
+        }
+    }
+}
+
+pub fn Permit.release(move p: Permit) {
+    let Permit { token, .. } = move p
+    token.release()
+}
+
+/// Cancels an active request; an unknown id is ignored.
+pub fn Requests.cancel(r: Requests, id: str) {
+    r.active.with { mut active =>
+        for entry in active {
+            if entry.id == id {
+                entry.token.state.with { s =>
+                    s.cancelled.notify_all()
+                    s.settled.notify_all()
+                }
+            }
+        }
+    }
+}
+
+/// Records that the shell accepted a request's response; an unknown id is ignored.
+pub fn Requests.acknowledge(r: Requests, id: str) {
+    r.active.with { mut active =>
+        for entry in active {
+            if entry.id == id {
+                entry.token.state.with { s =>
+                    s.accepted.notify_all()
+                    s.settled.notify_all()
+                }
+            }
+        }
+    }
+}

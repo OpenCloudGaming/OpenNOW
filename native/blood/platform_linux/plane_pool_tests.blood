@@ -1,0 +1,44 @@
+namespace platform_linux
+
+priv fn pooled_plane(pool: PlanePool, bytes: u64, value: u8) -> FramePlane {
+    let data = pool.take(bytes)
+    for i in 0..bytes { data[i] = value }
+    FramePlane { data, stride: bytes, rows: 1 }
+}
+
+test "a released picture's memory serves the next one of its size, on any thread" {
+    provide { std.Unsafe } { provide { Host } {
+        let pool = PlanePool.new()
+        defer pool.release()
+        let format = StreamFormat.video_default(64, 48)?
+        let frame = DecodedVideoFrame {
+            format, planes: [pooled_plane(pool, 16, 1), pooled_plane(pool, 8, 2)], dmabuf: .None, vulkan: .None, timestamp_us: 0, pool: .Some(pool.share())
+        }
+        assert pool.take(16) == Vec.filled<u8>(16, 0)
+        let shower = std.sys.Thread.spawn<DecodedVideoFrame, ()>(move frame, std.sys.Thread.Options {}) { move f => f.release() }
+        match move shower {
+            .Ok(thread) => { thread.join() },
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                arg.release()
+                assert false
+            },
+        }
+        assert pool.take(12) == Vec.filled<u8>(12, 0)
+        assert pool.take(16) == Vec.filled<u8>(16, 1) && pool.take(8) == Vec.filled<u8>(8, 2)
+        assert pool.take(16) == Vec.filled<u8>(16, 0)
+    } }
+}
+
+test "idle picture memory is limited, the oldest going first, and ends with the decoder" {
+    let pool = PlanePool.new()
+    let planes = [pooled_plane(pool, 4, value) for value in 1u8..=10]
+    pool.give(move planes)
+    let kept = [pool.take(4)[0] for _ in 0..9]
+    assert kept == [3u8, 4, 5, 6, 7, 8, 9, 10, 0].to_vec()
+    let late = pool.share()
+    pool.close()
+    late.give([pooled_plane(late, 4, 7)])
+    assert late.take(4) == Vec.filled<u8>(4, 0)
+    late.release()
+}

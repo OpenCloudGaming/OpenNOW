@@ -1,0 +1,201 @@
+namespace engine.webrtc
+
+priv bundle Bench = { base.net.Live, protocol.log.LogSink, std.sys.Threads.Live }
+
+priv fn provider_session(port: u16, reconnect: bool) -> protocol.Session fails { std.json.Bad } {
+    protocol.SessionContext.parse("{\"session\":{\"sessionId\":\"provider-seat\",\"serverIp\":\"192.0.2.1\",\"signalingUrl\":\"ws://127.0.0.1:$port/provider/nvst/?stale=discarded\",\"signalingReconnect\":$reconnect},\"settings\":{},\"shortcuts\":{}}")?.session
+}
+
+priv fn soon() -> base.net.Deadline needs { std.sys.Clock } { base.net.Deadline.after(std.time.seconds(5)) }
+
+priv linear struct Host { server: base.fixture.Server }
+
+/// Accepts the sign-in, offers a session and returns everything the client sent.
+priv fn exchange(move h: Host) -> Vec<str> needs { base.net.Online } {
+    let seen: Vec<str> = []
+    match move try h.server.accept() {
+        .Ok(stream) => {
+            let head = upgrade(mut stream)
+            seen.push(head.clone())
+            let socket = base.ws.Socket.over(move stream, false, base.ws.Options {}, std.bytes.Bytes.new())
+            if (try converse(mut socket, head, mut seen)).is_err() { seen.push("failed") }
+            base.ws.Socket.release(move socket)
+        }
+        .Err(_) => seen.push("nobody came")
+    }
+    let Host { server } = move h
+    base.fixture.Server.release(move server)
+    seen
+}
+
+/// Takes the client's request, accepts the protocol it asks for and returns the request.
+fn upgrade(mut stream: base.net.Stream) -> str needs { base.net.Online } {
+    let data = std.bytes.Bytes.new()
+    let head = ""
+    while !head.contains("\r\n\r\n") {
+        if !((try stream.read(mut data, 4096, soon(), never)) is .Ok(.Data(_))) { return head }
+        head = std.text.from_utf8_lossy(data)
+    }
+    let (key, wanted) = ("", "")
+    for line in head.split("\r\n") {
+        if engine.text.strip_prefix(line, "Sec-WebSocket-Key: ") is .Some(k) { key = k.clone() }
+        if engine.text.strip_prefix(line, "Sec-WebSocket-Protocol: ") is .Some(p) { wanted = p.clone() }
+    }
+    let answer = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${base.ws.accept_key(key)}\r\nsec-websocket-protocol: $wanted\r\n\r\n"
+    let _ = try stream.write_all(answer, soon(), never)
+    head
+}
+
+priv fn converse(mut socket: base.ws.Socket, head: str, mut seen: Vec<str>) needs { base.net.Online } fails { base.ws.Error } {
+    let peer = engine.text.before(engine.text.cut(head, "GET /provider/nvst/sign_in?peer_id=".len(), head.len()), "&")
+    seen.push(next_text(mut socket)?)
+    for packet in [
+        "{\"peer_info\":{\"name\":\"$peer\",\"id\":7},\"ackid\":1}", "{\"hb\":1,\"ackid\":20}",
+        r#"{"peer_msg":{"from":9,"to":7,"msg":"{\"type\":\"offer\",\"sdp\":\"v=0\\r\\n\"}"},"ackid":21}"#,
+    ] { let _ = socket.send(.Text(packet.clone()))? }
+    for _ in 0..4 { seen.push(next_text(mut socket)?) }
+}
+
+priv fn next_text(mut socket: base.ws.Socket) -> str needs { base.net.Online } fails { base.ws.Error } {
+    match socket.read(soon(), never)? { .Text(t) => t, other => "$other" }
+}
+
+/// Signs in, waits for the offer and answers it.
+priv fn answer_offer(session: protocol.Session, tls: base.tls.Config) -> Option<Incoming> needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    let s = Signaling.open(signed_in_url(session, "peer-x", true)?, session.session_id, "peer-x", tls, never)?
+    let result = try s.negotiate()
+    s.release()
+    result?
+}
+
+priv fn Signaling.negotiate(mut s: Signaling) -> Option<Incoming> needs { base.net.Online, protocol.log.LogSink } fails { Failure } {
+    let info = s.protocol.peer_info(1920, 1080)
+    s.send(info)?
+    let until = engine.time.after(engine.time.now(), std.time.seconds(3))
+    let incoming: Option<Incoming> = .None
+    while incoming.is_none() && engine.time.now() < until {
+        incoming = s.poll()?
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let answer = engine.json.Object.new()
+    answer.set_str("type", "answer")
+    s.send_peer(answer.finish())?
+    while s.write_pending_since.is_some() && engine.time.now() < until { s.flush()? }
+    incoming
+}
+
+test "fresh and reconnected sessions register, get the offer and answer it" {
+    provide { Bench } {
+        let tls = base.tls.Config.client(.Webpki)?
+        defer base.tls.Config.release(move tls)
+        for reconnect in [false, true] {
+            let server = base.fixture.Server.new()?
+            let port = server.port
+            let host = match move std.sys.Thread.spawn(move Host { server: move server }, { move h => exchange(move h) }) {
+                .Ok(t) => move t
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    let Host { server: unused } = move arg
+                    base.fixture.Server.release(move unused)
+                    fail error
+                }
+            }
+            let result: Option<Incoming> = match try provider_session(port, reconnect) { .Ok(s) => (try answer_offer(s, tls)).unwrap_or(.None), .Err(_) => .None }
+            let seen = std.sys.Thread.join(move host)
+            assert result == .Some(.Offer { sdp: "v=0\r\n" })
+            let suffix = if reconnect { "&reconnect=1" } else { "" }
+            assert seen[0].starts_with("GET /provider/nvst/sign_in?peer_id=peer-x&version=3.0&peer_role=1&pairing_id=provider-seat$suffix HTTP/1.1\r\n")
+            for line in ["Origin: https://play.geforcenow.com", "Sec-WebSocket-Protocol: x-nv-sessionid.provider-seat"] { assert seen[0].contains("\r\n$line\r\n") }
+            assert seen[0].contains("Chrome/131.0.0.0")
+            assert seen[1] == r#"{"ackid":1,"peer_info":{"browser":"Chrome","browserVersion":"131.0.0.0","connected":true,"id":0,"name":"peer-x","peer_role":1,"resolution":"1920x1080","signalingVersion":"3.0","version":3}}"#
+            assert seen[2] == r#"{"ack":20}"# && seen[3] == r#"{"hb":1}"# && seen[4] == r#"{"ack":21}"#
+            assert seen[5] == r#"{"ackid":2,"peer_msg":{"from":7,"msg":"{\"type\":\"answer\"}","to":9}}"#
+        }
+    }
+}
+
+/// A signaling client on a fresh connection, and the server's bare end of it.
+priv linear struct Link { client: Signaling, far: base.net.Stream }
+
+priv fn linked() -> Link needs { base.net.Online } fails { base.net.Error } {
+    let server = match move try base.fixture.Server.new() { .Ok(s) => move s, .Err(e) => fail .Io(e.kind) }
+    defer base.fixture.Server.release(move server)
+    let near = base.net.Stream.connect([std.sys.SocketAddr.localhost(server.port)], soon(), never)?
+    let far = match move try server.accept() { .Ok(s) => move s, .Err(e) => { base.net.Stream.close(move near); fail e } }
+    let socket = base.ws.Socket.over(move near, true, socket_options([]), std.bytes.Bytes.new())
+    Link { client: Signaling { socket: move socket, protocol: Protocol.new("fixture"), heartbeat_at: engine.time.now(), write_pending_since: .None }, far: move far }
+}
+
+/// Polls until something comes of it.
+priv fn outcome(mut s: Signaling) -> str needs { base.net.Online, protocol.log.LogSink } {
+    let until = engine.time.after(engine.time.now(), std.time.seconds(2))
+    while engine.time.now() < until {
+        match try s.poll() {
+            .Ok(.Some(incoming)) => return "$incoming"
+            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(e) => return "${e.code}: ${e.message}"
+        }
+    }
+    "nothing"
+}
+
+test "a server that stops reading is given up on after a quarter second" {
+    provide { Bench } {
+        let link = linked()?
+        let Link { client, far } = move link
+        let payload = engine.json.text(std.text.repeat("a", 400000))
+        let sends: u64 = 0
+        let error: Option<Failure> = .None
+        // macOS makes its buffers larger while data waits, so a write only counts as stuck when it still is a little later.
+        while client.write_pending_since.is_none() && error.is_none() && sends < 200 {
+            sends += 1
+            error = (try client.send(payload)).err()
+            if client.write_pending_since.is_some() {
+                std.sys.Clock.sleep(std.time.millis(20))
+                if error.is_none() { error = (try client.flush()).err() }
+            }
+        }
+        let pending = client.write_pending_since
+        let quiet = try client.poll()
+        let kept = client.write_pending_since
+        std.sys.Clock.sleep(std.time.millis(260))
+        let late = outcome(mut client)
+        let full = (try client.send(engine.json.text(std.text.repeat("a", MAX_SIGNALING_BYTES)))).err()
+        client.release()
+        base.net.Stream.close(move far)
+        assert error.is_none() && pending.is_some() && quiet == .Ok(.None) && kept == pending
+        assert late == "webrtc-signaling-failed: Signaling pending write timed out"
+        assert full is .Some(f) && f.message == "Outgoing signaling message exceeds size limit"
+    }
+}
+
+test "endings name their cause without the server's text or address" {
+    provide { Bench } {
+        for (bytes, expected) in [
+            ("880903f370726976617465", "Incoming.Closed { detail: close_code=1011 }"),
+            ("8800", "Incoming.Closed { detail: close_code=none }"),
+            ("", "webrtc-signaling-failed: Signaling connection closed (protocol=ResetWithoutClosingHandshake)"),
+            ("8201ff", "webrtc-signaling-failed: Invalid signaling UTF-8"),
+        ] {
+            let data = std.bytes.Bytes.new()
+            let _ = data.push_hex_decoded(bytes)?
+            let link = linked()?
+            let Link { client, far } = move link
+            let sent = try far.write_all(data, soon(), never)
+            base.net.Stream.close(move far)
+            let seen = outcome(mut client)
+            client.release()
+            assert sent.is_ok() && seen == expected
+        }
+    }
+}
+
+test "socket failures keep Rust's kind and the system's code" {
+    for (error, expected) in [
+        (base.ws.Error.Net(.Connect(.Other { code: std.os.ECONNREFUSED })), "io kind=ConnectionRefused os_code=${std.os.ECONNREFUSED}"),
+        (base.ws.Error.Net(.Io(.Other { code: std.os.ECONNRESET })), "io kind=ConnectionReset os_code=${std.os.ECONNRESET}"),
+        (base.ws.Error.Net(.TimedOut), "io kind=TimedOut os_code=none"),
+        (base.ws.Error.Http { status: 403, location: .None }, "http status=403"),
+        (base.ws.Error.WriteBufferFull, "write-buffer-full"),
+    ] { assert engine.socket_error_detail(error) == expected }
+}

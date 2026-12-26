@@ -1,0 +1,22 @@
+/// Proves the Windows features `platform_windows` depends on: COM calls, callbacks and a DLL.
+Package {
+    name: "windows_proof"
+    caps: [.Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+            "opennow_windows_proof_*"
+            "memmove"
+            "D3D11CreateDevice"
+            "LoadLibraryExW"
+            "GetProcAddress"
+            "RegisterClassW"
+            "CreateWindowExW"
+            "SendMessageW"
+            "DestroyWindow"
+            "DefWindowProcW"
+            "GetModuleHandleW"
+        ]
+        windows: Link { libs: ["d3d11", "user32"] }
+    }
+}

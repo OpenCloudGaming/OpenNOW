@@ -1,0 +1,149 @@
+namespace platform_linux
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Checks what `try_recv` finds without keeping the message.
+priv fn notified(channel: std.sync.Channel<()>) -> bool { channel.try_recv() is .Ok(_) }
+
+test "output notifications coalesce across queues and rearm after drain" {
+    let ready = std.sync.Channel.new<()>(1)
+    let frames = BoundedQueue.with_output_notification<u32>(3, .Some(ready.sink()))
+    let events = BoundedQueue.with_output_notification<u32>(3, .Some(ready.sink()))
+    assert !notified(ready)
+
+    let _ = frames.push_latest(1) { move _ => () }
+    let _ = frames.push_latest(2) { move _ => () }
+    let _ = events.push_latest(3) { move _ => () }
+    assert notified(ready)
+    assert frames.try_pop_latest({ move _ => () }) == .Some((2, 1))
+    assert events.try_pop() == .Some(3)
+    assert !notified(ready)
+
+    let _ = events.push_latest(4) { move _ => () }
+    assert notified(ready)
+    assert events.try_pop() == .Some(4)
+    frames.notify_output()
+    assert notified(ready)
+    assert !notified(ready)
+
+    frames.release({ move _ => () })
+    events.release({ move _ => () })
+    ready.release()
+}
+
+test "remove_where keeps the other items in order" {
+    let queue = BoundedQueue.new<u32>(4)
+    for value in [1u32, 2, 3, 4] { assert queue.push(value, { move _ => () }) == .Added }
+    assert queue.remove_where({ value => value % 2 == 0 }, { move _ => () }) == 2
+    assert queue.len() == 2
+    assert queue.try_pop() == .Some(1)
+    assert queue.try_pop() == .Some(3)
+    queue.release({ move _ => () })
+}
+
+test "latest pop discards stale frames and counts them" {
+    let queue = BoundedQueue.new<u32>(3)
+    assert queue.try_pop_latest({ move _ => () }) is .None
+    for frame in [1u32, 2, 3] { assert queue.push(frame, { move _ => () }) == .Added }
+    assert queue.try_pop_latest({ move _ => () }) == .Some((3, 2))
+    assert queue.try_pop_latest({ move _ => () }) is .None
+    assert queue.push(4, { move _ => () }) == .Added
+    assert queue.try_pop_latest({ move _ => () }) == .Some((4, 0))
+    queue.release({ move _ => () })
+}
+
+test "keeps newest items at capacity" {
+    let queue = BoundedQueue.new<u32>(2)
+    assert queue.push_latest(1, { move _ => () }) == .Added
+    assert queue.push_latest(2, { move _ => () }) == .Added
+    assert queue.push_latest(3, { move _ => () }) == .DroppedOldest
+    assert queue.len() == 2
+    assert queue.try_pop() == .Some(2)
+    assert queue.try_pop() == .Some(3)
+    queue.release({ move _ => () })
+}
+
+test "close wakes waiters and rejects pushes" {
+    provide { std.sys.Clock.Live } {
+        let queue = BoundedQueue.new<u32>(1)
+        queue.close({ move _ => () })
+        assert queue.wait_pop(SECOND) is .Closed
+        assert queue.wait_for_close(SECOND)
+        assert queue.push_latest(1, { move _ => () }) == .Closed
+        assert queue.push(1, { move _ => () }) == .Closed
+        queue.release({ move _ => () })
+    }
+}
+
+test "timeout does not close an idle queue" {
+    provide { std.sys.Clock.Live } {
+        let queue = BoundedQueue.new<u32>(1)
+        assert queue.wait_pop(1_000_000) is .TimedOut
+        assert !queue.wait_for_close(1_000_000)
+        assert queue.push_latest(7, { move _ => () }) == .Added
+        assert queue.wait_pop(SECOND) is .Item(7)
+        queue.release({ move _ => () })
+    }
+}
+
+test "non-evicting push and atomic replace preserve control" {
+    let queue = BoundedQueue.new<u32>(1)
+    assert queue.push(1, { move _ => () }) == .Added
+    assert queue.push(2, { move _ => () }) == .Full
+    assert queue.replace(3, { move _ => () }) == .DroppedOldest
+    assert queue.try_pop() == .Some(3)
+    queue.release({ move _ => () })
+}
+
+test "conditional replace never removes control" {
+    let queue = BoundedQueue.new<(bool, u32)>(2)
+    assert queue.push((false, 1), { move _ => () }) == .Added
+    assert queue.push((true, 2), { move _ => () }) == .Added
+    assert queue.replace_where((true, 3), { entry => entry.0 }, { move _ => () }) == .DroppedOldest
+    assert queue.try_pop() == .Some((false, 1))
+    assert queue.try_pop() == .Some((true, 3))
+    queue.release({ move _ => () })
+}
+
+priv linear struct Ticket { id: u64 }
+
+priv fn Ticket.tear(move t: Ticket, count: Shared<std.sync.Atomic<u64>>) {
+    let Ticket { id } = move t
+    let _ = count.with { c => c.fetch_add(id, .Relaxed) }
+}
+
+test "every dropped linear item reaches the drop function once" {
+    let torn = Shared.new_atomic<u64>(0)
+    let queue = BoundedQueue.new<Ticket>(2)
+    let _ = queue.push(Ticket { id: 1 }) { move t => t.tear(torn) }
+    let _ = queue.push(Ticket { id: 10 }) { move t => t.tear(torn) }
+    let _ = queue.push(Ticket { id: 100 }) { move t => t.tear(torn) }
+    assert torn.with({ c => c.load(.Relaxed) }) == 100
+    let _ = queue.push_latest(Ticket { id: 1000 }) { move t => t.tear(torn) }
+    assert torn.with({ c => c.load(.Relaxed) }) == 101
+    queue.close({ move t => t.tear(torn) })
+    let _ = queue.push(Ticket { id: 10000 }) { move t => t.tear(torn) }
+    queue.release({ move t => t.tear(torn) })
+    assert torn.with({ c => c.load(.Relaxed) }) == 11111
+    torn.release_atomic()
+}
+
+test "a push from another thread wakes a waiting consumer" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let queue = BoundedQueue.new<u32>(1)
+        let started = std.sys.Thread.spawn(queue.share()) { move q =>
+            let _ = q.push(9, { move _ => () })
+            q.release({ move _ => () })
+        }
+        let thread = match move started { .Ok(t) => t, .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.release({ move _ => () })
+            queue.release({ move _ => () })
+            fail error
+        } }
+        let got = queue.wait_pop(5 * SECOND)
+        std.sys.Thread.join(move thread)
+        queue.release({ move _ => () })
+        assert got is .Item(9)
+    }
+}

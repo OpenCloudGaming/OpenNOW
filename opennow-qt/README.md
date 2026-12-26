@@ -1,7 +1,7 @@
 # OpenNOW Qt shell
 
 The supported OpenNOW Qt Quick/QML desktop application. It targets Qt 6.8
-or newer and uses SDL3 for controller input. A bundled Rust process owns settings
+or newer and uses SDL3 for controller input. A bundled core process owns settings
 and is the start of the shell-neutral application core. See
 `docs/qt-migration.md` for the migration history and remaining release checklist.
 
@@ -26,6 +26,8 @@ and window systems keep their native decoration behavior.
 `opennow-qt --request-quit` contacts the running instance for the same user and application-data scope. It does not start a window or a core process and does not require a display connection. Pass this flag by itself, through the same installed executable or Flatpak launcher used to start OpenNOW.
 
 The running Qt window asks for confirmation even when idle quit confirmation is disabled. Confirming ends the cloud session and waits for native recording finalization before closing. Normal window-close behavior remains disconnect-only. The command returns `0` and prints `opennow-quit-complete` only after the confirmed session shutdown and application teardown complete, `2` when the user cancels, and `1` for an unavailable endpoint, a busy request, disconnect, or the 120-second deadline. Callers must check the completion marker as well as the exit code because older releases ignore the flag. A failed request never authorizes process termination.
+
+SIGTERM, SIGINT and SIGHUP end OpenNOW like a confirmed window close: it disconnects without asking and leaves the cloud session alone. A second signal ends the process at once.
 
 Linux acceptance coverage runs with `ctest --test-dir build/opennow-qt -R qml-requested-quit --output-on-failure`. It exercises the real secondary executable and single-instance connection with fixture core and native responses, including cancellation, failed cloud stops, and delayed recording completion in desktop/console and windowed/fullscreen modes. Add `--smoke-exit-interactive` to the fixture's application arguments to operate its two confirmations manually. Real cloud-session and recorder I/O still require gameplay validation.
 
@@ -58,10 +60,11 @@ that startup or streaming fails without CPU decoding or composition.
 Pull requests and pushes to `dev` or `main` run workflow lint, packaging-contract
 tests and localization validation, followed by a native test matrix for Linux x64,
 Windows x64, and macOS ARM64. Each platform must pass Rust format/lint/tests, QML
-syntax checks, and the headless-compatible `ci-unit` Qt tests. The Qt check compiles only the
-`opennow-ci-unit-tests` target, not the application or the release streamer with
-bundled FFmpeg. Rust test binaries and the SDL3 test dependency still need compiling;
-Rust, Qt, and SDL caches reduce repeated work.
+syntax checks, and Qt tests. Linux x64 builds the application with the default Blood
+backend and runs the whole Qt suite against it. Windows and macOS compile only the
+`opennow-ci-unit-tests` target, which links neither backend, and run the
+headless-compatible `ci-unit` tests. Rust test binaries and the SDL3 test dependency
+still need compiling; Rust, Qt, and SDL caches reduce repeated work.
 General-purpose check and package jobs use Blacksmith runners. The isolated
 release-signing jobs run on `blacksmith-2vcpu-ubuntu-2404`.
 
@@ -70,10 +73,11 @@ Platform-specific shared keys survive job renames, and dependency caches are sav
 even if a later test fails. Check and release-build caches remain separate; each
 still invalidates when the Rust toolchain or dependency configuration changes.
 
-Full application builds, embedded-runtime/QML acceptance tests, Linux/Windows ARM64
-builds, and package creation run only on manual dispatch. Automatic checks do not
-prove those full-application or ARM64 cross-platform paths work; run a manual build
-before shipping changes that touch them. All five package platforms share one
+Changes to `native/blood`, the CMake files, `opennow-qt/packaging`, or their CI also start `blood.yml`, which
+builds, tests, and packages the application on every platform, and on three of them with
+Rust. For other changes, applications on platforms other than Linux x64 and all packages
+are built only on manual dispatch. Automatic checks do not prove those paths work; run a
+manual build before shipping changes that touch them. All five package platforms share one
 matrix, including macOS; platform-specific steps handle its app bundle and relocation.
 
 Required status names are `linux-x64`, `windows-x64`, and `macos-arm64`. Keep all
@@ -282,9 +286,26 @@ cmake --build build/opennow-qt
 ctest --test-dir build/opennow-qt --output-on-failure
 ```
 
+### Core and streamer
+
+The build compiles them from [`native/blood`](../native/blood/README.md). It needs Blood 0.0.23, Clang 16 or
+newer, Python 3, and OpenSSL 3; the Blood README explains how to install Blood and build OpenSSL. x86 builds
+also need NASM. On Ubuntu, this installs what a Linux build needs besides Qt, SDL3 and Blood:
+
+```sh
+sudo apt-get install clang cmake make nasm pkg-config libssl-dev libva-dev libdrm-dev libvulkan-dev \
+  libpulse-dev libasound2-dev libx11-dev libxext-dev libwayland-dev wayland-protocols libudev-dev
+```
+
+Cargo is still needed for the Rust test server that one Qt test talks to.
+
+Add `-DOPENNOW_BLOOD_BACKEND=OFF` to build the Rust core and streamer instead. Such a build needs Cargo and
+libclang, but not Blood. FreeBSD always uses Rust, because Blood cannot build for it. Both backends use the same
+settings, accounts and interfaces, so you can switch between them.
+
 ### macOS
 
-Use Xcode command-line tools, CMake 3.24+, Rust, Qt 6.8+ (including Quick,
+Use Xcode command-line tools, CMake 3.24+, Blood, Rust, Qt 6.8+ (including Quick,
 Multimedia, ShaderTools, Svg, and the Gui private headers), and a shared SDL3 build.
 Point `CMAKE_PREFIX_PATH` at Qt and SDL3 if they are not already discoverable.
 Build one architecture at a time; universal Qt bundles are not supported.
@@ -302,6 +323,9 @@ ctest --test-dir build/opennow-qt --output-on-failure --parallel 2
 ./build/opennow-qt/OpenNOW.app/Contents/MacOS/OpenNOW
 cpack --config build/opennow-qt/CPackConfig.cmake -G 'DragNDrop;ZIP' -B build/qt-packages
 ```
+
+Blood itself runs only on Apple silicon, which builds for both architectures. An Intel Mac can build with
+`-DOPENNOW_BLOOD_BACKEND=OFF`.
 
 CMake selects the matching Rust target; an explicitly supplied
 `OPENNOW_RUST_TARGET` must agree with the Qt architecture. The app bundle carries
@@ -321,8 +345,7 @@ Windows setup.exe/portable ZIP contract. Offscreen tests cover shell and FFI
 contracts; real VideoToolbox/Metal presentation, audio, input capture, and login
 still require macOS hardware and a GFN account.
 
-The macOS-only `opennow-awdl-helper` crate uses Rust's standard library and `libc`.
-CMake builds it for the configured Qt architecture and Debug or Release profile,
+CMake builds the macOS-only `opennow-awdl-helper` for the configured Qt architecture and Debug or Release profile,
 without the streamer's media features. It is bundled at
 `Contents/Helpers/opennow-awdl-helper`; its LaunchDaemon template is
 `Contents/Resources/opennow-awdl.plist`. Packaging does not install a privileged

@@ -1,0 +1,205 @@
+namespace core_app.network_test
+
+priv fn key_of(byte: u8) -> Vec<u8> { Vec.filled<u8>(32, byte) }
+
+priv fn session_bytes() -> Vec<u8> { std.bytes.of_str("nt-1") }
+
+priv fn probe(size: u32) -> NetworkTestMessage { NetworkTestMessage.mtu_probe(size, session_bytes(), 1) }
+
+priv fn sealed(size: u32, key: Vec<u8>) -> NetworkTestMessage needs { base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    let message = probe(size)
+    message.seal(key)?
+    message
+}
+
+priv fn hex(text: str) -> Vec<u8> { std.text.from_hex(text) ?? [] }
+
+test "an mtu probe encodes the verified field numbers" {
+    let message = probe(1280)
+    assert message.encode() == hex("080712046e742d31600168800a")
+    assert message.session_id().eq(session_bytes())
+    assert message.sequence() == .Some(1)
+}
+
+priv fn joined(a: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out = a.clone()
+    out.append_copy(b)
+    out
+}
+
+test "the mac is field ten and covers the body without it" {
+    provide { base.crypto.Native } {
+        let message = probe(1280)
+        let unsealed = message.encode()
+        message.seal(key_of(0x5a))?
+        let body = message.encode()
+        assert body[0] == 8 && body[1] == 7
+        assert message.mac().len() == MAC_LEN
+        let expected = compute_mac(key_of(0x5a), unsealed)?
+        assert message.mac().eq(expected)
+        let at: u64 = 0
+        while !(body[at] == 0x52 && body[at + 1] == 0x20) { at += 1 }
+        assert joined(body.slice(0, at), body.slice(at + 2 + MAC_LEN, body.len())) == unsealed
+        assert body.slice(at + 2, at + 2 + MAC_LEN) == expected
+    }
+}
+
+test "response framing is a length prefix then the body then padding" {
+    provide { base.crypto.Native } {
+        let message = sealed(1280, key_of(0x5a))?
+        let body = message.encode()
+        let datagram = message.encode_response(1300)
+        assert datagram.len() == 1300
+        assert little_endian(datagram.view_of()[..4]) == body.len()
+        assert datagram.slice(4, 4 + body.len()) == body
+        assert datagram[1299] == 0x5a
+        let decoded = NetworkTestMessage.decode_response(datagram)?
+        assert decoded == message
+        assert decoded.verify(key_of(0x5a))?
+        assert decoded.payload_size() == .Some(1280)
+    }
+}
+
+test "a sealed message verifies and rejects tampering" {
+    provide { base.crypto.Native } {
+        let message = sealed(1280, key_of(0x5a))?
+        assert message.verify(key_of(0x5a))?
+        let changed = message.clone()
+        changed.set_payload_size(1279)
+        assert !changed.verify(key_of(0x5a))?
+        assert !message.verify(key_of(0x11))?
+        let tampered = message.mac().to_vec()
+        tampered[0] = tampered[0] ^ 1
+        message.set_mac(move tampered)
+        assert !message.verify(key_of(0x5a))?
+    }
+}
+
+test "decoding round trips unknown fields" {
+    provide { base.crypto.Native } {
+        let message = probe(1500)
+        message.push_unknown(4, .Bytes(std.bytes.of_str("session")))
+        message.push_unknown(19, .Fixed32(0x3fc00000))
+        message.push_unknown(20, .Varint(9))
+        message.seal(key_of(0x5a))?
+        let decoded = NetworkTestMessage.decode(message.encode())?
+        assert decoded == message
+        assert decoded.verify(key_of(0x5a))?
+    }
+}
+
+test "decode rejects malformed and oversized input" {
+    provide { base.crypto.Native } {
+        assert (try NetworkTestMessage.decode(hex("7f0807"))).is_err()
+        assert (try NetworkTestMessage.decode(Vec.filled<u8>(MAX_MESSAGE_BYTES + 1, 0xff))).is_err()
+        assert (try NetworkTestMessage.decode_response(hex("0500"))).is_err()
+        assert (try NetworkTestMessage.decode_response(hex("ffffffff08"))).is_err()
+        let datagram = sealed(1280, key_of(0x5a))?.encode_response(1300)
+        assert (try NetworkTestMessage.decode_response(datagram.view_of()[..1270])).is_ok()
+    }
+}
+
+test "sealing fails closed without usable key material" {
+    provide { base.crypto.Native } {
+        let message = probe(1280)
+        assert (try message.seal([])).is_err()
+        assert (try message.authenticated([])).is_err()
+        assert message.mac().is_empty()
+        assert !message.verify([])?
+    }
+}
+
+priv fn field_numbers(body: [u8]) -> Vec<u32> fails { core_gfn.gfn.ServiceError } {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let tag = read_varint(body, mut at)?
+        out.push((tag >> 3).to_u32())
+        let _ = decode_value(body, mut at, tag & 7)?
+    }
+    out
+}
+
+test "known fields encode ascending and unknown fields follow" {
+    let message = NetworkTestMessage.new()
+    message.push_unknown(4, .Bytes(std.bytes.of_str("a")))
+    message.set_message_type(7)
+    message.set_payload_size(1280)
+    message.push_unknown(19, .Varint(3))
+    message.push_unknown(4, .Bytes(std.bytes.of_str("b")))
+    message.push_unknown(4, .Varint(1))
+    assert field_numbers(message.encode())? == [1, 13, 4, 19, 4, 4]
+}
+
+test "a duplicate scalar field takes its last value" {
+    let decoded = NetworkTestMessage.decode(hex("08010807"))?
+    assert decoded.message_type() == 7
+    assert field_numbers(decoded.encode())? == [1]
+}
+
+test "unknown fields are authenticated and survive re-encoding" {
+    provide { base.crypto.Native } {
+        let sender = probe(1280)
+        sender.push_unknown(4, .Varint(11))
+        sender.seal(key_of(0x77))?
+        let received = NetworkTestMessage.decode(sender.encode())?
+        assert received.verify(key_of(0x77))?
+        assert received.unknown.len() == 1 && received.unknown[0] == UnknownField { number: 4, value: .Varint(11) }
+        assert received.encode() == sender.encode()
+    }
+}
+
+test "non canonical input order still authenticates" {
+    provide { base.crypto.Native } {
+        let sender = probe(1280)
+        sender.push_unknown(19, .Varint(5))
+        sender.seal(key_of(0x77))?
+        let canonical = sender.encode()
+        let reordered = joined(hex("980105"), canonical.slice(0, canonical.len() - 3))
+        let received = NetworkTestMessage.decode(reordered)?
+        assert received.verify(key_of(0x77))?
+        assert received.encode() == canonical
+    }
+}
+
+test "the golden probe matches an independent protobuf encoder" {
+    provide { base.crypto.Native } {
+        let message = probe(1280)
+        assert message.encode() == hex("080712046e742d31600168800a")
+        assert message.authenticated(key_of(0x33))? == hex("e891c98a2b313e55ebb343cf4f5aa46db2054fb419e1c0c4f51c23f1ffdfe987")
+        message.seal(key_of(0x33))?
+        assert message.encode() == hex("080712046e742d315220e891c98a2b313e55ebb343cf4f5aa46db2054fb419e1c0c4f51c23f1ffdfe987600168800a")
+        assert message.verify(key_of(0x33))?
+        assert NetworkTestMessage.decode(message.encode())? == message
+    }
+}
+
+test "golden unknown duplicates authenticate like the independent encoder" {
+    provide { base.crypto.Native } {
+        let body = hex("080768800a200b200c")
+        let received = NetworkTestMessage.decode(body)?
+        assert received.unknown.len() == 2
+        assert received.unknown[0] == UnknownField { number: 4, value: .Varint(11) }
+        assert received.unknown[1] == UnknownField { number: 4, value: .Varint(12) }
+        assert received.encode() == body
+        assert received.authenticated(key_of(0x33))? == hex("770f593149064511de33d7dc0aaeebd71510eabcd591cfd5fd3b64a159c9f84d")
+        assert !received.verify(key_of(0x33))?
+    }
+}
+
+test "golden re-encoding keeps the last duplicate and moves unknown fields after known ones" {
+    let duplicate = NetworkTestMessage.decode(hex("080768800a68800b"))?
+    assert duplicate.payload_size() == .Some(1408)
+    assert duplicate.encode() == hex("080768800b")
+    assert NetworkTestMessage.decode(hex("200b080768800a"))?.encode() == hex("080768800a200b")
+}
+
+test "a wrong wire type on a known field is kept as unknown" {
+    let size = NetworkTestMessage.decode(hex("6a02aabb"))?
+    assert size.payload_size() is .None
+    assert size.unknown[0] == UnknownField { number: 13, value: .Bytes([0xaa, 0xbb]) }
+    assert size.encode() == hex("6a02aabb")
+    let kind = NetworkTestMessage.decode(hex("0a020700"))?
+    assert kind.message_type() == 0
+    assert kind.encode() == hex("0a020700")
+}

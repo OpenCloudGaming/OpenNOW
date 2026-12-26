@@ -1,0 +1,194 @@
+/// RTSP requests over the signaling WebSocket.
+namespace engine.rtsp
+
+const REQUEST_TIMEOUT: std.time.Duration = std.time.seconds(20)
+const CONNECT_TIMEOUT: std.time.Duration = std.time.seconds(5)
+const CONTROL_IO_TIMEOUT: std.time.Duration = std.time.millis(100)
+const CONNECT_ATTEMPTS: u64 = 3
+const MAX_REDIRECTS: u64 = 3
+
+pub linear struct RtspClient {
+    socket: base.ws.Socket
+    cseq: u64
+    buffer: str
+    startup: Option<StartupBudget>
+}
+
+pub linear struct Connected {
+    pub client: RtspClient
+    pub target: str
+}
+
+fn never() -> bool { false }
+
+pub fn RtspClient.release(move c: RtspClient) needs { base.net.Online } {
+    let RtspClient { socket, startup, .. } = move c
+    base.ws.Socket.release(move socket)
+    if move startup is .Some(budget) { budget.release() }
+}
+
+/// From here on only a request's own timeout bounds it.
+fn RtspClient.end_startup(mut c: RtspClient) {
+    if move std.mem.replace(mut c.startup, .None) is .Some(budget) { budget.release() }
+}
+
+pub fn RtspClient.check_startup(c: RtspClient) needs { std.sys.Clock } fails { NvstRtspError } {
+    if c.startup is .Some(budget) { budget.check()? }
+}
+
+/// Connects within five seconds, or sooner when `startup` runs out. The client keeps `startup`.
+pub fn RtspClient.connect(endpoint: str, session_id: str, tls: base.tls.Config, move startup: StartupBudget) -> Connected needs { Online } fails { NvstRtspError } {
+    match move try open(endpoint, session_id, tls, startup) {
+        .Ok(opened) => {
+            let Opened { socket, target } = move opened
+            Connected { client: RtspClient { socket: move socket, cseq: 0, buffer: "", startup: .Some(move startup) }, target }
+        }
+        .Err(e) => { startup.release(); fail e }
+    }
+}
+
+priv linear struct Opened { socket: base.ws.Socket, target: str }
+
+priv fn open(endpoint: str, session_id: str, tls: base.tls.Config, startup: StartupBudget) -> Opened needs { Online } fails { NvstRtspError } {
+    startup.check()?
+    let deadline = earlier(startup.deadline, engine.time.after(engine.time.now(), CONNECT_TIMEOUT))
+    let urls = rtsp_endpoint_urls(endpoint)?
+    if !engine.text.is_header_value(session_id) { fail NvstRtspError.new("invalid-session", "Invalid NVST session identity") }
+    match move try connect_with_retry({ => try follow(urls.websocket, session_id, tls, deadline, startup) }) {
+        .Ok(socket) => Opened { socket: move socket, target: urls.target }
+        .Err(e) => {
+            startup.check()?
+            if engine.time.now() >= deadline { fail NvstRtspError.new("nvst-connect-timeout", "RTSPS connection timed out") }
+            fail e
+        }
+    }
+}
+
+fn socket_options(move headers: Vec<base.http.Header>) -> base.ws.Options {
+    base.ws.Options { headers: move headers, max_message: MAX_REQUEST_RESPONSE_BYTES, max_queue: MAX_REQUEST_RESPONSE_BYTES * 2 }
+}
+
+/// One attempt, following at most three redirects.
+priv fn follow(url: str, session_id: str, tls: base.tls.Config, deadline: std.time.Instant, startup: StartupBudget) -> base.ws.Socket needs { Online } fails { base.ws.Error } {
+    let at = url.clone()
+    let redirects: u64 = 0
+    loop {
+        let options = socket_options([base.http.Header { name: "x-nv-sessionid", value: session_id.clone() }, base.http.Header { name: "content-length", value: "0" }])
+        let until = base.net.Deadline.after(remaining(deadline))
+        match move try base.ws.Socket.connect(at, options, tls, until, { => startup.is_cancelled() }) {
+            .Ok(socket) => return move socket
+            .Err(e) => {
+                let .Http { status, location } = e else { fail e }
+                let .Some(next) = location else { fail e }
+                if status < 300 || status > 399 || redirects >= MAX_REDIRECTS { fail e }
+                let .Some(uri) = engine.uri.parse(next) else { fail base.ws.Error.HttpFormat }
+                if uri.authority.is_none() { fail base.ws.Error.Net(.Dns) }
+                at = next.clone()
+                redirects += 1
+            }
+        }
+    }
+}
+
+/// Tries three times while the failure looks temporary.
+fn connect_with_retry<T: ?Discard>(attempt: () -> Result<T, base.ws.Error> from { attempt }) -> T needs { protocol.log.LogSink } fails { NvstRtspError } {
+    let tried: u64 = 0
+    loop {
+        tried += 1
+        match move attempt() {
+            .Ok(value) => return move value
+            .Err(e) => {
+                let failure = rtsp_connect_error(e)
+                protocol.log.log_line("WARN", "rtsp", "signaling-connect-failed attempt=$tried/$CONNECT_ATTEMPTS code=${failure.code}")
+                let temporary = failure.code == "nvst-connect-failed" || failure.code == "nvst-service-unavailable"
+                if !temporary || tried == CONNECT_ATTEMPTS { fail failure }
+            }
+        }
+    }
+}
+
+priv fn is_network(e: base.ws.Error) -> bool { e is .Net(_) | .ConnectionClosed | .AlreadyClosed }
+
+fn rtsp_connect_error(e: base.ws.Error) -> NvstRtspError {
+    match e {
+        .Net(.Cancelled) => NvstRtspError.new("nvst-start-aborted", "NVST startup was cancelled")
+        .Net(.TimedOut) => NvstRtspError.new("nvst-connect-timeout", "RTSPS connection timed out")
+        .Http { status, .. } => {
+            if status == 503 {
+                return NvstRtspError.new("nvst-service-unavailable", "The GeForce NOW RTSPS service is temporarily unavailable (HTTP 503). The media connection was not established; this is not a video decoder error.")
+            }
+            let code = if status == 401 || status == 403 { "nvst-signaling-forbidden" } else { "nvst-signaling-rejected" }
+            NvstRtspError.new(code, "Could not open RTSPS control channel: HTTP $status")
+        }
+        _ => {
+            let code = if is_network(e) { "nvst-connect-failed" } else { "nvst-signaling-rejected" }
+            NvstRtspError.new(code, "Could not open RTSPS control channel: ${engine.socket_error_text(e)}")
+        }
+    }
+}
+
+priv fn rtsp_io_error(e: base.ws.Error) -> NvstRtspError {
+    NvstRtspError.new(if is_network(e) { "nvst-network-failed" } else { "nvst-rtsp-failed" }, engine.socket_error_text(e))
+}
+
+pub fn RtspClient.request(mut c: RtspClient, method: str, uri: str, headers: Vec<(str, str)>, body: str) -> RtspResponse needs { Online } fails { NvstRtspError } {
+    c.request_with_timeout(method, uri, headers, body, REQUEST_TIMEOUT)?
+}
+
+pub fn RtspClient.request_with_timeout(mut c: RtspClient, method: str, uri: str, headers: Vec<(str, str)>, body: str, timeout: std.time.Duration) -> RtspResponse needs { Online } fails { NvstRtspError } {
+    let stage = protocol.log.Stage.begin("rtsps.request")
+    let result = try c.exchange(method, uri, headers, body, timeout)
+    if result.is_ok() { stage.complete() }
+    protocol.log.Stage.end(move stage)
+    result?
+}
+
+priv fn RtspClient.exchange(mut c: RtspClient, method: str, uri: str, headers: Vec<(str, str)>, body: str, timeout: std.time.Duration) -> RtspResponse needs { Online } fails { NvstRtspError } {
+    c.check_startup()?
+    let deadline = engine.time.after(engine.time.now(), timeout)
+    if c.startup is .Some(budget) { deadline = earlier(deadline, budget.deadline) }
+    c.send_request(method, uri, headers, body)?
+    protocol.log.log_line("INFO", "rtsps", "request method=$method cseq=${c.cseq} timeout_ms=${timeout.ns / 1000000} body_bytes=${body.len()}")
+    loop {
+        c.check_startup()?
+        if c.buffer.len() > MAX_REQUEST_RESPONSE_BYTES {
+            fail NvstRtspError.new("nvst-rtsp-failed", "RTSPS $method response exceeds request buffer limit: ${c.buffer.len()} bytes (limit $MAX_REQUEST_RESPONSE_BYTES)")
+        }
+        if engine.time.now() >= deadline { fail NvstRtspError.new("nvst-rtsp-timeout", "RTSPS $method timed out") }
+        match try take_rtsp_response(mut c.buffer, c.cseq) {
+            .Ok(.Some(response)) => {
+                protocol.log.log_line("INFO", "rtsps", "response method=$method cseq=${c.cseq} status=${response.status} body_bytes=${response.body.len()}")
+                return response
+            }
+            .Ok(.None) => {}
+            .Err(e) => {
+                if method == "TEARDOWN" && e.code == "nvst-rtsp-sequence-mismatch" { continue }
+                fail e
+            }
+        }
+        let wait = base.net.Deadline.after(shorter(remaining(deadline), CONTROL_IO_TIMEOUT))
+        match try c.socket.read(wait, never) {
+            .Ok(.Text(text)) => c.buffer.push(text)
+            .Ok(.Binary(data)) => c.buffer.push(std.text.from_utf8_lossy(data))
+            .Ok(.Close(_)) => fail NvstRtspError.new("nvst-network-failed", "RTSPS control channel closed")
+            .Ok(_) | .Err(.Net(.TimedOut)) => {}
+            .Err(e) => fail rtsp_io_error(e)
+        }
+    }
+}
+
+/// Queues the request and waits up to 100 ms for the connection to take it.
+priv fn RtspClient.send_request(mut c: RtspClient, method: str, uri: str, headers: Vec<(str, str)>, body: str) needs { Online } fails { NvstRtspError } {
+    c.cseq += 1
+    let text = "$method $uri RTSP/1.0\r\nCSeq: ${c.cseq}\r\nRequest-Id: ${c.cseq}\r\n"
+    for (name, value) in headers { text.push("$name: $value\r\n") }
+    if !body.is_empty() { text.push("Content-Length: ${body.len()}\r\n") }
+    text.push("\r\n")
+    text.push(body)
+    match try c.send_all(.Text(text)) { .Ok(_) => {}, .Err(e) => fail rtsp_io_error(e) }
+}
+
+fn RtspClient.send_all(mut c: RtspClient, message: base.ws.Message) needs { base.net.Online } fails { base.ws.Error } {
+    if c.socket.send(message)? { return }
+    c.socket.flush(base.net.Deadline.after(CONTROL_IO_TIMEOUT), never)?
+}

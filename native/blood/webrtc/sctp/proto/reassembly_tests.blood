@@ -1,0 +1,132 @@
+namespace webrtc.sctp.proto
+
+/// `flags` holds `u` for unordered, `b` for the first and `e` for the last fragment.
+priv fn part(flags: str, tsn: u32, ssn: u16, data: str) -> DataChunk {
+    let bytes: [u8] = data
+    DataChunk {
+        unordered: flags.contains("u")
+        beginning_fragment: flags.contains("b")
+        ending_fragment: flags.contains("e")
+        tsn
+        stream_sequence_number: ssn
+        payload_type: .Binary
+        size: bytes.len()
+        user_data: bytes.to_vec()
+    }
+}
+
+priv fn read_text(mut q: ReassemblyQueue) -> str {
+    match q.read() {
+        .Some(m) => if m.payload_type == .Binary { std.bytes.to_str(m.data) ?? "?" } else { "wrong type" },
+        .None => "nothing",
+    }
+}
+
+test "ordered fragments" {
+    let q = ReassemblyQueue.new(65536)
+    assert !q.push(part("b", 1, 0, "ABC"))? && q.n_bytes == 3
+    assert q.push(part("e", 2, 0, "DEFG"))? && q.n_bytes == 7
+    assert read_text(mut q) == "ABCDEFG" && q.n_bytes == 0
+}
+
+test "unordered fragments" {
+    let q = ReassemblyQueue.new(65536)
+    assert !q.push(part("ub", 1, 0, "ABC"))? && q.n_bytes == 3
+    assert !q.push(part("u", 2, 0, "DEFG"))? && q.n_bytes == 7
+    assert q.push(part("ue", 3, 0, "H"))? && q.n_bytes == 8
+    assert read_text(mut q) == "ABCDEFGH" && q.n_bytes == 0
+}
+
+test "unordered messages are read before ordered ones" {
+    let q = ReassemblyQueue.new(65536)
+    assert q.push(part("be", 1, 0, "ABC"))?
+    assert q.push(part("ube", 2, 1, "DEF"))? && q.n_bytes == 6
+    assert read_text(mut q) == "DEF" && q.n_bytes == 3
+    assert read_text(mut q) == "ABC" && q.n_bytes == 0
+}
+
+test "a whole unordered message passes an incomplete one" {
+    let q = ReassemblyQueue.new(65536)
+    assert !q.push(part("ub", 10, 0, "IN"))? && q.n_bytes == 2
+    assert !q.push(part("ue", 12, 1, "COMPLETE"))? && q.n_bytes == 10
+    assert q.push(part("ube", 13, 1, "GOOD"))? && q.n_bytes == 14
+    assert read_text(mut q) == "GOOD" && q.n_bytes == 10
+}
+
+test "a stale sequence number is ignored" {
+    let q = ReassemblyQueue.new(65536)
+    q.next_ssn = 7
+    assert !q.push(part("be", 10, 6, "IN"))? && q.n_bytes == 0
+}
+
+test "an incomplete message cannot be read" {
+    let q = ReassemblyQueue.new(65536)
+    assert !q.push(part("b", 123, 0, "IN"))?
+    assert read_text(mut q) == "nothing" && q.n_bytes == 2
+}
+
+test "a message waits for the one before it" {
+    let q = ReassemblyQueue.new(65536)
+    assert q.push(part("be", 123, 1, "IN"))?
+    assert read_text(mut q) == "nothing" && q.n_bytes == 2
+}
+
+test "a skip drops incomplete ordered messages" {
+    let q = ReassemblyQueue.new(65536)
+    assert q.push(part("be", 10, 5, "123"))? && q.n_bytes == 3
+    assert !q.push(part("b", 11, 6, "ABC"))? && q.n_bytes == 6
+    assert !q.push(part("", 12, 6, "DEF"))? && q.n_bytes == 9
+    q.forward_ordered(6)
+    assert q.ordered.len() == 1 && q.n_bytes == 3
+}
+
+test "a skip drops unordered fragments up to its tsn" {
+    let q = ReassemblyQueue.new(65536)
+    assert !q.push(part("ub", 11, 6, "ABC"))?
+    assert !q.push(part("u", 12, 6, "DEF"))?
+    assert !q.push(part("ub", 14, 7, "SOS"))? && q.n_bytes == 9
+    q.forward_unordered(13)
+    assert q.unordered_chunks.len() == 1 && q.n_bytes == 3
+}
+
+test "fragments are complete only from first to last without a gap" {
+    assert !Fragments { ssn: 0, payload_type: .Unknown, chunks: [] }.is_complete()
+    let twice = Fragments { ssn: 0, payload_type: .Unknown, chunks: [part("b", 100, 0, "")] }
+    assert !add_fragment(mut twice, part("e", 100, 0, "")) && twice.chunks.len() == 1
+    assert !Fragments { ssn: 0, payload_type: .Unknown, chunks: [part("b", 100, 0, ""), part("", 101, 0, ""), part("e", 103, 0, "")] }.is_complete()
+    assert Fragments { ssn: 0, payload_type: .Unknown, chunks: [part("b", 0xFFFF_FFFE, 0, ""), part("", 0xFFFF_FFFF, 0, ""), part("e", 0, 0, "")] }.is_complete()
+}
+
+test "sequence numbers wrap" {
+    let q = ReassemblyQueue.new(65536)
+    for ssn in 0u32..65536 {
+        assert q.push(part("be", 10, ssn.to_u16(), "123"))?
+        assert q.read().is_some()
+    }
+    assert q.next_ssn == 0
+}
+
+test "a skip to the last sequence number wraps" {
+    let q = ReassemblyQueue.new(65536)
+    q.next_ssn = 0xFFFF
+    q.forward_ordered(0xFFFF)
+    assert q.next_ssn == 0
+}
+
+test "unordered fragments are found across the tsn wrap" {
+    let q = ReassemblyQueue.new(65535)
+    assert !q.push(part("ub", 0xFFFF_FFFE, 0, ""))?
+    assert !q.push(part("u", 0xFFFF_FFFF, 0, ""))?
+    assert q.push(part("ue", 0, 0, ""))?
+    assert q.unordered.len() == 1
+}
+
+test "the message size limit counts only fragments that join" {
+    let q = ReassemblyQueue.new(15)
+    assert !q.push(part("ub", 100, 0, "12345"))?
+    assert !q.push(part("ue", 102, 0, "12345"))?
+    assert !q.push(part("ub", 103, 0, "12345"))?
+    assert !q.push(part("u", 104, 0, "12345"))?
+    assert q.push(part("u", 101, 0, "12345"))?
+    assert (try q.push(part("u", 105, 0, "123456"))).err() == .Some(.InboundPacketTooLarge)
+}

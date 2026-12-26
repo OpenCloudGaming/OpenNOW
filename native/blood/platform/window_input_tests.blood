@@ -1,0 +1,164 @@
+namespace platform
+
+priv const STREAM: Extent = Extent { width: 1920, height: 1080 }
+priv const SQUARE: Extent = Extent { width: 1000, height: 1000 }
+priv const KEY_W: u32 = 26
+priv const LEFT_CTRL: u16 = 0x40
+priv const LEFT_SHIFT: u16 = 0x01
+
+priv fn window_input(owner: MouseOwner) -> WindowInput { WindowInput.new(true, owner, StreamShortcutBindings.new(), std.time.Instant { ns: 0 }) }
+
+priv fn WindowInput.does(mut w: WindowInput, event: SdlEvent) -> Vec<CapturedInput> {
+    w.handle(event, STREAM, SQUARE)
+    w.take(std.time.Instant { ns: 0 })
+}
+
+/// A window whose game has locked the mouse.
+priv fn locked(owner: MouseOwner) -> WindowInput {
+    let w = window_input(owner)
+    let _ = w.does(.FocusGained { window: 1 })
+    assert !w.apply_cursor(0, 0, true) && w.relative_mouse
+    assert w.take_pointer_steps() == [PointerStep.Lock]
+    w
+}
+
+test "the stream keeps its shape inside the window" {
+    assert aspect_fit(STREAM, SQUARE) == Viewport { x: 0, y: 218, width: 1000, height: 563 }
+    assert stream_viewport(Extent { width: 0, height: 0 }, SQUARE) == Viewport { x: 0, y: 0, width: 1000, height: 1000 }
+}
+
+test "mouse places leave out the bars around the stream" {
+    assert absolute_mouse(500, 500, STREAM, SQUARE) == .MouseAbsolute { x: 500, y: 282, width: 1000, height: 563 }
+    assert absolute_mouse(500, 0, STREAM, SQUARE) == .MouseAbsolute { x: 500, y: 0, width: 1000, height: 563 }
+    assert absolute_mouse(-5, 5000, STREAM, SQUARE) == .MouseAbsolute { x: 0, y: 562, width: 1000, height: 563 }
+}
+
+test "the server's cursor place is a fraction of the stream" {
+    assert parse_cursor_position([0, 12, 0, 0, 0, 0, 0, 0x00, 0x80, 0xff, 0xff]) == .Some((32768, 65535))
+    assert parse_cursor_position([0, 12, 0, 0, 0, 0, 0, 0x00, 0x80, 0xff]).is_none() && parse_cursor_position([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none()
+    assert parse_cursor_position([0, 0, 0, 0, 255, 0, 0]).is_none()
+    assert normalized_cursor_coordinate(32768, 2560) == 1280 && normalized_cursor_coordinate(65535, 1440) == 1439
+}
+
+test "a cursor picture keeps its bytes, hot spot and scale" {
+    let head: [u8] = [1, 0, 3, 4, 9, 'i', 'm', 'a', 'g', 'e', '/', 'p', 'n', 'g', 4, 0, 'A', 'A', 'A', 'A']
+    let bytes = head.to_vec()
+    bytes.push_bytes([10, 0, 20, 0, 150, 0])
+    let cursor = CustomCursor.parse(bytes)?
+    assert cursor.hotspot_x == 3 && cursor.hotspot_y == 4 && cursor.scale == 1.5
+    assert cursor.image_base64 == std.bytes.of_str("AAAA")
+    assert CustomCursor.parse(head)?.scale == 1.0
+    for (cut, why) in [(6u64, "not a complete custom cursor message"), (15, "custom cursor is missing its image length"), (19, "custom cursor image is truncated")] {
+        assert (match try CustomCursor.parse(bytes[..cut]) { .Ok(_) => "", .Err(e) => e.message }) == why
+    }
+}
+
+test "keys take their place on a Windows keyboard" {
+    for (scancode, key) in [
+        (26u32, 0x57u16), (4, 0x41), (29, 0x5a), (30, 0x31), (38, 0x39), (39, 0x30), (41, 0x1b), (58, 0x70), (69, 0x7b), (104, 0x7c), (115, 0x87)
+        (89, 0x61), (97, 0x69), (98, 0x60), (224, 0xa2), (231, 0x5c)
+    ] { assert sdl_virtual_key(scancode) == .Some(key) }
+    for scancode in [0u32, 50, 102, 116, 232, 400] { assert sdl_virtual_key(scancode).is_none() }
+    assert sdl_modifiers(KEY_W, LEFT_SHIFT | LEFT_CTRL) == 3 && sdl_modifiers(225, LEFT_SHIFT) == 0
+    assert sdl_modifiers(KEY_W, 0x0f00) == 12
+}
+
+test "SDL's events are read from their bytes" {
+    assert SdlEvent.read([0x300, 0, 1, 0x0001, 26, 119, 0x1041, 0, 0, 0, 0, 0, 0, 0]) == .KeyDown { scancode: 26, held: 0x1041 }
+    assert SdlEvent.read([0x300, 0, 1, 0x0101, 26, 119, 0, 0, 0, 0, 0, 0, 0, 0]) == .Other
+    assert SdlEvent.read([0x400, 0, 1, 0, 0, 5, 6, 0xffff_ffff, 2, 0, 0, 0, 0, 0]) == .MouseMotion { x: 5, y: 6, delta_x: -1, delta_y: 2 }
+    assert SdlEvent.read([0x650, 0, 7, 0x03, 0x8000, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == .ControllerAxis { instance: 7, axis: 3, value: -32768 }
+    assert SdlEvent.read([0x200, 0, 9, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == .FocusLost { window: 9 }
+    assert SdlEvent.read([0x403, 0, 1, 0, 0, 0xffff_ffff, 1, 0, 0, 0, 0, 0, 0, 0]) == .MouseWheel { x: 0, y: -1, flipped: true }
+}
+
+test "Ctrl+G belongs to the shell, down and up" {
+    assert is_guide_chord(SCANCODE_G, 0x40) && is_guide_chord(SCANCODE_G, 0x80)
+    assert !is_guide_chord(SCANCODE_G, 0) && !is_guide_chord(SCANCODE_G, 0x41) && !is_guide_chord(58, 0x40)
+    let w = window_input(.Sdl)
+    assert w.does(.KeyDown { scancode: SCANCODE_G, held: LEFT_CTRL }) == [CapturedInput.Guide]
+    assert w.does(.KeyUp { scancode: SCANCODE_G, held: 0 }).is_empty()
+    assert w.does(.KeyDown { scancode: SCANCODE_G, held: 0 }) == [CapturedInput.Key { virtual_key: 0x47, modifiers: 0, pressed: true }]
+}
+
+test "losing the focus releases what the game holds" {
+    let w = locked(.Sdl)
+    assert w.does(.KeyDown { scancode: KEY_W, held: 0 }).len() == 1
+    assert w.does(.KeyDown { scancode: KEY_W, held: 0 }).is_empty()
+    assert w.does(.MouseButton { button: 3, pressed: true }).len() == 1
+    assert w.does(.FocusLost { window: 1 }) == [CapturedInput.Key { virtual_key: 0x57, modifiers: 0, pressed: false }, .MouseButton { button: 3, pressed: false }]
+    assert w.take_pointer_steps() == [PointerStep.Unlock, .Show]
+    assert w.does(.KeyUp { scancode: KEY_W, held: 0 }).is_empty() && w.does(.MouseButton { button: 3, pressed: false }).is_empty()
+    // The game still wants the mouse, so the focus locks it again.
+    let _ = w.does(.FocusGained { window: 1 })
+    assert w.take_pointer_steps() == [PointerStep.Lock]
+}
+
+test "the mouse stays free until the server hides its cursor" {
+    let w = window_input(.Sdl)
+    assert w.cursor == .Unknown && !w.relative_mouse
+    assert w.does(.MouseMotion { x: 500, y: 500, delta_x: 1, delta_y: 1 }) == [absolute_mouse(500, 500, STREAM, SQUARE)]
+    assert w.does(.MouseButton { button: 1, pressed: true }).len() == 1 && w.take_pointer_steps().is_empty()
+    assert w.apply_cursor(1, 0, true) && w.apply_cursor(0, 1, true)
+    assert !w.apply_cursor(0, 3, false) && w.take_pointer_steps() == [PointerStep.Hide]
+    assert !w.apply_cursor(0, 0, true) && w.take_pointer_steps() == [PointerStep.Lock]
+}
+
+test "relative motion is passed on step by step and never wraps" {
+    let w = locked(.Sdl)
+    assert w.does(.MouseMotion { x: 0, y: 0, delta_x: 10, delta_y: -20 }) == [CapturedInput.MouseMove { delta_x: 10, delta_y: -20 }]
+    assert w.does(.MouseMotion { x: 0, y: 0, delta_x: 2_000_000, delta_y: -30 }) == [CapturedInput.MouseMove { delta_x: 32767, delta_y: -30 }]
+    assert w.does(.MouseMotion { x: 0, y: 0, delta_x: 0, delta_y: 0 }).is_empty()
+    assert w.does(.MouseWheel { x: 1, y: 300, flipped: true }) == [CapturedInput.MouseWheel { delta_x: -120, delta_y: -32768 }]
+}
+
+test "each mouse event has one owner" {
+    let linux = window_input(.XInputWhileLocked)
+    assert !linux.buttons_are_external()
+    let _ = linux.apply_cursor(0, 0, true)
+    // The click that locks the mouse is SDL's until it is released.
+    assert linux.does(.MouseButton { button: 1, pressed: true }).len() == 1 && linux.relative_mouse
+    assert !linux.buttons_are_external() && !linux.motion_is_external()
+    assert linux.does(.MouseButton { button: 1, pressed: false }).len() == 1
+    assert linux.buttons_are_external() && linux.motion_is_external()
+    assert linux.does(.MouseButton { button: 1, pressed: true }).is_empty() && linux.does(.MouseWheel { x: 0, y: 1, flipped: false }).is_empty()
+    let windows = window_input(.RawInput)
+    assert windows.buttons_are_external() && !windows.motion_is_external()
+    assert locked(.RawInput).motion_is_external()
+    assert !locked(.Sdl).buttons_are_external()
+}
+
+test "sticks have a round dead zone and reach their end" {
+    assert radial_deadzone(2_000, 2_000) == (0, 0) && radial_deadzone(32767, 0) == (32767, 0)
+    let (x, y) = radial_deadzone(16_384, 16_384)
+    assert x == y && x > 10_000
+}
+
+test "controllers keep their places, report, repeat and end neutral" {
+    let w = window_input(.Sdl)
+    for instance in 10..14i32 { assert w.connect(instance) }
+    assert !w.connect(14) && !w.connect(10)
+    let _ = w.take(std.time.Instant { ns: 0 })
+    assert w.does(.ControllerButton { instance: 11, button: 0, pressed: true }) == [CapturedInput.Gamepad {
+        controller_id: 1, bitmap: 0x0f0f, buttons: 0x1000, left_trigger: 0, right_trigger: 0, left_stick_x: 0, left_stick_y: 0, right_stick_x: 0, right_stick_y: 0
+    }]
+    assert w.does(.ControllerAxis { instance: 11, axis: 1, value: -32768 }) == [CapturedInput.Gamepad {
+        controller_id: 1, bitmap: 0x0f0f, buttons: 0x1000, left_trigger: 0, right_trigger: 0, left_stick_x: 0, left_stick_y: 32767, right_stick_x: 0, right_stick_y: 0
+    }]
+    assert w.does(.ControllerButton { instance: 11, button: 5, pressed: true }) == [CapturedInput.Guide]
+    assert w.does(.ControllerButton { instance: 99, button: 0, pressed: true }).is_empty()
+    assert w.does(.ControllerRemoved { instance: 12 }) == [CapturedInput.neutral(2, 0x0b0b)]
+    assert w.take(std.time.Instant { ns: 99_999_999 }).is_empty() && w.take(std.time.Instant { ns: 100_000_000 }).len() == 3
+    w.pause()
+    let neutral = w.take(std.time.Instant { ns: 0 })
+    assert neutral == [CapturedInput.neutral(0, 0x0b0b), CapturedInput.neutral(1, 0x0b0b), CapturedInput.neutral(3, 0x0b0b)]
+    assert w.does(.KeyDown { scancode: KEY_W, held: 0 }).is_empty()
+    w.resume(std.time.Instant { ns: 0 })
+    assert w.does(.KeyDown { scancode: KEY_W, held: 0 }).len() == 1
+}
+
+test "the window takes input and moves out of the shell only when told to" {
+    assert !owns_native_input(.None) && !owns_native_input(.Some("electron")) && owns_native_input(.Some(" native "))
+    assert is_switched_on(.Some("1")) && is_switched_on(.Some(" TRUE ")) && !is_switched_on(.Some("0")) && !is_switched_on(.None)
+    assert is_switched_off(.Some("Off")) && !is_switched_off(.None)
+}

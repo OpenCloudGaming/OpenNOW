@@ -1,0 +1,23 @@
+namespace core_app.update_apply
+
+test "flatpak detection accepts environment or sandbox marker" {
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("flatpak")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let info = std.path.join(directory.path(), ".flatpak-info")
+        assert !is_flatpak_installation(with_flatpak_id(.None)?, info)
+        assert !is_flatpak_installation(with_flatpak_id(.Some(""))?, info)
+        assert is_flatpak_installation(with_flatpak_id(.Some("io.github.opencloudgaming.OpenNOW"))?, info)
+        std.sys.write_text(info, "[Application]\nname=io.github.opencloudgaming.OpenNOW\n")?
+        assert is_flatpak_installation(with_flatpak_id(.None)?, info)
+        assert is_flatpak_installation(with_flatpak_id(.Some(""))?, info)
+    }
+}
+
+priv fn with_flatpak_id(value: Option<str>) -> bool needs { std.sys.Env } fails { std.Malformed } {
+    let patch = match value {
+        .Some(id) => std.sys.EnvPatch.new().set("FLATPAK_ID", id)?
+        .None => std.sys.EnvPatch.new().unset("FLATPAK_ID")
+    }
+    provide { std.sys.Env.Overlay(move patch) } { is_set("FLATPAK_ID") }
+}

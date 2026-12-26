@@ -1,0 +1,29 @@
+namespace webrtc.rtp
+
+/// A header extension, named by its URI in SDP.
+@derive(Eq)
+pub enum Extension {
+    AbsoluteSendTime
+    AbsoluteCaptureTime
+    AudioLevel
+    TransmissionTimeOffset
+    VideoOrientation
+    TransportSequenceNumber
+    PlayoutDelay
+    VideoContentType
+    VideoTiming
+    RtpStreamId
+    RepairedRtpStreamId
+    RtpMid
+    FrameMarking
+    ColorSpace
+    /// A URI str0m does not know. It is never negotiated, so it has no wire form.
+    UnknownUri(str)
+}
+
+@derive(Eq)
+pub struct ExtensionMapEntry { pub ext: Extension, pub locked: bool = false }
+
+/// Extension ids `1..=16`; index 0 holds id 1.
+@derive(Eq)
+pub struct ExtensionMap { pub entries: Vec<Option<ExtensionMapEntry>> }

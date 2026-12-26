@@ -1,0 +1,132 @@
+/// Answers the comparison's questions about push.
+namespace core_services.parity
+
+priv fn push(operation: str, input: core_app.json.Value) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env, base.net.Online, base.tls.Issuer } fails { std.sys.IoError, std.Malformed, core_app.Failure } {
+    match operation {
+        "push-config" => .Some(push_config(input)?)
+        "push-open" => .Some(push_open(input)?)
+        "push-live" => .Some(push_live(input)?)
+        "push-certificate" => {
+            let made = base.tls.self_signed("DNS:localhost") catch { base.tls.Error { reason } => fail core_app.Failure { message: reason } }
+            .Some(core_app.json.Object.new().with("cert", core_app.json.string(made.cert)).with("key", core_app.json.string(made.key)).into_value().to_text())
+        }
+        _ => .None
+    }
+}
+
+priv fn push_config(input: core_app.json.Value) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = input.index("root").str_or("")
+    std.sys.Fs.make_dir_all(root)?
+    if input.index("file").is_string() { core_services.files.write(core_services.files.join(root, core_services.push.FILE_NAME), input.index("file").str_or(""))? }
+    let .Some(config) = core_services.push.load_config(root, input.index("provider").str_or(""), "device") else { return "off" }
+    let e = config.endpoints
+    let i = config.identity
+    let t = config.timing
+    let values = [
+        e.checkin, e.c2dm, e.fis, e.fcm_registration, e.fcm_send, e.messages_host, "${e.messages_port}", e.pns, e.pns_client_id
+        i.project_id, i.api_key, i.sender_id, i.app_id, i.firebase_app_id, i.vapid_key, config.provider_id, config.device_id
+        "[${t.request_ms}, ${t.connect_ms}, ${t.login_ms}, ${t.heartbeat_ms}, ${t.minimum_heartbeat_ms}, ${t.maximum_heartbeat_ms}, ${t.heartbeat_answer_ms}, ${t.collect_ms}, ${t.first_retry_ms}, ${t.last_retry_ms}]"
+    ]
+    let out = ""
+    for i in 0..values.len() {
+        if i > 0 { out.push("\n") }
+        out.push(values[i])
+    }
+    out
+}
+
+priv fn text_at(value: core_app.json.Ref) -> Option<str> { if value.is_string() { .Some(value.str_or("")) } else { .None } }
+
+priv fn push_open(input: core_app.json.Value) -> str needs { base.crypto.Native } fails { std.Malformed } {
+    let keys = core_services.push.Keys {
+        private_key: std.enc.base64_decode_vec(input.index("private").str_or(""), .UrlNoPad)?
+        public_key: std.enc.base64_decode_vec(input.index("public").str_or(""), .UrlNoPad)?
+        auth_secret: std.enc.base64_decode_vec(input.index("auth").str_or(""), .UrlNoPad)?
+    }
+    let body = std.enc.hex_decode_vec(input.index("body").str_or(""))?
+    let opened = try keys.decrypt(text_at(input.index("encoding")), text_at(input.index("key")), text_at(input.index("encryption")), body)
+    let .Ok(plain) = opened else { return "refused" }
+    let .Some(change) = core_services.push.parse_change(plain) else { return "nothing" }
+    core_services.push.event_of(change, 7).index("payload").to_value().to_text()
+}
+
+priv struct SignedIn { who: Option<core_gfn.gfn.AccountIdentity>, has_token: bool }
+
+priv layer Player(signed_in: view Mutex<SignedIn>): core_services.push.Account {
+    fn identity() -> Option<core_gfn.gfn.AccountIdentity> { signed_in.with { mut s => s.who.clone() } }
+}
+
+priv fn token_of(signed_in: Mutex<SignedIn>, expected: core_gfn.gfn.AccountIdentity) -> Option<str> {
+    let (who, has_token) = signed_in.with { mut s => (s.who.clone(), s.has_token) }
+    if has_token && who == .Some(expected.clone()) { .Some("token-${expected.user_id}") } else { .None }
+}
+
+priv fn identity_in(value: core_app.json.Ref) -> Option<core_gfn.gfn.AccountIdentity> {
+    if !value.is_object() { return .None }
+    .Some(core_gfn.gfn.AccountIdentity {
+        user_id: value.index("user").str_or(""), provider_idp_id: value.index("provider").str_or(""), generation: value.index("generation").as_u64() ?? 0
+    })
+}
+
+priv fn live_config(input: core_app.json.Value, given: core_app.json.Ref) -> core_services.push.Config {
+    let url = input.index("url").str_or("")
+    let identity = given.index("identity")
+    let time = given.index("timing")
+    core_services.push.Config {
+        endpoints: core_services.push.Endpoints {
+            checkin: "$url/checkin", c2dm: "$url/c2dm", fis: "$url/fis", fcm_registration: "$url/fcm/", fcm_send: "$url/send"
+            messages_host: "localhost", messages_port: (input.index("port").as_u64() ?? 0).to_u16(), pns: "$url/pns", pns_client_id: "client"
+        }
+        identity: core_services.push.Identity {
+            project_id: identity.index("projectId").str_or(""), api_key: identity.index("apiKey").str_or(""), sender_id: identity.index("senderId").str_or("")
+            app_id: identity.index("appId").str_or(""), firebase_app_id: identity.index("firebaseAppId").str_or(""), vapid_key: identity.index("vapidKey").str_or("")
+        }
+        provider_id: given.index("providerId").str_or("")
+        device_id: given.index("deviceId").str_or("")
+        timing: core_services.push.Timing {
+            request_ms: time.index("request").as_u64() ?? 0, connect_ms: time.index("connect").as_u64() ?? 0, login_ms: time.index("login").as_u64() ?? 0
+            heartbeat_ms: time.index("heartbeat").as_u64() ?? 0, minimum_heartbeat_ms: time.index("minimumHeartbeat").as_u64() ?? 0
+            maximum_heartbeat_ms: time.index("maximumHeartbeat").as_u64() ?? 0, heartbeat_answer_ms: time.index("heartbeatAnswer").as_u64() ?? 0
+            collect_ms: time.index("collect").as_u64() ?? 0, first_retry_ms: time.index("firstRetry").as_u64() ?? 0, last_retry_ms: time.index("lastRetry").as_u64() ?? 0
+        }
+    }
+}
+
+priv fn work(registry: core_services.push.PushRegistry, keyring: core_app.keyring.Memory, signed_in: Mutex<SignedIn>, events: Mutex<core_app.json.Value>) needs { base.net.Online } {
+    provide { core_app.keyring.Keyring.Memory(keyring.share()), Player(signed_in) } {
+        registry.run({ expected => token_of(signed_in, expected) }) { event => events.with { mut all => { let _ = all.push(event.index("payload").to_value()) } } }
+    }
+}
+
+/// Runs the worker against the given servers and answers its events and what it saved.
+priv fn push_live(input: core_app.json.Value) -> str needs { std.sys.Env, base.net.Online } fails { core_app.Failure } {
+    let registry = core_services.push.PushRegistry.with_roots("", .Pem(input.index("root").str_or("")))?
+    defer core_services.push.PushRegistry.release(move registry)
+    let keyring = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move keyring)
+    let signed_in = Mutex.new(SignedIn { who: identity_in(input.index("account")), has_token: true })
+    let events = Mutex.new(core_app.json.array([]))
+    if input.index("saved").is_string() { keyring.put("app.opennow.push", "registration:nvidia:user", input.index("saved").str_or("")) }
+    registry.want(.Some(live_config(input, input.index("config"))))
+    provide { std.tasks.PoolTasks } { scope {
+        let worker = fork { work(registry, keyring, signed_in, events) }
+        let steps = input.index("steps")
+        for i in 0..steps.len() {
+            let step = steps.index_at(i)
+            if step.as_u64() is .Some(pause) { std.sys.Clock.sleep(std.time.millis(pause.to_i64())) }
+            else if step.index("account").get().is_some() { signed_in.with { mut s => s.who = identity_in(step.index("account")) } }
+            else if step.index("token").get().is_some() { signed_in.with { mut s => s.has_token = step.index("token").is_true() } }
+            else if step.index("config").is_object() { registry.want(.Some(live_config(input, step.index("config")))) }
+            else { registry.want(.None) }
+        }
+        registry.shutdown()
+        std.tasks.Task.join_ok(move worker)
+    } }
+    let _ = Mutex.into_inner(move signed_in)
+    let saved = core_app.json.Object.new()
+    for account in ["nvidia:other", "nvidia:user", "other:user"] {
+        if keyring.peek("app.opennow.push", "registration:$account") is .Some(text) { saved.put(account, core_app.json.string(text)) }
+    }
+    core_app.json.Object.new().with("events", Mutex.into_inner(move events)).with("saved", saved.into_value()).into_value().to_text()
+}

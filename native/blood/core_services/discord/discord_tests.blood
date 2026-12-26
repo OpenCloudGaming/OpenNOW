@@ -1,0 +1,422 @@
+namespace core_services.discord
+
+bundle Real = {
+    base.net.Live,
+    base.tls.Issuer,
+    std.os.Libc,
+    Sys,
+    std.sys.Env.Empty,
+    std.sys.SystemFs,
+    std.sys.ProcSys,
+    std.tasks.PoolTasks,
+}
+
+const STREAMING: str = "{\"enabled\":true,\"gameName\":\"Example Game\",\"kind\":\"streaming\",\"startTimestampMs\":1528245984000}"
+
+priv fn json(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn queued(position: u64) -> core_app.json.Value {
+    json("{\"enabled\":true,\"gameName\":\"Example Game\",\"kind\":\"queued\",\"queuePosition\":$position}")
+}
+
+/// What the fake Discord does, and what it has seen.
+priv struct FakeState {
+    reject_handshake: bool = false
+    reject_activity: bool = false
+    silent: bool = false
+    split_replies: bool = false
+    /// Sends events and another command's error before each answer.
+    interleave: bool = false
+    /// Frames to send without being asked.
+    outbox: Vec<std.bytes.Bytes>
+    connections: u64 = 0
+    /// How often a connection came in while another was open.
+    concurrent: u64 = 0
+    open: bool = false
+    handshakes: u64 = 0
+    pongs: u64 = 0
+    applied: core_app.json.Value
+}
+
+priv struct Fake {
+    state: Mutex<FakeState>
+    stop: std.sync.WaitFlag
+}
+
+priv fn new_fake() -> Fake {
+    Fake { state: Mutex.new(FakeState { outbox: [], applied: .Null }), stop: std.sync.WaitFlag.new() }
+}
+
+priv fn release_fake(move f: Fake) {
+    let Fake { state, stop } = move f
+    std.sync.WaitFlag.close(move stop)
+    let _ = Mutex.into_inner(move state)
+}
+
+priv fn change(f: Fake, edit: (mut FakeState) -> ()) { f.state.with { mut state => edit(mut state) } }
+
+priv fn seen(f: Fake, holds: (FakeState) -> bool) -> bool { f.state.with { mut state => holds(state) } }
+
+/// Waits for the fake to reach a state. False when it does not within ten seconds.
+priv fn until(f: Fake, reached: (FakeState) -> bool) -> bool {
+    for _ in 0u64..1_000 {
+        if seen(f, reached) { return true }
+        let _ = f.stop.wait_timeout(10_000_000)
+    }
+    false
+}
+
+priv fn shows_game(state: FakeState) -> bool { state.applied.index("details").is_str("Example Game") }
+
+/// Plays Discord on `discord-ipc-0` in `dir` until told to stop.
+priv fn play(f: Fake, dir: str) needs { Real } {
+    let path = "$dir/discord-ipc-0"
+    match move try std.os.unix_listen(path, 8) {
+        .Ok(listener) => {
+            let _ = try std.sys.Net.set_nonblocking(listener, true)
+            let peer: Option<base.net.Stream> = .None
+            let input = std.bytes.Bytes.new()
+            while !f.stop.is_set() {
+                match move try std.os.unix_accept(listener) {
+                    .Ok(fd) => admit(f, mut peer, mut input, move fd)
+                    .Err(_) => {}
+                }
+                match move peer.take() {
+                    .Some(stream) => if serve(f, mut stream, mut input) { put(mut peer, move stream) } else {
+                        stream.close()
+                        change(f) { mut state => state.open = false; state.applied = .Null }
+                    }
+                    .None => std.sys.Clock.sleep(std.time.millis(2))
+                }
+            }
+            if move peer is .Some(stream) { stream.close() }
+            std.os.close_quiet(move listener)
+        }
+        .Err(_) => {}
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Replaces the connection, and notes whether the one before was still open.
+priv fn admit(f: Fake, mut peer: Option<base.net.Stream>, mut input: std.bytes.Bytes, move fd: std.os.Fd) needs { base.net.Online } {
+    let alive = false
+    match move peer.take() {
+        .Some(old) => {
+            alive = serve(f, mut old, mut input)
+            old.close()
+        }
+        .None => {}
+    }
+    input.clear()
+    change(f) { mut state =>
+        state.connections += 1
+        if alive { state.concurrent += 1 }
+        state.open = true
+    }
+    match move try base.net.Stream.wrap(move fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0)) {
+        .Ok(stream) => put(mut peer, move stream)
+        .Err(_) => {}
+    }
+}
+
+priv fn put(mut peer: Option<base.net.Stream>, move stream: base.net.Stream) needs { base.net.Online } {
+    if move std.mem.replace(mut peer, .Some(move stream)) is .Some(old) { old.close() }
+}
+
+/// Answers what has come in. False once the connection has ended.
+priv fn serve(f: Fake, mut stream: base.net.Stream, mut input: std.bytes.Bytes) -> bool needs { base.net.Online } {
+    let outbox = f.state.with { mut state => std.mem.replace(mut state.outbox, []) }
+    for bytes in outbox { let _ = try stream.write_all(bytes, base.net.Deadline.never(), { => false }) }
+    let read = try stream.read(mut input, 65536, base.net.Deadline.after(std.time.millis(5)), { => false })
+    match read {
+        .Ok(.Data(_)) => {}
+        .Err(.TimedOut) => return true
+        _ => return false
+    }
+    loop {
+        match try take_frame(mut input) {
+            .Ok(.Some(frame)) => if !answer(f, mut stream, frame) { return false }
+            .Ok(.None) => return true
+            .Err(_) => return false
+        }
+    }
+}
+
+priv fn say(f: Fake, mut stream: base.net.Stream, text: str) needs { base.net.Online } {
+    let bytes = encode(FRAME, json(text)) ?? std.bytes.Bytes.new()
+    let split = f.state.with { mut state => state.split_replies }
+    if split {
+        let _ = try stream.write_all(bytes.view_range(0, 3), base.net.Deadline.never(), { => false })
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let _ = try stream.write_all(bytes.view_range(if split { 3 } else { 0 }, bytes.len()), base.net.Deadline.never(), { => false })
+}
+
+/// False when the fake ends the connection.
+priv fn answer(f: Fake, mut stream: base.net.Stream, frame: Frame) -> bool needs { base.net.Online } {
+    if frame.opcode == PONG { change(f) { mut state => state.pongs += 1 }; return true }
+    let (silent, reject_handshake, reject_activity, interleave) = f.state.with { mut state =>
+        (state.silent, state.reject_handshake, state.reject_activity, state.interleave)
+    }
+    let event = "{\"cmd\":\"DISPATCH\",\"evt\":\"CURRENT_USER_UPDATE\",\"data\":{\"id\":\"1\"}}"
+    if frame.opcode == HANDSHAKE {
+        change(f) { mut state => state.handshakes += 1 }
+        if reject_handshake {
+            say(f, mut stream, "{\"cmd\":\"DISPATCH\",\"evt\":\"ERROR\",\"data\":{\"code\":4000,\"message\":\"Invalid Client ID\"}}")
+            return false
+        }
+        if interleave { say(f, mut stream, event) }
+        say(f, mut stream, "{\"cmd\":\"DISPATCH\",\"evt\":\"READY\",\"data\":{\"v\":1}}")
+        return true
+    }
+    if silent || !frame.value.index("cmd").is_str("SET_ACTIVITY") { return true }
+    let nonce = frame.value.index("nonce").str_or("")
+    if interleave {
+        say(f, mut stream, "{\"cmd\":\"SET_ACTIVITY\",\"evt\":\"ERROR\",\"data\":{\"code\":4002,\"message\":\"Other command\"},\"nonce\":\"foreign\"}")
+        say(f, mut stream, event)
+    }
+    if reject_activity {
+        say(f, mut stream, "{\"cmd\":\"SET_ACTIVITY\",\"evt\":\"ERROR\",\"data\":{\"code\":4002,\"message\":\"Invalid activity\"},\"nonce\":\"$nonce\"}")
+        return true
+    }
+    let activity = frame.value.index("args").index("activity").to_value()
+    change(f) { mut state => state.applied = activity.clone() }
+    say(f, mut stream, "{\"cmd\":\"SET_ACTIVITY\",\"evt\":null,\"nonce\":\"$nonce\"}")
+    true
+}
+
+priv fn synced(d: DiscordService, params: core_app.json.Value) -> str {
+    match try d.sync(params) { .Ok(status) => status.to_text(), .Err(e) => e.message.clone() }
+}
+
+priv fn cleared(d: DiscordService) -> str { match try d.clear() { .Ok(status) => status.to_text(), .Err(e) => e.message.clone() } }
+
+/// Runs `body` against a worker and a fake Discord. What `body` returns is checked after both have ended.
+priv fn with_discord<R>(f: Fake, body: (DiscordService) -> R) -> R needs { Real } fails { std.sys.IoError } {
+    let dir = "/tmp/opennow-discord-${std.text.to_hex(base.crypto.random_bytes(6))}"
+    std.sys.Fs.make_dir_all(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let service = with_directories([dir.clone()])
+    defer DiscordService.release(move service)
+    scope {
+        let fake = fork { play(f, dir) }
+        while !(std.sys.Fs.exists("$dir/discord-ipc-0") ?? false) { std.sys.Clock.sleep(std.time.millis(1)) }
+        let worker = fork { service.run() }
+        let result = body(service)
+        service.shutdown()
+        std.tasks.Task.join_ok(move worker)
+        f.stop.notify_all()
+        std.tasks.Task.join_ok(move fake)
+        result
+    }
+}
+
+const SHOWN: str = "{\"connected\":true,\"unchanged\":false}"
+const UNCHANGED: str = "{\"connected\":true,\"unchanged\":true}"
+const PENDING: str = "{\"connected\":false,\"pending\":true,\"timedOut\":true}"
+
+test "the activity holds the game and how the session stands" {
+    let waiting = activity_payload(json("{\"gameName\":\" Example \",\"kind\":\"queued\",\"queuePosition\":14,\"gameImageUrl\":\"http://unsafe.example/image\"}"))?
+    assert waiting == json("{\"details\":\"Example\",\"instance\":false,\"state\":\"In queue (#14)\"}")
+    let playing = activity_payload(json("{\"gameName\":\"Example\",\"startTimestampMs\":1528245984000,\"gameImageUrl\":\"https://img.example/a\"}"))?
+    assert playing.to_text() == "{\"assets\":{\"large_image\":\"https://img.example/a\",\"large_text\":\"Example\"},\"details\":\"Example\",\"instance\":false,\"state\":\"Streaming via OpenNOW\",\"timestamps\":{\"start\":1528245984}}"
+    assert !activity_payload(json("{\"gameName\":\"Example\",\"startTimestampMs\":0}"))?.index("timestamps").is_object()
+    assert (try activity_payload(json("{\"gameName\":\"X\",\"kind\":\"unknown\"}"))).is_err()
+    assert (try activity_payload(json("{\"gameName\":\"  \"}"))).is_err()
+}
+
+test "frames are taken only once complete, and huge ones are refused" {
+    let first = encode(FRAME, json("{\"evt\":\"READY\"}"))?
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(first.view_range(0, 3))
+    assert take_frame(mut input)?.is_none()
+    input.push_bytes(first.view_range(3, first.len() - 2))
+    assert take_frame(mut input)?.is_none()
+    input.push_bytes(first.view_range(first.len() - 2, first.len()))
+    input.push_bytes(encode(PING, json("{\"n\":1}"))?)
+    let taken = take_frame(mut input)?
+    assert taken is .Some(frame) && frame.opcode == FRAME && frame.value.index("evt").is_str("READY")
+    let next = take_frame(mut input)?
+    assert next is .Some(frame) && frame.opcode == PING && frame.value.index("n").as_u64() == .Some(1)
+    assert input.is_empty()
+    input.push_u32_le(FRAME)
+    input.push_u32_le((MAX_FRAME_BYTES + 1).to_u32())
+    assert (try take_frame(mut input)).is_err()
+}
+
+test "the socket is looked for where Discord puts it, each place once" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run/user/1"), ("TMPDIR", "/run/user/1"), ("TMP", ""), ("TEMP", "/var/tmp")])?) } {
+        assert candidate_directories() == ["/run/user/1", "/var/tmp", "/tmp"]
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "the activity stays while OpenNOW holds the connection, and goes when it stops" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        let (first, there, again, status) = with_discord(f) { d =>
+            let first = synced(d, json(STREAMING))
+            (first, until(f, shows_game), synced(d, json(STREAMING)), cleared(d))
+        }?
+        assert first == SHOWN && there && again == UNCHANGED
+        assert status == "{\"cleared\":true,\"connected\":true}"
+        let counts = f.state.with { mut state => (state.connections, state.handshakes, state.concurrent) }
+        assert counts == (1, 1, 0)
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "a stopped worker closes the connection, which removes the activity" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        let (shown, gone) = with_discord(f) { d =>
+            let _ = synced(d, json(STREAMING))
+            let shown = until(f, shows_game)
+            d.shutdown()
+            (shown, until(f, { state => !state.open && state.applied.is_null() }))
+        }?
+        assert shown && gone
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "a switched off presence never connects" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        let answers = with_discord(f) { d =>
+            [synced(d, json("{\"enabled\":false,\"gameName\":\"Example\"}")), cleared(d), synced(d, json("{\"enabled\":true}"))]
+        }?
+        let off = "{\"cleared\":true,\"connected\":false}"
+        assert answers == [off.clone(), off, "Discord activity requires a game name"]
+        assert f.state.with { mut state => state.connections } == 0
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "the activity comes back after Discord restarts or closes the connection" {
+    provide { Real } {
+        let f = new_fake()
+        let second = new_fake()
+        defer release_fake(move f)
+        defer release_fake(move second)
+        let (reapplied, restarted) = std.r#test.with_temp_dir("opennow-discord") { dir =>
+            let service = with_directories([dir.clone()])
+            defer DiscordService.release(move service)
+            scope {
+                let fake = fork { play(f, dir) }
+                let worker = fork { service.run() }
+                let _ = synced(service, json(STREAMING))
+                let _ = until(f, shows_game)
+                change(f) { mut state =>
+                    state.outbox.push(encode(CLOSE, json("{\"code\":4000,\"message\":\"Overtaken\"}")) ?? std.bytes.Bytes.new())
+                }
+                let reapplied = until(f, { state => state.connections >= 2 && shows_game(state) })
+                f.stop.notify_all()
+                std.tasks.Task.join_ok(move fake)
+                let fresh = fork { play(second, dir) }
+                let restarted = until(second, shows_game)
+                service.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                second.stop.notify_all()
+                std.tasks.Task.join_ok(move fresh)
+                (reapplied, restarted)
+            }
+        }?
+        assert reapplied && restarted
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "a Discord that does not answer holds nobody up, and the newest wish wins" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        change(f) { mut state => state.silent = true }
+        let (answers, took, recovered) = with_discord(f) { d =>
+            let started = std.sync.wait_clock_ns()
+            let answers = [synced(d, queued(1)), synced(d, queued(2))]
+            let took = std.sync.wait_clock_ns() - started
+            change(f) { mut state => state.silent = false }
+            (answers, took, until(f, { state => state.applied.index("state").is_str("In queue (#2)") }))
+        }?
+        assert answers == [PENDING, PENDING] && took < 4_000_000_000 && recovered
+        assert f.state.with { mut state => state.concurrent } == 0
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "a refused handshake or activity is reported and tried again" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        change(f) { mut state => state.reject_handshake = true }
+        let (first, second, shown) = with_discord(f) { d =>
+            let first = synced(d, json(STREAMING))
+            change(f) { mut state => state.reject_handshake = false; state.reject_activity = true }
+            let second = synced(d, json(STREAMING))
+            change(f) { mut state => state.reject_activity = false }
+            (first, second, until(f, shows_game))
+        }?
+        assert first == "{\"applied\":false,\"connected\":false,\"message\":\"Invalid Client ID (code 4000)\",\"pending\":true}"
+        assert second == "{\"applied\":false,\"connected\":true,\"message\":\"Invalid activity (code 4002)\",\"pending\":true}"
+        assert shown
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "other frames, split frames and pings do not get in the way" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        change(f) { mut state => state.interleave = true; state.split_replies = true }
+        let (first, shown, answered) = with_discord(f) { d =>
+            let first = synced(d, json(STREAMING))
+            let shown = until(f, shows_game)
+            change(f) { mut state => state.outbox.push(encode(PING, json("{\"cmd\":\"PING\"}")) ?? std.bytes.Bytes.new()) }
+            (first, shown, until(f, { state => state.pongs == 1 && shows_game(state) }))
+        }?
+        assert first == SHOWN && shown && answered
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "many updates share one connection and a clear ends them" {
+    provide { Real } {
+        let f = new_fake()
+        defer release_fake(move f)
+        let (status, gone) = with_discord(f) { d =>
+            for position in 1u64..41 { let _ = synced(d, queued(position)) }
+            (cleared(d), until(f, { state => !state.open && state.applied.is_null() }))
+        }?
+        assert status == "{\"cleared\":true,\"connected\":true}" && gone
+        let counts = f.state.with { mut state => (state.connections, state.concurrent) }
+        assert counts == (1, 0)
+    }
+}
+
+test "at most eight callers wait, and the newest wish is the one kept" {
+    let d = with_directories([])
+    defer DiscordService.release(move d)
+    let first = std.sync.Channel.new<core_app.json.Value>(1)
+    defer std.sync.Channel.release(move first)
+    let last = std.sync.Channel.new<core_app.json.Value>(1)
+    defer std.sync.Channel.release(move last)
+    let (waiting, signature) = d.mail.with { mut mail =>
+        post(mut mail, .Some(Desired { activity: .Null, signature: "0" }), first.sink())
+        for i in 1u64..24 { post(mut mail, .Some(Desired { activity: .Null, signature: "$i" }), last.sink()) }
+        (mail.waiters.len_linear(), match mail.desired { .Some(x) => x.signature.clone(), .None => "" })
+    }
+    assert waiting == MAX_WAITERS && signature == "23"
+    assert first.is_closed()
+}
+
+test "a stopped service refuses" {
+    let d = with_directories([])
+    defer DiscordService.release(move d)
+    d.shutdown()
+    assert cleared(d) == UNAVAILABLE
+}

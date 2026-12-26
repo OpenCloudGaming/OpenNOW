@@ -1,0 +1,340 @@
+/// What this machine decodes, for the settings page and the offer a session makes.
+namespace platform
+
+/// Everything the package asks of the system it runs on.
+pub bundle Host = { MediaHost }
+
+/// Probing opens drivers, so a runtime keeps the answers. Release every share.
+linear struct VideoProbes {
+    policy: Option<str>
+    window_system: str
+    linux: Shared<std.sync.Mutex<Option<LinuxCapabilities>>>
+    mac: Shared<std.sync.Mutex<Option<MacDecoders>>>
+}
+
+/// What VideoToolbox decodes. A codec whose decoder failed to start is turned off for good.
+@derive(Copy, Eq, Show)
+struct MacDecoders { h264: bool, h265: bool, av1: bool }
+
+fn VideoProbes.new() -> VideoProbes needs { std.sys.Env } {
+    VideoProbes {
+        policy: std.sys.Env.var("OPENNOW_NATIVE_VIDEO_BACKEND"), window_system: window_system()
+        linux: Shared.new_mutex<Option<LinuxCapabilities>>(.None), mac: Shared.new_mutex<Option<MacDecoders>>(.None)
+    }
+}
+
+fn VideoProbes.share(p: VideoProbes) -> VideoProbes {
+    VideoProbes { policy: p.policy.clone(), window_system: p.window_system.clone(), linux: p.linux.share(), mac: p.mac.share() }
+}
+
+fn VideoProbes.release(move p: VideoProbes) {
+    let VideoProbes { linux, mac, .. } = move p
+    Shared.release_mutex(move linux)
+    Shared.release_mutex(move mac)
+}
+
+fn VideoProbes.linux_capabilities(p: VideoProbes) -> LinuxCapabilities needs { Host } {
+    p.linux.with_mutex { known =>
+        if known is .Some(found) { found.clone() } else {
+            let found = LinuxCapabilities.probe()
+            known = .Some(found.clone())
+            found
+        }
+    }
+}
+
+fn VideoProbes.mac_decoders(p: VideoProbes) -> MacDecoders needs { Host } {
+    p.mac.with_mutex { known =>
+        if known is .Some(found) { found } else {
+            let found = MacDecoders { h264: platform_macos.probe_h264_hardware(), h265: platform_macos.probe_h265_hardware(), av1: platform_macos.probe_av1_hardware() }
+            known = .Some(found)
+            found
+        }
+    }
+}
+
+/// Turns off the decoder of `codec`, or without one all of them, after it failed.
+fn VideoProbes.turn_off_mac(p: VideoProbes, codec: Option<MediaVideoCodec>) {
+    p.mac.with_mutex { mut known =>
+        let found = known ?? MacDecoders { h264: false, h265: false, av1: false }
+        known = .Some(match codec {
+            .None => MacDecoders { h264: false, h265: false, av1: false }
+            .Some(.H264) => MacDecoders { h264: false, ..found }
+            .Some(.H265) => MacDecoders { h265: false, ..found }
+            .Some(.Av1) => MacDecoders { av1: false, ..found }
+        })
+    }
+}
+
+/// Whether the streamer's own window would show and play through the system's hardware path rather than SDL.
+fn VideoProbes.window_hardware(p: VideoProbes) -> bool needs { Host } {
+    match std.os.target() {
+        .MacOs => {
+            if !policy_allows(p.policy, "videotoolbox") { return false }
+            let found = p.mac_decoders()
+            found.h264 || found.h265 || found.av1
+        }
+        .Windows => policy_allows(p.policy, "d3d12") || policy_allows(p.policy, "d3d11"),
+        _ => false,
+    }
+}
+
+/// The decoders of the streamer's own window.
+fn VideoProbes.standalone(p: VideoProbes) -> Vec<protocol.VideoBackendCapability> needs { Host } {
+    let backends: Vec<protocol.VideoBackendCapability> = []
+    match std.os.target() {
+        .Linux => {
+            backends = p.linux_capabilities().backends(p.window_system)
+            backends.push(bundled_software())
+        }
+        .Windows => {
+            for (api, name, mode) in [(platform_windows.WindowsGraphicsApi.D3d12, "d3d12", "d3d11on12-nv12"), (.D3d11, "d3d11", "d3d11-nv12")] {
+                backends.push(p.windows_backend(api, name, mode, .None, false))
+            }
+            backends.push(windows_software(platform_windows.WindowsBackend.probe_for(.D3d11, .None)))
+        }
+        .MacOs => {
+            backends.push(p.mac_backend())
+            backends.push(bundled_software())
+        }
+        _ => ()
+    }
+    apply_policy(mut backends, p.policy)
+    backends
+}
+
+/// The decoders of a picture inside Qt. `vulkan` is Qt's device.
+fn VideoProbes.embedded(p: VideoProbes, vulkan: Option<platform_linux.SharedVulkanDevice>, luid: Option<platform_windows.WindowsAdapterLuid>) -> Vec<protocol.VideoBackendCapability> needs { Host } {
+    let backends: Vec<protocol.VideoBackendCapability> = []
+    match std.os.target() {
+        .Linux => { backends = p.embedded_linux(vulkan) }
+        .Windows => backends.push(p.windows_backend(.D3d11, "d3d11", "d3d11-nv12", luid, true))
+        .MacOs => {
+            let backend = p.mac_backend()
+            for codec in mut backend.codecs { embed_mac(mut codec) }
+            backends.push(backend)
+        }
+        _ => ()
+    }
+    apply_policy(mut backends, p.policy)
+    backends
+}
+
+priv fn VideoProbes.embedded_linux(p: VideoProbes, vulkan: Option<platform_linux.SharedVulkanDevice>) -> Vec<protocol.VideoBackendCapability> needs { Host } {
+    let backends = if setting_name(p.policy) == "mediacodec" {
+        let answers = try platform_linux.probe_mediacodec()
+        [mediacodec_backend(answers is .Ok(_))]
+    } else { p.linux_capabilities().backends(p.window_system) }
+    for backend in mut backends {
+        if backend.backend == "vulkan" { embed_vulkan(mut backend, vulkan) } else { embed_system(mut backend) }
+        set_linux_hdr(mut backend)
+    }
+    backends
+}
+
+priv fn codec_named(name: str) -> MediaVideoCodec {
+    if name == "h264" { return .H264 }
+    if name == "h265" { .H265 } else { .Av1 }
+}
+
+priv const COLORS: [MediaColorQuality; 4] = [.EightBit420, .TenBit420, .EightBit444, .TenBit444]
+
+/// Qt's device decides what the shared Vulkan path decodes, whatever the probe's own device could do.
+fn embed_vulkan(mut backend: protocol.VideoBackendCapability, vulkan: Option<platform_linux.SharedVulkanDevice>) {
+    for entry in mut backend.codecs {
+        let codec = codec_named(entry.codec)
+        let colors: Vec<str> = []
+        let limit: Option<(u32, u32)> = .None
+        if vulkan is .Some(device) {
+            for color in COLORS {
+                let streams = match codec { .H264 => color == .EightBit420, .H265 => true, .Av1 => !color.is_444() }
+                if streams && device.codec_format_support(codec.linux_codec(), color.linux_pixel_format()) { colors.push(color.protocol_name()) }
+            }
+            limit = device.max_decode_dimensions(codec.linux_codec())
+        }
+        let available = !colors.is_empty()
+        entry.available = available
+        entry.max_decode_dimensions = dimensions(limit)
+        entry.color_qualities = .Some(colors)
+        entry.reason = if available { .None } else { .Some("the attached Vulkan device does not support this decode profile") }
+    }
+    backend.available = backend.codecs.any({ codec => codec.available })
+    backend.reason = if backend.available { .None } else { .Some("no compatible shared Vulkan decode device is attached") }
+    backend.zero_copy_modes = []
+}
+
+priv fn embed_system(mut backend: protocol.VideoBackendCapability) needs { Host } {
+    let vaapi = backend.backend == "vaapi"
+    for entry in mut backend.codecs {
+        let colors: Vec<str> = if entry.available { ["8bit_420"] } else { [] }
+        if vaapi && add_vaapi_colors(mut colors, platform_linux.vaapi_color_support(codec_named(entry.codec).linux_codec())) {
+            entry.available = true
+            entry.reason = .None
+        }
+        entry.color_qualities = .Some(colors)
+    }
+    if vaapi {
+        backend.available = backend.codecs.any({ codec => codec.available })
+        if backend.available { backend.reason = .None }
+    }
+}
+
+/// False when the driver decodes neither depth.
+fn add_vaapi_colors(mut colors: Vec<str>, support: platform_linux.VaapiColorSupport) -> bool {
+    if support.eight_bit_420 { colors.push("8bit_420") }
+    if support.ten_bit_420 { colors.push("10bit_420") }
+    support.eight_bit_420 || support.ten_bit_420
+}
+
+fn set_linux_hdr(mut backend: protocol.VideoBackendCapability) {
+    let shows = backend.available && (backend.backend == "vulkan" || backend.backend == "vaapi")
+    for entry in mut backend.codecs {
+        let hdr: Vec<str> = []
+        if shows && entry.available && entry.codec != "h264" {
+            for color in entry.color_qualities.clone() ?? [] { if color.starts_with("10bit_") { hdr.push(color.clone()) } }
+        }
+        entry.hdr_supported = .Some(hdr.contains("10bit_420"))
+        entry.hdr_color_qualities = .Some(hdr)
+    }
+}
+
+priv fn VideoProbes.mac_backend(p: VideoProbes) -> protocol.VideoBackendCapability needs { Host } {
+    if !policy_allows(p.policy, "videotoolbox") { return unavailable_backend("videotoolbox", "macos", "VideoToolbox hardware decode was disabled by configuration") }
+    mac_backend(p.mac_decoders())
+}
+
+fn mac_backend(found: MacDecoders) -> protocol.VideoBackendCapability {
+    let available = found.h264 || found.h265 || found.av1
+    let codecs: Vec<protocol.CodecCapability> = []
+    for (codec, label, decodes) in [("h264", "H.264", found.h264), ("h265", "H.265", found.h265), ("av1", "AV1", found.av1)] {
+        codecs.push(protocol.CodecCapability {
+            hdr_supported: .Some(false), color_qualities: .Some(if codec == "h264" { ["8bit_420"] } else { ["8bit_420", "10bit_420"] })
+            ..codec_capability(codec, if decodes { .None } else { .Some("$label VideoToolbox hardware decode or Metal is unavailable") })
+        })
+    }
+    protocol.VideoBackendCapability {
+        backend: "videotoolbox", platform: "macos", codecs, available
+        zero_copy_modes: if available { ["cvpixelbuffer-iosurface-metal"] } else { [] }
+        reason: if available { .None } else { .Some("VideoToolbox hardware decode or Metal is unavailable") }
+    }
+}
+
+priv fn embed_mac(mut codec: protocol.CodecCapability) needs { Host } {
+    let hevc = codec.available && codec.codec == "h265"
+    let colors: Vec<str> = if codec.available { ["8bit_420"] } else { [] }
+    if codec.available && codec.codec != "h264" { colors.push("10bit_420") }
+    if hevc && platform_macos.probe_h265_444_ten_bit_hardware() { colors.push("10bit_444") }
+    let hdr: Vec<str> = []
+    if hevc && platform_macos.probe_h265_hdr_hardware() { hdr.push("10bit_420") }
+    codec.hdr_supported = .Some(!hdr.is_empty())
+    if hevc && platform_macos.probe_h265_hdr_444_hardware() { hdr.push("10bit_444") }
+    codec.hdr_color_qualities = .Some(hdr)
+    codec.color_qualities = .Some(colors)
+}
+
+priv fn VideoProbes.windows_backend(p: VideoProbes, api: platform_windows.WindowsGraphicsApi, name: str, mode: str, luid: Option<platform_windows.WindowsAdapterLuid>, embedded: bool) -> protocol.VideoBackendCapability needs { Host } {
+    if !policy_allows(p.policy, name) { return unavailable_backend(name, "windows", "Direct3D hardware decode was disabled by configuration") }
+    windows_backend(platform_windows.WindowsBackend.probe_for(api, luid), name, mode, embedded)
+}
+
+priv fn windows_dimensions() -> Option<protocol.DecodeDimensions> {
+    .Some(protocol.DecodeDimensions { width: platform_windows.MAX_DECODE_WIDTH, height: platform_windows.MAX_DECODE_HEIGHT })
+}
+
+/// `embedded` leaves the sound output out of it, because Qt's stream opens that on its own.
+fn windows_backend(probe: platform_windows.CapabilityProbe, name: str, mode: str, embedded: bool) -> protocol.VideoBackendCapability {
+    let output = probe.d3d11_presentation && (embedded || probe.wasapi_render)
+    let available = output && (probe.h264_hardware_decode || probe.h265_hardware_decode || probe.av1_hardware_decode)
+    let codecs: Vec<protocol.CodecCapability> = []
+    let rows: [(str, str, platform_windows.VideoCodec, bool, bool); 3] = [
+        ("h264", "H.264", .H264, probe.h264_hardware_decode, false), ("h265", "H.265", .H265, probe.h265_hardware_decode, probe.h265_hdr)
+        ("av1", "AV1", .Av1, probe.av1_hardware_decode, probe.av1_hdr)
+    ]
+    for (codec, label, kind, decodes, hdr) in rows {
+        let colors: Vec<str> = []
+        let hdr_colors: Vec<str> = []
+        let formats: [(str, platform_windows.VideoPixelFormat); 4] = [("8bit_420", .Nv12), ("10bit_420", .P010), ("8bit_444", .Ayuv), ("10bit_444", .Y410)]
+        for (color, format) in formats {
+            if output && probe.supports_format(kind, format, false) { colors.push(color.clone()) }
+            if output && color.starts_with("10bit_") && probe.supports_format(kind, format, true) { hdr_colors.push(color.clone()) }
+        }
+        codecs.push(protocol.CodecCapability {
+            max_decode_dimensions: windows_dimensions(), hdr_supported: .Some(output && hdr), hdr_color_qualities: .Some(hdr_colors), color_qualities: .Some(colors)
+            ..codec_capability(codec, if output && decodes { .None } else { .Some("$label Media Foundation hardware decode or media output is unavailable") })
+        })
+    }
+    let reason: Option<str> = if available { .None } else if embedded { .Some("Direct3D hardware decode or presentation is unavailable") } else {
+        .Some("Direct3D hardware decode, presentation, or WASAPI output is unavailable")
+    }
+    protocol.VideoBackendCapability {
+        backend: name.clone(), platform: "windows", codecs, available, reason, zero_copy_modes: if available { [mode.clone()] } else { [] }
+    }
+}
+
+/// OpenH264 always decodes H.264 here. Media Foundation may add the other two.
+fn windows_software(probe: platform_windows.CapabilityProbe) -> protocol.VideoBackendCapability {
+    let output = probe.d3d11_presentation && probe.wasapi_render
+    let codecs: Vec<protocol.CodecCapability> = []
+    for (codec, label, decodes) in [("h264", "H.264", true), ("h265", "H.265", output && probe.h265_software_decode), ("av1", "AV1", output && probe.av1_software_decode)] {
+        codecs.push(protocol.CodecCapability {
+            max_decode_dimensions: windows_dimensions()
+            ..codec_capability(codec, if decodes { .None } else { .Some("$label Media Foundation software decode or media output is unavailable") })
+        })
+    }
+    protocol.VideoBackendCapability { backend: "software", platform: "windows", codecs, zero_copy_modes: [], available: true, reason: .None }
+}
+
+fn bundled_software() -> protocol.VideoBackendCapability {
+    protocol.VideoBackendCapability {
+        backend: "software", platform: "cross-platform", zero_copy_modes: [], available: true, reason: .None
+        codecs: [
+            codec_capability("h264", .None), codec_capability("h265", .Some("H.265 decoder is not built into this binary"))
+            codec_capability("av1", .Some("AV1 decoder is not built into this binary"))
+        ]
+    }
+}
+
+fn unavailable_backend(name: str, system: str, reason: str) -> protocol.VideoBackendCapability {
+    protocol.VideoBackendCapability {
+        backend: name.clone(), platform: system.clone(), zero_copy_modes: [], available: false, reason: .Some(reason.clone())
+        codecs: [codec_capability("h264", .Some(reason.clone())), codec_capability("h265", .Some(reason.clone())), codec_capability("av1", .Some(reason.clone()))]
+    }
+}
+
+/// Whether the environment lets a hardware decoder be probed at all.
+fn policy_allows(policy: Option<str>, hardware: str) -> bool {
+    let name = setting_name(policy)
+    name == "auto" || name == "hardware" || name == hardware
+}
+
+fn backend_allowed(policy: str, backend: str) -> bool {
+    let software = backend == "software" || backend == "ffmpeg"
+    if software && platform_linux.HARDWARE_ONLY { return false }
+    match policy {
+        "auto" => true,
+        "software" => software,
+        "hardware" => !software,
+        "nvdec" => backend == "cuda",
+        _ => backend == policy,
+    }
+}
+
+/// Turns off what the environment's choice of decoder leaves out.
+fn apply_policy(mut backends: Vec<protocol.VideoBackendCapability>, policy: Option<str>) {
+    let name = setting_name(policy)
+    for backend in mut backends {
+        if backend_allowed(name, backend.backend) { continue }
+        let forbidden = platform_linux.HARDWARE_ONLY && (backend.backend == "software" || backend.backend == "ffmpeg")
+        let reason = if forbidden { HARDWARE_ONLY_ERROR } else { "video backend was disabled by decoder policy" }
+        backend.available = false
+        backend.reason = .Some(reason.clone())
+        backend.zero_copy_modes = []
+        for codec in mut backend.codecs {
+            codec.available = false
+            codec.hdr_supported = .Some(false)
+            codec.hdr_color_qualities = .Some([])
+            codec.color_qualities = .Some([])
+            codec.reason = .Some(reason.clone())
+        }
+    }
+}

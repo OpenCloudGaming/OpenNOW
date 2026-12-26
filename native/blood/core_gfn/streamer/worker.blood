@@ -1,0 +1,234 @@
+/// The thread that runs one streaming session with a child streamer.
+namespace core_gfn.streamer
+
+/// What the service asks of a running session.
+priv enum WorkerCommand {
+    Stop { reason: str }
+    InputPaused { paused: bool }
+    Control { kind: str }
+    Surface { surface: core_app.json.Value }
+    Recording {
+        enabled: bool
+        output_path: Option<str>
+        reply: std.sync.Sink<Result<core_app.json.Value, StreamerError>>
+    }
+}
+
+/// Everything a session's thread owns.
+priv struct WorkerJob {
+    executable: str
+    command: std.sys.Command
+    context: core_app.json.Value
+    commands: std.sync.Channel<WorkerCommand>
+    state: Shared<Mutex<Snapshot>>
+}
+
+priv fn request(id: str, kind: str) -> core_app.json.Object {
+    core_app.json.Object.new().with("id", core_app.json.string(id)).with("type", core_app.json.string(kind))
+}
+
+priv fn hello() -> core_app.json.Value {
+    request("hello", "hello").with("protocolVersion", core_app.json.u64(PROTOCOL_VERSION)).into_value()
+}
+
+priv fn shutdown(reason: str) -> core_app.json.Value {
+    request("shutdown", "shutdown").with("reason", core_app.json.string(reason)).into_value()
+}
+
+/// The body of the session thread. Its child is gone by the time it returns.
+priv fn work(move job: WorkerJob) needs { std.sys.Process, std.sys.Stdio } {
+    let WorkerJob { executable, command, context, commands, state } = move job
+    let outcome = try run_worker(executable, command, context, commands, state)
+    if outcome is .Err(error) {
+        std.sys.Stdio.eprintln("native-streamer worker failed [${error.code}]: ${error.message}")
+        Shared.with_mutex(state, { mut s => set_error(mut s, error) })
+    }
+    std.sync.Channel.close_drain(move commands, { move unsent => discard(move unsent) })
+    Shared.release_mutex(move state)
+}
+
+/// Drops a command nobody will run; whoever waits for a recording's answer stops waiting.
+priv fn discard(move command: WorkerCommand) {
+    if move command is .Recording { reply, .. } { std.sync.Sink.release(move reply) }
+}
+
+priv fn run_worker(
+    executable: str,
+    command: std.sys.Command,
+    context: core_app.json.Value,
+    commands: std.sync.Channel<WorkerCommand>,
+    state: Shared<Mutex<Snapshot>>,
+) -> () needs { std.sys.Process, std.sys.Stdio } fails { StreamerError } {
+    let child = match try spawn_child(command, "native-streamer") {
+        .Ok(started) => started
+        .Err(error) => fail StreamerError.new("streamer_spawn_failed", "Could not launch $executable: ${core_app.io_text(error)}")
+    }
+    let greeted = try greet(mut child, context, state)
+    if greeted is .Err(error) {
+        kill(move child)
+        fail error
+    }
+    let outcome = try run_session(mut child, context, commands, state)
+    let _ = try write_child(mut child, shutdown("OpenNOW session ended"))
+    finish(move child)
+    if outcome is .Err(error) { fail error }
+}
+
+/// The handshake: a child that speaks our protocol and decodes the session's codec.
+priv fn greet(
+    mut child: StreamerChild,
+    context: core_app.json.Value,
+    state: Shared<Mutex<Snapshot>>,
+) -> () needs { std.sys.Stdio } fails { StreamerError } {
+    let own_id = child.process.pid().to_u64()
+    write_child(mut child, hello())?
+    let answer = wait_for_child(mut child, "hello", CHILD_START_TIMEOUT, state)?
+    if !answer.index("type").is_str("ready") { fail child_error(answer, "Native streamer handshake failed") }
+    let codec = normalize_codec_name(context.index("settings").index("codec").str_or("")) ?? "h264"
+    let capabilities = answer.index("capabilities").to_value()
+    ensure_codec_available(capabilities, codec)?
+    let process_id = answer.index("processId").as_u64() ?? own_id
+    let owned = capabilities.index("supportsOwnedNvstNegotiation").is_true()
+    Shared.with_mutex(state, { mut s =>
+        s.process_id = .Some(process_id)
+        s.capabilities = capabilities.clone()
+        s.status = "starting"
+        s.message = "Preparing native video and audio output…"
+    })
+    if !owned {
+        fail StreamerError.new(
+            "streamer_protocol_mismatch",
+            "Native streamer cannot start NVST: owned NVST negotiation and protocol 8 are required",
+        )
+    }
+}
+
+priv fn write_surface(mut child: StreamerChild, surface: core_app.json.Value) -> () needs { std.sys.Stdio } fails { StreamerError } {
+    write_child(mut child, request("surface", "surface").with("surface", surface.clone()).into_value())?
+}
+
+/// Starts the media session and runs it until it is told to stop or the child fails.
+priv fn run_session(
+    mut child: StreamerChild,
+    context: core_app.json.Value,
+    commands: std.sync.Channel<WorkerCommand>,
+    state: Shared<Mutex<Snapshot>>,
+) -> () needs { std.sys.Stdio } fails { StreamerError } {
+    Shared.with_mutex(state, { mut s =>
+        s.status = "negotiating"
+        s.message = "Native streamer is negotiating the GeForce NOW NVST session…"
+    })
+    write_child(mut child, request("start", "start").with("context", context.clone()).into_value())?
+    let started = wait_for_child(mut child, "start", CHILD_START_TIMEOUT, state)?
+    if !started.index("type").is_str("ok") { fail child_error(started, "Native NVST media startup failed") }
+    ensure_child_running(mut child)?
+    write_surface(mut child, context.index("surface").to_value())?
+    Shared.with_mutex(state, { mut s =>
+        s.transport = .Some("nvst")
+        s.status = "streaming"
+        s.message = "Native-owned NVST media transport is active"
+    })
+    loop {
+        if std.sync.Channel.try_recv(commands) is .Ok(command) {
+            if run_command(mut child, move command, state)? { return }
+        }
+        match try child.process.try_wait() {
+            .Ok(.None) => ()
+            .Ok(.Some(status)) => fail exited(status)
+            .Err(error) => fail internal(core_app.io_text(error))
+        }
+        while child.messages.pop_front() is .Some(message) {
+            let applied: Result<(), StreamerError> = Shared.with_mutex(state, { mut s => try apply_event(mut s, message) })
+            if applied is .Err(error) { fail error }
+        }
+        pump(mut child, POLL_INTERVAL)
+    }
+}
+
+/// Passes one command to the child. True once the session has to stop.
+priv fn run_command(
+    mut child: StreamerChild,
+    move command: WorkerCommand,
+    state: Shared<Mutex<Snapshot>>,
+) -> bool needs { std.sys.Stdio } fails { StreamerError } {
+    match move command {
+        .Stop { reason } => {
+            let _ = try write_child(mut child, request("stop", "stop").with("reason", core_app.json.string(reason)).into_value())
+            return true
+        }
+        .InputPaused { paused } =>
+            write_child(mut child, request("input-paused", "input-paused").with("paused", core_app.json.bool(paused)).into_value())?
+        .Control { kind } => write_child(mut child, request("runtime-control", kind).into_value())?
+        .Surface { surface } => write_surface(mut child, surface)?
+        .Recording { enabled, output_path, reply } => {
+            let _ = std.sync.Sink.send(reply, try execute_recording(mut child, state, enabled, output_path))
+            std.sync.Sink.release(move reply)
+        }
+    }
+    false
+}
+
+/// Starts or stops a recording and waits for the child to say how it went.
+priv fn execute_recording(
+    mut child: StreamerChild,
+    state: Shared<Mutex<Snapshot>>,
+    enabled: bool,
+    output_path: Option<str>,
+) -> core_app.json.Value needs { std.sys.Stdio } fails { StreamerError } {
+    let sequence = Shared.with_mutex(state, { mut s =>
+        let taken = s.recording_sequence
+        s.recording_sequence = taken.wrapping_add(1)
+        taken
+    })
+    let id = "recording-control-$sequence"
+    let kind = if enabled { "recording-start" } else { "recording-stop" }
+    write_child(mut child, request(id, kind).with("outputPath", core_app.json.opt_string(output_path)).into_value())?
+    let answer = wait_for_child(mut child, id, 12_000_000_000, state)?
+    if answer.index("type").is_str("error") {
+        fail StreamerError.new("recording_failed", answer.index("message").str_or("Native recording failed"))
+    }
+    core_app.json.Object.new()
+        .with("enabled", core_app.json.bool(enabled))
+        .with("path", answer.index("path").to_value())
+        .with("videoPackets", answer.index("videoPackets").to_value())
+        .with("audioPackets", answer.index("audioPackets").to_value())
+        .with("requestId", if enabled { core_app.json.string(id) } else { answer.index("requestId").to_value() })
+        .with("completion", answer.index("completion").to_value())
+        .with("streamerRunning", core_app.json.bool(true))
+        .into_value()
+}
+
+/// Asks the streamer at `executable` what it can decode, in a child of its own.
+priv fn probe_capabilities(
+    executable: str,
+    settings: core_app.json.Value,
+) -> core_app.json.Value needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { StreamerError } {
+    let child = match try spawn_child(streamer_command(executable, settings), "native-streamer probe") {
+        .Ok(started) => started
+        .Err(error) => fail StreamerError.new("streamer_spawn_failed", "Could not probe $executable: ${core_app.io_text(error)}")
+    }
+    match try ask_capabilities(mut child) {
+        .Ok(capabilities) => {
+            let _ = try write_child(mut child, shutdown("capability probe complete"))
+            finish(move child)
+            capabilities
+        }
+        .Err(error) => {
+            kill(move child)
+            fail error
+        }
+    }
+}
+
+priv fn ask_capabilities(mut child: StreamerChild) -> core_app.json.Value needs { std.sys.Stdio } fails { StreamerError } {
+    let state = Shared.new(Mutex.new(Snapshot {}))
+    defer Shared.release_mutex(move state)
+    write_child(mut child, hello())?
+    let answer = wait_for_child(mut child, "hello", CAPABILITY_PROBE_TIMEOUT, state)?
+    if !answer.index("type").is_str("ready") { fail child_error(answer, "Native streamer capability probe failed") }
+    let capabilities = answer.index("capabilities")
+    if !capabilities.is_object() || (capabilities.index("protocolVersion").as_u64() ?? 0) != PROTOCOL_VERSION {
+        fail StreamerError.new("streamer_protocol_mismatch", "Native streamer did not report protocol $PROTOCOL_VERSION capabilities")
+    }
+    capabilities.to_value()
+}

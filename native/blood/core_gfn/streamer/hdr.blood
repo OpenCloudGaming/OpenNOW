@@ -1,0 +1,53 @@
+/// The HDR output the shell reports for its window.
+namespace core_gfn.streamer
+
+pub struct NativeHdrDisplay {
+    pub minimum_nits: f64
+    pub maximum_nits: f64
+    pub metadata: Option<NativeHdrMetadata>
+}
+
+@derive(Copy)
+pub struct NativeHdrMetadata {
+    pub maximum_full_frame_nits: f64
+    /// Red, green, blue and white, each as x then y.
+    pub coordinates: [f64; 8]
+}
+
+const HDR_CHROMATICITY_KEYS: [str; 8] = [
+    "redX", "redY", "greenX", "greenY", "blueX", "blueY", "whiteX", "whiteY",
+]
+
+/// The display's luminance range, or `None` when it is missing or impossible. Mastering metadata
+/// is left out on its own when only that part is wrong.
+pub fn validated_native_hdr_display(display: core_app.json.Value) -> Option<NativeHdrDisplay> {
+    let .Some(minimum) = display.index("minimumNits").as_f64() else { return .None }
+    let .Some(maximum) = display.index("maximumNits").as_f64() else { return .None }
+    if !minimum.is_finite() || !maximum.is_finite() || minimum < 0.0 || maximum > 10_000.0 || maximum <= minimum {
+        return .None
+    }
+    .Some(NativeHdrDisplay {
+        minimum_nits: minimum
+        maximum_nits: maximum
+        metadata: hdr_metadata(display, minimum, maximum)
+    })
+}
+
+priv fn hdr_metadata(display: core_app.json.Value, minimum: f64, maximum: f64) -> Option<NativeHdrMetadata> {
+    let .Some(full_frame) = display.index("maximumFullFrameNits").as_f64() else { return .None }
+    if !full_frame.is_finite() || full_frame <= minimum || full_frame > maximum { return .None }
+    let c: [f64; 8] = [0.0; 8]
+    for i in 0..8u64 {
+        let .Some(value) = display.index(HDR_CHROMATICITY_KEYS[i]).as_f64() else { return .None }
+        c[i] = value
+    }
+    for i in 0..4u64 {
+        let x = c[i * 2]
+        let y = c[i * 2 + 1]
+        let inside = x >= 0.0 && x <= 1.0 && y > 0.0 && y <= 1.0 && x + y <= 1.0
+        if !inside { return .None }
+    }
+    let area = (c[2] - c[0]) * (c[5] - c[1]) - (c[3] - c[1]) * (c[4] - c[0])
+    if area.abs() <= 0.000001 { return .None }
+    .Some(NativeHdrMetadata { maximum_full_frame_nits: full_frame, coordinates: c })
+}

@@ -1,0 +1,91 @@
+/// The parts of audio output that need no audio device.
+namespace platform_windows
+
+const INITIAL_PREROLL_MS: u32 = 80
+const MIN_PREROLL_MS: u32 = 60
+const MAX_PREROLL_MS: u32 = 200
+const PREROLL_ADJUSTMENT_MS: u32 = 5
+const PREROLL_STABLE_NS: u64 = 20_000_000_000
+
+/// How much audio to hold before playback starts. It grows after an underrun and shrinks again while
+/// playback is stable. Times are nanoseconds.
+struct AdaptivePreroll {
+    target_ms: u32 = INITIAL_PREROLL_MS
+    stable_since: u64
+    underrun_active: bool = false
+}
+
+fn AdaptivePreroll.target_frames(p: AdaptivePreroll, sample_rate: u32) -> u64 {
+    sample_rate.to_u64() * p.target_ms.to_u64() / 1_000
+}
+
+fn AdaptivePreroll.on_started(mut p: AdaptivePreroll, now: u64) {
+    p.stable_since = now
+    p.underrun_active = false
+}
+
+/// Says whether the target grew. One underrun counts once, however long it lasts.
+fn AdaptivePreroll.on_underrun(mut p: AdaptivePreroll, now: u64) -> bool {
+    if p.underrun_active { return false }
+    p.underrun_active = true
+    let previous = p.target_ms
+    p.target_ms = std.num.min(p.target_ms + PREROLL_ADJUSTMENT_MS, MAX_PREROLL_MS)
+    p.stable_since = now
+    p.target_ms != previous
+}
+
+fn AdaptivePreroll.on_buffered(mut p: AdaptivePreroll) { p.underrun_active = false }
+
+fn AdaptivePreroll.observe_stable(mut p: AdaptivePreroll, now: u64) -> bool {
+    if p.target_ms == MIN_PREROLL_MS || now.saturating_sub(p.stable_since) < PREROLL_STABLE_NS { return false }
+    p.target_ms = std.num.max(p.target_ms - PREROLL_ADJUSTMENT_MS, MIN_PREROLL_MS)
+    p.stable_since = now
+    true
+}
+
+/// Notices once that the default output device is no longer the one in use.
+struct DefaultEndpointTracker { active_id: str, reported_id: Option<str> = .None }
+
+fn DefaultEndpointTracker.observe(mut t: DefaultEndpointTracker, current_id: str) -> bool {
+    if current_id == t.active_id {
+        t.reported_id = .None
+        return false
+    }
+    if t.reported_id is .Some(reported) { if reported == current_id { return false } }
+    t.reported_id = .Some(current_id.clone())
+    true
+}
+
+/// Interleaved samples waiting for the device. The oldest go first when it is full.
+struct PendingAudio { samples: Vec<f32> = [], start: u64 = 0, capacity: u64 }
+
+fn PendingAudio.len(p: PendingAudio) -> u64 { p.samples.len() - p.start }
+
+/// Adds samples and says whether older ones had to go.
+fn PendingAudio.append(mut p: PendingAudio, samples: [f32]) -> bool {
+    for sample in samples { p.samples.push(sample) }
+    if p.len() <= p.capacity { return false }
+    p.start = p.samples.len() - p.capacity
+    p.compact()
+    true
+}
+
+fn PendingAudio.next(p: PendingAudio, count: u64) -> [f32] { p.samples.view_of()[p.start..p.start + count] }
+
+fn PendingAudio.consume(mut p: PendingAudio, count: u64) {
+    p.start += count
+    p.compact()
+}
+
+/// Moves the samples to the front once more than half of the storage is used up.
+fn PendingAudio.compact(mut p: PendingAudio) {
+    if p.start * 2 < p.samples.len() { return }
+    let kept = p.samples.view_of()[p.start..].to_vec()
+    p.samples = kept
+    p.start = 0
+}
+
+fn PendingAudio.clear(mut p: PendingAudio) {
+    p.samples = []
+    p.start = 0
+}

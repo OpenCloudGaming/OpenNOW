@@ -1,0 +1,89 @@
+namespace webrtc.format
+
+priv fn numbers265(p: Option<H265ProfileTierLevel>) -> Option<(u8, u8, u8)> {
+    match p { .Some(v) => .Some((v.profile_id(), v.tier_flag(), v.level_id())), .None => .None }
+}
+
+priv fn numbers266(p: Option<H266ProfileTierLevel>) -> Option<(u8, u8, u8)> {
+    match p { .Some(v) => .Some((v.profile_id(), v.tier_flag(), v.level_id())), .None => .None }
+}
+
+test "h264 profile level parsing" {
+    assert H264ProfileLevel.from_id(0x64001f) == .Some(H264ProfileLevel { profile: .High, level: 31 })
+    assert H264ProfileLevel.from_id(0x640c34) == .Some(H264ProfileLevel { profile: .ConstrainedHigh, level: 52 })
+    assert H264ProfileLevel.from_id(0x64101f) == .None
+}
+
+test "h265 profile, tier and level numbers" {
+    assert numbers265(H265ProfileTierLevel.new(1, 0, 93)) == .Some((1, 0, 93))
+    assert numbers265(H265ProfileTierLevel.new(2, 1, 30)) == .Some((2, 1, 30))
+    assert numbers265(H265ProfileTierLevel.new(2, 1, 186)) == .Some((2, 1, 186))
+    for (profile, tier, level) in [(99u8, 0u8, 93u8), (1, 5, 93), (1, 2, 93), (1, 0, 255)] {
+        assert H265ProfileTierLevel.new(profile, tier, level).is_none()
+    }
+    assert numbers265(.Some(H265ProfileTierLevel.FALLBACK)) == .Some((1, 0, 93))
+}
+
+test "h265 level ordering" {
+    for (low, high) in [(30u8, 60u8), (93, 120), (183, 186)] {
+        let a = H265ProfileTierLevel.new(1, 0, low) ?? H265ProfileTierLevel.FALLBACK
+        let b = H265ProfileTierLevel.new(1, 0, high) ?? H265ProfileTierLevel.FALLBACK
+        assert a.level_ordinal() < b.level_ordinal()
+    }
+    assert H265ProfileTierLevel.FALLBACK.level_ordinal() == 4
+}
+
+test "h266 profile, tier and level numbers" {
+    assert numbers266(H266ProfileTierLevel.new(1, 0, 51)) == .Some((1, 0, 51))
+    for profile in [1u8, 33, 65, 81, 113] { assert numbers266(H266ProfileTierLevel.new(profile, 1, 16)) == .Some((profile, 1, 16)) }
+    for level in [16u8, 51, 105, 255] { assert numbers266(H266ProfileTierLevel.new(1, 0, level)) == .Some((1, 0, level)) }
+    for (profile, tier, level) in [(99u8, 0u8, 51u8), (2, 0, 51), (1, 5, 51), (1, 2, 51), (1, 0, 93), (1, 0, 180)] {
+        assert H266ProfileTierLevel.new(profile, tier, level).is_none()
+    }
+    assert numbers266(.Some(H266ProfileTierLevel.FALLBACK)) == .Some((1, 0, 51))
+}
+
+test "h266 level ordering" {
+    for (low, high) in [(16u8, 32u8), (51, 64), (102, 105), (105, 255)] {
+        let a = H266ProfileTierLevel.new(1, 0, low) ?? H266ProfileTierLevel.FALLBACK
+        let b = H266ProfileTierLevel.new(1, 0, high) ?? H266ProfileTierLevel.FALLBACK
+        assert a.level_ordinal() < b.level_ordinal()
+    }
+    assert H266ProfileTierLevel.FALLBACK.level_ordinal() == 4
+}
+
+test "h265 and h266 level spaces are disjoint" {
+    for level in [30u8, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183, 186] {
+        assert H266ProfileTierLevel.new(1, 0, level).is_none()
+    }
+}
+
+test "g722 and comfort noise are audio and parse" {
+    assert Codec.G722.is_audio() && !Codec.G722.is_video()
+    assert Codec.from_str("G722") == .G722 && Codec.from_str("g722") == .G722 && "${Codec.G722}" == "G722"
+    assert Codec.CN.is_audio() && !Codec.CN.is_video()
+    assert Codec.from_str("CN") == .CN && Codec.from_str("cn") == .CN && "${Codec.CN}" == "CN"
+}
+
+test "g722 counts at 8 khz on the wire" {
+    let spec = CodecSpec { codec: .G722, clock_rate: webrtc.media.Frequency.SIXTEEN_KHZ }
+    assert spec.rtp_clock_rate() == webrtc.media.Frequency.EIGHT_KHZ
+    assert webrtc.media.MediaTime.new(320, spec.clock_rate).rebase(spec.rtp_clock_rate()).numer() == 160
+    let opus = CodecSpec { codec: .Opus, clock_rate: webrtc.media.Frequency.FORTY_EIGHT_KHZ, channels: .Some(2) }
+    assert opus.rtp_clock_rate() == webrtc.media.Frequency.FORTY_EIGHT_KHZ
+}
+
+test "format params round trip" {
+    let ptl265 = H265ProfileTierLevel.new(1, 0, 93)
+    let ptl266 = H266ProfileTierLevel.new(1, 0, 51)
+    let cases: [(FormatParams, str); 4] = [
+        (FormatParams { sprop_max_don_diff: .Some(32) }, "sprop-max-don-diff=32")
+        (FormatParams { sprop_stereo: .Some(true) }, "sprop-stereo=1")
+        (FormatParams { h265_profile_tier_level: ptl265, sprop_max_don_diff: .Some(32) }, "profile-id=1;tier-flag=0;level-id=93;sprop-max-don-diff=32")
+        (FormatParams { h266_profile_tier_level: ptl266, sprop_max_don_diff: .Some(32) }, "profile-id=1;tier-flag=0;level-id=51;sprop-max-don-diff=32")
+    ]
+    for (f, text) in cases {
+        assert "$f" == text
+        assert FormatParams.parse_line(text) == f
+    }
+}

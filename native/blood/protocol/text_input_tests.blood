@@ -1,0 +1,45 @@
+namespace protocol.text_input
+
+priv fn refusal(slot: TextInputSlot, bytes: [u8]) -> Option<TextInputError> {
+    match move try slot.submit(bytes) {
+        .Ok(text) => {
+            UnicodeText.release(move text)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "text is validated without truncation" {
+    let slot = TextInputSlot.new()
+    defer TextInputSlot.release(move slot)
+    let invalid: [[u8]; 5] = [b"", b"a\x00b", b"\xff", b"\xc0\x80", b"\xed\xa0\x80"]
+    for bytes in invalid { assert refusal(slot, bytes) == .Some(.Invalid) }
+    let big: Vec<u8> = Vec.filled(MAX_TEXT_BYTES + 1, 'a')
+    assert refusal(slot, big) == .Some(.TooLarge)
+    let text = slot.submit("secret café 世界 🦫\r\n")?
+    assert text.with_text { s => s == "secret café 世界 🦫\r\n" }
+    UnicodeText.release(move text)
+    let most: Vec<u8> = Vec.filled(MAX_TEXT_BYTES, 'a')
+    let full = slot.submit(most)?
+    assert full.len() == MAX_TEXT_BYTES
+    UnicodeText.release(move full)
+}
+
+test "one paste stays reserved through its handles and cancellation" {
+    let slot = TextInputSlot.new()
+    defer TextInputSlot.release(move slot)
+    let text = slot.submit("first")?
+    let transport = text.share()
+    UnicodeText.release(move text)
+    assert refusal(slot, "second") == .Some(.Busy)
+    slot.cancel()
+    assert transport.is_cancelled()
+    assert refusal(slot, "second") == .Some(.Busy)
+    UnicodeText.release(move transport)
+    let next = slot.submit("second")?
+    assert !next.is_cancelled()
+    UnicodeText.release(move next)
+    slot.cancel()
+    assert refusal(slot, "third") is .None
+}

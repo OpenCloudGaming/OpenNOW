@@ -1,0 +1,10 @@
+/// Port of the standalone opennow-streamer program: its commands and answers.
+Package {
+    name: "streamer"
+    deps: [
+        Dep { name: "engine", allow_ffi: true }
+        Dep { name: "platform", allow_ffi: true }
+        Dep { name: "protocol", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

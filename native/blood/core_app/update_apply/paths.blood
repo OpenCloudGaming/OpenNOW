@@ -1,0 +1,101 @@
+namespace core_app.update_apply
+
+/// A path as Rust's `Path::components` compares it: repeated separators and inner `.` parts do not
+/// count, so `/a//b/./c` is `/a/b/c`. An absolute path starts with an empty part.
+priv fn components(path: str) -> Vec<str> {
+    let windows = std.os.windows()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && !is_separator(path.byte(i), windows) { continue }
+        let part: view str = path[start..i]
+        if start == 0 {
+            let first = part.to_owned()
+            if i < path.len() || !part.is_empty() { out.push(if windows { std.text.ascii_lower_str(first) } else { move first }) }
+        } else if !part.is_empty() && part != "." {
+            out.push(part.to_owned())
+        }
+        start = i + 1
+    }
+    out
+}
+
+priv fn is_separator(c: u8, windows: bool) -> bool { c == '/' || (windows && c == '\\') }
+
+/// `a == b` for Rust paths.
+fn same_path(a: str, b: str) -> bool { components(a) == components(b) }
+
+/// `path.starts_with(base)` for Rust paths: whole parts only.
+priv fn is_within(path: str, base: str) -> bool {
+    let inner = components(path)
+    let outer = components(base)
+    if inner.len() < outer.len() { return false }
+    for i in 0..outer.len() { if inner[i] != outer[i] { return false } }
+    true
+}
+
+/// `path.strip_prefix(base)`, joined with `/`.
+priv fn relative_to(path: str, base: str) -> str fails { core_app.Failure } {
+    if !is_within(path, base) { fail core_app.Failure.new("prefix not found") }
+    let inner = components(path)
+    let out = ""
+    for i in components(base).len()..inner.len() {
+        if !out.is_empty() { out.push("/") }
+        out.push(inner[i])
+    }
+    out
+}
+
+fn file_name(path: str) -> Option<str> {
+    let .Some(name) = std.path.file_name_view_in(std.path.host_flavor(), path) else { return .None }
+    if name.is_empty() || name == "." || name == ".." { return .None }
+    .Some(name.to_owned())
+}
+
+fn parent(path: str, missing: str) -> str fails { core_app.Failure } {
+    std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound => fail core_app.Failure.new(missing) }
+}
+
+/// The text after the last dot of the file name, which must not be its first character.
+priv fn extension(path: str) -> str {
+    let name = file_name(path) ?? ""
+    let at = name.len()
+    while at > 1 {
+        at -= 1
+        if name.byte(at) == '.' { return name[at + 1..].clone() }
+    }
+    ""
+}
+
+/// `Path::with_extension`, for a path without a trailing separator.
+fn with_extension(path: str, new: str) -> str {
+    if file_name(path) is .None { return path.clone() }
+    let old = extension(path)
+    let dotted = !old.is_empty() || (path.ends_with(".") && (file_name(path) ?? "").len() > 1)
+    let stem: view str = if dotted { path[..path.len() - old.len() - 1] } else { path[..] }
+    "$stem.$new"
+}
+
+/// `Path::join`. After `\\?\` Windows splits a path at `\` alone, so there Rust rewrites the child's `/`.
+fn join(base: str, child: str) -> str {
+    if std.os.windows() && std.path.win_is_verbatim_path(base) {
+        return std.path.join_in(.Windows, base, child.replace("/", "\\"))
+    }
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// `Path::parent`: an empty path for a bare name, and `None` for a root or an empty path.
+fn directory_of(path: str) -> Option<str> {
+    match try std.path.parent_in(std.path.host_flavor(), path) {
+        .Ok(directory) => .Some(directory)
+        .Err(_) => if path.is_empty() || is_separator(path.byte(path.len() - 1), std.os.windows()) { .None } else { .Some("") }
+    }
+}
+
+/// An absolute Windows path in the `\\?\` form of Rust's `fs::canonicalize`.
+priv fn verbatim(path: str) -> str {
+    if std.path.win_is_verbatim_path(path) { return path.clone() }
+    if path.starts_with("\\\\") { "\\\\?\\UNC${path[1..]}" } else { "\\\\?\\$path" }
+}
+
+fn is_absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }

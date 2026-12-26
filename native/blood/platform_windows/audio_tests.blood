@@ -1,0 +1,105 @@
+namespace platform_windows
+
+const MS: u64 = 1_000_000
+
+test "the pre-roll grows on underruns up to its limit" {
+    let preroll = AdaptivePreroll { stable_since: 0 }
+    assert preroll.target_frames(48_000) == 3_840
+    for step in 1u64..33 {
+        let _ = preroll.on_underrun(step * MS)
+        preroll.on_buffered()
+    }
+    assert preroll.target_ms == MAX_PREROLL_MS
+}
+
+test "one underrun raises the pre-roll once" {
+    let preroll = AdaptivePreroll { stable_since: 0 }
+    assert preroll.on_underrun(0)
+    assert !preroll.on_underrun(MS)
+    assert preroll.target_ms == INITIAL_PREROLL_MS + PREROLL_ADJUSTMENT_MS
+    preroll.on_buffered()
+    assert preroll.on_underrun(2 * MS)
+}
+
+test "stable playback lowers the pre-roll step by step" {
+    let preroll = AdaptivePreroll { target_ms: MIN_PREROLL_MS + PREROLL_ADJUSTMENT_MS * 2, stable_since: 0 }
+    assert !preroll.observe_stable(PREROLL_STABLE_NS / 2)
+    assert preroll.observe_stable(PREROLL_STABLE_NS)
+    assert preroll.target_ms == MIN_PREROLL_MS + PREROLL_ADJUSTMENT_MS
+    assert preroll.observe_stable(PREROLL_STABLE_NS * 2)
+    assert preroll.target_ms == MIN_PREROLL_MS
+    assert !preroll.observe_stable(PREROLL_STABLE_NS * 3)
+}
+
+test "a device change is reported once" {
+    let tracker = DefaultEndpointTracker { active_id: "speakers" }
+    assert !tracker.observe("speakers")
+    assert tracker.observe("headset")
+    assert !tracker.observe("headset")
+    assert !tracker.observe("speakers")
+    assert tracker.observe("headset")
+}
+
+test "pending audio keeps its order and drops the oldest when full" {
+    let pending = PendingAudio { capacity: 4 }
+    assert !pending.append([1.0, 2.0, 3.0])
+    assert pending.next(2) == [1.0, 2.0]
+    pending.consume(2)
+    assert pending.len() == 1
+    assert !pending.append([4.0, 5.0, 6.0])
+    assert pending.append([7.0, 8.0])
+    assert pending.next(4) == [5.0, 6.0, 7.0, 8.0]
+    pending.clear()
+    assert pending.len() == 0
+}
+
+test "the clock spaces a decoded burst" {
+    let clock = PresentationClock.new(83_333, 0)
+    assert clock.is_due(0)
+    let _ = clock.mark_presented(0, 3)
+    assert !clock.is_due(4 * MS)
+    assert clock.is_due(8_334_000)
+}
+
+test "the clock starts again after a slow frame" {
+    let clock = PresentationClock.new(83_333, 0)
+    let _ = clock.mark_presented(0, 0)
+    assert clock.is_due(17 * MS)
+    let _ = clock.mark_presented(17 * MS, 0)
+    assert !clock.is_due(21 * MS)
+    assert clock.is_due(17 * MS + 8_334_000)
+}
+
+test "the clock keeps its phase to drain a decoder burst" {
+    let clock = PresentationClock.new(83_333, 0)
+    let _ = clock.mark_presented(0, 3)
+    assert clock.is_due(18 * MS)
+    let _ = clock.mark_presented(18 * MS, 2)
+    assert clock.is_due(18 * MS)
+}
+
+test "the clock learns a 60 fps source" {
+    let clock = PresentationClock.new(83_333, 0)
+    for frame in 0u64..120 { clock.observe_decoded_frame(frame * 16_667_000) }
+    let interval = clock.controlled_interval(0.0)
+    assert interval >= 16_660_000 && interval <= 16_670_000
+}
+
+test "the clock averages frames that arrive in groups" {
+    let clock = PresentationClock.new(83_333, 0)
+    for group in 0u64..30 { for frame in 0u64..4 { clock.observe_decoded_frame(group * 33 * MS + frame * 20_000) } }
+    let interval = clock.controlled_interval(0.0)
+    assert interval >= 8_200_000 && interval <= 8_500_000
+}
+
+test "the clock catches up by a tenth at most" {
+    let interval = PresentationClock.new(83_333, 0).controlled_interval(3.0)
+    assert interval < 8_333_300 && interval >= 7_499_970
+}
+
+test "the default output device opens and takes audio" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert passes_or_skips(.AudioOutput)
+    } }
+}

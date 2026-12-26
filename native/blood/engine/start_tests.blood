@@ -1,0 +1,322 @@
+/// Tests that start sessions over real sockets, from `lib.rs` and `startup.rs`.
+namespace engine
+
+priv const KEYS: str = r#""srtpAesKeyHex":"000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F","srtpSaltHex":"00000000000000009ECA935E","codec":"H264""#
+
+/// A `start` command. `handoff` is the text of `nvstVideo`, if any.
+priv fn start_with(id: str, settings: str, session: str, handoff: str) -> protocol.Command fails { std.json.Bad } {
+    let video = if handoff == "" { "" } else { ",\"nvstVideo\":$handoff" }
+    let text = "{\"id\":\"$id\",\"type\":\"start\",\"context\":{\"session\":{\"sessionId\":\"start-test\",\"serverIp\":\"127.0.0.1\"$session},\"settings\":$settings,\"shortcuts\":{}$video}}"
+    protocol.Command.parse(std.bytes.of_str(text))?
+}
+
+linear struct Stand {
+    engine: Engine
+    events: std.sync.Channel<std.json.Value>
+    runtime: platform.MediaRuntime
+    host: platform.MediaRuntimeHost
+    /// The server's socket. It stays open, because Windows reports a closed one as an error on ours.
+    peer: std.os.Fd
+}
+
+fn Stand.new() -> Stand needs { Host, std.sys.Env } fails { std.sys.IoError } {
+    let peer = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let (host, runtime) = platform.create_test_runtime()
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    let made = Engine.with_media_runtime(EventSender.new(events.sink()), runtime.share())
+    Stand { engine: move made, events: move events, runtime: move runtime, host: move host, peer: move peer }
+}
+
+fn Stand.release(move b: Stand) needs { Host } {
+    let Stand { engine: made, events, runtime, host, peer } = move b
+    made.release()
+    runtime.shutdown()
+    host.join()
+    runtime.release()
+    events.release()
+    std.sys.Net.close_quiet(move peer)
+}
+
+fn Stand.ask(mut b: Stand, command: protocol.Command) -> std.json.Value needs { Host, std.sys.Env } {
+    let handled = b.engine.handle(command)
+    assert handled.running && handled.replies.len() == 1
+    handled.replies[0].clone()
+}
+
+fn Stand.send(mut b: Stand, text: str) -> std.json.Value needs { Host, std.sys.Env } fails { std.json.Bad } { b.ask(protocol.Command.parse(std.bytes.of_str(text))?) }
+
+/// What the server hands over, with our port and the peer's.
+fn Stand.handoff(b: Stand, more: str) -> str needs { Host } fails { std.sys.IoError, transport.UdpError } {
+    let ours = transport.bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0))?
+    let port = try ours.local_port()
+    ours.release()
+    "{\"clientUdpPort\":${port?},\"videoPeerIp\":\"127.0.0.1\",\"videoPeerPort\":${std.sys.Net.local_port(b.peer)?},$KEYS$more}"
+}
+
+fn Stand.events_seen(b: Stand) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    while b.events.try_recv() is .Ok(value) { out.push(move value) }
+    out
+}
+
+test "a negotiated session starts, plays and stops, twice" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        for _ in 0..2 {
+            let started = b.ask(start_with("start", r#"{"codec":"AV1"}"#, "", b.handoff("")?)?)
+            assert said(started, "type") == "ok" && said(started, "transport") == "nvst"
+            let .Some(capabilities) = started.get_view("capabilities") else { fail NotFound {} }
+            assert std.json.encode(capabilities) == r#"{"supportsAudioDecode":false,"supportsAudioOutput":false,"supportsInput":false,"supportsMicrophone":false}"#
+            assert b.engine.state() == .Connected && b.engine.transports.bundle.is_some()
+            assert b.events_seen().any({ e => said(e, "status") == "ready" && said(e, "startId") == "start" })
+            assert said(b.send(r#"{"id":"offer","type":"offer"}"#)?, "code") == "unknown-command"
+            assert said(b.send(r#"{"id":"again","type":"nvst-unbind"}"#)?, "code") == "nvst-unbind-in-use"
+            assert said(b.ask(start_with("second", "{}", "", b.handoff("")?)?), "code") == "invalid-state"
+            for paused in ["true", "false"] { assert said(b.send("{\"id\":\"p\",\"type\":\"input-paused\",\"paused\":$paused}")?, "type") == "ok" }
+            assert said(b.send(r#"{"id":"idle","type":"anti-afk-pulse"}"#)?, "code") == "input-not-ready"
+            assert said(b.send(r#"{"id":"stop","type":"stop","reason":"test complete"}"#)?, "type") == "ok"
+            assert b.engine.state() == .Idle && b.engine.transports.bundle.is_none() && b.engine.event_loop.is_none()
+            assert b.events_seen().any({ e => said(e, "status") == "stopped" && said(e, "message") == "test complete" })
+        }
+    } }
+}
+
+test "a session takes the controllers, and gives them back when its transport ends" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        assert said(b.ask(start_with("start", "{}", "", b.handoff("")?)?), "type") == "ok"
+        let generation = b.engine.lifecycle.generation()
+        assert b.engine.hid.session_generation() == .Some(generation)
+        assert b.engine.hid.bind_session(generation + 1).is_some()
+        b.engine.hid.unbind_session(generation + 1)
+        assert b.engine.hid.session_generation() is .None
+        b.engine.transports.stop_receivers()
+        assert b.engine.hid.bind_session(9_999).is_none()
+        assert said(b.send(r#"{"id":"stop","type":"stop"}"#)?, "type") == "ok"
+        assert b.engine.state() == .Idle && b.engine.hid.bind_session(10_000).is_none()
+    } }
+}
+
+test "a session that cannot start leaves nothing behind" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        for (settings, handoff, code) in [
+            ("{}", r#"{"clientUdpPort":0,"codec":"H264"}"#, "invalid-nvst-handoff"), ("{}", "", "nvst-handoff-required")
+            (r#"{"transportMode":"nvst"}"#, "", "missing-rtsps-endpoint"), (r#"{"transportMode":"webrtc"}"#, "", "webrtc-signaling-failed")
+        ] {
+            assert said(b.ask(start_with("bad", settings, "", handoff)?), "code") == code
+            assert b.engine.state() == .Idle && b.engine.transports.bundle.is_none() && b.engine.transports.reserved.is_none()
+            assert b.engine.media.is_none() && b.engine.consumer.is_none() && b.engine.hid.bind_session(1).is_none()
+        }
+    } }
+}
+
+test "an engine without a decoder refuses a session it could not show" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let events = std.sync.Channel.unbounded<std.json.Value>()
+        defer events.release()
+        let e = Engine.new(EventSender.new(events.sink()))
+        defer e.release()
+        let command = start_with("start", "{}", "", "{\"clientUdpPort\":49005,\"videoPeerIp\":\"127.0.0.1\",\"videoPeerPort\":5004,$KEYS}")?
+        assert said(e.handle(command).replies[0], "code") == "media-consumer-unavailable" && e.state() == .Idle
+    } }
+}
+
+test "reserved sockets send for the shell and can be given back twice" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let bound = b.send(r#"{"id":"bind","type":"nvst-bind"}"#)?
+        assert said(bound, "type") == "nvst-bound" && said(bound, "iceUsernameFragment").len() == 4 && said(bound, "icePassword").len() == 22
+        let again = b.send(r#"{"id":"bind","type":"nvst-bind"}"#)?
+        assert std.json.encode(again) == std.json.encode(bound)
+        let to = std.sys.Net.local_port(b.peer)?
+        assert said(b.send("{\"id\":\"s\",\"type\":\"nvst-send\",\"host\":\"localhost\",\"port\":$to,\"payloadBase64\":\"UElORw==\"}")?, "type") == "ok"
+        let got = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(b.peer, mut got, 64)?
+        assert std.text.from_utf8_lossy(got.view_of()) == "PING" && engine.json.u64_at(bound, "port") == .Some(from.addr.port().to_u64())
+        for _ in 0..2 {
+            assert said(b.send(r#"{"id":"unbind","type":"nvst-unbind"}"#)?, "type") == "ok"
+            assert b.engine.transports.reserved.is_none()
+        }
+        assert said(b.send("{\"id\":\"s\",\"type\":\"nvst-send\",\"host\":\"127.0.0.1\",\"port\":$to}")?, "code") == "nvst-send-failed"
+    } }
+}
+
+test "a muted start offers the microphone without opening it" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let fingerprint = "sha-256 AA"
+        for _ in 0..31 { fingerprint.push(":AA") }
+        let bundled = b.handoff(",\"microphoneOnBundle\":true,\"pingVersion\":6,\"localIceUsernameFragment\":\"loc1\",\"localIcePassword\":\"local-password-value-01\",\"remoteIceUsernameFragment\":\"remote01\",\"remoteIcePassword\":\"remote-password-value-01\",\"remoteDtlsFingerprint\":\"$fingerprint\"")?
+        // The control connection needs an address other machines could use, so not the loopback one.
+        let .Some(local) = transport.advertised_nvst_ipv4() else { fail NotFound {} }
+        let routed = std.text.replace(bundled, "\"videoPeerIp\":\"127.0.0.1\"", "\"videoPeerIp\":\"${local.text()}\"")
+        let started = b.ask(start_with("start", r#"{"microphoneMode":"disabled"}"#, "", routed)?)
+        assert std.json.encode(started).contains(r#""type":"ok""#)
+        let .Some(capabilities) = started.get_view("capabilities") else { fail NotFound {} }
+        assert std.json.encode(capabilities).contains(r#""supportsInput":true,"supportsMicrophone":true"#)
+        assert b.engine.microphone is .Some(microphone) && !microphone.is_enabled()
+        assert said(b.send(r#"{"id":"mic","type":"microphone-set","enabled":false}"#)?, "type") == "ok"
+        assert said(b.send(r#"{"id":"mic","type":"microphone-set"}"#)?, "code") == "invalid-command"
+        assert b.events_seen().any({ e => said(e, "type") == "microphone-state" && said(e, "state") == "muted" })
+        // The test runtime has no microphone, so turning it on fails and says so.
+        assert said(b.send(r#"{"id":"mic","type":"microphone-toggle"}"#)?, "code") == "microphone-failed"
+        assert b.events_seen().any({ e => said(e, "type") == "microphone-state" && said(e, "state") == "error" })
+        assert said(b.send(r#"{"id":"stop","type":"stop"}"#)?, "type") == "ok" && b.engine.microphone.is_none()
+    } }
+}
+
+test "microphone news stays with the session it belongs to" {
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    defer events.release()
+    let lifecycle = engine.session.SharedLifecycle.new(engine.session.Lifecycle { state: .Connected, generation: 2 })
+    defer lifecycle.release()
+    let old = engine.session.SessionScope.new(EventSender.new(events.sink()), lifecycle.share(), 1)
+    defer old.release()
+    let current = engine.session.SessionScope.new(EventSender.new(events.sink()), lifecycle.share(), 2)
+    defer current.release()
+    assert !publish(old, "ready", true, .None) && events.try_recv() is .Err(_)
+    assert publish(current, "ready", true, .None)
+    let told = events.try_recv().ok() ?? std.json.Value.Null
+    assert std.json.encode(told) == r#"{"enabled":true,"message":null,"state":"ready","type":"microphone-state"}"#
+    lifecycle.with { mut c => c.state = .Idle }
+    assert !publish(current, "error", false, .Some("device lost")) && events.try_recv() is .Err(_)
+}
+
+/// The server's end: it takes the connection, never answers, and cancels the start once the client has spoken.
+priv linear struct Silent { server: base.fixture.Server, cancellation: EngineCancellation }
+
+priv fn Silent.release(move s: Silent) needs { base.net.Online } {
+    let Silent { server, cancellation } = move s
+    base.fixture.Server.release(move server)
+    cancellation.release()
+}
+
+/// How long the client stayed after the cancellation, in milliseconds.
+priv fn Silent.attend(s: Silent) -> u64 needs { base.net.Online } {
+    let stream = match move try engine.webrtc.arrival(s.server) { .Ok(found) => move found, .Err(_) => return 9_999 }
+    let data = std.bytes.Bytes.new()
+    let limit = base.net.Deadline.after(std.time.seconds(5))
+    let _ = try stream.read(mut data, 4096, limit, { => false })
+    s.cancellation.cancel()
+    let at = std.sys.Clock.now()
+    while (try stream.read(mut data, 4096, limit, { => false })) is .Ok(.Data(_)) {}
+    base.net.Stream.close(move stream)
+    (std.sys.Clock.now() - at) / 1_000_000
+}
+
+test "cancelling interrupts a start while the server says nothing" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let cancellation = EngineCancellation.new()
+        defer cancellation.release()
+        b.engine.set_cancellation(cancellation.share())
+        let server = base.fixture.Server.new()?
+        let port = server.port
+        let silent = Silent { server: move server, cancellation: cancellation.share() }
+        let attending = match move std.sys.Thread.spawn(move silent, { move s =>
+            let left = s.attend()
+            s.release()
+            left
+        }) {
+            .Ok(thread) => move thread
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                arg.release()
+                assert false
+            }
+        }
+        let reply = (try start_with("in-flight", r#"{"transportMode":"nvst"}"#, ",\"rtspsEndpoints\":[\"rtsps://127.0.0.1:$port\"]", "")).ok()
+        let answer = match reply { .Some(command) => b.ask(command), .None => std.json.Value.Null }
+        let waited = std.sys.Thread.join(move attending)
+        assert waited < 1_000
+        assert said(answer, "id") == "in-flight" && said(answer, "code") == "nvst-start-aborted"
+        assert b.engine.state() == .Idle && b.engine.transports.reserved.is_none()
+    } }
+}
+
+test "telemetry leaves the ping empty until one is measured" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let handoff = std.json.Value.parse("{\"nvstVideo\":${b.handoff("")?}}")?
+        let .Some(config) = transport.parse_nvst_video_handoff(handoff)? else { fail NotFound {} }
+        let frames = std.sync.Channel.new<transport.EncodedMediaFrame>(1)
+        defer std.sync.Channel.release(move frames)
+        let nvst = std.sync.Channel.unbounded<transport.NvstReceiveEvent>()
+        defer std.sync.Channel.release(move nvst)
+        let feedback = config.new_feedback(transport.PresentationTimingState.new())
+        let setup = transport.NvstReceiverSetup.new(config, feedback.share(), frames.sink(), nvst.sink())
+        let session = match move try transport.spawn_nvst_udp_receiver_with_socket(move setup, .None, .None, hid.HidRuntime.new(), .None) {
+            .Ok(started) => move started
+            .Err(e) => {
+                feedback.release()
+                fail e
+            }
+        }
+        let live = engine.session.LiveSession.new(session.control(), .None, move feedback, .None, .None)
+        let lifecycle = engine.session.SharedLifecycle.new(engine.session.Lifecycle { state: .Connected, generation: 7 })
+        let scope = engine.session.SessionScope.new(b.engine.events.share(), move lifecycle, 7)
+        let now = engine.time.now()
+        let st = engine.session.FeedbackState.new("start", true, engine.time.after(now, std.time.seconds(-1)))
+        provide { engine.session.SessionLink.Live(live) } {
+            st.receive(scope, .VideoFrameAccepted { frame_index: .Some(72), timestamp: 90_000, clock_rate_hz: 90_000, accepted_at: now, bytes: 125_000, keyframe: false })
+        }
+        session.stop()
+        live.release()
+        scope.release()
+        let telemetry = b.events.try_recv().ok() ?? std.json.Value.Null
+        assert said(telemetry, "type") == "telemetry" && telemetry.get_view("pingMs") == .Some(std.json.Value.Null)
+        assert telemetry.get_view("framesPerSecond") is .Some(rate) && (rate.as_f64() ?? 0.0) > 0.0
+    } }
+}
+
+priv linear struct EndedLoop { scope: engine.session.SessionScope, probe: engine.session.Probe, events: engine.session.SessionEvents }
+
+priv fn EndedLoop.run(move l: EndedLoop) -> engine.session.PendingMediaFeedback needs { std.sys.Clock, protocol.log.LogSink } {
+    let EndedLoop { scope, probe, events } = move l
+    provide { engine.session.SessionLink.Fake(move probe) } {
+        let left = scope.run(move events)
+        scope.release()
+        left
+    }
+}
+
+test "drops reported after the loop has ended still reach the shell, once" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Stand.new()?
+        defer b.release()
+        let feedback = std.sync.Channel.unbounded<platform.MediaFeedback>()
+        let to_feedback = feedback.sink()
+        defer std.sync.Sink.release(move to_feedback)
+        assert to_feedback.send(.QueueDropped { media: "video", count: 3 }).is_ok()
+        let nvst = std.sync.Channel.unbounded<transport.NvstReceiveEvent>()
+        let events = engine.session.SessionEvents.new("test-session", move nvst, .Some(move feedback), .None, engine.session.InputTuning {})
+        // Of no session, so it ends after one look at its queues.
+        let scope = engine.session.SessionScope.new(b.engine.events.share(), b.engine.lifecycle.share(), std.u64.MAX)
+        let job = EndedLoop { scope: move scope, probe: engine.session.Probe.new(engine.session.Seen {}), events: move events }
+        match move std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move l => l.run() }) {
+            .Ok(thread) => match move std.mem.replace(mut b.engine.event_loop, .Some(move thread)) { .Some(old) => old.join().settle(b.engine.events), .None => () }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                arg.run().settle(b.engine.events)
+                assert false
+            }
+        }
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while b.engine.event_loop is .Some(thread) && !thread.is_finished() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+        assert to_feedback.send(.QueueDropped { media: "video", count: 9 }).is_ok()
+        let _ = b.engine.stop("test shutdown")
+        let counts: Vec<u64> = []
+        for value in b.events_seen() { if said(value, "event") == "queue-dropped" { counts.push(engine.json.u64_at(value, "count") ?? 0) } }
+        assert counts == [3u64, 9u64]
+        let _ = b.engine.stop("repeated shutdown")
+        assert b.events.try_recv() is .Err(_)
+    } }
+}

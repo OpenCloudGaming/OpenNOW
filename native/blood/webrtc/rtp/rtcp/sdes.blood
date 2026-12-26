@@ -1,0 +1,89 @@
+/// RTCP source descriptions (RFC 3550, section 6.5).
+namespace webrtc.rtp
+
+@derive(Copy, Eq)
+pub enum SdesType { End, Cname, Name, Email, Phone, Loc, Tool, Note, Priv, RtpStreamId, RepairedRtpStreamId, Unknown }
+
+pub fn SdesType.from_wire(v: u8) -> SdesType {
+    match v {
+        0 => .End, 1 => .Cname, 2 => .Name, 3 => .Email, 4 => .Phone, 5 => .Loc, 6 => .Tool, 7 => .Note, 8 => .Priv,
+        12 => .RtpStreamId, 13 => .RepairedRtpStreamId, _ => .Unknown,
+    }
+}
+
+/// An unknown type goes out as 14, the number Rust gives it.
+pub fn SdesType.to_wire(t: SdesType) -> u8 {
+    match t {
+        .End => 0, .Cname => 1, .Name => 2, .Email => 3, .Phone => 4, .Loc => 5, .Tool => 6, .Note => 7, .Priv => 8,
+        .RtpStreamId => 12, .RepairedRtpStreamId => 13, .Unknown => 14,
+    }
+}
+
+/// What one source says about itself. A value is at most 255 bytes.
+@derive(Eq)
+pub struct Sdes { pub ssrc: Ssrc, pub values: Vec<(SdesType, str)> = [] }
+
+@derive(Eq)
+pub struct Descriptions { pub reports: Vec<Sdes> = [] }
+
+pub fn Sdes.word_size(s: Sdes) -> u64 {
+    let bytes: u64 = 5
+    for (_, text) in s.values { bytes += 2 + text.len() }
+    (bytes + 3) / 4
+}
+
+pub fn Sdes.parse(b: [u8]) -> Option<Sdes> {
+    if b.len() < 8 { return .None }
+    let values: Vec<(SdesType, str)> = []
+    let at: u64 = 4
+    while values.len() < MAX_REPORTS {
+        let left = b.len() - at
+        if left == 1 && b[at] == 0 { break }
+        if left < 2 { return .None }
+        if b[at] == 0 {
+            if left < (4 - at % 4) % 4 { return .None }
+            break
+        }
+        let len = b[at + 1].to_u64()
+        if left < 2 + len { return .None }
+        // Text that is not UTF-8 is dropped, and then the size computed from the values is short.
+        if (try std.text.from_utf8_slice(b[at + 2..at + 2 + len])).ok() is .Some(text) { values.push((SdesType.from_wire(b[at]), text.clone())) }
+        at += 2 + len
+    }
+    .Some(Sdes { ssrc: get_ssrc(b, 0), values })
+}
+
+pub fn Sdes.write(s: Sdes, mut b: [u8], at: u64) -> u64 {
+    put_u32(mut b, at, s.ssrc.value)
+    let p = at + 4
+    for (kind, text) in s.values {
+        b[p] = kind.to_wire()
+        b[p + 1] = text.len().to_u8()
+        for i in 0..text.len() { b[p + 2 + i] = text.byte(i) }
+        p += 2 + text.len()
+    }
+    let end = at + s.word_size() * 4
+    while p < end {
+        b[p] = 0
+        p += 1
+    }
+    end
+}
+
+pub fn Descriptions.parse(b: [u8]) -> Option<Descriptions> {
+    let reports: Vec<Sdes> = []
+    let at: u64 = 0
+    while reports.len() < MAX_REPORTS && b.len() - at >= 8 {
+        let .Some(s) = Sdes.parse(b[at..]) else { return .None }
+        let len = s.word_size() * 4
+        reports.push(move s)
+        if len >= b.len() - at { break }
+        at += len
+    }
+    .Some(Descriptions { reports })
+}
+
+pub fn Descriptions.write(d: Descriptions, mut b: [u8], at: u64) {
+    let p = at
+    for s in d.reports { p = s.write(mut b, p) }
+}

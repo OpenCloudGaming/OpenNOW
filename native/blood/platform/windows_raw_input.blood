@@ -1,0 +1,317 @@
+/// Reads the raw mouse on its own thread, so that relative motion does not wait for Qt's events. Qt
+/// keeps the absolute position, buttons and wheel as one ordered stream when the mouse is not captured.
+namespace platform
+
+@repr(C)
+struct WindowClass {
+    style: u32 = 0
+    procedure: u64
+    class_extra: i32 = 0
+    window_extra: i32 = 0
+    instance: u64
+    icon: u64 = 0
+    cursor: u64 = 0
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+}
+
+@repr(C) @derive(Copy)
+struct RawInputDevice {
+    usage_page: u16 = 0x01
+    usage: u16 = 0x02
+    flags: u32
+    window: u64
+}
+
+/// `RAWINPUT` for a mouse, header included.
+@repr(C) @derive(Copy)
+struct RawInput {
+    kind: u32 = 0
+    bytes: u32 = 0
+    device: u64 = 0
+    w: u64 = 0
+    flags: u16 = 0
+    button_flags: u16 = 0
+    button_data: u16 = 0
+    padding: u16 = 0
+    raw_buttons: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    extra: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct WindowMessage {
+    window: u64 = 0
+    message: u32 = 0
+    w: u64 = 0
+    l: i64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    private: u32 = 0
+}
+
+@target(os: "windows")
+shareable extern service RawInputCalls {
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    fn current_thread() -> u64 = "GetCurrentThread";
+    fn set_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+    fn register_class(class: WindowClass) -> u16 = "RegisterClassW";
+    fn create_window(
+        extended: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, width: i32, height: i32, parent: i64, menu: u64
+        instance: u64, param: u64,
+    ) -> u64 = "CreateWindowExW";
+    fn destroy_window(window: u64) -> i32 = "DestroyWindow";
+    fn default_procedure(window: u64, message: u32, w: u64, l: i64) -> i64 = "DefWindowProcW";
+    fn get_message(mut message: WindowMessage, window: u64, first: u32, last: u32) -> i32 = "GetMessageW";
+    fn translate_message(message: WindowMessage) -> i32 = "TranslateMessage";
+    fn dispatch_message(message: WindowMessage) -> i64 = "DispatchMessageW";
+    fn post_message(window: u64, message: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    fn post_quit(code: i32) = "PostQuitMessage";
+    fn set_window_value(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn window_value(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn foreground_window() -> u64 = "GetForegroundWindow";
+    fn register_devices(device: RawInputDevice, count: u32, bytes: u32) -> i32 = "RegisterRawInputDevices";
+    fn raw_input(handle: u64, command: u32, mut out: RawInput, mut bytes: u32, header_bytes: u32) -> u32 = "GetRawInputData";
+    fn mouse_curve(action: u32, param: u32, @ptr mut values: [i32], flags: u32) -> i32 = "SystemParametersInfoW";
+    fn mouse_speed(action: u32, param: u32, mut value: u32, flags: u32) -> i32 = "SystemParametersInfoW";
+    fn load_u64(mut to: u64, from: u64, bytes: u64) -> u64 = "memcpy";
+    /// Copying nothing returns where the text is.
+    fn wide_address(@ptr mut text: [u16], from: u64, bytes: u64) -> u64 = "memcpy";
+}
+
+shareable extern service RawInputSymbols {
+    @c_symbol("opennow_raw_input_procedure") fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+bundle RawInputHost = { platform_windows.Host, RawInputCalls, RawInputSymbols }
+
+priv const WM_CLOSE: u32 = 0x10
+priv const WM_NCCREATE: u32 = 0x81
+priv const WM_NCDESTROY: u32 = 0x82
+priv const WM_INPUT: u32 = 0xff
+/// Our own message: take the mouse registration back.
+priv const WM_REREGISTER: u32 = 0x8001
+priv const GWLP_USERDATA: i32 = -21
+priv const HWND_MESSAGE: i64 = -3
+priv const RID_INPUT: u32 = 0x1000_0003
+priv const RIDEV_REMOVE: u32 = 0x01
+priv const RIDEV_INPUTSINK: u32 = 0x100
+priv const RAW_HEADER_BYTES: u32 = 24
+priv const MOUSE_MOVE_ABSOLUTE: u16 = 0x01
+priv const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1
+priv const SPI_GETMOUSE: u32 = 0x03
+priv const SPI_GETMOUSESPEED: u32 = 0x70
+
+/// The flags for a button going down and up, and the stream's number for it.
+priv const RAW_BUTTONS: [(u16, u16, u8); 5] = [(0x01, 0x02, 1), (0x10, 0x20, 2), (0x04, 0x08, 3), (0x40, 0x80, 4), (0x100, 0x200, 5)]
+priv const RAW_BUTTONS_UP: u16 = 0x02 | 0x20 | 0x08 | 0x80 | 0x200
+const RAW_WHEEL: u16 = 0x400
+const RAW_TILT: u16 = 0x800
+
+/// What the window procedure needs. A handle: `share` it, and release every share.
+linear struct RawInputState {
+    mouse: RawMouse
+    /// The window whose player is at the mouse.
+    foreground: Shared<std.sync.Atomic<u64>>
+    relative: Shared<std.sync.Atomic<bool>>
+}
+
+fn RawInputState.new(foreground: u64, move input: CapturedInputQueue) -> RawInputState {
+    RawInputState { mouse: RawMouse.new(move input), foreground: Shared.new_atomic<u64>(foreground), relative: Shared.new_atomic<bool>(false) }
+}
+
+fn RawInputState.share(s: RawInputState) -> RawInputState {
+    RawInputState { mouse: s.mouse.share(), foreground: s.foreground.share(), relative: s.relative.share() }
+}
+
+fn RawInputState.release(move s: RawInputState) {
+    let RawInputState { mouse, foreground, relative } = move s
+    mouse.release()
+    Shared.release_atomic(move foreground)
+    Shared.release_atomic(move relative)
+}
+
+/// A click can move the foreground before the matching release arrives. The release of a button that
+/// was already sent always goes through, or the button would stay down in the stream.
+fn RawInputState.handle(s: RawInputState, raw: RawInput, foreground: u64) needs { std.sys.Clock } {
+    if !s.mouse.is_enabled() || raw.kind != 0 { return }
+    let ours = foreground == s.foreground.with { f => f.load(.Acquire) }
+    if ours && raw.flags & MOUSE_MOVE_ABSOLUTE == 0 && s.relative.with({ r => r.load(.Acquire) }) { s.mouse.motion(raw.x, raw.y) }
+    let buttons = if ours { raw.button_flags } else { raw.button_flags & RAW_BUTTONS_UP }
+    for (down, up, button) in RAW_BUTTONS {
+        if buttons & down != 0 { s.mouse.button(button, true) }
+        if buttons & up != 0 { s.mouse.button(button, false) }
+    }
+    if ours && raw.button_flags & RAW_WHEEL != 0 { s.mouse.wheel(0, raw.button_data.to_i16()) }
+    if ours && raw.button_flags & RAW_TILT != 0 { s.mouse.wheel(raw.button_data.to_i16(), 0) }
+}
+
+linear struct WindowsRawInputController {
+    state: RawInputState
+    window: u64
+    worker: std.sys.Thread<()>
+}
+
+priv linear struct RawInputStart {
+    state: RawInputState
+    ready: std.sync.Sink<Result<u64, str>>
+}
+
+fn WindowsRawInputController.start(foreground: u64, move input: CapturedInputQueue) -> WindowsRawInputController needs { RawInputHost } fails { RawInputError } {
+    let state = RawInputState.new(foreground, move input)
+    let ready = std.sync.Channel.new<Result<u64, str>>(1)
+    let start = RawInputStart { state: state.share(), ready: ready.sink() }
+    let options = std.sys.Thread.Options { name: .Some("opennow-raw-input") }
+    let spawned = std.sys.Thread.spawn(move start, options) { move start => run_raw_input(move start) }
+    let worker = match move spawned {
+        .Ok(worker) => worker
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let RawInputStart { state: unused, ready: sink } = move arg
+            unused.release()
+            sink.release()
+            ready.release()
+            state.release()
+            fail RawInputError { message: "failed to spawn Raw Input thread: ${error.kind.message()}" }
+        }
+    }
+    let answer = ready.recv() ?? .Err("Raw Input thread exited during initialization")
+    ready.release()
+    match answer {
+        .Ok(window) => WindowsRawInputController { state: move state, window, worker: move worker }
+        .Err(message) => {
+            std.sys.Thread.join(move worker)
+            state.release()
+            fail RawInputError { message }
+        }
+    }
+}
+
+@derive(Eq, Show)
+struct RawInputError { message: str }
+
+fn WindowsRawInputController.set_foreground_owner(c: WindowsRawInputController, window: u64) { c.state.foreground.with { f => f.store(window, .Release) } }
+
+fn WindowsRawInputController.set_capture(c: WindowsRawInputController, enabled: bool, relative: bool) needs { RawInputHost } {
+    let motion_changed = c.state.relative.with({ r => r.swap(relative, .AcqRel) }) != relative
+    let enabled_changed = c.state.mouse.set_enabled(enabled)
+    if enabled && (enabled_changed || motion_changed) {
+        // SDL registers the raw mouse for itself when it changes mode, so take it back afterwards.
+        let _ = RawInputCalls.post_message(c.window, WM_REREGISTER, 0, 0)
+    } else if enabled_changed {
+        c.state.mouse.release_buttons()
+    }
+}
+
+fn WindowsRawInputController.release_buttons(c: WindowsRawInputController) needs { std.sys.Clock } { c.state.mouse.release_buttons() }
+
+fn WindowsRawInputController.stop(move c: WindowsRawInputController) needs { RawInputHost } {
+    let WindowsRawInputController { state, window, worker } = move c
+    let _ = state.mouse.set_enabled(false)
+    state.mouse.release_buttons()
+    if std.os.target() is .Windows { let _ = RawInputCalls.post_message(window, WM_CLOSE, 0, 0) }
+    std.sys.Thread.join(move worker)
+    state.release()
+}
+
+/// Windows keeps the address of the class name, which must stay valid until the class is registered.
+@inline(never)
+priv fn keep_name(name: Vec<u16>) {}
+
+priv fn run_raw_input(move start: RawInputStart) needs { RawInputHost } {
+    let RawInputStart { state, ready } = move start
+    let _ = RawInputCalls.set_priority(RawInputCalls.current_thread(), THREAD_PRIORITY_ABOVE_NORMAL)
+    let boxed = match move std.hot.try_box_new_shared<RawInputState>(move state) {
+        .Ok(raw) => raw
+        .Err(refused) => {
+            refused.release()
+            0u64
+        }
+    }
+    let answer: Result<u64, str> = if boxed == 0 { .Err("failed to create Raw Input message window") } else { open_raw_input_window(boxed) }
+    let opened = answer.is_ok()
+    let _ = ready.send(move answer)
+    ready.release()
+    if opened {
+        let message = WindowMessage {}
+        while RawInputCalls.get_message(mut message, 0, 0, 0) > 0 {
+            let _ = RawInputCalls.translate_message(message)
+            let _ = RawInputCalls.dispatch_message(message)
+        }
+    }
+    match move std.hot.try_box_into_inner<RawInputState>(boxed) { .Some(last) => last.release(), .None => () }
+}
+
+priv fn open_raw_input_window(state: u64) -> Result<u64, str> needs { RawInputHost } {
+    let instance = RawInputCalls.module(0)
+    let name = platform_windows.win.wide("OpenNOWRawInput")
+    let _ = RawInputCalls.register_class(WindowClass { procedure: RawInputSymbols.procedure().raw(), instance, name: RawInputCalls.wide_address(mut name, 0, 0) })
+    keep_name(name)
+    let window = RawInputCalls.create_window(0, name, name, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, instance, state)
+    if window == 0 { return .Err("failed to create Raw Input message window") }
+    if !register_raw_mouse(window, RIDEV_INPUTSINK) {
+        let _ = RawInputCalls.destroy_window(window)
+        return .Err("failed to register the Raw Input mouse")
+    }
+    .Ok(window)
+}
+
+priv fn register_raw_mouse(window: u64, flags: u32) -> bool needs { RawInputCalls } {
+    RawInputCalls.register_devices(RawInputDevice { flags, window }, 1, std.mem.size_of<RawInputDevice>().to_u32()) != 0
+}
+
+@target(os: "windows")
+@c_fn("opennow_raw_input_procedure")
+fn raw_input_procedure(window: u64, message: u32, w: u64, l: i64) -> i64 {
+    provide { RawInputCalls, std.sys.Clock.Live } {
+        match message {
+            WM_NCCREATE => {
+                let state: u64 = 0
+                let _ = RawInputCalls.load_u64(mut state, l.to_u64(), 8)
+                let _ = RawInputCalls.set_window_value(window, GWLP_USERDATA, state)
+                1
+            }
+            WM_REREGISTER => {
+                let _ = register_raw_mouse(window, RIDEV_INPUTSINK)
+                0
+            }
+            WM_INPUT => {
+                read_raw_input(RawInputCalls.window_value(window, GWLP_USERDATA), l.to_u64())
+                0
+            }
+            WM_CLOSE => {
+                let _ = register_raw_mouse(0, RIDEV_REMOVE)
+                let _ = RawInputCalls.destroy_window(window)
+                0
+            }
+            WM_NCDESTROY => {
+                let _ = RawInputCalls.set_window_value(window, GWLP_USERDATA, 0)
+                RawInputCalls.post_quit(0)
+                0
+            }
+            _ => RawInputCalls.default_procedure(window, message, w, l)
+        }
+    }
+}
+
+priv fn read_raw_input(boxed: u64, handle: u64) needs { RawInputCalls, std.sys.Clock } {
+    if boxed == 0 { return }
+    let raw = RawInput {}
+    let bytes = std.mem.size_of<RawInput>().to_u32()
+    let copied = RawInputCalls.raw_input(handle, RID_INPUT, mut raw, mut bytes, RAW_HEADER_BYTES)
+    if copied == std.u32.MAX || copied < RAW_HEADER_BYTES { return }
+    let .Some(state) = std.hot.try_with_box<RawInputState, RawInputState>(boxed, { held => held.share() }) else { return }
+    state.handle(raw, RawInputCalls.foreground_window())
+    state.release()
+}
+
+/// How this machine's mouse moves the pointer, or an unaccelerated one when Windows does not say.
+fn local_mouse_settings() -> MouseSettings needs { RawInputCalls } {
+    let curve: [i32; 3] = [0; 3]
+    let speed: u32 = 0
+    let read = RawInputCalls.mouse_curve(SPI_GETMOUSE, 0, mut curve, 0) != 0 && RawInputCalls.mouse_speed(SPI_GETMOUSESPEED, 0, mut speed, 0) != 0
+    if read { MouseSettings { acceleration: curve[2] != 0, speed } } else { UNACCELERATED_MOUSE }
+}

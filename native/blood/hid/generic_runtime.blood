@@ -1,0 +1,263 @@
+/// The bounded queues between the shell, which reads devices, and the session thread, which talks to
+/// the remote PC. One device filling its queue faults that device and leaves the others alone.
+namespace hid
+
+priv const MAX_REPORTS_PER_SOURCE: u64 = 64
+priv const MAX_REPORT_BYTES_PER_SOURCE: u64 = 16 * 1024
+priv const MAX_OUTPUTS: u64 = 32
+priv const MAX_OUTPUT_BYTES: u64 = 8 * 1024
+
+@derive(Eq)
+pub enum GenericIngress {
+    Report(GenericReport)
+    Release { slot: u8, incarnation: u64 }
+    Fault { slot: u8, incarnation: u64 }
+}
+
+/// `fault` is news for the session; `faulted` keeps refusing that incarnation afterwards.
+priv struct GenericLane {
+    reports: std.VecDeque<GenericReport>
+    bytes: u64 = 0
+    release: Option<u64> = .None
+    fault: Option<u64> = .None
+    faulted: Option<u64> = .None
+}
+
+priv fn clear_reports(mut l: GenericLane) {
+    l.reports.clear()
+    l.bytes = 0
+}
+
+priv struct GenericState {
+    inventory: Vec<GenericDevice>
+    inventory_epoch: u64
+    binding: Option<u64>
+    capture: bool
+    release_epoch: u64
+    lanes: Vec<GenericLane>
+    next_source: u64
+    outputs: std.VecDeque<GenericOutput>
+    output_bytes: u64
+    admissions: [Option<GenericAdmissionStatus>; 8]
+}
+
+priv fn new_lanes() -> Vec<GenericLane> {
+    let lanes: Vec<GenericLane> = []
+    for _ in 0..MAX_GENERIC_SOURCES { lanes.push(GenericLane { reports: std.VecDeque.new() }) }
+    lanes
+}
+
+priv fn clear_queues(mut s: GenericState) {
+    s.lanes = new_lanes()
+    s.next_source = 0
+    clear_outputs(mut s)
+    s.admissions = [.None; 8]
+}
+
+priv fn clear_outputs(mut s: GenericState) {
+    s.outputs.clear()
+    s.output_bytes = 0
+}
+
+/// Whether traffic for this device may be queued now. The device is judged before the session, so a
+/// stale one is reported as stale even with nothing bound.
+priv fn check_source(s: GenericState, slot: u8, incarnation: u64, interface: u8) fails { GenericError } {
+    let found: Option<u64> = .None
+    for at in 0..s.inventory.len() { if s.inventory[at].slot == slot && s.inventory[at].incarnation == incarnation { found = .Some(at) } }
+    let .Some(at) = found else { fail GenericError.StaleSource }
+    if !has_interface(s.inventory[at], interface) { fail GenericError.UnknownInterface }
+    if s.lanes[slot].faulted == .Some(incarnation) { fail GenericError.Faulted }
+    if s.binding.is_none() { fail GenericError.Unbound }
+    if !s.capture { fail GenericError.Inactive }
+}
+
+/// A handle on the shared queues. `share` makes another for another thread; `release` each one.
+pub linear struct GenericRuntime { priv state: Shared<Mutex<GenericState>> }
+
+pub fn GenericRuntime.new() -> GenericRuntime {
+    GenericRuntime {
+        state: Shared.new_mutex(GenericState {
+            inventory: []
+            inventory_epoch: 0
+            binding: .None
+            capture: false
+            release_epoch: 0
+            lanes: new_lanes()
+            next_source: 0
+            outputs: std.VecDeque.new()
+            output_bytes: 0
+            admissions: [.None; 8]
+        })
+    }
+}
+
+pub fn GenericRuntime.share(r: GenericRuntime) -> GenericRuntime { GenericRuntime { state: r.state.share() } }
+
+pub fn GenericRuntime.release(move r: GenericRuntime) {
+    let GenericRuntime { state } = move r
+    Shared.release_mutex(move state)
+}
+
+pub fn GenericRuntime.replace_inventory(r: GenericRuntime, move inventory: Vec<GenericDevice>) fails { GenericError } {
+    validate_inventory(inventory)?
+    r.state.with_mutex { mut state =>
+        if state.inventory == inventory { return }
+        let previous = std.mem.replace(mut state.inventory, inventory.clone())
+        for device in previous {
+            let unchanged = false
+            let same_source = false
+            for entry in state.inventory {
+                if entry == device { unchanged = true }
+                if entry.slot == device.slot && entry.incarnation == device.incarnation { same_source = true }
+            }
+            if unchanged { continue }
+            state.admissions[device.slot] = .None
+            clear_reports(mut state.lanes[device.slot])
+            if state.lanes[device.slot].release.is_none() { state.lanes[device.slot].release = .Some(device.incarnation) }
+            if !same_source { state.lanes[device.slot].faulted = .None }
+        }
+        clear_outputs(mut state)
+        state.inventory_epoch = state.inventory_epoch.wrapping_add(1)
+    }
+}
+
+pub fn GenericRuntime.inventory_snapshot(r: GenericRuntime) -> (Vec<GenericDevice>, u64) {
+    r.state.with_mutex { state => (state.inventory.clone(), state.inventory_epoch) }
+}
+
+pub fn GenericRuntime.publish_admissions(r: GenericRuntime, session: GenericSession) {
+    r.state.with_mutex { mut state =>
+        if state.binding != .Some(session.generation()) { return }
+        for at in 0..state.inventory.len() {
+            let status = GenericAdmissionStatus {
+                slot: state.inventory[at].slot, incarnation: state.inventory[at].incarnation, admission: session.admission(state.inventory[at])
+            }
+            state.admissions[status.slot] = .Some(status)
+        }
+    }
+}
+
+pub fn GenericRuntime.admissions_snapshot(r: GenericRuntime) -> Vec<GenericAdmissionStatus> {
+    r.state.with_mutex { state =>
+        let statuses: Vec<GenericAdmissionStatus> = []
+        for device in state.inventory {
+            statuses.push(state.admissions[device.slot] ?? GenericAdmissionStatus { slot: device.slot, incarnation: device.incarnation, admission: .Pending })
+        }
+        statuses
+    }
+}
+
+pub fn GenericRuntime.submit_report(r: GenericRuntime, move report: GenericReport) fails { GenericError } {
+    validate_report(report)?
+    let length = report.bytes.len()
+    let slot = report.slot
+    let incarnation = report.incarnation
+    let entry: Option<GenericReport> = .Some(report)
+    r.state.with_mutex { mut state =>
+        let interface = if entry is .Some(waiting) { waiting.interface } else { 0 }
+        check_source(state, slot, incarnation, interface)?
+        if state.lanes[slot].reports.len() >= MAX_REPORTS_PER_SOURCE || state.lanes[slot].bytes + length > MAX_REPORT_BYTES_PER_SOURCE {
+            clear_reports(mut state.lanes[slot])
+            state.lanes[slot].fault = .Some(incarnation)
+            state.lanes[slot].faulted = .Some(incarnation)
+            fail GenericError.Overflow
+        }
+        if std.mem.replace(mut entry, .None) is .Some(waiting) {
+            state.lanes[slot].bytes += length
+            state.lanes[slot].reports.push_back(waiting)
+        }
+    }
+}
+
+/// Takes up to `limit` items: faults and releases first, then reports from each device in turn.
+pub fn GenericRuntime.drain(r: GenericRuntime, limit: u64) -> Vec<GenericIngress> {
+    r.state.with_mutex { mut state =>
+        let result: Vec<GenericIngress> = []
+        for slot in 0..MAX_GENERIC_SOURCES {
+            if result.len() == limit { break }
+            if state.lanes[slot].fault is .Some(incarnation) {
+                state.lanes[slot].fault = .None
+                result.push(.Fault { slot: slot.to_u8(), incarnation })
+            }
+            if result.len() == limit { break }
+            if state.lanes[slot].release is .Some(incarnation) {
+                state.lanes[slot].release = .None
+                result.push(.Release { slot: slot.to_u8(), incarnation })
+            }
+        }
+        // Whole rounds only: an emptied queue must leave the turn where this drain found it.
+        let progressed = true
+        while result.len() < limit && progressed {
+            progressed = false
+            for _ in 0..MAX_GENERIC_SOURCES {
+                if result.len() == limit { break }
+                let slot = state.next_source
+                state.next_source = (slot + 1) % MAX_GENERIC_SOURCES
+                match move state.lanes[slot].reports.pop_front() {
+                    .Some(report) => {
+                        state.lanes[slot].bytes -= report.bytes.len()
+                        result.push(.Report(report))
+                        progressed = true
+                    }
+                    .None => {}
+                }
+            }
+        }
+        result
+    }
+}
+
+pub fn GenericRuntime.set_capture(r: GenericRuntime, active: bool) {
+    r.state.with_mutex { mut state =>
+        if state.capture == active { return }
+        state.capture = active
+        if active { return }
+        state.release_epoch = state.release_epoch.wrapping_add(1)
+        for slot in 0..MAX_GENERIC_SOURCES { clear_reports(mut state.lanes[slot]) }
+        clear_outputs(mut state)
+    }
+}
+
+/// Whether input is captured, and how many times it has been let go.
+pub fn GenericRuntime.capture_state(r: GenericRuntime) -> (bool, u64) { r.state.with_mutex { state => (state.capture, state.release_epoch) } }
+
+pub fn GenericRuntime.bind_session(r: GenericRuntime, generation: u64) {
+    r.state.with_mutex { mut state =>
+        clear_queues(mut state)
+        state.binding = .Some(generation)
+    }
+}
+
+pub fn GenericRuntime.unbind_session(r: GenericRuntime, generation: u64) {
+    r.state.with_mutex { mut state =>
+        if state.binding != .Some(generation) { return }
+        state.binding = .None
+        clear_queues(mut state)
+    }
+}
+
+pub fn GenericRuntime.push_output(r: GenericRuntime, move output: GenericOutput) fails { GenericError } {
+    validate_operation(output.operation, output.bytes, true)?
+    let length = output.bytes.len()
+    let entry: Option<GenericOutput> = .Some(output)
+    r.state.with_mutex { mut state =>
+        if entry is .Some(waiting) { check_source(state, waiting.slot, waiting.incarnation, waiting.interface)? }
+        if state.outputs.len() >= MAX_OUTPUTS || state.output_bytes + length > MAX_OUTPUT_BYTES { fail GenericError.Overflow }
+        if std.mem.replace(mut entry, .None) is .Some(waiting) {
+            state.output_bytes += length
+            state.outputs.push_back(waiting)
+        }
+    }
+}
+
+pub fn GenericRuntime.take_output(r: GenericRuntime) -> Option<GenericOutput> {
+    r.state.with_mutex { mut state =>
+        match move state.outputs.pop_front() {
+            .Some(output) => {
+                state.output_bytes -= output.bytes.len()
+                .Some(output)
+            }
+            .None => .None
+        }
+    }
+}

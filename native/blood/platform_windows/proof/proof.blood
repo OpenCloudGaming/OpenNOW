@@ -1,0 +1,241 @@
+namespace windows_proof
+
+@derive(Copy)
+pub struct ID3D11Device {}
+@derive(Copy)
+pub struct ID3D11DeviceContext {}
+@derive(Copy)
+pub struct ID3D11Texture2D {}
+@derive(Copy)
+pub struct ID3D10Multithread {}
+
+const IID_MULTITHREAD: Guid = Guid {
+    data1: 0x9B7E4E00, data2: 0x342C, data3: 0x4106, data4: [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TextureDesc {
+    width: u32, height: u32, mip_levels: u32, array_size: u32, format: u32,
+    sample_count: u32, sample_quality: u32, usage: u32, bind_flags: u32, cpu_access: u32, misc: u32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SubresourceData { memory: u64, row_pitch: u32, depth_pitch: u32 }
+
+@repr(C)
+@derive(Copy)
+pub struct MappedSubresource { data: u64, row_pitch: u32, depth_pitch: u32 }
+
+@repr(C)
+pub struct WindowClass {
+    style: u32, procedure: u64, class_extra: i32, window_extra: i32, instance: u64, icon: u64,
+    cursor: u64, background: u64, menu: u64, name: u64,
+}
+
+pub shareable extern service Memory {
+    fn byte_address(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memmove";
+    fn wide_address(@ptr mut dst: [u16], src: u64, n: u64) -> u64 = "memmove";
+}
+
+@target(os: "windows")
+pub shareable extern service Win32 {
+    fn create_device(
+        adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, level_count: u32,
+        sdk: u32, mut device: u64, mut level: u32, mut context: u64,
+    ) -> i32 = "D3D11CreateDevice";
+    fn load_library(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn symbol(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    fn register_class(class: WindowClass) -> u16 = "RegisterClassW";
+    fn create_window(
+        extended: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, width: i32,
+        height: i32, parent: u64, menu: u64, instance: u64, param: u64,
+    ) -> u64 = "CreateWindowExW";
+    fn send(window: u64, message: u32, w: u64, l: i64) -> i64 = "SendMessageW";
+    fn destroy(window: u64) -> i32 = "DestroyWindow";
+}
+
+@target(os: "windows")
+pub shareable extern service DefaultProcedure {
+    fn default_procedure(window: u64, message: u32, w: u64, l: i64) -> i64 = "DefWindowProcW";
+}
+
+pub shareable extern service Methods {
+    @indirect fn create_texture(fp: u64, this: u64, desc: TextureDesc, data: Option<SubresourceData>, mut out: u64) -> i32;
+    @indirect fn copy(fp: u64, this: u64, dst: u64, src: u64);
+    @indirect fn map(fp: u64, this: u64, resource: u64, sub: u32, kind: u32, flags: u32, mut out: MappedSubresource) -> i32;
+    @indirect fn unmap(fp: u64, this: u64, resource: u64, sub: u32);
+    @indirect fn describe(fp: u64, this: u64, mut out: TextureDesc);
+    @indirect fn set_bool(fp: u64, this: u64, value: i32) -> i32;
+    @indirect fn get_bool(fp: u64, this: u64) -> i32;
+    @indirect fn startup(fp: u64, version: u32, flags: u32) -> i32;
+    @indirect fn shutdown(fp: u64) -> i32;
+    @indirect fn create(fp: u64, mut out: u64) -> i32;
+    @indirect fn set_u64(fp: u64, this: u64, key: Guid, value: u64) -> i32;
+    @indirect fn get_u64(fp: u64, this: u64, key: Guid, mut value: u64) -> i32;
+    @indirect fn notify(fp: u64, context: u64);
+}
+
+pub shareable extern service Callbacks {
+    @c_symbol("opennow_windows_proof_window_procedure")
+    fn window_procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+const WM_NCHITTEST: u32 = 0x84
+const HTTRANSPARENT: i64 = -1
+
+@target(os: "windows")
+@c_fn("opennow_windows_proof_window_procedure")
+pub fn window_procedure(window: u64, message: u32, w: u64, l: i64) -> i64 {
+    if message == WM_NCHITTEST { return HTTRANSPARENT }
+    provide { DefaultProcedure } { DefaultProcedure.default_procedure(window, message, w, l) }
+}
+
+/// Blood frees a buffer after its last use and does not see raw addresses taken from it. Borrow it
+/// here once Windows is done with the address.
+@inline(never)
+fn keep_alive<T>(v: Vec<T>) {}
+
+fn wide(text: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    for c in text.chars() { units.push(c.to_u16()) }
+    units.push(0)
+    units
+}
+
+/// Uploads a texture to a software D3D11 device, copies it on the GPU timeline and reads it back.
+/// Returns 0, or the number of the step that failed.
+@target(os: "windows")
+@export("opennow_windows_proof_d3d11")
+pub fn proof_d3d11() -> u32 {
+    provide { std.Unsafe } { provide { ComCalls, Win32, Methods, Memory } { d3d11_steps() } }
+}
+
+fn d3d11_steps() -> u32 needs { std.Unsafe, ComCalls, Win32, Methods, Memory } {
+    let raw_device: u64 = 0
+    let raw_context: u64 = 0
+    let level: u32 = 0
+    if Win32.create_device(0, 5, 0, 0x20, 0, 0, 7, mut raw_device, mut level, mut raw_context) < 0 { return 1 }
+    let .Some(device) = Com.adopt<ID3D11Device>(raw_device) else { return 2 }
+    defer { let _ = Com.release(move device) }
+    let .Some(context) = Com.adopt<ID3D11DeviceContext>(raw_context) else { return 3 }
+    defer { let _ = Com.release(move context) }
+
+    match Com.query<ID3D11DeviceContext, ID3D10Multithread>(context, IID_MULTITHREAD) {
+        .Ok(lock) => {
+            let _ = Methods.set_bool(com_method(lock.raw(), 5), lock.raw(), 1)
+            let protected = Methods.get_bool(com_method(lock.raw(), 6), lock.raw())
+            let _ = Com.release(move lock)
+            if protected == 0 { return 4 }
+        }
+        .Err(_) => return 5
+    }
+
+    let pixels: Vec<u8> = []
+    for i in 0..64 { pixels.push((i * 3).to_u8()) }
+    let source = SubresourceData { memory: Memory.byte_address(mut pixels, 0, 0), row_pitch: 16, depth_pitch: 0 }
+    let desc = TextureDesc {
+        width: 4, height: 4, mip_levels: 1, array_size: 1, format: 28, sample_count: 1,
+        sample_quality: 0, usage: 0, bind_flags: 8, cpu_access: 0, misc: 0,
+    }
+    let raw_texture: u64 = 0
+    if Methods.create_texture(com_method(device.raw(), 5), device.raw(), desc, .Some(source), mut raw_texture) < 0 { return 6 }
+    keep_alive(pixels)
+    let .Some(texture) = Com.adopt<ID3D11Texture2D>(raw_texture) else { return 7 }
+    defer { let _ = Com.release(move texture) }
+    let read_desc = TextureDesc { usage: 3, bind_flags: 0, cpu_access: 0x20000, ..desc }
+    let raw_staging: u64 = 0
+    if Methods.create_texture(com_method(device.raw(), 5), device.raw(), read_desc, .None, mut raw_staging) < 0 { return 8 }
+    let .Some(staging) = Com.adopt<ID3D11Texture2D>(raw_staging) else { return 9 }
+    defer { let _ = Com.release(move staging) }
+
+    let seen = TextureDesc { width: 0, ..read_desc }
+    Methods.describe(com_method(staging.raw(), 10), staging.raw(), mut seen)
+    if seen.width != 4 || seen.cpu_access != 0x20000 { return 10 }
+
+    Methods.copy(com_method(context.raw(), 47), context.raw(), staging.raw(), texture.raw())
+    let mapped = MappedSubresource { data: 0, row_pitch: 0, depth_pitch: 0 }
+    if Methods.map(com_method(context.raw(), 14), context.raw(), staging.raw(), 0, 1, 0, mut mapped) < 0 { return 11 }
+    let correct = true
+    for y in 0u64..4 {
+        for x in 0u64..16 {
+            let byte = std.ffi.Ptr.from_raw<u8>(mapped.data + y * mapped.row_pitch.to_u64() + x).read()
+            if byte != ((y * 16 + x) * 3).to_u8() { correct = false }
+        }
+    }
+    Methods.unmap(com_method(context.raw(), 15), context.raw(), staging.raw(), 0)
+    if correct { 0 } else { 12 }
+}
+
+/// Loads Media Foundation at run time and round-trips an attribute through a media type.
+@target(os: "windows")
+@export("opennow_windows_proof_media_foundation")
+pub fn proof_media_foundation() -> u32 {
+    provide { std.Unsafe } { provide { ComCalls, Win32, Methods } { media_foundation_steps() } }
+}
+
+fn media_foundation_steps() -> u32 needs { std.Unsafe, ComCalls, Win32, Methods } {
+    let module = Win32.load_library(wide("mfplat.dll"), 0, 0x800)
+    if module == 0 { return 1 }
+    let startup = Win32.symbol(module, c"MFStartup")
+    let shutdown = Win32.symbol(module, c"MFShutdown")
+    let create = Win32.symbol(module, c"MFCreateMediaType")
+    if startup == 0 || shutdown == 0 || create == 0 { return 2 }
+    if Methods.startup(startup, 0x20070, 1) < 0 { return 3 }
+    defer { let _ = Methods.shutdown(shutdown) }
+    let raw: u64 = 0
+    if Methods.create(create, mut raw) < 0 { return 4 }
+    let .Some(media) = Com.adopt<Guid>(raw) else { return 5 }
+    defer { let _ = Com.release(move media) }
+    let key = Guid { data1: 0x1652C33D, data2: 0xD6B2, data3: 0x4012, data4: [0xB8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xA3, 0x7D] }
+    if Methods.set_u64(com_method(media.raw(), 22), media.raw(), key, 0x0780_0000_0438) < 0 { return 6 }
+    let value: u64 = 0
+    if Methods.get_u64(com_method(media.raw(), 8), media.raw(), key, mut value) < 0 { return 7 }
+    if value == 0x0780_0000_0438 { 0 } else { 8 }
+}
+
+/// Registers a window whose procedure is Blood code and checks that Windows calls it.
+@target(os: "windows")
+@export("opennow_windows_proof_window")
+pub fn proof_window() -> u32 {
+    provide { std.Unsafe } { provide { Win32, Callbacks, Memory } { window_steps() } }
+}
+
+fn window_steps() -> u32 needs { std.Unsafe, Win32, Callbacks, Memory } {
+    let name = wide("OpenNOWBloodProof")
+    let instance = Win32.module(0)
+    let class = WindowClass {
+        style: 3, procedure: Callbacks.window_procedure().raw(), class_extra: 0, window_extra: 0,
+        instance, icon: 0, cursor: 0, background: 0, menu: 0, name: Memory.wide_address(mut name, 0, 0),
+    }
+    let registered = Win32.register_class(class)
+    keep_alive(name)
+    if registered == 0 { return 1 }
+    let window = Win32.create_window(0, name, 0, 0x00CF0000, 0, 0, 64, 64, 0, 0, instance, 0)
+    if window == 0 { return 2 }
+    let answer = Win32.send(window, WM_NCHITTEST, 0, 0)
+    if Win32.destroy(window) == 0 { return 3 }
+    if answer == HTTRANSPARENT { 0 } else { 4 }
+}
+
+fn notify_steps(address: u64, context: u64, times: u32) -> u32 needs { Methods } {
+    for _ in 0..times { Methods.notify(address, context) }
+    times
+}
+
+/// Calls `notify(context)` `times` times from a thread that Blood starts and joins.
+@export("opennow_windows_proof_notify")
+pub fn proof_notify(notify: std.ffi.CFn<fn(u64)>, context: u64, times: u32) -> u32 {
+    provide { std.Unsafe } { provide { std.sys.Threads.Live, Methods } {
+        let job = (notify.raw(), context, times)
+        match std.sys.Thread.spawn(job, { move j =>
+            let (address, target, count) = j
+            notify_steps(address, target, count)
+        }) {
+            .Ok(thread) => if std.sys.Thread.join(move thread) == times { 0 } else { 2 }
+            .Err(_) => 1
+        }
+    } }
+}

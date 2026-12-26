@@ -1,0 +1,516 @@
+namespace core_app.json
+
+@derive(Copy, Eq)
+pub enum ErrorCode {
+    EofWhileParsingList
+    EofWhileParsingObject
+    EofWhileParsingString
+    EofWhileParsingValue
+    ExpectedColon
+    ExpectedListCommaOrEnd
+    ExpectedObjectCommaOrEnd
+    ExpectedSomeIdent
+    ExpectedSomeValue
+    InvalidEscape
+    InvalidNumber
+    NumberOutOfRange
+    InvalidUnicodeCodePoint
+    ControlCharacterWhileParsingString
+    KeyMustBeAString
+    LoneLeadingSurrogateInHexEscape
+    TrailingComma
+    TrailingCharacters
+    UnexpectedEndOfHexEscape
+    RecursionLimitExceeded
+}
+
+/// Why text is not JSON, and where: the same code, line and column serde_json reports.
+@derive(Copy, Eq)
+pub struct Error {
+    pub code: ErrorCode
+    pub line: u64
+    pub column: u64
+}
+
+/// serde_json counts this down from 128 and refuses the level that reaches zero.
+const MAX_DEPTH: u64 = 127
+
+pub fn ErrorCode.text(c: ErrorCode) -> str {
+    match c {
+        .EofWhileParsingList => "EOF while parsing a list"
+        .EofWhileParsingObject => "EOF while parsing an object"
+        .EofWhileParsingString => "EOF while parsing a string"
+        .EofWhileParsingValue => "EOF while parsing a value"
+        .ExpectedColon => "expected `:`"
+        .ExpectedListCommaOrEnd => "expected `,` or `]`"
+        .ExpectedObjectCommaOrEnd => "expected `,` or `}`"
+        .ExpectedSomeIdent => "expected ident"
+        .ExpectedSomeValue => "expected value"
+        .InvalidEscape => "invalid escape"
+        .InvalidNumber => "invalid number"
+        .NumberOutOfRange => "number out of range"
+        .InvalidUnicodeCodePoint => "invalid unicode code point"
+        .ControlCharacterWhileParsingString => r"control character (\u0000-\u001F) found while parsing a string"
+        .KeyMustBeAString => "key must be a string"
+        .LoneLeadingSurrogateInHexEscape => "lone leading surrogate in hex escape"
+        .TrailingComma => "trailing comma"
+        .TrailingCharacters => "trailing characters"
+        .UnexpectedEndOfHexEscape => "unexpected end of hex escape"
+        .RecursionLimitExceeded => "recursion limit exceeded"
+    }
+}
+
+/// serde_json's `Display`: `expected value at line 1 column 1`.
+pub fn Error.message(e: Error) -> str {
+    "${e.code.text()} at line ${e.line} column ${e.column}"
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut out: str) { out.push(x.message()) }
+}
+
+pub fn parse(bytes: [u8]) -> Value fails { Error } {
+    let at: u64 = 0
+    let value = parse_value(bytes, mut at, 0)?
+    at = skip_ws(bytes, at)
+    if at < bytes.len() { fail peek_error(bytes, at, .TrailingCharacters) }
+    value
+}
+
+pub fn parse_str(text: str) -> Value fails { Error } { parse(text)? }
+
+/// JSON this program wrote itself, such as a table of defaults. Traps when it does not parse.
+pub fn literal(text: str) -> Value {
+    match try parse(text) {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            assert e.message() == ""
+            .Null
+        }
+    }
+}
+
+priv fn error_at(bytes: [u8], index: u64, code: ErrorCode) -> Error {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..index {
+        if bytes[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    Error { code, line, column: index - start }
+}
+
+priv fn peek_error(bytes: [u8], at: u64, code: ErrorCode) -> Error {
+    error_at(bytes, std.num.min(bytes.len(), at + 1), code)
+}
+
+@inline
+priv fn skip_ws(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() {
+        let c = bytes[at]
+        if !(c == ' ' || c == '\n' || c == '\t' || c == '\r') { break }
+        at += 1
+    }
+    at
+}
+
+@inline
+priv fn peek_or_null(bytes: [u8], at: u64) -> u8 {
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn parse_value(bytes: [u8], mut at: u64, depth: u64) -> Value fails { Error } {
+    at = skip_ws(bytes, at)
+    if at >= bytes.len() { fail peek_error(bytes, at, .EofWhileParsingValue) }
+    let c = bytes[at]
+    if c == '"' {
+        at += 1
+        return .String(parse_string(bytes, mut at)?)
+    }
+    if c == '{' {
+        if depth >= MAX_DEPTH { fail peek_error(bytes, at, .RecursionLimitExceeded) }
+        at += 1
+        return parse_object(bytes, mut at, depth + 1)?
+    }
+    if c == '[' {
+        if depth >= MAX_DEPTH { fail peek_error(bytes, at, .RecursionLimitExceeded) }
+        at += 1
+        return parse_array(bytes, mut at, depth + 1)?
+    }
+    if is_digit(c) { return .Number(parse_number(bytes, mut at, true)?) }
+    if c == '-' {
+        at += 1
+        return .Number(parse_number(bytes, mut at, false)?)
+    }
+    if c == 'n' {
+        parse_ident(bytes, mut at, "null")?
+        return .Null
+    }
+    if c == 't' {
+        parse_ident(bytes, mut at, "true")?
+        return .Bool(true)
+    }
+    if c == 'f' {
+        parse_ident(bytes, mut at, "false")?
+        return .Bool(false)
+    }
+    fail peek_error(bytes, at, .ExpectedSomeValue)
+}
+
+priv fn parse_ident(bytes: [u8], mut at: u64, word: [u8]) -> () fails { Error } {
+    at += 1
+    for i in 1..word.len() {
+        if at >= bytes.len() { fail error_at(bytes, at, .EofWhileParsingValue) }
+        at += 1
+        if bytes[at - 1] != word[i] { fail error_at(bytes, at, .ExpectedSomeIdent) }
+    }
+}
+
+priv fn parse_array(bytes: [u8], mut at: u64, depth: u64) -> Value fails { Error } {
+    let items: Vec<Value> = []
+    loop {
+        at = skip_ws(bytes, at)
+        if at >= bytes.len() { fail peek_error(bytes, at, .EofWhileParsingList) }
+        let c = bytes[at]
+        if c == ']' {
+            at += 1
+            break
+        }
+        if !items.is_empty() {
+            if c != ',' { fail peek_error(bytes, at, .ExpectedListCommaOrEnd) }
+            at = skip_ws(bytes, at + 1)
+            if at >= bytes.len() { fail peek_error(bytes, at, .EofWhileParsingValue) }
+            if bytes[at] == ']' { fail peek_error(bytes, at, .TrailingComma) }
+        }
+        items.push(parse_value(bytes, mut at, depth)?)
+        continue
+    }
+    .Array(move items)
+}
+
+priv fn parse_object(bytes: [u8], mut at: u64, depth: u64) -> Value fails { Error } {
+    let keys: Vec<str> = []
+    let values: Vec<Value> = []
+    loop {
+        at = skip_ws(bytes, at)
+        if at >= bytes.len() { fail peek_error(bytes, at, .EofWhileParsingObject) }
+        let c = bytes[at]
+        if c == '}' {
+            at += 1
+            break
+        }
+        if keys.is_empty() {
+            if c != '"' { fail peek_error(bytes, at, .KeyMustBeAString) }
+        } else {
+            if c != ',' { fail peek_error(bytes, at, .ExpectedObjectCommaOrEnd) }
+            at = skip_ws(bytes, at + 1)
+            if at >= bytes.len() { fail peek_error(bytes, at, .EofWhileParsingValue) }
+            if bytes[at] == '}' { fail peek_error(bytes, at, .TrailingComma) }
+            if bytes[at] != '"' { fail peek_error(bytes, at, .KeyMustBeAString) }
+        }
+        at += 1
+        keys.push(parse_string(bytes, mut at)?)
+        at = skip_ws(bytes, at)
+        if at >= bytes.len() { fail peek_error(bytes, at, .EofWhileParsingObject) }
+        if bytes[at] != ':' { fail peek_error(bytes, at, .ExpectedColon) }
+        at += 1
+        values.push(parse_value(bytes, mut at, depth)?)
+        continue
+    }
+    .Object(Object.from_pairs(move keys, move values))
+}
+
+/// The string whose opening quote is just before `at`.
+priv fn parse_string(bytes: [u8], mut at: u64) -> str fails { Error } {
+    let start = at
+    at = plain_end(bytes, at)
+    if at >= bytes.len() { fail error_at(bytes, at, .EofWhileParsingString) }
+    if bytes[at] == '"' {
+        at += 1
+        return utf8(bytes, bytes[start..at - 1], at)?
+    }
+    let out = std.bytes.Bytes.with_capacity(at - start + 32)
+    out.push_bytes(bytes[start..at])
+    loop {
+        if at >= bytes.len() { fail error_at(bytes, at, .EofWhileParsingString) }
+        let c = bytes[at]
+        at += 1
+        if c == '"' { break }
+        if c != '\\' { fail error_at(bytes, at, .ControlCharacterWhileParsingString) }
+        parse_escape(bytes, mut at, mut out)?
+        let from = at
+        at = plain_end(bytes, at)
+        out.push_bytes(bytes[from..at])
+        continue
+    }
+    utf8(bytes, out.view_of(), at)?
+}
+
+/// The first quote, backslash or control character at or after `from`.
+@inline
+priv fn plain_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '"' || c == '\\' || c < 32 { break }
+        at += 1
+    }
+    at
+}
+
+/// `text` as a string. The error points at its first bad byte, counted back from the closing quote,
+/// so it is approximate after an escape, as in serde_json.
+priv fn utf8(bytes: [u8], text: [u8], at: u64) -> str fails { Error } {
+    try { std.text.from_utf8_slice(text)? } catch {
+        std.Malformed { .. } => {
+            let e = error_at(bytes, at, .InvalidUnicodeCodePoint)
+            let back = text.len() - valid_up_to(text)
+            e.column = if back < e.column { e.column - back } else { 0 }
+            fail e
+        }
+    }
+}
+
+/// How many leading bytes of `text` are whole, valid characters.
+priv fn valid_up_to(text: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text[at]
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        if at + size > text.len() || (try std.text.from_utf8_slice(text[at..at + size])).is_err() { return at }
+        at += size
+    }
+    at
+}
+
+priv fn parse_escape(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes) -> () fails { Error } {
+    if at >= bytes.len() { fail error_at(bytes, at, .EofWhileParsingString) }
+    let c = bytes[at]
+    at += 1
+    if c == '"' || c == '\\' || c == '/' {
+        out.push_byte(c)
+    } else if c == 'b' {
+        out.push_byte(8)
+    } else if c == 'f' {
+        out.push_byte(12)
+    } else if c == 'n' {
+        out.push_byte('\n')
+    } else if c == 'r' {
+        out.push_byte('\r')
+    } else if c == 't' {
+        out.push_byte('\t')
+    } else if c == 'u' {
+        parse_unicode_escape(bytes, mut at, mut out)?
+    } else {
+        fail error_at(bytes, at, .InvalidEscape)
+    }
+}
+
+priv fn parse_unicode_escape(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes) -> () fails { Error } {
+    let n = hex4(bytes, mut at)?
+    if n >= 0xDC00 && n <= 0xDFFF { fail error_at(bytes, at, .LoneLeadingSurrogateInHexEscape) }
+    if n < 0xD800 || n > 0xDBFF {
+        push_scalar(mut out, n)
+        return
+    }
+    let wanted: [u8; 2] = b"\\u"
+    for i in 0..2u64 {
+        if at >= bytes.len() { fail error_at(bytes, at, .EofWhileParsingString) }
+        at += 1
+        if bytes[at - 1] != wanted[i] { fail error_at(bytes, at, .UnexpectedEndOfHexEscape) }
+    }
+    let low = hex4(bytes, mut at)?
+    if low < 0xDC00 || low > 0xDFFF { fail error_at(bytes, at, .LoneLeadingSurrogateInHexEscape) }
+    push_scalar(mut out, (((n - 0xD800) << 10) | (low - 0xDC00)) + 0x10000)
+}
+
+priv fn hex4(bytes: [u8], mut at: u64) -> u32 fails { Error } {
+    if at + 4 > bytes.len() {
+        at = bytes.len()
+        fail error_at(bytes, at, .EofWhileParsingString)
+    }
+    let value: u32 = 0
+    let valid = true
+    for i in 0..4u64 {
+        let c = bytes[at + i]
+        let digit: u8 = if is_digit(c) { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { 255 }
+        if digit == 255 { valid = false } else { value = (value << 4) | digit.to_u32() }
+    }
+    at += 4
+    if !valid { fail error_at(bytes, at, .InvalidEscape) }
+    value
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, n: u32) {
+    if n < 0x80 {
+        out.push_byte(n.to_u8())
+    } else if n < 0x800 {
+        out.push_byte((0xC0 | (n >> 6)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    } else if n < 0x10000 {
+        out.push_byte((0xE0 | (n >> 12)).to_u8())
+        out.push_byte((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (n >> 18)).to_u8())
+        out.push_byte((0x80 | ((n >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((n >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (n & 0x3F)).to_u8())
+    }
+}
+
+/// Whether `significand * 10 + digit` leaves `u64`.
+@inline
+priv fn overflows(significand: u64, digit: u64) -> bool {
+    significand > 1844674407370955161 || (significand == 1844674407370955161 && digit > 5)
+}
+
+/// The number whose sign, if any, is just before `at`.
+priv fn parse_number(bytes: [u8], mut at: u64, positive: bool) -> Number fails { Error } {
+    if at >= bytes.len() { fail error_at(bytes, at, .EofWhileParsingValue) }
+    let first = bytes[at]
+    at += 1
+    if !is_digit(first) { fail error_at(bytes, at, .InvalidNumber) }
+    let significand: u64 = (first - '0').to_u64()
+    if first == '0' {
+        if is_digit(peek_or_null(bytes, at)) { fail peek_error(bytes, at, .InvalidNumber) }
+    } else {
+        while is_digit(peek_or_null(bytes, at)) {
+            let digit = (bytes[at] - '0').to_u64()
+            if overflows(significand, digit) {
+                return .Float(parse_long_integer(bytes, mut at, positive, significand)?)
+            }
+            at += 1
+            significand = significand * 10 + digit
+        }
+    }
+    let c = peek_or_null(bytes, at)
+    if c == '.' { return .Float(parse_decimal(bytes, mut at, positive, significand, 0)?) }
+    if c == 'e' || c == 'E' { return .Float(parse_exponent(bytes, mut at, positive, significand, 0)?) }
+    if positive { return .PosInt(significand) }
+    if significand == 0 || significand > 9223372036854775808 { return .Float(-(significand.to_f64())) }
+    .NegInt((0u64).wrapping_sub(significand).to_i64())
+}
+
+priv fn parse_long_integer(bytes: [u8], mut at: u64, positive: bool, significand: u64) -> f64 fails { Error } {
+    let exponent: i64 = 0
+    while is_digit(peek_or_null(bytes, at)) {
+        at += 1
+        exponent += 1
+    }
+    let c = peek_or_null(bytes, at)
+    if c == '.' { return parse_decimal(bytes, mut at, positive, significand, exponent)? }
+    if c == 'e' || c == 'E' { return parse_exponent(bytes, mut at, positive, significand, exponent)? }
+    from_parts(bytes, at, positive, significand, exponent)?
+}
+
+priv fn parse_decimal(bytes: [u8], mut at: u64, positive: bool, whole: u64, exponent_before: i64) -> f64 fails { Error } {
+    at += 1
+    let significand = whole
+    let exponent_after: i64 = 0
+    while is_digit(peek_or_null(bytes, at)) {
+        let digit = (bytes[at] - '0').to_u64()
+        if overflows(significand, digit) {
+            while is_digit(peek_or_null(bytes, at)) { at += 1 }
+            return finish_decimal(bytes, mut at, positive, significand, exponent_before + exponent_after)?
+        }
+        at += 1
+        significand = significand * 10 + digit
+        exponent_after -= 1
+    }
+    if exponent_after == 0 {
+        if at < bytes.len() { fail peek_error(bytes, at, .InvalidNumber) }
+        fail peek_error(bytes, at, .EofWhileParsingValue)
+    }
+    finish_decimal(bytes, mut at, positive, significand, exponent_before + exponent_after)?
+}
+
+priv fn finish_decimal(bytes: [u8], mut at: u64, positive: bool, significand: u64, exponent: i64) -> f64 fails { Error } {
+    let c = peek_or_null(bytes, at)
+    if c == 'e' || c == 'E' { return parse_exponent(bytes, mut at, positive, significand, exponent)? }
+    from_parts(bytes, at, positive, significand, exponent)?
+}
+
+priv fn parse_exponent(bytes: [u8], mut at: u64, positive: bool, significand: u64, starting: i64) -> f64 fails { Error } {
+    at += 1
+    let sign = peek_or_null(bytes, at)
+    let positive_exponent = sign != '-'
+    if sign == '+' || sign == '-' { at += 1 }
+    if at >= bytes.len() { fail error_at(bytes, at, .EofWhileParsingValue) }
+    at += 1
+    if !is_digit(bytes[at - 1]) { fail error_at(bytes, at, .InvalidNumber) }
+    let exponent: i64 = (bytes[at - 1] - '0').to_i64()
+    while is_digit(peek_or_null(bytes, at)) {
+        exponent = exponent * 10 + (bytes[at] - '0').to_i64()
+        at += 1
+        if exponent > 2147483647 {
+            if significand != 0 && positive_exponent { fail error_at(bytes, at, .NumberOutOfRange) }
+            while is_digit(peek_or_null(bytes, at)) { at += 1 }
+            return if positive { 0.0 } else { -0.0 }
+        }
+    }
+    from_parts(bytes, at, positive, significand, if positive_exponent { starting + exponent } else { starting - exponent })?
+}
+
+/// serde_json's arithmetic, which can differ from the nearest float in the last digit. Settings
+/// written by the Rust build must read back to the same bits, so this keeps its rounding.
+priv fn from_parts(bytes: [u8], at: u64, positive: bool, significand: u64, start: i64) -> f64 fails { Error } {
+    let f = significand.to_f64()
+    let exponent = start
+    while exponent < -308 && f != 0.0 {
+        f = f / 1e308
+        exponent += 308
+    }
+    if exponent > 308 {
+        if f != 0.0 { fail error_at(bytes, at, .NumberOutOfRange) }
+    } else if exponent >= 0 {
+        f = f * POW10[exponent.to_u64()]
+        if !f.is_finite() { fail error_at(bytes, at, .NumberOutOfRange) }
+    } else if exponent >= -308 {
+        f = f / POW10[(0 - exponent).to_u64()]
+    }
+    if positive { f } else { -f }
+}
+
+const POW10: [f64; 309] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29,
+    1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39,
+    1e40, 1e41, 1e42, 1e43, 1e44, 1e45, 1e46, 1e47, 1e48, 1e49,
+    1e50, 1e51, 1e52, 1e53, 1e54, 1e55, 1e56, 1e57, 1e58, 1e59,
+    1e60, 1e61, 1e62, 1e63, 1e64, 1e65, 1e66, 1e67, 1e68, 1e69,
+    1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76, 1e77, 1e78, 1e79,
+    1e80, 1e81, 1e82, 1e83, 1e84, 1e85, 1e86, 1e87, 1e88, 1e89,
+    1e90, 1e91, 1e92, 1e93, 1e94, 1e95, 1e96, 1e97, 1e98, 1e99,
+    1e100, 1e101, 1e102, 1e103, 1e104, 1e105, 1e106, 1e107, 1e108, 1e109,
+    1e110, 1e111, 1e112, 1e113, 1e114, 1e115, 1e116, 1e117, 1e118, 1e119,
+    1e120, 1e121, 1e122, 1e123, 1e124, 1e125, 1e126, 1e127, 1e128, 1e129,
+    1e130, 1e131, 1e132, 1e133, 1e134, 1e135, 1e136, 1e137, 1e138, 1e139,
+    1e140, 1e141, 1e142, 1e143, 1e144, 1e145, 1e146, 1e147, 1e148, 1e149,
+    1e150, 1e151, 1e152, 1e153, 1e154, 1e155, 1e156, 1e157, 1e158, 1e159,
+    1e160, 1e161, 1e162, 1e163, 1e164, 1e165, 1e166, 1e167, 1e168, 1e169,
+    1e170, 1e171, 1e172, 1e173, 1e174, 1e175, 1e176, 1e177, 1e178, 1e179,
+    1e180, 1e181, 1e182, 1e183, 1e184, 1e185, 1e186, 1e187, 1e188, 1e189,
+    1e190, 1e191, 1e192, 1e193, 1e194, 1e195, 1e196, 1e197, 1e198, 1e199,
+    1e200, 1e201, 1e202, 1e203, 1e204, 1e205, 1e206, 1e207, 1e208, 1e209,
+    1e210, 1e211, 1e212, 1e213, 1e214, 1e215, 1e216, 1e217, 1e218, 1e219,
+    1e220, 1e221, 1e222, 1e223, 1e224, 1e225, 1e226, 1e227, 1e228, 1e229,
+    1e230, 1e231, 1e232, 1e233, 1e234, 1e235, 1e236, 1e237, 1e238, 1e239,
+    1e240, 1e241, 1e242, 1e243, 1e244, 1e245, 1e246, 1e247, 1e248, 1e249,
+    1e250, 1e251, 1e252, 1e253, 1e254, 1e255, 1e256, 1e257, 1e258, 1e259,
+    1e260, 1e261, 1e262, 1e263, 1e264, 1e265, 1e266, 1e267, 1e268, 1e269,
+    1e270, 1e271, 1e272, 1e273, 1e274, 1e275, 1e276, 1e277, 1e278, 1e279,
+    1e280, 1e281, 1e282, 1e283, 1e284, 1e285, 1e286, 1e287, 1e288, 1e289,
+    1e290, 1e291, 1e292, 1e293, 1e294, 1e295, 1e296, 1e297, 1e298, 1e299,
+    1e300, 1e301, 1e302, 1e303, 1e304, 1e305, 1e306, 1e307, 1e308,
+]

@@ -1,0 +1,98 @@
+namespace core_app.proxy
+
+priv fn configured(settings: str) -> Result<Option<ProxyConfig>, core_app.Failure> needs { base.crypto.Native } {
+    try config_from_settings(core_app.json.literal(settings))
+}
+
+priv fn accepted(settings: str) -> ProxyConfig needs { base.crypto.Native } fails { NotFound, core_app.Failure } {
+    let .Some(config) = config_from_settings(core_app.json.literal(settings))? else { fail NotFound {} }
+    config
+}
+
+test "proxy configuration is strict and credential safe" {
+    provide { base.crypto.Native } {
+        assert configured(r#"{"sessionProxyEnabled":false,"sessionProxyUrl":"ignored:80"}"#) == .Ok(.None)
+        let first = accepted(r#"{"sessionProxyEnabled":true,"sessionProxyUrl":"user:secret@Proxy.Example:8080"}"#)?
+        let second = accepted(r#"{"sessionProxyEnabled":true,"sessionProxyUrl":"http://other:password@proxy.example:8080"}"#)?
+        assert first.has_credentials
+        assert first.cache_scope == second.cache_scope
+        assert !first.cache_scope.contains("secret")
+        assert configured(r#"{"sessionProxyEnabled":true,"sessionProxyUrl":"ftp://proxy.example:21"}"#).is_err()
+        assert configured(r#"{"sessionProxyEnabled":true,"sessionProxyUrl":"proxy.example"}"#).is_err()
+    }
+}
+
+test "a refused proxy URL never quotes its credentials" {
+    provide { base.crypto.Native } {
+        let raw: Vec<str> = ["ftp://private-user:private-secret@localhost:21", "", "http://private-user:private-secret@localhost:invalid"]
+        for url in raw {
+            match try normalize_proxy_url(url) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message == INVALID_PROXY
+            }
+        }
+    }
+}
+
+priv bundle Machine = { std.tasks.PoolTasks, base.net.Live, std.sys.Env.Empty }
+
+priv fn settings(url: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("sessionProxyEnabled", core_app.json.bool(true)).with("sessionProxyUrl", core_app.json.string(url)).into_value()
+}
+
+test "unconfigured clients keep the base without applying explicit configuration" {
+    provide { Machine } {
+        let base_client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+        defer base.http.Client.release(move base_client)
+        for text in [r#"{}"#, r#"{"sessionProxyEnabled":false,"sessionProxyUrl":"invalid"}"#] {
+            let configured = 0u64
+            match move try client_for_settings_with(base_client, core_app.json.literal(text), { mut _ => configured += 1 }) {
+                .Ok(client) => base.http.Client.release(move client)
+                .Err(_) => assert false
+            }
+            assert configured == 0
+        }
+        let configured = 0u64
+        match move try client_for_settings_with(base_client, settings("invalid"), { mut _ => configured += 1 }) {
+            .Ok(client) => {
+                base.http.Client.release(move client)
+                assert false
+            }
+            .Err(error) => assert error.message == INVALID_PROXY
+        }
+        assert configured == 0
+    }
+}
+
+test "a session proxy gets the requests with its credentials and errors stay free of them" {
+    provide { Machine } {
+        let base_client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+        defer base.http.Client.release(move base_client)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = client_for_settings(base_client, settings("http://private-user:private-secret@127.0.0.1:${server.port}"))?
+        defer base.http.Client.release(move client)
+        scope {
+            let worker = fork { server.answer(2) { request =>
+                if request.contains("/redirect") { base.fixture.response(302, "location: http://origin.invalid/next\r\n", "") } else { "" }
+            } }
+            let status: u16 = 0
+            if move (try client.send(base.http.Request.get("http://origin.invalid/redirect"))) is .Ok(response) {
+                status = response.status
+                base.http.Response.release(move response)
+            }
+            let message = ""
+            match move try client.send(base.http.Request.get("http://origin.invalid/refused")) {
+                .Ok(response) => base.http.Response.release(move response)
+                .Err(error) => message = "${error.message()} $error"
+            }
+            let requests = std.tasks.Task.join_ok(move worker)
+            assert status == 302
+            assert requests.len() == 2
+            assert requests[0].starts_with("GET http://origin.invalid/redirect HTTP/1.1\r\n")
+            assert requests[0].contains("proxy-authorization: Basic cHJpdmF0ZS11c2VyOnByaXZhdGUtc2VjcmV0\r\n")
+            assert message.contains("error sending request")
+            assert !message.contains("private") && !message.contains("origin.invalid")
+        }
+    }
+}

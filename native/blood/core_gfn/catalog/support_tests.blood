@@ -1,0 +1,36 @@
+/// Edits and lookups the catalog tests share.
+namespace core_gfn.gfn.catalog
+
+/// Rust's `value[..][..] = new` along a path such as `variants/0/store`.
+pub fn put(mut value: core_app.json.Value, path: str, move new: core_app.json.Value) {
+    let end = path.find("/") ?? path.len()
+    let step = path[0..end].clone()
+    let held: core_app.json.Value = .Null
+    if value.is_array() {
+        let place = std.num.parse_u64(step) ?? 0
+        let items = std.mem.replace(mut value, .Null).into_array() ?? []
+        held = std.mem.replace(mut items[place], .Null)
+        change(mut held, path, end, move new)
+        items[place] = move held
+        value = core_app.json.array(move items)
+        return
+    }
+    held = value.remove(step) ?? .Null
+    change(mut held, path, end, move new)
+    value.set(step, move held)
+}
+
+priv fn change(mut held: core_app.json.Value, path: str, end: u64, move new: core_app.json.Value) {
+    if end == path.len() { held = move new } else { put(mut held, path[end + 1..].clone(), move new) }
+}
+
+/// The JSON text at a path; `null` when there is nothing there.
+pub fn at(value: core_app.json.Value, path: str) -> str {
+    match value.pointer("/$path") { .Some(found) => found.to_text(), .None => "null" }
+}
+
+pub fn has(value: core_app.json.Value, path: str) -> bool { value.pointer("/$path").is_some() }
+
+pub fn game(text: str) -> core_app.json.Value fails { NotFound } {
+    app_to_game(core_app.json.literal(text)) ?? fail NotFound {}
+}

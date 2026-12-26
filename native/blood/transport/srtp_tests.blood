@@ -1,0 +1,246 @@
+/// SRTP, SRTCP and RTCP tests from `nvst.rs`, with the same known answers.
+namespace transport
+
+priv const TEST_KEY: str = "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F"
+priv const TEST_SALT: str = "000102030405060708090A0B0C0D"
+priv const RFC_SALT: str = "517569642070726F2071756F"
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        let byte: u8 = 0
+        for at in 0..2 {
+            let c = text.byte(2 * i + at)
+            byte = (byte << 4) | (if c <= '9' { c - '0' } else { (c & 0xdf) - 'A' + 10 })
+        }
+        out.push(byte)
+    }
+    out
+}
+
+priv fn fixed(text: str, mut out: [u8]) {
+    let bytes = hex(text)
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+}
+
+priv fn session(profile: NvstSrtpProfile, key_text: str, salt_text: str) -> SrtpReceiver needs { base.crypto.Native } {
+    let key: [u8; 32] = [0; 32]
+    let salt: [u8; 14] = [0; 14]
+    let auth: [u8; 20] = [0; 20]
+    fixed(key_text, mut key)
+    fixed(salt_text, mut salt)
+    SrtpReceiver.with_session_keys(profile, key, auth, salt)
+}
+
+priv fn material(profile: NvstSrtpProfile) -> NvstSrtpMaterial fails { std.NotFound } {
+    let key = hex(TEST_KEY)
+    key.truncate(profile.key_len())
+    let salt = hex(TEST_SALT)
+    salt.truncate(profile.salt_len())
+    let .Some(m) = NvstSrtpMaterial.new(profile, move key, move salt) else { fail std.NotFound {} }
+    m
+}
+
+/// Seals `packet` the way the sender does.
+priv fn protect_for_test(m: NvstSrtpMaterial, packet: [u8], roc: u32) -> Vec<u8> needs { base.crypto.Native } fails { RtpParseError, base.crypto.InvalidKey } {
+    let header = RtpHeader.parse(packet)?
+    let at = header.payload_offset
+    let key: [u8; 32] = [0; 32]
+    let auth: [u8; 20] = [0; 20]
+    let salt: [u8; 14] = [0; 14]
+    derive(m, SRTP_KEY_LABEL, mut key)
+    derive(m, SRTP_AUTH_LABEL, mut auth)
+    derive(m, SRTP_SALT_LABEL, mut salt)
+    let out: Vec<u8> = packet.to_vec()
+    let end = packet.len()
+    if m.profile.is_gcm() {
+        let gcm = base.crypto.AesGcm.new(key[..m.profile.key_len()])?
+        let tag: [u8; 16] = [0; 16]
+        gcm.seal_into(srtp_gcm_iv(salt, header.ssrc, roc, header.sequence_number), packet[..at], packet[at..], mut out.slice_mut(at, end), mut tag)
+        base.crypto.AesGcm.release(move gcm)
+        out.push_bytes(tag[..m.profile.tag_len()])
+    } else {
+        let index = (roc.to_u64() << 16) | header.sequence_number.to_u64()
+        let ctr = base.crypto.AesCtr.new(key[..m.profile.key_len()])?
+        ctr.apply(srtp_aes_cm_iv(salt, header.ssrc, index), packet[at..], mut out.slice_mut(at, end))
+        base.crypto.AesCtr.release(move ctr)
+        let signed = out.clone()
+        signed.push_u32_be(roc)
+        let tag = base.crypto.hmac(.Sha1, auth, signed)
+        out.push_bytes(tag.view_of()[..m.profile.tag_len()])
+    }
+    out
+}
+
+priv fn refusal(mut receiver: SrtpReceiver, datagram: [u8]) -> Option<NvstDropReason> needs { base.crypto.Native } {
+    try {
+        let _ = receiver.unprotect(datagram)?
+        .None
+    } catch { reason => .Some(reason) }
+}
+
+test "legacy gcm key derivation matches known answer" {
+    provide { base.crypto.Native } {
+        let key: [u8; 32] = [0; 32]
+        let salt: [u8; 12] = [0; 12]
+        let .Some(m) = NvstSrtpMaterial.new(.AeadAes256Gcm8, hex(TEST_KEY), hex("00000000000000009ECA935E")) else { fail std.NotFound {} }
+        derive(m, SRTP_KEY_LABEL, mut key)
+        derive(m, SRTP_SALT_LABEL, mut salt)
+        assert key[..].eq(hex("0E44A0B0E7F1BDBB298CBEE52C9F8AC1C37726768C946F59BDAAA099608CBF66"))
+        assert salt[..].eq(hex("78B9D97B7FFB37CAD539A29D"))
+    }
+}
+
+test "srtp aes cm hmac sha1 known answer unprotects packet when explicitly selected" {
+    provide { base.crypto.Native } {
+        let m = material(.AesCm128HmacSha1_80)?
+        let plaintext = hex("80E01234010203041122334434120000070000000700000000000000000000016588")
+        let protected = protect_for_test(m, plaintext, 0)?
+        assert protected == hex("80E01234010203041122334408BA995FCB62EA430BE6EDEF8D4DE06268F0D6D702702082DDFADA13AE83402B")
+        let receiver = SrtpReceiver.new(m)
+        defer SrtpReceiver.release(move receiver)
+        let unprotected = receiver.unprotect(protected)?
+        assert unprotected.plaintext == plaintext
+        assert unprotected.index == 0x1234
+
+        let last = protected.len() - 1
+        protected[last] = protected[last] ^ 0x01
+        let fresh = SrtpReceiver.new(m)
+        defer SrtpReceiver.release(move fresh)
+        assert refusal(mut fresh, protected) == .Some(.AuthenticationFailed)
+    }
+}
+
+priv fn check_rfc_7714(profile: NvstSrtpProfile, protected_text: str) needs { base.crypto.Native } fails { NvstDropReason } {
+    let protected = hex(protected_text)
+    let receiver = session(profile, TEST_KEY, RFC_SALT)
+    defer SrtpReceiver.release(move receiver)
+    let unprotected = receiver.unprotect(protected)?
+    assert unprotected.plaintext == hex("8040F17B8041F8D35501A0B247616C6C696120657374206F6D6E69732064697669736120696E207061727465732074726573")
+    assert refusal(mut receiver, protected) == .Some(.ReplayRejected)
+    protected[20] = protected[20] ^ 0x01
+    let fresh = session(profile, TEST_KEY, RFC_SALT)
+    defer SrtpReceiver.release(move fresh)
+    assert refusal(mut fresh, protected) == .Some(.AuthenticationFailed)
+}
+
+test "srtp aead aes 256 gcm rfc known answer unprotects and rejects tampering and replay" {
+    provide { base.crypto.Native } {
+        check_rfc_7714(.AeadAes256Gcm, "8040F17B8041F8D35501A0B232B1DE78A822FE12EF9F78FA332E33AAB18012389A58E2F3B50B2A0276FFAE0F1BA63799B87B7AA3DB36DFFFD6B0F9BB7878D7A76C13")?
+    }
+}
+
+test "srtp aead aes 128 gcm rfc known answer unprotects and rejects tampering and replay" {
+    provide { base.crypto.Native } {
+        check_rfc_7714(.AeadAes128Gcm, "8040F17B8041F8D35501A0B2F24DE3A3FB34DE6CACBA861C9D7E4BCABE633BD50D294E6F42A5F47A51C7D19B36DE3ADF8833899D7F27BEB16A9152CF765EE4390CCE")?
+    }
+}
+
+test "every profile opens its own packets, refuses changed ones and reuses the buffer" {
+    let profiles: [NvstSrtpProfile; 8] = [
+        .AeadAes128Gcm, .AeadAes256Gcm, .AeadAes128Gcm8, .AeadAes256Gcm8,
+        .AesCm128HmacSha1_32, .AesCm128HmacSha1_80, .AesCm256HmacSha1_32, .AesCm256HmacSha1_80,
+    ]
+    provide { base.crypto.Native } {
+        for profile in profiles {
+            let m = material(profile)?
+            let receiver = SrtpReceiver.new(m)
+            defer SrtpReceiver.release(move receiver)
+            for sequence in 0..4 {
+                let plaintext = build_plaintext_rtp(sequence.to_u16(), FLAG_SOF, 7, Vec.filled<u8>(40 * sequence, 0xa5))
+                let protected = protect_for_test(m, plaintext, 0)?
+                for at in [0u64, 11, 20, protected.len() - 1] {
+                    let changed = protected.clone()
+                    changed[at] = changed[at] ^ 0x08
+                    assert refusal(mut receiver, changed) is .Some(_)
+                }
+                assert refusal(mut receiver, protected.view_of()[..profile.tag_len()]) is .Some(_)
+                let packet = receiver.unprotect(protected)?
+                assert packet.plaintext == plaintext
+                let RtpPacket { plaintext: buffer, .. } = move packet
+                receiver.recycle(move buffer)
+                assert receiver.spare.len() == 1
+            }
+        }
+    }
+}
+
+test "replay window accepts late unseen packets across the full reorder window" {
+    let replay = ReplayWindow {}
+    replay.check(10)?
+    replay.commit(10)
+    replay.check(1_500)?
+    replay.commit(1_500)
+    replay.check(11)?
+    replay.commit(11)
+    assert seen(replay, 11)
+    replay.check(2_058)?
+    replay.commit(2_058)
+    assert seen(replay, 10) && seen(replay, 11)
+    assert !seen(replay, 12) && !seen(replay, 2_057)
+}
+
+priv fn seen(replay: ReplayWindow, index: u64) -> bool {
+    try { replay.check(index)?; false } catch { reason => reason == .ReplayRejected }
+}
+
+test "replay window shift preserves seen bits across word boundaries" {
+    let replay = ReplayWindow {}
+    for index in [100u64, 99, 63, 1, 165] {
+        assert !seen(replay, index)
+        replay.commit(index)
+    }
+    for index in [100u64, 99, 63, 1, 165] { assert seen(replay, index) }
+    assert !seen(replay, 98)
+}
+
+test "packet index follows sequence wrap in both directions" {
+    let replay = ReplayWindow {}
+    assert replay.guess_packet_index(40_000)? == 40_000
+    replay.commit(65_535)
+    assert replay.guess_packet_index(0)? == 65_536
+    replay.commit(65_536)
+    assert replay.guess_packet_index(65_534)? == 65_534
+    assert replay.guess_packet_index(32_768)? == 98_304
+    let early = ReplayWindow {}
+    early.commit(1)
+    let refused = try { let _ = early.guess_packet_index(65_535)?; false } catch { reason => reason == .ReplayRejected }
+    assert refused
+}
+
+test "generic nack encodes wrapping sequence range" {
+    assert build_rtcp_nack(0x0102_0304, 0x0506_0708, 65_534, 65_536).view_of().eq(b"\x81\xcd\x00\x03\x01\x02\x03\x04\x05\x06\x07\x08\xff\xfe\x00\x03")
+}
+
+test "generic nack is bounded" {
+    let packet = build_rtcp_nack(1, 2, 10, 10_000)
+    assert packet.len() == 12 + 4 * 4
+    assert packet.view_of()[2..4].eq(b"\x00\x06")
+    assert packet.view_of()[24..].eq(b"\x00\x3d\x0f\xff")
+}
+
+test "picture loss indication uses rfc 4585 psfb layout" {
+    assert build_rtcp_pli(0x0102_0304, 0x0506_0708).view_of().eq(b"\x81\xce\x00\x02\x01\x02\x03\x04\x05\x06\x07\x08")
+}
+
+test "raw srtcp gcm8 matches the macforce pr66 layout" {
+    provide { base.crypto.Native } {
+        let key: [u8; 32] = [0; 32]
+        let salt: [u8; 14] = [0; 14]
+        fixed(TEST_KEY, mut key)
+        fixed("A0A1A2A3A4A5A6A7A8A9AAAB", mut salt)
+        let .Some(sender) = SrtcpSender.with_session_keys(.AeadAes256Gcm8, key, salt) else { fail std.NotFound {} }
+        defer SrtcpSender.release(move sender)
+        let report = RtcpReportBlock { media_ssrc: 0x1122_3344, fraction_lost: 0x55, cumulative_lost: -2, highest_sequence: 0x0102_0304, jitter: 0x0506_0708 }
+        assert sender.protect(report, 0x0123_4567) == hex("81C900074F4E4F57ECBBE4F812433B089B30BF8BA442E7BB3C3C706A5BC548980601CFF1E416E06F81234567")
+    }
+}
+
+test "rtp classifier does not bind rtcp or dtls as media streams" {
+    let rtcp = build_rtcp_receiver_report(1, RtcpReportBlock { media_ssrc: 2, fraction_lost: 0, cumulative_lost: 0, highest_sequence: 3, jitter: 0 })
+    assert looks_like_rtcp(rtcp) && !looks_like_rtp(rtcp)
+    assert peek_rtp_ssrc(rtcp) is .None
+    let dtls: Vec<u8> = Vec.filled(12, 0)
+    dtls[0] = 23
+    assert looks_like_dtls(dtls) && !looks_like_rtp(dtls)
+}

@@ -1,0 +1,208 @@
+namespace hid
+
+/// A bound runtime whose session took on every Sony pad.
+priv fn t_runtime(claims: [Option<SdlDeviceClaim>]) -> HidRuntime {
+    let runtime = HidRuntime.new()
+    assert runtime.replace_inventory(claims).outcome == .Replaced
+    let _ = runtime.open_endpoint()
+    assert runtime.bind_session(1).is_some()
+    let (view, epoch) = runtime.inventory_snapshot()
+    assert runtime.set_session_admission(view.rich_slot_mask(), epoch)
+    runtime
+}
+
+priv fn t_neutral(slot: u8, incarnation: u64) -> SonySnapshot { SonySnapshot.neutral(slot, incarnation, 0) }
+
+priv fn t_let_go(slot: u8, incarnation: u64) -> IngressItem { .Release { slot, incarnation, observed_at_us: 0 } }
+
+test "incarnation source never repeats" {
+    let runtime = HidRuntime.new()
+    let first = runtime.next_incarnation()
+    let second = runtime.next_incarnation()
+    assert second > first
+    HidRuntime.release(move runtime)
+}
+
+test "unsupported inventory replacement leaves the previous view intact" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    let before = runtime.inventory_epoch()
+    assert runtime.replace_inventory([t_ds4(2, 9), t_ds4(2, 10)]).outcome == .DuplicateSlot
+    assert runtime.inventory_epoch() == before
+    assert runtime.inventory().incarnation(0) == .Some(1)
+    assert runtime.inventory().incarnation(2) == .None
+    HidRuntime.release(move runtime)
+}
+
+test "snapshots for unknown or replaced sources are rejected" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    runtime.set_active(true)
+    assert runtime.submit_snapshot(t_neutral(0, 2)) == .StaleSource
+    assert runtime.submit_snapshot(t_neutral(1, 1)) == .StaleSource
+    assert runtime.submit_snapshot(t_neutral(9, 1)) == .StaleSource
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .Admitted
+    HidRuntime.release(move runtime)
+}
+
+test "inactive capture drops non neutral snapshots but keeps the release" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    assert runtime.submit_snapshot(SonySnapshot { left_stick_x: 4096, ..t_neutral(0, 1) }) == .AdmittedInactive
+    assert runtime.drain(8).is_empty()
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .AdmittedInactive
+    assert runtime.drain(8) == [t_let_go(0, 1)]
+    HidRuntime.release(move runtime)
+}
+
+test "capture loss arms one release per source that resume preserves until drained" {
+    let runtime = t_runtime([t_ds4(0, 1), .None, t_ds4(2, 3)])
+    runtime.set_active(true)
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .Admitted
+    runtime.set_active(false)
+    runtime.set_active(false)
+    assert runtime.drain(8) == [t_let_go(0, 1), t_let_go(2, 3)]
+    HidRuntime.release(move runtime)
+}
+
+test "repeated capture toggles do not accumulate duplicate releases" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    runtime.set_active(true)
+    for _ in 0..64 {
+        runtime.set_active(false)
+        runtime.set_active(true)
+        assert runtime.drain(8) == [t_let_go(0, 1)]
+    }
+    HidRuntime.release(move runtime)
+}
+
+test "overflow faults the source and keeps the release until consumed" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    runtime.set_active(true)
+    for _ in 0..MAX_QUEUED_STATES { assert runtime.submit_snapshot(t_neutral(0, 1)) == .Admitted }
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .Overflow
+    assert runtime.dropped_states() >= 1
+    assert runtime.faulted_sources() == 0b0001
+    assert !runtime.output_admitted(0)
+    assert runtime.submit_snapshot(SonySnapshot { buttons: 0x1000, ..t_neutral(0, 1) }) == .Faulted
+    assert runtime.drain(MAX_QUEUED_STATES + 8) == [IngressItem.Fault { slot: 0, incarnation: 1, observed_at_us: 0 }]
+    assert runtime.pending_states() == 0
+    assert runtime.faulted_sources() == 0
+    assert runtime.output_admitted(0)
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .Admitted
+    HidRuntime.release(move runtime)
+}
+
+test "unbound sessions reject admission and drop queued input" {
+    let runtime = HidRuntime.new()
+    assert runtime.replace_inventory([t_ds4(0, 1)]).outcome == .Replaced
+    runtime.set_active(true)
+    assert runtime.bind_session(6).is_none()
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .Unbound
+    assert runtime.session_generation() == .None
+    assert !runtime.output_admitted(0)
+    let _ = runtime.open_endpoint()
+    assert runtime.bind_session(7) == .Some(SessionBinding { generation: 7 })
+    assert runtime.session_generation() == .Some(7)
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .StaleSource
+    assert runtime.source_mode(0) == .None
+    assert !runtime.set_session_admission(0b0001, runtime.inventory_epoch() + 1)
+    assert runtime.set_session_admission(0b0001, runtime.inventory_epoch())
+    assert runtime.source_mode(0) == .Some(.Rich)
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .Admitted
+    assert runtime.drain(8) == [IngressItem.Snapshot(t_neutral(0, 1))]
+    assert runtime.output_admitted(0)
+    runtime.unbind_session(8)
+    assert runtime.session_generation() == .Some(7)
+    runtime.unbind_session(7)
+    assert runtime.session_generation() == .None
+    assert runtime.drain(8).is_empty()
+    assert runtime.pending_states() == 0
+    assert !runtime.output_admitted(0)
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .Unbound
+    HidRuntime.release(move runtime)
+}
+
+test "a slot left to ordinary input reaches the callback with the gamepad bitmap" {
+    let runtime = t_runtime([t_ds4(0, 1), t_xbox(2, 3)])
+    let seen: (u64, u16) = (0, 0)
+    assert runtime.submit_snapshot_with(t_neutral(2, 3), { snapshot, bitmap => seen = (snapshot.incarnation, bitmap) }) == .Admitted
+    assert seen == (3, 0b0000_0101_0000_0101)
+    assert runtime.source_mode(2) == .Some(.OrdinaryFallback)
+    assert runtime.pending_states() == 0
+    HidRuntime.release(move runtime)
+}
+
+test "output admission requires capture a binding and a healthy source" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    assert !runtime.output_admitted(0)
+    runtime.set_active(true)
+    assert runtime.output_admitted(0)
+    assert !runtime.output_admitted(1)
+    assert !runtime.output_admitted(200)
+    runtime.set_active(false)
+    assert !runtime.output_admitted(0)
+    HidRuntime.release(move runtime)
+}
+
+test "drain budget bounds work per iteration" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    runtime.set_active(true)
+    for _ in 0..MAX_QUEUED_STATES { let _ = runtime.submit_snapshot(t_neutral(0, 1)) }
+    assert runtime.drain(32).len() == 32
+    assert runtime.pending_states() == MAX_QUEUED_STATES - 32
+    assert runtime.drain(32).len() == 32
+    assert runtime.pending_states() == 0
+    HidRuntime.release(move runtime)
+}
+
+test "inventory replacement resets the lane and drops previous states" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    runtime.set_active(true)
+    for _ in 0..8 { let _ = runtime.submit_snapshot(t_neutral(0, 1)) }
+    runtime.set_active(false)
+    assert runtime.replace_inventory([.None, t_ds4(1, 2)]).outcome == .Replaced
+    assert runtime.pending_states() == 0
+    assert runtime.drain(8).is_empty()
+    HidRuntime.release(move runtime)
+}
+
+test "repeated neutral reports arm one release until drained" {
+    let runtime = t_runtime([t_ds4(0, 1)])
+    runtime.set_active(true)
+    runtime.set_active(false)
+    assert runtime.submit_snapshot(t_neutral(0, 1)) == .AdmittedInactive
+    let resting = t_neutral(0, 1)
+    resting.contacts[0] = SonyContact { active: false, x: 100, y: -100 }
+    assert runtime.submit_snapshot(resting) == .AdmittedInactive
+    assert runtime.drain(8).len() == 1
+    assert runtime.drain(8).is_empty()
+    HidRuntime.release(move runtime)
+}
+
+priv fn t_submit_many(move runtime: HidRuntime) -> u64 {
+    let admitted: u64 = 0
+    for _ in 0..5_000 { if runtime.submit_snapshot(t_neutral(0, 1)) == .Admitted { admitted += 1 } }
+    HidRuntime.release(move runtime)
+    admitted
+}
+
+test "every state admitted on another thread is drained here or counted as dropped" {
+    provide { std.sys.Threads.Live } {
+        let runtime = t_runtime([t_ds4(0, 1)])
+        runtime.set_active(true)
+        match move std.sys.Thread.spawn(runtime.share(), { move shared => t_submit_many(move shared) }) {
+            .Ok(worker) => {
+                let drained: u64 = 0
+                while drained < 200 && runtime.dropped_states() == 0 {
+                    for item in runtime.drain(DRAIN_PER_ITERATION) { if item is .Snapshot(_) { drained += 1 } }
+                }
+                let admitted = std.sys.Thread.join(move worker)
+                assert admitted + runtime.dropped_states() == 5_000
+            }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                HidRuntime.release(move arg)
+                assert false
+            }
+        }
+        HidRuntime.release(move runtime)
+    }
+}

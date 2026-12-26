@@ -1,0 +1,115 @@
+/// One stream of an association, and what an application does with it.
+namespace webrtc.sctp.proto
+
+/// When to give up on a message. The number is the wire value of DCEP.
+@derive(Copy, Eq, Show)
+pub enum ReliabilityType {
+    Reliable
+    /// After this many transmissions.
+    Rexmit
+    /// After this many milliseconds.
+    Timed
+}
+
+pub fn ReliabilityType.from_wire(v: u8) -> ReliabilityType { match v { 1 => .Rexmit, 2 => .Timed, _ => .Reliable } }
+
+pub fn ReliabilityType.to_wire(r: ReliabilityType) -> u8 { match r { .Reliable => 0, .Rexmit => 1, .Timed => 2 } }
+
+pub struct Stream {
+    pub reassembly: ReassemblyQueue
+    pub sequence_number: u16 = 0
+    pub readable: bool = true
+    pub writable: bool = true
+    pub unordered: bool = false
+    pub reliability: ReliabilityType = .Reliable
+    pub reliability_value: u32 = 0
+    pub buffered_amount: u64 = 0
+    pub buffered_amount_low: u64 = 0
+}
+
+pub fn Stream.new(max_receive_message_size: u32) -> Stream { Stream { reassembly: ReassemblyQueue.new(max_receive_message_size) } }
+
+/// Takes acknowledged bytes off the buffered amount. Returns whether that reached the low mark.
+pub fn Stream.on_released(mut s: Stream, bytes: u64) -> bool {
+    if bytes == 0 { return false }
+    let before = s.buffered_amount
+    s.buffered_amount = webrtc.since(before, bytes)
+    before > s.buffered_amount_low && s.buffered_amount <= s.buffered_amount_low
+}
+
+pub fn Association.open_stream(mut a: Association, id: u16) fails { ProtoError } {
+    if a.streams.contains(id) { fail .StreamAlreadyExist }
+    if a.reset.blocks(id) { fail .StreamResetPending }
+    let _ = a.get_or_create_stream(id)
+}
+
+/// Takes the next whole message of the stream.
+pub fn Association.read_stream(mut a: Association, id: u16) -> Option<Message> fails { ProtoError } {
+    let .Some(i) = a.streams.find(id) else { fail .StreamClosed }
+    if !a.streams.items[i].readable { fail .StreamClosed }
+    let _ = a.streams.items[i].reassembly.skip_unsent(a.peer_last_tsn)
+    let message = a.streams.items[i].reassembly.read()
+    if message.is_some() && a.streams.items[i].reassembly.n_bytes == 0 { a.finish_retiring_stream(id)? }
+    message
+}
+
+pub fn Association.is_writable(a: Association, id: u16) -> bool {
+    if a.reset.blocks(id) { return false }
+    match a.streams.find(id) { .Some(i) => a.streams.items[i].writable, .None => false }
+}
+
+/// Queues a message. SCTP cannot carry an empty one, so it goes out as one zero byte, which the
+/// payload type tells the peer to ignore (RFC 8831 section 6.6). As in Rust, a message that is
+/// refused because the association is not established still counts as buffered.
+pub fn Association.write_stream(mut a: Association, id: u16, data: [u8], payload_type: PayloadProtocolIdentifier) -> u64 fails { ProtoError } {
+    if data.is_empty() {
+        let zero: [u8; 1] = [0]
+        let _ = a.write_stream(id, zero, payload_type)?
+        return 0
+    }
+    if !a.is_writable(id) { fail .StreamClosed }
+    if data.len() > a.max_send_message_size.to_u64() { fail .OutboundPacketTooLarge }
+    if a.is_closing() { fail .StreamClosed }
+    let .Some(i) = a.streams.find(id) else { fail .StreamClosed }
+    let unordered = payload_type != .Dcep && a.streams.items[i].unordered
+    let established = a.state == .Established
+    let from: u64 = 0
+    while established && from < data.len() {
+        let to = std.num.min(from + a.max_payload_size.to_u64(), data.len())
+        a.pending.push(DataChunk {
+            unordered
+            beginning_fragment: from == 0
+            ending_fragment: to == data.len()
+            stream_identifier: id
+            stream_sequence_number: a.streams.items[i].sequence_number
+            payload_type
+            user_data: data[from..to].to_vec()
+        })
+        from = to
+    }
+    if !unordered { a.streams.items[i].sequence_number = a.streams.items[i].sequence_number.wrapping_add(1) }
+    a.streams.items[i].buffered_amount += data.len()
+    if !established { fail .PayloadDataStateNotExist }
+    data.len()
+}
+
+/// Ends both directions and asks the peer to reset the stream. Fails, and changes only the write
+/// side, when the association is not established.
+pub fn Association.close_stream(mut a: Association, id: u16) fails { ProtoError } {
+    let .Some(i) = a.streams.find(id) else { fail .StreamNotExisted }
+    a.streams.items[i].writable = false
+    let retiring = a.reset.is_retiring(id)
+    if a.streams.items[i].readable && !retiring && !a.reset.in_progress(id) {
+        if a.state != .Established { fail .ResetPacketInStateNotExist }
+        a.reset.queued_streams.push(id)
+    }
+    a.streams.items[i].readable = false
+    if retiring { a.discard_retiring_stream(id) }
+}
+
+pub fn Association.set_reliability(mut a: Association, id: u16, unordered: bool, reliability: ReliabilityType, value: u32) fails { ProtoError } {
+    let .Some(i) = a.streams.find(id) else { fail .StreamClosed }
+    a.streams.items[i].unordered = unordered
+    a.streams.items[i].reliability = reliability
+    a.streams.items[i].reliability_value = value
+}

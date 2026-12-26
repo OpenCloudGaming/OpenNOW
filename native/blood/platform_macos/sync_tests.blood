@@ -1,0 +1,211 @@
+namespace platform_macos
+
+test "stop transition is idempotent" {
+    let lifecycle = Lifecycle.running()
+    assert lifecycle.state() == .Running
+    assert lifecycle.begin_stop()
+    assert !lifecycle.begin_stop()
+    assert lifecycle.state() == .Stopping
+    lifecycle.finish_stop()
+    assert lifecycle.state() == .Stopped
+    assert !lifecycle.begin_stop()
+}
+
+test "surface attachment detaches exactly once" {
+    let lifecycle = AttachmentLifecycle.attached()
+    assert lifecycle.begin_detach()
+    assert !lifecycle.begin_detach()
+}
+
+test "overlay requires requested visibility and frontmost parent" {
+    assert !overlay_should_be_ordered(false, false)
+    assert !overlay_should_be_ordered(false, true)
+    assert !overlay_should_be_ordered(true, false)
+    assert overlay_should_be_ordered(true, true)
+}
+
+test "streak increment returns the new value and saturates" {
+    let pairs: [(u64, u64); 4] = [(0, 1), (1, 2), (std.u64.MAX - 1, std.u64.MAX), (std.u64.MAX, std.u64.MAX)]
+    for pair in pairs {
+        let streak: Atomic<u64> = Atomic.new(pair.0)
+        assert increment_streak(streak) == pair.1
+        assert streak.load(.Acquire) == pair.1
+    }
+}
+
+test "concurrent streak increments are not lost" {
+    let streak: Atomic<u64> = Atomic.new(0)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for([1u64, 2, 3, 4, 5, 6, 7, 8]) { _ => for _ in 0..1_000 { let _ = increment_streak(streak) } }
+    }
+    assert streak.load(.Acquire) == 8_000
+}
+
+test "decode loss queue keeps only the bounded tail" {
+    let reporter = FailureReporter.new()
+    for status in 1i32..=6 { reporter.video_decode_failed(.Some(status)) }
+    let statuses: Vec<i32> = []
+    while reporter.pop_video_decode_loss() is .Some(loss) { statuses.push(loss.status ?? 0) }
+    assert statuses == [3, 4, 5, 6]
+    FailureReporter.release(move reporter)
+}
+
+test "successful work resets the repeated failure streak" {
+    let reporter = FailureReporter.new()
+    reporter.video_decode_failed(.Some(-1))
+    reporter.video_decode_failed(.Some(-1))
+    reporter.video_decode_succeeded()
+    reporter.video_decode_failed(.Some(-1))
+    reporter.video_decode_failed(.Some(-1))
+    assert reporter.fatal_failure().is_none()
+    reporter.video_decode_failed(.Some(-2))
+    assert reporter.fatal_failure() == .Some(BackendFailure { subsystem: .VideoToolbox, message: "VideoToolbox failed to decode 3 consecutive frames; last failure was with OSStatus -2" })
+    FailureReporter.release(move reporter)
+}
+
+test "repeated metal and audio failures cross the same bound" {
+    let metal = FailureReporter.new()
+    assert !metal.metal_failed("drawable unavailable")
+    assert !metal.metal_failed("drawable unavailable")
+    assert metal.metal_failed("command buffer failed")
+    assert metal.fatal_failure() == .Some(BackendFailure { subsystem: .Metal, message: "Metal presentation failed 3 consecutive times: command buffer failed" })
+    FailureReporter.release(move metal)
+    let audio = FailureReporter.new()
+    assert !audio.audio_failed("invalid packet")
+    audio.audio_succeeded()
+    assert !audio.audio_failed("invalid packet")
+    assert !audio.audio_failed("invalid packet")
+    assert audio.audio_failed("decoder stopped")
+    assert audio.fatal_failure() == .Some(BackendFailure { subsystem: .AudioWorker, message: "the audio worker failed 3 consecutive times: decoder stopped" })
+    FailureReporter.release(move audio)
+}
+
+test "only the first fatal failure is published" {
+    let reporter = FailureReporter.new()
+    reporter.report_fatal(.Metal, "device removed")
+    reporter.report_fatal(.AudioWorker, "worker stopped")
+    assert reporter.fatal_failure() == .Some(BackendFailure { subsystem: .Metal, message: "device removed" })
+    FailureReporter.release(move reporter)
+}
+
+test "wraps and preserves pcm order" {
+    let ring = PcmRing.new(4)
+    assert ring.push([1.0, 2.0, 3.0]) == 3
+    let first: [f32; 2] = [0.0; 2]
+    assert ring.pop_into(mut first) == 2
+    assert first == [1.0, 2.0]
+    assert ring.push([4.0, 5.0, 6.0]) == 3
+    let second: [f32; 4] = [0.0; 4]
+    assert ring.pop_into(mut second) == 4
+    assert second == [3.0, 4.0, 5.0, 6.0]
+}
+
+test "producer and consumer can run concurrently" {
+    let ring = PcmRing.new(256)
+    let bad: Atomic<u64> = Atomic.new(0)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for([0u64, 1]) { side =>
+            let value: u64 = 0
+            let sample: [f32; 1] = [0.0]
+            while value < 20_000 {
+                if side == 0 {
+                    sample[0] = value.to_f32()
+                    if ring.push(sample) == 1 { value += 1 }
+                } else if ring.pop_into(mut sample) == 1 {
+                    if sample[0] != value.to_f32() { let _ = bad.fetch_add(1, .Relaxed) }
+                    value += 1
+                }
+            }
+        }
+    }
+    assert bad.load(.Relaxed) == 0
+}
+
+test "clear defers slot reuse until the consumer releases samples" {
+    let ring = PcmRing.new(4)
+    assert ring.push([1.0, 2.0, 3.0, 4.0]) == 4
+    ring.clear()
+    assert ring.push([5.0, 6.0]) == 0
+    let none: [f32; 4] = [0.0; 4]
+    assert ring.pop_into(mut none) == 0
+    assert ring.push([5.0, 6.0]) == 2
+    let output: [f32; 2] = [0.0; 2]
+    assert ring.pop_into(mut output) == 2
+    assert output == [5.0, 6.0]
+}
+
+test "clear keeps samples published after the request" {
+    let ring = PcmRing.new(4)
+    assert ring.push([1.0, 2.0]) == 2
+    ring.clear()
+    assert ring.push([3.0, 4.0]) == 2
+    let output: [f32; 4] = [0.0; 4]
+    assert ring.pop_into(mut output) == 2
+    assert output[0] == 3.0 && output[1] == 4.0
+    assert ring.push([5.0, 6.0]) == 2
+    assert ring.pop_into(mut output) == 2
+    assert output[0] == 5.0 && output[1] == 6.0
+}
+
+test "queue replaces oldest at capacity" {
+    let queue: BoundedQueue<u64> = BoundedQueue.new(2)
+    assert queue.push_drop_oldest(1) is .Pushed
+    assert queue.push_drop_oldest(2) is .Pushed
+    assert queue.push_drop_oldest(3) is .Replaced(1)
+    assert queue.len() == 2
+    assert queue.pop_wait() == .Some(2)
+    assert queue.pop_wait() == .Some(3)
+    let _ = BoundedQueue.release(move queue)
+}
+
+test "queue close wakes waiter and rejects pushes" {
+    let queue: BoundedQueue<u64> = BoundedQueue.new(1)
+    let woken: Atomic<u64> = Atomic.new(0)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.par_for([0u64, 1, 2]) { side =>
+            if side == 0 { queue.close() } else if queue.pop_wait().is_none() { let _ = woken.fetch_add(1, .Relaxed) }
+        }
+    }
+    assert woken.load(.Relaxed) == 2
+    assert queue.push_drop_oldest(7) is .Closed(7)
+    assert queue.pop_now() is .Closed
+    let _ = BoundedQueue.release(move queue)
+}
+
+test "queue drains what was pushed before close" {
+    let queue: BoundedQueue<u64> = BoundedQueue.new(2)
+    let _ = queue.push_drop_oldest(1)
+    queue.close()
+    assert queue.pop_wait() == .Some(1)
+    assert queue.pop_wait().is_none()
+    assert queue.pop_wait().is_none()
+    let _ = BoundedQueue.release(move queue)
+}
+
+test "queue discard close drops queued work" {
+    let queue: BoundedQueue<u64> = BoundedQueue.new(2)
+    assert queue.push_drop_oldest(1) is .Pushed
+    assert queue.close_and_discard().len() == 1
+    assert queue.pop_wait().is_none()
+    let _ = BoundedQueue.release(move queue)
+}
+
+test "queue clear keeps it open" {
+    let queue: BoundedQueue<u64> = BoundedQueue.new(2)
+    assert queue.push_drop_oldest(1) is .Pushed
+    assert queue.clear().len() == 1
+    assert queue.pop_now() is .Empty
+    assert queue.push_drop_oldest(2) is .Pushed
+    assert queue.pop_wait() == .Some(2)
+    let _ = BoundedQueue.release(move queue)
+}
+
+test "mailbox replaces stale value and consumes latest once" {
+    let mailbox: LatestMailbox<u64> = LatestMailbox.new()
+    assert mailbox.replace(1).is_none()
+    assert mailbox.replace(2) == .Some(1)
+    assert mailbox.take() == .Some(2)
+    assert mailbox.take().is_none()
+    let _ = mailbox.replace(3)
+    assert LatestMailbox.release(move mailbox) == .Some(3)
+}

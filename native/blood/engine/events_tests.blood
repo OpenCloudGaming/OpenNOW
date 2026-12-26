@@ -1,0 +1,52 @@
+namespace engine
+
+priv fn status() -> std.json.Value { protocol.event("status", std.json.object().finish()) }
+
+test "a session marks its own status and error events once" {
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    let plain = EventSender.new(events.sink())
+    let scoped = plain.for_session("start-1")
+    assert plain.send(status())
+    assert scoped.send(status())
+    assert scoped.send_terminal(protocol.error(.None, "code", "text"))
+    assert scoped.send(engine.json.with_member(status(), "startId", engine.json.text("other")))
+    assert scoped.send(protocol.event("telemetry", std.json.object().finish()))
+    let texts: Vec<str> = []
+    while events.try_recv() is .Ok(value) { texts.push(std.json.encode(value)) }
+    assert texts == [
+        r#"{"type":"status"}"#
+        r#"{"startId":"start-1","type":"status"}"#
+        r#"{"code":"code","message":"text","startId":"start-1","type":"error"}"#
+        r#"{"startId":"other","type":"status"}"#
+        r#"{"type":"telemetry"}"#
+    ]
+    scoped.release()
+    plain.release()
+    std.sync.Channel.release(move events)
+}
+
+test "a full or closed queue refuses events" {
+    let events = std.sync.Channel.new<std.json.Value>(1)
+    let sender = EventSender.new(events.sink())
+    assert sender.send(status())
+    assert !sender.send(status())
+    std.sync.Channel.release(move events)
+    assert !sender.send(status())
+    assert !sender.send_terminal(status())
+    sender.release()
+}
+
+test "cancellation reaches earlier tokens and not later ones" {
+    let cancellation = EngineCancellation.new()
+    let queued = cancellation.token()
+    let copy = queued.share()
+    assert !queued.is_cancelled()
+    cancellation.cancel()
+    assert queued.is_cancelled() && copy.is_cancelled()
+    let next = cancellation.token()
+    assert !next.is_cancelled()
+    next.release()
+    copy.release()
+    queued.release()
+    cancellation.release()
+}

@@ -1,0 +1,85 @@
+/// The buttons and motion a raw mouse reader sends, shared by its thread and the one that turns
+/// capture on and off.
+namespace platform
+
+const MOUSE_BUTTONS: u8 = 5
+
+/// A handle: each thread takes its own [[RawMouse.share]] and releases it.
+linear struct RawMouse {
+    enabled: Shared<std.sync.Atomic<bool>>
+    /// One bit per button the stream believes is down, starting at bit 1.
+    held: Shared<std.sync.Mutex<u8>>
+    input: CapturedInputQueue
+}
+
+fn RawMouse.new(move input: CapturedInputQueue) -> RawMouse {
+    RawMouse { enabled: Shared.new_atomic<bool>(false), held: Shared.new_mutex(0u8), input: move input }
+}
+
+fn RawMouse.share(m: RawMouse) -> RawMouse { RawMouse { enabled: m.enabled.share(), held: m.held.share(), input: m.input.share() } }
+
+fn RawMouse.release(move m: RawMouse) {
+    let RawMouse { enabled, held, input } = move m
+    Shared.release_atomic(move enabled)
+    Shared.release_mutex(move held)
+    input.release()
+}
+
+fn RawMouse.is_enabled(m: RawMouse) -> bool { m.enabled.with { e => e.load(.Acquire) } }
+
+/// Returns whether that changed anything.
+fn RawMouse.set_enabled(m: RawMouse, enabled: bool) -> bool { m.enabled.with { e => e.swap(enabled, .AcqRel) } != enabled }
+
+fn RawMouse.holds_any(m: RawMouse) -> bool { m.held.with_mutex { held => held != 0 } }
+
+fn now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+/// Sends a button only when it changes what the stream believes is held.
+fn RawMouse.button(m: RawMouse, button: u8, pressed: bool) needs { std.sys.Clock } {
+    m.held.with_mutex { mut held => if m.is_enabled() { m.set_button(mut held, button, pressed) } }
+}
+
+fn RawMouse.set_button(m: RawMouse, mut held: u8, button: u8, pressed: bool) needs { std.sys.Clock } {
+    let bit = 1u8 << button
+    if (held & bit != 0) == pressed { return }
+    held ^= bit
+    m.input.push(.MouseButton { button, pressed }, now())
+}
+
+/// Lets go of every button, so that none stays down in the stream.
+fn RawMouse.release_buttons(m: RawMouse) needs { std.sys.Clock } {
+    m.held.with_mutex { mut held => for button in 1..=MOUSE_BUTTONS { m.set_button(mut held, button, false) } }
+}
+
+fn RawMouse.wheel(m: RawMouse, delta_x: i16, delta_y: i16) needs { std.sys.Clock } { m.input.push(.MouseWheel { delta_x, delta_y }, now()) }
+
+/// Splits a movement that does not fit one event.
+fn RawMouse.motion(m: RawMouse, delta_x: i32, delta_y: i32) needs { std.sys.Clock } {
+    let (left_x, left_y) = (delta_x, delta_y)
+    while left_x != 0 || left_y != 0 {
+        let x = fit(left_x)
+        let y = fit(left_y)
+        m.input.push(.MouseMove { delta_x: x, delta_y: y }, now())
+        left_x -= x.to_i32()
+        left_y -= y.to_i32()
+    }
+}
+
+priv fn fit(delta: i32) -> i16 { if delta > 32_767 { 32_767 } else if delta < -32_768 { -32_768 } else { delta.to_i16() } }
+
+/// Movement that is not a whole number yet.
+@derive(Copy)
+struct Residual {
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+/// Adds a movement and takes the whole part out.
+fn Residual.add(mut r: Residual, x: f64, y: f64) -> (i32, i32) {
+    r.x += x
+    r.y += y
+    let whole = (std.f64.trunc(r.x), std.f64.trunc(r.y))
+    r.x -= whole.0
+    r.y -= whole.1
+    (whole.0.to_i32(), whole.1.to_i32())
+}

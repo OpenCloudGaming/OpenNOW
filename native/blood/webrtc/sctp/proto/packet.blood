@@ -1,0 +1,120 @@
+/// The SCTP packet: a common header, then chunks padded to four bytes.
+namespace webrtc.sctp.proto
+
+pub const COMMON_HEADER: u64 = 12
+
+@derive(Copy, Eq)
+pub struct CommonHeader { pub source_port: u16 = 0, pub destination_port: u16 = 0, pub verification_tag: u32 = 0 }
+
+/// What the endpoint needs to route a datagram, before its chunks are read.
+@derive(Copy, Eq)
+pub struct PartialDecode { pub common_header: CommonHeader, pub first_chunk_type: u8, pub initiate_tag: Option<u32> }
+
+@derive(Eq)
+pub struct Packet { pub common_header: CommonHeader, pub chunks: Vec<Chunk> }
+
+/// CRC32c over the packet with its checksum field taken as zero.
+pub fn packet_checksum(raw: [u8]) -> u32 requires raw.len() >= COMMON_HEADER {
+    let zeros: [u8; 4] = [0; 4]
+    let crc = std.hash.crc32c(raw[..8])
+    crc = std.hash.crc32c_from(crc, zeros)
+    std.hash.crc32c_from(crc, raw[COMMON_HEADER..])
+}
+
+priv fn read_common_header(raw: [u8]) -> CommonHeader fails { ProtoError } {
+    if raw.len() < COMMON_HEADER { fail .PacketRawTooSmall }
+    if std.bytes.load_u32_le(raw, 8) != packet_checksum(raw) { fail .ChecksumMismatch }
+    CommonHeader {
+        source_port: std.bytes.load_u16_be(raw, 0)
+        destination_port: std.bytes.load_u16_be(raw, 2)
+        verification_tag: std.bytes.load_u32_be(raw, 4)
+    }
+}
+
+pub fn PartialDecode.parse(raw: [u8]) -> PartialDecode fails { ProtoError } {
+    let common_header = read_common_header(raw)?
+    if raw.len() < COMMON_HEADER + CHUNK_HEADER { fail .ParseSctpChunkNotEnoughData }
+    let h = parse_header(raw[COMMON_HEADER..])?
+    let initiate_tag: Option<u32> = .None
+    if h.typ == CT_INIT || h.typ == CT_INIT_ACK {
+        if h.end < CHUNK_HEADER + 4 { fail .ChunkValueNotLongEnough }
+        initiate_tag = .Some(std.bytes.load_u32_be(raw, COMMON_HEADER + CHUNK_HEADER))
+    }
+    PartialDecode { common_header, first_chunk_type: h.typ, initiate_tag }
+}
+
+/// Reads all chunks of a datagram, or none when one of them is malformed.
+pub fn parse_chunks(raw: [u8]) -> Vec<Chunk> fails { ProtoError } {
+    let chunks: Vec<Chunk> = []
+    let at = COMMON_HEADER
+    while at != raw.len() {
+        if at + CHUNK_HEADER > raw.len() { fail .ParseSctpChunkNotEnoughData }
+        let c = Chunk.parse(raw, at)?
+        let len = c.value_length()
+        at += CHUNK_HEADER + len + padding_size(len)
+        chunks.push(move c)
+    }
+    chunks
+}
+
+pub fn Packet.parse(raw: [u8]) -> Packet fails { ProtoError } {
+    let common_header = read_common_header(raw)?
+    Packet { common_header, chunks: parse_chunks(raw)? }
+}
+
+/// Checks that hold for the packet as a whole.
+pub fn check_packet(h: CommonHeader, chunks: Vec<Chunk>) fails { ProtoError } {
+    if h.source_port == 0 { fail .SctpPacketSourcePortZero }
+    if h.destination_port == 0 { fail .SctpPacketDestinationPortZero }
+    for c in chunks {
+        if c is .Init(i) {
+            if !i.is_ack {
+                if chunks.len() != 1 { fail .InitChunkBundled }
+                if h.verification_tag != 0 { fail .InitChunkVerifyTagNotZero }
+            }
+        }
+    }
+}
+
+/// Starts a packet that is expected to hold `value` bytes of chunks.
+pub fn begin_packet(h: CommonHeader, value: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(COMMON_HEADER + value + 3)
+    out.push_u16_be(h.source_port)
+    out.push_u16_be(h.destination_port)
+    out.push_u32_be(h.verification_tag)
+    out.push_u32_be(0)
+    out
+}
+
+/// Pads the chunk that was just written.
+pub fn end_chunk(mut out: Vec<u8>) { push_zeros(mut out, padding_size(out.len())) }
+
+/// Fills in the checksum.
+pub fn finish_packet(mut out: Vec<u8>) {
+    let crc = std.hash.crc32c(out)
+    out[8] = crc.to_u8()
+    out[9] = (crc >> 8).to_u8()
+    out[10] = (crc >> 16).to_u8()
+    out[11] = (crc >> 24).to_u8()
+}
+
+/// A packet with this one chunk, which must not be [[Chunk.Data]].
+pub fn single_chunk_packet(h: CommonHeader, c: Chunk) -> Vec<u8> {
+    let out = begin_packet(h, CHUNK_HEADER + c.value_length())
+    let none: [u8; 0] = []
+    c.write(none, mut out)
+    end_chunk(mut out)
+    finish_packet(mut out)
+    out
+}
+
+/// Writes a packet that was read from `source`.
+pub fn Packet.write(p: Packet, source: [u8]) -> Vec<u8> {
+    let out = begin_packet(p.common_header, source.len())
+    for c in p.chunks {
+        c.write(source, mut out)
+        end_chunk(mut out)
+    }
+    finish_packet(mut out)
+    out
+}

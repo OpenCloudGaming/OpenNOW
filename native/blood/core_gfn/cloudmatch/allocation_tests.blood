@@ -1,0 +1,398 @@
+namespace core_gfn.cloudmatch
+
+const CREATED_A: str = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"A","status":1}}"#
+const FRESH_SEAT: str = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"fresh-seat","status":1}}"#
+const GAME: str = r#"{"appId":"123"}"#
+
+test "malformed create retains unresolved ownership across restart" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = kept_service(rig, kept)
+        scope {
+            let serving = fork { serve(rig.server, [(200, r#"{"requestStatus":{"statusCode":1},"session":{}}"#)], { _ => }) }
+            let result = try create_seat(s, GAME, rig.client, rig.url)
+            assert serving.join_ok().len() == 1
+            assert code_of(result) == "session_allocation_unresolved"
+        }
+        assert code_of(try s.finish_create("", false)) == "session_allocation_unresolved"
+        assert admission(s) == "session_allocation_recovery_required"
+        CloudMatchService.release(move s)
+        let restarted = kept_service(rig, kept)
+        defer CloudMatchService.release(move restarted)
+        assert admission(restarted) == "session_allocation_recovery_required"
+        assert code_of(try restarted.finish_create("unrelated", true)) == "session_allocation_unresolved"
+    }
+}
+
+/// Allocates against a server that takes the request and then answers with `reply`, cancelling the
+/// request first when told to.
+priv fn lose_response(reply: str, cancels: bool) -> () needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError, core_gfn.gfn.ServiceError } {
+    let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let kept = records_path(dir)
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    let requests = core_app.requests.Requests.new()
+    defer core_app.requests.Requests.release(move requests)
+    let permit = admitted(requests, "create")?
+    defer requests.finish(move permit)
+    let s = kept_service(rig, kept)
+    defer CloudMatchService.release(move s)
+    provide { core_app.requests.Current.Of(permit.token) } {
+        scope {
+            let serving = fork {
+                rig.server.answer(1) { _ =>
+                    if cancels { requests.cancel("create") }
+                    reply.clone()
+                }
+            }
+            let result = try create_seat(s, GAME, rig.client, rig.url)
+            let seen = serving.join_ok()
+            assert seen.len() == 1 && seen[0].starts_with("POST /v2/session?")
+            assert code_of(result) == "session_allocation_unresolved"
+        }
+    }
+    provide { core_app.requests.Current.Detached } {
+        assert code_of(try s.finish_create("allocated-seat", false)) == "session_allocation_unresolved"
+        assert s.active().index("session").is_null()
+        assert admission(s) == "session_allocation_recovery_required"
+        let restarted = kept_service(rig, kept)
+        defer CloudMatchService.release(move restarted)
+        assert admission(restarted) == "session_allocation_recovery_required"
+    }
+}
+
+test "lost create responses never release a remotely allocated seat obligation" {
+    let body = r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"allocated-seat""#
+    let truncated = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len() + 100}\r\nConnection: close\r\n\r\n$body"
+    provide { Machine } {
+        lose_response("", false)?
+        lose_response(truncated, false)?
+        lose_response("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot JSON", false)?
+        lose_response(truncated, true)?
+    }
+}
+
+test "allocation recovery record must be saved before post" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        std.sys.Fs.make_dir_all(sibling(kept, UNRESOLVED_FILE))?
+        let s = kept_service(rig, kept)
+        defer CloudMatchService.release(move s)
+        assert code_of(try create_seat(s, GAME, rig.client, "http://127.0.0.1:1")) == "session_provenance_unavailable"
+        assert s.unresolved.with { mut held => held.is_none() }
+    }
+}
+
+test "the allocation recovery record is on disk when the request arrives" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = kept_service(rig, kept)
+        defer CloudMatchService.release(move s)
+        let path = sibling(kept, UNRESOLVED_FILE)
+        let found: Atomic<bool> = Atomic.new(false)
+        scope {
+            let serving = fork {
+                serve(rig.server, [(200, CREATED_A)], { _ =>
+                    if read_record(path) is .Some(record) { found.store(record.index("sessionId").is_null() && record.index("deviceId").is_str("device"), .SeqCst) }
+                })
+            }
+            let result = try create_seat(s, GAME, rig.client, rig.url)
+            assert serving.join_ok().len() == 1
+            assert result?.index("session").index("sessionId").is_str("A")
+        }
+        assert found.load(.SeqCst)
+        assert (read_record(path) ?? core_app.json.null()).index("sessionId").is_str("A")
+    }
+}
+
+/// A create that must not get as far as opening a connection.
+priv fn refused_create(s: CloudMatchService, connections: Atomic<u64>) -> str needs { Online } {
+    code_of(try create_unconnected(s, connections))
+}
+
+priv fn create_unconnected(s: CloudMatchService, connections: Atomic<u64>) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    create_at(move s.admit_create()?, json(r#"{"appId":"456"}"#), json("{}"), test_auth("NVIDIA"), "device", { =>
+        let _ = connections.fetch_add(1, .SeqCst)
+        .Err(invalid("fixture connection preparation failure"))
+    })?
+}
+
+test "concurrent create is rejected before network and cannot replace handoff owner" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let entered = std.sync.WaitFlag.new()
+        let released = std.sync.WaitFlag.new()
+        let connections: Atomic<u64> = Atomic.new(0)
+        scope {
+            let serving = fork {
+                serve(rig.server, [(200, CREATED_A), (204, "")], { place =>
+                    if place == 0 {
+                        entered.notify_all()
+                        let _ = released.wait_timeout(5_000 * MILLISECOND)
+                    }
+                })
+            }
+            let first = fork { try create_seat(s, GAME, rig.client, rig.url) }
+            assert entered.wait_timeout(5_000 * MILLISECOND)
+            // The first request is still waiting for its answer, so this must not wait for it.
+            let started = std.sys.Clock.now()
+            let second = refused_create(s, connections)
+            let waited = std.sys.Clock.now() - started
+            released.notify_all()
+            assert second == "session_update_busy" && waited < 2_000 * MILLISECOND
+            let created = value_or_null(first.join_ok())
+            let reached = connections.load(.SeqCst)
+            let unaccepted = refused_create(s, connections)
+            let other = code_of(try s.finish_create("B", false))
+            let while_locked = s.fresh.with { mut _ => refused_create(s, connections) }
+            let owner = fresh_id(s)
+            let ended = code_of(try s.finish_create("A", false))
+            let requests = serving.join_ok()
+
+            assert at(created, "/session/sessionId") == "\"A\""
+            assert reached == 0
+            assert unaccepted == "session_update_busy" && while_locked == "session_update_busy"
+            assert other == "ok" && owner == .Some("A")
+            assert ended == "ok" && fresh_id(s) == .None
+            assert connections.load(.SeqCst) == 0
+            let seen = lines_of(requests)
+            assert seen.len() == 2 && seen[0].starts_with("POST /v2/session?")
+            assert seen[1] == "DELETE /v2/session/A HTTP/1.1"
+        }
+    }
+}
+
+test "failures before a session ID release allocation admission for the next attempt" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let connections: Atomic<u64> = Atomic.new(0)
+        let cancelled = admitted(requests, "cancelled")?
+        defer requests.finish(move cancelled)
+        requests.cancel("cancelled")
+        provide { core_app.requests.Current.Of(cancelled.token) } { assert refused_create(s, connections) == "cancelled" }
+        assert connections.load(.SeqCst) == 0 && !s.allocating.load(.SeqCst)
+
+        let preparing = admitted(requests, "preparing")?
+        defer requests.finish(move preparing)
+        provide { core_app.requests.Current.Of(preparing.token) } {
+            let address = std.url.parse("${rig.url}/")?
+            let result = try create_at(move s.admit_create()?, json(GAME), json("{}"), test_auth("NVIDIA"), "device", { =>
+                requests.cancel("preparing")
+                .Ok((rig.client.share(), address.clone()))
+            })
+            assert code_of(result) == "cancelled"
+        }
+        assert !s.allocating.load(.SeqCst)
+    }
+}
+
+test "a create that never got an answer leaves its outcome unresolved" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let hurried = test_client(20)?
+        defer base.http.Client.release(move hurried)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        assert code_of(try create_seat(s, GAME, hurried, rig.url)) == "session_allocation_unresolved"
+        assert !s.allocating.load(.SeqCst) && fresh_id(s) == .None
+        assert admission(s) == "session_allocation_recovery_required"
+    }
+}
+
+/// A create that fails with `code` before it learns a session ID, on a service of its own.
+priv fn fails_before_id(rig: Rig, reply: (u16, str), code: str, next: str) needs { Online, std.tasks.Tasks } {
+    let s = plain_service(rig)
+    defer CloudMatchService.release(move s)
+    assert refused_create(s, Atomic.new(0u64)) == "invalid_params"
+    assert code_of(try create_seat(s, "{}", rig.client, rig.url)) == "invalid_params"
+    let (result, seen) = exchange(rig, [reply.clone()], { => code_of(try create_seat(s, GAME, rig.client, rig.url)) })
+    assert result == code
+    assert seen.len() == 1 && seen[0].starts_with("POST /v2/session?")
+    assert !s.allocating.load(.SeqCst) && fresh_id(s) == .None
+    assert admission(s) == next
+    if code == "session_allocation_unresolved" { assert code_of(try s.finish_create("", false)) == code }
+    if next == "ok" {
+        let (created, _) = exchange(rig, [(200, CREATED_A)], { => value_or_null(try create_seat(s, GAME, rig.client, rig.url)) })
+        assert at(created, "/session/sessionId") == "\"A\""
+        assert code_of(try s.finish_create("A", true)) == "ok"
+    }
+}
+
+test "refusals before a session ID allow another attempt and unknown outcomes do not" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        fails_before_id(rig, (503, "{}"), "session_allocation_unresolved", "session_allocation_recovery_required")
+        fails_before_id(rig, (200, r#"{"requestStatus":{"statusCode":4}}"#), "session_error", "ok")
+        fails_before_id(rig, reply_with("{}"), "session_allocation_unresolved", "session_allocation_recovery_required")
+    }
+}
+
+test "fresh allocation uses validated response control host" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        for (control, expected) in [
+            (r#"{"ip":"control.partner.example","port":443}"#, "https://control.partner.example")
+            (r#"{"ip":"forwarded.partner.example"}"#, "https://forwarded.partner.example")
+            (r#"{"ip":"localhost","port":443}"#, rig.url.clone())
+            (r#"{"ip":"control.partner.example","port":8443}"#, rig.url.clone())
+            (r#"{"ip":"https://user@control.partner.example"}"#, rig.url.clone())
+            ("null", rig.url.clone())
+        ] {
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            let reply = reply_with("{\"sessionId\":\"fresh-seat\",\"status\":1,\"sessionControlInfo\":$control}")
+            let (created, seen) = exchange(rig, [reply], { => value_or_null(try create_seat(s, GAME, rig.client, rig.url)) })
+            assert created.index("session").index("streamingBaseUrl").is_str(expected)
+            assert s.fresh.with { mut fresh => match fresh { .Some(held) => held.server.text == "$expected/", .None => false } }
+            s.finish_create("fresh-seat", true)?
+            assert seen.len() == 1
+        }
+    }
+}
+
+test "cancelled allocation retries response control host and persists guarded cleanup" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let proxy = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move proxy)
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let permit = admitted(requests, "create")?
+        defer requests.finish(move permit)
+        let proxied = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HTTPS_PROXY", proxy.url())])?) } {
+            base.http.Client.new(base.http.Options { timeout: .Some(std.time.seconds(10)) })?
+        }
+        defer base.http.Client.release(move proxied)
+        let s = CloudMatchService.with_cleanup_path(proxied.share(), kept)
+        defer CloudMatchService.release(move s)
+        let seat = r#"{"sessionId":"fresh-seat","status":1,"sessionControlInfo":{"ip":"203.0.113.20","port":443}}"#
+        scope {
+            let posted = fork { serve(rig.server, [reply_with(seat)], { _ => requests.cancel("create") }) }
+            let relayed = fork { serve(proxy, [(503, ""), (503, "")], { _ => }) }
+            let first = provide { core_app.requests.Current.Of(permit.token) } { code_of(try create_seat(s, GAME, proxied, rig.url)) }
+            let idle = is_idle(s)
+            let pending = s.discovered_session("fresh-seat") ?? core_app.json.null()
+            let second = provide { core_app.requests.Current.Of(permit.token) } { code_of(try s.finish_create("fresh-seat", false)) }
+            let posts = posted.join_ok()
+            let tunnels = relayed.join_ok()
+
+            assert first == "session_cleanup_pending" && second == "session_cleanup_pending"
+            assert posts.len() == 1 && idle && pending.index("cleanupPending").is_true()
+            assert s.fresh.with { mut fresh => match fresh { .Some(held) => held.server.text == "https://203.0.113.20/", .None => false } }
+            assert lines_of(tunnels) == ["CONNECT 203.0.113.20:443 HTTP/1.1", "CONNECT 203.0.113.20:443 HTTP/1.1"]
+            // The proxy only tunnels, so it must never be told the account's token.
+            for tunnel in tunnels { assert !std.text.ascii_lower_str(tunnel).contains("\r\nauthorization:") }
+        }
+        let retained = s.retained_cleanup.with { mut held => held.clone() } ?? core_app.json.null()
+        assert retained.index("streamingBaseUrl").is_str("https://203.0.113.20")
+        assert (read_record(kept) ?? core_app.json.null()).index("streamingBaseUrl").is_str("https://203.0.113.20")
+        let restarted = kept_service(rig, kept)
+        defer CloudMatchService.release(move restarted)
+        let unverified = pending_cleanup(restarted, test_auth("NVIDIA")) ?? core_app.json.null()
+        assert unverified.index("sessionId").is_str("fresh-seat")
+        assert unverified.index("streamingBaseUrl").is_null() && unverified.index("cleanupEndpointUnverified").is_true()
+        provide { core_app.requests.Current.Detached } { assert admission(restarted) == "session_cleanup_pending" }
+    }
+}
+
+test "cancelled fresh post is compensated without resume" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let requests = core_app.requests.Requests.new()
+        defer core_app.requests.Requests.release(move requests)
+        let permit = admitted(requests, "create")?
+        defer requests.finish(move permit)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        scope {
+            let serving = fork { serve(rig.server, [(200, FRESH_SEAT), (204, "")], { place => if place == 0 { requests.cancel("create") } }) }
+            let result = provide { core_app.requests.Current.Of(permit.token) } { code_of(try create_seat(s, GAME, rig.client, rig.url)) }
+            let received = serving.join_ok()
+            let seen = lines_of(received)
+            assert result == "cancelled"
+            assert seen.len() == 2 && seen[0].starts_with("POST /v2/session?") && seen[1] == "DELETE /v2/session/fresh-seat HTTP/1.1"
+        }
+        assert is_idle(s) && fresh_id(s) == .None
+    }
+}
+
+test "unaccepted allocation retains failed cleanup and retries exact seat" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = kept_service(rig, kept)
+        defer CloudMatchService.release(move s)
+        let (first, seen) = exchange(rig, [(200, FRESH_SEAT), (503, "{}")], { =>
+            let created = value_or_null(try create_seat(s, GAME, rig.client, rig.url))
+            assert at(created, "/session/sessionId") == "\"fresh-seat\""
+            code_of(try s.finish_create("fresh-seat", false))
+        })
+        assert first == "session_cleanup_pending" && is_idle(s)
+        assert (s.discovered_session("fresh-seat") ?? core_app.json.null()).index("cleanupPending").is_true()
+        assert is_there(kept)
+        assert code_of(try s.stop(json(r#"{"sessionId":"fresh-seat"}"#), json("{}"), test_auth("NVIDIA"), "device")) == "session_cleanup_pending"
+        assert refused_create(s, Atomic.new(0u64)) == "session_cleanup_pending"
+        s.finish_create("other-seat", false)?
+        assert fresh_id(s) == .Some("fresh-seat")
+        let (second, retried) = exchange(rig, [(404, "{}")], { => code_of(try s.finish_create("fresh-seat", false)) })
+        assert second == "ok" && !is_there(kept) && fresh_id(s) == .None
+        assert s.discovered.with { mut known => known.len() == 0 }
+        assert seen.len() == 2 && retried.len() == 1 && seen[1] == retried[0]
+    }
+}
+
+test "accepted allocation is not deleted and unrelated terminal keeps active slot" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let (settled, seen) = exchange(rig, [(200, CREATED_A)], { =>
+            let _ = value_or_null(try create_seat(s, GAME, rig.client, rig.url))
+            code_of(try s.finish_create("A", true))
+        })
+        assert settled == "ok" && seen.len() == 1 && fresh_id(s) == .None
+        clear_active(s, "B")
+        assert at(s.active(), "/session/sessionId") == "\"A\""
+        let server = std.url.parse("${rig.url}/")?
+        let finished = session_info(json(r#"{"session":{"sessionId":"B","status":7}}"#), server, "", "", "device")?
+        assert finished.index("phase").is_str("finished")
+        assert at(finished, "/termination/source") == "\"cloudmatch-session-status\""
+        store_active(s, mut finished, server, "", "", rig.client)?
+        assert at(s.active(), "/session/sessionId") == "\"A\""
+        clear_active(s, "A")
+        assert is_idle(s)
+    }
+}

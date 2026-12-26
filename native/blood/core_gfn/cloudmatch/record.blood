@@ -1,0 +1,131 @@
+/// Records that outlive the program, so a seat allocated just before a crash is not forgotten.
+namespace core_gfn.cloudmatch
+
+const MAX_CLEANUP_RECORD_BYTES: u64 = 16 * 1024
+const UNRESOLVED_FILE: str = "unresolved-allocation.json"
+const WEBRTC_FILE: str = "webrtc-session.json"
+
+/// The account a record belongs to: identity provider, then user.
+@derive(Eq)
+priv struct Owner {
+    idp_id: str
+    user_id: str
+}
+
+priv fn owner_of(auth: core_gfn.gfn.AuthSession) -> Owner {
+    Owner { idp_id: auth.provider.idp_id.clone(), user_id: auth.user.user_id.clone() }
+}
+
+priv fn owner_json(owner: Owner) -> core_app.json.Value {
+    core_app.json.array([core_app.json.string(owner.idp_id), core_app.json.string(owner.user_id)])
+}
+
+/// An allocation whose outcome the service may not know. It is saved before the request goes out.
+priv struct UnresolvedAllocation {
+    owner: Owner
+    provider_code: str
+    provider_base: str
+    allocation_base: str
+    device_id: str
+    session_id: Option<str>
+}
+
+priv fn short(text: str) -> bool { !text.is_empty() && text.len() <= 1024 }
+
+priv fn record_valid(r: UnresolvedAllocation) -> bool {
+    let id_ok = match r.session_id { .Some(id) => valid_session_id(id), .None => true }
+    short(r.owner.idp_id) && short(r.owner.user_id) && short(r.provider_base) && short(r.allocation_base)
+        && short(r.device_id) && r.provider_code.len() <= 1024 && id_ok
+}
+
+/// The allocation's endpoint, if this account's provider vouches for it: the provider's own
+/// endpoint, or an NVIDIA zone the free-tier queue selector can pick though server info omits it.
+priv fn record_base(r: UnresolvedAllocation, auth: core_gfn.gfn.AuthSession) -> Option<std.url.Url> {
+    let .Some(base) = trusted_base(r.allocation_base) else { return .None }
+    if trusted_base(r.provider_base) is .Some(own) { if own.text == base.text { return .Some(own) } }
+    if auth.provider.idp_id != core_gfn.gfn.DEFAULT_IDP_ID || !auth.provider.code.eq_ignore_ascii_case("NVIDIA") { return .None }
+    let suffix = ".cloudmatchbeta.nvidiagrid.net"
+    let .Ok(zone) = try std.text.strip_suffix(base.host, suffix) else { return .None }
+    let .Some(url) = core_gfn.queue_servers.zone_url(std.text.ascii_upper_str(zone)) else { return .None }
+    if url == base.text { .Some(base.clone()) } else { .None }
+}
+
+/// Members in the order the Rust struct declares them, which is not sorted.
+priv fn record_text(r: UnresolvedAllocation) -> str {
+    let text = "{\"owner\":${owner_json(r.owner).to_text()}"
+    text.push(",\"providerCode\":${core_app.json.string(r.provider_code).to_text()}")
+    text.push(",\"providerBase\":${core_app.json.string(r.provider_base).to_text()}")
+    text.push(",\"allocationBase\":${core_app.json.string(r.allocation_base).to_text()}")
+    text.push(",\"deviceId\":${core_app.json.string(r.device_id).to_text()}")
+    text.push(",\"sessionId\":${core_app.json.opt_string(r.session_id).to_text()}}")
+    text
+}
+
+const RECORD_KEYS: [str; 6] = ["owner", "providerCode", "providerBase", "allocationBase", "deviceId", "sessionId"]
+
+priv fn is_record_key(key: str) -> bool {
+    for known in RECORD_KEYS { if known == key { return true } }
+    false
+}
+
+/// Accepts what serde accepts: an object with no unknown member, or the members as an array. Only
+/// the session ID may be missing.
+priv fn record_from(value: core_app.json.Value) -> Option<UnresolvedAllocation> {
+    let fields = value.clone()
+    if value.as_array() is .Some(listed) {
+        if listed.len() > 6 { return .None }
+        fields = core_app.json.empty_object()
+        for i in 0..listed.len() { fields.set(RECORD_KEYS[i], listed[i].clone()) }
+    }
+    let .Some(object) = fields.as_object() else { return .None }
+    for key in object.keys_view() { if !is_record_key(key) { return .None } }
+    let owner = fields.index("owner")
+    if !owner.is_array() || owner.len() != 2 { return .None }
+    let session = fields.index("sessionId")
+    if !session.is_null() && !session.is_string() { return .None }
+    for text in [owner.index_at(0), owner.index_at(1), fields.index("providerCode"), fields.index("providerBase"), fields.index("allocationBase"), fields.index("deviceId")] {
+        if !text.is_string() { return .None }
+    }
+    .Some(UnresolvedAllocation {
+        owner: Owner { idp_id: owner.index_at(0).str_or(""), user_id: owner.index_at(1).str_or("") }
+        provider_code: fields.index("providerCode").str_or("")
+        provider_base: fields.index("providerBase").str_or("")
+        allocation_base: fields.index("allocationBase").str_or("")
+        device_id: fields.index("deviceId").str_or("")
+        session_id: if session.is_null() { .None } else { .Some(session.str_or("")) }
+    })
+}
+
+/// Whether the record names a two-part owner of short, non-empty texts.
+priv fn has_owner(record: core_app.json.Value) -> bool {
+    let owner = record.index("owner")
+    if !owner.is_array() || owner.len() != 2 { return false }
+    for i in 0..2u64 {
+        let part = owner.index_at(i).str_or("")
+        if part.is_empty() || part.len() > 256 { return false }
+    }
+    true
+}
+
+/// A stored record; `None` when it is absent, larger than a record can be, or not JSON.
+priv fn read_record(path: str) -> Option<core_app.json.Value> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CLEANUP_RECORD_BYTES) catch { std.sys.IoError { .. } => return .None }
+    (try core_app.json.parse(bytes)).ok()
+}
+
+/// Replaces the record so that a crash leaves either the old one or the new one.
+priv fn save_record(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if core_app.files.parent(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+    let temporary = std.path.with_extension_in(std.path.host_flavor(), path, "tmp") ?? path
+    core_app.files.write_synced(temporary, 0o666, std.bytes.of_str(text))?
+    std.sys.Fs.rename(temporary, path)?
+    if core_app.files.parent(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
+}
+
+/// Removes the record for good; one that is already gone is fine.
+priv fn remove_record(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { core_app.files.remove_file(path)? } catch { e => if !(e.kind is .NotFound) { fail e } }
+    if core_app.files.parent(path) is .Some(parent) { core_app.files.sync_dir(parent)? }
+}
+
+priv fn sibling(path: str, name: str) -> str { core_app.files.join(core_app.files.parent(path) ?? "", name) }

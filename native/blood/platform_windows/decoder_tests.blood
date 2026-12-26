@@ -1,0 +1,372 @@
+/// The tests that need Media Foundation return at once on other systems.
+namespace platform_windows
+
+fn new_type(media: win.MediaFoundation) -> win.Com<win.IMFMediaType> needs { Host } fails { win.WinError } {
+    media.media_type() catch { e => fail e.plain() }
+}
+
+/// What `format` resolves to on a media type that carries only `values`.
+fn resolved(media: win.MediaFoundation, values: Vec<(win.Guid, u32)>, format: VideoFormat) -> VideoFormat
+    needs { Host } fails { win.WinError } {
+    let media_type = new_type(media)?
+    defer win.Com.release(move media_type)
+    for (key, value) in values { win.set_uint32(media_type, key, value) catch { e => fail e.plain() } }
+    output_color_format(media_type, format)?
+}
+
+/// What `fallback` resolves to on the input type built for `format`.
+fn resolved_input(media: win.MediaFoundation, format: VideoFormat, fallback: VideoFormat) -> VideoFormat
+    needs { Host } fails { win.WinError } {
+    let media_type = video_input_type(media, format)?
+    defer win.Com.release(move media_type)
+    output_color_format(media_type, fallback)?
+}
+
+test "a provisional NV12 output lets HDR start but never passes as validated output" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let negotiated = hdr_stream()
+        let aperture = VideoAperture.new(1920, 1080, .None)?
+        let media_type = video_input_type(runtime.media(), negotiated)?
+        defer win.Com.release(move media_type)
+        let provisional = output_media_format(media_type, negotiated, aperture, .Nv12, true)?
+        assert provisional.pixel_format == .Nv12
+        assert (try output_media_format(media_type, negotiated, aperture, .Nv12, false)) is .Err(_)
+        assert (try validate_decoded_output_format(win.DXGI_FORMAT_NV12, .Nv12, .P010)) is .Err(_)
+        assert output_media_format(media_type, negotiated, aperture, .P010, false)? == negotiated
+
+        win.set_uint32(media_type, win.MF_MT_TRANSFER_FUNCTION, win.MF_VIDEO_TRANS_FUNC_709)?
+        assert (try output_media_format(media_type, negotiated, aperture, .Nv12, true)) is .Ok(_)
+        let sdr = output_media_format(media_type, negotiated, aperture, .P010, false)?
+        assert sdr.transfer_function == .Sdr && sdr.pixel_format == .P010
+    } }
+}
+
+test "a chroma fallback takes the colour the decoder really reports" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let negotiated = VideoFormat { pixel_format: .Y410, chroma_format: .Cs444, ..hdr_stream() }
+        let aperture = VideoAperture.new(1920, 1080, .None)?
+        let media_type = video_input_type(runtime.media(), negotiated)?
+        defer win.Com.release(move media_type)
+        win.set_uint32(media_type, win.MF_MT_TRANSFER_FUNCTION, win.MF_VIDEO_TRANS_FUNC_HLG)?
+        win.set_uint32(media_type, win.MF_MT_VIDEO_NOMINAL_RANGE, win.MF_NOMINAL_RANGE_0_255)?
+        let output = output_media_format(media_type, negotiated, aperture, .P010, false)?
+        assert output.pixel_format == .P010 && output.chroma_format == .Cs420
+        assert output.transfer_function == .Hlg && output.full_range
+        validate_decoded_output_format(win.DXGI_FORMAT_P010, output.pixel_format, negotiated.pixel_format)?
+
+        win.set_uint32(media_type, win.MF_MT_TRANSFER_FUNCTION, win.MF_VIDEO_TRANS_FUNC_709)?
+        let sdr = output_media_format(media_type, negotiated, aperture, .P010, false)?
+        assert sdr.transfer_function == .Sdr && sdr.pixel_format == .P010
+
+        win.set_uint32(media_type, win.MF_MT_TRANSFER_FUNCTION, 999)?
+        let unknown = output_media_format(media_type, negotiated, aperture, .P010, false)?
+        assert unknown.transfer_function == negotiated.transfer_function
+        assert unknown.pixel_format == .P010 && unknown.full_range
+    } }
+}
+
+test "missing colour keeps the negotiated values and reported colour replaces them" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let media = runtime.media()
+        let format = hdr_stream()
+        assert resolved(media, [], format)? == format
+        assert resolved(media, [
+            (win.MF_MT_TRANSFER_FUNCTION, 0), (win.MF_MT_VIDEO_PRIMARIES, 0)
+            (win.MF_MT_YUV_MATRIX, 0), (win.MF_MT_VIDEO_NOMINAL_RANGE, 0)
+        ], format)? == format
+        let updated = resolved(media, [
+            (win.MF_MT_TRANSFER_FUNCTION, win.MF_VIDEO_TRANS_FUNC_HLG)
+            (win.MF_MT_VIDEO_NOMINAL_RANGE, win.MF_NOMINAL_RANGE_0_255)
+        ], format)?
+        assert updated.transfer_function == .Hlg && updated.full_range
+
+        let sdr = VideoFormat { transfer_function: .Sdr, color_primaries: .Bt709, color_matrix: .Bt709, ..format }
+        assert resolved_input(media, format, sdr)? == format
+        assert resolved_input(media, sdr, format)? == sdr
+        let hlg = VideoFormat { transfer_function: .Hlg, ..format }
+        assert resolved_input(media, format, format)? == format
+        assert resolved_input(media, hlg, hlg)? == hlg
+    } }
+}
+
+test "reported chroma siting is kept and unknown siting falls back" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let media = runtime.media()
+        let format = hdr_stream()
+        let progressive = win.MF_VIDEO_CHROMA_SUBSAMPLING_PROGRESSIVE_CHROMA
+        let cases: [(u32, VideoChromaSiting); 5] = [
+            (0, .Left)
+            (win.MF_VIDEO_CHROMA_SUBSAMPLING_MPEG2, .Left)
+            (win.MF_VIDEO_CHROMA_SUBSAMPLING_COSITED, .TopLeft)
+            (win.MF_VIDEO_CHROMA_SUBSAMPLING_MPEG2 | progressive, .Left)
+            (win.MF_VIDEO_CHROMA_SUBSAMPLING_COSITED | progressive, .TopLeft)
+        ]
+        for (value, expected) in cases {
+            assert resolved(media, [(win.MF_MT_VIDEO_CHROMA_SITING, value)], format)?.chroma_siting == expected
+            let negotiated = VideoFormat { chroma_siting: expected, ..format }
+            assert resolved_input(media, negotiated, format)?.chroma_siting == expected
+        }
+        for value in [1u32, 2, 4, 6, 8, 999] {
+            assert resolved(media, [(win.MF_MT_VIDEO_CHROMA_SITING, value)], format)? == format
+        }
+    } }
+}
+
+test "a switch to SDR without a matrix uses BT.709 and a mismatched matrix is refused" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let media = runtime.media()
+        let hdr = hdr_stream()
+        let sdr = VideoFormat { transfer_function: .Sdr, color_primaries: .Bt709, color_matrix: .Bt709, ..hdr }
+        let transfer = (win.MF_MT_TRANSFER_FUNCTION, win.MF_VIDEO_TRANS_FUNC_709)
+        let primaries = (win.MF_MT_VIDEO_PRIMARIES, win.MF_VIDEO_PRIMARIES_BT709)
+        assert resolved(media, [transfer, primaries], hdr)? == sdr
+        assert resolved(media, [transfer, primaries, (win.MF_MT_YUV_MATRIX, 0)], hdr)? == sdr
+        let bt2020 = (win.MF_MT_YUV_MATRIX, win.MF_VIDEO_TRANSFER_MATRIX_BT2020_10)
+        assert (try resolved(media, [transfer, primaries, bt2020], hdr)) is .Err(_)
+    } }
+}
+
+test "HDR with SDR colour or 8-bit output is refused" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let media = runtime.media()
+        let format = hdr_stream()
+        assert (try resolved(media, [(win.MF_MT_VIDEO_PRIMARIES, win.MF_VIDEO_PRIMARIES_BT709)], format)) is .Err(_)
+        assert (try resolved(media, [(win.MF_MT_YUV_MATRIX, win.MF_VIDEO_TRANSFER_MATRIX_BT709)], format)) is .Err(_)
+        assert (try resolved(media, [], VideoFormat { pixel_format: .Nv12, ..format })) is .Err(_)
+    } }
+}
+
+test "unsupported colour values fall back one field at a time" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let media = runtime.media()
+        let format = hdr_stream()
+        let unsupported: [(win.Guid, u32); 5] = [
+            (win.MF_MT_TRANSFER_FUNCTION, 999), (win.MF_MT_VIDEO_PRIMARIES, 999), (win.MF_MT_YUV_MATRIX, 999)
+            (win.MF_MT_VIDEO_NOMINAL_RANGE, 3), (win.MF_MT_VIDEO_CHROMA_SITING, 999)
+        ]
+        let all: Vec<(win.Guid, u32)> = []
+        for (key, value) in unsupported {
+            assert resolved(media, [(key, value)], format)? == format
+            all.push((key, 0xFFFF_FFFF))
+        }
+        assert resolved(media, all, format)? == format
+        all.push((win.MF_MT_TRANSFER_FUNCTION, win.MF_VIDEO_TRANS_FUNC_HLG))
+        all.push((win.MF_MT_VIDEO_NOMINAL_RANGE, win.MF_NOMINAL_RANGE_0_255))
+        all.push((win.MF_MT_VIDEO_CHROMA_SITING, win.MF_VIDEO_CHROMA_SUBSAMPLING_COSITED))
+        assert resolved(media, all, format)?
+            == VideoFormat { transfer_function: .Hlg, full_range: true, chroma_siting: .TopLeft, ..format }
+    } }
+}
+
+test "a colour attribute of the wrong type is an error" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let media_type = new_type(runtime.media())?
+        defer win.Com.release(move media_type)
+        win.set_guid(media_type, win.MF_MT_TRANSFER_FUNCTION, win.MF_MEDIA_TYPE_VIDEO)?
+        assert (try output_color_format(media_type, hdr_stream())) is .Err(_)
+    } }
+}
+
+test "HEVC input types carry the negotiated profile" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let profiles: [(VideoPixelFormat, u32); 4] = [
+            (.Nv12, win.AV_ENC_H265_V_PROFILE_MAIN_420_8), (.P010, win.AV_ENC_H265_V_PROFILE_MAIN_420_10)
+            (.Ayuv, win.AV_ENC_H265_V_PROFILE_MAIN_444_8), (.Y410, win.AV_ENC_H265_V_PROFILE_MAIN_444_10)
+        ]
+        for (pixel_format, profile) in profiles {
+            let format = VideoFormat {
+                pixel_format, chroma_format: chroma_format(pixel_format), frame_rate_numerator: 120
+                average_bitrate: 75_000_000
+                ..sdr_stream(.H265)
+            }
+            let hevc = video_input_type(runtime.media(), format)?
+            defer win.Com.release(move hevc)
+            assert win.get_guid(hevc, win.MF_MT_MAJOR_TYPE)? == win.MF_MEDIA_TYPE_VIDEO
+            assert win.get_guid(hevc, win.MF_MT_SUBTYPE)? == win.MF_VIDEO_FORMAT_HEVC
+            assert win.get_uint32(hevc, win.MF_MT_MPEG2_PROFILE)? == profile
+            assert win.get_uint64(hevc, win.MF_MT_FRAME_SIZE)? == pack_pair(2560, 1440)
+            assert win.get_uint64(hevc, win.MF_MT_FRAME_RATE)? == pack_pair(120, 1)
+            assert win.get_uint32(hevc, win.MF_MT_AVG_BITRATE)? == 75_000_000
+            assert win.get_uint64(hevc, win.MF_MT_PIXEL_ASPECT_RATIO)? == pack_pair(1, 1)
+            assert win.get_uint32(hevc, win.MF_MT_INTERLACE_MODE)?
+                == win.MF_VIDEO_INTERLACE_MIXED_INTERLACE_OR_PROGRESSIVE
+            for codec in [VideoCodec.H264, VideoCodec.Av1] {
+                let other = video_input_type(runtime.media(), VideoFormat { codec, ..format })?
+                defer win.Com.release(move other)
+                assert win.get_guid(other, win.MF_MT_SUBTYPE)? == video_subtype(codec)
+                assert (try win.get_uint32(other, win.MF_MT_MPEG2_PROFILE))
+                    == .Err(win.ComError { code: win.MF_E_ATTRIBUTENOTFOUND })
+            }
+        }
+    } }
+}
+
+fn system_memory_sample(media: win.MediaFoundation, corruption: Option<u32>, discontinuity: bool)
+    -> win.Com<win.IMFSample> needs { Host } fails { win.ComError } {
+    let buffer = media.memory_buffer(1)?
+    defer win.Com.release(move buffer)
+    let sample = media.sample()?
+    errdefer win.Com.release(move sample)
+    win.add_buffer(sample, buffer)?
+    if corruption is .Some(value) { win.set_uint32(sample, win.MF_SAMPLE_EXTENSION_FRAME_CORRUPTION, value)? }
+    if discontinuity { win.set_uint32(sample, win.MF_SAMPLE_EXTENSION_DISCONTINUITY, 1)? }
+    sample
+}
+
+test "a corrupted sample is refused before its surface is read" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let format = sdr_stream(.H264)
+        let aperture = VideoAperture.new(format.width, format.height, .None)?
+        let cases: [(Option<u32>, bool); 6] = [
+            (.None, false), (.Some(0), false), (.None, true), (.Some(0), true), (.Some(1), false), (.Some(1), true)
+        ]
+        for (corruption, discontinuity) in cases {
+            let sample = system_memory_sample(runtime.media(), corruption, discontinuity)?
+            let message = ""
+            match try DecodedVideoFrame.from_sample(move sample, format, aperture, format.pixel_format) {
+                .Ok(frame) => frame.release()
+                .Err(e) => { message = e.message.clone() }
+            }
+            assert message == if corruption == .Some(1) {
+                "Media Foundation decoder reported a corrupted output frame"
+            } else {
+                "hardware decoder returned a system-memory buffer instead of a D3D11 surface"
+            }
+        }
+    } }
+}
+
+fn area(x_fraction: u8, x: u8, x_high: u8, y: u8, width: u32, height: u32) -> [u8; 16] {
+    [
+        x_fraction, 0, x, x_high, 0, 0, y, 0
+        (width & 0xFF).to_u8(), (width >> 8).to_u8(), 0, 0, (height & 0xFF).to_u8(), (height >> 8).to_u8(), 0, 0
+    ]
+}
+
+test "the display area handles padding, defaults, precedence and bad offsets" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let runtime = MediaRuntime.start()?
+        defer runtime.stop()
+        let format = VideoFormat { width: 1920, height: 1080, ..sdr_stream(.H264) }
+        let media_type = new_type(runtime.media())?
+        defer win.Com.release(move media_type)
+        let pan_scan = win.MF_MT_PAN_SCAN_APERTURE
+        let display = win.MF_MT_MINIMUM_DISPLAY_APERTURE
+        assert output_aperture(media_type, format)? == VideoAperture.new(1920, 1080, .None)?
+        win.set_uint64(media_type, win.MF_MT_FRAME_SIZE, pack_pair(1920, 1088))?
+        assert output_aperture(media_type, format)?.height == 1088
+        win.set_blob(media_type, display, area(0, 0, 0, 0, 0, 0), 16)?
+        assert output_aperture(media_type, format)?.height == 1088
+        win.set_blob(media_type, win.MF_MT_GEOMETRIC_APERTURE, area(0, 8, 0, 4, 1904, 1080), 16)?
+        assert output_aperture(media_type, format)? == VideoAperture.new(1920, 1088, .Some((8, 4, 1904, 1080)))?
+        win.set_blob(media_type, display, area(0, 8, 0, 4, 1904, 1072), 16)?
+        assert output_aperture(media_type, format)?.height == 1072
+        win.set_blob(media_type, pan_scan, area(0, 8, 0, 4, 1904, 1064), 16)?
+        assert output_aperture(media_type, format)?.height == 1072
+        win.set_uint32(media_type, win.MF_MT_PAN_SCAN_ENABLED, 1)?
+        assert output_aperture(media_type, format)?.height == 1064
+        win.set_blob(media_type, pan_scan, area(1, 8, 0, 4, 1904, 1064), 16)?
+        assert failure(try output_aperture(media_type, format)).contains("fractional")
+        win.set_blob(media_type, pan_scan, area(0, 255, 255, 4, 1904, 1064), 16)?
+        assert failure(try output_aperture(media_type, format)) == "invalid decoder display aperture"
+        win.set_blob(media_type, pan_scan, [0u8], 1)?
+        assert failure(try output_aperture(media_type, format)).contains("blob size")
+    } }
+}
+
+test "hardware profiles keep codec, depth and chroma apart" {
+    let old_gpu: Vec<win.Guid> = [win.D3D11_DECODER_PROFILE_H264_VLD_NOFGT, win.D3D11_DECODER_PROFILE_HEVC_VLD_MAIN]
+    assert hardware_profiles(.H264, .Nv12).any({ p => old_gpu.contains(p) })
+    assert !hardware_profiles(.Av1, .Nv12).any({ p => old_gpu.contains(p) })
+    assert !hardware_profiles(.H265, .P010).any({ p => old_gpu.contains(p) })
+    assert hardware_profiles(.H264, .P010).is_empty()
+    assert hardware_profiles(.Av1, .Y410).is_empty()
+    assert hardware_profiles(.H265, .Y410) != hardware_profiles(.H265, .P010)
+}
+
+test "Media Foundation subtypes keep depth and chroma" {
+    let cases: [(win.Guid, VideoPixelFormat, VideoChromaFormat); 4] = [
+        (win.MF_VIDEO_FORMAT_NV12, .Nv12, .Cs420), (win.MF_VIDEO_FORMAT_P010, .P010, .Cs420)
+        (win.MF_VIDEO_FORMAT_AYUV, .Ayuv, .Cs444), (win.MF_VIDEO_FORMAT_Y410, .Y410, .Cs444)
+    ]
+    for (subtype, pixel_format, chroma) in cases {
+        assert pixel_format_from_subtype(subtype) == .Some(pixel_format)
+        assert chroma_format(pixel_format) == chroma
+    }
+    assert pixel_format_from_subtype(win.MF_VIDEO_FORMAT_H264) is .None
+}
+
+test "ten-bit streams may start on a safe fallback format" {
+    assert output_format_preferences(.P010) == [.P010, .Nv12]
+    assert output_format_preferences(.Y410) == [.Y410, .P010, .Ayuv, .Nv12]
+    assert output_format_preferences(.Nv12) == [.Nv12]
+}
+
+test "decoded output may not lose depth or chroma after startup" {
+    let cases: [(VideoPixelFormat, [bool; 4]); 4] = [
+        (.Nv12, [true, true, true, true]), (.P010, [false, true, false, true])
+        (.Ayuv, [true, false, true, true]), (.Y410, [false, true, false, true])
+    ]
+    for (preferred, accepted) in cases {
+        for i in 0u64..4 {
+            let output = PIXEL_FORMATS[i]
+            let result = try validate_decoded_output_format(decoder_surface_format(output), output, preferred)
+            assert (result is .Ok(_)) == accepted[i]
+            if !accepted[i] {
+                assert failure(result).contains("produced $output")
+                assert failure(result).contains("negotiated $preferred")
+            }
+        }
+    }
+}
+
+test "the decoded surface must match the media type" {
+    let surfaces: [u32; 5] = [
+        win.DXGI_FORMAT_NV12, win.DXGI_FORMAT_P010, win.DXGI_FORMAT_AYUV, win.DXGI_FORMAT_Y410
+        win.DXGI_FORMAT_R8G8B8A8_UNORM
+    ]
+    let pairs: Vec<(VideoPixelFormat, VideoPixelFormat)> = [(.Ayuv, .Nv12), (.Y410, .P010)]
+    for output in PIXEL_FORMATS { pairs.push((output, output)) }
+    for (preferred, output) in pairs {
+        for surface in surfaces {
+            let result = try validate_decoded_output_format(surface, output, preferred)
+            assert (result is .Ok(_)) == (surface == decoder_surface_format(output))
+            if result is .Err(_) { assert failure(result).contains("does not match output media format") }
+        }
+    }
+}
+
+test "an adapter identity is written low half first" {
+    assert luid_bytes(win.luid_value(0x04030201, 0x08070605)) == [1, 2, 3, 4, 5, 6, 7, 8]
+}

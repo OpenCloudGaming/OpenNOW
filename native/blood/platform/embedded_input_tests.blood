@@ -1,0 +1,155 @@
+namespace platform
+
+priv fn gamepad(controller_id: u8, bitmap: u16, buttons: u16) -> CapturedInput {
+    .Gamepad {
+        controller_id, bitmap, buttons, left_trigger: 0, right_trigger: 0, left_stick_x: 0, left_stick_y: 0, right_stick_x: 0, right_stick_y: 0
+    }
+}
+
+priv fn t_refusal(capture: EmbeddedInputCapture, text: str) -> Option<protocol.text_input.TextInputError> needs { std.sys.Clock } {
+    (try capture.submit_text(text)).err()
+}
+
+test "a paste needs capture and a session, and losing the focus cancels it" {
+    provide { std.Unsafe } { provide { EmbeddedInputHost } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let capture = EmbeddedInputCapture.new(queue.share())
+        defer capture.release()
+        assert t_refusal(capture, "paste") == .Some(.Unavailable)
+        let _ = capture.set_active(true, false, 0)
+        assert t_refusal(capture, "paste") == .Some(.Unavailable)
+        queue.set_text_ready(1, true)
+        assert t_refusal(capture, "paste").is_none()
+        assert t_refusal(capture, "again") == .Some(.Busy)
+        let text = queue.take_text(t_paste(queue)) ?? return
+        assert t_refusal(capture, "again") == .Some(.Busy)
+        let _ = capture.set_active(false, false, 0)
+        assert text.is_cancelled()
+        text.release()
+        let _ = capture.set_active(true, false, 0)
+        assert t_refusal(capture, "again").is_none()
+        queue.set_text_ready(1, false)
+        assert queue.take() == .None
+        assert t_refusal(capture, "again") == .Some(.Unavailable)
+    } }
+}
+
+test "a full queue refuses a paste whole and without counting it as lost input" {
+    provide { std.Unsafe } { provide { EmbeddedInputHost } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let capture = EmbeddedInputCapture.new(queue.share())
+        defer capture.release()
+        let _ = capture.set_active(true, false, 0)
+        queue.set_text_ready(1, true)
+        for _ in 0..CAPTURED_INPUT_CAPACITY { capture.submit(.Guide) }
+        assert t_refusal(capture, "paste") == .Some(.Busy)
+        assert !queue.take_overflowed()
+        for _ in 0..CAPTURED_INPUT_CAPACITY { assert queue.take() == .Some(.Guide) }
+        assert queue.take() == .None
+        assert t_refusal(capture, "paste").is_none()
+    } }
+}
+
+test "closing capture lets go of every controller, also in a full queue" {
+    provide { std.Unsafe } { provide { EmbeddedInputHost } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let capture = EmbeddedInputCapture.new(queue.share())
+        defer capture.release()
+        let _ = capture.set_active(true, false, 0)
+        for id in 0..4u8 {
+            capture.submit(gamepad(id, 0x0f0f, 0x1000))
+            assert queue.take() == .Some(gamepad(id, 0x0f0f, 0x1000))
+        }
+        for _ in 0..CAPTURED_INPUT_CAPACITY { capture.submit_local_action(.Guide) }
+        let _ = capture.set_active(false, false, 0)
+        capture.submit(gamepad(0, 0x0f0f, 0x1000))
+        assert !queue.take_overflowed()
+        for _ in 0..CAPTURED_INPUT_CAPACITY { assert queue.take() == .Some(.Guide) }
+        for id in 0..4u8 { assert queue.take() == .Some(gamepad(id, 0x0f0f, 0)) }
+        assert queue.take() == .None
+        let _ = capture.set_active(false, false, 0)
+        assert queue.take() == .None
+    } }
+}
+
+test "triggers and sticks without a button are let go of too" {
+    provide { std.Unsafe } { provide { EmbeddedInputHost } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let capture = EmbeddedInputCapture.new(queue.share())
+        defer capture.release()
+        let _ = capture.set_active(true, false, 0)
+        capture.submit(.Gamepad {
+            controller_id: 0, bitmap: 0x0101, buttons: 0, left_trigger: 255, right_trigger: 128, left_stick_x: 32767, left_stick_y: -32768
+            right_stick_x: 24000, right_stick_y: -24000
+        })
+        let _ = queue.take()
+        let _ = capture.set_active(false, false, 0)
+        assert queue.take() == .Some(gamepad(0, 0x0101, 0))
+        assert queue.take() == .None
+    } }
+}
+
+test "a disconnect after capture closed is heard, and a new capture replays nothing" {
+    provide { std.Unsafe } { provide { EmbeddedInputHost } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let capture = EmbeddedInputCapture.new(queue.share())
+        defer capture.release()
+        for _ in 0..3 {
+            let _ = capture.set_active(true, false, 0)
+            assert queue.take() == .None
+            capture.submit(gamepad(0, 0x0101, 0x1000))
+            let _ = capture.set_active(false, false, 0)
+            assert queue.take() == .Some(gamepad(0, 0x0101, 0))
+            assert queue.take() == .None
+        }
+        capture.submit(gamepad(0, 0, 0))
+        assert queue.take() == .Some(gamepad(0, 0, 0))
+        capture.submit(gamepad(4, 0, 0))
+        capture.submit(.Key { virtual_key: 0x57, modifiers: 0, pressed: true })
+        assert queue.take() == .None
+    } }
+}
+
+priv fn t_hold(move capture: EmbeddedInputCapture) needs { EmbeddedInputHost } {
+    for _ in 0..2_000 { capture.submit(gamepad(0, 0x0101, 0x1000)) }
+    capture.release()
+}
+
+test "a controller on another thread cannot follow the event that lets go of it" {
+    provide { std.Unsafe } { provide { EmbeddedInputHost } {
+        let queue = CapturedInputQueue.new()
+        defer queue.release()
+        let capture = EmbeddedInputCapture.new(queue.share())
+        defer capture.release()
+        for _ in 0..50 {
+            let _ = capture.set_active(true, false, 0)
+            capture.submit(gamepad(0, 0x0101, 0x1000))
+            let started = std.sys.Thread.spawn(capture.share()) { move shared => t_hold(move shared) }
+            let _ = capture.set_active(false, false, 0)
+            match move started {
+                .Ok(producer) => std.sys.Thread.join(move producer)
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    arg.release()
+                    assert false
+                }
+            }
+            assert queue.take() == .Some(gamepad(0, 0x0101, 0))
+            assert queue.take() == .None
+            queue.clear()
+        }
+    } }
+}
+
+test "a raw reader is only for a captured mouse, and on X11 only with a window" {
+    assert x11_raw_capture_enabled(true, true, 42)
+    assert !x11_raw_capture_enabled(true, true, 0)
+    assert !x11_raw_capture_enabled(true, false, 42)
+    assert !x11_raw_capture_enabled(false, true, 42)
+    assert raw_capture_enabled(true, true) && !raw_capture_enabled(false, false)
+}

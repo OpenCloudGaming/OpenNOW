@@ -1,0 +1,33 @@
+/// STUN retransmission timing.
+namespace webrtc.ice
+
+pub const DEFAULT_MAX_RETRANSMITS: u64 = 9
+
+@derive(Copy)
+pub struct StunTiming {
+    pub initial_rto: u64 = 250_000_000
+    pub max_retransmits: u64 = DEFAULT_MAX_RETRANSMITS
+    pub max_rto: u64 = 3_000_000_000
+}
+
+/// The time without any response after which a peer counts as gone.
+pub fn StunTiming.timeout(t: StunTiming) -> u64 {
+    let total: u64 = 0
+    for n in 2..t.max_retransmits + 1 { total = webrtc.after(total, t.resend_delay(n)) }
+    webrtc.after(total, t.last_resend_delay())
+}
+
+/// The wait after `send_count` sends. Rust counts it in whole milliseconds.
+pub fn StunTiming.resend_delay(t: StunTiming, send_count: u64) -> u64 {
+    if send_count == 0 { return 0 }
+    let doublings = std.num.min(send_count - 1, t.max_retransmits)
+    let max = t.max_rto / webrtc.NS_PER_MS
+    let rto = t.initial_rto / webrtc.NS_PER_MS
+    for _ in 0..doublings {
+        if rto == 0 || rto >= max { break }
+        rto *= 2
+    }
+    std.num.min(rto, max) * webrtc.NS_PER_MS
+}
+
+pub fn StunTiming.last_resend_delay(t: StunTiming) -> u64 { t.resend_delay(t.max_retransmits) }

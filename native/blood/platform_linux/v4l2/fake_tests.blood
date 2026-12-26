@@ -1,0 +1,417 @@
+/// A V4L2 memory-to-memory decoder in memory, for tests. It keeps the kernel's rules: capture waits
+/// for the format, a new size ends the old queue with an event and a last buffer, and freeing
+/// buffers that are still mapped is refused.
+namespace platform_linux
+
+/// What one access unit makes the fake do.
+@derive(Copy, Eq)
+enum FakeUnit {
+    /// Starts a stream of this visible size, then shows a picture.
+    Key { width: u32, height: u32, shade: u8 }
+    Picture { shade: u8 }
+    /// Shows a picture the driver marks corrupt.
+    CorruptPicture
+    /// Gives the input buffer back marked corrupt, with no picture.
+    CorruptInput
+}
+
+fn FakeUnit.encode(unit: FakeUnit, timestamp_us: u64) -> EncodedVideoFrame fails { Error } {
+    let data: Vec<u8> = []
+    match unit {
+        .Key { width, height, shade } => {
+            data.push_bytes([0u8, shade])
+            data.push_u32_be(width)
+            data.push_u32_be(height)
+        },
+        .Picture { shade } => data.push_bytes([1u8, shade]),
+        .CorruptPicture => data.push_bytes([2u8, 0]),
+        .CorruptInput => data.push_bytes([3u8, 0]),
+    }
+    EncodedVideoFrame.new(data, timestamp_us, unit is .Key { .. })?
+}
+
+struct FakeDone { index: u32, flags: u32, seconds: i64, microseconds: i64, used: u32 }
+
+struct FakeQueue {
+    streaming: bool = false
+    /// One address per plane per buffer; 0 once freed.
+    memory: Vec<Vec<u64>> = []
+    mapped: u64 = 0
+    waiting: Vec<FakeDone> = []
+    done: Vec<FakeDone> = []
+}
+
+struct FakeV4l2State {
+    path: str = "/dev/video7"
+    multiplanar: bool = true
+    capture_fourcc: u32 = V4L2_NV12
+    /// Instead of streaming and memory-to-memory.
+    capabilities: Option<u32> = .None
+    /// Bytes of padding on each row and rows of padding under the picture.
+    padding: u32 = 32
+    /// How far the visible picture sits from the top left corner.
+    crop: u32 = 0
+    /// Ends a stream size with `EPIPE` alone, as the Raspberry Pi's driver does. A drain still ends
+    /// with a last buffer.
+    without_last_buffer: bool = false
+    /// Never finishes any input.
+    stalled: bool = false
+    /// Fails `request` with `code` once `after` calls of it have worked.
+    fail_request: u64 = 0
+    fail_code: i32 = 0
+    fail_after: u64 = 0
+    /// Refuses the mapping after this many.
+    map_limit: u64 = std.u64.MAX
+    granted: u32 = 32
+    colorspace: u32 = 0
+
+    width: u32 = 0
+    height: u32 = 0
+    input_bytes: u32 = 0
+    output: FakeQueue = FakeQueue {}
+    capture: FakeQueue = FakeQueue {}
+    events: u64 = 0
+    changing: bool = false
+    draining: bool = false
+    ended: bool = false
+    open: u64 = 0
+    maps: u64 = 0
+    stops: u64 = 0
+    closed_with_buffers: bool = false
+}
+
+fn FakeV4l2State.plane_count(s: FakeV4l2State) -> u64 {
+    match s.capture_fourcc { V4L2_NV12M => 2, V4L2_YUV420M => 3, _ => 1 }
+}
+
+fn FakeV4l2State.stride(s: FakeV4l2State) -> u32 { s.width + s.padding }
+fn FakeV4l2State.rows(s: FakeV4l2State) -> u32 { s.height + s.padding }
+
+/// Bytes of capture plane `index`.
+priv fn FakeV4l2State.plane_bytes(s: FakeV4l2State, index: u64) -> u32 {
+    let luma = s.stride() * s.rows()
+    match s.capture_fourcc {
+        V4L2_NV12M => if index == 0 { luma } else { luma / 2 },
+        V4L2_YUV420M => if index == 0 { luma } else { luma / 4 },
+        _ => luma * 3 / 2,
+    }
+}
+
+priv fn is_output(kind: u32) -> bool {
+    kind == v4l2.V4L2_BUF_TYPE_VIDEO_OUTPUT || kind == v4l2.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+}
+
+priv fn FakeQueue.free(mut q: FakeQueue) needs { sys.C } {
+    for planes in q.memory { for address in planes { sys.C.free(address) } }
+    q.memory.clear()
+}
+
+/// Paints a capture buffer: 255 in the padding and the shade in the visible luma, one more in the
+/// first chroma plane and two more in the second.
+priv fn FakeV4l2State.paint(s: FakeV4l2State, planes: Vec<u64>, shade: u8) needs { sys.C } {
+    let (stride, rows) = (s.stride().to_u64(), s.rows().to_u64())
+    let (width, height) = (s.width.to_u64(), s.height.to_u64())
+    let crop = s.crop.to_u64()
+    let luma_bytes = stride * rows
+    for i in 0..planes.len() {
+        let bytes = s.plane_bytes(i).to_u64()
+        let _ = sys.C.copy_in(planes[i], Vec.filled<u8>(bytes, 255), bytes)
+    }
+    paint_rows(planes[0] + crop * stride + crop, stride, height, Vec.filled<u8>(width, shade))
+    let interleaved = s.capture_fourcc is V4L2_NV12 | V4L2_NV12M
+    if interleaved {
+        let pair: Vec<u8> = []
+        for _ in 0..width / 2 { pair.push_bytes([shade + 1, shade + 2]) }
+        let base = if planes.len() == 1 { planes[0] + luma_bytes } else { planes[1] }
+        paint_rows(base + crop / 2 * stride + crop, stride, height / 2, pair)
+    } else {
+        for plane in 1u64..=2 {
+            let packed = planes[0] + luma_bytes + (plane - 1) * luma_bytes / 4
+            let base = if planes.len() == 1 { packed } else { planes[plane] }
+            paint_rows(base + crop / 2 * (stride / 2) + crop / 2, stride / 2, height / 2, Vec.filled<u8>(width / 2, shade + plane.to_u8()))
+        }
+    }
+}
+
+priv fn paint_rows(address: u64, stride: u64, rows: u64, row: Vec<u8>) needs { sys.C } {
+    for y in 0..rows { let _ = sys.C.copy_in(address + y * stride, row, row.len()) }
+}
+
+/// Decodes waiting input until it needs a capture buffer or a new capture queue.
+priv fn FakeV4l2State.run(mut s: FakeV4l2State) needs { sys.C } {
+    while s.output.streaming && !s.stalled && !s.changing && s.output.waiting.len() > 0 {
+        let input = s.output.waiting[0]
+        let unit = sys.load_bytes(s.output.memory[input.index.to_u64()][0], input.used.to_u64())
+        if unit[0] == 0 {
+            let fields = std.bytes.Reader.new(unit[2..])
+            let width = fields.u32_be() ?? 0
+            let height = fields.u32_be() ?? 0
+            if width != s.width || height != s.height {
+                let restarting = s.capture.streaming
+                s.width = width
+                s.height = height
+                s.events += 1
+                s.changing = true
+                if restarting { s.end_capture(!s.without_last_buffer) }
+                return
+            }
+        }
+        if !s.capture.streaming { return }
+        if unit[0] != 3 {
+            if s.capture.waiting.is_empty() { return }
+            let picture = s.capture.waiting.remove(0) ?? s.no_buffer()
+            s.paint(s.capture.memory[picture.index.to_u64()].clone(), unit[1])
+            s.capture.done.push(FakeDone {
+                index: picture.index
+                flags: if unit[0] == 2 { v4l2.V4L2_BUF_FLAG_ERROR } else { 0 }
+                seconds: input.seconds
+                microseconds: input.microseconds
+                used: 1
+            })
+        }
+        let finished = s.output.waiting.remove(0) ?? s.no_buffer()
+        finished.flags = if unit[0] == 3 { v4l2.V4L2_BUF_FLAG_ERROR } else { 0 }
+        s.output.done.push(finished)
+    }
+    if s.draining && s.output.waiting.is_empty() && !s.changing && s.capture.streaming {
+        s.draining = false
+        s.end_capture(true)
+    }
+}
+
+priv fn FakeV4l2State.no_buffer(_s: FakeV4l2State) -> FakeDone { FakeDone { index: 0, flags: 0, seconds: 0, microseconds: 0, used: 0 } }
+
+/// Ends the capture queue, `marked` by an empty last buffer or by nothing but `EPIPE`.
+priv fn FakeV4l2State.end_capture(mut s: FakeV4l2State, marked: bool) {
+    s.ended = true
+    if !marked || s.capture.waiting.is_empty() { return }
+    let last = s.capture.waiting.remove(0) ?? s.no_buffer()
+    last.flags = v4l2.V4L2_BUF_FLAG_LAST
+    last.used = 0
+    s.capture.done.push(last)
+}
+
+priv const EBUSY: i32 = 16
+priv const ENOTTY: i32 = 25
+
+fn FakeV4l2State.ioctl(mut s: FakeV4l2State, request: u64, address: u64) -> i32 needs { Host } {
+    if request == s.fail_request {
+        if s.fail_after == 0 { return s.fail_code }
+        s.fail_after -= 1
+    }
+    match request {
+        v4l2.VIDIOC_QUERYCAP => {
+            let m2m = if s.multiplanar { v4l2.V4L2_CAP_VIDEO_M2M_MPLANE } else { v4l2.V4L2_CAP_VIDEO_M2M }
+            let device_caps = s.capabilities ?? (v4l2.V4L2_CAP_STREAMING | m2m)
+            let found = v4l2.Capability { capabilities: v4l2.V4L2_CAP_DEVICE_CAPS, device_caps }
+            for i in 0u64..4 { found.driver[i] = "fake".byte(i) }
+            for i in 0u64..9 { found.card[i] = "Fake H264".byte(i) }
+            found.store(address)
+        },
+        v4l2.VIDIOC_ENUM_FMT => {
+            let asked = v4l2.FormatDescription.load(address)
+            if asked.index > 1 { return v4l2.EINVAL }
+            let first = if is_output(asked.kind) { v4l2.fourcc(b"MPG2") } else { v4l2.fourcc(b"NV21") }
+            let second = if is_output(asked.kind) { V4L2_H264 } else { s.capture_fourcc }
+            asked.pixelformat = if asked.index == 0 { first } else { second }
+            asked.store(address)
+        },
+        v4l2.VIDIOC_SUBSCRIBE_EVENT => {},
+        v4l2.VIDIOC_G_FMT | v4l2.VIDIOC_S_FMT => s.exchange_format(request == v4l2.VIDIOC_S_FMT, address),
+        v4l2.VIDIOC_G_SELECTION => {
+            let asked = v4l2.Selection.load(address)
+            asked.left = s.crop.to_i32()
+            asked.top = s.crop.to_i32()
+            asked.width = s.width
+            asked.height = s.height
+            asked.store(address)
+        },
+        v4l2.VIDIOC_REQBUFS => return s.request_buffers(address),
+        v4l2.VIDIOC_QUERYBUF => s.describe_buffer(address),
+        v4l2.VIDIOC_QBUF => {
+            let given = v4l2.Buffer.load(address)
+            let used = if s.multiplanar { v4l2.Plane.load(given.m).bytesused } else { given.bytesused }
+            let entry = FakeDone { index: given.index, flags: 0, seconds: given.seconds, microseconds: given.microseconds, used }
+            if is_output(given.kind) { s.output.waiting.push(entry) } else { s.capture.waiting.push(entry) }
+            s.run()
+        },
+        v4l2.VIDIOC_DQBUF => return s.dequeue(address),
+        v4l2.VIDIOC_STREAMON => {
+            if is_output(sys.load_u32(address)) { s.output.streaming = true } else {
+                s.capture.streaming = true
+                s.changing = false
+                s.ended = false
+            }
+            s.run()
+        },
+        v4l2.VIDIOC_STREAMOFF => {
+            s.stops += 1
+            if is_output(sys.load_u32(address)) {
+                s.output.streaming = false
+                s.output.waiting.clear()
+                s.output.done.clear()
+            } else {
+                s.capture.streaming = false
+                s.capture.waiting.clear()
+                s.capture.done.clear()
+            }
+        },
+        v4l2.VIDIOC_DQEVENT => {
+            if s.events == 0 { return v4l2.ENOENT }
+            s.events -= 1
+            v4l2.Event { kind: v4l2.V4L2_EVENT_SOURCE_CHANGE, changes: v4l2.V4L2_EVENT_SRC_CH_RESOLUTION }.store(address)
+        },
+        v4l2.VIDIOC_DECODER_CMD => {
+            if v4l2.DecoderCommand.load(address).cmd != v4l2.V4L2_DEC_CMD_STOP { return v4l2.EINVAL }
+            s.draining = true
+            s.run()
+        },
+        _ => return ENOTTY,
+    }
+    0
+}
+
+priv fn FakeV4l2State.exchange_format(mut s: FakeV4l2State, setting: bool, address: u64) needs { Host } {
+    let kind = sys.load_u32(address)
+    let pixel = address + v4l2.FORMAT_PIXEL
+    if is_output(kind) {
+        if setting {
+            s.input_bytes = if s.multiplanar { v4l2.PixFormatMplane.load(pixel).plane_fmt[0].sizeimage } else { v4l2.PixFormat.load(pixel).sizeimage }
+        }
+        return
+    }
+    if s.multiplanar {
+        let format = v4l2.PixFormatMplane {
+            width: s.stride(), height: s.rows(), pixelformat: s.capture_fourcc
+            num_planes: s.plane_count().to_u8(), colorspace: s.colorspace
+        }
+        for i in 0..s.plane_count() {
+            let halved = i > 0 && s.capture_fourcc == V4L2_YUV420M
+            format.plane_fmt[i].bytesperline = if halved { s.stride() / 2 } else { s.stride() }
+            format.plane_fmt[i].sizeimage = s.plane_bytes(i)
+        }
+        format.store(pixel)
+    } else {
+        v4l2.PixFormat {
+            width: s.stride(), height: s.rows(), pixelformat: s.capture_fourcc
+            bytesperline: s.stride(), sizeimage: s.plane_bytes(0), colorspace: s.colorspace
+        }.store(pixel)
+    }
+}
+
+priv fn FakeV4l2State.request_buffers(mut s: FakeV4l2State, address: u64) -> i32 needs { Host } {
+    let asked = v4l2.RequestBuffers.load(address)
+    let output = is_output(asked.kind)
+    if (if output { s.output.mapped } else { s.capture.mapped }) != 0 { return EBUSY }
+    asked.count = std.num.min(asked.count, s.granted)
+    asked.store(address)
+    if output { s.output.free() } else { s.capture.free() }
+    for _ in 0..asked.count {
+        let planes: Vec<u64> = []
+        if output { planes.push(sys.C.calloc(1, s.input_bytes.to_u64())) } else {
+            for plane in 0..s.plane_count() { planes.push(sys.C.calloc(1, s.plane_bytes(plane).to_u64())) }
+        }
+        if output { s.output.memory.push(planes) } else { s.capture.memory.push(planes) }
+    }
+    0
+}
+
+/// An offset names the queue, the buffer and the plane.
+priv fn FakeV4l2State.describe_buffer(s: FakeV4l2State, address: u64) needs { Host } {
+    let asked = v4l2.Buffer.load(address)
+    let output = is_output(asked.kind)
+    let first = (if output { 0x10_0000u64 } else { 0u64 }) + asked.index.to_u64() * 0x1000
+    let count = if output { 1 } else { s.plane_count() }
+    if s.multiplanar {
+        for plane in 0..count {
+            let length = if output { s.input_bytes } else { s.plane_bytes(plane) }
+            v4l2.Plane { length, m: first + plane * 0x100 }.store(asked.m + plane * std.mem.size_of<v4l2.Plane>())
+        }
+        asked.length = count.to_u32()
+    } else {
+        asked.length = if output { s.input_bytes } else { s.plane_bytes(0) }
+        asked.m = first
+    }
+    asked.store(address)
+}
+
+priv fn FakeV4l2State.dequeue(mut s: FakeV4l2State, address: u64) -> i32 needs { Host } {
+    let asked = v4l2.Buffer.load(address)
+    let output = is_output(asked.kind)
+    let ready = if output { s.output.done.try_remove(0) } else { s.capture.done.try_remove(0) }
+    let .Some(found) = ready else { return if !output && s.ended { v4l2.EPIPE } else { v4l2.EAGAIN } }
+    asked.index = found.index
+    asked.flags = found.flags
+    asked.seconds = found.seconds
+    asked.microseconds = found.microseconds
+    if s.multiplanar && !output {
+        for plane in 0..s.plane_count() {
+            let bytesused = if found.used == 0 { 0 } else { s.plane_bytes(plane) }
+            v4l2.Plane { bytesused }.store(asked.m + plane * std.mem.size_of<v4l2.Plane>())
+        }
+    } else if !output { asked.bytesused = if found.used == 0 { 0 } else { s.plane_bytes(0) } }
+    asked.store(address)
+    s.run()
+    0
+}
+
+layer FakeV4l2(state: Shared<Mutex<FakeV4l2State>>): v4l2.Device needs { Host } {
+    fn open(path: str) -> Result<i32, i32> {
+        state.with_mutex { mut s =>
+            if path != s.path { return Result<i32, i32>.Err(v4l2.ENOENT) }
+            s.open += 1
+            .Ok(1000)
+        }
+    }
+    fn close(_fd: i32) {
+        state.with_mutex { mut s =>
+            s.open -= 1
+            if s.output.memory.len() + s.capture.memory.len() > 0 && s.output.mapped + s.capture.mapped == 0 {
+                s.closed_with_buffers = true
+                s.output.free()
+                s.capture.free()
+            }
+        }
+    }
+    fn ioctl(_fd: i32, request: u64, argument: u64) -> i32 { state.with_mutex { mut s => s.ioctl(request, argument) } }
+    fn map(_fd: i32, _bytes: u64, offset: u64) -> Result<u64, i32> {
+        state.with_mutex { mut s =>
+            if s.maps >= s.map_limit { return Result<u64, i32>.Err(12) }
+            s.maps += 1
+            let index = (offset & 0xf_ffff) >> 12
+            let plane = (offset >> 8) & 15
+            if offset >= 0x10_0000 {
+                s.output.mapped += 1
+                return Result<u64, i32>.Ok(s.output.memory[index][plane])
+            }
+            s.capture.mapped += 1
+            .Ok(s.capture.memory[index][plane])
+        }
+    }
+    fn unmap(address: u64, _bytes: u64) {
+        state.with_mutex { mut s =>
+            let output = s.output.memory.any({ planes => planes.contains(address) })
+            if output { s.output.mapped -= 1 } else { s.capture.mapped -= 1 }
+        }
+    }
+    fn poll(_fd: i32, events: i16, timeout_ms: i32) -> Result<i16, i32> {
+        let ready = state.with_mutex { mut s =>
+            let found: i16 = 0
+            if s.events > 0 { found |= sys.POLLPRI }
+            if s.capture.done.len() > 0 || s.ended { found |= sys.POLLIN }
+            if s.output.done.len() > 0 { found |= sys.POLLOUT }
+            found & events
+        }
+        if ready == 0 { std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64())) }
+        .Ok(ready)
+    }
+    fn number(_fd: i32) -> Result<(u32, u32), i32> { .Ok((81, 7)) }
+    fn names(_directory: str) -> Result<Vec<str>, i32> { .Ok([]) }
+}
+
+/// What must be true once a decoder is gone, whatever happened to it.
+fn fake_is_clean(state: Shared<Mutex<FakeV4l2State>>) -> bool {
+    state.with_mutex { mut s =>
+        s.open == 0 && s.output.mapped == 0 && s.capture.mapped == 0 && s.output.memory.is_empty() && s.capture.memory.is_empty()
+    }
+}

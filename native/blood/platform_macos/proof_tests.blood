@@ -1,0 +1,176 @@
+/// Proof that Blood can receive a VideoToolbox callback and message Metal objects.
+namespace platform_macos
+
+priv const PROOF_SPS: [u8; 23] = [
+    0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03,
+    0x00, 0x04, 0x00, 0x00, 0x03, 0x01, 0xe2, 0x3c, 0x48, 0x99, 0x20,
+]
+priv const PROOF_PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20]
+priv const PROOF_AVCC: [u8; 27] = [
+    0, 0, 0, 23,
+    0x65, 0x88, 0x84, 0x04, 0xbc, 0x98, 0xa0, 0x00, 0x38, 0xa3, 0x27, 0x27, 0x27, 0x5d,
+    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+]
+
+priv struct ProofFrames {
+    status: Vec<i32>
+    formats: Vec<u32>
+    sizes: Vec<(u64, u64, u64, u64)>
+    times: Vec<(i64, i32, i64)>
+    surfaces: u64
+}
+
+priv extern service ProofSymbols {
+    @c_symbol("opennow_blood_macos_proof_output")
+    fn output() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, move CmTime, move CmTime) -> ()>;
+}
+
+@target(os: "macos")
+@c_fn("opennow_blood_macos_proof_output")
+pub fn proof_output(refcon: Option<std.ffi.Ptr<u8>>, _source: Option<std.ffi.Ptr<u8>>, status: i32, _flags: u32, image: Option<Ref>, move presentation: CmTime, move duration: CmTime) {
+    let .Some(context) = refcon else { return }
+    provide { Media } {
+        let _ = std.hot.try_with_box<Shared<Mutex<ProofFrames>>, ()>(context.raw()) { owner =>
+            owner.with_mutex { mut frames =>
+                frames.status.push(status)
+                if image is .Some(buffer) {
+                    frames.formats.push(Media.pixel_format(buffer))
+                    frames.sizes.push((Media.plane_width(buffer, 0), Media.plane_height(buffer, 0), Media.plane_width(buffer, 1), Media.plane_height(buffer, 1)))
+                    if Media.surface(buffer).is_some() { frames.surfaces += 1 }
+                }
+                frames.times.push((presentation.value, presentation.timescale, duration.value))
+            }
+        }
+    }
+}
+
+priv fn publish_frames(move frames: Shared<Mutex<ProofFrames>>) -> u64 {
+    match move std.hot.try_box_new_shared<Shared<Mutex<ProofFrames>>>(move frames) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            Shared.release_mutex(move refused)
+            assert false
+            0
+        }
+    }
+}
+
+priv fn publish_counter(move counter: Shared<Atomic<u64>>) -> u64 {
+    match move std.hot.try_box_new_shared<Shared<Atomic<u64>>>(move counter) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            Shared.release_atomic(move refused)
+            assert false
+            0
+        }
+    }
+}
+
+priv fn keep<T>(_value: T) {}
+
+priv fn must(value: Option<Ref>) -> Ref {
+    let .Some(found) = value else {
+        assert false
+        return Ref { raw: 0 }
+    }
+    found
+}
+
+priv fn proof_dictionary(keys: [Ref], values: [Ref]) -> Ref needs { Cf } {
+    must(Cf.dictionary(.None, keys, values, keys.len().to_i64(), Cf.key_callbacks(), Cf.value_callbacks()))
+}
+
+@target(os: "macos")
+@tag("video-decoder")
+test "VideoToolbox hardware decode calls back into Blood with IOSurface frames" {
+    provide { Cf, Media, Toolbox, ProofSymbols, std.Unsafe, std.sys.Host } {
+        assert Toolbox.hardware_supported(0x61766331) != 0
+        let sps: Vec<u8> = PROOF_SPS[0..23].to_vec()
+        let pps: Vec<u8> = PROOF_PPS[0..5].to_vec()
+        let sets: [std.ffi.Ptr<u8>; 2] = [Media.address(sps, sps, 0), Media.address(pps, pps, 0)]
+        let sizes: [u64; 2] = [23, 5]
+        let described: Option<Ref> = .None
+        assert Media.h264_description(.None, 2, sets, sizes, 4, mut described) == 0
+        keep(sps)
+        keep(pps)
+        let description = must(described)
+
+        let wanted: [i32; 1] = [0x34323076]
+        let number = must(Cf.number(.None, 3, wanted))
+        let yes = Cf.true_value().read()
+        let empty = proof_dictionary([], [])
+        let destination = proof_dictionary([Media.pixel_format_key().read(), Media.metal_key().read(), Media.surface_key().read()], [number, yes, empty])
+        let decoder = proof_dictionary([Toolbox.require_hardware_key().read()], [yes])
+
+        let frames = Shared.new_mutex(ProofFrames { status: [], formats: [], sizes: [], times: [], surfaces: 0 })
+        let context = publish_frames(move frames.share())
+        let record = DecompressionCallbackRecord { callback: ProofSymbols.output(), refcon: context }
+        let created: Option<Ref> = .None
+        assert Toolbox.create(.None, description, .Some(decoder), .Some(destination), record, mut created) == 0
+        let session = must(created)
+
+        let blocked: Option<Ref> = .None
+        assert Media.block_buffer(.None, .None, 27, .None, .None, 0, 27, 0, mut blocked) == 0
+        let block = must(blocked)
+        assert Media.replace_bytes(PROOF_AVCC[0..27], block, 0, 27) == 0
+        let invalid = CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
+        let timing = CmSampleTiming {
+            duration: CmTime { value: 1500, timescale: 90_000, flags: 1, epoch: 0 }
+            presentation: CmTime { value: 90_000, timescale: 90_000, flags: 1, epoch: 0 }
+            decode: invalid
+        }
+        let sampled: Option<Ref> = .None
+        assert Media.sample_ready(.None, block, description, 1, 1, timing, 1, [27], mut sampled) == 0
+        let sample = must(sampled)
+        for _ in 0..3 {
+            assert Toolbox.decode(session, sample, 1, .None, .None) == 0
+            assert Toolbox.wait(session) == 0
+        }
+        Toolbox.invalidate(session)
+
+        let seen = frames.with_mutex { mut held => (held.status.clone(), held.formats.clone(), held.sizes.clone(), held.times.clone(), held.surfaces) }
+        std.sys.Stdio.eprintln("VideoToolbox: ${seen.0.len()} callbacks, ${seen.4} IOSurface frames")
+        assert seen.0 == [0, 0, 0]
+        assert seen.1 == [0x34323076, 0x34323076, 0x34323076]
+        assert seen.2 == [(64, 64, 32, 32), (64, 64, 32, 32), (64, 64, 32, 32)]
+        assert seen.3 == [(90_000, 90_000, 1500), (90_000, 90_000, 1500), (90_000, 90_000, 1500)]
+        assert seen.4 == 3
+
+        for value in [sample, block, session, decoder, destination, empty, number, description] { Cf.release(value) }
+        if std.hot.try_box_into_inner<Shared<Mutex<ProofFrames>>>(context) is .Some(owner) {
+            Shared.release_mutex(move owner)
+        }
+        Shared.release_mutex(move frames)
+    }
+}
+
+@target(os: "macos")
+test "Metal objects answer messages and run a Blood completion block" {
+    provide { Cf, Metal, objc.BlockSys, objc.DarwinBlockRuntime, objc.Runtime, objc.DarwinAutoreleasePool, std.sys.Host } {
+        let finished = objc.with_autorelease_pool() {
+            let device = must(Metal.system_device())
+            let name = Metal.text(must(Metal.name(device))) ?? ""
+            std.sys.Stdio.eprintln("Metal device: $name")
+            assert name.len() > 0
+            let queue = must(Metal.new_queue(device))
+            let command = must(Metal.command_buffer(queue))
+            let done = Shared.new_atomic<u64>(0)
+            let handle = publish_counter(move done.share())
+            let block = Metal.block { finished =>
+                let state = Metal.status(finished)
+                let _ = std.hot.try_with_box<Shared<Atomic<u64>>, ()>(handle) { counter => counter.with { value => value.store(state, .Release) } }
+            }
+            Metal.on_completed(command, block)
+            objc.block_release(move block)
+            Metal.commit(command)
+            Metal.wait(command)
+            let states = (Metal.status(command), done.with { value => value.load(.Acquire) })
+            if std.hot.try_box_into_inner<Shared<Atomic<u64>>>(handle) is .Some(counter) { Shared.release_atomic(move counter) }
+            Shared.release_atomic(move done)
+            Cf.release(queue)
+            Cf.release(device)
+            states
+        }
+        assert finished == (4, 4)
+    }
+}

@@ -1,0 +1,104 @@
+/// The messages the core sends to the shell, and the order they leave in.
+namespace core_app.rpc
+
+/// An event for the shell, sent next to an answer.
+pub struct Event {
+    pub name: str
+    pub payload: core_app.json.Value
+}
+
+/// What a request produced: its result, and the event that announces the change it made.
+pub struct Answer {
+    pub value: core_app.json.Value
+    pub event: Option<Event>
+}
+
+pub fn Answer.of(move value: core_app.json.Value) -> Answer { Answer { value: move value, event: .None } }
+
+/// An answer whose result is also the event's payload.
+pub fn Answer.announced(move value: core_app.json.Value, name: str) -> Answer {
+    let payload = value.clone()
+    Answer { value: move value, event: .Some(Event { name: name.clone(), payload: move payload }) }
+}
+
+/// A place to send messages from any thread. The writer thread sends them out in this order.
+pub struct Output {
+    priv sink: std.sync.Sink<core_app.json.Value>
+}
+
+pub fn Output.to(messages: std.sync.Channel<core_app.json.Value>) -> Output { Output { sink: messages.sink() } }
+
+pub fn Output.share(o: Output) -> Output { Output { sink: o.sink.share() } }
+
+pub fn Output.release(move o: Output) {
+    let Output { sink } = move o
+    sink.release()
+}
+
+/// Queues a message without waiting; false once the shell can no longer be reached.
+pub fn Output.send(o: Output, move message: core_app.json.Value) -> bool {
+    match move o.sink.try_send(move message) { .Ok(_) => true, .Err(_) => false }
+}
+
+pub fn Output.event(o: Output, name: str, move payload: core_app.json.Value) -> bool {
+    o.send(message("event").with("name", core_app.json.string(name)).with("payload", move payload).into_value())
+}
+
+pub fn Output.result(o: Output, id: str, move value: core_app.json.Value) -> bool {
+    o.send(message("response").with("id", core_app.json.string(id)).with("ok", core_app.json.bool(true)).with("result", move value).into_value())
+}
+
+pub fn Output.refuse(o: Output, id: str, code: str, reason: str) -> bool {
+    let error = core_app.json.Object.new().with("code", core_app.json.string(code)).with("message", core_app.json.string(reason))
+    o.send(message("response").with("id", core_app.json.string(id)).with("ok", core_app.json.bool(false)).with("error", error.into_value()).into_value())
+}
+
+priv fn message(kind: str) -> core_app.json.Object { core_app.json.Object.new().with("type", core_app.json.string(kind)) }
+
+/// Sends a finished request's event and response. A `settings.changed` event goes first, because the
+/// shell starts its next write on the response; every other event follows the response.
+pub fn Output.publish(o: Output, id: str, move result: Result<Answer, core_gfn.gfn.ServiceError>) {
+    match move result {
+        .Ok(answer) => {
+            let Answer { value, event } = move answer
+            match move event {
+                .Some(announced) => {
+                    let Event { name, payload } = move announced
+                    if name == "settings.changed" {
+                        let _ = o.event(name, move payload)
+                        let _ = o.result(id, move value)
+                    } else {
+                        let _ = o.result(id, move value)
+                        let _ = o.event(name, move payload)
+                    }
+                }
+                .None => { let _ = o.result(id, move value) }
+            }
+        }
+        .Err(e) => { let _ = o.refuse(id, e.code, e.message) }
+    }
+}
+
+/// Writes queued messages to standard output, one JSON text per line, until every `Output` is
+/// released or the shell stops reading.
+pub fn write_messages(move messages: std.sync.Channel<core_app.json.Value>) needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        match move (try messages.recv()) {
+            .Ok(message) => {
+                line.clear()
+                message.write_to(mut line)
+                line.push_byte('\n')
+                match try std.sys.Stdio.write_out_no_sigpipe(line) {
+                    .Ok(_) => ()
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("opennow-core: output failed: ${core_app.io_text(e)}")
+                        break
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    messages.release()
+}

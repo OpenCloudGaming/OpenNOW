@@ -1,0 +1,203 @@
+/// Handoff tests from `nvst.rs` and `nvst_recovery_policy.rs`.
+namespace transport
+
+priv fn refused(overrides: str) -> Option<NvstConfigError> fails { std.json.Bad } { refusal_of(handoff(overrides)?) }
+
+priv fn refusal_of(o: std.json.Value) -> Option<NvstConfigError> {
+    try {
+        let _ = NvstVideoConfig.from_legacy_handoff(o, .None)?
+        .None
+    } catch { error => .Some(error) }
+}
+
+priv fn without(o: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if o is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn out_of_range(field: str) -> Option<NvstConfigError> { .Some(.OutOfRange { field: field.clone() }) }
+
+priv fn wrong_type(field: str, expected: str) -> Option<NvstConfigError> { .Some(.InvalidFieldType { field: field.clone(), expected: expected.clone() }) }
+
+priv const ICE: str = r#""pingVersion":6,"localIceUsernameFragment":"loc1","localIcePassword":"local-password-value-01","remoteIceUsernameFragment":"remote01","remoteIcePassword":"remote-password-with-36-byte-value-001""#
+
+test "legacy schema defaults to aes 256 gcm 8 with explicit salt" {
+    let c = config("")?
+    assert c.video_peer == peer() && c.bundle_peer() == peer()
+    assert c.srtp.profile == .AeadAes256Gcm8
+    assert c.srtp.master_salt == hex("00000000000000009ECA935E")
+    assert c.srtp.master_key == hex(TEST_KEY)
+}
+
+test "handoff carries the negotiated hid device mask" {
+    assert config("")?.hid_device_mask == 0
+    assert config(r#""hidDeviceMask":5"#)?.hid_device_mask == 5
+    assert config(r#""hidDeviceMask":4294967295"#)?.hid_device_mask == 0xffff_ffff
+    for text in [r#""hidDeviceMask":-1"#, r#""hidDeviceMask":4294967296"#, r#""hidDeviceMask":"5""#] { assert refused(text)? is .Some(_) }
+}
+
+test "handoff uses distinct routable bundle peer when supplied" {
+    let c = config(r#""videoPeerIp":"169.254.0.21","bundlePeerIp":"198.51.100.20","bundlePeerPort":5006"#)?
+    assert c.video_peer == address("169.254.0.21", 5004)
+    assert c.bundle_peer() == address("198.51.100.20", 5006)
+    assert refused(r#""bundlePeerPort":5006"#)? == .Some(.MissingField { field: "bundlePeerIp" })
+}
+
+test "handoff accepts only explicit standard opus track metadata" {
+    let c = config(r#""audioTrack":{"payloadType":97,"codec":"OPUS","clockRateHz":48000,"channels":2,"mid":"audio-main","ssrc":424242}"#)?
+    assert c.audio_track == .Some(NvstAudioTrack { payload_type: 97, clock_rate_hz: 48_000, channels: 2, mid: "audio-main", ssrc: .Some(424_242) })
+    let plain = config(r#""audioTrack":{"payloadType":97,"codec":"opus","clockRateHz":48000,"channels":1}"#)?
+    assert plain.audio_track is .Some(track) && track.mid == "audio" && track.ssrc is .None
+    for track in [
+        r#"{"payloadType":97,"codec":"proprietary","clockRateHz":48000,"channels":2}"#,
+        r#"{"payloadType":128,"codec":"opus","clockRateHz":48000,"channels":2}"#,
+        r#"{"payloadType":97,"codec":"opus","clockRateHz":44100,"channels":2}"#,
+        r#"{"payloadType":97,"codec":"opus","clockRateHz":48000,"channels":3}"#,
+        r#"{"payloadType":97,"codec":"opus","clockRateHz":48000,"channels":2,"mid":""}"#,
+        r#"{"payloadType":97,"codec":"opus","clockRateHz":48000,"channels":2,"ssrc":0}"#,
+        "null", "[]",
+    ] { assert refused("\"audioTrack\":$track")? == .Some(.InvalidAudioTrack) }
+}
+
+test "ping version six requires all ice credentials" {
+    assert refused(r#""pingVersion":6"#)? == .Some(.MissingField { field: "localIceUsernameFragment" })
+    let c = config(ICE)?
+    assert c.ping_version == .Some(6)
+    assert c.stun_credentials is .Some(s) && s.remote_username_fragment == "remote01" && s.local_password == "local-password-value-01"
+}
+
+test "bundle natt identity is optional bounded and role specific" {
+    let previous = config(ICE)?
+    assert previous.bundle_natt_remote_username is .None && previous.ping_payload.view_of().eq(b"PING")
+    let negotiated = config("$ICE,\"bundleNattRemoteUsername\":\"server47999\"")?
+    assert negotiated.bundle_natt_remote_username == .Some("server47999") && negotiated.ping_payload == previous.ping_payload
+    let long = std.text.repeat("a", MAX_ICE_CREDENTIAL_BYTES + 1)
+    for name in ["", "server:47999", "server\\n47999", long] {
+        assert refused("$ICE,\"bundleNattRemoteUsername\":\"$name\"")? == out_of_range("bundleNattRemoteUsername")
+    }
+    assert refused("$ICE,\"bundleNattRemoteUsername\":123")? == wrong_type("bundleNattRemoteUsername", "string")
+    assert refused("$ICE,\"bundleNattRemoteUsername\":\"server47999\",\"pingVersion\":5")? == out_of_range("bundleNattRemoteUsername")
+}
+
+test "microphone requires explicit bundle negotiation and dtls" {
+    assert !config("")?.microphone_available
+    assert !config(r#""microphoneOnBundle":true"#)?.microphone_available
+    assert config("$ICE,\"microphoneOnBundle\":true,\"remoteDtlsFingerprint\":\"AA:BB\"")?.microphone_available
+    assert !config("$ICE,\"microphoneOnBundle\":false,\"remoteDtlsFingerprint\":\"AA:BB\"")?.microphone_available
+}
+
+test "recovery policy handoff is optional typed and preserved" {
+    assert config("")?.recovery_policy == NvstRecoveryPolicy {}
+    let policy = config(r#""recoveryPolicy":{"refPicInvalidation":false,"streamRecoveryType":2,"framesWithInvalidRefThreshold":4,"enableRecoveryMode":null}"#)?.recovery_policy
+    assert policy == NvstRecoveryPolicy { ref_pic_invalidation: .Some(false), stream_recovery_type: .Some(2), frames_with_invalid_ref_threshold: .Some(4) }
+    for text in [r#"{"refPicInvalidation":"1"}"#, r#"{"refPicInvalidation":1}"#, r#"{"streamRecoveryType":-1}"#, r#"{"framesWithInvalidRefThreshold":4294967296}"#, r#"{"unknown":1}"#, "null"] {
+        assert refused("\"recoveryPolicy\":$text")? == wrong_type("recoveryPolicy", "a recovery policy object")
+    }
+}
+
+test "qos handoff rejects versions without encoders and selects v5 timings" {
+    assert !config("")?.qos_timings_v5
+    assert refused(r#""qosFeedbackVersion":6"#)? == out_of_range("qosFeedbackVersion")
+    assert refused(r#""qosTimingsVersion":4"#)? == out_of_range("qosTimingsVersion")
+    assert refused(r#""qosBlobStatsVersion":8"#)? == out_of_range("qosBlobStatsVersion")
+    let v5 = r#""qosFeedbackVersion":7,"qosTimingsVersion":5,"qosBlobStatsVersion":9"#
+    assert config(v5)?.qos_timings_v5 && !config(v5)?.frame_pacing_feedback
+    assert config("$v5,\"framePacingFeedbackMode\":1")?.frame_pacing_feedback
+    assert !config("$v5,\"framePacingFeedbackMode\":0")?.frame_pacing_feedback
+    assert refused("$v5,\"framePacingFeedbackMode\":2")? == out_of_range("framePacingFeedbackMode")
+    assert config(r#""qosFeedbackVersion":8,"qosTimingsVersion":6,"qosBlobStatsVersion":10"#)?.qos_timings_v5
+    assert refused("$v5,\"qosBlobStatsVersion\":\"9\"")? == wrong_type("qosBlobStatsVersion", "unsigned integer")
+}
+
+test "qos message size handoff defaults clamps and rejects unusable values" {
+    assert config("")?.max_control_report_bytes == MAX_CONTROL_REPORT_BYTES
+    for (offered, selected) in [(106u64, 106u64), (212, 212), (1_071, 1_071), (4_000, 1_071)] {
+        assert config("\"maxQosMessagesSize\":$offered")?.max_control_report_bytes == selected
+    }
+    for offered in [0u64, 56, 105] { assert refused("\"maxQosMessagesSize\":$offered")? == out_of_range("maxQosMessagesSize") }
+    assert refused(r#""maxQosMessagesSize":"212""#)? == wrong_type("maxQosMessagesSize", "unsigned integer")
+}
+
+test "video peer range handoff is bounded and defaults to one port" {
+    let single = config("")?
+    assert single.accepts_video_source(peer()) && !single.accepts_video_source(address("192.0.2.20", 5005))
+    for end in [5004u16, 5005, 5019] {
+        let c = config("\"videoPeerPortEnd\":$end")?
+        assert c.accepts_video_source(address("192.0.2.20", end)) && !c.accepts_video_source(address("192.0.2.20", end + 1))
+    }
+    for end in ["0", "5003", "5020", "65536", "-1", "\"5005\""] { assert refused("\"videoPeerPortEnd\":$end")? is .Some(_) }
+    assert refused(r#""videoPeerPort":65535,"videoPeerPortEnd":65535"#)? is .None
+}
+
+test "startup timeout is optional and bounded by idle timeout and maximum" {
+    assert config("")?.startup_timeout_ns == config("")?.timeout_ns
+    for ms in [500u64, 60_000, 90_000] { assert config("\"startupTimeoutMs\":$ms")?.startup_timeout_ns == ms * MS }
+    for ms in ["0", "499", "90001", "-1", "\"60000\""] { assert refused("\"startupTimeoutMs\":$ms")? is .Some(_) }
+}
+
+test "unified socket handoff rejects a dedicated video socket" {
+    assert refused(r#""unifiedSocket":true,"mjolnirUdpPort":49005"#)? == out_of_range("unifiedSocket")
+    let unified = config(r#""unifiedSocket":true,"mjolnirUdpPort":null"#)?
+    assert unified.unified_socket && unified.mjolnir_udp_port is .None && unified.carries_mjolnir_video()
+    assert !config(r#""unifiedSocket":false"#)?.carries_mjolnir_video()
+    assert refused(r#""unifiedSocket":"yes""#)? == wrong_type("unifiedSocket", "boolean")
+}
+
+test "parses valid legacy nvst and rejects invalid handoffs" {
+    let video = std.json.encode(handoff("")?)
+    let context = protocol.parse_value(std.bytes.of_str("{\"nvstVideo\":$video}"))?
+    assert parse_nvst_video_handoff(context)? is .Some(c) && c.frame_pacing_feedback && c.codec == .H264
+    assert parse_nvst_video_handoff(protocol.parse_value(b"{}")?)? is .None
+    let transport_only = protocol.parse_value(std.bytes.of_str(r#"{"nvstTransport":{"tracks":[]}}"#))?
+    let failed = try { let _ = parse_nvst_video_handoff(transport_only)?; false } catch { error => error == .MissingNvstVideoHandoff }
+    assert failed
+    let bare = std.json.encode(without(handoff("")?, "codec"))
+    let from_settings = protocol.parse_value(std.bytes.of_str("{\"nvstVideo\":$bare,\"settings\":{\"codec\":\" av1 \"}}"))?
+    assert parse_nvst_video_handoff(from_settings)? is .Some(c) && c.codec == .Av1
+    assert refusal_of(without(handoff("")?, "codec")) == .Some(.MissingField { field: "codec" })
+    assert refusal_of(without(handoff("")?, "srtpSaltHex")) == .Some(.MissingField { field: "srtpSaltHex" })
+    assert refused(r#""codec":"VP9""#)? == .Some(.UnsupportedCodec { name: "VP9" })
+}
+
+priv const SHORT_KEY: str = "000102030405060708090A0B0C0D0E0F"
+
+test "every named srtp profile takes the key and salt it needs" {
+    let cases: [(str, str, str, NvstSrtpProfile); 6] = [
+        ("AES_CM_128_HMAC_SHA1_80", SHORT_KEY, TEST_SALT, .AesCm128HmacSha1_80),
+        ("srtp_aes_cm_128_hmac_sha1_32", SHORT_KEY, TEST_SALT, .AesCm128HmacSha1_32),
+        ("AES_CM_256_HMAC_SHA1_80", TEST_KEY, "00000000000000009ECA935E", .AesCm256HmacSha1_80),
+        ("AEAD_AES_128_GCM", SHORT_KEY, "00000000000000009ECA935E", .AeadAes128Gcm),
+        ("AEAD_AES_128_GCM_8", SHORT_KEY, "00000000000000009ECA935E", .AeadAes128Gcm8),
+        ("SRTP_AEAD_AES_256_GCM", TEST_KEY, "00000000000000009ECA935E", .AeadAes256Gcm),
+    ]
+    for (name, key, salt, profile) in cases {
+        let c = config("\"srtpProfile\":\"$name\",\"srtpAesKeyHex\":\"$key\",\"srtpSaltHex\":\"$salt\"")?
+        assert c.srtp.profile == profile
+    }
+    assert refused(r#""srtpProfile":"NULL_HMAC""#)? == .Some(.UnsupportedSrtpProfile { name: "NULL_HMAC" })
+}
+
+test "rejects invalid peer and secret material" {
+    for ip in ["0.0.0.0", "255.255.255.255", "224.0.0.1", "::", "ff02::1", "example.com"] {
+        assert refused("\"videoPeerIp\":\"$ip\"")? == .Some(.InvalidPeerIp { text: ip.clone() })
+    }
+    assert refused(r#""srtpAesKeyHex":"not-a-key""#)? == .Some(.InvalidAesKey)
+    assert refused(r#""srtpProfile":"AEAD_AES_128_GCM","srtpAesKeyHex":"000102030405060708090A0B0C0D0E0G""#)? == .Some(.InvalidAesKey)
+    assert refused(r#""srtpSaltHex":"00""#)? == .Some(.InvalidSrtpSalt)
+}
+
+test "stop causes report operation and os code without endpoints" {
+    assert NvstStopCause.Socket { operation: "bundle-receive", kind: "ConnectionReset", os_code: .Some(10_054) }.text() == "cause=socket operation=bundle-receive kind=ConnectionReset os_code=10054"
+    assert NvstStopCause.Socket { operation: "video-ping-send", kind: "ConnectionAborted", os_code: .None }.text() == "cause=socket operation=video-ping-send kind=ConnectionAborted os_code=none"
+    assert NvstStopCause.WebRtc { operation: "receive", error: "sdp" }.text() == "cause=webrtc operation=receive error=sdp"
+    assert "${NvstStopCause.InputDeliveryFailed}" == "cause=input-delivery-failed"
+}
+
+test "parses all supported nvst video codec names" {
+    assert NvstVideoCodec.parse("AVC")? == .H264
+    assert NvstVideoCodec.parse("HEVC")? == .H265
+    assert NvstVideoCodec.parse("AV1")? == .Av1
+}

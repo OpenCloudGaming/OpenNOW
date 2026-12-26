@@ -1,0 +1,107 @@
+namespace base.http
+
+/// A request being built. Mistakes such as an invalid URL or header fail [[Client.send]], as in reqwest.
+@derive(Eq, Show)
+pub struct Request {
+    priv method: str
+    priv url: str
+    priv headers: Vec<Header>
+    priv body: Option<Vec<u8>>
+    priv timeout: Option<std.time.Duration>
+}
+
+pub fn Request.new(method: str, url: str) -> Request {
+    Request { method: method.clone(), url: url.clone(), headers: [], body: .None, timeout: .None }
+}
+
+pub fn Request.get(url: str) -> Request { Request.new("GET", url) }
+pub fn Request.post(url: str) -> Request { Request.new("POST", url) }
+pub fn Request.put(url: str) -> Request { Request.new("PUT", url) }
+pub fn Request.delete(url: str) -> Request { Request.new("DELETE", url) }
+
+/// Adds a header, keeping any others of the same name.
+pub fn Request.header(mut r: Request, name: str, value: str) {
+    r.headers.push(Header { name: std.text.ascii_lower_str(name), value: value.clone() })
+}
+
+/// Sets a header, replacing any others of the same name.
+pub fn Request.set_header(mut r: Request, name: str, value: str) {
+    let lower = std.text.ascii_lower_str(name)
+    for i in 0..r.headers.len() {
+        if r.headers[i].name == lower {
+            r.headers[i].value = value.clone()
+            let kept = i + 1
+            while kept < r.headers.len() {
+                if r.headers[kept].name == lower { let _ = try r.headers.remove(kept) } else { kept += 1 }
+            }
+            return
+        }
+    }
+    r.headers.push(Header { name: lower, value: value.clone() })
+}
+
+pub fn Request.bearer_auth(mut r: Request, token: str) { r.header("authorization", "Bearer $token") }
+
+pub fn Request.basic_auth(mut r: Request, user: str, password: str) { r.header("authorization", basic(user, password)) }
+
+/// Adds one form-encoded query field to the URL.
+pub fn Request.query(mut r: Request, name: str, value: str) {
+    let url = ""
+    std.url.push_with_query(mut url, r.url, name, value)
+    r.url = url
+}
+
+/// Replaces the client's timeout for this request.
+pub fn Request.timeout(mut r: Request, d: std.time.Duration) { r.timeout = .Some(d) }
+
+pub fn Request.body(mut r: Request, body: [u8]) { r.body = .Some(body.to_vec()) }
+
+/// Sends JSON text, and says so unless a content type is already set.
+pub fn Request.json(mut r: Request, text: str) { r.typed_body("application/json", text) }
+
+/// Sends form-encoded fields, and says so unless a content type is already set.
+pub fn Request.form(mut r: Request, fields: Vec<(str, str)>) {
+    let text = ""
+    for (name, value) in fields {
+        if !text.is_empty() { text.push("&") }
+        std.url.push_query(mut text, name, value)
+    }
+    r.typed_body("application/x-www-form-urlencoded", text)
+}
+
+priv fn Request.typed_body(mut r: Request, content_type: str, text: str) {
+    if find_header(r.headers, "content-type").is_none() { r.header("content-type", content_type) }
+    let bytes: [u8] = text
+    r.body = .Some(bytes.to_vec())
+}
+
+priv fn basic(user: str, password: str) -> str {
+    let raw = "$user:$password"
+    "Basic ${std.enc.base64_str(raw, .Standard)}"
+}
+
+priv fn is_token(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || is_token_mark(b)
+}
+
+priv fn is_token_mark(b: u8) -> bool {
+    for m in bytes_of("!#$%&'*+-.^_`|~") { if m == b { return true } }
+    false
+}
+
+priv fn bytes_of(text: str) -> [u8] from { text } { text }
+
+/// Whether `text` can be a method or a header's name.
+priv fn is_name(text: str) -> bool {
+    for b in bytes_of(text) { if !is_token(b) { return false } }
+    !text.is_empty()
+}
+
+pub fn is_valid(h: Header) -> bool { header_problem(h).is_none() }
+
+/// Why this header cannot be sent. A line break in one would let its value add headers of its own.
+priv fn header_problem(h: Header) -> Option<str> {
+    if !is_name(h.name) { return .Some("invalid header name") }
+    for b in bytes_of(h.value) { if (b < 32 && b != '\t') || b == 127 { return .Some("invalid header value") } }
+    .None
+}

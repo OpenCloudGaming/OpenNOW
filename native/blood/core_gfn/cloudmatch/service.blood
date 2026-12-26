@@ -1,0 +1,402 @@
+namespace core_gfn.cloudmatch
+
+/// What the service calls outside itself: CloudMatch, the recovery files, the log, and the request
+/// it works for.
+pub bundle Online = { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio, core_app.requests.Current }
+
+priv struct SessionState {
+    session_id: str
+    control_base: str
+    zone: str
+    app_id: str
+    info: core_app.json.Value
+    lowest_queue_position: Option<i64>
+}
+
+priv struct ActiveSession {
+    state: SessionState
+    client: base.http.Client
+}
+
+priv struct SessionConflict {
+    owner: Owner
+    received: u64
+    sessions: Vec<core_app.json.Value>
+}
+
+/// A seat that was allocated but that the shell has not accepted yet.
+priv struct FreshAllocation {
+    info: core_app.json.Value
+    server: std.url.Url
+    client: base.http.Client
+    headers: Vec<(str, str)>
+    owner: Owner
+}
+
+/// A seat pending cleanup that a discovery has just seen under its original account.
+priv struct VerifiedCleanup {
+    owner: Owner
+    info: core_app.json.Value
+    client: base.http.Client
+}
+
+/// One account's cloud session: allocation, attach, polling, ads, end, and the recovery of seats
+/// whose allocation or cleanup was interrupted. Threads share it by reference.
+pub struct CloudMatchService {
+    priv client: base.http.Client
+    priv active: Mutex<Option<ActiveSession>>
+    priv discovered: Mutex<Map<str, core_app.json.Value>>
+    priv conflict: Mutex<Option<SessionConflict>>
+    /// Held by a [[CreateAdmission]], and by a discovery while it runs.
+    priv allocating: std.sync.Atomic<bool>
+    priv fresh: Mutex<Option<FreshAllocation>>
+    priv unresolved: Mutex<Option<UnresolvedAllocation>>
+    priv verified_cleanup: Mutex<Option<VerifiedCleanup>>
+    priv cleanup_path: Option<str>
+    priv retained_cleanup: Mutex<Option<core_app.json.Value>>
+    priv webrtc_allocation: Mutex<Option<core_app.json.Value>>
+    /// Always `None` in the program: tests send every request to a local server instead.
+    priv test_control_base: Option<std.url.Url>
+}
+
+/// A service whose recovery records live beside `path`, starting from the ones already there.
+pub fn CloudMatchService.with_cleanup_path(move client: base.http.Client, path: str) -> CloudMatchService needs { std.sys.Fs } {
+    let unresolved: Option<UnresolvedAllocation> = match read_record(sibling(path, UNRESOLVED_FILE)) {
+        .Some(value) => match record_from(value) { .Some(record) => if record_valid(record) { .Some(record) } else { .None }, .None => .None }
+        .None => .None
+    }
+    let webrtc: Option<core_app.json.Value> = match read_record(sibling(path, WEBRTC_FILE)) {
+        .Some(record) => if usable_webrtc_record(record) { .Some(record) } else { .None }
+        .None => .None
+    }
+    let retained: Option<core_app.json.Value> = match read_record(path) {
+        .Some(record) => if usable_cleanup_record(record) { .Some(record) } else { .None }
+        .None => .None
+    }
+    service_from(move client, .Some(path.clone()), move unresolved, move webrtc, move retained)
+}
+
+priv fn usable_webrtc_record(record: core_app.json.Value) -> bool {
+    let id = record.index("sessionId").str_or("")
+    !id.is_empty() && id.len() <= 256 && record.index("transportMode").is_str("webrtc") && has_owner(record)
+}
+
+priv fn usable_cleanup_record(record: core_app.json.Value) -> bool {
+    !record.index("sessionId").str_or("").is_empty() && trusted_base(record.index("streamingBaseUrl").str_or("")).is_some() && has_owner(record)
+}
+
+priv fn service_from(
+    move client: base.http.Client
+    move cleanup_path: Option<str>
+    move unresolved: Option<UnresolvedAllocation>
+    move webrtc: Option<core_app.json.Value>
+    move retained: Option<core_app.json.Value>
+) -> CloudMatchService {
+    CloudMatchService {
+        client: move client
+        active: Mutex.new<Option<ActiveSession>>(.None)
+        discovered: Mutex.new(Map.new<str, core_app.json.Value>())
+        conflict: Mutex.new<Option<SessionConflict>>(.None)
+        allocating: std.sync.Atomic.new(false)
+        fresh: Mutex.new<Option<FreshAllocation>>(.None)
+        unresolved: Mutex.new(move unresolved)
+        verified_cleanup: Mutex.new<Option<VerifiedCleanup>>(.None)
+        cleanup_path: move cleanup_path
+        retained_cleanup: Mutex.new(move retained)
+        webrtc_allocation: Mutex.new(move webrtc)
+        test_control_base: .None
+    }
+}
+
+/// Closes its connections. Records on disk stay for the next start.
+pub fn CloudMatchService.release(move s: CloudMatchService) needs { base.net.Online } {
+    let CloudMatchService { client, active, discovered, conflict, fresh, unresolved, verified_cleanup, retained_cleanup, webrtc_allocation, .. } = move s
+    let _ = Mutex.into_inner(move discovered)
+    let _ = Mutex.into_inner(move conflict)
+    let _ = Mutex.into_inner(move unresolved)
+    let _ = Mutex.into_inner(move retained_cleanup)
+    let _ = Mutex.into_inner(move webrtc_allocation)
+    base.http.Client.release(move client)
+    drop_active(Mutex.into_inner(move active))
+    drop_fresh(Mutex.into_inner(move fresh))
+    drop_verified(Mutex.into_inner(move verified_cleanup))
+}
+
+priv fn drop_active(move old: Option<ActiveSession>) needs { base.net.Online } {
+    if move old is .Some(session) {
+        let ActiveSession { client, .. } = move session
+        base.http.Client.release(move client)
+    }
+}
+
+priv fn drop_fresh(move old: Option<FreshAllocation>) needs { base.net.Online } {
+    if move old is .Some(allocation) {
+        let FreshAllocation { client, .. } = move allocation
+        base.http.Client.release(move client)
+    }
+}
+
+priv fn drop_verified(move old: Option<VerifiedCleanup>) needs { base.net.Online } {
+    if move old is .Some(verified) {
+        let VerifiedCleanup { client, .. } = move verified
+        base.http.Client.release(move client)
+    }
+}
+
+/// `{"session": info}`.
+priv fn session_result(info: core_app.json.Value) -> core_app.json.Value {
+    let result = core_app.json.empty_object()
+    result.set("session", info.clone())
+    result
+}
+
+/// The answer for a session CloudMatch no longer knows.
+priv fn gone_result(session_id: str) -> core_app.json.Value {
+    let termination = core_app.json.empty_object()
+    termination.set("source", core_app.json.string("cloudmatch-http"))
+    termination.set("httpStatus", core_app.json.i64(404))
+    termination.set("sessionId", core_app.json.string(session_id))
+    termination.set("resumable", core_app.json.bool(false))
+    let result = session_result(.Null)
+    result.set("termination", move termination)
+    result
+}
+
+/// `{"session": info}` for the active session, or null.
+pub fn CloudMatchService.active(s: CloudMatchService) -> core_app.json.Value {
+    s.active.with { mut active => match active { .Some(session) => session_result(session.state.info), .None => session_result(.Null) } }
+}
+
+/// The active session and a handle to its client, which the caller releases. Without a session, the
+/// service's own client.
+priv fn current_session(s: CloudMatchService) -> (Option<SessionState>, base.http.Client) {
+    s.active.with { mut active =>
+        match active {
+            .Some(session) => (.Some(session.state.clone()), session.client.share())
+            .None => (.None, s.client.share())
+        }
+    }
+}
+
+priv fn settings_client(s: CloudMatchService, settings: core_app.json.Value) -> base.http.Client needs { Online } fails { core_gfn.gfn.ServiceError } {
+    core_app.proxy.client_for_settings(s.client, settings) catch { core_app.Failure { message } => fail invalid(message) }
+}
+
+priv fn session_url(server: std.url.Url, session_id: str, problem: str) -> std.url.Url fails { core_gfn.gfn.ServiceError } {
+    server.resolve("v2/session/$session_id") catch { _ => fail invalid(problem) }
+}
+
+/// Where a request goes: `url`, except in tests.
+priv fn target(s: CloudMatchService, url: std.url.Url) -> std.url.Url { redirected(s.test_control_base, url) }
+
+priv fn requested_streaming_base(params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession) -> std.url.Url needs { std.sys.Dns, std.sys.Stdio } fails { core_gfn.gfn.ServiceError } {
+    let explicit = params.index("streamingBaseUrl").str_or("")
+    if !is_blank(explicit) { return trusted_cloudmatch_base(explicit)? }
+    let chosen = settings.index("region").str_or("")
+    if chosen.starts_with("https://") { return trusted_cloudmatch_base(chosen)? }
+    let effective = core_gfn.gfn.effective_provider_url(auth.provider)
+    trusted_cloudmatch_base(if is_blank(effective) { DEFAULT_STREAMING_BASE } else { effective })?
+}
+
+priv fn explicit_create_base(params: core_app.json.Value, settings: core_app.json.Value) -> bool {
+    !is_blank(params.index("streamingBaseUrl").str_or("")) || settings.index("region").str_or("").starts_with("https://")
+}
+
+/// The seat's own control host when discovery learned one, else its zone.
+priv fn claim_lookup_base(discovered: Option<core_app.json.Value>, zone_base: std.url.Url) -> std.url.Url {
+    if discovered is .Some(session) { if trusted_learned_server_base(session.index("serverIp").str_or("")) is .Some(server) { return server } }
+    zone_base.clone()
+}
+
+/// Installs `info` as the active session after completing it from what the previous one knew. A
+/// finished session only clears its own entry. `info` ends up as what was stored.
+priv fn store_active(
+    s: CloudMatchService
+    mut info: core_app.json.Value
+    fallback_base: std.url.Url
+    zone: str
+    app_id: str
+    client: base.http.Client
+) -> () needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let .Some(named) = info.index("sessionId").as_str() else { fail upstream("Session result did not include an ID") }
+    let session_id = named.to_owned()
+    if number_is(info.index("status"), 7) {
+        clear_active(s, session_id)
+        return
+    }
+    let (stored, old) = s.active.with { mut active =>
+        let next = info.clone()
+        let lowest: Option<i64> = .None
+        if active is .Some(previous) {
+            preserve_session_profile(mut next, previous.state.info)
+            if previous.state.session_id == session_id {
+                if next.index("keyboardLayout").is_null() { next.set("keyboardLayout", copy_of(previous.state.info, "keyboardLayout")) }
+                lowest = previous.state.lowest_queue_position
+            }
+        }
+        if next.index("queuePosition").as_i64() is .Some(position) {
+            let shown = std.num.min(lowest ?? position, position)
+            next.set("queuePosition", core_app.json.i64(shown))
+            lowest = .Some(shown)
+        }
+        let state = SessionState {
+            session_id: session_id.clone()
+            control_base: next.index("streamingBaseUrl").str_or(fallback_base.text)
+            zone: zone.clone()
+            app_id: app_id.clone()
+            info: next.clone()
+            lowest_queue_position: lowest
+        }
+        (next, std.mem.replace(mut active, .Some(ActiveSession { state, client: client.share() })))
+    }
+    drop_active(move old)
+    info = stored
+}
+
+priv fn clear_active(s: CloudMatchService, session_id: str) needs { base.net.Online } {
+    let old: Option<ActiveSession> = s.active.with { mut active =>
+        let matches = match active { .Some(session) => session.state.session_id == session_id, .None => false }
+        if matches { std.mem.replace(mut active, .None) } else { .None }
+    }
+    drop_active(move old)
+}
+
+pub fn CloudMatchService.discovered_session(s: CloudMatchService, session_id: str) -> Option<core_app.json.Value> {
+    s.discovered.with { mut known => found_in(known, session_id) }
+}
+
+/// The caller's own seat that still has to be ended, if it is this one.
+pub fn CloudMatchService.cleanup_session(s: CloudMatchService, auth: core_gfn.gfn.AuthSession, session_id: str) -> Option<core_app.json.Value> needs { std.sys.Dns, std.sys.Stdio } {
+    let .Some(pending) = pending_cleanup(s, auth) else { return .None }
+    if pending.index("sessionId").is_str(session_id) { .Some(pending) } else { .None }
+}
+
+priv fn found_in(known: Map<str, core_app.json.Value>, session_id: str) -> Option<core_app.json.Value> { (try known.get(session_id)).ok() }
+
+priv fn store_discovered(s: CloudMatchService, sessions: [core_app.json.Value]) {
+    s.discovered.with { mut known =>
+        known.clear()
+        for session in sessions { if session.index("sessionId").as_str() is .Some(id) { known.insert(id.to_owned(), session.clone()) } }
+    }
+}
+
+/// Asks for the session, twice more when the failure may pass.
+priv fn get_session(s: CloudMatchService, client: base.http.Client, server: std.url.Url, session_id: str, headers: Vec<(str, str)>) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let context = "Session polling failed"
+    let url = target(s, session_url(server, session_id, "Invalid CloudMatch polling URL")?)
+    let attempt: u64 = 0
+    loop {
+        match move (try client.send(request_to("GET", url, headers))) {
+            .Ok(response) => {
+                let status = response.status
+                if attempt < 2 && is_transient_status(status) {
+                    base.http.Response.release(move response)
+                } else {
+                    if status == 404 {
+                        base.http.Response.release(move response)
+                        fail error("session_not_found", "The requested GeForce NOW session no longer exists.")
+                    }
+                    return checked_reply(context, read_reply(move response), false)?
+                }
+            }
+            .Err(e) => if attempt == 2 { fail unanswered(context, url, e) }
+        }
+        std.sys.Clock.sleep(std.time.millis(if attempt == 0 { 250 } else { 750 }))
+        attempt += 1
+    }
+}
+
+/// `get_session` at `base`, then at the seat's zone unless that is the same or the account was refused.
+/// Answers the endpoint that worked as well.
+priv fn get_session_near(s: CloudMatchService, client: base.http.Client, server: std.url.Url, zone_base: std.url.Url, session_id: str, headers: Vec<(str, str)>) -> (core_app.json.Value, std.url.Url) needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    match move (try get_session(s, client, server, session_id, headers)) {
+        .Ok(payload) => (payload, server.clone())
+        .Err(e) => {
+            if server.text == zone_base.text || is_auth_failure(e) { fail e }
+            (get_session(s, client, zone_base, session_id, headers)?, zone_base.clone())
+        }
+    }
+}
+
+priv fn set_phase(mut info: core_app.json.Value) {
+    let phase = session_phase(info.index("status").as_i64() ?? 0)
+    info.set("phase", core_app.json.string(phase))
+}
+
+/// Asks CloudMatch how the session is doing.
+pub fn CloudMatchService.poll(s: CloudMatchService, params: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let (current, client) = current_session(s)
+    defer base.http.Client.release(move client)
+    let session_id = params.index("sessionId").str_or("")
+    if session_id.is_empty() {
+        let .Some(state) = current else { fail invalid("session.poll requires sessionId") }
+        session_id = state.session_id.clone()
+    }
+    check_allocation_owner(s, session_id, auth)?
+    let .Some(state) = current else { fail invalid("No active session control endpoint") }
+    let server = trusted_cloudmatch_base(state.control_base)?
+    let headers = cloudmatch_headers(session_token(auth), device_id)?
+    let payload: core_app.json.Value = .Null
+    match move (try get_session(s, client, server, session_id, headers)) {
+        .Ok(found) => { payload = found }
+        .Err(e) => {
+            if e.code != "session_not_found" { fail e }
+            let _ = complete_stop(s, session_id)?
+            return gone_result(session_id)
+        }
+    }
+    if !payload.index("session").index("sessionId").is_str(session_id) { fail upstream("CloudMatch returned a different session ID") }
+    let info = session_info(payload, server, state.zone, state.app_id, device_id)?
+    if number_is(info.index("status"), 7) { clear_allocation_record(s, .Some(session_id))? }
+    preserve_session_profile(mut info, state.info)
+    set_phase(mut info)
+    if state.info.index("resumePending").is_true() { mark_resume_progress(mut info) }
+    store_active(s, mut info, server, state.zone, state.app_id, client)?
+    remember_webrtc_allocation(s, info, auth)?
+    session_result(info)
+}
+
+/// Reports what became of an advertisement shown in the queue.
+pub fn CloudMatchService.report_ad(s: CloudMatchService, params: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let (current, client) = current_session(s)
+    defer base.http.Client.release(move client)
+    let session_id = ""
+    if params.index("sessionId").as_str() is .Some(id) { session_id = id.to_owned() } else {
+        let .Some(state) = current else { fail invalid("session.ad.report requires sessionId") }
+        session_id = state.session_id.clone()
+    }
+    let action: i64 = match params.index("action").str_or("") {
+        "start" => 1
+        "pause" => 2
+        "resume" => 3
+        "finish" => 4
+        "cancel" => 5
+        _ => fail invalid("Unknown session ad action")
+    }
+    let ad_id = params.index("adId").str_or("")
+    if ad_id.is_empty() { fail invalid("session.ad.report requires adId") }
+    let .Some(state) = current else { fail invalid("No active session control endpoint") }
+    let .Some(server) = trusted_base(state.control_base) else { fail invalid("No active session control endpoint") }
+    let url = target(s, session_url(server, session_id, "Invalid session ad update URL")?)
+    let update = core_app.json.empty_object()
+    update.set("adId", core_app.json.string(ad_id))
+    update.set("adAction", core_app.json.i64(action))
+    update.set("clientTimestamp", core_app.json.i64(params.index("clientTimestamp").as_i64() ?? unix_seconds()))
+    for key in ["watchedTimeInMs", "pausedTimeInMs"] {
+        if params.index(key).as_i64() is .Some(value) { update.set(key, core_app.json.i64(std.num.max(value, 0))) }
+    }
+    if text_of(params.index("cancelReason")) is .Some(reason) { update.set("cancelReason", core_app.json.string(reason)) }
+    let body = core_app.json.empty_object()
+    body.set("action", core_app.json.i64(6))
+    body.set("adUpdates", core_app.json.array([move update]))
+    let request = request_to("PUT", url, cloudmatch_headers(session_token(auth), device_id)?)
+    request.json(body.to_text())
+    let response = client.send(request) catch { e => fail unanswered("Session ad update failed", url, e) }
+    let payload = checked_reply("Session ad update failed", read_reply(move response), false)?
+    let info = session_info(payload, server, state.zone, state.app_id, device_id)?
+    set_phase(mut info)
+    store_active(s, mut info, server, state.zone, state.app_id, client)?
+    session_result(info)
+}
+
+priv fn unix_seconds() -> i64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0) }

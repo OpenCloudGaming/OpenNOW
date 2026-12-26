@@ -1,0 +1,147 @@
+/// Optional MetalFX spatial scaling, looked up at run time because older systems and devices lack it.
+namespace platform_macos
+
+priv const FRAMEWORK: std.ffi.CStr = c"/System/Library/Frameworks/MetalFX.framework/MetalFX"
+priv const LOAD_LAZY_LOCAL: i32 = 5
+priv const PERCEPTUAL: i64 = 0
+
+pub shareable extern service MetalFx {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn class_named(name: std.ffi.CStr) -> Option<Ref> = "objc_getClass";
+    fn selector(name: std.ffi.CStr) -> Ref = "sel_registerName";
+    @objc("respondsToSelector:") fn responds(class: Ref, selector: Ref) -> u8;
+    @objc("supportsDevice:") fn supports(class: Ref, device: Ref) -> u8;
+    @objc("setInputWidth:") fn set_input_width(descriptor: Ref, width: u64);
+    @objc("setInputHeight:") fn set_input_height(descriptor: Ref, height: u64);
+    @objc("setOutputWidth:") fn set_output_width(descriptor: Ref, width: u64);
+    @objc("setOutputHeight:") fn set_output_height(descriptor: Ref, height: u64);
+    @objc("setColorTextureFormat:") fn set_color_format(descriptor: Ref, pixel_format: u64);
+    @objc("setOutputTextureFormat:") fn set_output_format(descriptor: Ref, pixel_format: u64);
+    @objc("setColorProcessingMode:") fn set_color_mode(descriptor: Ref, mode: i64);
+    @objc("newSpatialScalerWithDevice:") fn new_scaler(descriptor: Ref, device: Ref) -> Option<Ref>;
+    @objc("colorTextureUsage") fn color_usage(scaler: Ref) -> u64;
+    @objc("outputTextureUsage") fn output_usage(scaler: Ref) -> u64;
+    @objc("setInputContentWidth:") fn set_content_width(scaler: Ref, width: u64);
+    @objc("setInputContentHeight:") fn set_content_height(scaler: Ref, height: u64);
+    @objc("setColorTexture:") fn set_color_texture(scaler: Ref, texture: Ref);
+    @objc("setOutputTexture:") fn set_output_texture(scaler: Ref, texture: Ref);
+    @objc("encodeToCommandBuffer:") fn encode(scaler: Ref, command: Ref);
+    @c_symbol("opennow_blood_macos_metalfx") fn guarded() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+/// One configured scaler with the textures it reads and writes, each retained.
+@derive(Copy, Eq)
+pub struct SpatialResources {
+    pub scaler: Ref
+    pub input: Ref
+    pub output: Ref
+}
+
+pub fn SpatialResources.release(r: SpatialResources) needs { Cf } {
+    Cf.release(r.scaler)
+    Cf.release(r.input)
+    Cf.release(r.output)
+}
+
+@derive(Copy, Eq)
+priv enum FxOp { Probe, Create, Encode }
+
+/// What a guarded MetalFX call reads and answers. Apple hands the body only one pointer.
+@derive(Copy)
+priv struct FxCall {
+    op: FxOp
+    class: Option<Ref> = .None
+    device: Option<Ref> = .None
+    command: Option<Ref> = .None
+    config: Option<SpatialConfig> = .None
+    resources: Option<SpatialResources> = .None
+    supported: bool = false
+}
+
+@target(os: "macos")
+@c_fn("opennow_blood_macos_metalfx")
+pub fn metalfx_body(context: Option<std.ffi.Ptr<u8>>) {
+    let .Some(handle) = context else { return }
+    provide { Cf, Metal, MetalFx } { run_fx(handle.raw()) }
+}
+
+/// An Objective-C exception skips the rest of this function, so the box is never held across a send.
+priv fn run_fx(handle: u64) needs { Cf, Metal, MetalFx } {
+    let .Some(call) = std.hot.try_with_box<FxCall, FxCall>(handle, { held => held }) else { return }
+    let answer = call
+    match call.op {
+        .Probe => if call.class is .Some(class) && call.device is .Some(device) {
+            answer.supported = MetalFx.responds(class, MetalFx.selector(c"supportsDevice:")) != 0 && MetalFx.supports(class, device) != 0
+        }
+        .Create => if call.class is .Some(class) && call.device is .Some(device) && call.config is .Some(config) {
+            answer.resources = make_spatial(class, device, config)
+        }
+        .Encode => if call.resources is .Some(resources) && call.command is .Some(command) {
+            MetalFx.encode(resources.scaler, command)
+            answer.supported = true
+        }
+    }
+    let _ = std.hot.try_with_box_mut<FxCall, ()>(handle) { mut held => held = answer }
+}
+
+/// The answer, or `.None` when MetalFX threw.
+priv fn guard_fx(call: FxCall) -> Option<FxCall> needs { MetalFx, objc.TryRuntime, objc.Runtime } {
+    let handle = std.hot.box_new<FxCall>(call)
+    let ran: Result<(), objc.Exception> = try objc.try_c_fn(MetalFx.guarded(), handle)
+    let answer = std.hot.try_box_into_inner<FxCall>(handle)
+    if ran.is_ok() { answer } else { .None }
+}
+
+/// Loading twice only raises a reference count, so nothing is remembered between calls.
+priv fn descriptor_class() -> Option<Ref> needs { MetalFx } {
+    if MetalFx.open(FRAMEWORK, LOAD_LAZY_LOCAL) == 0 { return .None }
+    MetalFx.class_named(c"MTLFXSpatialScalerDescriptor")
+}
+
+pub fn spatial_supported(device: Ref) -> bool needs { MetalFx, objc.TryRuntime, objc.Runtime } {
+    let .Some(class) = descriptor_class() else { return false }
+    let .Some(answer) = guard_fx(FxCall { op: .Probe, class: .Some(class), device: .Some(device) }) else { return false }
+    answer.supported
+}
+
+pub fn SpatialResources.new(device: Ref, config: SpatialConfig) -> Option<SpatialResources> needs { MetalFx, objc.TryRuntime, objc.Runtime } {
+    let .Some(class) = descriptor_class() else { return .None }
+    let .Some(answer) = guard_fx(FxCall { op: .Create, class: .Some(class), device: .Some(device), config: .Some(config) }) else { return .None }
+    answer.resources
+}
+
+pub fn SpatialResources.encode(r: SpatialResources, command: Ref) -> bool needs { MetalFx, objc.TryRuntime, objc.Runtime } {
+    let .Some(answer) = guard_fx(FxCall { op: .Encode, command: .Some(command), resources: .Some(r) }) else { return false }
+    answer.supported
+}
+
+priv fn make_spatial(class: Ref, device: Ref, config: SpatialConfig) -> Option<SpatialResources> needs { Cf, Metal, MetalFx } {
+    let .Some(descriptor) = Metal.new_object(class) else { return .None }
+    let pixel_format = config.format.pixel_format()
+    MetalFx.set_input_width(descriptor, config.input_width)
+    MetalFx.set_input_height(descriptor, config.input_height)
+    MetalFx.set_output_width(descriptor, config.output_width)
+    MetalFx.set_output_height(descriptor, config.output_height)
+    MetalFx.set_color_format(descriptor, pixel_format)
+    MetalFx.set_output_format(descriptor, pixel_format)
+    MetalFx.set_color_mode(descriptor, PERCEPTUAL)
+    let made = MetalFx.new_scaler(descriptor, device)
+    Cf.release(descriptor)
+    let .Some(scaler) = made else { return .None }
+    let input_usage = MetalFx.color_usage(scaler) | USAGE_RENDER_TARGET | USAGE_SHADER_READ
+    let .Some(input) = make_texture(device, pixel_format, config.input_width, config.input_height, input_usage, STORAGE_PRIVATE) else {
+        Cf.release(scaler)
+        return .None
+    }
+    let output_usage = MetalFx.output_usage(scaler) | USAGE_SHADER_READ
+    let .Some(output) = make_texture(device, pixel_format, config.output_width, config.output_height, output_usage, STORAGE_PRIVATE) else {
+        Cf.release(scaler)
+        Cf.release(input)
+        return .None
+    }
+    MetalFx.set_content_width(scaler, config.input_width)
+    MetalFx.set_content_height(scaler, config.input_height)
+    MetalFx.set_color_texture(scaler, input)
+    MetalFx.set_output_texture(scaler, output)
+    .Some(SpatialResources { scaler, input, output })
+}

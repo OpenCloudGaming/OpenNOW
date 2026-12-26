@@ -1,0 +1,137 @@
+/// Which codecs and colour profiles the reported video backends can decode.
+namespace core_gfn.streamer
+
+/// `value.trim().to_ascii_lowercase()`.
+priv fn lowered(value: str) -> str {
+    let trimmed = core_services.text.trim(value).to_owned()
+    std.text.ascii_lower_str(trimmed).clone()
+}
+
+/// How many items an array member holds; zero when it is absent or not an array.
+priv fn count(member: core_app.json.Ref) -> u64 { if member.is_array() { member.len() } else { 0 } }
+
+priv fn is_software(backend: str) -> bool { backend == "software" || backend == "ffmpeg" }
+
+priv fn codec_label(codec: str) -> Option<str> {
+    if codec == "h264" { return .Some("H.264") }
+    if codec == "h265" { return .Some("H.265") }
+    if codec == "av1" { return .Some("AV1") }
+    .None
+}
+
+/// The codec's label, or its own name when it has none.
+priv fn label_of(codec: str) -> str { codec_label(codec) ?? codec.clone() }
+
+priv fn normalize_codec_name(value: str) -> Option<str> {
+    let name = lowered(value)
+    if name == "h264" || name == "avc" || name == "auto" || name == "" { return .Some("h264") }
+    if name == "h265" || name == "hevc" { return .Some("h265") }
+    if name == "av1" { return .Some("av1") }
+    .None
+}
+
+/// GFN codec/color support matrix, matching the official client's settings gating:
+/// H.264 is 8-bit 4:2:0 only, AV1 is 4:2:0 only (8- or 10-bit), HEVC supports all
+/// four color modes, and Auto always resolves to a supported codec. Unknown names
+/// fail closed; settings normalization clamps stored values before consulting this.
+pub fn codec_supports_color_quality(codec: str, color: str) -> bool {
+    let name = lowered(codec)
+    if name == "" || name == "auto" || name == "h265" || name == "hevc" { return true }
+    let profile = lowered(color)
+    if name == "h264" || name == "avc" { return profile == "8bit_420" }
+    name == "av1" && (profile == "8bit_420" || profile == "10bit_420")
+}
+
+priv fn available_codecs(capabilities: core_app.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let names: [str; 3] = ["h264", "h265", "av1"]
+    for codec in names { if codec_available(capabilities, codec) { out.push(codec.clone()) } }
+    out
+}
+
+/// Whether this is an available entry for `codec`.
+priv fn names_codec(entry: core_app.json.Ref, codec: str) -> bool {
+    match entry.index("codec").as_str() {
+        .Some(name) => std.text.eq_ignore_ascii_case(name, codec)
+        .None => false
+    }
+}
+
+/// Whether some available backend has a codec entry that `accepts` allows.
+priv fn any_codec_entry(
+    capabilities: core_app.json.Value,
+    accepts: (core_app.json.Ref, core_app.json.Ref) -> bool,
+) -> bool {
+    let backends = capabilities.index("videoBackends")
+    for i in 0..count(backends) {
+        let backend = backends.index_at(i)
+        if !backend.index("available").is_true() { continue }
+        let entries = backend.index("codecs")
+        for j in 0..count(entries) { if accepts(backend, entries.index_at(j)) { return true } }
+    }
+    false
+}
+
+priv fn codec_available(capabilities: core_app.json.Value, codec: str) -> bool {
+    any_codec_entry(capabilities, { _, entry => names_codec(entry, codec) && entry.index("available").is_true() })
+}
+
+priv fn codec_decodes(capabilities: core_app.json.Value, codec: str, color: str, hdr: bool) -> bool {
+    codec_supports_color_quality(codec, color)
+        && any_codec_entry(capabilities, { backend, entry => codec_entry_decodes(backend, entry, codec, color, hdr) })
+}
+
+/// Whether `key` is absent and `fallback` holds, or it lists `color`.
+priv fn lists_color(entry: core_app.json.Ref, key: str, color: str, fallback: bool) -> bool {
+    let qualities = entry.index(key)
+    if qualities.get().is_none() { return fallback }
+    for i in 0..count(qualities) { if qualities.index_at(i).is_str(color) { return true } }
+    false
+}
+
+priv fn codec_entry_decodes(
+    backend: core_app.json.Ref,
+    entry: core_app.json.Ref,
+    codec: str,
+    color: str,
+    hdr: bool,
+) -> bool {
+    if !entry.index("available").is_true() || !names_codec(entry, codec) { return false }
+    let requires_profiles = hdr || backend.index("backend").is_str("vulkan")
+        || backend.index("platform").is_str("linux") || backend.index("backend").is_str("videotoolbox")
+    let hdr_known = entry.index("hdrSupported").get().is_some()
+    let hdr_supported = entry.index("hdrSupported").is_true()
+    if hdr {
+        if hdr_known && !hdr_supported { return false }
+        if !lists_color(entry, "hdrColorQualities", color, color == "10bit_420") { return false }
+    }
+    let assumed = (hdr && color == "10bit_420" && hdr_supported) || !requires_profiles || color == "8bit_420"
+    lists_color(entry, "colorQualities", color, assumed)
+}
+
+/// Whether `delivered` keeps the requested chroma without losing bit depth.
+priv fn color_satisfies(delivered: str, requested: str) -> bool {
+    if delivered == requested { return true }
+    requested.starts_with("8bit") && delivered.starts_with("10bit") && delivered[5..] == requested[4..]
+}
+
+priv fn ensure_codec_available(capabilities: core_app.json.Value, codec: str) -> () fails { StreamerError } {
+    if codec_available(capabilities, codec) { return }
+    let detail = codec_failure(capabilities, codec) ?? "no selected native backend advertises this codec"
+    let name = std.text.ascii_upper_str(codec)
+    fail StreamerError.new("streamer_codec_unavailable", "$name is unavailable: $detail")
+}
+
+/// The first reason any backend, available or not, gives for `codec`.
+priv fn codec_failure(capabilities: core_app.json.Value, codec: str) -> Option<str> {
+    let backends = capabilities.index("videoBackends")
+    for i in 0..count(backends) {
+        let entries = backends.index_at(i).index("codecs")
+        for j in 0..count(entries) {
+            let entry = entries.index_at(j)
+            if !names_codec(entry, codec) { continue }
+            if entry.index("reason").as_str() is .Some(reason) { return .Some(reason.to_owned()) }
+        }
+    }
+    .None
+}

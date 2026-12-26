@@ -1,0 +1,17 @@
+/// Pacing and rate limits shared by every Store request.
+namespace core_gfn.store_requests
+
+const REQUEST_INTERVAL_NS: u64 = 50_000_000
+
+/// Runs `body` under the lock, giving up with `cancelled` when the current request is cancelled
+/// while it waits.
+pub fn lock<T: ?Discard + std.Portable, R: ?Discard>(
+    mutex: view Mutex<T>
+    body: (mut T) -> R from { body }
+) -> R needs { core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    loop {
+        core_app.requests.check()?
+        if mutex.try_with(body) is .Some(result) { return result }
+        core_app.requests.Current.pause(REQUEST_INTERVAL_NS)
+    }
+}

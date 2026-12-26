@@ -1,0 +1,32 @@
+namespace platform_linux.vk
+
+test "the loader lists devices and their queues" {
+    provide { std.Unsafe } { provide { platform_linux.sys.C, Lookup, Raw, Memory } {
+        match Entry.load() {
+            .Err(_) => assert true,
+            .Ok(entry) => {
+                assert entry.enumerate_instance_extension_names()?.contains("VK_KHR_surface")
+                let s = platform_linux.sys.Scratch.new()
+                defer s.release()
+                let app = ApplicationInfo { api_version: API_VERSION_1_1 }.put(mut s)
+                let instance = entry.create_instance(InstanceCreateInfo { p_application_info: app })?
+                let seen: u64 = 0
+                for physical in instance.physical_devices()? {
+                    let properties = instance.get_physical_device_properties(physical)
+                    assert fixed_text(properties.device_name).len() > 0
+                    assert instance.queue_families(physical).len() > 0
+                    seen += 1
+                }
+                assert seen > 0
+                instance.destroy_instance()
+            },
+        }
+    } }
+}
+
+test "result codes read like ash's" {
+    assert result_name(ERROR_DEVICE_LOST) == "ERROR_DEVICE_LOST"
+    assert result_name(-1234567) == "-1234567"
+    assert result_text(ERROR_DEVICE_LOST).starts_with("The logical device has been lost.")
+    assert result_text(ERROR_OUT_OF_DATE_KHR) == "ERROR_OUT_OF_DATE_KHR"
+}

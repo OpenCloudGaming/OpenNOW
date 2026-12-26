@@ -1,0 +1,482 @@
+/// Tests of the control and audio thread over real sockets, most with a real peer on the other end. From
+/// `nvst.rs`, `nvst_ping_tests.rs`, `nvst_progress_tests.rs` and `nvst_input_lifecycle_tests.rs`.
+namespace transport
+
+priv fn dummy_fingerprint() -> str {
+    let out = "00"
+    for _ in 0..31 { out.push(":00") }
+    out
+}
+
+/// The usual settings for a session with a control connection that nobody answers.
+priv fn bundle_config(server: std.sys.SocketAddr) -> NvstVideoConfig fails { std.json.Bad, NvstConfigError } {
+    let settings = live_config(server, true)?
+    settings.remote_dtls_fingerprint = .Some(dummy_fingerprint())
+    settings
+}
+
+/// Starts the control and audio thread on a socket of its own. With `error`, its first ping fails with
+/// that, or all of them do.
+priv fn start_bundle(move server: UdpReader, settings: NvstVideoConfig, room: u64, move rtc: Option<webrtc.Rtc>, move play: Option<std.sync.Channel<()>>, error: Option<UdpError>, always: bool) -> LiveSession needs { Live } fails { NvstUdpReceiverError } {
+    let bound = try bind_nvst_udp_socket(std.sys.SocketAddr.localhost(0))
+    let socket = match move bound {
+        .Ok(socket) => move socket
+        .Err(e) => {
+            server.release()
+            if move rtc is .Some(unused) { unused.free() }
+            if move play is .Some(gate) { std.sync.Channel.release(move gate) }
+            fail .Bind("$e")
+        }
+    }
+    let client = std.sys.SocketAddr.localhost(socket.port_or_zero())
+    let config = settings.clone()
+    config.client_udp_port = client.port()
+    let feedback = config.new_feedback(PresentationTimingState.new())
+    let frames = std.sync.Channel.new<EncodedMediaFrame>(room)
+    let events = std.sync.Channel.unbounded<NvstReceiveEvent>()
+    let attempts = std.sync.Channel.unbounded<u64>()
+    let key = config.srtp.clone()
+    let setup = NvstReceiverSetup { config: move config, feedback: feedback.share(), media: frames.sink(), events: events.sink() }
+    let started: Result<NvstUdpReceiverSession, NvstUdpReceiverError> = if error is .Some(failure) {
+        let fault = Fault { error: failure.clone(), always, attempts: attempts.sink(), server: server.socket.share(), client, key: key.clone(), sends_ping: true }
+        try start_faulty_bundle(move setup, move socket, move fault, move rtc, move play)
+    } else {
+        try spawn_nvst_udp_receiver_with_socket(move setup, .Some(move socket), move rtc, hid.HidRuntime.new(), move play)
+    }
+    match move started {
+        .Ok(session) => LiveSession { session: move session, server: move server, client, feedback: move feedback, frames: move frames, events: move events, attempts: move attempts, key }
+        .Err(refused) => {
+            server.release()
+            Ended { feedback: move feedback, frames: move frames, events: move events, attempts: move attempts }.release()
+            fail refused
+        }
+    }
+}
+
+priv fn start_faulty_bundle(move setup: NvstReceiverSetup, move socket: UdpSocket, move fault: Fault, move reserved: Option<webrtc.Rtc>, move play: Option<std.sync.Channel<()>>) -> NvstUdpReceiverSession needs { Live } fails { NvstUdpReceiverError } {
+    let prepared = try prepared_rtc(socket.address, setup.config, move reserved)
+    match move prepared {
+        .Ok(rtc) => start_faulty(move setup, move socket, move fault, Connection { rtc: move rtc, hid: .None, upstream_ready: move play })?
+        .Err(e) => {
+            setup.release()
+            socket.release()
+            fault.release()
+            if move play is .Some(gate) { std.sync.Channel.release(move gate) }
+            fail e
+        }
+    }
+}
+
+/// Starts a session that nobody answers.
+priv fn unanswered(settings_of: |std.sys.SocketAddr| -> Option<NvstVideoConfig>, room: u64, error: Option<UdpError>, always: bool) -> LiveSession needs { Live } fails { UdpError, NvstUdpReceiverError } {
+    let server = local_reader()?
+    let .Some(settings) = settings_of(server.address()) else { server.release(); fail NvstUdpReceiverError.Closed }
+    start_bundle(move server, settings, room, .None, .None, error, always)?
+}
+
+priv fn bundle_settings(server: std.sys.SocketAddr) -> Option<NvstVideoConfig> {
+    let settings: Option<NvstVideoConfig> = try bundle_config(server)
+    settings
+}
+
+/// The name in the next ping that is not `skipped`, once it proves authentic.
+priv fn LiveSession.next_name(mut v: LiveSession, skipped: str) -> Option<str> needs { std.os.Libc, std.sys.Poll, base.crypto.Native } {
+    let deadline = std.perf.now_ns() + 2 * webrtc.NS_PER_SEC
+    while std.perf.now_ns() < deadline {
+        if v.server.next(100 * NS_PER_MS) != .Some(v.client) { continue }
+        let packet = v.server.datagram.view_of()
+        let .Some(name) = username_of(packet) else { continue }
+        if name == skipped { continue }
+        return if valid_stun_fingerprint(packet) && valid_stun_message_integrity(packet, stun_credentials().remote_password) { .Some(name) } else { .None }
+    }
+    .None
+}
+
+test "the bundle pings with the name the server gave it" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let live = unanswered({ server =>
+            let .Some(settings) = bundle_settings(server) else { return .None }
+            settings.ping_payload = b"video47998".to_vec()
+            settings.bundle_natt_remote_username = .Some("server47999")
+            .Some(move settings)
+        }, 1, .None, false)?
+        defer live.stop()
+        assert live.next_name("remote01:loc1") == .Some("server47999:loc1")
+    }
+}
+
+test "bundle pings do not claim the video's route" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let live = unanswered({ server =>
+            let .Some(settings) = bundle_settings(server) else { return .None }
+            settings.mjolnir_udp_port = .Some(49_005)
+            .Some(move settings)
+        }, 1, .None, false)?
+        defer live.stop()
+        let pings: u64 = 0
+        let checks: u64 = 0
+        while pings < 3 || checks < 3 {
+            let name = live.next_name("")
+            assert name == .Some("PING:loc1") || name == .Some("remote01:loc1")
+            if name == .Some("PING:loc1") { pings += 1 } else { checks += 1 }
+        }
+    }
+}
+
+test "the bundle thread measures the round trip of its own pings" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let live = unanswered({ server => bundle_settings(server) }, 1, .None, false)?
+        defer live.stop()
+        assert live.next_name("remote01:loc1") == .Some("PING:loc1")
+        assert (try live.server.socket.send_to(stun_success_to(transaction_of(live.server.datagram)), live.client)).is_ok()
+        let deadline = std.perf.now_ns() + 2 * webrtc.NS_PER_SEC
+        while live.feedback.with({ mut f => f.bundle_ping }) is .None && std.perf.now_ns() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+        assert live.feedback.with({ mut f => f.bundle_ping }) is .Some(sample) && sample.elapsed < 2 * webrtc.NS_PER_SEC
+        assert live.feedback.with({ mut f => f.video_ping }) is .None
+    }
+}
+
+test "video on the bundle's socket is taken only when the server put it there" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for unified in [true, false] {
+            let live = unanswered({ server =>
+                let .Some(settings) = bundle_settings(server) else { return .None }
+                settings.unified_socket = unified
+                .Some(move settings)
+            }, 1, .None, false)?
+            defer live.stop()
+            assert (try live.server.socket.send_to(sealed_frame(live.key, 1, 42), live.client)).is_ok()
+            let frame = live.frames.recv_timeout(500 * NS_PER_MS)
+            assert frame.is_ok() == unified
+            if frame is .Ok(got) { assert got.frame_index == .Some(42) && got.keyframe }
+        }
+    }
+}
+
+test "partial frames on the bundle's socket report a stall and then ask for recovery" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let live = unanswered({ server =>
+            let .Some(settings) = bundle_settings(server) else { return .None }
+            settings.unified_socket = true
+            settings.timeout_ns = 200 * NS_PER_MS
+            .Some(move settings)
+        }, 64, .None, false)?
+        defer live.stop()
+        let stalls: Vec<bool> = []
+        let recovered = false
+        for index in 0u16..40 {
+            let flags = if index == 0 { FLAG_CONTAINS_PIC_DATA | FLAG_SOF } else { FLAG_CONTAINS_PIC_DATA }
+            let packet = protect_for_test(live.key, build_plaintext_rtp(index, flags, 7, [0, 0, 1, 0x65]), 0)?
+            assert (try live.server.socket.send_to(packet, live.client)).is_ok()
+            match live.events.recv_timeout(40 * NS_PER_MS) {
+                .Ok(.FrameProgressStall { recovery_required, .. }) => stalls.push(recovery_required)
+                .Ok(.RecoveryNeeded { recovery }) => {
+                    assert recovery is .FrameProgress { last_assembled_frame_index, .. } && last_assembled_frame_index == .None
+                    recovered = true
+                }
+                _ => {}
+            }
+            if recovered { break }
+        }
+        assert recovered && stalls == [false, true]
+    }
+}
+
+test "one failed bundle ping keeps queued video and the ping schedule" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for error in passing_failures() {
+            let live = unanswered({ server =>
+                let .Some(settings) = bundle_settings(server) else { return .None }
+                settings.unified_socket = true
+                .Some(move settings)
+            }, 1, .Some(error.clone()), false)?
+            assert (try live.server.socket.send_to(sealed_frame(live.key, 1, 42), live.client)).is_ok()
+            assert live.next_frame() == .Some(42)
+            assert live.next_name("remote01:loc1") == .Some("PING:loc1")
+            let ended = live.end()
+            assert well_spaced(all_of(ended.attempts), PING_INTERVAL_BEFORE_CONNECTION_NS - CONTROL_RECEIVE_POLL_INTERVAL_NS)
+            ended.release()
+        }
+    }
+}
+
+test "bundle pings that keep failing end the session while the server is still answered" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let live = unanswered({ server =>
+            let .Some(settings) = bundle_settings(server) else { return .None }
+            settings.mjolnir_udp_port = .Some(49_005)
+            settings.timeout_ns = 250 * NS_PER_MS
+            .Some(move settings)
+        }, 1, .Some(failure("Uncategorized", .Some(NO_BUFFERS))), true)?
+        let answers: u64 = 0
+        let deadline = std.perf.now_ns() + 2 * webrtc.NS_PER_SEC
+        let event: Option<NvstReceiveEvent> = .None
+        while event is .None && std.perf.now_ns() < deadline {
+            if live.server.next(10 * NS_PER_MS) is .Some(_) && live.server.datagram.view_of().eq(b"PONG") { answers += 1 }
+            event = live.events.try_recv().ok()
+        }
+        assert event == .Some(.Lifecycle { state: .Stopped { cause: .Socket { operation: "bundle-natt-send", kind: "Uncategorized", os_code: .Some(NO_BUFFERS) } } })
+        assert answers > 0
+        let ended = live.end()
+        let attempts = all_of(ended.attempts)
+        assert well_spaced(attempts, PING_INTERVAL_BEFORE_CONNECTION_NS - CONTROL_RECEIVE_POLL_INTERVAL_NS)
+        assert attempts[attempts.len() - 1] - attempts[0] >= 250 * NS_PER_MS
+        ended.release()
+    }
+}
+
+test "a bundle ping that cannot be sent ends the session at once" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for error in lasting_failures() {
+            let live = unanswered({ server => bundle_settings(server) }, 1, .Some(error.clone()), false)?
+            let event = live.events.recv_timeout(2 * webrtc.NS_PER_SEC)
+            assert event == .Ok(.Lifecycle { state: .Stopped { cause: .Socket { operation: "bundle-natt-send", kind: error.kind.clone(), os_code: error.os_code } } })
+            let ended = live.end()
+            assert all_of(ended.attempts).len() == 1
+            ended.release()
+        }
+    }
+}
+
+/// A session with a server that really connects.
+linear struct ConnectedSession {
+    live: LiveSession
+    rtc: webrtc.Rtc
+    opened: Vec<(str, webrtc.channel.ChannelId)> = []
+    messages: Vec<Vec<u8>> = []
+    packets: Vec<webrtc.rtp.RtpPacket> = []
+    events: Vec<NvstReceiveEvent> = []
+}
+
+/// Starts a session whose server has `rtc`. Messages wait for `play` when there is one.
+priv fn ConnectedSession.start(adjust: |NvstVideoConfig| -> NvstVideoConfig, move play: Option<std.sync.Channel<()>>) -> ConnectedSession needs { Live } fails { UdpError, NvstUdpReceiverError } {
+    let server = local_reader() catch { e => {
+        if move play is .Some(gate) { std.sync.Channel.release(move gate) }
+        fail e
+    } }
+    let base: Option<NvstVideoConfig> = try bundle_config(server.address())
+    let .Some(usual) = base else {
+        server.release()
+        if move play is .Some(gate) { std.sync.Channel.release(move gate) }
+        fail NvstUdpReceiverError.Closed
+    }
+    let settings = adjust(usual)
+    let made: Option<webrtc.Rtc> = try create_nvst_bundle_rtc()
+    let own: Option<webrtc.Rtc> = try create_nvst_bundle_rtc()
+    let server_address = server.address()
+    let fingerprint: Option<webrtc.crypto.Fingerprint> = if own is .Some(rtc) { .Some(rtc.local_dtls_fingerprint()) } else { .None }
+    if made is .Some(rtc) { settings.remote_dtls_fingerprint = .Some(nvst_local_bundle_identity(rtc).dtls_fingerprint) }
+    let started = try start_bundle(move server, settings, 64, move own, move play, .None, false)
+    match (move made, move started) {
+        (.Some(rtc), .Ok(live)) => {
+            let c = ConnectedSession { live: move live, rtc: move rtc }
+            let joined: Option<()> = try c.join(server_address, fingerprint)
+            assert joined.is_some()
+            move c
+        }
+        (.Some(rtc), .Err(e)) => { rtc.free(); fail e }
+        (.None, .Ok(live)) => { live.stop(); fail NvstUdpReceiverError.Closed }
+        (.None, .Err(e)) => fail e
+    }
+}
+
+/// Gives the server what the handoff would have told it.
+priv fn ConnectedSession.join(mut c: ConnectedSession, server: std.sys.SocketAddr, fingerprint: Option<webrtc.crypto.Fingerprint>) needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError } {
+    let credentials = stun_credentials()
+    let _ = c.rtc.add_local_candidate(webrtc.Candidate.host(logical_ice_addr(server, 2), .Udp)?)
+    c.rtc.add_remote_candidate(webrtc.Candidate.host(logical_ice_addr(c.live.client, 1), .Udp)?)
+    c.rtc.set_ice_controlling(false)
+    c.rtc.set_local_ice_credentials(webrtc.IceCreds { ufrag: credentials.remote_username_fragment.clone(), pass: credentials.remote_password.clone() })
+    c.rtc.set_remote_ice_credentials(webrtc.IceCreds { ufrag: credentials.local_username_fragment.clone(), pass: credentials.local_password.clone() })
+    if fingerprint is .Some(f) { c.rtc.set_remote_fingerprint(f.clone()) }
+    c.rtc.start_dtls(false)?
+}
+
+priv fn ConnectedSession.stop(move c: ConnectedSession) needs { Live } {
+    let ConnectedSession { live, rtc, .. } = move c
+    live.stop()
+    rtc.free()
+}
+
+/// Lets the server take in one datagram and answer. Its version greeting goes out as soon as it can.
+priv fn ConnectedSession.serve(mut c: ConnectedSession) needs { Live } fails { webrtc.RtcError, UdpError } {
+    let client = c.live.client
+    let source = c.live.server.next(2 * NS_PER_MS)
+    let now = std.perf.now_ns()
+    let datagram = c.live.server.datagram.view_of()
+    // Our own pings carry no priority; only the connection's checks are for the peer's connection.
+    if source is .Some(_) && (!looks_like_stun(datagram) || find_stun_attribute(datagram, STUN_ATTR_PRIORITY).is_some()) {
+        c.rtc.handle_receive(now, webrtc.net.Receive { proto: .Udp, source: logical_ice_addr(client, 1), destination: logical_ice_addr(c.live.server.address(), 2), contents: datagram.to_vec() })?
+    }
+    c.rtc.handle_timeout(now)?
+    loop {
+        match move c.rtc.poll_output()? {
+            .Timeout(_) => break
+            .Transmit(packet) => c.live.server.socket.send_to(packet.contents, client)?
+            .Event(event) => match move event {
+                .Connected => c.rtc.start_sctp(false)?
+                .ChannelOpen { id, label } => {
+                    if label == CONTROL_RELIABLE_LABEL { assert c.rtc.channel_write(id, true, [0x0e, 0x02, 0x02, 0x00])? }
+                    c.opened.push((label, id))
+                }
+                .ChannelData(data) => c.messages.push(data.data)
+                .RtpPacket(packet) => c.packets.push(move packet)
+                _ => {}
+            }
+        }
+    }
+    while move c.live.events.try_recv() is .Ok(event) { c.events.push(move event) }
+}
+
+priv fn ConnectedSession.channel(c: ConnectedSession, label: str) -> Option<webrtc.channel.ChannelId> {
+    for (name, id) in c.opened { if name == label { return .Some(id) } }
+    .None
+}
+
+priv fn ConnectedSession.saw(c: ConnectedSession, event: NvstReceiveEvent) -> bool { c.events.contains(event) }
+
+/// Serves until `done` or for `timeout` nanoseconds, and answers whether it was done.
+priv fn ConnectedSession.serve_until(mut c: ConnectedSession, timeout: u64, done: |ConnectedSession| -> bool) -> bool needs { Live } fails { webrtc.RtcError, UdpError } {
+    let deadline = std.perf.now_ns() + timeout
+    while !done(c) {
+        if std.perf.now_ns() >= deadline { return false }
+        c.serve()?
+    }
+    true
+}
+
+priv fn ConnectedSession.input_ready(c: ConnectedSession) -> bool { c.live.session.control.accepts_input() }
+
+/// The encoded form of `event`'s last message, or nothing if it has none.
+priv fn encoded_input(event: [u8]) -> Vec<u8> {
+    let codec = NvstInputCodec {}
+    let messages: Option<Vec<NvstEncodedInput>> = try codec.encode(event, 0)
+    if move messages is .Some(all) && all.len() > 0 { all[all.len() - 1].bytes } else { [] }
+}
+
+priv fn button_event(kind: u32) -> Vec<u8> {
+    let button = input_event(kind, 18)
+    button[4] = 1
+    button
+}
+
+/// Whether some message matches `wanted` up to its timestamp.
+priv fn ConnectedSession.has_release(c: ConnectedSession, wanted: [u8]) -> bool {
+    for message in c.messages { if message.len() >= 36 && wanted.len() >= 36 && message.view_of()[..36].eq(wanted[..36]) { return true } }
+    false
+}
+
+test "closing a channel that input needs ends the session and releases what is held" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for label in [INPUT_PARTIAL_LABEL, CONTROL_RELIABLE_LABEL] {
+            let c = ConnectedSession.start({ settings => settings.clone() }, .None)?
+            defer c.stop()
+            assert c.serve_until(5 * webrtc.NS_PER_SEC, { s => s.input_ready() && s.channel(label).is_some() })?
+            let gamepad = input_event(12, 38)
+            gamepad.put_u16_le(8, 1)
+            gamepad.put_u16_le(12, 1)
+            let held = [key_event(true, 65), button_event(8), gamepad]
+            for event in held { assert (try c.live.session.control.queue_input(event.clone())).is_ok() }
+            assert c.serve_until(2 * webrtc.NS_PER_SEC, { s =>
+                for event in held { if !s.messages.contains(encoded_input(event)) { return false } }
+                true
+            })?
+            let .Some(id) = c.channel(label) else { assert false; return }
+            c.rtc.close_data_channel(id)
+            assert c.serve_until(2 * webrtc.NS_PER_SEC, { s => s.saw(.Lifecycle { state: .Stopped { cause: .InputDeliveryFailed } }) })?
+            assert c.saw(.InputUnavailable { reason: if label == INPUT_PARTIAL_LABEL { "partially reliable input data channel closed" } else { "reliable input data channel closed" } })
+            assert !c.input_ready() && (try c.live.session.control.queue_input(key_event(true, 65))) == .Err(.InputNotReady)
+            if label != INPUT_PARTIAL_LABEL { continue }
+            assert c.serve_until(webrtc.NS_PER_SEC, { s => s.has_release(encoded_input(key_event(false, 65))) && s.has_release(encoded_input(button_event(9))) })?
+            let neutral = false
+            for m in c.messages {
+                if m.len() != 52 || std.bytes.load_u16_le(m, 0) != 0x020d || m[13] != 0x22 || std.bytes.load_u32_le(m, 14) != 12 { continue }
+                neutral = neutral || m.view_of()[26..38].eq([0u8; 12])
+            }
+            assert neutral
+        }
+    }
+}
+
+test "nothing is sent and no input is taken until the server has been told to play" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for accepted in [true, false] {
+            let gate = std.sync.Channel.new<()>(1)
+            let play = gate.sink()
+            let c = ConnectedSession.start({ settings => settings.clone() }, .Some(move gate)) catch { e => { std.sync.Sink.release(move play); fail e } }
+            defer c.stop()
+            assert !c.live.feedback.with({ mut f => f.authenticated_transport_ready() })
+            let greeted: Option<bool> = try c.serve_until(5 * webrtc.NS_PER_SEC, { s => s.channel(CONTROL_RELIABLE_LABEL).is_some() })
+            let quiet: Option<bool> = try c.serve_until(300 * NS_PER_MS, { _ => false })
+            let before = c.messages.len()
+            let ready_early = c.input_ready() || c.saw(.InputReady { version: 2 })
+            let clock_early = c.live.feedback.with({ mut f => f.video_timeout_origin(std.perf.now_ns()) }).is_some()
+            let secured = c.live.feedback.with({ mut f => f.authenticated_transport_ready() })
+            if accepted { let _ = play.try_send(()) }
+            std.sync.Sink.release(move play)
+            assert greeted == .Some(true) && quiet == .Some(false) && secured
+            assert before == 0 && !ready_early && !clock_early
+            if accepted {
+                assert c.serve_until(2 * webrtc.NS_PER_SEC, { s => s.saw(.InputReady { version: 2 }) && !s.messages.is_empty() })?
+                assert c.live.feedback.with({ mut f => f.video_timeout_origin(std.perf.now_ns()) }).is_some()
+            } else {
+                assert c.serve_until(webrtc.NS_PER_SEC, { s => s.saw(.Lifecycle { state: .Stopped { cause: .UpstreamGateClosed } }) })?
+                assert !c.input_ready() && !c.saw(.InputReady { version: 2 }) && c.messages.is_empty()
+            }
+        }
+    }
+}
+
+test "audio reaches the decoder and the microphone reaches the server" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let c = ConnectedSession.start({ settings =>
+            let own = settings.clone()
+            own.audio_track = .Some(track())
+            own.microphone_available = true
+            own
+        }, .None)?
+        defer c.stop()
+        let mid = webrtc.media.Mid.from_str("audio")
+        c.rtc.declare_media(mid, .Audio)
+        c.rtc.declare_media(microphone_mid(), .Audio)
+        c.rtc.expect_stream_rx(MICROPHONE_SSRC, .None, microphone_mid(), .None)
+        assert c.serve_until(5 * webrtc.NS_PER_SEC, { s => s.input_ready() })?
+        let source = webrtc.rtp.Ssrc.new(42)
+        c.rtc.declare_stream_tx(source, .None, mid, .None)
+        let control = c.live.session.control()
+        defer control.release()
+        assert (try control.send_microphone_opus([1, 2, 3], 0)) == .Err(.MicrophoneDisabled)
+        control.set_microphone_enabled(true)?
+        for n in 0u64..10 {
+            c.rtc.write_rtp(source, webrtc.rtp.RtpWrite.new(webrtc.media.Pt.new(OPUS_PAYLOAD_TYPE), webrtc.rtp.SeqNo.new(n + 1), (n * 480).to_u32(), std.perf.now_ns(), [0xf8, n.to_u8()]))?
+            control.send_microphone_opus([0xf8, 0xff, n.to_u8()], (n * 960).to_u32())?
+            let sent = n + 1
+            assert c.serve_until(webrtc.NS_PER_SEC, { s => s.packets.len() == sent && s.live.frames.len() == sent })?
+        }
+        for n in 0u64..10 {
+            let packet = c.packets[n]
+            assert packet.header.ssrc == MICROPHONE_SSRC && packet.header.sequence_number == n.to_u16() && packet.header.timestamp == (n * 960).to_u32()
+            assert packet.payload == [0xf8, 0xff, n.to_u8()]
+            assert c.live.frames.try_recv() is .Ok(frame) && frame.codec == "opus" && frame.payload == [0xf8, n.to_u8()] && frame.rtp_timestamp == n * 480 && frame.contiguous && frame.ssrc == .Some(42)
+        }
+        assert control.microphone_dropped_frames() == 0
+    }
+}
+
+test "a termination from the server ends the session without a second reason" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let c = ConnectedSession.start({ settings => settings.clone() }, .None)?
+        defer c.stop()
+        assert c.serve_until(5 * webrtc.NS_PER_SEC, { s => s.input_ready() })?
+        let .Some(id) = c.channel(CONTROL_RELIABLE_LABEL) else { assert false; return }
+        assert c.rtc.channel_write(id, true, server_command(0x109, [0x80, 0x03, 0, 0]))?
+        assert c.serve_until(2 * webrtc.NS_PER_SEC, { s => !s.input_ready() })?
+        assert !c.serve_until(100 * NS_PER_MS, { _ => false })?
+        let ended: u64 = 0
+        for event in c.events {
+            if event is .ServerTermination { .. } { ended += 1 }
+            assert !(event is .Lifecycle { .. })
+        }
+        assert ended == 1
+    }
+}

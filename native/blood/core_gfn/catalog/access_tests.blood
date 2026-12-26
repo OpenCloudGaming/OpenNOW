@@ -1,0 +1,191 @@
+/// Which account, VPC and proxy a catalog request goes out with, from the library tests in
+/// `gfn/routing_tests.rs`.
+namespace core_gfn.gfn
+
+const EMPTY_LIBRARY: str = r#"{"data":{"apps":{"items":[],"pageInfo":{"hasNextPage":false}}}}"#
+
+test "library and vpc use the same explicit proxy without direct fallback" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        rig.s.endpoints.server_info = .Some("http://metadata.fixture.invalid/v2/serverInfo")
+        rig.s.endpoints.graphql = "http://catalog.fixture.invalid/graphql"
+        let settings = js("{\"sessionProxyEnabled\":true,\"sessionProxyUrl\":\"${rig.server.url()}\"}")
+        let (requests, results) = serve(rig.server, [(200, r#"{"requestStatus":{"serverId":"proxy-vpc"}}"#), (200, EMPTY_LIBRARY)]) { => [settled(try rig.s.library_catalog(js("{}"), settings))] }
+        assert requests.len() == 2
+        assert requests[0].starts_with("GET http://metadata.fixture.invalid/v2/serverInfo ")
+        assert requests[1].starts_with("POST http://catalog.fixture.invalid/graphql ")
+        assert requests[1].contains("proxy-vpc")
+        for request in requests { assert request.contains("GFNJWT test-access") }
+        assert results[0].index("source").is_str("account-library")
+    }
+}
+
+test "server info failures never dispatch a generic library query" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for (status, code) in [(403u16, "upstream_error"), (429u16, "upstream_error"), (200u16, "invalid_upstream_response"), (503u16, "upstream_error")] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let (requests, results) = serve(rig.server, [(status, "{}")]) { => [settled(try rig.s.library_catalog(js("{}"), js("{}")))] }
+            assert requests.len() == 1
+            assert requests[0].starts_with("GET /v2/serverInfo ")
+            assert requests[0].contains("GFNJWT test-access") && !requests[0].contains("GFNPartnerJWT")
+            assert failed_with(results[0], code)
+        }
+    }
+}
+
+test "library 401 renews once and replays with the same owner and new vpc" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies: Vec<(u16, str)> = [
+            (200, r#"{"requestStatus":{"serverId":"vpc-old"}}"#)
+            (401, "{}")
+            (200, r#"{"access_token":"renewed-access","expires_in":3600}"#)
+            (200, r#"{"sub":"account-a","email":"fixture@example.invalid"}"#)
+            (200, r#"{"requestStatus":{"serverId":"vpc-renewed"}}"#)
+            (200, r#"{"data":{"apps":{"items":[],"pageInfo":{"totalCount":0,"hasNextPage":false}}}}"#)
+        ]
+        let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.library_catalog(js("{}"), js("{}")))] }
+        assert requests.len() == 6
+        for i in [0u64, 1, 4, 5] { assert requests[i].contains(if i < 2 { "GFNJWT test-access" } else { "GFNJWT renewed-access" }) }
+        assert requests[1].starts_with("POST /graphql ") && requests[1].contains("vpc-old")
+        assert requests[5].starts_with("POST /graphql ") && requests[5].contains("vpc-renewed")
+        assert requests[2].contains("client_id=test-client-id")
+        assert results[0].index("scope").index("generation").as_u64() == .Some(7)
+        assert results[0].index("scope").index("userId").is_str("account-a")
+        assert !results[0].to_text().contains("renewed-access")
+    }
+}
+
+test "second 401 is terminal and never loops renewal" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let replies: Vec<(u16, str)> = [(200, r#"{"access_token":"renewed-access","expires_in":3600}"#), (200, r#"{"sub":"account-a","email":"fixture@example.invalid"}"#)]
+        let calls: Mutex<u64> = Mutex.new(0)
+        let (requests, results) = serve(rig.server, replies) { =>
+            [settled(try rig.s.accounts.authenticated_read({ _ =>
+                calls.with { n => n += 1 }
+                Result<core_app.json.Value, ServiceError>.Err(ServiceError.new("http_unauthorized", "Unauthorized fixture"))
+            }))]
+        }
+        assert Mutex.into_inner(move calls) == 2
+        assert requests.len() == 2
+        assert failed_with(results[0], "http_unauthorized")
+    }
+}
+
+/// The library when another account signs in while the service answers.
+priv fn library_after_a_switch(server: base.fixture.Server, s: GfnService) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
+    let other = auth_fixture("account-b")
+    let (_, results) = serve_during(server, [(200, r#"{"requestStatus":{"serverId":"vpc-a"}}"#), (200, EMPTY_LIBRARY)], { i =>
+        if i == 1 {
+            s.accounts.state.with { a =>
+                a.session = .Some(other.clone())
+                a.generation += 1
+            }
+        }
+    }) { => [settled(try s.library_catalog(js("{}"), js("{}")))] }
+    results[0].clone()
+}
+
+test "delayed library result cannot publish after account replacement" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        assert failed_with(library_after_a_switch(rig.server, rig.s), "stale_account")
+    }
+}
+
+test "mutation preflight 401 renews before exactly one send" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for status in [200u16, 401u16] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let old = mail_jwt("account-a", now_ms() + 3_600_000)
+            let renewed = mail_jwt("account-a", now_ms() + 7_200_000)
+            let session = auth_fixture("account-a")
+            session.tokens.id_token = .Some(old.clone())
+            session.tokens.id_token_expires_at = .Some(now_ms() + 3_600_000)
+            put_session(rig.s.accounts, session)
+            let replies: Vec<(u16, str)> = [
+                (200, VPC)
+                (401, "{}")
+                (200, "{\"access_token\":\"renewed-access\",\"id_token\":\"$renewed\",\"expires_in\":7200}")
+                (200, VPC)
+                read(parent_app("MANUAL", true, false))
+                (status, accepted("addFavoriteApp").1)
+                read(parent_app("MANUAL", true, true))
+            ]
+            let params = scoped(rig.s, r#"{"appId":"parent-app"}"#)
+            let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.catalog_mutate("catalog.favorites.add", params, js("{}")))] }
+            assert requests.len() == 7
+            assert requests[0].contains("GFNJWT $old") && requests[1].contains("GFNJWT $old")
+            assert requests[2].starts_with("POST / ")
+            assert requests[2].contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Aclient_token&") && requests[2].contains("client_id=test-client-id")
+            assert requests[4].contains("GFNJWT $renewed")
+            let sends: u64 = 0
+            for request in requests { if request.contains("mutation AddFavoriteApp") { sends += 1 } }
+            assert sends == 1
+            assert requests[5].contains("mutation AddFavoriteApp") && requests[5].contains("GFNJWT $renewed") && !requests[5].contains("GFNJWT $old")
+            assert requests[6].contains("GFNJWT $renewed")
+            assert results[0].index("scope").index("generation").as_u64() == .Some(7)
+            assert results[0].index("outcome").is_str(if status == 200 { "acknowledged" } else { "unconfirmed" })
+            assert results[0].index("reconciliation").is_str("confirmed")
+        }
+    }
+}
+
+/// Rust stands in a resolver that knows no names; here the reserved `.invalid` name has no address.
+test "only alliance server info dns failures explain the home network requirement" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let closed = base.fixture.Server.new()?
+        let refused = "${closed.url()}/v2/serverInfo"
+        base.fixture.Server.release(move closed)
+        let unresolved = "https://partner.fixture.invalid/v2/serverInfo"
+        let home_network = "Zain can only be reached from inside its home country and network. Turn off any VPN, proxy or custom DNS (such as 1.1.1.1 or 8.8.8.8) and try again. Details: "
+        for (idp_id, server_info, stage, prefix) in [
+            ("zain-idp", unresolved.clone(), "dns", home_network),
+            (DEFAULT_IDP_ID, unresolved.clone(), "dns", ""),
+            ("zain-idp", refused, "connect", ""),
+        ] {
+            for (read_name, context) in [("library", "Server info failed"), ("subscription", "Server info failed"), ("favorites", "Store server info failed"), ("regions", "Region discovery failed")] {
+                let rig = open_rig()?
+                defer close_rig(move rig)
+                rig.s.endpoints.server_info = .Some(server_info.clone())
+                let session = auth_fixture("account-a")
+                session.provider.idp_id = idp_id.clone()
+                session.provider.code = "ZAI"
+                session.provider.display_name = "Zain"
+                rig.s.accounts.state.with { a =>
+                    a.providers = [session.provider.clone()]
+                    a.session = .Some(session.clone())
+                }
+                let result = settled(match read_name {
+                    "library" => try rig.s.library_catalog(js("{}"), js("{}"))
+                    "subscription" => try rig.s.subscription(js("{}"))
+                    "favorites" => try rig.s.catalog_favorites(js("{}"))
+                    _ => try rig.s.regions(js("{}"))
+                })
+                assert failed_with(result, "network_error")
+                assert result.index("message").is_str("$prefix$context: error sending request ($stage)")
+            }
+        }
+    }
+}

@@ -1,0 +1,329 @@
+/// The account's cloud session: who owns it, and every call that starts, follows or ends it.
+namespace core_gfn.gfn
+
+/// Runs `work` while no other session call and no account change runs.
+priv fn with_session_lock(s: GfnService, work: (mut SessionRouting) -> Result<core_app.json.Value, ServiceError>) -> core_app.json.Value needs { core_app.requests.Current } fails { ServiceError } {
+    let done = core_gfn.store_requests.lock(s.routing, { mut routing =>
+        try core_gfn.store_requests.lock(s.accounts.operation, { _ => work(mut routing) })
+    })?
+    match move done { .Ok(result) => match move result { .Ok(value) => value, .Err(e) => fail e }, .Err(e) => fail e }
+}
+
+priv fn running(s: GfnService) -> core_app.json.Value { s.cloudmatch.active().index("session").to_value() }
+
+priv fn session_view(s: GfnService) -> AccountView needs { ServiceWork } fails { ServiceError } {
+    session_view_locked(s.accounts, false, "Sign in to manage streaming sessions")?
+}
+
+/// Whether the signed-in account is the one `owner` names.
+priv fn owner_is_current(s: GfnService, owner: ActiveSeatOwner) -> bool {
+    match current_session(s.accounts) { .Some(session) => owns(owner, session, owner.session_id), .None => false }
+}
+
+priv struct SessionRead {
+    result: core_app.json.Value
+    view: AccountView
+}
+
+/// Runs `read` for the signed-in account, once more with a renewed credential when it is refused.
+priv fn session_read(s: GfnService, read: (AccountView) -> Result<core_app.json.Value, ServiceError>) -> SessionRead needs { ServiceWork } fails { ServiceError } {
+    let view = session_view(s)?
+    match move read(view) {
+        .Ok(value) => return SessionRead { result: scoped_result(value, view.session, view.generation), view }
+        .Err(e) => if e.code != "http_unauthorized" { fail e }
+    }
+    let .Some(renewed) = resolve_locked(s.accounts, .ServiceId, true).session else { fail ServiceError.new("authentication_required", "Sign in to renew the session credential") }
+    s.accounts.check_scope(view)?
+    if !same_account(renewed, view.session) { fail session_owner_error() }
+    let again = AccountView { session: renewed.clone(), generation: view.generation }
+    match move read(again) {
+        .Ok(value) => SessionRead { result: scoped_result(value, again.session, again.generation), view: again }
+        .Err(e) => fail e
+    }
+}
+
+/// `result` marked with its account, once the running session is known to be that account's.
+priv fn publish_active(s: GfnService, mut routing: SessionRouting, view: AccountView, move result: core_app.json.Value) -> core_app.json.Value needs { core_app.requests.Current } fails { ServiceError } {
+    let active = running(s)
+    if active.is_null() { routing.active_owner = .None } else {
+        s.accounts.check_scope(view)?
+        let .Some(owner) = routing.active_owner.clone() else { fail session_owner_error() }
+        if !owns(owner, view.session, active.index("sessionId").str_or("")) { fail session_owner_error() }
+        routing.active_owner = .Some(ActiveSeatOwner { auth: view.session.clone(), session_id: owner.session_id.clone(), last_published_generation: view.generation, allocation_generation: owner.allocation_generation })
+    }
+    scoped_result(move result, view.session, view.generation)
+}
+
+/// Makes `view` the owner of a running session that has none.
+priv fn adopt_running(s: GfnService, mut routing: SessionRouting, view: AccountView) -> () fails { ServiceError } {
+    if routing.active_owner.is_some() { return }
+    let active = running(s)
+    if !active.is_null() { routing.active_owner = .Some(capture_owner(view.session, view.generation, active, .None)?) }
+}
+
+/// The session `params` name, else the running one, as far as this account may control it.
+priv fn owned_session(s: GfnService, params: core_app.json.Value, routing: SessionRouting, view: AccountView, allow_discovered: bool) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let active = running(s)
+    let named: Option<view str> = params.index("sessionId").as_str()
+    let known: Option<view str> = active.index("sessionId").as_str()
+    let id: str = match named { .Some(text) => text.to_owned(), .None => match known { .Some(text) => text.to_owned(), .None => fail session_owner_error() } }
+    if active.index("sessionId").is_str(id) {
+        let mine = match routing.active_owner { .Some(owner) => owns(owner, view.session, id), .None => false }
+        if !mine { fail session_owner_error() }
+        return active
+    }
+    if allow_discovered {
+        if routing.discovery_owner == .Some(identity_of(view)) {
+            if s.cloudmatch.discovered_session(id) is .Some(found) { return found.clone() }
+        }
+        if s.cloudmatch.cleanup_session(view.session, id) is .Some(cleanup) { return cleanup.clone() }
+    }
+    fail session_owner_error()
+}
+
+priv fn identity_of(view: AccountView) -> AccountIdentity {
+    AccountIdentity { user_id: view.session.user.user_id.clone(), provider_idp_id: view.session.provider.idp_id.clone(), generation: view.generation }
+}
+
+/// Follows the running session, for the account that started it even after another one signed in.
+pub fn GfnService.poll_session(s: GfnService, params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    with_session_lock(s, { mut routing => try poll_locked(s, params, mut routing) })?
+}
+
+priv fn poll_locked(s: GfnService, params: core_app.json.Value, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    if routing.active_owner is .Some(owner) {
+        if !owner_is_current(s, owner) { return poll_foreign(s, params, owner.clone(), mut routing)? }
+    }
+    let found = session_read(s, { view => try poll_owned(s, params, routing, view) })?
+    publish_active(s, mut routing, found.view, found.result.clone())?
+}
+
+priv fn poll_owned(s: GfnService, params: core_app.json.Value, routing: SessionRouting, view: AccountView) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.cloudmatch.poll(owned_session(s, params, routing, view, false)?, view.session, s.accounts.device_id())?
+}
+
+priv fn poll_foreign(s: GfnService, params: core_app.json.Value, owner: ActiveSeatOwner, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    if owner.auth.tokens.expiry(.ServiceId) <= now_ms() {
+        fail ServiceError.new("session_owner_authentication_required", "Sign in to the active session's original account to continue managing it")
+    }
+    let active = running(s)
+    let other = match params.index("sessionId").as_str() { .Some(id) => !active.index("sessionId").is_str(id), .None => false }
+    if other || !active.index("sessionId").is_str(owner.session_id) { fail session_owner_error() }
+    let polled = try s.cloudmatch.poll(active, owner.auth, s.accounts.device_id())
+    if running(s).is_null() { routing.active_owner = .None }
+    match move polled {
+        .Ok(value) => scoped_result(value, owner.auth, owner.last_published_generation)
+        .Err(e) => fail if e.code == "http_unauthorized" { ServiceError.new("session_owner_authentication_required", e.message) } else { e }
+    }
+}
+
+/// Settles a new session: kept when the shell accepted it and the account is still the same, else ended.
+pub fn GfnService.finish_session_create(s: GfnService, session_id: str, accepted: bool) -> SessionCreateOutcome needs { ServiceWork } fails { ServiceError } {
+    let settled = s.routing.with { mut routing => try finish_locked(s, session_id, accepted, mut routing) }
+    match move settled { .Ok(outcome) => outcome, .Err(e) => fail e }
+}
+
+priv fn finish_locked(s: GfnService, session_id: str, accepted: bool, mut routing: SessionRouting) -> SessionCreateOutcome needs { ServiceWork } fails { ServiceError } {
+    let kept = accepted && match routing.active_owner {
+        .Some(owner) => owner.session_id == session_id && match owner.allocation_generation {
+            .Some(generation) => (try s.accounts.check_scope(AccountView { session: owner.auth.clone(), generation })).is_ok()
+            .None => false
+        }
+        .None => false
+    }
+    let finished = try s.cloudmatch.finish_create(session_id, kept)
+    if running(s).is_null() { routing.active_owner = .None } else if finished.is_ok() {
+        if routing.active_owner is .Some(owner) {
+            if owner.session_id == session_id {
+                let settled = owner.clone()
+                settled.allocation_generation = .None
+                routing.active_owner = .Some(move settled)
+            }
+        }
+    }
+    finished?
+    if kept { .HandedOff } else { .Cleaned }
+}
+
+/// Ends the running session or a discovered one, with the credentials of the account that owns it.
+pub fn GfnService.stop_session(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    with_session_lock(s, { mut routing => try stop_locked(s, params, settings, mut routing) })?
+}
+
+priv fn stop_locked(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let active = running(s)
+    let requested = params.index("sessionId").str_or("")
+    if active.is_null() || !(requested.is_empty() || active.index("sessionId").is_str(requested)) {
+        let view = session_view(s)?
+        let owned = owned_session(s, params, routing, view, true)?
+        return scoped_result(s.cloudmatch.stop(owned, settings, view.session, s.accounts.device_id())?, view.session, view.generation)
+    }
+    let .Some(owner) = routing.active_owner.clone() else { fail session_owner_error() }
+    let view = if owner_is_current(s, owner) { session_view(s)? } else { AccountView { session: owner.auth.clone(), generation: owner.last_published_generation } }
+    if view.session.tokens.expiry(.ServiceId) <= now_ms() { fail ServiceError.new("authentication_required", "Sign in to the session's original account to end it") }
+    if !active.index("sessionId").is_str(owner.session_id) { fail session_owner_error() }
+    publish_active(s, mut routing, view, s.cloudmatch.stop(active, settings, view.session, s.accounts.device_id())?)?
+}
+
+/// Clears the running session once the stream reports that the server ended it.
+pub fn GfnService.acknowledge_session_end(s: GfnService, params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let ended = session_end_identity(params)?
+    match move core_gfn.store_requests.lock(s.routing, { mut routing => try acknowledge_locked(s, ended, mut routing) })? { .Ok(value) => value, .Err(e) => fail e }
+}
+
+priv fn acknowledge_locked(s: GfnService, ended: SessionIdentity, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let answer = core_app.json.Object.new().with("sessionId", core_app.json.string(ended.session_id))
+    let owner = routing.active_owner.clone()
+    let ours = match owner { .Some(found) => found.session_id == ended.session_id && found.auth.user.user_id == ended.user_id && found.auth.provider.idp_id == ended.provider_idp_id, .None => false }
+    if !ours { return answer.with("cleared", core_app.json.bool(false)).into_value() }
+    let allocating = match owner { .Some(found) => found.allocation_generation.is_some(), .None => false }
+    if allocating { fail ServiceError.new("session_update_busy", "The session allocation handoff is still completing. Retry cleanup.") }
+    s.cloudmatch.acknowledge_native_session_end(ended.session_id)?
+    routing.active_owner = .None
+    answer.with("cleared", core_app.json.bool(true)).into_value()
+}
+
+/// The running session, or null when it belongs to another account.
+pub fn GfnService.active_session(s: GfnService) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    with_session_lock(s, { mut routing => try active_locked(s, mut routing) })?
+}
+
+priv fn active_locked(s: GfnService, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let active = s.cloudmatch.active()
+    let id = active.index("session").index("sessionId").str_or("")
+    let (current, generation) = s.accounts.state.with { a => (a.session.clone(), a.generation) }
+    if routing.active_owner is .Some(owner) {
+        if current is .Some(session) {
+            if owns(owner, session, id) { return publish_active(s, mut routing, AccountView { session: session.clone(), generation }, active)? }
+        }
+    }
+    core_app.json.Object.new().with("session", .Null).into_value()
+}
+
+/// Finds the session a stream still runs for, after this process lost track of it. Without a
+/// session in `params`, only reports the running one.
+pub fn GfnService.reconcile_active_session(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { SessionWork } fails { ServiceError } {
+    if params.get("sessionId").is_none() && params.get("ownerScope").is_none() { return s.active_session()? }
+    let hint = reconciliation_identity(params)?
+    let _ = s.accounts.providers()?
+    with_session_lock(s, { mut routing => try reconcile_locked(s, hint, settings, mut routing) })?
+}
+
+priv fn reconcile_locked(s: GfnService, hint: SessionIdentity, settings: core_app.json.Value, mut routing: SessionRouting) -> core_app.json.Value needs { SessionWork } fails { ServiceError } {
+    let found = session_read(s, { view => try reconcile_as(s, hint, settings, view, mut routing) })?
+    adopt_running(s, mut routing, found.view)?
+    publish_active(s, mut routing, found.view, found.result.clone())?
+}
+
+priv fn reconcile_as(s: GfnService, hint: SessionIdentity, settings: core_app.json.Value, view: AccountView, mut routing: SessionRouting) -> core_app.json.Value needs { SessionWork } fails { ServiceError } {
+    let mine = match routing.active_owner { .Some(owner) => Option<bool>.Some(owns(owner, view.session, hint.session_id)), .None => Option<bool>.None }
+    if hint.user_id != view.session.user.user_id || hint.provider_idp_id != view.session.provider.idp_id || mine == .Some(false) { fail session_owner_error() }
+    let active = s.cloudmatch.active()
+    if !active.index("session").is_null() {
+        if !active.index("session").index("sessionId").is_str(hint.session_id) || mine != .Some(true) { fail session_owner_error() }
+        s.accounts.check_scope(view)?
+        return active
+    }
+    let (params, effective) = scoped_session_route(s, core_app.json.empty_object(), settings, view.session)?
+    let _ = s.cloudmatch.remote_sessions(params, effective, view.session, s.accounts.device_id(), .Some(hint.session_id.clone()))?
+    s.accounts.check_scope(view)?
+    routing.discovery_owner = .Some(identity_of(view))
+    let .Some(discovered) = s.cloudmatch.discovered_session(hint.session_id) else {
+        fail ServiceError.new("session_discovery_failed", "The existing stream's session was not found. Retry reconciliation.")
+    }
+    s.cloudmatch.reconcile(discovered, effective, view.session, s.accounts.device_id(), { => try s.accounts.check_scope(view) })?
+}
+
+/// The account's sessions in every region, including ones other devices started.
+pub fn GfnService.remote_sessions(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { SessionWork } fails { ServiceError } {
+    let _ = s.accounts.providers()?
+    with_session_lock(s, { mut routing => try remote_locked(s, params, settings, mut routing) })?
+}
+
+priv fn remote_locked(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value, mut routing: SessionRouting) -> core_app.json.Value needs { SessionWork } fails { ServiceError } {
+    let found = session_read(s, { view => try remote_as(s, params, settings, view, routing) })?
+    routing.discovery_owner = .Some(identity_of(found.view))
+    found.result.clone()
+}
+
+priv fn remote_as(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value, view: AccountView, routing: SessionRouting) -> core_app.json.Value needs { SessionWork } fails { ServiceError } {
+    let hint: Option<str> = match params.index("sessionId").as_str() { .Some(id) => .Some(id.to_owned()), .None => .None }
+    let (routed, effective) = scoped_session_route(s, params, settings, view.session)?
+    let mine = match routing.active_owner { .Some(owner) => owns(owner, view.session, routed.index("sessionId").str_or("")), .None => false }
+    if !mine && routed.is_object() { let _ = routed.remove("sessionId") }
+    s.cloudmatch.remote_sessions(routed, effective, view.session, s.accounts.device_id(), hint)?
+}
+
+/// Takes over a discovered session, or reconnects the running one.
+pub fn GfnService.claim_session(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    with_session_lock(s, { mut routing => try claim_locked(s, params, settings, mut routing) })?
+}
+
+priv fn claim_locked(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let view = session_view(s)?
+    let owned = owned_session(s, params, routing, view, true)?
+    let active = running(s)
+    if !active.is_null() {
+        if active.index("sessionId").to_value() != owned.index("sessionId").to_value() { fail session_owner_error() }
+        if params.index("signalingReconnect").is_true() { owned.set("signalingReconnect", core_app.json.bool(true)) }
+    }
+    let claimed = s.cloudmatch.claim(owned, settings, view.session, s.accounts.device_id())?
+    adopt_running(s, mut routing, view)?
+    publish_active(s, mut routing, view, claimed)?
+}
+
+/// An ID short enough to echo back and free of control characters.
+priv fn ad_identity(value: core_app.json.Ref) -> str fails { ServiceError } {
+    let id = value.str_or("")
+    let plain = !id.is_empty() && id.len() <= 256
+    for c in id.chars() { if c < 0x20 || (c >= 0x7f && c < 0xa0) { plain = false } }
+    if !plain { fail ServiceError.invalid("Session ad identity requires bounded string IDs") }
+    id
+}
+
+/// Tells the service what happened to an ad shown while waiting in the queue.
+pub fn GfnService.report_session_ad(s: GfnService, params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    with_session_lock(s, { mut routing => try report_ad_locked(s, params, mut routing) })?
+}
+
+priv fn report_ad_locked(s: GfnService, params: core_app.json.Value, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let view = session_view(s)?
+    let owned = owned_session(s, params, routing, view, false)?
+    let identity = core_app.json.Object.new()
+        .with("sessionId", core_app.json.string(ad_identity(owned.index("sessionId"))?))
+        .with("adId", core_app.json.string(ad_identity(params.index("adId"))?))
+        .into_value()
+    for key in ["action", "adId", "watchedTimeInMs", "pausedTimeInMs", "cancelReason", "clientTimestamp"] {
+        if params.get(key) is .Some(value) { owned.set(key, value.to_owned()) }
+    }
+    let result = s.cloudmatch.report_ad(owned, view.session, s.accounts.device_id())?
+    result.set("adReportIdentity", move identity)
+    publish_active(s, mut routing, view, move result)?
+}
+
+/// Runs `prepare` for the running session once it is ready, with the session this process knows
+/// rather than the one `params` carry.
+pub fn GfnService.prepare_owned_stream(s: GfnService, params: core_app.json.Value, prepare: (core_app.json.Value) -> Result<core_app.json.Value, ServiceError>) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    with_session_lock(s, { mut routing => try prepare_locked(s, params, prepare, mut routing) })?
+}
+
+priv fn prepare_locked(s: GfnService, params: core_app.json.Value, prepare: (core_app.json.Value) -> Result<core_app.json.Value, ServiceError>, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let view = session_view(s)?
+    let owned = owned_session(s, params.index("session").to_value(), routing, view, false)?
+    let status = owned.index("status").as_i64()
+    if status != .Some(2) && status != .Some(3) { fail ServiceError.new("session_not_ready", "The owned session is not ready for media attachment") }
+    if owned.index("transportMode").is_str("webrtc") {
+        if !core_gfn.cloudmatch.has_webrtc_endpoint(owned) { fail ServiceError.new("session_endpoint_missing", "The owned session has no WebRTC signaling endpoint") }
+    } else if !has_rtsps_endpoint(owned) { fail ServiceError.new("session_endpoint_missing", "The owned session has no RTSPS media endpoint") }
+    let session = scoped_result(core_app.json.Object.new().with("session", move owned).into_value(), view.session, view.generation).index("session").to_value()
+    let ready = params.clone()
+    ready.set("session", session.clone())
+    let result = match move prepare(ready) { .Ok(value) => value, .Err(e) => fail e }
+    result.set("session", move session)
+    publish_active(s, mut routing, view, move result)?
+}
+
+priv fn has_rtsps_endpoint(session: core_app.json.Value) -> bool {
+    let .Some(endpoints) = session.index("rtspsEndpoints").as_array() else { return false }
+    endpoints.any({ endpoint => endpoint.str_or("").starts_with("rtsps://") })
+}

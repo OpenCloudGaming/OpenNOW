@@ -1,0 +1,76 @@
+namespace core_app.network_test
+
+pub const PROBE_BUDGET_NS: u64 = 400_000_000
+pub const PROBE_FLOOR_BYTES: u32 = 548
+pub const PROBE_CEILING_BYTES: u32 = 1472
+const PROBE_ATTEMPT_WAIT_NS: u64 = 40_000_000
+const MAX_PROBES: u64 = 12
+const PROBE_STEP: u32 = 16
+
+priv fn reply_is_accepted(reply: NetworkTestMessage, session_id: [u8], size: u32) -> bool {
+    reply.message_type() == MESSAGE_TYPE_MTU_RESPONSE && reply.session_id().eq(session_id)
+        && reply.payload_size() == .Some(size)
+}
+
+/// Waits until `socket` has a datagram. False at the deadline or when it cannot be watched.
+priv fn wait_readable(mut poller: std.sys.Poller, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(deadline_ns - now)) ?? return false
+        if ready > 0 { return true }
+    }
+}
+
+priv fn confirm_datagram(socket: std.os.Fd, mut poller: std.sys.Poller, peer: std.sys.SocketAddr, key: [u8], session_id: [u8], sequence: u32, size: u32, budget_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, base.crypto.Native } {
+    let deadline = std.num.min<u64>(budget_ns, std.sys.Clock.now() + PROBE_ATTEMPT_WAIT_NS)
+    let message = NetworkTestMessage.mtu_probe(size, session_id, sequence)
+    if (try message.seal(key)).is_err() { return false }
+    if (try std.sys.Net.send_to(socket, peer, message.encode())).is_err() { return false }
+    let buffer = std.bytes.Bytes.with_capacity(MAX_MESSAGE_BYTES)
+    while wait_readable(mut poller, deadline) {
+        buffer.clear()
+        let .Ok(received) = try std.sys.Net.recv_from(socket, mut buffer, MAX_MESSAGE_BYTES) else { return false }
+        if std.sys.Clock.now() >= deadline { return false }
+        if received.addr != peer || received.len < size.to_u64() { continue }
+        let .Ok(reply) = try NetworkTestMessage.decode_reply(buffer) else { continue }
+        if reply_is_accepted(reply, session_id, size) { return true }
+    }
+    false
+}
+
+/// Finds the largest datagram between `floor` and `ceiling` the peer confirms, within
+/// `PROBE_BUDGET_NS` and twelve probes. The outcome holds no size when even `floor` goes unanswered.
+pub fn probe_mtu(socket: std.os.Fd, peer: std.sys.SocketAddr, key: [u8], session_id: [u8], floor: u32, ceiling: u32) -> ProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    if ceiling <= floor { fail invalid("network test probe range is empty") }
+    let deadline = std.sys.Clock.now() + PROBE_BUDGET_NS
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return ProbeOutcome { measured_datagram_bytes: .None, probes: 0 } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let readable = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(socket), std.sys.Token { raw: 1 }, readable)).is_err() {
+        return ProbeOutcome { measured_datagram_bytes: .None, probes: 0 }
+    }
+    let probes: u64 = 1
+    if confirm_datagram(socket, mut poller, peer, key, session_id, 1, ceiling, deadline) {
+        return ProbeOutcome { measured_datagram_bytes: .Some(ceiling), probes }
+    }
+    let low = floor
+    let high = ceiling
+    let next = floor
+    let confirmed = false
+    while probes < MAX_PROBES && std.sys.Clock.now() < deadline {
+        probes += 1
+        if confirm_datagram(socket, mut poller, peer, key, session_id, probes.to_u32(), next, deadline) {
+            low = next
+            confirmed = true
+        } else if confirmed {
+            high = next
+        } else {
+            break
+        }
+        if high - low <= PROBE_STEP { break }
+        next = low + (high - low) / 2
+    }
+    ProbeOutcome { measured_datagram_bytes: if confirmed { .Some(low) } else { .None }, probes }
+}

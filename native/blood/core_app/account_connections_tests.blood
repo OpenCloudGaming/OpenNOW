@@ -1,0 +1,173 @@
+namespace core_app.account_connections
+
+const MS: u64 = 1_000_000
+
+priv bundle Machine = { std.tasks.PoolTasks, std.sys.Threads.Live, base.net.Live, std.sys.Env.Empty, core_app.requests.Current.Detached }
+
+/// The account never changes.
+pub layer Account.Same: Account {
+    fn check() -> () fails { core_gfn.gfn.ServiceError } {}
+}
+
+priv fn auth_fixture(user: str) -> core_gfn.gfn.AuthSession {
+    core_gfn.gfn.AuthSession {
+        provider: core_gfn.gfn.LoginProvider.default_nvidia()
+        tokens: core_gfn.gfn.AuthTokens {
+            access_token: "test-access", refresh_token: .Some("test-refresh"), id_token: .None, id_token_expires_at: .None, expires_at: 4_000_000_000_000
+            auth_client_id: "test-client-id", client_token: .Some("test-client"), client_token_expires_at: .Some(4_000_000_000_000), client_token_lifetime_ms: .None
+        }
+        user: core_gfn.gfn.AuthUser { user_id: user.clone(), display_name: "Test", email: .None, avatar_url: .None, membership_tier: "FREE" }
+    }
+}
+
+priv fn direct() -> base.http.Client needs { base.net.Online, std.sys.Env } fails { base.http.Error } {
+    base.http.Client.new(base.http.Options { proxy: .Direct, redirects: 0, timeout: .Some(std.time.seconds(3)) })?
+}
+
+priv fn reply(status: u16, body: str) -> str { base.fixture.response(status, "content-type: application/json\r\nconnection: close\r\n", body) }
+
+priv fn definitions(store: str, features: str) -> core_app.json.Value {
+    core_app.json.literal(r#"{"stores":{"status":"success","items":[{"store":"STORE","label":"Fixture","features":FEATURES}]}}"#.replace("STORE", store).replace("FEATURES", features))
+}
+
+const LINKING: str = r#"[{"__typename":"AccountLinkingSso","supported":true}]"#
+const SYNCING: str = r#"[{"__typename":"AccountGamesSyncing","supported":true}]"#
+const BOTH: str = r#"[{"__typename":"AccountLinkingSso","supported":true},{"__typename":"AccountGamesSyncing","supported":true}]"#
+
+priv fn account(date: str, state: str) -> str {
+    r#"{"data":{"userAccount":{"subscriptions":[{"id":"store-subscription"}],"storesData":[{"store":"STEAM","accountLinkingData":{"userDisplayName":"Fixture","accountSyncingData":{"syncDate":"DATE","syncState":"STATE","totalNumberOfSyncedGfnGames":5}}}]}}}"#
+        .replace("DATE", date).replace("STATE", state)
+}
+
+priv fn json(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+/// The error of an outcome, or "ok".
+priv fn refusal(outcome: Result<core_app.json.Value, core_gfn.gfn.ServiceError>) -> str {
+    match outcome { .Ok(_) => "ok", .Err(error) => error.message.clone() }
+}
+
+test "provider aliases are stable" {
+    assert normalize_provider("Ubisoft Connect") == "UPLAY"
+    assert normalize_provider("battle-net") == "BATTLENET"
+}
+
+test "unsupported actions are rejected" {
+    assert (try ensure_provider_feature(provider_definitions(), "STEAM", "supportsLinking")).is_err()
+    assert (try ensure_provider_feature(provider_definitions(), "STEAM", "supportsSync")).is_ok()
+}
+
+test "the callback accepts headers sent after the connection is established" {
+    provide { Machine } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cancelled = std.sync.WaitFlag.new()
+        scope {
+            let browser = fork {
+                let connection = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+                defer std.sys.Net.close_quiet(move connection)
+                std.sys.Clock.sleep(std.time.millis(100))
+                std.sys.Net.send(connection, "GET /?platform=GOG&display_name=Fixture&expires_in=3600 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                let bytes = std.bytes.Bytes.new()
+                while std.sys.Net.recv(connection, mut bytes)? > 0 {}
+                std.text.from_utf8_lossy(bytes)
+            }
+            let callback = try wait_for_callback(listener, "GOG", cancelled)
+            let response = match browser.join() { .Ok(text) => text.clone(), .Err(_) => "" }
+            assert callback == .Ok(json(r#"{"platform":"GOG","displayName":"Fixture","expiresIn":"3600"}"#))
+            assert response.starts_with("HTTP/1.1 302 Found\r\n")
+            assert response.contains("\r\nLocation: https://static-als.nvidia.com/result?platform=GOG&ui_locales=en_US\r\n")
+        }
+    }
+}
+
+test "a cancelled callback wait ends at once" {
+    provide { Machine } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let cancelled = std.sync.WaitFlag.new()
+        cancelled.notify_all()
+        let started = std.sys.Clock.now()
+        assert (try wait_for_callback(listener, "GOG", cancelled)).is_err()
+        assert std.sys.Clock.now() - started < 1000 * MS
+    }
+}
+
+/// The port in `redirect_uri=http%3A%2F%2Flocalhost%3A12345%2F`, or 0.
+priv fn redirect_port(request: str) -> u64 {
+    let parts = request.split("localhost%3A")
+    if parts.len() < 2 { return 0 }
+    match core_app.text.parse_u32(parts[1].split("%2F")[0]) { .Some(port) => port.to_u64(), .None => 0 }
+}
+
+test "a GOG link uses ALS and confirms the connection through account discovery" {
+    provide { Machine, Account.Same } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = server.url()
+        let known = definitions("GOG", BOTH)
+        let context = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: known, requests }
+        let linked = r#"{"data":{"userAccount":{"subscriptions":[],"storesData":[{"store":"GOG","accountLinkingData":{"userDisplayName":"Fixture"}}]}}}"#
+        // Other programs may listen on the callback ports too, so the port comes from the login request.
+        let callback_port = std.sync.Atomic.new<u64>(0)
+        scope {
+            let serving = fork { server.answer(2) { request =>
+                if request.starts_with("GET /login_url?") {
+                    callback_port.store(redirect_port(request), .Release)
+                    reply(200, r#"{"login_url":"https://example.com/gog-sign-in"}"#)
+                } else { reply(200, linked) }
+            } }
+            let started = try service.start_link(json(r#"{"provider":"gog"}"#), context)
+            let id = match started { .Ok(value) => value.index("attemptId").str_or(""), .Err(_) => "" }
+            let poll = json(r#"{"attemptId":"ID"}"#.replace("ID", id))
+            let first = try service.poll_link(poll, context)
+            let port = callback_port.load(.Acquire)
+            let status: u16 = 0
+            if move (try client.send(base.http.Request.get("http://localhost:$port/?platform=GOG"))) is .Ok(response) {
+                status = response.status
+                base.http.Response.release(move response)
+            }
+            let deadline = std.sys.Clock.now() + 3 * SECOND_NS
+            let last = try service.poll_link(poll, context)
+            while std.sys.Clock.now() < deadline && last is .Ok(value) && value.index("status").is_str("pending") {
+                std.sys.Clock.sleep(std.time.millis(10))
+                last = try service.poll_link(poll, context)
+            }
+            let seen = std.tasks.Task.join_ok(move serving)
+            let .Ok(login) = started else { assert false; return }
+            assert login.index("provider").is_str("GOG")
+            assert login.index("loginUrl").is_str("https://example.com/gog-sign-in")
+            assert login.index("expiresInSeconds").as_u64() == .Some(300)
+            let .Ok(waiting) = first else { assert false; return }
+            assert waiting.index("status").is_str("pending")
+            assert status == 302
+            let .Ok(done) = last else { assert false; return }
+            assert done.index("status").is_str("complete")
+            assert done.index("account").index("accounts").index_at(0).index("supportsSync").is_true()
+            assert seen.len() == 2
+            assert seen[0].starts_with("GET /login_url?platform=GOG&redirect_uri=http%3A%2F%2Flocalhost%3A$port%2F&client_id=gfn-pc HTTP/1.1\r\n")
+            assert seen[1].starts_with("POST / HTTP/1.1\r\n")
+        }
+        assert link_count(service) == 0
+
+        let params = json(r#"{"provider":"GOG"}"#)
+        let disabled = definitions("GOG", "[]")
+        let nothing = json("null")
+        let without = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: disabled, requests }
+        assert (try service.start_link(params, without)).is_err()
+        assert (try service.sync(params, without)).is_err()
+        assert (try service.unlink(params, without)).is_err()
+        let unknown = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: nothing, requests }
+        assert (try service.start_link(params, unknown)).is_err()
+        assert (try service.sync(params, unknown)).is_err()
+    }
+}
+
+priv fn link_count(service: AccountConnectionsService) -> u64 { service.links.with { links => links.attempts.len_linear() } }

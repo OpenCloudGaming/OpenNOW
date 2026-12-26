@@ -1,0 +1,214 @@
+/// The Blood client for a session `src/live.rs` serves. That file's `connect` is the Rust one: both take
+/// the same commands and print the same lines.
+namespace transport.parity
+
+const LOCALHOST: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+
+priv fn describe_live(event: transport.NvstReceiveEvent, mut out: std.bytes.Bytes) {
+    out.push_str("event ")
+    match event {
+        .TransportReady(stage) => out.push_str("ready $stage\n")
+        .InputReady(version) => out.push_str("input-ready $version\n")
+        .InputUnavailable(reason) => out.push_str("input-unavailable $reason\n")
+        .UserInput => out.push_str("user-input\n")
+        .TextRejected(reason) => out.push_str("text-rejected $reason\n")
+        .SessionTimer(timer) => out.push_str("timer ${timer.timer_type} ${timer.seconds_left} ${timer.active}\n")
+        .ServerTermination(end) => out.push_str("termination ${end.wire_code} ${opt(end.shutdown_reason)} ${end.reason} ${end.session_alive} ${end.extended_code}\n")
+        .MicrophoneError(message) => out.push_str("microphone-error $message\n")
+        .Cursor(message) => out.push_str("cursor ${hex(message)}\n")
+        .CursorCapture(captured) => out.push_str("cursor-capture $captured\n")
+        .RecoveryNeeded(recovery) => match recovery {
+            .Timeout(_) => out.push_str("recovery timeout\n")
+            .FrameProgress { last_assembled_frame_index, .. } => out.push_str("recovery progress ${opt(last_assembled_frame_index)}\n")
+            .PacketGap(_) => describe(event, mut out)
+        }
+        .FrameProgressStall { last_assembled_frame_index, recovery_required, .. } => out.push_str("stall ${opt(last_assembled_frame_index)} $recovery_required\n")
+        .Lifecycle(state) => match state {
+            .Stopped(cause) => out.push_str("stopped $cause\n")
+            _ => describe(event, mut out)
+        }
+        _ => describe(event, mut out)
+    }
+}
+
+priv fn describe_frame(frame: transport.EncodedMediaFrame, mut out: std.bytes.Bytes) {
+    out.push_str("${if frame.codec == "opus" { "audio" } else { "video" }} ${frame.mid} ${opt(frame.frame_index)} ${frame.rtp_timestamp} ${frame.clock_rate_hz} ")
+    out.push_str("${opt(frame.channels)} ${frame.keyframe} ${frame.contiguous} ${opt(frame.ssrc)} ${frame.payload.len()} ")
+    out.push_hex(fnv1a(frame.payload), 16, .Lower)
+    out.push_byte('\n')
+}
+
+/// Does what the decoder and the window do with a frame.
+priv fn show(feedback: transport.SharedNvstFeedback, index: u32, bytes: u32, rtp_timestamp: u64) {
+    let now = std.perf.now_ns()
+    feedback.with({ mut f => f.publish_accepted_frame(index, bytes, now) })
+    let presentation = feedback.presentation
+    presentation.admit(1, index, rtp_timestamp, 90_000, now)
+    let sample = transport.PresentationSample {
+        generation: 1
+        scene_epoch: presentation.config().scene_epoch
+        presentation_time_ns: rtp_timestamp * 10_000_000 / 90_000 * 100
+        render_duration_ns: 1
+        render_present_to_complete_ns: 0
+        completion_age_ns: 0
+        vsync_interval_ns: 8_333_333
+        completion_kind: 3
+        valid_fields: 15
+    }
+    let _ = presentation.submit(sample, std.perf.now_ns())
+}
+
+/// Everything a running session needs, and what steers it.
+linear struct LiveClient {
+    sessions: Vec<transport.NvstUdpReceiverSession>
+    control: transport.NvstUdpReceiverControl
+    feedback: transport.SharedNvstFeedback
+    frames: std.sync.Channel<transport.EncodedMediaFrame>
+    events: std.sync.Channel<transport.NvstReceiveEvent>
+    play: Option<std.sync.Sink<()>>
+}
+
+priv fn error_text<T, E: Show>(move result: Result<T, E>, mut out: std.bytes.Bytes) {
+    if move result is .Err(error) { out.push_str("error $error\n") }
+}
+
+priv fn LiveClient.queue_text(c: LiveClient, bytes: [u8], mut out: std.bytes.Bytes) needs { protocol.log.LogSink } fails { protocol.text_input.TextInputError } {
+    let slot = protocol.text_input.TextInputSlot.new()
+    let submitted = try slot.submit(bytes)
+    slot.release()
+    match move submitted {
+        .Ok(text) => error_text(try c.control.queue_text(move text, 0), mut out)
+        .Err(e) => fail e
+    }
+}
+
+priv fn LiveClient.answer(mut c: LiveClient, line: str) -> std.bytes.Bytes needs { protocol.log.LogSink } fails { protocol.text_input.TextInputError, std.Malformed, std.Overflow } {
+    let out = std.bytes.Bytes.new()
+    let words: Vec<str> = []
+    for word in line.split(" ") { words.push(word.clone()) }
+    let argument = if words.len() > 1 { words[1].clone() } else { "" }
+    match words[0] {
+        "poll" => {}
+        "play" => if c.play is .Some(play) { let _ = play.try_send(()) }
+        "refuse" => if move std.mem.replace(mut c.play, .None) is .Some(play) { std.sync.Sink.release(move play) }
+        "input" => error_text(try c.control.queue_input(std.text.from_hex(argument)?), mut out)
+        "send" => error_text(try c.control.send_input(std.text.from_hex(argument)?), mut out)
+        "text" => c.queue_text(std.text.from_hex(argument)?, mut out)?
+        "microphone" => error_text(try c.control.set_microphone_enabled(argument == "on"), mut out)
+        "opus" => error_text(try c.control.send_microphone_opus(std.text.from_hex(argument)?, std.num.parse_u64(words[2])?.to_u32()), mut out)
+        "pause" => error_text(try c.control.pause(), mut out)
+        "resume" => error_text(try c.control.resume(), mut out)
+        "recover" => error_text(try c.control.recover(), mut out)
+        "stop" => {
+            let sessions = std.mem.replace(mut c.sessions, Vec.new_linear())
+            sessions.drain_with { move session => session.stop() }
+        }
+        _ => out.push_str("unknown command\n")
+    }
+    while move c.events.try_recv() is .Ok(event) { describe_live(event, mut out) }
+    while move c.frames.try_recv() is .Ok(frame) {
+        describe_frame(frame, mut out)
+        if frame.frame_index is .Some(index) { show(c.feedback, index, frame.payload.len().to_u32(), frame.rtp_timestamp) }
+    }
+    let pending = c.feedback.with({ mut f => f.haptics.take() })
+    for command in pending.commands {
+        if command is .Some(r) { out.push_str("rumble ${r.controller_id} ${r.low_frequency} ${r.high_frequency} ${r.duration_ms} ${opt(r.source_incarnation)}\n") }
+    }
+    out.push_str(".\n")
+    out
+}
+
+priv fn LiveClient.close(move c: LiveClient) needs { protocol.log.LogSink } {
+    let LiveClient { sessions, control, feedback, frames, events, play } = move c
+    sessions.drain_with { move session => session.stop() }
+    control.release()
+    feedback.release()
+    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move events)
+    if move play is .Some(sink) { std.sync.Sink.release(move sink) }
+}
+
+struct LiveError { reason: str }
+
+bundle Live = { transport.Receiving, std.sys.Threads, std.sys.Env }
+
+priv fn start_live(config: transport.NvstVideoConfig, move socket: transport.UdpSocket, move video: transport.UdpSocket, move rtc: webrtc.Rtc) -> LiveClient needs { Live } fails { transport.NvstUdpReceiverError } {
+    let feedback = config.new_feedback(transport.PresentationTimingState.new())
+    feedback.activate_presentation(1, 120, false, true)
+    let frames = std.sync.Channel.new<transport.EncodedMediaFrame>(256)
+    let events = std.sync.Channel.unbounded<transport.NvstReceiveEvent>()
+    let gate = std.sync.Channel.new<()>(1)
+    let play = gate.sink()
+    let setup = transport.NvstReceiverSetup.new(config.clone(), feedback.share(), frames.sink(), events.sink())
+    let started = try transport.spawn_nvst_udp_receiver_with_socket(move setup, .Some(move socket), .Some(move rtc), hid.HidRuntime.new(), .Some(move gate))
+    let session = match move started {
+        .Ok(session) => move session
+        .Err(e) => {
+            video.release()
+            feedback.release()
+            std.sync.Channel.release(move frames)
+            std.sync.Channel.release(move events)
+            std.sync.Sink.release(move play)
+            fail e
+        }
+    }
+    let control = session.control()
+    let sessions = Vec.new_linear<transport.NvstUdpReceiverSession>()
+    sessions.push_linear(move session)
+    let c = LiveClient { sessions: move sessions, control: move control, feedback: move feedback, frames: move frames, events: move events, play: .Some(move play) }
+    if config.mjolnir_udp_port is .None {
+        video.release()
+        return move c
+    }
+    let more = transport.NvstReceiverSetup.new(config.clone(), c.feedback.share(), c.frames.sink(), c.events.sink())
+    let second = transport.spawn_nvst_mjolnir_receiver(move more, move video) catch { e => { c.close(); fail e } }
+    c.sessions.push_linear(move second)
+    move c
+}
+
+/// Runs a session on the handoff in `file` until standard input ends.
+priv fn connect(file: str) -> u8 needs { Live, std.sys.Fs } {
+    try {
+        protocol.log.set_log_file("$file.log") catch { _ => fail LiveError { reason: "no log file" } }
+        let handoff = protocol.parse_value(std.sys.Fs.read(file)?)?
+        let config = transport.NvstVideoConfig.from_legacy_handoff(handoff, .None) catch { e => fail LiveError { reason: "$e" } }
+        let socket = transport.bind_nvst_udp_socket(LOCALHOST)?
+        let video = transport.bind_nvst_udp_socket(LOCALHOST) catch { e => { socket.release(); fail e } }
+        let rtc = transport.create_nvst_bundle_rtc() catch { e => { socket.release(); video.release(); fail LiveError { reason: "$e" } } }
+        let ports = "${socket.local_port() ?? 0} ${video.local_port() ?? 0}"
+        std.sys.Stdio.write_out("local $ports ${transport.nvst_local_bundle_identity(rtc).dtls_fingerprint}\n") catch { e => { socket.release(); video.release(); rtc.free(); fail e } }
+        let client = start_live(config, move socket, move video, move rtc) catch { e => fail LiveError { reason: "$e" } }
+        let served: Result<(), str> = client.serve()
+        client.close()
+        if served is .Err(reason) {
+            std.sys.Stdio.eprintln(reason)
+            return 6
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 3
+        std.json.Bad { .. } => 4
+        transport.UdpError { message, .. } => { std.sys.Stdio.eprintln(message); 5 }
+        LiveError { reason } => { std.sys.Stdio.eprintln(reason); 6 }
+    }
+}
+
+/// Answers one command per line.
+priv fn LiveClient.serve(mut c: LiveClient) -> Result<(), str> needs { Live } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let text = pending.view_of().to_vec()
+        if std.bytes.find_byte_opt(text, '\n') is .Some(end) {
+            let line = std.text.from_utf8(text.view_of()[..end].to_vec()) ?? ""
+            let answer: Option<std.bytes.Bytes> = try c.answer(line)
+            let .Some(out) = answer else { return .Err("bad command $line") }
+            let written = try std.sys.Stdio.write_out(out)
+            if written is .Err(_) { return .Err("output closed") }
+            pending = std.bytes.Bytes.from_vec(text.view_of()[end + 1..].to_vec())
+            continue
+        }
+        let read = try std.sys.Stdio.read_in_max(mut pending, 65_536)
+        if read is .Ok(n) && n > 0 { continue }
+        return .Ok(())
+    }
+}

@@ -1,0 +1,102 @@
+/// Port of `telemetry.rs`: input latency windows and the media rates of one interval.
+namespace engine
+
+pub const TELEMETRY_INTERVAL: std.time.Duration = std.time.seconds(1)
+
+const TIMING_WINDOW: u64 = 256
+
+@derive(Copy, Eq)
+pub enum MouseMode { Relative, Absolute }
+
+pub struct MouseInputTimings {
+    priv relative: InputTimingWindow
+    priv absolute: InputTimingWindow
+}
+
+/// The newest 256 delays, oldest overwritten first, and how many inputs they stand for.
+struct InputTimingWindow {
+    samples_us: Vec<u64>
+    submitted: u64
+}
+
+pub fn MouseInputTimings.new() -> MouseInputTimings {
+    MouseInputTimings { relative: InputTimingWindow.new(), absolute: InputTimingWindow.new() }
+}
+
+/// A submission time before the capture time is ignored.
+pub fn MouseInputTimings.record(
+    mut t: MouseInputTimings, mode: MouseMode, captured_at: std.time.Instant, submitted_at: std.time.Instant,
+) {
+    let .Some(elapsed) = engine.time.checked_since(captured_at, submitted_at) else { return }
+    let us = elapsed.ns.to_u64() / 1000
+    match mode {
+        .Relative => t.relative.add(us)
+        .Absolute => t.absolute.add(us)
+    }
+}
+
+pub fn MouseInputTimings.take_report(mut t: MouseInputTimings) -> Option<std.json.Value> {
+    if t.relative.submitted == 0 && t.absolute.submitted == 0 { return .None }
+    let out = engine.json.Object.new()
+    out.set("relative", t.relative.take_report())
+    out.set("absolute", t.absolute.take_report())
+    .Some(out.finish())
+}
+
+priv fn InputTimingWindow.new() -> InputTimingWindow { InputTimingWindow { samples_us: [], submitted: 0 } }
+
+priv fn InputTimingWindow.add(mut w: InputTimingWindow, us: u64) {
+    if w.samples_us.len() < TIMING_WINDOW {
+        w.samples_us.push(us)
+    } else {
+        w.samples_us[w.submitted % TIMING_WINDOW] = us
+    }
+    w.submitted = w.submitted.saturating_add(1)
+}
+
+priv fn InputTimingWindow.take_report(mut w: InputTimingWindow) -> std.json.Value {
+    if w.samples_us.is_empty() { return .Null }
+    let samples = std.mem.replace(mut w.samples_us, [])
+    let submitted = std.mem.replace(mut w.submitted, 0)
+    samples.sort()
+    let delays = engine.json.Object.new()
+    delays.set_f64("p50", percentile_ms(samples, 50))
+    delays.set_f64("p95", percentile_ms(samples, 95))
+    delays.set_f64("max", percentile_ms(samples, 100))
+    let out = engine.json.Object.new()
+    out.set_u64("submitted", submitted)
+    out.set_u64("windowSamples", samples.len())
+    out.set("captureToTransportSubmitMs", delays.finish())
+    out.finish()
+}
+
+priv fn percentile_ms(sorted_us: Vec<u64>, percent: u64) -> f64 {
+    sorted_us[(sorted_us.len() * percent + 99) / 100 - 1].to_f64() / 1000.0
+}
+
+pub fn media_telemetry(
+    elapsed: std.time.Duration,
+    frames: u64,
+    bytes: u64,
+    socket_bytes: Option<u64>,
+    mut previous_socket_bytes: u64,
+    mut peak_bitrate_mbps: f64,
+) -> engine.json.Object {
+    let seconds = engine.time.seconds_of(elapsed)
+    let bitrate = megabits(bytes, seconds)
+    let out = engine.json.Object.new()
+    out.set("receiveBitrateMbps", .Null)
+    if socket_bytes is .Some(total) {
+        if total >= previous_socket_bytes {
+            out.set_f64("receiveBitrateMbps", megabits(total - previous_socket_bytes, seconds))
+        }
+        previous_socket_bytes = total
+    }
+    if bitrate > peak_bitrate_mbps { peak_bitrate_mbps = bitrate }
+    out.set_f64("framesPerSecond", frames.to_f64() / seconds)
+    out.set_f64("bitrateMbps", bitrate)
+    out.set_f64("peakBitrateMbps", peak_bitrate_mbps)
+    out
+}
+
+priv fn megabits(bytes: u64, seconds: f64) -> f64 { bytes.to_f64() * 8.0 / seconds / 1000000.0 }

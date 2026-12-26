@@ -1,0 +1,199 @@
+/// A connection to the desktop session bus.
+namespace core_app.dbus
+
+/// How long connecting may take in all, libdbus's own limit for its first call.
+const OPEN_SECONDS: i64 = 25
+const LINE_LIMIT: u64 = 16 * 1024
+/// The longest socket name Linux takes.
+const NAME_LIMIT: u64 = 107
+const BUS: str = "org.freedesktop.DBus"
+
+/// The calls behind [[Connection.open]]. A program provides this at its root.
+@target(os: "linux")
+pub shareable extern service Sockets {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
+}
+
+/// A socket the bus listens on.
+@derive(Eq, Show)
+priv struct Endpoint {
+    name: Vec<u8>
+    /// Whether the name is in Linux's abstract namespace instead of the filesystem.
+    hidden: bool
+}
+
+/// Where the session bus is, read once at startup because worker threads cannot read the environment.
+pub struct SessionBus { priv endpoints: Vec<Endpoint> }
+
+/// `DBUS_SESSION_BUS_ADDRESS`, or else the bus systemd runs for the user.
+pub fn SessionBus.from_env() -> SessionBus needs { std.sys.Env } {
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    if address != "" { return SessionBus.at(address) }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if runtime == "" { return SessionBus { endpoints: [] } }
+    SessionBus { endpoints: [Endpoint { name: std.slice.to_vec("$runtime/bus"), hidden: false }] }
+}
+
+/// The Unix sockets in a D-Bus address list. Other transports are left out.
+pub fn SessionBus.at(address: str) -> SessionBus {
+    let endpoints: Vec<Endpoint> = []
+    for entry in address.split(";") {
+        if entry.starts_with("unix:") { add_endpoint(mut endpoints, entry[5..entry.len()]) }
+    }
+    SessionBus { endpoints }
+}
+
+/// Adds the socket that the options of one `unix:` address name.
+priv fn add_endpoint(mut endpoints: Vec<Endpoint>, options: str) {
+    for pair in options.split(",") {
+        let hidden = pair.starts_with("abstract=")
+        if !hidden && !pair.starts_with("path=") { continue }
+        let from: u64 = if hidden { 9 } else { 5 }
+        let name = std.enc.percent_decode_bytes(pair[from..pair.len()]) catch { std.Malformed { .. } => return }
+        if name.len() > 0 && name.len() <= NAME_LIMIT { endpoints.push(Endpoint { name, hidden }) }
+    }
+}
+
+pub linear struct Connection {
+    priv stream: base.net.Stream
+    priv input: std.bytes.Bytes
+    priv serial: u32
+    /// Signals that arrived while something else was awaited.
+    priv signals: Vec<Message>
+}
+
+/// Connects, signs in as the current user and joins the bus.
+pub fn Connection.open(bus: SessionBus) -> Connection needs { base.net.Online, Sockets } fails { Error } {
+    let deadline = base.net.Deadline.after(std.time.seconds(OPEN_SECONDS))
+    for endpoint in bus.endpoints {
+        match try dial(endpoint) {
+            .Ok(fd) => {
+                let remote = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0)
+                let stream = base.net.Stream.wrap(move fd, remote) catch { _ => fail .Unavailable }
+                let c = Connection { stream: move stream, input: std.bytes.Bytes.new(), serial: 0, signals: [] }
+                match try join(mut c, deadline) {
+                    .Ok(_) => return move c
+                    .Err(e) => {
+                        c.close()
+                        fail e
+                    }
+                }
+            }
+            .Err(_) => continue
+        }
+    }
+    fail .Unavailable
+}
+
+pub fn Connection.close(move c: Connection) needs { base.net.Online } {
+    let Connection { stream, .. } = move c
+    stream.close()
+}
+
+priv fn dial(endpoint: Endpoint) -> std.os.Fd needs { Sockets, std.sys.Net } fails { std.os.Errno } {
+    let address: Vec<u8> = [1, 0]
+    if endpoint.hidden { address.push(0) }
+    address.append_copy(endpoint.name)
+    if !endpoint.hidden { address.push(0) }
+    let raw = Sockets.socket(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC, 0)?
+    let fd = std.os.from_raw(raw)
+    loop {
+        match try Sockets.connect(raw, address, address.len().to_u32()) {
+            .Ok(_) => return move fd
+            .Err(e) => if e.code != std.os.EINTR {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+    }
+}
+
+priv fn never() -> bool { false }
+
+priv fn net_error(e: base.net.Error) -> Error { if e is .TimedOut { .TimedOut } else { .Unavailable } }
+
+priv fn send(mut c: Connection, data: [u8], deadline: base.net.Deadline) -> () needs { base.net.Online } fails { Error } {
+    c.stream.write_all(data, deadline, never) catch { e => fail net_error(e) }
+}
+
+priv fn receive(mut c: Connection, deadline: base.net.Deadline) -> () needs { base.net.Online } fails { Error } {
+    match try c.stream.read(mut c.input, 64 * 1024, deadline, never) {
+        .Ok(.Data(_)) => ()
+        .Ok(.Closed) => fail .Unavailable
+        .Err(e) => fail net_error(e)
+    }
+}
+
+priv fn join(mut c: Connection, deadline: base.net.Deadline) -> () needs { base.net.Online } fails { Error } {
+    let user = std.enc.hex_str("${std.os.current_euid() ?? 0}")
+    send(mut c, "\0AUTH EXTERNAL $user\r\n", deadline)?
+    if !read_line(mut c, deadline)?.starts_with("OK ") { fail .Refused }
+    send(mut c, "BEGIN\r\n", deadline)?
+    let _ = c.call_within(deadline, BUS, "/org/freedesktop/DBus", BUS, "Hello", "", Writer.new())?
+}
+
+priv fn read_line(mut c: Connection, deadline: base.net.Deadline) -> str needs { base.net.Online } fails { Error } {
+    loop {
+        for i in 1u64..c.input.len() {
+            if c.input.byte(i) == '\n' && c.input.byte(i - 1) == '\r' {
+                let line = c.input.to_str_range(0, i - 1) catch { std.Malformed { .. } => fail .Malformed }
+                c.input.consume(i + 1)
+                return line
+            }
+        }
+        if c.input.len() > LINE_LIMIT { fail .Malformed }
+        receive(mut c, deadline)?
+    }
+}
+
+priv fn next_message(mut c: Connection, deadline: base.net.Deadline) -> Message needs { base.net.Online } fails { Error } {
+    loop {
+        if message_length(c.input)? is .Some(total) {
+            if c.input.len() >= total {
+                let message = decode(c.input.view_range(0, total))?
+                c.input.consume(total)
+                return message
+            }
+        }
+        receive(mut c, deadline)?
+    }
+}
+
+/// Calls a method and waits for its answer. `Refused` when the answer is an error.
+pub fn Connection.call_within(mut c: Connection, deadline: base.net.Deadline, destination: str, path: str, interface: str, member: str, signature: str, body: Writer) -> Message needs { base.net.Online } fails { Error } {
+    c.serial += 1
+    let serial = c.serial
+    send(mut c, encode_call(serial, destination, path, interface, member, signature, body), deadline)?
+    loop {
+        let message = next_message(mut c, deadline)?
+        if message.kind == SIGNAL { c.signals.push(message) }
+        else if message.reply_to is .Some(answered) {
+            if answered == serial {
+                if message.kind == REPLY { return message }
+                if message.kind == FAILURE { fail .Refused }
+            }
+        }
+    }
+}
+
+/// Asks the bus to deliver signals that match `rule`.
+pub fn Connection.watch(mut c: Connection, deadline: base.net.Deadline, rule: str) -> () needs { base.net.Online } fails { Error } {
+    let body = Writer.new()
+    body.text(rule)
+    let _ = c.call_within(deadline, BUS, "/org/freedesktop/DBus", BUS, "AddMatch", "s", body)?
+}
+
+/// Waits for a signal. `sender` is the unique name it must come from, so no other program can fake it.
+pub fn Connection.wait_signal(mut c: Connection, deadline: base.net.Deadline, sender: str, path: str, interface: str, member: str) -> Message needs { base.net.Online } fails { Error } {
+    loop {
+        while !c.signals.is_empty() {
+            let message = c.signals.remove(0) catch { std.NotFound { .. } => fail .Malformed }
+            if message.sender == sender && message.path == path && message.interface == interface && message.member == member {
+                return message
+            }
+        }
+        let message = next_message(mut c, deadline)?
+        if message.kind == SIGNAL { c.signals.push(message) }
+    }
+}

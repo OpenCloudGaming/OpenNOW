@@ -1,0 +1,26 @@
+/// The one program of this package: the Blood side of every comparison with the Rust code. The first
+/// argument names the part and the rest go to it. Blood lets only a package's `entry` provide a C
+/// library, so the parts cannot each have a `main`.
+namespace webrtc.parity
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let args = std.os.args()
+    if args.is_empty() { return usage() }
+    provide { webrtc.Native } {
+        match args[0] {
+            "dtls" => webrtc.parity.dtls.run(args[1..].to_vec()),
+            "rtp" => webrtc.parity.rtp.run(args[1..].to_vec()),
+            "sctp" => webrtc.parity.sctp.run(args[1..].to_vec()),
+            "sdp" => webrtc.parity.sdp.run(),
+            "stack" => webrtc.parity.stack.run(args[1..].to_vec()),
+            "ice" => webrtc.parity.ice.run(args[1..].to_vec()),
+            "packet" => webrtc.parity.packet.run(args[1..].to_vec()),
+            _ => usage(),
+        }
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: parity PART ARGUMENT..")
+    2
+}

@@ -1,0 +1,472 @@
+namespace webrtc
+
+@derive(Copy, Eq)
+priv enum RtcState { Alive, Closing, Closed }
+
+/// Where ICE says to send.
+@derive(Copy)
+priv struct SendAddr { proto: webrtc.net.Protocol, source: std.sys.SocketAddr, destination: std.sys.SocketAddr }
+
+/// One connection. Give it time and datagrams, then poll it until it answers [[Output.Timeout]].
+/// It owns OpenSSL state, so the compiler makes its owner call [[Rtc.free]].
+pub linear struct Rtc {
+    state: RtcState
+    ice: webrtc.ice.IceAgent
+    dtls: Dtls
+    dtls_connected: bool
+    sctp: webrtc.sctp.RtcSctp
+    chan: webrtc.channel.ChannelHandler
+    session: Session
+    stats_interval: Option<u64>
+    /// When the last statistics were made; the first timeout only starts the clock.
+    stats_at: Option<u64>
+    stats: std.VecDeque<Event>
+    remote_fingerprint: Option<webrtc.crypto.Fingerprint>
+    fingerprint_verification: bool
+    send_addr: Option<SendAddr>
+    last_now: u64
+    peer_bytes_rx: u64
+    peer_bytes_tx: u64
+    /// Counts offers, so that an answer to an older one is refused.
+    change_counter: u64
+    close_dtls_started: bool
+}
+
+/// What [[Rtc.media]] reports about one media section.
+@derive(Eq)
+pub struct MediaInfo {
+    pub mid: webrtc.media.Mid
+    pub kind: webrtc.media.MediaKind
+    pub direction: webrtc.media.Direction
+    /// Stopped, or no payload type is shared with the peer.
+    pub disabled: bool
+    pub remote_pts: Vec<webrtc.media.Pt>
+}
+
+pub fn RtcConfig.new() -> RtcConfig {
+    RtcConfig { local_ice_credentials: .None, codec_config: webrtc.format.CodecConfig.new_with_defaults(), exts: webrtc.rtp.ExtensionMap.standard() }
+}
+
+/// `now` is on the clock of every later call, and at least a second past its zero.
+pub fn RtcConfig.build(move c: RtcConfig, now: u64) -> Rtc needs { Native } fails { RtcError } {
+    let (seed, creds, sctp, dtls) = try { c.secrets()? } catch { e => { fail .Dtls(e) } }
+    let rng = Rng.new(seed)
+    let ice = webrtc.ice.IceAgent.new(move creds, Rng.new(rng.next_u64()))
+    ice.set_ice_lite(c.ice_lite)
+    if c.initial_stun_rto is .Some(v) { ice.set_initial_stun_rto(v) }
+    if c.max_stun_rto is .Some(v) { ice.set_max_stun_rto(v) }
+    if c.max_stun_retransmits is .Some(v) { ice.set_max_stun_retransmits(v) }
+    ice.set_mtu(c.mtu, c.mtu_warn)
+    let stats_interval = c.stats_interval
+    let fingerprint_verification = c.fingerprint_verification
+    let wall_offset = since(unix_time_ns(), now)
+    Rtc {
+        state: .Alive, ice, dtls, dtls_connected: false, sctp, chan: webrtc.channel.ChannelHandler.new(), session: Session.new(move c, wall_offset, move rng)
+        stats_interval, stats_at: .None, stats: std.VecDeque.new(), remote_fingerprint: .None, fingerprint_verification, send_addr: .None
+        last_now: now, peer_bytes_rx: 0, peer_bytes_tx: 0, change_counter: 0, close_dtls_started: false
+    }
+}
+
+/// Everything that takes OpenSSL's randomness. The DTLS state comes last, so that nothing after it fails.
+priv fn RtcConfig.secrets(mut c: RtcConfig) -> (u64, IceCreds, webrtc.sctp.RtcSctp, Dtls) needs { Native } fails { webrtc.crypto.DtlsError } {
+    let raw: [u8; 8] = [0; 8]
+    base.crypto.random(mut raw)
+    let seed = c.rng_seed ?? std.bytes.load_u64_be(raw, 0)
+    let given = std.mem.take(mut c.local_ice_credentials)
+    let creds = match move given { .Some(x) => move x, .None => IceCreds.new() }
+    let sctp = webrtc.sctp.RtcSctp.new(c.mtu)
+    (seed, creds, sctp, Dtls.new(c.mtu)?)
+}
+
+/// Releases the connection. It tells the peer nothing; see [[Rtc.close]] for that.
+pub fn Rtc.free(move r: Rtc) needs { Native } {
+    let Rtc { dtls, session, .. } = move r
+    dtls.free()
+    session.free()
+}
+
+pub fn Rtc.is_alive(r: Rtc) -> bool { r.state != .Closed }
+pub fn Rtc.is_connected(r: Rtc) -> bool { r.ice.state().is_connected() && r.dtls_connected && r.session.is_connected() }
+
+/// Drops the connection at once, without telling the peer.
+pub fn Rtc.disconnect(mut r: Rtc) { r.state = .Closed }
+
+/// Closes the connection in order. Keep polling until the timeout is [[NOT_HAPPENING]].
+pub fn Rtc.close(mut r: Rtc) needs { Native } fails { RtcError } {
+    if r.state == .Closed { return }
+    if r.state != .Closing {
+        r.session.close_rtp()
+        try { r.sctp.close()? } catch { e => { fail .Sctp(e) } }
+        r.state = .Closing
+    }
+    if !r.close_dtls_started {
+        try { r.dtls.close()? } catch { e => { fail .Dtls(e) } }
+        r.close_dtls_started = true
+    }
+}
+
+/// The next thing to do. After an error from the handshake the connection is closed.
+pub fn Rtc.poll_output(mut r: Rtc) -> Output needs { Native } fails { RtcError } {
+    if r.state == .Closed { return .Timeout(NOT_HAPPENING) }
+    if r.poll_ice() is .Some(e) { return .Event(move e) }
+    if r.poll_dtls()? is .Some(e) { return .Event(move e) }
+    if r.poll_sctp()? is .Some(e) { return .Event(move e) }
+    if r.session.poll_event()? is .Some(e) { return .Event(move e) }
+    if r.stats.pop_front() is .Some(e) { return .Event(move e) }
+
+    if r.ice.poll_transmit() is .Some(t) { return r.transmit(move t) }
+    if r.send_addr is .Some(to) {
+        if r.next_datagram()? is .Some(contents) {
+            return r.transmit(webrtc.net.Transmit { proto: to.proto, source: to.source, destination: to.destination, contents })
+        }
+    } else { r.session.clear_feedback() }
+
+    if r.state == .Closing && r.close_dtls_started && r.dtls.is_closed() && r.session.is_rtp_closed() {
+        r.state = .Closed
+        return .Timeout(NOT_HAPPENING)
+    }
+    let at = earliest(r.dtls.poll_timeout(r.last_now), earliest(r.ice.poll_timeout(), r.session.poll_timeout()))
+    at = earliest(at, earliest(r.sctp.poll_timeout(), r.chan.poll_timeout(r.sctp)))
+    if r.stats_interval is .Some(interval) { if r.stats_at is .Some(last) { at = earliest(at, .Some(after(last, interval))) } }
+    .Timeout(std.num.max(at ?? NOT_HAPPENING, r.last_now))
+}
+
+priv fn Rtc.transmit(mut r: Rtc, move t: webrtc.net.Transmit) -> Output {
+    r.peer_bytes_tx += t.contents.len()
+    .Transmit(move t)
+}
+
+priv fn Rtc.next_datagram(mut r: Rtc) -> Option<Vec<u8>> needs { Native } fails { RtcError } {
+    if r.dtls.poll_packet() is .Some(p) { return .Some(move p) }
+    match try r.session.poll_datagram(r.last_now) {
+        .Ok(p) => move p,
+        .Err(e) => { fail .Dtls(e) }
+    }
+}
+
+priv fn Rtc.poll_ice(mut r: Rtc) -> Option<Event> {
+    while r.ice.poll_event() is .Some(e) {
+        match e {
+            .IceConnectionStateChange(state) => { return .Some(.IceConnectionStateChange(state)) }
+            .NominatedSend { proto, source, destination } => { r.send_addr = .Some(SendAddr { proto, source, destination }) }
+            .IceRestart(_) | .DiscoveredRecv { .. } => {}
+        }
+    }
+    .None
+}
+
+priv fn Rtc.poll_dtls(mut r: Rtc) -> Option<Event> needs { Native } fails { RtcError } {
+    if r.dtls.poll_timeout(r.last_now) is .Some(at) {
+        if at <= r.last_now {
+            try { r.dtls.handle_timeout(r.last_now)? } catch {
+                e => {
+                    r.disconnect()
+                    fail .Dtls(e)
+                }
+            }
+        }
+    }
+    let connected = false
+    while r.dtls.poll_event() is .Some(e) {
+        match move e {
+            .PeerFingerprint(digest) => { r.check_fingerprint(digest)? }
+            .KeyingMaterial { material, profile } => {
+                let .Some(p) = webrtc.rtp.SrtpProfile.from_id(profile) else { fail .Dtls(.Crypto("unknown SRTP profile ${profile}")) }
+                try { r.session.set_keying_material(material, p, r.dtls.is_active())? } catch { e => { fail .Dtls(e) } }
+            }
+            .Connected => { connected = !r.dtls_connected }
+            .ApplicationData(data) => { r.sctp.handle_input(r.last_now, data) }
+            .CloseNotify => {
+                r.close()?
+                return .Some(.Closed)
+            }
+        }
+    }
+    if !connected { return .None }
+    r.dtls_connected = true
+    .Some(.Connected)
+}
+
+/// The certificate must be the one the peer named in its SDP.
+priv fn Rtc.check_fingerprint(mut r: Rtc, digest: [u8; 32]) fails { RtcError } {
+    let known = r.remote_fingerprint.is_some()
+    let matches = false
+    if r.remote_fingerprint is .Some(f) { matches = f.hash_func == "sha-256" && f.bytes[..] == digest[..] }
+    if known && (matches || !r.fingerprint_verification) { return }
+    r.disconnect()
+    fail .RemoteSdp(if known { "remote fingerprint no match" } else { "no a=fingerprint before dtls" })
+}
+
+priv fn Rtc.poll_sctp(mut r: Rtc) -> Option<Event> needs { Native } fails { RtcError } {
+    while r.sctp.poll() is .Some(e) {
+        match move e {
+            .Transmit(packets) => { if !r.send_sctp(move packets)? { return .None } }
+            .Open { id, label } => {
+                r.chan.ensure_channel_id_for(id)
+                if r.chan.channel_id_by_stream_id(id) is .Some(channel) { return .Some(.ChannelOpen { id: channel, label }) }
+            }
+            .Close { id, reset_pending } => {
+                if r.chan.channel_id_by_stream_id(id) is .Some(channel) {
+                    r.chan.remove_channel(channel, reset_pending)
+                    return .Some(.ChannelClose(channel))
+                }
+            }
+            .StreamResetComplete(id) => { r.chan.stream_reset_complete(id) }
+            .Restarted => { r.chan.association_lost() }
+            .AssociationLost => {
+                r.chan.association_lost()
+                r.close()?
+                return .Some(.Closed)
+            }
+            .Data { id, binary, data } => {
+                if r.chan.channel_id_by_stream_id(id) is .Some(channel) {
+                    return .Some(.ChannelData(webrtc.channel.ChannelData { id: channel, binary, data }))
+                }
+            }
+            .BufferedAmountLow(id) => {
+                if r.chan.channel_id_by_stream_id(id) is .Some(channel) { return .Some(.ChannelBufferedAmountLow(channel)) }
+            }
+        }
+    }
+    .None
+}
+
+/// False when DTLS cannot take data yet; the packets then wait in the association.
+priv fn Rtc.send_sctp(mut r: Rtc, move packets: std.VecDeque<Vec<u8>>) -> bool needs { Native } fails { RtcError } {
+    while packets.pop_front() is .Some(p) {
+        let taken = try { r.dtls.send(p)? } catch { e => {
+            if r.state != .Closing { fail .Dtls(e) }
+            true
+        } }
+        if !taken {
+            packets.push_front(move p)
+            r.sctp.push_back_transmit(move packets)
+            return false
+        }
+    }
+    true
+}
+
+/// An instant before the last one is ignored.
+pub fn Rtc.handle_timeout(mut r: Rtc, now: u64) needs { Native } fails { RtcError } {
+    if r.state == .Closed || now < r.last_now { return }
+    r.last_now = now
+    r.ice.handle_timeout(now)
+    r.sctp.handle_timeout(now)
+    r.chan.handle_timeout(mut r.sctp)
+    r.session.handle_timeout(now)?
+    let .Some(interval) = r.stats_interval else { return }
+    let .Some(last) = r.stats_at else {
+        r.stats_at = .Some(now)
+        return
+    }
+    if now < after(last, interval) { return }
+    r.stats_at = .Some(now)
+    r.push_stats(now)
+}
+
+priv fn Rtc.push_stats(mut r: Rtc, now: u64) {
+    let pair: Option<webrtc.stats.CandidatePairStats> = .None
+    if r.send_addr is .Some(to) {
+        pair = .Some(webrtc.stats.CandidatePairStats {
+            protocol: to.proto, local: webrtc.stats.CandidateStats { addr: to.source }, remote: webrtc.stats.CandidateStats { addr: to.destination }
+            current_round_trip_time: r.ice.nominated_pair_rtt(), total_round_trip_time: r.ice.nominated_pair_total_rtt() ?? 0
+            responses_received: r.ice.nominated_pair_responses_received() ?? 0
+        })
+    }
+    r.stats.push_back(.PeerStats(webrtc.stats.PeerStats {
+        peer_bytes_rx: r.peer_bytes_rx, peer_bytes_tx: r.peer_bytes_tx, bytes_rx: r.session.media_bytes_rx, bytes_tx: r.session.media_bytes_tx, timestamp: now
+        egress_loss_fraction: r.session.twcc_tx.loss(NS_PER_SEC, now), ingress_loss_fraction: r.session.twcc_rx.loss(), rtt: r.session.twcc_tx.rtt()
+        selected_candidate_pair: pair
+    }))
+    for s in r.session.streams.ingress_stats(now) { r.stats.push_back(.MediaIngressStats(s)) }
+    for i in 0..r.session.streams.tx.len() { if r.session.streams.tx[i].take_stats(now) is .Some(s) { r.stats.push_back(.MediaEgressStats(s)) } }
+}
+
+@derive(Copy, Eq)
+priv enum DatagramKind { Stun, Dtls, Rtp, Rtcp, Unknown }
+
+/// Tells the protocols on one port apart by their first bytes (RFC 7983).
+priv fn datagram_kind(b: [u8]) -> DatagramKind {
+    if b.is_empty() { return .Unknown }
+    if b[0] < 2 && b.len() >= 20 { return .Stun }
+    if b[0] >= 20 && b[0] < 64 { return .Dtls }
+    if b[0] < 128 || b[0] >= 192 || b.len() <= 2 { return .Unknown }
+    let pt = b[1] & 0x7F
+    if pt >= 64 && pt < 96 { .Rtcp } else { .Rtp }
+}
+
+/// Takes in one datagram. Anything that is none of the four protocols is ignored.
+pub fn Rtc.handle_receive(mut r: Rtc, now: u64, packet: webrtc.net.Receive) needs { Native } fails { RtcError } {
+    if r.state == .Closed { return }
+    let kind = datagram_kind(packet.contents)
+    if kind == .Unknown { return }
+    if kind != .Stun { r.peer_bytes_rx += packet.contents.len() }
+    match kind {
+        .Stun => {
+            let .Some(message) = (try webrtc.ice.StunMessage.parse(packet.contents)).ok() else { return }
+            let _ = r.ice.handle_packet(now, webrtc.ice.StunPacket { proto: packet.proto, source: packet.source, destination: packet.destination, message })
+        }
+        .Dtls => { try { r.dtls.handle_receive(packet.contents)? } catch { e => { fail .Dtls(e) } } }
+        .Rtp => { r.session.handle_rtp(now, packet.contents)? }
+        .Rtcp => { r.session.handle_rtcp(now, packet.contents) }
+        .Unknown => {}
+    }
+    r.handle_timeout(now)?
+}
+
+/// Whether a datagram belongs to this connection.
+pub fn Rtc.accepts(r: Rtc, packet: webrtc.net.Receive) -> bool needs { Native } {
+    let kind = datagram_kind(packet.contents)
+    if kind == .Unknown { return false }
+    if r.send_addr is .Some(to) { if packet.source == to.destination { return true } }
+    if kind != .Stun { return r.ice.has_viable_remote_candidate(packet.source) }
+    let .Some(message) = (try webrtc.ice.StunMessage.parse(packet.contents)).ok() else { return false }
+    r.ice.accepts_message(message)
+}
+
+/// False when the candidate was already there or is not usable.
+pub fn Rtc.add_local_candidate(mut r: Rtc, move c: Candidate) -> bool { r.ice.add_local_candidate(move c).is_some() }
+pub fn Rtc.add_remote_candidate(mut r: Rtc, move c: Candidate) { r.ice.add_remote_candidate(move c) }
+pub fn Rtc.set_ice_controlling(mut r: Rtc, controlling: bool) { r.ice.set_controlling(controlling) }
+pub fn Rtc.local_ice_credentials(r: Rtc) -> IceCreds { r.ice.local_credentials().to_owned() }
+pub fn Rtc.set_local_ice_credentials(mut r: Rtc, move creds: IceCreds) { r.ice.set_local_credentials(move creds) }
+pub fn Rtc.set_remote_ice_credentials(mut r: Rtc, move creds: IceCreds) { r.ice.set_remote_credentials(move creds) }
+
+pub fn Rtc.local_dtls_fingerprint(r: Rtc) -> webrtc.crypto.Fingerprint { r.dtls.local_fingerprint() }
+pub fn Rtc.set_remote_fingerprint(mut r: Rtc, move f: webrtc.crypto.Fingerprint) { r.remote_fingerprint = .Some(move f) }
+
+/// `active` is the DTLS client. A second call does nothing.
+pub fn Rtc.start_dtls(mut r: Rtc, active: bool) needs { Native } fails { RtcError } {
+    try { r.dtls.start(active, r.last_now)? } catch { e => { fail .Dtls(e) } }
+}
+
+/// A second call does nothing.
+pub fn Rtc.start_sctp(mut r: Rtc, client: bool) fails { RtcError } { r.init_sctp(client, .None)? }
+
+fn Rtc.init_sctp(mut r: Rtc, client: bool, remote_max_message_size: Option<u32>) fails { RtcError } {
+    if r.sctp.is_inited() { return }
+    try { r.sctp.init(client, r.last_now, remote_max_message_size)? } catch { e => { fail .Sctp(e) } }
+}
+
+pub fn Rtc.create_data_channel(mut r: Rtc, move config: webrtc.channel.ChannelConfig) -> webrtc.channel.ChannelId {
+    let id = r.chan.new_channel(config)
+    r.chan.confirm(id, move config)
+    id
+}
+
+pub fn Rtc.close_data_channel(mut r: Rtc, id: webrtc.channel.ChannelId) { r.chan.close_channel(id, mut r.sctp) }
+
+/// The SCTP stream of a channel that is open on a connection nobody is closing.
+priv fn Rtc.open_stream_id(r: Rtc, id: webrtc.channel.ChannelId) -> Option<u16> {
+    if r.state != .Alive { return .None }
+    let .Some(stream) = r.chan.stream_id_by_channel_id(id) else { return .None }
+    if r.sctp.is_open(stream) { .Some(stream) } else { .None }
+}
+
+/// Whether the channel is open and can be written.
+pub fn Rtc.has_channel(r: Rtc, id: webrtc.channel.ChannelId) -> bool { r.open_stream_id(id).is_some() }
+
+/// False when the send buffer has no room; nothing was queued then.
+pub fn Rtc.channel_write(mut r: Rtc, id: webrtc.channel.ChannelId, binary: bool, data: [u8]) -> bool fails { RtcError } {
+    let .Some(stream) = r.open_stream_id(id) else { fail .Sctp(.WriteBeforeEstablished) }
+    if data.len() > r.sctp.available() { return false }
+    match try r.sctp.write(stream, binary, data) {
+        .Ok(_) => true,
+        .Err(e) => { fail .Sctp(e) }
+    }
+}
+
+pub fn Rtc.channel_buffered_amount(r: Rtc, id: webrtc.channel.ChannelId) -> u64 {
+    let .Some(stream) = r.open_stream_id(id) else { return 0 }
+    r.sctp.buffered_amount(stream)
+}
+
+pub fn Rtc.channel_set_buffered_amount_low_threshold(mut r: Rtc, id: webrtc.channel.ChannelId, threshold: u64) {
+    if r.open_stream_id(id) is .Some(stream) { r.sctp.set_buffered_amount_low_threshold(stream, threshold) }
+}
+
+/// `.None` until the peer's settings are known.
+pub fn Rtc.channel_config(r: Rtc, id: webrtc.channel.ChannelId) -> Option<webrtc.channel.ChannelConfig> {
+    let .Some(stream) = r.open_stream_id(id) else { return .None }
+    let .Some(c) = r.sctp.config(stream) else { return .None }
+    .Some(c.to_owned())
+}
+
+pub fn Rtc.media(r: Rtc, mid: webrtc.media.Mid) -> Option<MediaInfo> {
+    let .Some(i) = r.session.media_index(mid) else { return .None }
+    let m = r.session.medias[i]
+    .Some(MediaInfo { mid: m.mid, kind: m.kind, direction: m.direction, disabled: m.disabled(), remote_pts: m.remote_pts.clone() })
+}
+
+pub fn Rtc.declare_media(mut r: Rtc, mid: webrtc.media.Mid, kind: webrtc.media.MediaKind) {
+    let index: u64 = 0
+    for m in r.session.medias { index = std.num.max(index, m.index + 1) }
+    let exts = r.session.exts.cloned_with_type(kind.is_audio())
+    r.session.medias.push(webrtc.media.Media.new(mid, index, kind, .SendRecv, move exts, mut r.session.rng))
+}
+
+/// Traps when `mid` was not declared, as Rust panics.
+pub fn Rtc.expect_stream_rx(mut r: Rtc, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, mid: webrtc.media.Mid, rid: Option<webrtc.media.Rid>) {
+    assert r.session.media_index(mid).is_some()
+    let _ = r.session.streams.expect_rx(ssrc, rtx, webrtc.media.MidRid { mid, rid }, false)
+}
+
+pub fn Rtc.remove_stream_rx(mut r: Rtc, ssrc: webrtc.rtp.Ssrc) -> bool { r.session.streams.remove_rx(ssrc) }
+pub fn Rtc.has_stream_rx(r: Rtc, ssrc: webrtc.rtp.Ssrc) -> bool { r.session.streams.find_rx(ssrc).is_some() }
+
+pub fn Rtc.stream_rx_ssrc(r: Rtc, mid: webrtc.media.Mid, rid: Option<webrtc.media.Rid>) -> Option<webrtc.rtp.Ssrc> {
+    let .Some(i) = r.session.streams.find_rx_by_midrid(webrtc.media.MidRid { mid, rid }) else { return .None }
+    .Some(r.session.streams.rx[i].ssrc)
+}
+
+/// Traps when `mid` was not declared, as Rust panics.
+pub fn Rtc.declare_stream_tx(mut r: Rtc, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, mid: webrtc.media.Mid, rid: Option<webrtc.media.Rid>) {
+    let found = r.session.media_index(mid)
+    assert found.is_some()
+    let .Some(i) = found else { return }
+    if rid is .Some(x) { r.session.medias[i].rids_tx.add(x) }
+    let _ = r.session.streams.declare_tx(ssrc, rtx, webrtc.media.MidRid { mid, rid }, r.session.send_buffer(r.session.medias[i].kind), mut r.session.rng)
+}
+
+pub fn Rtc.remove_stream_tx(mut r: Rtc, ssrc: webrtc.rtp.Ssrc) -> bool { r.session.streams.remove_tx(ssrc) }
+pub fn Rtc.has_stream_tx(r: Rtc, ssrc: webrtc.rtp.Ssrc) -> bool { r.session.streams.find_tx(ssrc).is_some() }
+
+pub fn Rtc.stream_tx_ssrc(r: Rtc, mid: webrtc.media.Mid, rid: Option<webrtc.media.Rid>) -> Option<webrtc.rtp.Ssrc> {
+    let .Some(i) = r.session.streams.find_tx_by_midrid(webrtc.media.MidRid { mid, rid }) else { return .None }
+    .Some(r.session.streams.tx[i].ssrc)
+}
+
+/// Queues one packet on a declared stream. An unknown `ssrc` is [[RtcError.NoSenderSource]].
+pub fn Rtc.write_rtp(mut r: Rtc, ssrc: webrtc.rtp.Ssrc, move w: webrtc.rtp.RtpWrite) fails { RtcError } {
+    let .Some(i) = r.session.streams.find_tx(ssrc) else { fail .NoSenderSource }
+    r.session.streams.tx[i].write_rtp(move w)
+}
+
+/// The payload types a frame for `mid` may use; `.None` when Rust's `writer(mid)` is `None`. Traps in RTP mode.
+pub fn Rtc.writer_params(r: Rtc, mid: webrtc.media.Mid) -> Option<Vec<webrtc.format.PayloadParams>> {
+    assert !r.session.rtp_mode
+    if r.state != .Alive { return .None }
+    let .Some(i) = r.session.media_index(mid) else { return .None }
+    let out: Vec<webrtc.format.PayloadParams> = []
+    for p in r.session.codec_config.params { if r.session.medias[i].remote_pts.contains(p.pt) { out.push(p) } }
+    .Some(move out)
+}
+
+/// Queues one whole frame. Traps in RTP mode; [[RtcError.NoSenderSource]] where Rust has no writer.
+pub fn Rtc.write_media(mut r: Rtc, mid: webrtc.media.Mid, rid: Option<webrtc.media.Rid>, pt: webrtc.media.Pt, wallclock: u64, time: webrtc.media.MediaTime, move data: Vec<u8>) fails { RtcError } {
+    assert !r.session.rtp_mode
+    if r.state != .Alive { fail .NoSenderSource }
+    let .Some(i) = r.session.media_index(mid) else { fail .NoSenderSource }
+    if !r.session.codec_config.has_pt(pt) { fail .UnknownPt(pt) }
+    if rid is .Some(x) { if !r.session.medias[i].rids_tx.contains(x) { fail .UnknownRid(x) } }
+    r.session.medias[i].queue_frame(webrtc.packet.ToPayload { pt, rid, wallclock, rtp_time: time, start_of_talk_spurt: false, data, ext_vals: webrtc.rtp.ExtensionValues {} })?
+}
+
+pub fn Rtc.is_request_keyframe_possible(r: Rtc, _mid: webrtc.media.Mid, kind: webrtc.media.KeyframeRequestKind) -> bool { r.session.is_request_keyframe_possible(kind) }
+
+pub fn Rtc.request_keyframe(mut r: Rtc, mid: webrtc.media.Mid, rid: Option<webrtc.media.Rid>, kind: webrtc.media.KeyframeRequestKind) fails { RtcError } {
+    if !r.session.is_request_keyframe_possible(kind) { fail .NotReceivingDirection }
+    let .Some(i) = r.session.streams.find_rx_by_midrid(webrtc.media.MidRid { mid, rid }) else { fail .NoReceiverSource(rid) }
+    r.session.streams.rx[i].request_keyframe(kind)
+}

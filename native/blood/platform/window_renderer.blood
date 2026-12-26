@@ -1,0 +1,89 @@
+/// Draws pictures from ordinary memory into the streamer's own window.
+namespace platform
+
+priv const FORMAT_I420: u32 = 0x5655_5949
+priv const FORMAT_NV12: u32 = 0x3231_564e
+priv const STREAMING: i32 = 1
+
+linear struct WindowRenderer {
+    renderer: u64
+    texture: u64
+    format: u32
+    /// The picture's own size, once there was one.
+    shown: Option<Extent>
+}
+
+/// The window starts out black.
+fn WindowRenderer.open(w: StreamWindow) -> WindowRenderer needs { WindowHost } fails { MediaError } {
+    let renderer = SdlWindowCalls.create_renderer(w.sdl.create_renderer, w.window, -1, 0)
+    if renderer == 0 { fail MediaError { message: "native video renderer creation failed: ${w.sdl.last_error()}" } }
+    let r = WindowRenderer { renderer, texture: 0, format: 0, shown: .None }
+    r.clear(w.sdl)
+    let _ = SdlWindowCalls.on(w.sdl.present, renderer)
+    r
+}
+
+/// Before its window goes.
+fn WindowRenderer.release(move r: WindowRenderer, sdl: SdlVideo) needs { SdlWindowCalls } {
+    r.forget(sdl)
+    let WindowRenderer { renderer, .. } = move r
+    let _ = SdlWindowCalls.on(sdl.destroy_renderer, renderer)
+}
+
+/// Lets go of the last picture.
+fn WindowRenderer.forget(mut r: WindowRenderer, sdl: SdlVideo) needs { SdlWindowCalls } {
+    if r.texture != 0 { let _ = SdlWindowCalls.on(sdl.destroy_texture, r.texture) }
+    r.texture = 0
+    r.shown = .None
+}
+
+priv fn WindowRenderer.clear(r: WindowRenderer, sdl: SdlVideo) needs { SdlWindowCalls } {
+    let _ = SdlWindowCalls.color(sdl.color, r.renderer, 0, 0, 0, 255)
+    let _ = SdlWindowCalls.on(sdl.clear, r.renderer)
+}
+
+fn WindowRenderer.show(mut r: WindowRenderer, sdl: SdlVideo, picture: SoftwarePicture) needs { WindowHost } fails { MediaError } {
+    let size = Extent { width: picture.width, height: picture.height }
+    r.prepare(sdl, FORMAT_I420, size)?
+    let luma = picture.width.to_u64() * picture.height.to_u64()
+    let chroma = (picture.planes.len() - luma) / 2
+    let across = (picture.width / 2).to_i32()
+    let uploaded = SdlWindowCalls.upload_i420(
+        sdl.upload_i420, r.texture, 0, picture.planes[..luma], picture.width.to_i32()
+        picture.planes[luma..luma + chroma], across, picture.planes[luma + chroma..], across
+    )
+    r.finish(sdl, uploaded, size)?
+}
+
+/// Shows a picture that a Linux decoder left in ordinary memory.
+fn WindowRenderer.show_linux(mut r: WindowRenderer, sdl: SdlVideo, frame: platform_linux.DecodedVideoFrame) needs { WindowHost } fails { MediaError } {
+    let format = frame.format()
+    let planes = frame.planes()
+    if format.pixel_format != .Nv12 || planes.len() != 2 {
+        fail MediaError { message: "SDL Linux presentation requires NV12 with two planes, received ${format.pixel_format}" }
+    }
+    let size = Extent { width: format.width, height: format.height }
+    r.prepare(sdl, FORMAT_NV12, size)?
+    let uploaded = SdlWindowCalls.upload_nv12(sdl.upload_nv12, r.texture, 0, planes[0].data, planes[0].stride.to_i32(), planes[1].data, planes[1].stride.to_i32())
+    r.finish(sdl, uploaded, size)?
+}
+
+priv fn WindowRenderer.prepare(mut r: WindowRenderer, sdl: SdlVideo, format: u32, size: Extent) needs { WindowHost } fails { MediaError } {
+    if r.texture != 0 && r.format == format && r.shown == .Some(size) { return }
+    r.forget(sdl)
+    r.texture = SdlWindowCalls.create_texture(sdl.create_texture, r.renderer, format, STREAMING, size.width.to_i32(), size.height.to_i32())
+    if r.texture == 0 { fail MediaError { message: "video texture creation failed: ${sdl.last_error()}" } }
+    r.format = format
+    r.shown = .Some(size)
+}
+
+priv fn WindowRenderer.finish(r: WindowRenderer, sdl: SdlVideo, uploaded: i32, size: Extent) needs { WindowHost } fails { MediaError } {
+    if uploaded != 0 { fail MediaError { message: "video texture upload failed: ${sdl.last_error()}" } }
+    let (width, height) = (0i32, 0i32)
+    if SdlWindowCalls.extent(sdl.output_size, r.renderer, mut width, mut height) != 0 { fail MediaError { message: sdl.last_error() } }
+    r.clear(sdl)
+    let v = stream_viewport(size, Extent { width: std.num.max(width, 0).to_u32(), height: std.num.max(height, 0).to_u32() })
+    let place = SdlRect { x: v.x, y: v.y, width: v.width.to_i32(), height: v.height.to_i32() }
+    if SdlWindowCalls.copy(sdl.copy, r.renderer, r.texture, 0, place) != 0 { fail MediaError { message: sdl.last_error() } }
+    let _ = SdlWindowCalls.on(sdl.present, r.renderer)
+}

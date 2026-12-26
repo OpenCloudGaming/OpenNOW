@@ -1,0 +1,114 @@
+namespace core_gfn.gfn.dlss_support
+
+const LIST: str = r#"{"data":[{"type":"Game","name":"Fortnite","dlss super resolution":"NV, T","dlaa":"NV, T"}]}"#
+const MILLISECOND: u64 = 1_000_000
+
+priv fn catalog_at(dir: str, url: str) -> DlssCatalog needs { base.net.Online, std.sys.Env } fails { base.http.Error } {
+    DlssCatalog.new(base.http.Client.new(base.http.Options {})?, url, Shared.new(core_gfn.store_cache.StoreCache.new(dir)))
+}
+
+/// Whether the list is there, and whether it knows `title`.
+priv fn finds(catalog: DlssCatalog, title: str) -> Option<bool> needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match move catalog.index(core_app.json.empty_object()) {
+        .Some(index) => {
+            let found = index.with { list => list.lookup(title).is_some() }
+            Shared.release(move index)
+            .Some(found)
+        }
+        .None => .None
+    }
+}
+
+priv fn is_loading(catalog: DlssCatalog) -> bool { catalog.shared.with { s => s.state.with { state => state.loading } } }
+
+/// A loopback port where nothing listens.
+priv fn closed_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = silent()?
+    let port = try std.sys.Net.local_port(listener)
+    std.sys.Net.close_quiet(move listener)
+    port?
+}
+
+/// A loopback address that takes connections and never answers.
+priv fn silent() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+}
+
+test "catalog loads once then serves from the disk cache" {
+    provide { base.net.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dlss")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let url = "${server.url()}/dlss.json"
+        let catalog = catalog_at(dir.path(), url)?
+        defer DlssCatalog.release(move catalog)
+        scope {
+            let serving = fork { server.answer(1) { _ => base.fixture.response(200, "content-type: application/json\r\nconnection: close\r\n", LIST) } }
+            assert finds(catalog, "Fortnite®") == .Some(true)
+            let requests = std.tasks.Task.join_ok(move serving)
+            assert requests.len() == 1
+            assert requests[0].starts_with("GET /dlss.json HTTP/1.1\r\n")
+            assert requests[0].contains("accept: application/json\r\n")
+        }
+        let restarted = catalog_at(dir.path(), url)?
+        defer DlssCatalog.release(move restarted)
+        assert finds(restarted, "Fortnite") == .Some(true)
+    }
+}
+
+test "only one request waits for a slow first download" {
+    provide { base.net.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("dlss")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = silent()?
+        defer std.sys.Net.close_quiet(move listener)
+        let catalog = catalog_at(dir.path(), "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/dlss.json")?
+        let started = std.sys.Clock.now()
+        scope {
+            let concurrent = fork {
+                std.sys.Clock.sleep(std.time.millis(200))
+                let asked = std.sys.Clock.now()
+                let found = finds(catalog, "")
+                (found, std.sys.Clock.now() - asked)
+            }
+            assert finds(catalog, "") == .None
+            assert std.sys.Clock.now() - started >= FIRST_LOAD_WAIT_NS
+            let (found, waited) = std.tasks.Task.join_ok(move concurrent)
+            assert found == .None
+            assert waited < 100 * MILLISECOND
+        }
+        let again = std.sys.Clock.now()
+        assert finds(catalog, "") == .None
+        assert std.sys.Clock.now() - again < 100 * MILLISECOND
+        assert is_loading(catalog)
+        let closing = std.sys.Clock.now()
+        DlssCatalog.release(move catalog)
+        assert std.sys.Clock.now() - closing < 2_000 * MILLISECOND
+    }
+}
+
+test "unavailable list yields no index without failing" {
+    provide { base.net.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Env.Snapshot } {
+        let dir = std.r#test.TempDir.with_prefix("dlss")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let url = "http://127.0.0.1:${closed_port()?}/dlss.json"
+        let catalog = catalog_at(dir.path(), url)?
+        defer DlssCatalog.release(move catalog)
+        let started = std.sys.Clock.now()
+        assert finds(catalog, "") == .None
+        assert std.sys.Clock.now() - started <= FIRST_LOAD_WAIT_NS + 500 * MILLISECOND
+        let again = std.sys.Clock.now()
+        assert finds(catalog, "") == .None
+        assert std.sys.Clock.now() - again < 100 * MILLISECOND
+        let waited = std.sys.Clock.now()
+        while is_loading(catalog) && std.sys.Clock.now() - waited < 30_000 * MILLISECOND { std.sys.Clock.sleep(std.time.millis(5)) }
+        let now = core_gfn.gfn.now_ms()
+        let settled = catalog.shared.with { s => s.state.with { state => !state.loading && state.index.is_none() && state.retry_at > now } }
+        assert settled
+        let last = std.sys.Clock.now()
+        assert finds(catalog, "") == .None
+        assert std.sys.Clock.now() - last < 100 * MILLISECOND
+        assert !is_loading(catalog)
+    }
+}

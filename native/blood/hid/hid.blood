@@ -1,0 +1,179 @@
+/// Port of opennow-streamer-hid: which controllers the remote PC sees as HID devices, and the
+/// bounded queues that carry their state between the shell and the session.
+namespace hid
+
+pub const SONY_VENDOR: u16 = 0x054c
+pub const SONY_DS4_PRODUCTS: [u16; 3] = [0x05c4, 0x09cc, 0x0ba0]
+pub const SONY_DS5_PRODUCTS: [u16; 2] = [0x0ce6, 0x0df2]
+
+pub const MAX_SOURCES: u64 = 4
+pub const CONTACTS_PER_SOURCE: u64 = 2
+pub const MAX_QUEUED_STATES: u64 = 64
+pub const MAX_QUEUED_STATE_BYTES: u64 = 8 * 1024
+pub const DRAIN_PER_ITERATION: u64 = 32
+pub const MAX_EXACT_INCARNATION: u64 = 9_007_199_254_740_991
+
+@derive(Copy, Eq, Show)
+pub enum SonyTarget { Ds4 }
+
+@derive(Copy, Eq, Show)
+pub struct SonyCapability {
+    pub synthesized_ds4_support: bool = true
+    pub server_mask: u32 = 0
+    pub ds4_source_allowed: bool = true
+    pub dualsense_source_allowed: bool = true
+    pub cross_synthesize_ds5_to_ds4: bool = true
+}
+
+pub const SERVER_DS4_TARGET_BIT: u32 = 0x4
+pub const SERVER_GAME_PERMISSION_BIT: u32 = 0x1
+
+pub fn SonyCapability.server_supports_ds4(c: SonyCapability) -> bool { c.server_mask & SERVER_DS4_TARGET_BIT != 0 }
+
+pub fn SonyCapability.game_allows_ds4(c: SonyCapability) -> bool { c.server_mask & SERVER_GAME_PERMISSION_BIT != 0 }
+
+pub fn SonyCapability.admits(c: SonyCapability, target: SonyTarget, cross_synthesis: bool) -> bool {
+    let source_allowed = match target {
+        .Ds4 => if cross_synthesis { c.dualsense_source_allowed && c.cross_synthesize_ds5_to_ds4 } else { c.ds4_source_allowed }
+    }
+    c.synthesized_ds4_support && c.server_supports_ds4() && c.game_allows_ds4() && source_allowed
+}
+
+@derive(Copy, Eq, Show)
+pub struct SdlDeviceClaim {
+    pub slot: u8
+    pub incarnation: u64
+    pub vendor: u16
+    pub product: u16
+}
+
+pub fn SdlDeviceClaim.new(slot: u8, incarnation: u64, vendor: u16, product: u16) -> Option<SdlDeviceClaim> {
+    if slot >= MAX_SOURCES || incarnation == 0 || incarnation > MAX_EXACT_INCARNATION { return .None }
+    .Some(SdlDeviceClaim { slot, incarnation, vendor, product })
+}
+
+/// The Sony pad the remote PC should see, and whether it stands in for a different one.
+pub fn SdlDeviceClaim.sony_product(c: SdlDeviceClaim) -> Option<(SonyTarget, bool)> {
+    if c.vendor != SONY_VENDOR { return .None }
+    for product in SONY_DS4_PRODUCTS { if product == c.product { return .Some((.Ds4, false)) } }
+    for product in SONY_DS5_PRODUCTS { if product == c.product { return .Some((.Ds4, true)) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct SonyContact {
+    pub active: bool = false
+    pub x: i16 = 0
+    pub y: i16 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct SonySnapshot {
+    pub slot: u8
+    pub incarnation: u64
+    pub buttons: u16 = 0
+    pub left_trigger: u8 = 0
+    pub right_trigger: u8 = 0
+    pub left_stick_x: i16 = 0
+    pub left_stick_y: i16 = 0
+    pub right_stick_x: i16 = 0
+    pub right_stick_y: i16 = 0
+    pub touchpad_click: bool = false
+    pub contacts: [SonyContact; 2]
+    pub observed_at_us: u64
+}
+
+pub fn SonySnapshot.neutral(slot: u8, incarnation: u64, observed_at_us: u64) -> SonySnapshot {
+    SonySnapshot { slot, incarnation, contacts: [SonyContact {}, SonyContact {}], observed_at_us }
+}
+
+pub fn SonySnapshot.validate(s: SonySnapshot) -> SonySnapshot fails { SonySnapshotError } {
+    if s.slot >= MAX_SOURCES { fail SonySnapshotError.SlotOutOfRange(s.slot) }
+    if s.incarnation == 0 { fail SonySnapshotError.MissingIncarnation }
+    if s.incarnation > MAX_EXACT_INCARNATION { fail SonySnapshotError.IncarnationOutOfRange(s.incarnation) }
+    s
+}
+
+pub fn SonySnapshot.is_neutral(s: SonySnapshot) -> bool {
+    s.buttons == 0 && s.left_trigger == 0 && s.right_trigger == 0 && s.left_stick_x == 0 && s.left_stick_y == 0
+        && s.right_stick_x == 0 && s.right_stick_y == 0 && !s.touchpad_click && !s.contacts[0].active && !s.contacts[1].active
+}
+
+@derive(Copy, Eq)
+pub enum SonySnapshotError {
+    SlotOutOfRange(u8)
+    MissingIncarnation
+    IncarnationOutOfRange(u64)
+}
+
+pub fn SonySnapshotError.message(e: SonySnapshotError) -> str {
+    match e {
+        .SlotOutOfRange(slot) => "sony snapshot slot $slot is out of range"
+        .MissingIncarnation => "sony snapshot has no source incarnation"
+        .IncarnationOutOfRange(incarnation) => "sony snapshot incarnation $incarnation exceeds the exactly representable range"
+    }
+}
+
+impl Show for SonySnapshotError { fn show(e: Self, mut s: str) { s.push(e.message()) } }
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotAdmission {
+    Admitted
+    AdmittedInactive
+    Unbound
+    Faulted
+    StaleSource
+    Overflow
+}
+
+@derive(Copy, Eq, Show)
+pub enum InventoryOutcome {
+    Replaced
+    DuplicateSlot
+    DuplicateIncarnation
+    MalformedEntry
+}
+
+@derive(Copy, Eq, Show)
+pub struct InventoryView { priv claims: [Option<SdlDeviceClaim>; 4] }
+
+pub fn InventoryView.new() -> InventoryView { InventoryView { claims: [.None, .None, .None, .None] } }
+
+pub fn InventoryView.claims(v: InventoryView) -> [Option<SdlDeviceClaim>; 4] { v.claims }
+
+pub fn InventoryView.claim(v: InventoryView, slot: u8) -> Option<SdlDeviceClaim> {
+    if slot >= MAX_SOURCES { .None } else { v.claims[slot] }
+}
+
+pub fn InventoryView.incarnation(v: InventoryView, slot: u8) -> Option<u64> {
+    if v.claim(slot) is .Some(claim) { .Some(claim.incarnation) } else { .None }
+}
+
+/// Takes every claim or none: a refused list leaves the view as it was.
+pub fn InventoryView.replace(mut v: InventoryView, claims: [Option<SdlDeviceClaim>]) -> InventoryOutcome {
+    if claims.len() > MAX_SOURCES { return .MalformedEntry }
+    let next = InventoryView.new()
+    for entry in claims {
+        let .Some(claim) = entry else { continue }
+        if claim.slot >= MAX_SOURCES || claim.incarnation == 0 { return .MalformedEntry }
+        if next.claims[claim.slot].is_some() { return .DuplicateSlot }
+        for seen in next.claims {
+            if seen is .Some(other) && other.incarnation == claim.incarnation { return .DuplicateIncarnation }
+        }
+        next.claims[claim.slot] = .Some(claim)
+    }
+    v = next
+    .Replaced
+}
+
+/// One bit per slot that holds a Sony pad.
+pub fn InventoryView.rich_slot_mask(v: InventoryView) -> u16 {
+    let mask: u16 = 0
+    for slot in 0..MAX_SOURCES {
+        if v.claims[slot] is .Some(claim) && claim.sony_product().is_some() { mask |= slot_bit(slot) }
+    }
+    mask
+}
+
+priv fn slot_bit(slot: u64) -> u16 { let one: u16 = 1
+    one << slot.to_u16() }

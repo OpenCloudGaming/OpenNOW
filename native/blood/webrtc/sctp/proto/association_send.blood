@@ -1,0 +1,307 @@
+/// What an association sends: control packets, data within the windows, retransmissions, SACKs.
+namespace webrtc.sctp.proto
+
+/// All packets that can go out now.
+pub fn Association.poll_transmit(mut a: Association, now: u64) -> Option<std.VecDeque<Vec<u8>>> {
+    let out: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    write_control(mut a, now, mut out)
+    match a.state {
+        .Established => {
+            write_retransmits(mut a, now, mut out)
+            write_data(mut a, now, mut out)
+            write_resets(mut a, now, mut out)
+            // A reset that waited for data to get its TSN can go out with that data.
+            write_control(mut a, now, mut out)
+            write_fast_retransmits(mut a, now, mut out)
+            write_sack(mut a, mut out)
+            write_forward_tsn(mut a, mut out)
+        }
+        .ShutdownSent | .ShutdownReceived => {
+            write_retransmits(mut a, now, mut out)
+            write_fast_retransmits(mut a, now, mut out)
+            write_sack(mut a, mut out)
+            write_shutdown(mut a, now, mut out)
+        }
+        .ShutdownAckSent => { write_shutdown(mut a, now, mut out) }
+        _ => {}
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// Only one stream reset may be unanswered, and one is held back while data it covers has no TSN.
+priv fn write_control(mut a: Association, now: u64, mut out: std.VecDeque<Vec<u8>>) {
+    if !a.control.is_empty() {
+        let queued = std.mem.replace(mut a.control, std.VecDeque.new())
+        let blocked = false
+        while queued.pop_front() is .Some(item) {
+            match move item {
+                .Ready(raw) => { out.push_back(raw) }
+                .Reset(rsn) => {
+                    let other_active = a.reset.active.is_some() && a.reset.active != .Some(rsn)
+                    if blocked || other_active || request_has_pending_data(a, rsn) {
+                        blocked = true
+                        a.control.push_back(.Reset(rsn))
+                        continue
+                    }
+                    let .Some(i) = a.reset.find_request(rsn) else { continue }
+                    a.reset.requests[i].wire.sender_last_tsn = a.my_next_tsn.wrapping_sub(1)
+                    out.push_back(reset_packet(a, i))
+                    a.reset.active = .Some(rsn)
+                }
+            }
+        }
+    }
+    if a.reset.active.is_some() { a.timers.restart_if_stale(.Reconfig, now, a.rto.rto()) }
+}
+
+priv fn request_has_pending_data(a: Association, rsn: u32) -> bool {
+    let .Some(i) = a.reset.find_request(rsn) else { return false }
+    if a.reset.requests[i].wire.stream_identifiers.is_empty() { return !a.pending.is_empty() }
+    for id in a.reset.requests[i].wire.stream_identifiers { if a.pending.contains_stream(id) { return true } }
+    false
+}
+
+priv fn reset_packet(a: Association, i: u64) -> Vec<u8> {
+    single_chunk_packet(a.header(), .Reconfig(ReconfigChunk { param_a: .OutgoingReset(a.reset.requests[i].wire.clone()) }))
+}
+
+/// Puts chunks into packets. As in Rust, a chunk's own header does not count when deciding whether
+/// it still fits, so a packet can be 16 bytes over `mtu`.
+priv struct Bundle { packet: Vec<u8>, size: u32 }
+
+priv fn Bundle.new() -> Bundle { Bundle { packet: [], size: COMMON_HEADER.to_u32() } }
+
+priv fn bundle_chunk(mut b: Bundle, a: Association, i: u64, mut out: std.VecDeque<Vec<u8>>) {
+    let len = a.inflight.items[i].user_data.len().to_u32()
+    if b.size + len > a.mtu { flush(mut b, mut out) }
+    if b.packet.is_empty() { b.packet = begin_packet(a.header(), a.mtu.to_u64() + 16) }
+    b.size += CHUNK_HEADER.to_u32() + DATA_VALUE_HEADER.to_u32() + len
+    a.inflight.items[i].write(mut b.packet)
+    end_chunk(mut b.packet)
+}
+
+priv fn flush(mut b: Bundle, mut out: std.VecDeque<Vec<u8>>) {
+    if !b.packet.is_empty() {
+        finish_packet(mut b.packet)
+        out.push_back(std.mem.replace(mut b.packet, []))
+    }
+    b.size = COMMON_HEADER.to_u32()
+}
+
+/// Whether a chunk in flight may not be sent again: its lifetime or its retransmissions are used up.
+priv fn is_spent(a: Association, i: u64, now: u64) -> bool {
+    if !a.use_forward_tsn || a.inflight.items[i].payload_type == .Dcep { return false }
+    let .Some(s) = a.streams.find(a.inflight.items[i].stream_identifier) else { return false }
+    let limit = a.streams.items[s].reliability_value
+    match a.streams.items[s].reliability {
+        .Reliable => false,
+        .Rexmit => a.inflight.items[i].nsent > limit,
+        .Timed => match a.inflight.items[i].since { .Some(since) => elapsed_ms(since, now).to_u32() >= limit, .None => false },
+    }
+}
+
+/// Marks a chunk that was just sent for the last time.
+priv fn mark_if_spent(mut a: Association, i: u64, now: u64) {
+    if is_spent(a, i, now) { a.inflight.items[i].marked_abandoned = true }
+}
+
+/// Gives up the whole message that a chunk in flight belongs to (RFC 3758 section 3.5, A3), also
+/// the fragments that were not sent yet. Its round trips say nothing any more. Only an established
+/// association can tell the peer to skip it.
+priv fn abandon_message(mut a: Association, i: u64) {
+    let from = i
+    while from > a.inflight.head && !a.inflight.items[from].beginning_fragment { from -= 1 }
+    let to = i
+    while to + 1 < a.inflight.items.len() && !a.inflight.items[to].ending_fragment { to += 1 }
+    if !a.inflight.items[to].ending_fragment {
+        let id = a.inflight.items[i].stream_identifier
+        let dropped = a.pending.drop_rest()
+        if a.streams.find(id) is .Some(s) {
+            if a.streams.items[s].on_released(dropped) { a.events.push(.BufferedAmountLow(id)) }
+        }
+    }
+    for x in from..to + 1 {
+        a.inflight.items[x].marked_abandoned = true
+        a.inflight.items[x].all_inflight = true
+        a.inflight.items[x].retransmit = false
+        a.inflight.items[x].since = .None
+    }
+}
+
+/// Sends what the T3 timer marked, as far as both windows allow.
+priv fn write_retransmits(mut a: Association, now: u64, mut out: std.VecDeque<Vec<u8>>) {
+    let window = std.num.min(a.cwnd, a.rwnd).to_u64()
+    let bundle = Bundle.new()
+    let sent: u64 = 0
+    let tsn = a.cumulative_tsn_ack_point
+    let first = true
+    let gave_up = false
+    while a.inflight.find(tsn.wrapping_add(1)) is .Some(i) {
+        tsn = tsn.wrapping_add(1)
+        let probes = first
+        first = false
+        if !a.inflight.items[i].retransmit { continue }
+        if a.state == .Established && is_spent(a, i, now) {
+            abandon_message(mut a, i)
+            gave_up = true
+            continue
+        }
+        let len = a.inflight.items[i].user_data.len()
+        let is_probe = probes && a.rwnd.to_u64() < len
+        if !is_probe && sent + len > window { break }
+        sent += len
+        a.inflight.items[i].retransmit = false
+        a.inflight.items[i].nsent += 1
+        mark_if_spent(mut a, i, now)
+        bundle_chunk(mut bundle, a, i, mut out)
+        if is_probe { break }
+    }
+    if gave_up { advance_over_abandoned(mut a) }
+    flush(mut bundle, mut out)
+}
+
+/// Gives the next chunk its TSN and puts it in flight. Returns its position there.
+priv fn start_chunk(mut a: Association, now: u64) -> Option<u64> {
+    match move a.pending.pop() {
+        .Some(c) => {
+            c.all_inflight = c.ending_fragment
+            c.tsn = a.my_next_tsn
+            c.since = .Some(now)
+            c.nsent = 1
+            a.my_next_tsn = a.my_next_tsn.wrapping_add(1)
+            a.inflight.push(move c)
+            let i = a.inflight.items.len() - 1
+            mark_if_spent(mut a, i, now)
+            .Some(i)
+        }
+        .None => .None,
+    }
+}
+
+priv fn write_data(mut a: Association, now: u64, mut out: std.VecDeque<Vec<u8>>) {
+    if a.pending.is_empty() { return }
+    let bundle = Bundle.new()
+    let started = false
+    while a.pending.next_len() is .Some(len) {
+        if a.inflight.n_bytes() + len > a.cwnd.to_u64() || len > a.rwnd.to_u64() { break }
+        a.rwnd -= len.to_u32()
+        let .Some(i) = start_chunk(mut a, now) else { break }
+        bundle_chunk(mut bundle, a, i, mut out)
+        started = true
+    }
+    if !started && a.inflight.is_empty() {
+        // One chunk may always be in flight, to find out when the peer's window opens.
+        if start_chunk(mut a, now) is .Some(i) {
+            bundle_chunk(mut bundle, a, i, mut out)
+            started = true
+        }
+    }
+    flush(mut bundle, mut out)
+    if started { a.timers.restart_if_stale(.T3Rtx, now, a.rto.rto()) }
+}
+
+priv fn write_resets(mut a: Association, now: u64, mut out: std.VecDeque<Vec<u8>>) {
+    if a.will_retransmit_reconfig {
+        a.will_retransmit_reconfig = false
+        if a.reset.active is .Some(rsn) { if a.reset.find_request(rsn) is .Some(i) { out.push_back(reset_packet(a, i)) } }
+    }
+    if a.reset.active.is_none() && a.reset.requests.is_empty() && !a.reset.queued_streams.is_empty() {
+        let ready: Vec<u16> = []
+        let waiting: Vec<u16> = []
+        for id in a.reset.queued_streams { if a.pending.contains_stream(id) { waiting.push(id) } else { ready.push(id) } }
+        a.reset.queued_streams = waiting
+        if !ready.is_empty() {
+            let rsn = a.reset.take_rsn()
+            let wire = OutgoingReset {
+                request_sequence_number: rsn
+                response_sequence_number: a.reset.peer_last_rsn
+                sender_last_tsn: a.my_next_tsn.wrapping_sub(1)
+                stream_identifiers: ready.clone()
+            }
+            a.reset.requests.push(ResetRequest { wire, streams: ready })
+            a.reset.active = .Some(rsn)
+            out.push_back(reset_packet(a, a.reset.requests.len() - 1))
+        }
+    }
+    if a.reset.active.is_some() { a.timers.restart_if_stale(.Reconfig, now, a.rto.rto()) }
+}
+
+/// One packet of the oldest chunks that were reported missing three times, whatever `cwnd` says.
+priv fn write_fast_retransmits(mut a: Association, now: u64, mut out: std.VecDeque<Vec<u8>>) {
+    if !a.will_retransmit_fast { return }
+    a.will_retransmit_fast = false
+    let packet: Vec<u8> = []
+    let size = COMMON_HEADER
+    let gave_up = false
+    let tsn = a.cumulative_tsn_ack_point
+    while a.inflight.find(tsn.wrapping_add(1)) is .Some(i) {
+        tsn = tsn.wrapping_add(1)
+        if a.inflight.items[i].acked || a.inflight.items[i].abandoned() || a.inflight.items[i].nsent > 1 || a.inflight.items[i].miss_indicator < 3 { continue }
+        if a.state == .Established && is_spent(a, i, now) {
+            abandon_message(mut a, i)
+            gave_up = true
+            continue
+        }
+        let len = CHUNK_HEADER + DATA_VALUE_HEADER + a.inflight.items[i].user_data.len()
+        if a.mtu.to_u64() < size + len { break }
+        size += len
+        a.inflight.items[i].nsent += 1
+        mark_if_spent(mut a, i, now)
+        if packet.is_empty() { packet = begin_packet(a.header(), a.mtu.to_u64()) }
+        a.inflight.items[i].write(mut packet)
+        end_chunk(mut packet)
+    }
+    if gave_up { advance_over_abandoned(mut a) }
+    if !packet.is_empty() {
+        finish_packet(mut packet)
+        out.push_back(packet)
+    }
+}
+
+/// Rust never reports duplicate TSNs, because it filters them out before it counts them.
+priv fn write_sack(mut a: Association, mut out: std.VecDeque<Vec<u8>>) {
+    if a.ack_state != .Immediate { return }
+    a.ack_state = .Idle
+    out.push_back(single_chunk_packet(a.header(), .Sack(SackChunk {
+        cumulative_tsn_ack: a.peer_last_tsn
+        advertised_receiver_window_credit: a.receive_window()
+        gap_ack_blocks: a.received.gap_ack_blocks(a.peer_last_tsn)
+    })))
+}
+
+/// Tells the peer to stop waiting for abandoned chunks, with the last sequence number of each stream.
+priv fn write_forward_tsn(mut a: Association, mut out: std.VecDeque<Vec<u8>>) {
+    if !a.will_send_forward_tsn { return }
+    a.will_send_forward_tsn = false
+    if !sna32gt(a.advanced_peer_tsn_ack_point, a.cumulative_tsn_ack_point) { return }
+    let skipped: ByStream<u16> = ByStream.new()
+    let tsn = a.cumulative_tsn_ack_point.wrapping_add(1)
+    while sna32lte(tsn, a.advanced_peer_tsn_ack_point) {
+        let .Some(i) = a.inflight.find(tsn) else { break }
+        tsn = tsn.wrapping_add(1)
+        let ssn = a.inflight.items[i].stream_sequence_number
+        match skipped.find(a.inflight.items[i].stream_identifier) {
+            .Some(s) => { if sna16lt(skipped.items[s], ssn) { skipped.items[s] = ssn } }
+            .None => { let _ = skipped.add(a.inflight.items[i].stream_identifier, ssn) }
+        }
+    }
+    let streams: Vec<ForwardTsnStream> = []
+    for s in 0..skipped.ids.len() { streams.push(ForwardTsnStream { identifier: skipped.ids[s], sequence: skipped.items[s] }) }
+    streams.sort_by_key { s => s.identifier }
+    out.push_back(single_chunk_packet(a.header(), .ForwardTsn(ForwardTsnChunk { new_cumulative_tsn: a.advanced_peer_tsn_ack_point, streams })))
+}
+
+priv fn write_shutdown(mut a: Association, now: u64, mut out: std.VecDeque<Vec<u8>>) {
+    if a.will_send_shutdown {
+        a.will_send_shutdown = false
+        a.timers.start(.T2Shutdown, now, a.rto.rto())
+        out.push_back(single_chunk_packet(a.header(), .Shutdown(a.cumulative_tsn_ack_point)))
+    } else if a.will_send_shutdown_ack {
+        a.will_send_shutdown_ack = false
+        a.timers.start(.T2Shutdown, now, a.rto.rto())
+        out.push_back(single_chunk_packet(a.header(), .ShutdownAck))
+    } else if a.will_send_shutdown_complete {
+        a.will_send_shutdown_complete = false
+        out.push_back(single_chunk_packet(a.header(), .ShutdownComplete))
+    }
+}

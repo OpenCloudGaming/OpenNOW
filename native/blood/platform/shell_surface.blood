@@ -1,0 +1,233 @@
+/// Puts the streamer's window inside OpenNOW's main window, or on macOS in front of it.
+namespace platform
+
+@target(os: "linux")
+shareable extern service XWindowCalls {
+    /// `XSync`, and `XUnmapWindow`, `XMapWindow` and `XLowerWindow`.
+    @indirect fn on(fp: u64, display: u64, value: u64) -> i32;
+    @indirect fn replace_error_handler(fp: u64, handler: std.ffi.CFn<fn(u64, u64) -> i32>) -> u64;
+    @indirect fn restore_error_handler(fp: u64, handler: u64) -> u64;
+    @indirect fn reparent(fp: u64, display: u64, window: u64, parent: u64, x: i32, y: i32) -> i32;
+    @indirect fn select_input(fp: u64, display: u64, window: u64, mask: i64) -> i32;
+    @indirect fn move_resize(fp: u64, display: u64, window: u64, x: i32, y: i32, width: u32, height: u32) -> i32;
+    @indirect fn query_tree(fp: u64, display: u64, window: u64, mut root: u64, mut parent: u64, mut children: u64, mut count: u32) -> i32;
+    @indirect fn free(fp: u64, memory: u64) -> i32;
+    @c_symbol("opennow_x11_ignore_error") fn ignore_error() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+}
+
+/// The shell may close its window at any time. Without this, Xlib would end the program.
+@target(os: "linux")
+@c_fn("opennow_x11_ignore_error")
+fn ignore_x11_error(_display: u64, _event: u64) -> i32 { 0 }
+
+@target(os: "windows")
+shareable extern service ShellWindowCalls {
+    fn value(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn set_value(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn set_parent(window: u64, parent: u64) -> u64 = "SetParent";
+    fn place(window: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn show(window: u64, command: i32) -> i32 = "ShowWindow";
+    fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn set_focus(window: u64) -> u64 = "SetFocus";
+    fn error() -> u32 = "GetLastError";
+    fn set_error(value: u32) = "SetLastError";
+}
+
+@target(os: "macos")
+shareable extern service ShellAppKit {
+    fn retain(window: u64) -> Option<platform_macos.Ref> = "CFRetain";
+}
+
+bundle ShellHost = { WindowHost, XWindowCalls, ShellWindowCalls, ShellAppKit }
+
+priv const X_SYNC: u64 = 0
+priv const X_ERROR_HANDLER: u64 = 1
+priv const X_UNMAP: u64 = 2
+priv const X_REPARENT: u64 = 3
+priv const X_SELECT_INPUT: u64 = 4
+priv const X_MOVE_RESIZE: u64 = 5
+priv const X_LOWER: u64 = 6
+priv const X_MAP: u64 = 7
+priv const X_QUERY_TREE: u64 = 8
+priv const X_FREE: u64 = 9
+priv const STRUCTURE_NOTIFY: i64 = 1 << 17
+
+priv const GWL_STYLE: i32 = -16
+priv const GWL_EXSTYLE: i32 = -20
+priv const WS_VISIBLE: u64 = 0x1000_0000
+priv const WS_CHILD: u64 = 0x4000_0000
+priv const WS_CLIPSIBLINGS: u64 = 0x0400_0000
+/// What a window inside another cannot have: visible, pop-up, disabled, caption, frame, minimize, maximize, menu.
+priv const NOT_FOR_A_CHILD: u64 = 0x1000_0000 | 0x8000_0000 | 0x0800_0000 | 0x00c0_0000 | 0x0004_0000 | 0x0002_0000 | 0x0001_0000 | 0x0008_0000
+/// Its own taskbar button, never active, and letting clicks through.
+priv const NOT_FOR_A_CHILD_EXTENDED: u64 = 0x0004_0000 | 0x0800_0000 | 0x20
+priv const SWP_NOSIZE: u32 = 0x01
+priv const SWP_NOMOVE: u32 = 0x02
+priv const SWP_NOZORDER: u32 = 0x04
+priv const SWP_NOACTIVATE: u32 = 0x10
+priv const SWP_FRAMECHANGED: u32 = 0x20
+priv const SWP_SHOWWINDOW: u32 = 0x40
+
+priv const ORDERING_INTERVAL_NS: u64 = 100_000_000
+
+/// Our window's place in the shell. A window without one stays a window of its own.
+@derive(Copy)
+enum ShellSurface {
+    X11 { calls: [u64; 10], display: u64, child: u64, parent: u64 }
+    Windows { child: u64, parent: u64, style: u64, extended_style: u64, shown: bool }
+    /// macOS lets no process put its window into another's, so ours lies in front while the shell is the active application.
+    Cocoa { window: platform_macos.Ref, wanted: bool, ordered: bool, last_check: Option<std.time.Instant> }
+}
+
+fn child_style(style: u64) -> u64 { style & ~NOT_FOR_A_CHILD | WS_CHILD | WS_CLIPSIBLINGS }
+
+fn child_extended_style(style: u64) -> u64 { style & ~NOT_FOR_A_CHILD_EXTENDED }
+
+/// The shell's window, as it writes it: decimal, or hexadecimal after `0x`.
+fn parse_window_handle(value: str) -> u64 fails { MediaError } {
+    let text = value.trim()
+    let parsed: Option<u64> = if text.starts_with("0x") || text.starts_with("0X") { try std.num.parse_u64_radix(text[2..], 16) } else { try std.num.parse_u64_radix(text, 10) }
+    if parsed is .Some(handle) && handle != 0 { return handle }
+    fail MediaError { message: "invalid shell native window handle: $value" }
+}
+
+fn ShellSurface.of(w: StreamWindow) -> ShellSurface needs { ShellHost } fails { MediaError } {
+    match w.native() {
+        .X11 { display, window } => {
+            if std.os.target() is .Linux && display != 0 {
+                let library = open_native("X11", ["libX11.so.6"]) catch { e => fail MediaError { message: "failed to load X11 embedding API: ${e.message}" } }
+                let found = native_symbols(library, [
+                    c"XSync", c"XSetErrorHandler", c"XUnmapWindow", c"XReparentWindow", c"XSelectInput", c"XMoveResizeWindow", c"XLowerWindow", c"XMapWindow", c"XQueryTree", c"XFree"
+                ])?
+                let calls = [0u64; 10]
+                for at in 0..10 { calls[at] = found[at] }
+                return .X11 { calls, display, child: window, parent: 0 }
+            }
+        }
+        .Windows { window } => {
+            if std.os.target() is .Windows {
+                return .Windows { child: window, parent: 0, style: ShellWindowCalls.value(window, GWL_STYLE), extended_style: ShellWindowCalls.value(window, GWL_EXSTYLE), shown: false }
+            }
+        }
+        .Cocoa { window } => {
+            if std.os.target() is .MacOs && window != 0 && ShellAppKit.retain(window) is .Some(reference) {
+                // SDL keeps the window for as long as we use it.
+                platform_macos.Cf.release(reference)
+                platform_macos.AppKit.set_ignores_mouse(reference, 1)
+                return .Cocoa { window: reference, wanted: false, ordered: false, last_check: .None }
+            }
+        }
+        .Wayland { .. } => fail MediaError { message: "native shell surface embedding requires an X11/XWayland session" }
+        .Unknown => ()
+    }
+    fail MediaError { message: "SDL could not expose a native presentation handle" }
+}
+
+/// Shows the window where `surface` says, in the shell's window.
+fn ShellSurface.attach(mut s: ShellSurface, w: StreamWindow, surface: protocol.RenderSurface, rect: protocol.RenderSurfaceRect) needs { ShellHost } fails { MediaError } {
+    let .Some(handle) = surface.window_handle else { fail MediaError { message: "visible native surface is missing the shell window handle" } }
+    let (width, height) = (window_side(rect.width), window_side(rect.height))
+    match s {
+        .X11 { calls, display, child, parent } => if std.os.target() is .Linux {
+            let wanted = parse_window_handle(handle)?
+            let _ = XWindowCalls.on(calls[X_SYNC], display, 0)
+            let previous = XWindowCalls.replace_error_handler(calls[X_ERROR_HANDLER], XWindowCalls.ignore_error())
+            if parent != wanted {
+                let _ = XWindowCalls.on(calls[X_UNMAP], display, child)
+                let _ = XWindowCalls.reparent(calls[X_REPARENT], display, child, wanted, rect.x, rect.y)
+                let _ = XWindowCalls.select_input(calls[X_SELECT_INPUT], display, child, STRUCTURE_NOTIFY)
+            }
+            let _ = XWindowCalls.move_resize(calls[X_MOVE_RESIZE], display, child, rect.x, rect.y, width.to_u32(), height.to_u32())
+            let _ = XWindowCalls.on(calls[X_LOWER], display, child)
+            let _ = XWindowCalls.on(calls[X_MAP], display, child)
+            let _ = XWindowCalls.on(calls[X_SYNC], display, 0)
+            // X answers errors later and to nobody in particular, so ask where the window is.
+            let (root, actual, children, count) = (0u64, 0u64, 0u64, 0u32)
+            let answered = XWindowCalls.query_tree(calls[X_QUERY_TREE], display, child, mut root, mut actual, mut children, mut count)
+            if children != 0 { let _ = XWindowCalls.free(calls[X_FREE], children) }
+            let _ = XWindowCalls.restore_error_handler(calls[X_ERROR_HANDLER], previous)
+            let attached = answered != 0 && actual == wanted
+            s = .X11 { calls, display, child, parent: if attached { wanted } else { 0 } }
+            if !attached { fail MediaError { message: "X11 could not attach the native child surface" } }
+        }
+        .Windows { child, parent, style, extended_style, shown } => if std.os.target() is .Windows {
+            let wanted = parse_window_handle(handle)?
+            let _ = ShellWindowCalls.set_value(child, GWL_STYLE, child_style(style))
+            let _ = ShellWindowCalls.set_value(child, GWL_EXSTYLE, child_extended_style(extended_style))
+            if parent != wanted {
+                ShellWindowCalls.set_error(0)
+                if ShellWindowCalls.set_parent(child, wanted) == 0 && ShellWindowCalls.error() != 0 {
+                    let _ = ShellWindowCalls.set_value(child, GWL_STYLE, style & ~WS_VISIBLE)
+                    let _ = ShellWindowCalls.set_value(child, GWL_EXSTYLE, extended_style)
+                    fail MediaError { message: "failed to attach SDL video surface to the Qt window" }
+                }
+                s = .Windows { child, parent: wanted, style, extended_style, shown }
+            }
+            if ShellWindowCalls.place(child, 0, rect.x, rect.y, width, height, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW) == 0 {
+                fail MediaError { message: "failed to position the Qt child video surface" }
+            }
+            if !shown {
+                let _ = ShellWindowCalls.set_foreground(wanted)
+                let _ = ShellWindowCalls.set_focus(child)
+                s = .Windows { child, parent: wanted, style, extended_style, shown: true }
+            }
+        }
+        .Cocoa { window, ordered, .. } => {
+            let .Some(bounds) = surface.screen_rect else { fail MediaError { message: "macOS native surface is missing absolute screen bounds" } }
+            w.move_to(bounds)
+            s = .Cocoa { window, wanted: true, ordered, last_check: .None }
+            s.refresh(w)
+        }
+    }
+}
+
+/// Hides the window and takes it out of the shell's.
+fn ShellSurface.hide(mut s: ShellSurface, w: StreamWindow) needs { ShellHost } fails { MediaError } {
+    match s {
+        .X11 { calls, display, child, .. } => if std.os.target() is .Linux {
+            let _ = XWindowCalls.on(calls[X_SYNC], display, 0)
+            let previous = XWindowCalls.replace_error_handler(calls[X_ERROR_HANDLER], XWindowCalls.ignore_error())
+            let _ = XWindowCalls.on(calls[X_UNMAP], display, child)
+            let _ = XWindowCalls.on(calls[X_SYNC], display, 0)
+            let _ = XWindowCalls.restore_error_handler(calls[X_ERROR_HANDLER], previous)
+        }
+        .Windows { child, parent, style, extended_style, .. } => if std.os.target() is .Windows {
+            let _ = ShellWindowCalls.show(child, 0)
+            s = .Windows { child, parent, style, extended_style, shown: false }
+            if parent == 0 { return }
+            ShellWindowCalls.set_error(0)
+            if ShellWindowCalls.set_parent(child, 0) == 0 && ShellWindowCalls.error() != 0 { fail MediaError { message: "failed to detach SDL video surface from the Qt window" } }
+            s = .Windows { child, parent: 0, style, extended_style, shown: false }
+            let _ = ShellWindowCalls.set_value(child, GWL_STYLE, style & ~WS_VISIBLE)
+            let _ = ShellWindowCalls.set_value(child, GWL_EXSTYLE, extended_style)
+            let _ = ShellWindowCalls.place(child, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)
+        }
+        .Cocoa { window, ordered, last_check, .. } => {
+            if ordered { w.hide() }
+            s = .Cocoa { window, wanted: false, ordered: false, last_check }
+        }
+    }
+}
+
+/// On macOS, follows the shell to the front and back.
+fn ShellSurface.refresh(mut s: ShellSurface, w: StreamWindow) needs { ShellHost } {
+    let .Cocoa { window, wanted, ordered, last_check } = s else { return }
+    if !(std.os.target() is .MacOs) { return }
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    if last_check is .Some(last) && now.ns.saturating_sub(last.ns) < ORDERING_INTERVAL_NS { return }
+    let order = wanted && shell_is_frontmost()
+    if order && !ordered {
+        w.show()
+        platform_macos.AppKit.order_front(window)
+    }
+    if !order && ordered { w.hide() }
+    s = .Cocoa { window, wanted, ordered: order, last_check: .Some(now) }
+}
+
+priv fn shell_is_frontmost() -> bool needs { platform_macos.Host } {
+    objc.with_autorelease_pool() {
+        let .Some(workspace) = platform_macos.AppKit.workspace(platform_macos.AppKit.workspace_class()) else { return false }
+        let .Some(application) = platform_macos.AppKit.frontmost(workspace) else { return false }
+        platform_macos.AppKit.process_id(application) == platform_macos.AppKit.parent_process()
+    }
+}

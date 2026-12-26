@@ -1,0 +1,72 @@
+/// Tests for RTSP responses and endpoint URLs.
+namespace engine.rtsp
+
+priv fn take_code(text: str, cseq: u64) -> str {
+    let buffer = text.clone()
+    match try take_rtsp_response(mut buffer, cseq) {
+        .Ok(.Some(response)) => "${response.status}:${response.body}:${buffer.len()}"
+        .Ok(.None) => "wait"
+        .Err(e) => e.code.clone()
+    }
+}
+
+test "the parser waits for the body and checks CSeq" {
+    assert take_code("RTSP/1.0 200 OK\r\nCSeq: 3\r\nContent-Length: 4\r\n\r\ntest", 3) == "200:test:0"
+    assert take_code("RTSP/1.0 200 OK\r\nCSeq: 3\r\nContent-Length: 4\r\n\r\ntes", 3) == "wait"
+    assert take_code("RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n", 3) == "nvst-rtsp-sequence-mismatch"
+}
+
+test "the parser accepts a matching Request-Id when CSeq is absent" {
+    assert take_code("RTSP/1.0 200 OK\r\nRequest-Id: 3\r\nContent-Length: 0\r\n\r\n", 3) == "200::0"
+    assert take_code("RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", 3) == "nvst-rtsp-sequence-mismatch"
+    assert take_code("RTSP/1.0 200 OK\r\nCSeq: x\r\nRequest-Id: 3\r\n\r\n", 3) == "nvst-rtsp-sequence-mismatch"
+}
+
+test "the parser ignores blank transport padding before the next response" {
+    assert take_code("\r\n\r\nRTSP/1.0 200 OK\r\nCSeq: 4\r\nRequest-Id: 4\r\nContent-Length: 0\r\n\r\n", 4) == "200::0"
+}
+
+test "the parser refuses oversized and badly cut bodies" {
+    assert take_code("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4194304\r\n\r\n", 1) == "nvst-rtsp-failed"
+    assert take_code("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 18446744073709551615\r\n\r\n", 1) == "nvst-rtsp-failed"
+    assert take_code("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 1\r\n\r\né", 1) == "nvst-rtsp-failed"
+    assert take_code("nonsense\r\n\r\n", 1) == "nvst-rtsp-failed"
+}
+
+test "a refused step maps its status to a stable code" {
+    let cases: Vec<(u16, str)> = [(455, "nvst-rtsp-failed"), (503, "nvst-service-unavailable"), (401, "nvst-signaling-forbidden"), (403, "nvst-signaling-forbidden")]
+    for c in cases {
+        let notes = Notes.new()
+        let response = RtspResponse { status: c.0, status_text: "Refused", headers: [], body: "" }
+        let code = match try ensure_rtsp_ok("PLAY", response, mut notes) { .Ok(_) => "ok", .Err(e) => e.code.clone() }
+        assert code == c.1
+        assert notes.lines.len() == 1 && notes.lines[0].message == "PLAY failed: ${c.0} Refused"
+    }
+}
+
+priv fn url_code(endpoint: str) -> str {
+    match try rtsp_endpoint_urls(endpoint) { .Ok(urls) => "${urls.websocket} ${urls.target}", .Err(e) => e.code.clone() }
+}
+
+test "endpoint URLs keep the host, bracket pair and selected port" {
+    let cases: Vec<(str, str)> = [
+        ("rtsps://[2001:4860:4860::8888]:48322/session", "[2001:4860:4860::8888]:48322"),
+        ("rtsps://[2001:4860:4860::8888]/session", "[2001:4860:4860::8888]:322"),
+        ("rtsps://[::ffff:8.8.8.8]:48322/session", "[::ffff:8.8.8.8]:48322"),
+        ("rtsps://seat.nvidiagrid.net/session", "seat.nvidiagrid.net:322"),
+        ("rtsps://8.8.8.8:48322/session", "8.8.8.8:48322"),
+        ("rtsps://10.0.0.8:322", "10.0.0.8:322"),
+        ("rtsps://[::1]:322", "[::1]:322"),
+    ]
+    for c in cases { assert url_code(c.0) == "wss://${c.1}/rtsp rtsps://${c.1}" }
+}
+
+test "endpoint URLs reject malformed authorities" {
+    let refused: Vec<str> = [
+        "rtsps://[seat.nvidiagrid.net]:322", "rtsps://[8.8.8.8]:322", "rtsps://[[2001:4860:4860::8888]]:322",
+        "https://partner.example:322", "rtsps://user@partner.example:322", "rtsps://partner.example:65536",
+        "rtsps://partner.example:0", "rtsps://partner.example:wrong", "rtsps://partner.example:322/#fragment",
+    ]
+    for endpoint in refused { assert url_code(endpoint) == "invalid-rtsps-endpoint" }
+    assert url_code("rtsp://partner.example:322") == "nvst-raw-rtsp-unsupported"
+}

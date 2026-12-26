@@ -1,0 +1,373 @@
+/// The part of libva that H.264 decoding uses. Names and layouts follow `va/va.h` and
+/// `va/va_drmcommon.h`.
+namespace platform_linux.vaapi
+
+pub const PROFILE_H264_MAIN: i32 = 6
+pub const PROFILE_H264_HIGH: i32 = 7
+pub const PROFILE_H264_CONSTRAINED_BASELINE: i32 = 13
+pub const ENTRYPOINT_VLD: i32 = 1
+pub const INVALID_ID: u32 = 0xffff_ffff
+pub const RT_FORMAT_YUV420: u32 = 0x1
+pub const FOURCC_NV12: u32 = 0x3231_564e
+priv const CONFIG_ATTRIB_RT_FORMAT: u32 = 0
+priv const PROGRESSIVE: i32 = 1
+priv const SURFACE_ATTRIB_PIXEL_FORMAT: u32 = 1
+priv const SURFACE_ATTRIB_USAGE_HINT: u32 = 8
+priv const USAGE_HINT_DECODER_AND_EXPORT: u64 = 0x21
+priv const MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000
+priv const EXPORT_READ_ONLY_COMPOSED_LAYERS: u32 = 0x9
+
+pub const PICTURE_H264_INVALID: u32 = 0x01
+pub const PICTURE_H264_TOP_FIELD: u32 = 0x02
+pub const PICTURE_H264_BOTTOM_FIELD: u32 = 0x04
+pub const PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x08
+pub const PICTURE_H264_LONG_TERM_REFERENCE: u32 = 0x10
+
+/// `VABufferType` values.
+priv const PICTURE_PARAMETER_BUFFER: u32 = 0
+priv const IQ_MATRIX_BUFFER: u32 = 1
+priv const SLICE_PARAMETER_BUFFER: u32 = 4
+priv const SLICE_DATA_BUFFER: u32 = 5
+
+@repr(C) @derive(Copy)
+pub struct ConfigAttrib { pub type_: u32 = 0, pub value: u32 = 0 }
+
+/// `value` holds an integer, which is all this backend sets.
+@repr(C) @derive(Copy)
+pub struct SurfaceAttrib {
+    pub type_: u32 = 0
+    /// Settable.
+    pub flags: u32 = 2
+    /// `VAGenericValueTypeInteger`.
+    pub value_type: u32 = 1
+    pub padding: u32 = 0
+    pub value: u64 = 0
+}
+
+/// The default is an empty slot of a reference list.
+@repr(C) @derive(Copy)
+pub struct PictureH264 {
+    pub picture_id: u32 = INVALID_ID
+    pub frame_idx: u32 = 0
+    pub flags: u32 = PICTURE_H264_INVALID
+    pub top_field_order_cnt: i32 = 0
+    pub bottom_field_order_cnt: i32 = 0
+    pub reserved: [u32; 4] = [0; 4]
+}
+
+@repr(C) @derive(Copy)
+pub struct PictureParameterBufferH264 {
+    pub curr_pic: PictureH264 = PictureH264 {}
+    pub reference_frames: [PictureH264; 16] = [PictureH264 {}; 16]
+    pub picture_width_in_mbs_minus1: u16 = 0
+    pub picture_height_in_mbs_minus1: u16 = 0
+    pub bit_depth_luma_minus8: u8 = 0
+    pub bit_depth_chroma_minus8: u8 = 0
+    pub num_ref_frames: u8 = 0
+    pub seq_fields: u32 = 0
+    pub num_slice_groups_minus1: u8 = 0
+    pub slice_group_map_type: u8 = 0
+    pub slice_group_change_rate_minus1: u16 = 0
+    pub pic_init_qp_minus26: i8 = 0
+    pub pic_init_qs_minus26: i8 = 0
+    pub chroma_qp_index_offset: i8 = 0
+    pub second_chroma_qp_index_offset: i8 = 0
+    pub pic_fields: u32 = 0
+    pub frame_num: u16 = 0
+    pub reserved: [u32; 8] = [0; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct IqMatrixBufferH264 {
+    pub scaling_list_4x4: [[u8; 16]; 6] = [[0; 16]; 6]
+    pub scaling_list_8x8: [[u8; 64]; 2] = [[0; 64]; 2]
+    pub reserved: [u32; 4] = [0; 4]
+}
+
+@repr(C) @derive(Copy)
+pub struct SliceParameterBufferH264 {
+    pub slice_data_size: u32 = 0
+    pub slice_data_offset: u32 = 0
+    pub slice_data_flag: u32 = 0
+    pub slice_data_bit_offset: u16 = 0
+    pub first_mb_in_slice: u16 = 0
+    pub slice_type: u8 = 0
+    pub direct_spatial_mv_pred_flag: u8 = 0
+    pub num_ref_idx_l0_active_minus1: u8 = 0
+    pub num_ref_idx_l1_active_minus1: u8 = 0
+    pub cabac_init_idc: u8 = 0
+    pub slice_qp_delta: i8 = 0
+    pub disable_deblocking_filter_idc: u8 = 0
+    pub slice_alpha_c0_offset_div2: i8 = 0
+    pub slice_beta_offset_div2: i8 = 0
+    pub ref_pic_list0: [PictureH264; 32] = [PictureH264 {}; 32]
+    pub ref_pic_list1: [PictureH264; 32] = [PictureH264 {}; 32]
+    pub luma_log2_weight_denom: u8 = 0
+    pub chroma_log2_weight_denom: u8 = 0
+    pub luma_weight_l0_flag: u8 = 0
+    pub luma_weight_l0: [i16; 32] = [0; 32]
+    pub luma_offset_l0: [i16; 32] = [0; 32]
+    pub chroma_weight_l0_flag: u8 = 0
+    pub chroma_weight_l0: [[i16; 2]; 32] = [[0; 2]; 32]
+    pub chroma_offset_l0: [[i16; 2]; 32] = [[0; 2]; 32]
+    pub luma_weight_l1_flag: u8 = 0
+    pub luma_weight_l1: [i16; 32] = [0; 32]
+    pub luma_offset_l1: [i16; 32] = [0; 32]
+    pub chroma_weight_l1_flag: u8 = 0
+    pub chroma_weight_l1: [[i16; 2]; 32] = [[0; 2]; 32]
+    pub chroma_offset_l1: [[i16; 2]; 32] = [[0; 2]; 32]
+    pub reserved: [u32; 4] = [0; 4]
+}
+
+@repr(C) @derive(Copy)
+pub struct PrimeObject { pub fd: i32 = -1, pub size: u32 = 0, pub drm_format_modifier: u64 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct PrimeLayer {
+    pub drm_format: u32 = 0
+    pub num_planes: u32 = 0
+    pub object_index: [u32; 4] = [0; 4]
+    pub offset: [u32; 4] = [0; 4]
+    pub pitch: [u32; 4] = [0; 4]
+}
+
+/// `VADRMPRIMESurfaceDescriptor`.
+@repr(C) @derive(Copy)
+pub struct PrimeDescriptor {
+    pub fourcc: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub num_objects: u32 = 0
+    pub objects: [PrimeObject; 4] = [PrimeObject {}; 4]
+    pub num_layers: u32 = 0
+    pub layers: [PrimeLayer; 4] = [PrimeLayer {}; 4]
+}
+
+pub shareable extern service Raw {
+    @indirect fn get_display(fp: u64, fd: i32) -> u64;
+    @indirect fn initialize(fp: u64, display: u64, mut major: i32, mut minor: i32) -> i32;
+    /// `vaTerminate`, `vaMaxNumProfiles` and `vaMaxNumEntrypoints`.
+    @indirect fn on_display(fp: u64, display: u64) -> i32;
+    @indirect fn vendor(fp: u64, display: u64) -> u64;
+    @indirect fn error_text(fp: u64, status: i32) -> u64;
+    @indirect fn profiles(fp: u64, display: u64, @ptr mut list: [i32], mut count: i32) -> i32;
+    @indirect fn entrypoints(fp: u64, display: u64, profile: i32, @ptr mut list: [i32], mut count: i32) -> i32;
+    @indirect fn create_config(fp: u64, display: u64, profile: i32, entrypoint: i32, attributes: ConfigAttrib, count: i32, mut id: u32) -> i32;
+    @indirect fn create_context(fp: u64, display: u64, config: u32, width: i32, height: i32, flags: i32, targets: u64, count: i32, mut id: u32) -> i32;
+    @indirect fn create_surfaces(fp: u64, display: u64, format: u32, width: u32, height: u32, mut id: u32, count: u32, @ptr attributes: [SurfaceAttrib], attribute_count: u32) -> i32;
+    @indirect fn destroy_surfaces(fp: u64, display: u64, @ptr ids: [u32], count: i32) -> i32;
+    @indirect fn create_picture_buffer(fp: u64, display: u64, context: u32, kind: u32, size: u32, count: u32, data: PictureParameterBufferH264, mut id: u32) -> i32;
+    @indirect fn create_matrix_buffer(fp: u64, display: u64, context: u32, kind: u32, size: u32, count: u32, data: IqMatrixBufferH264, mut id: u32) -> i32;
+    @indirect fn create_slice_buffer(fp: u64, display: u64, context: u32, kind: u32, size: u32, count: u32, data: SliceParameterBufferH264, mut id: u32) -> i32;
+    @indirect fn create_data_buffer(fp: u64, display: u64, context: u32, kind: u32, size: u32, count: u32, @ptr data: [u8], mut id: u32) -> i32;
+    @indirect fn begin_picture(fp: u64, display: u64, context: u32, surface: u32) -> i32;
+    @indirect fn render_picture(fp: u64, display: u64, context: u32, @ptr buffers: [u32], count: i32) -> i32;
+    /// Every call that takes one id: the destroyers, `vaEndPicture` and `vaSyncSurface`.
+    @indirect fn on_id(fp: u64, display: u64, id: u32) -> i32;
+    @indirect fn export_surface(fp: u64, display: u64, surface: u32, memory_type: u32, flags: u32, mut out: PrimeDescriptor) -> i32;
+}
+
+/// The addresses of libva's functions.
+@derive(Copy)
+pub struct Functions {
+    pub get_display_drm: u64
+    pub initialize: u64
+    pub terminate: u64
+    pub error_str: u64
+    pub query_vendor_string: u64
+    pub max_num_profiles: u64
+    pub max_num_entrypoints: u64
+    pub query_config_profiles: u64
+    pub query_config_entrypoints: u64
+    pub create_config: u64
+    pub destroy_config: u64
+    pub create_context: u64
+    pub destroy_context: u64
+    pub create_surfaces: u64
+    pub destroy_surfaces: u64
+    pub create_buffer: u64
+    pub destroy_buffer: u64
+    pub begin_picture: u64
+    pub render_picture: u64
+    pub end_picture: u64
+    pub sync_surface: u64
+    pub export_surface_handle: u64
+}
+
+/// Opens libva, which stays loaded. `.Err` says what is missing.
+pub fn Functions.load() -> Result<Functions, str> needs { platform_linux.sys.C } {
+    let drm = match platform_linux.sys.open_library([c"libva-drm.so.2"]) { .Ok(l) => l, .Err(e) => return .Err(e.clone()) }
+    let va = match platform_linux.sys.open_library([c"libva.so.2"]) { .Ok(l) => l, .Err(e) => return .Err(e.clone()) }
+    let f = Functions {
+        get_display_drm: platform_linux.sys.symbol(drm, c"vaGetDisplayDRM")
+        initialize: platform_linux.sys.symbol(va, c"vaInitialize")
+        terminate: platform_linux.sys.symbol(va, c"vaTerminate")
+        error_str: platform_linux.sys.symbol(va, c"vaErrorStr")
+        query_vendor_string: platform_linux.sys.symbol(va, c"vaQueryVendorString")
+        max_num_profiles: platform_linux.sys.symbol(va, c"vaMaxNumProfiles")
+        max_num_entrypoints: platform_linux.sys.symbol(va, c"vaMaxNumEntrypoints")
+        query_config_profiles: platform_linux.sys.symbol(va, c"vaQueryConfigProfiles")
+        query_config_entrypoints: platform_linux.sys.symbol(va, c"vaQueryConfigEntrypoints")
+        create_config: platform_linux.sys.symbol(va, c"vaCreateConfig")
+        destroy_config: platform_linux.sys.symbol(va, c"vaDestroyConfig")
+        create_context: platform_linux.sys.symbol(va, c"vaCreateContext")
+        destroy_context: platform_linux.sys.symbol(va, c"vaDestroyContext")
+        create_surfaces: platform_linux.sys.symbol(va, c"vaCreateSurfaces")
+        destroy_surfaces: platform_linux.sys.symbol(va, c"vaDestroySurfaces")
+        create_buffer: platform_linux.sys.symbol(va, c"vaCreateBuffer")
+        destroy_buffer: platform_linux.sys.symbol(va, c"vaDestroyBuffer")
+        begin_picture: platform_linux.sys.symbol(va, c"vaBeginPicture")
+        render_picture: platform_linux.sys.symbol(va, c"vaRenderPicture")
+        end_picture: platform_linux.sys.symbol(va, c"vaEndPicture")
+        sync_surface: platform_linux.sys.symbol(va, c"vaSyncSurface")
+        export_surface_handle: platform_linux.sys.symbol(va, c"vaExportSurfaceHandle")
+    }
+    for address in [f.get_display_drm, f.initialize, f.terminate, f.error_str, f.query_vendor_string, f.max_num_profiles,
+        f.max_num_entrypoints, f.query_config_profiles, f.query_config_entrypoints, f.create_config, f.destroy_config,
+        f.create_context, f.destroy_context, f.create_surfaces, f.destroy_surfaces, f.create_buffer, f.destroy_buffer,
+        f.begin_picture, f.render_picture, f.end_picture, f.sync_surface, f.export_surface_handle] {
+        if address == 0 { return .Err("libva lacks a function H.264 decoding needs") }
+    }
+    .Ok(f)
+}
+
+/// What libva says about a failed call.
+@derive(Eq)
+pub struct VaError { pub message: str }
+
+impl std.Show for VaError {
+    fn show(e: VaError, mut s: str) { s.push(e.message) }
+}
+
+/// An initialized `VADisplay` to call. `Display` owns it.
+@derive(Copy)
+pub struct Va { pub f: Functions, pub handle: u64 }
+
+pub linear struct Display { pub va: Va, priv fd: i32 }
+
+/// `.None` when the node at `path` cannot be opened or has no working driver.
+pub fn Display.open(f: Functions, path: str) -> Option<Display> needs { Raw, platform_linux.sys.C } {
+    let s = platform_linux.sys.Scratch.new()
+    defer s.release()
+    let fd = platform_linux.sys.C.open(s.put_str(path), platform_linux.sys.O_RDWR | platform_linux.sys.O_CLOEXEC, 0)
+    if fd < 0 { return .None }
+    let handle = Raw.get_display(f.get_display_drm, fd)
+    let major: i32 = 0
+    let minor: i32 = 0
+    if handle == 0 || Raw.initialize(f.initialize, handle, mut major, mut minor) != 0 {
+        let _ = platform_linux.sys.C.close(fd)
+        return .None
+    }
+    .Some(Display { va: Va { f, handle }, fd })
+}
+
+/// `vaTerminate` must run before the node is closed.
+pub fn Display.release(move d: Display) needs { Raw, platform_linux.sys.C } {
+    let Display { va, fd } = move d
+    let _ = Raw.on_display(va.f.terminate, va.handle)
+    let _ = platform_linux.sys.C.close(fd)
+}
+
+pub fn Va.check(v: Va, status: i32) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    if status != 0 { fail VaError { message: platform_linux.sys.c_string(Raw.error_text(v.f.error_str, status)) } }
+}
+
+pub fn Va.vendor(v: Va) -> Option<str> needs { Raw, platform_linux.sys.C } {
+    let text = Raw.vendor(v.f.query_vendor_string, v.handle)
+    if text == 0 { .None } else { .Some(platform_linux.sys.c_string(text)) }
+}
+
+pub fn Va.profiles(v: Va) -> Vec<i32> needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let count = std.num.max(Raw.on_display(v.f.max_num_profiles, v.handle), 0)
+    let list: Vec<i32> = Vec.filled<i32>(count.to_u64(), 0)
+    v.check(Raw.profiles(v.f.query_config_profiles, v.handle, mut list.view_of_mut(), mut count))?
+    list.truncate(std.num.max(count, 0).to_u64())
+    list
+}
+
+pub fn Va.entrypoints(v: Va, profile: i32) -> Vec<i32> needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let count = std.num.max(Raw.on_display(v.f.max_num_entrypoints, v.handle), 0)
+    let list: Vec<i32> = Vec.filled<i32>(count.to_u64(), 0)
+    v.check(Raw.entrypoints(v.f.query_config_entrypoints, v.handle, profile, mut list.view_of_mut(), mut count))?
+    list.truncate(std.num.max(count, 0).to_u64())
+    list
+}
+
+/// A config that decodes `profile` to 8-bit 4:2:0.
+pub fn Va.create_config(v: Va, profile: i32) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let attribute = ConfigAttrib { type_: CONFIG_ATTRIB_RT_FORMAT, value: RT_FORMAT_YUV420 }
+    let id: u32 = 0
+    v.check(Raw.create_config(v.f.create_config, v.handle, profile, ENTRYPOINT_VLD, attribute, 1, mut id))?
+    id
+}
+
+pub fn Va.destroy_config(v: Va, id: u32) needs { Raw } { let _ = Raw.on_id(v.f.destroy_config, v.handle, id) }
+
+pub fn Va.create_context(v: Va, config: u32, width: u32, height: u32) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let id: u32 = 0
+    v.check(Raw.create_context(v.f.create_context, v.handle, config, width.to_i32(), height.to_i32(), PROGRESSIVE, 0, 0, mut id))?
+    id
+}
+
+pub fn Va.destroy_context(v: Va, id: u32) needs { Raw } { let _ = Raw.on_id(v.f.destroy_context, v.handle, id) }
+
+/// One NV12 surface to decode into and export.
+pub fn Va.create_surface(v: Va, width: u32, height: u32) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let attributes = [
+        SurfaceAttrib { type_: SURFACE_ATTRIB_USAGE_HINT, value: USAGE_HINT_DECODER_AND_EXPORT },
+        SurfaceAttrib { type_: SURFACE_ATTRIB_PIXEL_FORMAT, value: FOURCC_NV12.to_u64() },
+    ]
+    let id: u32 = 0
+    v.check(Raw.create_surfaces(v.f.create_surfaces, v.handle, RT_FORMAT_YUV420, width, height, mut id, 1, attributes, 2))?
+    id
+}
+
+pub fn Va.destroy_surface(v: Va, id: u32) needs { Raw } { let _ = Raw.destroy_surfaces(v.f.destroy_surfaces, v.handle, [id], 1) }
+
+pub fn Va.picture_buffer(v: Va, context: u32, data: PictureParameterBufferH264) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let id: u32 = 0
+    let size = std.mem.size_of<PictureParameterBufferH264>().to_u32()
+    v.check(Raw.create_picture_buffer(v.f.create_buffer, v.handle, context, PICTURE_PARAMETER_BUFFER, size, 1, data, mut id))?
+    id
+}
+
+pub fn Va.matrix_buffer(v: Va, context: u32, data: IqMatrixBufferH264) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let id: u32 = 0
+    let size = std.mem.size_of<IqMatrixBufferH264>().to_u32()
+    v.check(Raw.create_matrix_buffer(v.f.create_buffer, v.handle, context, IQ_MATRIX_BUFFER, size, 1, data, mut id))?
+    id
+}
+
+pub fn Va.slice_buffer(v: Va, context: u32, data: SliceParameterBufferH264) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let id: u32 = 0
+    let size = std.mem.size_of<SliceParameterBufferH264>().to_u32()
+    v.check(Raw.create_slice_buffer(v.f.create_buffer, v.handle, context, SLICE_PARAMETER_BUFFER, size, 1, data, mut id))?
+    id
+}
+
+pub fn Va.data_buffer(v: Va, context: u32, data: [u8]) -> u32 needs { Raw, platform_linux.sys.C } fails { VaError } {
+    let id: u32 = 0
+    v.check(Raw.create_data_buffer(v.f.create_buffer, v.handle, context, SLICE_DATA_BUFFER, data.len().to_u32(), 1, data, mut id))?
+    id
+}
+
+pub fn Va.destroy_buffer(v: Va, id: u32) needs { Raw } { let _ = Raw.on_id(v.f.destroy_buffer, v.handle, id) }
+
+/// Starts decoding into `surface` with everything in `buffers`.
+pub fn Va.submit(v: Va, context: u32, surface: u32, buffers: [u32]) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    v.check(Raw.begin_picture(v.f.begin_picture, v.handle, context, surface))?
+    v.check(Raw.render_picture(v.f.render_picture, v.handle, context, buffers, buffers.len().to_i32()))?
+    v.check(Raw.on_id(v.f.end_picture, v.handle, context))?
+}
+
+/// Waits until nothing writes `surface` any more.
+pub fn Va.sync(v: Va, surface: u32) needs { Raw, platform_linux.sys.C } fails { VaError } {
+    v.check(Raw.on_id(v.f.sync_surface, v.handle, surface))?
+}
+
+/// The surface as DMA-BUFs whose descriptors the caller must close, or the failed call's status.
+pub fn Va.export(v: Va, surface: u32) -> Result<PrimeDescriptor, i32> needs { Raw } {
+    let out = PrimeDescriptor {}
+    let status = Raw.export_surface(v.f.export_surface_handle, v.handle, surface, MEM_TYPE_DRM_PRIME_2, EXPORT_READ_ONLY_COMPOSED_LAYERS, mut out)
+    if status == 0 { .Ok(out) } else { .Err(status) }
+}

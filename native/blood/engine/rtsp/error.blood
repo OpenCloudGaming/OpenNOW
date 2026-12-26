@@ -1,0 +1,32 @@
+/// Shared types of the NVST RTSPS negotiation, the port of `nvst_rtsp.rs`.
+namespace engine.rtsp
+
+/// A stable machine code and a message people can read.
+@derive(Eq, Show)
+pub struct NvstRtspError {
+    pub code: str
+    pub message: str
+}
+
+pub fn NvstRtspError.new(code: str, message: str) -> NvstRtspError {
+    NvstRtspError { code: code.clone(), message: message.clone() }
+}
+
+/// One line for the native streamer log.
+@derive(Eq, Show)
+pub struct Note {
+    pub level: str
+    pub area: str
+    pub message: str
+}
+
+/// Log lines a negotiation step produced. The steps stay pure; the session writes these.
+pub struct Notes {
+    pub lines: Vec<Note>
+}
+
+pub fn Notes.new() -> Notes { Notes { lines: [] } }
+
+pub fn Notes.add(mut n: Notes, level: str, area: str, message: str) {
+    n.lines.push(Note { level: level.clone(), area: area.clone(), message: message.clone() })
+}

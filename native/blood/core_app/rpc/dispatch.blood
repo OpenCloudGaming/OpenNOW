@@ -1,0 +1,388 @@
+/// Which code answers which method.
+namespace core_app.rpc
+
+pub const PROTOCOL_VERSION: i64 = 6
+
+const CAPABILITIES: [str; 35] = [
+    "settings"
+    "gfn.deviceAuth"
+    "gfn.providers"
+    "gfn.publicCatalog"
+    "catalog.storePages.v1"
+    "catalog.libraryPages.v1"
+    "catalog.metadata.v1"
+    "account.syncObservation.v1"
+    "account.mutations.scoped.v1"
+    "account.pushInvalidation.v1"
+    "catalog.languages.v1"
+    "queue.servers.v1"
+    "auth.accountPicker.v1"
+    "catalog.storeLocal.v2"
+    "session.adReportIdentity.v1"
+    "gfn.accountLibrary"
+    "gfn.regions"
+    "gfn.subscription"
+    "gfn.cloudmatch"
+    "sessionProxy"
+    "session.terminalCleanup.v1"
+    "session.allocationSettlement.v1"
+    "catalogArtworkCache.v1"
+    "nativeStreamer.v7"
+    "nativeStreamer.ownedNvstNegotiation"
+    "nativeStreamer.dynamicSurface"
+    "nativeStreamer.acceptanceEvidence"
+    "liveAcceptance.v1"
+    "osCredentialStore"
+    "electronAccountMigration"
+    "redactedDiagnostics"
+    "mediaLibrary"
+    "githubUpdateDiscovery"
+    "discordRpc"
+    "social.capabilitySurface"
+]
+
+/// One request, and what it needs to send events and to start work that outlives it.
+pub struct Request {
+    pub core: Shared<Core>
+    pub id: str
+    pub method: str
+    pub params: core_app.json.Value
+    pub output: Output
+}
+
+/// Whether the method starts or moves a session, which an update must not interrupt.
+priv fn is_session_transition(method: str) -> bool {
+    match method {
+        "session.create" | "session.claim" | "session.poll" | "streamer.start" | "streamer.prepare" => true
+        _ => false
+    }
+}
+
+pub fn Core.dispatch(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    if !is_session_transition(request.method) && request.method != "updater.install" { return c.answer(request)? }
+    match move c.session_update_gate.try_with({ mut _held => try c.answer_transition(request) }) {
+        .Some(result) => match move result { .Ok(answer) => answer, .Err(e) => fail e }
+        .None => fail refusal("session_update_busy", "A session transition or update preparation is in progress")
+    }
+}
+
+priv fn Core.answer_transition(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    if is_session_transition(request.method) && c.updater.installation_pending() {
+        fail refusal("update_pending", "An update is waiting for OpenNOW to exit")
+    }
+    c.answer(request)?
+}
+
+priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let method = request.method
+    let params = request.params
+    if method == "core.hello" { return Answer.of(hello(params)?) }
+    if method == "app.status" {
+        return Answer.of(core_app.json.Object.new()
+            .with("status", core_app.json.string("ready"))
+            .with("version", core_app.json.string(core_app.version.APPLICATION_VERSION))
+            .into_value())
+    }
+    if method == "social.capabilities.get" { return Answer.of(social_capabilities()) }
+    if method == "settings.set" && params.index("key").is_str("region") { return c.set_region(request)? }
+    if is_settings_method(method) {
+        return settings_request(c.settings, method, params, { answer => publish_unless_cancelled(request, answer) })?
+    }
+    if method == "settings.choices.get" { return Answer.of(c.setting_choices(params)) }
+    if method.starts_with("auth.") { return answer_auth(c.gfn.accounts, method, params)? }
+    if method.starts_with("session.") { return c.answer_session(method, params)? }
+    if method.starts_with("streamer.") { return c.answer_streamer(method, params)? }
+    if method.starts_with("account.connections.") { return Answer.of(c.answer_connections(method, params)?) }
+    if method.starts_with("catalog.") { return Answer.of(c.answer_catalog(method, params)?) }
+    if method.starts_with("diagnostics.") { return c.answer_diagnostics(method, params)? }
+    if method.starts_with("media.") { return c.answer_media(method, params)? }
+    if method.starts_with("updater.") { return c.answer_updater(request)? }
+    match method {
+        "artwork.resolve" => Answer.of(c.artwork.resolve(params, c.settings_now()) catch {
+            core_app.Failure { message } => fail refusal("invalid_params", message)
+        })
+        "acceptance.export" => Answer.of(c.export_acceptance(params)?)
+        "queue.status.get" => Answer.of(c.community.queue() catch { core_app.Failure { message } => fail refusal("queue_fetch_failed", message) })
+        "queue.serverMapping.get" => Answer.of(c.community.server_mapping() catch {
+            core_app.Failure { message } => fail refusal("server_mapping_fetch_failed", message)
+        })
+        "thanks.data.get" => Answer.of(c.thanks.data())
+        "communityProxy.provision" => Answer.of(c.community.provision_proxy(c.gfn.accounts.device_id()) catch {
+            core_app.Failure { message } => fail refusal("community_proxy_failed", message)
+        })
+        "discord.activity.sync" => Answer.of(c.discord.sync(params) catch { core_app.Failure { message } => fail refusal("discord_rpc_failed", message) })
+        "discord.activity.clear" => Answer.of(c.discord.clear() catch { core_app.Failure { message } => fail refusal("discord_rpc_failed", message) })
+        "network.regions.list" => Answer.of(c.gfn.regions(c.settings_now())?)
+        "network.regions.ping" => Answer.of(core_app.network.ping_regions(params, c.settings_now()) catch {
+            core_app.Failure { message } => fail refusal("region_ping_failed", message)
+        })
+        "queue.servers.list" => Answer.of(core_gfn.queue_servers.list()?)
+        "account.subscription.get" => Answer.of(c.gfn.subscription(c.settings_now())?)
+        "account.storage.locations" => Answer.of(c.gfn.persistent_storage_locations(params)?)
+        "account.storage.reset" => Answer.of(c.gfn.reset_persistent_storage(params)?)
+        "cache.delete" => Answer { value: c.gfn.clear_cache(), event: .Some(Event { name: "cache.changed", payload: core_app.json.empty_object() }) }
+        _ => fail unknown(method)
+    }
+}
+
+priv fn unknown(method: str) -> core_gfn.gfn.ServiceError { refusal("method_not_found", "Unknown core method: $method") }
+
+priv fn publish_unless_cancelled(request: Request, answer: Answer) needs { core_app.requests.Current } {
+    if !core_app.requests.Current.cancelled() { request.output.publish(request.id, .Ok(answer.clone())) }
+}
+
+priv fn hello(params: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    if !(params.index("protocolVersion").as_i64() == .Some(PROTOCOL_VERSION)) {
+        fail refusal("incompatible_protocol", "Shell and core protocol versions differ")
+    }
+    let capabilities: Vec<core_app.json.Value> = []
+    for name in CAPABILITIES { capabilities.push(core_app.json.string(name)) }
+    core_app.json.Object.new()
+        .with("protocolVersion", core_app.json.i64(PROTOCOL_VERSION))
+        .with("coreVersion", core_app.json.string(core_app.version.APPLICATION_VERSION))
+        .with("capabilities", core_app.json.array(move capabilities))
+        .into_value()
+}
+
+priv fn social_capabilities() -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("friendsAvailable", core_app.json.bool(false))
+        .with("presenceAvailable", core_app.json.bool(false))
+        .with("invitesAvailable", core_app.json.bool(false))
+        .with("localControllerJoin", core_app.json.bool(true))
+        .with("reason", core_app.json.string("NVIDIA does not expose the GeForce NOW friends, presence, or invitation service to third-party clients. OpenNOW will not display invented contacts or claim invitations were sent."))
+        .into_value()
+}
+
+priv fn Core.setting_choices(c: Core, params: core_app.json.Value) -> core_app.json.Value {
+    let settings = c.settings_now()
+    let runtime = params.index("runtimeCapabilities").to_value()
+    core_app.json.Object.new()
+        .with("colorQualities", core_gfn.streamer.StreamerService.color_quality_choices(settings, runtime))
+        .with("codecs", core_gfn.streamer.StreamerService.codec_choices(settings, runtime))
+        .with("frameRates", core_gfn.frame_rate.frame_rate_choices(settings, runtime))
+        .into_value()
+}
+
+/// Saves the region chosen for one provider, but only while that provider is still signed in.
+priv fn Core.set_region(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let .Some(value) = request.params.get("value") else { fail refusal("invalid_params", "settings.set requires a value") }
+    let provider: str = request.params.index("providerIdpId").str_or("")
+    let event = c.gfn.accounts.with_region_provider(provider, { =>
+        c.settings.with { mut store =>
+            match move (try store.set_provider_region(provider, value.to_owned())) {
+                .Ok(applied) => {
+                    let changes = core_app.json.Object.new()
+                        .with("regionProviderIdpId", core_app.json.string(provider))
+                        .with("providerRegions", store.index("providerRegions").to_value())
+                    let event = changed("region", move applied)
+                    event.set("changes", changes.into_value())
+                    publish_unless_cancelled(request, Answer.announced(event.clone(), "settings.changed"))
+                    .Ok(move event)
+                }
+                .Err(e) => .Err(refusal("invalid_setting", e.message))
+            }
+        }
+    })?
+    Answer.announced(move event, "settings.changed")
+}
+
+priv fn answer_auth(accounts: core_gfn.gfn.Accounts, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let changed = "auth.session.changed"
+    match method {
+        "auth.providers.list" => Answer.of(accounts.providers()?)
+        "auth.device.start" => Answer.of(accounts.start_device_login(params)?)
+        "auth.device.poll" => Answer.of(accounts.poll_device_login(params)?)
+        "auth.device.complete" => Answer.announced(accounts.complete_device_login(params)?, changed)
+        "auth.device.cancel" => Answer.of(accounts.cancel_device_login(params)?)
+        "auth.session.get" => Answer.of(accounts.session()?)
+        "auth.logout" => Answer.announced(accounts.logout()?, changed)
+        "auth.accounts.logoutAll" => Answer.announced(accounts.logout_all()?, changed)
+        "auth.accounts.list" => Answer.of(accounts.saved_accounts()?)
+        "auth.accounts.switch" => Answer.announced(accounts.switch_account(params)?, changed)
+        "auth.accounts.remove" => Answer.announced(accounts.remove_account(params)?, changed)
+        "auth.pin.status" => Answer.of(accounts.pin_status(params)?)
+        "auth.pin.set" => Answer.of(accounts.set_pin(params)?)
+        "auth.pin.clear" => Answer.of(accounts.clear_pin(params)?)
+        "auth.pin.verify" => Answer.of(accounts.verify_pin(params)?)
+        _ => fail unknown(method)
+    }
+}
+
+priv fn Core.answer_catalog(c: Core, method: str, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let settings = c.settings_now()
+    match method {
+        "catalog.public.list" => c.gfn.public_catalog(params, settings)?
+        "catalog.library.list" => c.gfn.library_catalog(params, settings)?
+        "catalog.game.get" => c.gfn.catalog_game(params, settings)?
+        "catalog.launch.inspect" => c.gfn.catalog_launch_inspect(params, settings)?
+        "catalog.launch.store.inspect" => c.gfn.store_launch_inspect(params, .None, settings)?
+        "catalog.favorites.list" => c.gfn.catalog_favorites(settings)?
+        "catalog.favorites.add" | "catalog.favorites.remove" | "catalog.ownership.add" | "catalog.ownership.remove" | "catalog.ownership.select" =>
+            c.gfn.catalog_mutate(method, params, settings)?
+        "catalog.definitions.get" => c.gfn.catalog_definitions(params, settings)?
+        "catalog.languages.get" => c.gfn.catalog_languages(params, settings)?
+        "catalog.store.local" => c.gfn.store_local_catalog(params, settings)?
+        "catalog.store.list" => c.gfn.store_catalog(params, settings)?
+        "catalog.store.presentation" => c.gfn.store_presentation(params, settings)?
+        _ => fail unknown(method)
+    }
+}
+
+/// Asks for a cloud session with the stream profile this device can play.
+priv fn Core.create_session(c: Core, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let account = c.gfn.accounts.authenticated(.ServiceId, false)?
+    let settings = core_gfn.cloudmatch.allocation_settings(c.settings_now(), account.session)
+    let runtime = params.index("runtimeCapabilities").to_value()
+    c.gfn.create_session(params, settings, { wanted =>
+        if runtime.is_null() {
+            match try core_gfn.streamer.StreamerService.validate_codec(wanted) { .Ok(_) => .Ok(wanted.clone()), .Err(e) => .Err(streamer_refusal(e)) }
+        } else {
+            match move (try core_gfn.streamer.StreamerService.resolve_embedded_session(wanted, runtime)) {
+                .Ok(found) => {
+                    let (resolved, fallbacks) = move found
+                    for fallback in fallbacks { c.diagnostics.record("streamer", "stream_profile_fallback", fallback) }
+                    .Ok(move resolved)
+                }
+                .Err(e) => .Err(streamer_refusal(e))
+            }
+        }
+    })?
+}
+
+priv fn Core.answer_connections(c: Core, method: str, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let settings = c.settings_now()
+    match method {
+        "account.connections.list" => c.gfn.account_connections(settings)?
+        "account.connections.sync" => c.gfn.sync_account_connection(params, settings)?
+        "account.connections.unlink" => c.gfn.unlink_account_connection(params, settings)?
+        "account.connections.link.start" => c.gfn.start_account_link(params, settings)?
+        "account.connections.link.poll" => c.gfn.poll_account_link(params, settings)?
+        "account.connections.sync.status" => c.gfn.account_sync_status(params, settings)?
+        "account.connections.sync.cancel" => {
+            let stop = core_app.json.Object.new().with("operationId", params.index("operationId").to_value()).with("cancelObservation", core_app.json.bool(true))
+            c.gfn.account_sync_status(stop.into_value(), settings)?
+        }
+        _ => fail unknown(method)
+    }
+}
+
+priv fn Core.answer_session(c: Core, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let changed = "session.changed"
+    match method {
+        "session.create" => Answer.announced(c.create_session(params)?, changed)
+        "session.poll" => {
+            let value = c.gfn.poll_session(params)?
+            if params.index("recoveryMode").is_true() { Answer.of(move value) } else { Answer.announced(move value, changed) }
+        }
+        "session.stop" => Answer.announced(c.gfn.stop_session(params, c.settings_now())?, changed)
+        "session.ended" => Answer.of(c.gfn.acknowledge_session_end(params)?)
+        "session.active.get" => Answer.of(c.gfn.reconcile_active_session(params, c.settings_now())?)
+        "session.remote.list" => Answer.of(c.gfn.remote_sessions(params, c.settings_now())?)
+        "session.claim" => Answer.announced(c.gfn.claim_session(params, c.settings_now())?, changed)
+        "session.ad.report" => Answer.announced(c.gfn.report_session_ad(params)?, changed)
+        _ => fail unknown(method)
+    }
+}
+
+priv fn streamer_refusal(e: core_gfn.streamer.StreamerError) -> core_gfn.gfn.ServiceError { refusal(e.code, e.message) }
+
+priv fn Core.answer_streamer(c: Core, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    if method == "streamer.prepare" { return Answer.of(c.prepare_stream(params)?) }
+    c.answer_streamer_child(method, params) catch {
+        core_gfn.streamer.StreamerError { code, message } => fail refusal(code, message)
+        _ => ?
+    }
+}
+
+priv fn Core.answer_streamer_child(c: Core, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError, core_gfn.streamer.StreamerError } {
+    match method {
+        "streamer.detect" => Answer.of(core_gfn.streamer.StreamerService.detect(c.settings_now())?)
+        "streamer.start" => Answer.announced(c.streamer.start(params, c.settings_now())?, "streamer.changed")
+        "streamer.status.get" => Answer.of(c.streamer.status())
+        "streamer.stop" => Answer.announced(c.streamer.stop(params.index("reason").str_or("session stopped")), "streamer.changed")
+        "streamer.input.pause" => Answer.of(c.streamer.set_input_paused(params.index("paused").as_bool() ?? true)?)
+        "streamer.control" => Answer.of(c.streamer.control(params.index("action").str_or(""))?)
+        "streamer.recording.start" => {
+            let target = c.media.validate_recording_target(params) catch {
+                core_app.Failure { message } => fail refusal("media_recording_target_invalid", message)
+            }
+            Answer.of(c.streamer.recording(target, true)?)
+        }
+        "streamer.recording.stop" => Answer.announced(c.streamer.recording(params, false)?, "media.changed")
+        "streamer.surface.update" => Answer.of(c.streamer.update_surface(params)?)
+        _ => fail unknown(method)
+    }
+}
+
+priv fn Core.prepare_stream(c: Core, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let settings = c.settings_now()
+    let session = params.index("session").to_value()
+    if session.index("transportMode").is_str("webrtc") {
+        c.diagnostics.record("streamer", "prepare_endpoints", core_services.diagnostics.stream_endpoint_evidence(session).to_text())
+    }
+    let prepared = try c.gfn.prepare_owned_stream(params, { owned =>
+        match move (try core_gfn.streamer.StreamerService.prepare_embedded(owned, settings)) { .Ok(context) => .Ok(move context), .Err(e) => .Err(streamer_refusal(e)) }
+    })
+    match move prepared {
+        .Ok(value) => {
+            let profile = core_services.diagnostics.stream_profile_evidence(value.index("context").index("session").to_value())
+            c.diagnostics.record("streamer", "prepare_profile", profile.to_text())
+            value
+        }
+        .Err(e) => {
+            c.diagnostics.record("streamer", "prepare_profile", core_services.diagnostics.stream_profile_evidence(session).to_text())
+            c.diagnostics.record("streamer", "prepare_rejected", core_services.diagnostics.runtime_failure_reason(e.message))
+            fail e
+        }
+    }
+}
+
+priv fn Core.answer_media(c: Core, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    match method {
+        "media.root.get" => Answer.of(c.media.root() catch { core_app.Failure { message } => fail refusal("media_unavailable", message) })
+        "media.recording.target" => Answer.of(c.media.recording_target(params) catch {
+            core_app.Failure { message } => fail refusal("media_recording_target_failed", message)
+        })
+        "media.list" => Answer.of(c.media.list(params) catch { core_app.Failure { message } => fail refusal("media_list_failed", message) })
+        "media.delete" => Answer.announced(c.media.delete(params) catch {
+            core_app.Failure { message } => fail refusal("media_delete_failed", message)
+        }, "media.changed")
+        _ => fail unknown(method)
+    }
+}
+
+/// Saves what a live run on real hardware proved, for a person to file as evidence.
+priv fn Core.export_acceptance(c: Core, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let window_system = acceptance_window_system(params)?
+    let streamer = c.streamer.acceptance_snapshot()
+    let started_at_ms: Option<u64> = try std.num.parse_u64(streamer.index("sessionStartedAtMs").str_or(""))
+    let media = c.media.acceptance_evidence(started_at_ms) catch { core_app.Failure { message } => fail refusal("acceptance_media_failed", message) }
+    let shell = acceptance_shell_evidence(params)?
+    let manifest = acceptance_manifest(window_system, move streamer, move shell, move media, core_services.now_ms())
+    c.diagnostics.export_acceptance(manifest) catch {
+        core_app.Failure { message } => fail refusal("acceptance_export_failed", message)
+        e => fail refusal("acceptance_export_failed", core_app.io_text(e))
+    }
+}
+
+priv fn Core.answer_diagnostics(c: Core, method: str, params: core_app.json.Value) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    match method {
+        "diagnostics.snapshot" => Answer.of(c.diagnostics.snapshot())
+        "diagnostics.export" => {
+            let runtime = core_app.json.Object.new()
+                .with("schemaVersion", core_app.json.u64(1))
+                .with("kind", core_app.json.string("opennow.acceptance"))
+                .with("generatedAtMs", core_app.json.string("${core_services.now_ms()}"))
+                .with("applicationVersion", core_app.json.string(core_app.version.APPLICATION_VERSION))
+                .with("os", core_app.json.string(core_app.version.os_name()))
+                .with("cpuArchitecture", core_app.json.string(core_app.version.arch_name()))
+                .with("streamer", c.streamer.acceptance_snapshot())
+                .with("nativeRuntime", core_services.diagnostics.native_runtime_evidence(params.index("runtimeCapabilities").to_value()))
+                .with("shell", core_services.diagnostics.embedded_drop_evidence(params))
+                .into_value()
+            Answer.of(c.diagnostics.export_with_runtime(.Some(runtime)) catch { e => fail refusal("diagnostics_export_failed", core_app.io_text(e)) })
+        }
+        _ => fail unknown(method)
+    }
+}

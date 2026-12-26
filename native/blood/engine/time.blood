@@ -1,0 +1,42 @@
+/// `std::time::Instant` arithmetic on `std.time.Instant`.
+namespace engine.time
+
+pub fn now() -> std.time.Instant needs { std.sys.Clock } { std.time.Instant { ns: std.sys.Clock.now() } }
+
+/// `at + d`; a negative `d` goes back, stopping at the clock's origin.
+pub fn after(at: std.time.Instant, d: std.time.Duration) -> std.time.Instant {
+    if d.ns >= 0 { return std.time.Instant { ns: at.ns.saturating_add(d.ns.to_u64()) } }
+    std.time.Instant { ns: at.ns.saturating_sub(d.ns.unsigned_abs()) }
+}
+
+/// `later.saturating_duration_since(earlier)`.
+pub fn since(earlier: std.time.Instant, later: std.time.Instant) -> std.time.Duration {
+    std.time.nanos(later.ns.saturating_sub(earlier.ns))
+}
+
+/// `later.checked_duration_since(earlier)`.
+pub fn checked_since(earlier: std.time.Instant, later: std.time.Instant) -> Option<std.time.Duration> {
+    if later.ns < earlier.ns { .None } else { .Some(since(earlier, later)) }
+}
+
+/// `format!("{d:?}")`: the largest unit that fits, with only the decimals it needs.
+pub fn debug(ns: u64) -> str {
+    let (unit, name): (u64, str) =
+        if ns >= 1_000_000_000 { (1_000_000_000u64, "s") } else if ns >= 1_000_000 { (1_000_000u64, "ms") } else if ns >= 1_000 { (1_000u64, "µs") } else { (1u64, "ns") }
+    let out = "${ns / unit}"
+    let rest = ns % unit
+    if rest != 0 {
+        out.push(".")
+        let digit = unit / 10
+        while rest != 0 {
+            out.push("${rest / digit}")
+            rest %= digit
+            digit /= 10
+        }
+    }
+    out.push(name)
+    out
+}
+
+/// `d.as_secs_f64()`.
+pub fn seconds_of(d: std.time.Duration) -> f64 { d.ns.to_f64() / 1000000000.0 }

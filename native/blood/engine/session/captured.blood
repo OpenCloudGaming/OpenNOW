@@ -1,0 +1,120 @@
+/// From the captured input queue to the transport, in order.
+namespace engine.session
+
+const INPUTS_PER_TURN: u64 = 32
+
+/// The input the transport could not take yet, which goes out before any newer one.
+linear struct InputPump {
+    waiting: Option<platform.CapturedInputSample> = .None
+    text: Option<protocol.text_input.UnicodeText> = .None
+    sent_settings: Option<platform.MouseSettings> = .None
+    tuning: InputTuning
+}
+
+fn InputPump.release(move p: InputPump) {
+    let InputPump { text, .. } = move p
+    release_text(move text)
+}
+
+priv fn release_text(move text: Option<protocol.text_input.UnicodeText>) {
+    match move text { .Some(paste) => protocol.text_input.UnicodeText.release(move paste), .None => () }
+}
+
+/// Sends what the player did since the last turn. `true` means the session had to end.
+fn InputPump.turn(mut p: InputPump, mut st: FeedbackState, s: SessionScope, queue: platform.CapturedInputQueue) -> bool needs { SessionLink, std.sys.Clock, protocol.log.LogSink } {
+    if !st.input_available {
+        if p.waiting.is_none() { queue.clear() }
+        return false
+    }
+    if queue.take_overflowed() {
+        s.terminate("native-input-capture-overflow", "Native input capture queue overflowed; stopping to prevent stuck input")
+        return true
+    }
+    if queue.mouse_settings() is .Some(settings) && p.sent_settings != .Some(settings) {
+        let at = micros(engine.time.since(st.input_origin, engine.time.now()))
+        match try SessionLink.send_input(mouse_settings_packet(settings, at)) {
+            .Ok(_) => p.sent_settings = .Some(settings)
+            .Err(.NotReady) => {}
+            .Err(.Failed { message }) => return capture_failed(s, message)
+        }
+    }
+    // Each report goes out on its own: merging them would turn a fast mouse into uneven bursts.
+    for _ in 0..INPUTS_PER_TURN {
+        let next = std.mem.replace(mut p.waiting, .None)
+        if next.is_none() { next = queue.take_sample() }
+        let .Some(sample) = next else { break }
+        if s.shell_input(sample.input) { continue }
+        match try p.send(mut st, queue, sample) {
+            .Ok(_) => {}
+            .Err(.NotReady) => {
+                p.waiting = .Some(sample)
+                break
+            }
+            .Err(.Failed { message }) => return capture_failed(s, message)
+        }
+    }
+    false
+}
+
+priv fn capture_failed(s: SessionScope, message: str) -> bool needs { SessionLink, protocol.log.LogSink } {
+    s.terminate("native-input-capture-failed", "Native window input capture failed: $message")
+    true
+}
+
+/// Whether the shell, not the server, was meant to have this input.
+priv fn SessionScope.shell_input(s: SessionScope, input: platform.CapturedInput) -> bool needs { SessionLink } {
+    match input {
+        .Guide => s.request("overlay-request", "gamepad")
+        .Screenshot => s.request("screenshot-request", "keyboard")
+        .RecordingToggle => s.request("recording-toggle-request", "keyboard")
+        .Shortcut(action) => s.shortcut(action)
+        _ => return false
+    }
+    true
+}
+
+priv fn SessionScope.request(s: SessionScope, kind: str, source: str) {
+    let out = engine.json.Object.new()
+    out.set_str("source", source)
+    let _ = s.send(kind, move out)
+}
+
+fn SessionScope.shortcut(s: SessionScope, action: platform.StreamShortcutAction) needs { SessionLink } {
+    if action == .TogglePointerLock {
+        match SessionLink.toggle_pointer_lock() {
+            .Shell => {}
+            .Toggled => return
+            .Failed { message } => {
+                s.log("warn", "Shortcut ${action.protocol_name()} failed: $message")
+                return
+            }
+        }
+    }
+    let _ = s.output.send(shortcut_event(action))
+}
+
+fn shortcut_event(action: platform.StreamShortcutAction) -> std.json.Value {
+    let out = engine.json.Object.new()
+    out.set_str("action", action.protocol_name())
+    out.set_str("source", "keyboard")
+    protocol.event("shortcut-action", out.finish())
+}
+
+/// Sends one input under the time the OS captured it, so that a late queue does not make old input
+/// look new. Text the player has since cancelled is dropped.
+fn InputPump.send(mut p: InputPump, mut st: FeedbackState, queue: platform.CapturedInputQueue, sample: platform.CapturedInputSample) needs { SessionLink, std.sys.Clock } fails { InputRefused } {
+    let at = micros(engine.time.since(st.input_origin, sample.captured_at))
+    if sample.input is .Text { paste } {
+        if p.text.is_none() { release_text(std.mem.replace(mut p.text, queue.take_text(paste))) }
+        let .Some(text) = p.text else { return }
+        let sent = try SessionLink.send_text(text, at)
+        if sent is .Err(.NotReady) { fail .NotReady }
+        release_text(std.mem.replace(mut p.text, .None))
+        return sent?
+    }
+    SessionLink.send_input(captured_input_packet(sample.input, at, p.tuning))?
+    let mode: Option<engine.MouseMode> = match sample.input { .MouseMove { .. } => .Some(.Relative), .MouseAbsolute { .. } => .Some(.Absolute), _ => .None }
+    if mode is .Some(m) { st.mouse_timings.record(m, sample.captured_at, engine.time.now()) }
+}
+
+priv fn micros(d: std.time.Duration) -> u64 { d.ns.to_u64() / 1000 }

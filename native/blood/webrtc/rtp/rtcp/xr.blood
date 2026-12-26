@@ -1,0 +1,78 @@
+/// RTCP extended reports (RFC 3611): the two blocks that let a receiver measure its round trip.
+namespace webrtc.rtp
+
+@derive(Eq)
+pub struct ExtendedReport { pub ssrc: Ssrc, pub blocks: Vec<ReportBlock> = [] }
+
+@derive(Eq)
+pub enum ReportBlock { Rrtr(Rrtr), Dlrr(Dlrr) }
+
+/// When the receiver sent this, in Unix nanoseconds.
+@derive(Copy, Eq)
+pub struct Rrtr { pub ntp_time: u64 }
+
+/// The sender's answers to [[Rrtr]] blocks.
+@derive(Eq)
+pub struct Dlrr { pub items: Vec<DlrrItem> = [] }
+
+@derive(Copy, Eq)
+pub struct DlrrItem { pub ssrc: Ssrc, pub last_rr_time: u32, pub last_rr_delay: u32 }
+
+pub fn ReportBlock.byte_len(b: ReportBlock) -> u64 {
+    match b { .Rrtr(_) => 12, .Dlrr(d) => 4 + d.items.len() * 12 }
+}
+
+pub fn ReportBlock.parse(b: [u8]) -> Option<ReportBlock> {
+    if b.is_empty() { return .None }
+    match b[0] {
+        4 => {
+            if b.len() < 12 { return .None }
+            .Some(.Rrtr(Rrtr { ntp_time: webrtc.ntp_64_to_unix(std.bytes.load_u64_be(b, 4)) }))
+        }
+        5 => {
+            if b.len() < 4 { return .None }
+            let items: Vec<DlrrItem> = []
+            for i in 0..std.num.min(get_u16(b, 2).to_u64() / 3, (b.len() - 4) / 12) {
+                let p = 4 + i * 12
+                items.push(DlrrItem { ssrc: get_ssrc(b, p), last_rr_time: get_u32(b, p + 4), last_rr_delay: get_u32(b, p + 8) })
+            }
+            .Some(.Dlrr(Dlrr { items }))
+        }
+        _ => .None,
+    }
+}
+
+pub fn ExtendedReport.parse(b: [u8]) -> Option<ExtendedReport> {
+    if b.len() < 4 { return .None }
+    let blocks: Vec<ReportBlock> = []
+    let at: u64 = 4
+    while ReportBlock.parse(b[at..]) is .Some(block) {
+        let len = block.byte_len()
+        blocks.push(block.clone())
+        if len >= b.len() - at { break }
+        at += len
+    }
+    .Some(ExtendedReport { ssrc: get_ssrc(b, 0), blocks })
+}
+
+pub fn ExtendedReport.write(r: ExtendedReport, mut b: [u8], at: u64) {
+    put_u32(mut b, at, r.ssrc.value)
+    let p = at + 4
+    for block in r.blocks {
+        match block {
+            .Rrtr(x) => {
+                put_u32(mut b, p, 0x0400_0002)
+                put_u64(mut b, p + 4, webrtc.unix_to_ntp_64(x.ntp_time))
+            }
+            .Dlrr(d) => {
+                put_u32(mut b, p, 0x0500_0000 | (d.items.len() * 3).to_u16().to_u32())
+                for i in 0..d.items.len() {
+                    put_u32(mut b, p + 4 + i * 12, d.items[i].ssrc.value)
+                    put_u32(mut b, p + 8 + i * 12, d.items[i].last_rr_time)
+                    put_u32(mut b, p + 12 + i * 12, d.items[i].last_rr_delay)
+                }
+            }
+        }
+        p += block.byte_len()
+    }
+}

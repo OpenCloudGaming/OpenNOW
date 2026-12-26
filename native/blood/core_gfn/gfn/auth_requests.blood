@@ -1,0 +1,306 @@
+/// The requests behind sign-in: provider discovery, QR authorization, renewal and user details.
+/// Which account they serve, and when, is decided elsewhere.
+namespace core_gfn.gfn
+
+const MAX_AUTH_RESPONSE_BYTES: u64 = 256 * 1024
+const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024
+const PLAY_ORIGIN: str = "https://play.geforcenow.com"
+const PLAY_REFERER: str = "https://play.geforcenow.com/"
+const ANY_JSON: str = "application/json, text/plain, */*"
+const FORM_TYPE: str = "application/x-www-form-urlencoded; charset=UTF-8"
+
+/// Where each request goes; tests point them at a local server.
+pub struct Endpoints {
+    pub service_urls: str = "https://pcs.geforcenow.com/v1/serviceUrls"
+    pub device_authorize: str = "https://login.nvidia.com/device/authorize"
+    pub token: str = "https://login.nvidia.com/token"
+    pub client_token: str = "https://login.nvidia.com/client_token"
+    pub userinfo: str = "https://login.nvidia.com/userinfo"
+    pub revoke: str = "https://login.nvidia.com/assets/v2/Tokens?level=client"
+    pub public_catalog: str = "https://static.nvidiagrid.net/supported-public-game-list/locales/gfnpc-en-US.json"
+    pub graphql: str = "https://games.geforce.com/graphql"
+    pub public_graphql: str = "https://public.games.geforce.com/graphql"
+    pub account_linking: str = "https://als.geforcenow.com/v1"
+    pub subscription: str = "https://mes.geforcenow.com/v4/subscriptions"
+    pub dlss_games: str = core_gfn.gfn.dlss_support.LIST_URL
+    /// Always `None` in the program: tests read server info from a local server instead.
+    priv server_info: Option<str> = .None
+}
+
+/// Sends the sign-in requests of one installation.
+pub struct AuthApi {
+    client: base.http.Client
+    endpoints: Endpoints
+    device_id: str
+}
+
+pub fn AuthApi.release(move api: AuthApi) needs { base.net.Online } {
+    let AuthApi { client, .. } = move api
+    base.http.Client.release(move client)
+}
+
+/// `ServiceError.response` for an answer still to be read.
+pub fn refused(context: str, move response: base.http.Response) -> ServiceError needs { base.net.Online } {
+    let status = response.status
+    let body = (base.http.Response.bytes_within(move response, MAX_ERROR_BODY_BYTES) catch { base.http.Error { .. } => .None }) ?? []
+    ServiceError.response(context, status, body)
+}
+
+/// The JSON of a successful answer, with `context` naming what was invalid.
+pub fn json_body(context: str, move response: base.http.Response) -> core_app.json.Value needs { base.net.Online } fails { ServiceError } {
+    let body = base.http.Response.bytes(move response) catch { e => fail ServiceError.network(context, e) }
+    core_app.json.parse(body) catch { _ => fail ServiceError.new("network_error", "$context: error decoding response body") }
+}
+
+/// The JSON of a sign-in answer, successful or not. Its text never reaches an error.
+priv fn auth_body(move response: base.http.Response) -> core_app.json.Value needs { base.net.Online } fails { ServiceError } {
+    let read = base.http.Response.bytes_within(move response, MAX_AUTH_RESPONSE_BYTES) catch { _ => fail ServiceError.invalid("Authentication response could not be read") }
+    let .Some(body) = read else { fail ServiceError.invalid("Authentication response exceeds size limit") }
+    core_app.json.parse(body) catch { _ => fail ServiceError.invalid("Authentication response is invalid") }
+}
+
+/// The JSON of a successful sign-in answer.
+priv fn accepted_auth_body(context: str, move response: base.http.Response) -> core_app.json.Value needs { base.net.Online } fails { ServiceError } {
+    if !response.is_success() { fail refused(context, move response) }
+    auth_body(move response)?
+}
+
+priv fn AuthApi.exchange(api: AuthApi, request: base.http.Request, context: str) -> base.http.Response needs { base.net.Online } fails { ServiceError } {
+    api.client.send(request) catch { e => fail ServiceError.network(context, e) }
+}
+
+/// The login providers and the one discovery prefers.
+pub struct Providers {
+    pub list: Vec<LoginProvider>
+    pub default_idp_id: Option<str>
+}
+
+pub struct Discovery {
+    pub clock_skew_ms: Option<i64>
+    /// How long to wait before asking again when this failed.
+    pub retry_ms: u64
+    pub answer: Result<Providers, ServiceError>
+}
+
+pub fn AuthApi.discover(api: AuthApi) -> Discovery needs { base.net.Online, std.sys.Clock, std.sys.Stdio } {
+    let request = base.http.Request.get(api.endpoints.service_urls)
+    request.timeout(std.time.seconds(5))
+    request.header("accept", "application/json")
+    request.header("user-agent", GFN_USER_AGENT)
+    let retry_ms = MIN_DISCOVERY_RETRY_S * 1000
+    let response = match move (try api.exchange(request, "Provider discovery failed")) {
+        .Ok(response) => response
+        .Err(e) => return Discovery { clock_skew_ms: .None, retry_ms, answer: .Err(e.clone()) }
+    }
+    let now = now_ms()
+    let skew = clock_skew_ms(response.header("date") ?? "", now)
+    if response.status == 429 { retry_ms = discovery_retry_ms(response.header("retry-after") ?? "", now) }
+    Discovery { clock_skew_ms: skew, retry_ms, answer: try usable_providers(move response) }
+}
+
+priv fn usable_providers(move response: base.http.Response) -> Providers needs { base.net.Online, std.sys.Stdio } fails { ServiceError } {
+    if !response.is_success() { fail refused("Provider discovery failed", move response) }
+    let payload = json_body("Invalid provider discovery", move response)?
+    let list: Vec<LoginProvider> = []
+    for provider in parse_providers(payload) {
+        if (try core_gfn.cloudmatch.trusted_cloudmatch_base(provider.streaming_service_url)).is_ok() { list.push(provider.clone()) }
+    }
+    if list.is_empty() { fail ServiceError.invalid("Provider discovery returned no usable providers") }
+    Providers { default_idp_id: default_provider(payload, list), list }
+}
+
+/// A QR sign-in waiting for approval. `device_code` is a credential: it must not leave this process
+/// except in the token exchange.
+pub struct Challenge {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub verification_uri_complete: str
+    pub lifetime_s: u64
+    pub interval_s: u64
+}
+
+pub struct Authorization {
+    pub clock_skew_ms: Option<i64>
+    pub answer: Result<Challenge, ServiceError>
+}
+
+pub fn AuthApi.authorize_device(api: AuthApi, provider: LoginProvider) -> Authorization needs { base.net.Online, std.sys.Clock, std.sys.Stdio } {
+    let request = base.http.Request.post(api.endpoints.device_authorize)
+    request.header("accept", ANY_JSON)
+    request.header("content-type", FORM_TYPE)
+    request.header("origin", PLAY_ORIGIN)
+    request.header("referer", PLAY_REFERER)
+    request.header("user-agent", STEAM_DECK_USER_AGENT)
+    request.header("x-device-id", api.device_id)
+    request.header("nv-client-id", STEAM_DECK_CLIENT_ID)
+    request.header("nv-client-streamer", "WEBRTC")
+    request.header("nv-client-type", "BROWSER")
+    request.header("nv-client-platform-name", "browser")
+    request.header("nv-browser-type", "CHROME")
+    request.header("nv-device-os", "STEAMOS")
+    request.header("nv-device-type", "CONSOLE")
+    request.header("nv-device-model", "STEAMDECK")
+    request.header("nv-device-make", "VALVE")
+    request.form([
+        ("client_id", STEAM_DECK_CLIENT_ID),
+        ("scope", SCOPES),
+        ("device_id", api.device_id.clone()),
+        ("display_name", "OpenNOW"),
+        ("idp_id", provider.idp_id.clone()),
+    ])
+    let response = match move (try api.exchange(request, "Device authorization failed")) {
+        .Ok(response) => response
+        .Err(e) => return Authorization { clock_skew_ms: .None, answer: .Err(e.clone()) }
+    }
+    std.sys.Stdio.eprintln("auth: device authorization response ${core_gfn.cloudmatch.status_text(response.status)}")
+    let skew = clock_skew_ms(response.header("date") ?? "", now_ms())
+    if clock_skew_error(skew ?? 0) is .Some(wrong) {
+        std.sys.Stdio.eprintln("auth: ${wrong.message}")
+        base.http.Response.release(move response)
+        return Authorization { clock_skew_ms: skew, answer: .Err(wrong.clone()) }
+    }
+    Authorization { clock_skew_ms: skew, answer: try challenge_of(move response) }
+}
+
+priv fn challenge_of(move response: base.http.Response) -> Challenge needs { base.net.Online } fails { ServiceError } {
+    let payload = accepted_auth_body("Device authorization failed", move response)?
+    let lifetime = payload.index("expires_in").as_u64() ?? 0
+    let interval = payload.index("interval").as_u64() ?? 0
+    Challenge {
+        device_code: required_string(payload, "device_code")?
+        user_code: required_string(payload, "user_code")?
+        verification_uri: required_string(payload, "verification_uri")?
+        verification_uri_complete: required_string(payload, "verification_uri_complete")?
+        lifetime_s: if lifetime == 0 || lifetime > 3600 { 600 } else { lifetime }
+        interval_s: if interval == 0 { 5 } else { std.num.min(interval, 3600) }
+    }
+}
+
+/// Asks once whether the sign-in was approved: whether it was, and the tokens or the OAuth error.
+pub fn AuthApi.exchange_device_code(api: AuthApi, device_code: str) -> (bool, core_app.json.Value) needs { base.net.Online } fails { ServiceError } {
+    let request = base.http.Request.post(api.endpoints.token)
+    request.header("accept", ANY_JSON)
+    request.header("content-type", FORM_TYPE)
+    request.header("origin", PLAY_ORIGIN)
+    request.header("referer", PLAY_REFERER)
+    request.header("user-agent", STEAM_DECK_USER_AGENT)
+    request.form([
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", device_code.clone()),
+        ("client_id", STEAM_DECK_CLIENT_ID),
+    ])
+    let response = api.exchange(request, "Device token exchange failed")?
+    let approved = response.is_success()
+    (approved, auth_body(move response)?)
+}
+
+/// Who the tokens belong to, from their own claims when those say enough.
+pub fn AuthApi.user_info(api: AuthApi, tokens: AuthTokens) -> AuthUser needs { base.net.Online, base.crypto.Native } fails { ServiceError } {
+    if user_from_jwt(tokens.service_token()) is .Some(user) {
+        if user.email.is_some() || user.avatar_url.is_some() { return user.clone() }
+    }
+    let request = base.http.Request.get(api.endpoints.userinfo)
+    request.timeout(std.time.seconds(5))
+    request.header("accept", "application/json")
+    request.header("authorization", "Bearer ${tokens.access_token}")
+    request.header("origin", NVIDIA_FILE_ORIGIN)
+    request.header("user-agent", STEAM_DECK_USER_AGENT)
+    let response = api.exchange(request, "User info failed")?
+    user_from_info(accepted_auth_body("User info failed", move response)?)?
+}
+
+/// `tokens` with a client token that will last, fetching one if needed and possible.
+pub fn AuthApi.with_client_token(api: AuthApi, tokens: AuthTokens) -> AuthTokens needs { base.net.Online, std.sys.Clock } fails { ServiceError } {
+    let now = now_ms()
+    let lasting = tokens.client_token.is_some() && (tokens.client_token_expires_at ?? 0) > now + CLIENT_TOKEN_REFRESH_WINDOW_MS
+    if tokens.expires_at <= now || lasting { return tokens.clone() }
+    let request = base.http.Request.get(api.endpoints.client_token)
+    request.timeout(std.time.seconds(5))
+    request.header("accept", ANY_JSON)
+    request.header("authorization", "Bearer ${tokens.access_token}")
+    request.header("origin", PLAY_ORIGIN)
+    request.header("referer", PLAY_REFERER)
+    request.header("user-agent", STEAM_DECK_USER_AGENT)
+    let response = api.exchange(request, "Client token request failed")?
+    let payload = accepted_auth_body("Client token request failed", move response)?
+    let updated = tokens.clone()
+    updated.client_token = .Some(required_string(payload, "client_token")?)
+    let lifetime = token_lifetime(payload) ?? 0
+    updated.client_token_expires_at = .Some(now_ms() + lifetime)
+    updated.client_token_lifetime_ms = .Some(lifetime)
+    updated
+}
+
+priv fn AuthApi.renew(api: AuthApi, fields: Vec<(str, str)>, client_id: str, context: str) -> core_app.json.Value needs { base.net.Online } fails { ServiceError } {
+    let request = base.http.Request.post(api.endpoints.token)
+    request.timeout(std.time.seconds(5))
+    request.header("accept", ANY_JSON)
+    request.header("content-type", FORM_TYPE)
+    request.header("origin", PLAY_ORIGIN)
+    request.header("referer", PLAY_REFERER)
+    request.header("user-agent", if client_id == STEAM_DECK_CLIENT_ID { STEAM_DECK_USER_AGENT } else { GFN_USER_AGENT })
+    request.form(fields)
+    accepted_auth_body(context, move api.exchange(request, context)?)?
+}
+
+/// Renews the sign-in with its client token, then with its refresh token. The client the tokens
+/// were issued to must ask.
+pub fn AuthApi.refresh(api: AuthApi, session: AuthSession) -> AuthSession needs { base.net.Online, base.crypto.Native, std.sys.Clock } fails { ServiceError } {
+    let tokens = session.tokens
+    let errors: Vec<ServiceError> = []
+    if tokens.client_token is .Some(token) {
+        if (tokens.client_token_expires_at ?? 0) > now_ms() {
+            let fields: Vec<(str, str)> = [
+                ("grant_type", "urn:ietf:params:oauth:grant-type:client_token"),
+                ("client_token", token.clone()),
+                ("client_id", tokens.auth_client_id.clone()),
+                ("sub", session.user.user_id.clone()),
+            ]
+            match try api.renew(fields, tokens.auth_client_id, "Client-token refresh failed") {
+                .Ok(payload) => return api.renewed_session(session, payload)?
+                .Err(e) => errors.push(e.clone())
+            }
+        }
+    }
+    if tokens.refresh_token is .Some(token) {
+        let fields: Vec<(str, str)> = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", token.clone()),
+            ("client_id", tokens.auth_client_id.clone()),
+        ]
+        match try api.renew(fields, tokens.auth_client_id, "Refresh-token exchange failed") {
+            .Ok(payload) => return api.renewed_session(session, payload)?
+            .Err(e) => errors.push(e.clone())
+        }
+    }
+    fail refresh_failure(errors)
+}
+
+/// The session a renewal answer leads to. Missing extras keep their old values, but the account
+/// must be the same.
+priv fn AuthApi.renewed_session(api: AuthApi, session: AuthSession, payload: core_app.json.Value) -> AuthSession needs { base.net.Online, base.crypto.Native, std.sys.Clock } fails { ServiceError } {
+    let tokens = refreshed_tokens(session.tokens, payload, now_ms())?
+    if (try api.with_client_token(tokens)) is .Ok(extended) { tokens = extended.clone() }
+    let user: AuthUser = match try api.user_info(tokens) { .Ok(found) => found.clone(), .Err(_) => session.user.clone() }
+    if user.user_id != session.user.user_id {
+        fail ServiceError.new("session_identity_mismatch", "Refreshed token belongs to a different account")
+    }
+    AuthSession { provider: session.provider.clone(), tokens, user }
+}
+
+/// Asks NVIDIA to revoke the sign-in, for at most `timeout_ns`; whether it agreed.
+pub fn AuthApi.revoke(api: AuthApi, session: AuthSession, timeout_ns: u64) -> bool needs { base.net.Online } {
+    let request = base.http.Request.delete(api.endpoints.revoke)
+    request.timeout(std.time.nanos(std.num.max(timeout_ns, 1_000_000)))
+    request.bearer_auth(session.tokens.access_token)
+    request.header("accept", "application/json")
+    match move (try api.client.send(request)) {
+        .Ok(response) => {
+            let agreed = response.is_success()
+            base.http.Response.release(move response)
+            agreed
+        }
+        .Err(_) => false
+    }
+}

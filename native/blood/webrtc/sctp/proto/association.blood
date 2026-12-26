@@ -1,0 +1,745 @@
+/// One SCTP association as `sctp-proto` runs it: no sockets, no clock, no random source.
+///
+/// Handshake, incoming chunks, acknowledgements and shutdown are here. `association_send.blood` sends,
+/// `association_reset.blood` resets streams, and `stream.blood` has what an application calls.
+namespace webrtc.sctp.proto
+
+pub const DEFAULT_SCTP_PORT: u16 = 5000
+priv const DATA_CHUNK_HEADER: u32 = 16
+priv const RECEIVE_BUFFER: u32 = 1024 * 1024
+
+/// SHUTDOWN-PENDING is missing: Rust passes through it without waiting. See [[Association.shutdown]].
+@derive(Copy, Eq, Show)
+pub enum AssociationState { Closed, CookieWait, CookieEchoed, Established, ShutdownAckSent, ShutdownReceived, ShutdownSent }
+
+@derive(Copy, Eq, Show)
+pub enum AssociationEvent {
+    Connected
+    /// The peer started again, and this is a new association with it. All streams are gone.
+    Restarted
+    AssociationLost
+    /// The stream has a message to read.
+    Readable(u16)
+    /// The peer reset the stream. A `ResetComplete` or `ResetFailed` for it follows.
+    Finished(u16)
+    /// The id can be used again.
+    ResetComplete(u16)
+    ResetFailed(u16)
+    BufferedAmountLow(u16)
+}
+
+pub fn AssociationEvent.stream(e: AssociationEvent) -> Option<u16> {
+    match e {
+        .Connected | .Restarted | .AssociationLost => .None,
+        .Readable(id) | .Finished(id) | .ResetComplete(id) | .ResetFailed(id) | .BufferedAmountLow(id) => .Some(id),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AckState { Idle, Immediate, Delay }
+
+/// The values an association must not let others guess.
+@derive(Eq)
+pub struct Secrets { pub tag: u32, pub initial_tsn: u32, pub cookie: Vec<u8> }
+
+/// Draws them from OpenSSL. The tag and the TSN are never zero.
+pub fn Secrets.random() -> Secrets needs { webrtc.Native } {
+    let raw: [u8; 40] = [0; 40]
+    base.crypto.random(mut raw)
+    let bytes: [u8] = raw
+    let tag = std.bytes.load_u32_be(bytes, 0)
+    let tsn = std.bytes.load_u32_be(bytes, 4)
+    Secrets { tag: if tag == 0 { 1 } else { tag }, initial_tsn: if tsn == 0 { 1 } else { tsn }, cookie: bytes[8..].to_vec() }
+}
+
+/// An INIT that did not fit the association, and what our INIT ACK for it promised. Nothing else
+/// changes until the peer echoes the cookie.
+priv struct Offer { init: InitChunk, secrets: Secrets }
+
+/// A control packet that waits for the next transmit.
+pub enum Control {
+    Ready(Vec<u8>)
+    /// The stream reset with this sequence number, written when it is its turn.
+    Reset(u32)
+}
+
+pub struct Association {
+    pub state: AssociationState
+    pub max_send_message_size: u32
+    pub max_receive_message_size: u32
+    /// Set by [[Association.shutdown]]: the endpoint forgets the association at its next timeout.
+    pub drained: bool
+
+    pub peer_verification_tag: u32
+    pub my_verification_tag: u32
+    pub my_next_tsn: u32
+    pub peer_last_tsn: u32
+    pub min_tsn_to_measure: u32
+    priv source_port: u16
+    priv destination_port: u16
+    priv max_inbound_streams: u16
+    priv max_outbound_streams: u16
+    priv cookie: Vec<u8>
+    /// Values for the next [[Offer]]. Without them an unexpected INIT is ignored.
+    pub fresh: Option<Secrets>
+    priv offer: Option<Offer>
+    priv stored_init: Option<InitChunk>
+    priv stored_cookie_echo: Option<Vec<u8>>
+
+    pub will_send_forward_tsn: bool
+    pub will_retransmit_fast: bool
+    pub will_retransmit_reconfig: bool
+    pub will_send_shutdown: bool
+    pub will_send_shutdown_ack: bool
+    pub will_send_shutdown_complete: bool
+
+    pub reset: ResetState
+    pub streams: ByStream<Stream>
+    pub events: Vec<AssociationEvent>
+
+    pub received: ReceivedTsns
+    pub inflight: InflightQueue
+    pub pending: PendingQueue
+    pub control: std.VecDeque<Control>
+
+    pub mtu: u32
+    pub max_payload_size: u32
+    pub cumulative_tsn_ack_point: u32
+    pub advanced_peer_tsn_ack_point: u32
+    pub use_forward_tsn: bool
+
+    pub rto: RtoManager
+    pub timers: TimerTable
+
+    pub cwnd: u32
+    pub rwnd: u32
+    pub ssthresh: u32
+    pub partial_bytes_acked: u32
+    pub in_fast_recovery: bool
+    pub fast_recover_exit_point: u32
+
+    pub ack_state: AckState
+    priv delayed_ack_triggered: bool
+    priv immediate_ack_triggered: bool
+}
+
+/// A client queues its INIT at once; a server waits for one.
+pub fn Association.new(client: bool, max_payload_size: u32, max_send_message_size: u32, max_receive_message_size: u32, move secrets: Secrets, now: u64) -> Association {
+    let payload = std.num.max(max_payload_size, 1)
+    let mtu = payload + COMMON_HEADER.to_u32() + DATA_CHUNK_HEADER
+    let tsn = secrets.initial_tsn
+    let a = Association {
+        state: .Closed, max_send_message_size, max_receive_message_size, drained: false
+        peer_verification_tag: 0, my_verification_tag: secrets.tag, my_next_tsn: tsn, peer_last_tsn: 0, min_tsn_to_measure: tsn
+        source_port: DEFAULT_SCTP_PORT, destination_port: DEFAULT_SCTP_PORT, max_inbound_streams: 0xFFFF, max_outbound_streams: 0xFFFF
+        cookie: std.mem.replace(mut secrets.cookie, []), fresh: .None, offer: .None, stored_init: .None, stored_cookie_echo: .None
+        will_send_forward_tsn: false, will_retransmit_fast: false, will_retransmit_reconfig: false
+        will_send_shutdown: false, will_send_shutdown_ack: false, will_send_shutdown_complete: false
+        reset: ResetState.new(tsn), streams: ByStream.new(), events: []
+        received: ReceivedTsns.new(), inflight: InflightQueue.new(), pending: PendingQueue.new(), control: std.VecDeque.new()
+        mtu, max_payload_size: payload
+        cumulative_tsn_ack_point: tsn.wrapping_sub(1), advanced_peer_tsn_ack_point: tsn.wrapping_sub(1), use_forward_tsn: false
+        rto: RtoManager.new(), timers: TimerTable.new()
+        cwnd: std.num.min(4 * mtu, std.num.max(2 * mtu, 4380)), rwnd: 0, ssthresh: 0, partial_bytes_acked: 0
+        in_fast_recovery: false, fast_recover_exit_point: 0
+        ack_state: .Idle, delayed_ack_triggered: false, immediate_ack_triggered: false
+    }
+    if client {
+        let init = InitChunk {
+            initiate_tag: a.my_verification_tag
+            advertised_receiver_window_credit: RECEIVE_BUFFER
+            num_outbound_streams: a.max_outbound_streams
+            num_inbound_streams: a.max_inbound_streams
+            initial_tsn: tsn
+        }
+        init.set_supported_extensions()
+        a.state = .CookieWait
+        a.stored_init = .Some(move init)
+        send_init(mut a)
+        a.timers.start(.T1Init, now, a.rto.rto())
+    }
+    a
+}
+
+pub fn Association.is_closed(a: Association) -> bool { a.state == .Closed }
+
+/// Shutdown has started but is not finished.
+pub fn Association.is_closing(a: Association) -> bool {
+    a.state == .ShutdownSent || a.state == .ShutdownAckSent || a.state == .ShutdownReceived
+}
+
+pub fn Association.header(a: Association) -> CommonHeader {
+    CommonHeader { source_port: a.source_port, destination_port: a.destination_port, verification_tag: a.peer_verification_tag }
+}
+
+/// Queues a packet with this one chunk.
+pub fn Association.send_control(mut a: Association, c: Chunk) {
+    a.control.push_back(.Ready(single_chunk_packet(a.header(), c)))
+}
+
+priv fn send_init(mut a: Association) {
+    if a.stored_init is .Some(init) { a.send_control(.Init(init.clone())) }
+}
+
+priv fn send_cookie_echo(mut a: Association) {
+    if a.stored_cookie_echo is .Some(cookie) { a.send_control(.CookieEcho(cookie.clone())) }
+}
+
+/// Starts the shutdown. Rust means to wait for data in flight first, but tests a counter that is
+/// never set, so anything not acknowledged yet can be lost. This does the same.
+pub fn Association.shutdown(mut a: Association) fails { ProtoError } {
+    if a.state != .Established { fail .ShutdownNonEstablished }
+    a.will_send_shutdown = true
+    a.state = .ShutdownSent
+    a.drained = true
+}
+
+/// Ends the association now, without telling the peer.
+pub fn Association.close(mut a: Association) {
+    if a.state == .Closed { return }
+    a.state = .Closed
+    for t in TIMERS { a.timers.stop(t) }
+    a.streams.clear()
+    a.reset.clear()
+    a.offer = .None
+    a.control.clear()
+    a.will_retransmit_reconfig = false
+    a.events.push(.AssociationLost)
+}
+
+/// The next event. What a stream reports after its end waits until the application has read
+/// everything that came before the end; other streams are not held up.
+pub fn Association.poll(mut a: Association) -> Option<AssociationEvent> {
+    let blocked: Vec<u16> = []
+    for i in 0..a.events.len() {
+        let e = a.events[i]
+        if e is .Finished(id) {
+            if a.state != .Closed && !a.reset.ready_finishes.contains(id) {
+                blocked.push(id)
+                continue
+            }
+        }
+        if e.stream() is .Some(id) {
+            if blocked.contains(id) {
+                let ends_delivered = match e {
+                    .ResetComplete(_) | .ResetFailed(_) => a.reset.delivered_finishes.contains(id),
+                    _ => false,
+                }
+                if !ends_delivered && !(e is .Readable(_)) { continue }
+            }
+        }
+        let _ = a.events.try_remove(i)
+        match e {
+            .Finished(id) => {
+                let _ = a.reset.ready_finishes.take_one(id)
+                if a.state != .Closed { a.reset.delivered_finishes.add(id) }
+            }
+            .ResetComplete(id) | .ResetFailed(id) => { let _ = a.reset.delivered_finishes.take_one(id) }
+            _ => {}
+        }
+        return .Some(e)
+    }
+    .None
+}
+
+pub fn Association.poll_timeout(a: Association) -> Option<u64> { a.timers.next_timeout() }
+
+pub fn Association.handle_timeout(mut a: Association, now: u64) {
+    for t in TIMERS {
+        if !a.timers.take_expired(t, now) { continue }
+        match t {
+            .T1Init => { send_init(mut a) }
+            .T1Cookie => { send_cookie_echo(mut a) }
+            .T2Shutdown => {
+                if a.state == .ShutdownSent { a.will_send_shutdown = true }
+                if a.state == .ShutdownAckSent { a.will_send_shutdown_ack = true }
+            }
+            .T3Rtx => {
+                a.ssthresh = std.num.max(a.cwnd / 2, 4 * a.mtu)
+                a.cwnd = a.mtu
+                if a.use_forward_tsn { advance_over_abandoned(mut a) }
+                a.inflight.mark_all_to_retransmit()
+            }
+            .Reconfig => { a.will_retransmit_reconfig = true }
+            .Ack => {
+                a.ack_state = .Immediate
+                continue
+            }
+        }
+        a.timers.start(t, now, a.rto.rto())
+    }
+}
+
+/// Handles a datagram whose checksum is good. A malformed one is ignored; one that breaks the
+/// protocol closes the association.
+pub fn Association.handle_packet(mut a: Association, h: CommonHeader, raw: [u8], now: u64) {
+    let .Some(chunks) = (try parse_chunks(raw)).ok() else { return }
+    if (try check_packet(h, chunks)).is_err() { return }
+    if a.has_offered(h.verification_tag) && !echoes_offer(a, chunks) { return }
+    a.delayed_ack_triggered = false
+    a.immediate_ack_triggered = false
+    for c in chunks {
+        if (try handle_chunk(mut a, h, c, raw, now)).is_err() {
+            a.close()
+            return
+        }
+    }
+    if a.immediate_ack_triggered {
+        a.ack_state = .Immediate
+        a.timers.stop(.Ack)
+    } else if a.delayed_ack_triggered {
+        a.ack_state = .Delay
+        a.timers.start(.Ack, now, ACK_INTERVAL_MS)
+    }
+}
+
+priv fn handle_chunk(mut a: Association, h: CommonHeader, c: Chunk, raw: [u8], now: u64) fails { ProtoError } {
+    if c is .Init(i) {
+        if !i.is_ack {
+            if (try c.check()).is_ok() { handle_init(mut a, h, i) }
+            return
+        }
+    }
+    c.check()?
+    match c {
+        .Data(d) => { handle_data(mut a, d, raw)? }
+        .Sack(s) => { handle_sack(mut a, s, now)? }
+        .Init(i) => { handle_init_ack(mut a, h, i, now)? }
+        .Abort(causes) => {
+            let text = ""
+            for e in causes {
+                if e.code == CAUSE_USER_INITIATED_ABORT {
+                    a.close()
+                    return
+                }
+                text.push("(${e.name()})")
+            }
+            fail .AbortChunk(text)
+        }
+        .Error(causes) => {
+            let text = ""
+            for e in causes { text.push("(${e.name()})") }
+            fail .AbortChunk(text)
+        }
+        .Heartbeat(p) => { a.send_control(.HeartbeatAck(p.clone())) }
+        .HeartbeatAck(_) => { fail .ChunkTypeUnhandled }
+        .CookieEcho(cookie) => { handle_cookie_echo(mut a, h, cookie, now) }
+        .CookieAck => {
+            if a.state != .CookieEchoed { return }
+            a.timers.stop(.T1Cookie)
+            a.stored_cookie_echo = .None
+            a.events.push(.Connected)
+            a.state = .Established
+        }
+        .Reconfig(r) => {
+            a.handle_reconfig_param(r.param_a)?
+            if r.param_b is .Some(b) { a.handle_reconfig_param(b)? }
+        }
+        .ForwardTsn(f) => {
+            if !begin_forward_tsn(mut a, f.new_cumulative_tsn) { return }
+            for s in f.streams { a.forward_ordered(s.identifier, s.sequence, f.new_cumulative_tsn) }
+            end_forward_tsn(mut a, f.new_cumulative_tsn)?
+        }
+        .IForwardTsn(f) => {
+            if !begin_forward_tsn(mut a, f.new_cumulative_tsn) { return }
+            for s in f.streams {
+                if s.unordered {
+                    a.forward_unordered(s.identifier, f.new_cumulative_tsn)
+                } else {
+                    a.forward_ordered(s.identifier, s.mid.to_u16(), f.new_cumulative_tsn)
+                }
+            }
+            end_forward_tsn(mut a, f.new_cumulative_tsn)?
+        }
+        .Shutdown(_) => {
+            if a.state == .Established && !a.inflight.is_empty() {
+                a.state = .ShutdownReceived
+            } else if a.state == .Established || a.state == .ShutdownSent {
+                a.will_send_shutdown_ack = true
+                a.state = .ShutdownAckSent
+            }
+        }
+        .ShutdownAck => {
+            if a.state == .ShutdownSent || a.state == .ShutdownAckSent {
+                a.timers.stop(.T2Shutdown)
+                a.will_send_shutdown_complete = true
+            }
+        }
+        .ShutdownComplete => { if a.state == .ShutdownAckSent { a.close() } }
+    }
+}
+
+priv fn apply_remote_init(mut a: Association, i: InitChunk) {
+    a.peer_last_tsn = i.initial_tsn.wrapping_sub(1)
+    a.reset.peer_last_rsn = i.initial_tsn.wrapping_sub(1)
+    a.rwnd = i.advertised_receiver_window_credit
+    a.ssthresh = a.rwnd
+    for p in i.params {
+        if p is .SupportedExtensions(types) { if types.contains(CT_FORWARD_TSN) { a.use_forward_tsn = true } }
+    }
+}
+
+/// Takes over what the peer's INIT or our copy of it says.
+priv fn accept_init(mut a: Association, h: CommonHeader, i: InitChunk) {
+    a.max_inbound_streams = std.num.min(i.num_inbound_streams, a.max_inbound_streams)
+    a.max_outbound_streams = std.num.min(i.num_outbound_streams, a.max_outbound_streams)
+    a.peer_verification_tag = i.initiate_tag
+    a.source_port = h.destination_port
+    a.destination_port = h.source_port
+    apply_remote_init(mut a, i)
+}
+
+priv fn send_init_ack(mut a: Association, h: CommonHeader, i: InitChunk, s: Secrets) {
+    let ack = InitChunk {
+        is_ack: true
+        initiate_tag: s.tag
+        advertised_receiver_window_credit: RECEIVE_BUFFER
+        num_outbound_streams: a.max_outbound_streams
+        num_inbound_streams: a.max_inbound_streams
+        initial_tsn: s.initial_tsn
+        params: [Param.StateCookie(s.cookie.clone())]
+    }
+    ack.set_supported_extensions()
+    let to = CommonHeader { source_port: h.destination_port, destination_port: h.source_port, verification_tag: i.initiate_tag }
+    a.control.push_back(.Ready(single_chunk_packet(to, .Init(move ack))))
+}
+
+/// RFC 9260 section 5.2. Only an association that waits for its first INIT changes here. Any other
+/// answers with a cookie and stays as it is; [[handle_cookie_echo]] decides what the cookie does.
+priv fn handle_init(mut a: Association, h: CommonHeader, i: InitChunk) {
+    let is_known_peer = i.initiate_tag == a.peer_verification_tag
+    if a.state == .Closed && (a.peer_verification_tag == 0 || is_known_peer) {
+        accept_init(mut a, h, i)
+        send_init_ack(mut a, h, i, Secrets { tag: a.my_verification_tag, initial_tsn: a.my_next_tsn, cookie: a.cookie.clone() })
+        return
+    }
+    if h.source_port != a.destination_port || h.destination_port != a.source_port { return }
+    if a.state == .ShutdownAckSent {
+        a.will_send_shutdown_ack = true
+        return
+    }
+    // Both sides started at once: the association that forms keeps the tag and TSN of our own INIT.
+    let collides = a.state == .CookieWait || a.state == .CookieEchoed
+    if a.offer is .Some(o) {
+        if o.init == i && (o.secrets.tag == a.my_verification_tag) == collides {
+            send_init_ack(mut a, h, i, o.secrets.clone())
+            return
+        }
+    }
+    let secrets = match move std.mem.replace(mut a.fresh, .None) { .Some(x) => x, .None => { return } }
+    if collides {
+        secrets.tag = a.my_verification_tag
+        secrets.initial_tsn = a.my_next_tsn
+    } else if secrets.tag == a.my_verification_tag {
+        return
+    }
+    send_init_ack(mut a, h, i, secrets)
+    // A late copy of the INIT that made this association: its cookie would only be discarded, and
+    // must not push out the offer to a peer that did restart.
+    if !collides && is_known_peer { return }
+    a.offer = .Some(Offer { init: i.clone(), secrets })
+}
+
+/// Whether `tag` is one that an INIT ACK promised for an association that would replace this one.
+pub fn Association.has_offered(a: Association, tag: u32) -> bool {
+    match a.offer { .Some(o) => o.secrets.tag == tag && tag != a.my_verification_tag, .None => false }
+}
+
+priv fn echoes_offer(a: Association, chunks: Vec<Chunk>) -> bool {
+    let .Some(o) = a.offer else { return false }
+    if chunks.is_empty() { return false }
+    match chunks[0] { .CookieEcho(cookie) => o.secrets.cookie == cookie, _ => false }
+}
+
+priv fn handle_init_ack(mut a: Association, h: CommonHeader, i: InitChunk, now: u64) fails { ProtoError } {
+    if a.state != .CookieWait { return }
+    a.max_inbound_streams = std.num.min(i.num_inbound_streams, a.max_inbound_streams)
+    a.max_outbound_streams = std.num.min(i.num_outbound_streams, a.max_outbound_streams)
+    a.peer_verification_tag = i.initiate_tag
+    if a.source_port != h.destination_port || a.destination_port != h.source_port { return }
+    apply_remote_init(mut a, i)
+    a.timers.stop(.T1Init)
+    a.stored_init = .None
+    for p in i.params {
+        if p is .StateCookie(cookie) {
+            a.stored_cookie_echo = .Some(cookie.clone())
+            send_cookie_echo(mut a)
+            a.timers.start(.T1Cookie, now, a.rto.rto())
+            a.state = .CookieEchoed
+            return
+        }
+    }
+    fail .InitAckNoCookie
+}
+
+/// RFC 9260 section 5.2.4. A cookie that is neither the association's own nor the offered one is discarded.
+priv fn handle_cookie_echo(mut a: Association, h: CommonHeader, cookie: Vec<u8>, now: u64) {
+    let is_offer = match a.offer { .Some(o) => o.secrets.cookie == cookie, .None => false }
+    if is_offer {
+        match move std.mem.replace(mut a.offer, .None) { .Some(o) => { take_offer(mut a, h, move o, now) }, .None => {} }
+        return
+    }
+    if a.is_closing() || a.cookie != cookie { return }
+    if a.state != .Established { establish(mut a) }
+    a.send_control(.CookieAck)
+}
+
+priv fn establish(mut a: Association) {
+    a.timers.stop(.T1Init)
+    a.stored_init = .None
+    a.timers.stop(.T1Cookie)
+    a.stored_cookie_echo = .None
+    a.events.push(.Connected)
+    a.state = .Established
+}
+
+priv fn take_offer(mut a: Association, h: CommonHeader, move o: Offer, now: u64) {
+    if o.secrets.tag == a.my_verification_tag {
+        // Actions B and D: both sides started at once.
+        if a.is_closing() { return }
+        if a.state == .Established {
+            a.peer_verification_tag = o.init.initiate_tag
+        } else {
+            if a.state == .CookieWait || a.peer_verification_tag != o.init.initiate_tag { accept_init(mut a, h, o.init) }
+            establish(mut a)
+        }
+        a.cookie = o.secrets.cookie.clone()
+        a.send_control(.CookieAck)
+        return
+    }
+    if a.state == .ShutdownAckSent {
+        a.will_send_shutdown_ack = true
+        a.send_control(.Error([ErrorCause { code: CAUSE_COOKIE_WHILE_SHUTTING_DOWN }]))
+        a.offer = .Some(move o)
+        return
+    }
+    // Action A: the peer restarted. Nothing of the old association goes on.
+    let was_up = a.state != .Closed
+    a = Association.new(false, a.max_payload_size, a.max_send_message_size, a.max_receive_message_size, o.secrets.clone(), now)
+    accept_init(mut a, h, o.init)
+    a.state = .Established
+    a.events.push(if was_up { .Restarted } else { .Connected })
+    a.send_control(.CookieAck)
+}
+
+/// Bytes this side can still buffer.
+pub fn Association.receive_window(a: Association) -> u32 {
+    let queued: u64 = 0
+    for s in a.streams.items { queued += s.reassembly.n_bytes }
+    for c in a.reset.deferred_data { queued += c.size }
+    webrtc.since(RECEIVE_BUFFER.to_u64(), queued).to_u32()
+}
+
+pub fn Association.get_or_create_stream(mut a: Association, id: u16) -> u64 {
+    match a.streams.find(id) {
+        .Some(i) => i,
+        .None => a.streams.add(id, Stream.new(a.max_receive_message_size)),
+    }
+}
+
+priv fn handle_data(mut a: Association, d: DataHeader, raw: [u8]) fails { ProtoError } {
+    if a.received.can_push(d.tsn, a.peer_last_tsn) {
+        let deferred = a.is_above_reset(d.stream_identifier, d.tsn)
+        if !deferred { let _ = a.get_or_create_stream(d.stream_identifier) }
+        let room = a.receive_window() > 0
+        if !room { if a.received.last() is .Some(last) { room = sna32lt(d.tsn, last) } }
+        if room {
+            let c = DataChunk.from_wire(d, raw[d.from..d.to])
+            if deferred {
+                a.validate_deferred(c)?
+                a.received.push(d.tsn)
+                a.reset.deferred_data.push(move c)
+            } else {
+                a.deliver(move c)?
+                a.received.push(d.tsn)
+                a.apply_deferred_forwards(d.stream_identifier)
+            }
+        }
+    }
+    advance_and_acknowledge(mut a, d.immediate_sack)?
+}
+
+/// Gives a chunk to its stream, and reports the stream when that made a message readable.
+pub fn Association.deliver(mut a: Association, move c: DataChunk) fails { ProtoError } {
+    let id = c.stream_identifier
+    let i = a.get_or_create_stream(id)
+    if a.streams.items[i].reassembly.push(move c)? && a.streams.items[i].reassembly.is_readable() { a.events.push(.Readable(id)) }
+}
+
+/// Checks a FORWARD-TSN and moves the cumulative TSN. Returns whether there is more to do.
+priv fn begin_forward_tsn(mut a: Association, new_cumulative_tsn: u32) -> bool {
+    if !a.use_forward_tsn {
+        // Rust means "unrecognized chunk type", which is 6, but sends 0.
+        a.send_control(.Error([ErrorCause { code: 0 }]))
+        return false
+    }
+    if sna32lte(new_cumulative_tsn, a.peer_last_tsn) {
+        a.ack_state = .Immediate
+        a.timers.stop(.Ack)
+        return false
+    }
+    // A TSN exactly half the number space away is neither before nor after.
+    if sna32lt(a.peer_last_tsn, new_cumulative_tsn) {
+        a.received.forget_through(new_cumulative_tsn)
+        a.peer_last_tsn = new_cumulative_tsn
+    }
+    true
+}
+
+/// A FORWARD-TSN does not name the streams of skipped unordered messages, so all are told.
+priv fn end_forward_tsn(mut a: Association, new_cumulative_tsn: u32) fails { ProtoError } {
+    for i in 0..a.streams.ids.len() { a.forward_unordered(a.streams.ids[i], new_cumulative_tsn) }
+    a.reevaluate_peer_reset()?
+    advance_and_acknowledge(mut a, false)?
+}
+
+/// Moves the cumulative TSN over what has arrived, then decides when to send a SACK.
+priv fn advance_and_acknowledge(mut a: Association, sack_immediately: bool) fails { ProtoError } {
+    while a.received.pop(a.peer_last_tsn.wrapping_add(1)) {
+        a.peer_last_tsn = a.peer_last_tsn.wrapping_add(1)
+        a.reevaluate_peer_reset()?
+        a.release_deferred_chunk(a.peer_last_tsn)?
+    }
+    if !a.reset.deferred_forwards.ids.is_empty() {
+        for id in a.reset.deferred_forwards.ids.clone() { a.apply_deferred_forwards(id) }
+    }
+    for i in 0..a.streams.items.len() {
+        if a.streams.items[i].readable && a.streams.items[i].reassembly.skip_unsent(a.peer_last_tsn) { a.events.push(.Readable(a.streams.ids[i])) }
+    }
+    if a.ack_state == .Idle && !sack_immediately && a.received.is_empty() {
+        a.delayed_ack_triggered = true
+    } else {
+        a.immediate_ack_triggered = true
+    }
+}
+
+@derive(Copy)
+priv struct StreamAcked { id: u16, bytes: u64 }
+
+/// What a SACK newly acknowledged, by stream, and the highest TSN among it.
+priv struct Acked { streams: Vec<StreamAcked>, total: u64, highest_tsn: u32 }
+
+priv fn count_acked(mut acked: Acked, id: u16, bytes: u64) {
+    acked.total += bytes
+    let at: u64 = 0
+    while at < acked.streams.len() && acked.streams[at].id < id { at += 1 }
+    if at < acked.streams.len() && acked.streams[at].id == id {
+        acked.streams[at].bytes += bytes
+    } else {
+        acked.streams.insert(at, StreamAcked { id, bytes }) ?? ()
+    }
+}
+
+priv fn handle_sack(mut a: Association, s: SackChunk, now: u64) fails { ProtoError } {
+    if a.state != .Established && a.state != .ShutdownReceived { return }
+    if sna32gt(a.cumulative_tsn_ack_point, s.cumulative_tsn_ack) { return }
+    let acked = process_selective_ack(mut a, s, now)?
+    let advanced = sna32lt(a.cumulative_tsn_ack_point, s.cumulative_tsn_ack)
+    if advanced {
+        a.cumulative_tsn_ack_point = s.cumulative_tsn_ack
+        on_ack_point_advanced(mut a, acked.total, now)
+    }
+    for x in acked.streams {
+        if a.streams.find(x.id) is .Some(i) {
+            if a.streams.items[i].on_released(x.bytes) { a.events.push(.BufferedAmountLow(x.id)) }
+        }
+    }
+    a.rwnd = webrtc.since(s.advertised_receiver_window_credit.to_u64(), a.inflight.n_bytes()).to_u32()
+    process_fast_retransmission(mut a, s.cumulative_tsn_ack, acked.highest_tsn, advanced)?
+    if a.use_forward_tsn {
+        if sna32lt(a.advanced_peer_tsn_ack_point, a.cumulative_tsn_ack_point) { a.advanced_peer_tsn_ack_point = a.cumulative_tsn_ack_point }
+        advance_over_abandoned(mut a)
+    }
+    if !a.inflight.is_empty() {
+        a.timers.restart_if_stale(.T3Rtx, now, a.rto.rto())
+    } else if a.state == .ShutdownReceived {
+        a.will_send_shutdown_ack = true
+        a.state = .ShutdownAckSent
+    }
+}
+
+/// RFC 3758 section 3.5, C2 and C3: abandoned chunks at the front no longer need the peer's answer.
+priv fn advance_over_abandoned(mut a: Association) {
+    let tsn = a.advanced_peer_tsn_ack_point.wrapping_add(1)
+    while a.inflight.find(tsn) is .Some(i) {
+        if !a.inflight.items[i].abandoned() { break }
+        a.advanced_peer_tsn_ack_point = tsn
+        tsn = tsn.wrapping_add(1)
+    }
+    if sna32gt(a.advanced_peer_tsn_ack_point, a.cumulative_tsn_ack_point) { a.will_send_forward_tsn = true }
+}
+
+priv fn process_selective_ack(mut a: Association, s: SackChunk, now: u64) -> Acked fails { ProtoError } {
+    let acked = Acked { streams: [], total: 0, highest_tsn: s.cumulative_tsn_ack }
+    let tsn = a.cumulative_tsn_ack_point.wrapping_add(1)
+    while sna32lte(tsn, s.cumulative_tsn_ack) {
+        let .Some(c) = a.inflight.pop(tsn) else { fail .InflightQueueTsnPop }
+        if !c.acked {
+            if tsn == a.cumulative_tsn_ack_point.wrapping_add(1) { a.timers.stop(.T3Rtx) }
+            count_acked(mut acked, c.stream_identifier, c.user_data.len())
+            // Karn's algorithm: a chunk that was sent twice cannot be measured.
+            if c.nsent == 1 && sna32gte(c.tsn, a.min_tsn_to_measure) {
+                a.min_tsn_to_measure = a.my_next_tsn
+                if c.since is .Some(since) { let _ = a.rto.measure(since, now) }
+            }
+        }
+        if a.in_fast_recovery && c.tsn == a.fast_recover_exit_point { a.in_fast_recovery = false }
+        tsn = tsn.wrapping_add(1)
+    }
+    for g in s.gap_ack_blocks {
+        let offset = g.start.to_u32()
+        while offset <= g.end.to_u32() {
+            let tsn = s.cumulative_tsn_ack.wrapping_add(offset)
+            offset += 1
+            let .Some(i) = a.inflight.find(tsn) else { fail .TsnRequestNotExist }
+            if a.inflight.items[i].acked { continue }
+            count_acked(mut acked, a.inflight.items[i].stream_identifier, a.inflight.mark_as_acked(i))
+            if a.inflight.items[i].nsent == 1 {
+                a.min_tsn_to_measure = a.my_next_tsn
+                if a.inflight.items[i].since is .Some(since) { let _ = a.rto.measure(since, now) }
+            }
+            if sna32lt(acked.highest_tsn, tsn) { acked.highest_tsn = tsn }
+        }
+    }
+    acked
+}
+
+priv fn saturating_u32(x: u64) -> u32 { std.num.min(x, 0xFFFF_FFFF).to_u32() }
+
+priv fn on_ack_point_advanced(mut a: Association, total_acked: u64, now: u64) {
+    if a.inflight.is_empty() { a.timers.stop(.T3Rtx) } else { a.timers.restart_if_stale(.T3Rtx, now, a.rto.rto()) }
+    if a.cwnd <= a.ssthresh {
+        if !a.in_fast_recovery && !a.pending.is_empty() {
+            a.cwnd = saturating_u32(a.cwnd.to_u64() + std.num.min(total_acked, a.cwnd.to_u64()))
+        }
+        return
+    }
+    a.partial_bytes_acked = saturating_u32(a.partial_bytes_acked.to_u64() + total_acked)
+    if a.partial_bytes_acked >= a.cwnd && !a.pending.is_empty() {
+        a.partial_bytes_acked -= a.cwnd
+        a.cwnd = saturating_u32(a.cwnd.to_u64() + a.mtu.to_u64())
+    }
+}
+
+/// RFC 4960 section 7.2.4: three reports of a missing chunk send it again without waiting for T3.
+priv fn process_fast_retransmission(mut a: Association, cumulative_tsn: u32, highest_tsn: u32, advanced: bool) fails { ProtoError } {
+    if !a.in_fast_recovery || advanced {
+        let end = if a.in_fast_recovery { cumulative_tsn.wrapping_add(a.inflight.len().to_u32()).wrapping_add(1) } else { highest_tsn }
+        let tsn = cumulative_tsn.wrapping_add(1)
+        while sna32lt(tsn, end) {
+            let .Some(i) = a.inflight.find(tsn) else { fail .TsnRequestNotExist }
+            tsn = tsn.wrapping_add(1)
+            if a.inflight.items[i].acked || a.inflight.items[i].abandoned() || a.inflight.items[i].miss_indicator >= 3 { continue }
+            a.inflight.items[i].miss_indicator += 1
+            if a.inflight.items[i].miss_indicator == 3 && !a.in_fast_recovery {
+                a.in_fast_recovery = true
+                a.fast_recover_exit_point = highest_tsn
+                a.ssthresh = std.num.max(a.cwnd / 2, 4 * a.mtu)
+                a.cwnd = a.ssthresh
+                a.partial_bytes_acked = 0
+                a.will_retransmit_fast = true
+            }
+        }
+    }
+    if a.in_fast_recovery && advanced { a.will_retransmit_fast = true }
+}

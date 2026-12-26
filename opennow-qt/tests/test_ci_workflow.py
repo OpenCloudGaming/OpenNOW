@@ -154,7 +154,8 @@ class CIWorkflowTest(unittest.TestCase):
             self.assertNotIn(forbidden, checks)
         self.assertIn('"--target", "opennow-ci-unit-tests"', runner)
         self.assertIn('"--no-tests=error"', runner)
-        self.assertIn('"-L", "ci-unit", "--output-junit", "qt-unit-tests.xml"', runner)
+        self.assertIn('["-LE", "interactive-desktop"] if application else ["-L", "ci-unit"]', runner)
+        self.assertIn('*selection, "--output-junit", "qt-unit-tests.xml"', runner)
         self.assertIn('"LastTestsFailed.log", "LastTest.log"', runner)
         self.assertIn('["cargo", "clippy", *core, "--all-targets", "--", "-D", "warnings"]', runner)
         self.assertIn('["cargo", "clippy", *streamer, "--workspace", "--all-targets", "--", "-D", "warnings"]', runner)
@@ -317,9 +318,17 @@ class CIWorkflowTest(unittest.TestCase):
                         if workflow.name == "qt-sdk-macos-qualification.yml":
                             self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n",
                                           source)
+                        elif workflow.name == "blood.yml":
+                            # Runs what it built for Intel, which needs an Intel Mac. The builds do not.
+                            self.assertEqual(source.count("macos-15-intel"), 3)
                         else:
                             self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
                             self.assertIn("            macos-arch: x86_64\n", source)
+                        continue
+                    if runner == "windows-11-arm":
+                        # Runs the ARM64 tests it built. Blacksmith has no Windows ARM64 runner.
+                        self.assertEqual(workflow.name, "blood.yml")
+                        self.assertEqual(source.count("windows-11-arm"), 2)
                         continue
                     self.assertTrue(
                         runner.startswith(("blacksmith-", "${{")),

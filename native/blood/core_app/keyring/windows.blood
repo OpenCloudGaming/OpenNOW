@@ -1,0 +1,104 @@
+/// Windows Credential Manager, with the credentials of the Rust `keyring` crate 3.6.3.
+namespace core_app.keyring
+
+const GENERIC: u32 = 1
+const PERSIST_ENTERPRISE: u32 = 3
+const NOT_FOUND: u32 = 1168
+const MAXIMUM_BLOB_BYTES: u64 = 2560
+const MAXIMUM_USER_BYTES: u64 = 513
+const MAXIMUM_TARGET_BYTES: u64 = 32767
+
+/// `CREDENTIALW`, with its pointers as addresses.
+@derive(Copy)
+@repr(C)
+pub struct Credential {
+    priv flags: u32
+    priv kind: u32
+    priv target: u64
+    priv comment: u64
+    priv written_low: u32
+    priv written_high: u32
+    priv blob_bytes: u32
+    priv blob: u64
+    priv persist: u32
+    priv attribute_count: u32
+    priv attributes: u64
+    priv target_alias: u64
+    priv user: u64
+}
+
+@target(os: "windows")
+pub shareable extern service Credentials {
+    fn read(@ptr target: [u16], kind: u32, flags: u32, mut found: u64) -> i32 = "CredReadW";
+    fn write(credential: Credential, flags: u32) -> i32 = "CredWriteW";
+    fn delete(@ptr target: [u16], kind: u32, flags: u32) -> i32 = "CredDeleteW";
+    fn free(credential: u64) = "CredFree";
+    fn last_error() -> u32 = "GetLastError";
+    fn load(mut to: Credential, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut to: [u16], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn erase(at: u64, value: i32, bytes: u64) -> u64 = "memset";
+    /// Copies a buffer onto itself, which returns its address.
+    fn address(@ptr mut to: [u16], @ptr from: [u16], bytes: u64) -> u64 = "memmove";
+}
+
+priv fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+priv fn target_name(service: str, account: str) -> str fails { Error } {
+    let target = "$account.$service"
+    if account.len() > MAXIMUM_USER_BYTES || target.len() > MAXIMUM_TARGET_BYTES { fail .Unavailable }
+    target
+}
+
+priv fn credentials_get(service: str, account: str) -> Option<str> needs { Credentials } fails { Error } {
+    let target = wide(target_name(service, account)?)
+    let found: u64 = 0
+    if Credentials.read(target, GENERIC, 0, mut found) == 0 {
+        if Credentials.last_error() == NOT_FOUND { return .None }
+        fail .Unavailable
+    }
+    defer Credentials.free(found)
+    let credential = Credential { flags: 0, kind: 0, target: 0, comment: 0, written_low: 0, written_high: 0, blob_bytes: 0, blob: 0, persist: 0, attribute_count: 0, attributes: 0, target_alias: 0, user: 0 }
+    let _ = Credentials.load(mut credential, found, 80)
+    let bytes = credential.blob_bytes.to_u64()
+    if bytes == 0 { return .Some("") }
+    let units = Vec.filled<u16>(bytes / 2, 0)
+    let _ = Credentials.copy_out(mut units, credential.blob, bytes / 2 * 2)
+    let _ = Credentials.erase(credential.blob, 0, bytes)
+    if bytes % 2 != 0 { fail .NotText }
+    .Some(std.utf16.utf16_to_utf8_strict(units) catch { _ => fail .NotText })
+}
+
+priv fn credentials_set(service: str, account: str, secret: str) -> () needs { Credentials } fails { Error } {
+    let blob = std.utf16.utf8_to_utf16(secret)
+    if blob.len() * 2 > MAXIMUM_BLOB_BYTES { fail .Unavailable }
+    let target = wide(target_name(service, account)?)
+    let user = wide(account)
+    let comment = wide("keyring v3.6.3")
+    let alias: Vec<u16> = [0]
+    defer keep(blob, target, user, comment, alias)
+    let credential = Credential {
+        flags: 0, kind: GENERIC, target: address(mut target), comment: address(mut comment), written_low: 0, written_high: 0
+        blob_bytes: (blob.len() * 2).to_u32(), blob: address(mut blob), persist: PERSIST_ENTERPRISE
+        attribute_count: 0, attributes: 0, target_alias: address(mut alias), user: address(mut user)
+    }
+    if Credentials.write(credential, 0) == 0 { fail .Unavailable }
+}
+
+/// Keeps buffers alive while Windows reads their addresses.
+priv fn keep(_blob: Vec<u16>, _target: Vec<u16>, _user: Vec<u16>, _comment: Vec<u16>, _alias: Vec<u16>) {}
+
+priv fn address(mut units: Vec<u16>) -> u64 needs { Credentials } {
+    if units.is_empty() { return 0 }
+    let same = units.clone()
+    let bytes = units.len() * 2
+    Credentials.address(mut units, same, bytes)
+}
+
+priv fn credentials_delete(service: str, account: str) -> () needs { Credentials } fails { Error } {
+    let target = wide(target_name(service, account)?)
+    if Credentials.delete(target, GENERIC, 0) == 0 && Credentials.last_error() != NOT_FOUND { fail .Unavailable }
+}

@@ -1,0 +1,128 @@
+namespace core_app.network
+
+/// Ends every lookup after 750 ms. An HTTP client's own limit is its connect timeout.
+priv layer BoundedDns: std.sys.Dns needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, base.net.Detach } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let found = base.net.resolve(host, 0, base.net.Deadline.after(std.time.millis(750)), { => false }) catch {
+            _ => fail std.sys.DnsError.NotFound { host: host.clone() }
+        }
+        found.truncate(MAX_ADDRESSES)
+        let names: Vec<str> = []
+        for address in found { names.push("${address.ip()}") }
+        names
+    }
+}
+
+/// The request as each region's thread sees it. `Current.Of` borrows its token, which a thread cannot.
+priv layer Measuring(move token: core_app.requests.Cancellation): core_app.requests.Current {
+    defer core_app.requests.Cancellation.release(move token)
+    fn cancelled() -> bool { token.cancelled() }
+    fn pause(duration_ns: u64) { let _ = try token.sleep(duration_ns) }
+    fn token() -> core_app.requests.Cancellation { token.share() }
+}
+
+pub fn ping_regions(params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { base.net.Online, std.sys.Env, std.tasks.Tasks, core_app.requests.Current } fails { core_app.Failure } {
+    if core_app.requests.Current.cancelled() { fail core_app.Failure.new("Request cancelled") }
+    let regions = params.index("regions")
+    if !regions.is_array() { fail core_app.Failure.new("network.regions.ping requires a regions array") }
+    if regions.len() > MAX_REGIONS { fail core_app.Failure.new("At most $MAX_REGIONS regions can be measured at once") }
+    let proxy = core_app.proxy.config_from_settings(settings)?
+    let urls: Vec<str> = []
+    for i in 0..regions.len() { urls.push(regions.index_at(i).index("url").str_or("")) }
+    let results: Vec<core_app.json.Value> = []
+    let token = core_app.requests.current()
+    scope {
+        let measuring: Vec<std.tasks.Task<core_app.json.Value, std.tasks.NoError>> = []
+        for url in urls { measuring.push_linear(fork { provide { Measuring(token.share()) } { measure_region(url, proxy) } }) }
+        Vec.drain_with(move measuring) { move task => results.push(std.tasks.Task.join_ok(move task)) }
+    }
+    token.release()
+    if core_app.requests.Current.cancelled() { fail core_app.Failure.new("Request cancelled") }
+    core_app.json.Object.new().with("results", core_app.json.array(move results)).into_value()
+}
+
+priv fn unmeasured(region_url: str, reason: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("url", core_app.json.string(region_url)).with("pingMs", .Null).with("error", core_app.json.string(reason)).into_value()
+}
+
+/// Where a response came from: the peer and our own port. Equal for two responses on one connection.
+@derive(Copy, Eq, Show)
+priv struct ConnectionIdentity { remote: std.sys.SocketAddr, local_port: u16 }
+
+/// The mean HTTPS round trip in milliseconds, null with a reason when there is none, or only null once
+/// the request is cancelled.
+///
+/// A local VPN or transparent proxy completes a TCP handshake itself, so only a response from the
+/// origin measures the region, and only on a connection that was open already. Redirects are not
+/// followed: a fast origin must not be charged for a slow target.
+priv fn measure_region(region_url: str, proxy: Option<core_app.proxy.ProxyConfig>) -> core_app.json.Value needs { base.net.Online, std.sys.Env, core_app.requests.Current } {
+    if core_app.requests.Current.cancelled() { return .Null }
+    match try region_endpoint(region_url) {
+        .Ok(_) => {}
+        .Err(error) => return unmeasured(region_url, error.message)
+    }
+    let options = core_app.proxy.builder_for_config(base.http.Options {
+        timeout: .Some(std.time.seconds(3))
+        connect_timeout: .Some(std.time.seconds(3))
+        idle_timeout: std.time.seconds(30)
+        redirects: 0
+    }, proxy)
+    match move try base.http.Client.new(options) {
+        .Ok(client) => {
+            let result = provide { BoundedDns } { sample_region(client, region_url) }
+            base.http.Client.release(move client)
+            result
+        }
+        .Err(_) => unmeasured(region_url, "HTTPS client unavailable")
+    }
+}
+
+priv fn sample_region(client: base.http.Client, region_url: str) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } {
+    if core_app.requests.Current.cancelled() { return .Null }
+    let .Some(warm_up) = https_round_trip(client, region_url) else { return unmeasured(region_url, "HTTPS warm-up request failed") }
+    let previous = warm_up.1
+    let total: u64 = 0
+    let count: u64 = 0
+    for attempt in 0..3u64 {
+        if core_app.requests.Current.cancelled() { return .Null }
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+        for _ in 0..2u64 {
+            if core_app.requests.Current.cancelled() { return .Null }
+            let .Some(trip) = https_round_trip(client, region_url) else {
+                previous = .None
+                break
+            }
+            if accept_keep_alive_sample(trip.0, trip.1, mut previous) is .Some(sample) {
+                total += sample
+                count += 1
+                break
+            }
+        }
+    }
+    if count == 0 { return unmeasured(region_url, "All HTTPS measurements failed") }
+    core_app.json.Object.new().with("url", core_app.json.string(region_url)).with("pingMs", core_app.json.u64((total + count - 1) / count)).into_value()
+}
+
+/// Any HTTP status is an answer.
+priv fn https_round_trip(client: base.http.Client, region_url: str) -> Option<(u64, Option<ConnectionIdentity>)> needs { base.net.Online, core_app.requests.Current } {
+    let started = std.sys.Clock.now()
+    match move try client.send_until(base.http.Request.new("HEAD", region_url), { => core_app.requests.Current.cancelled() }) {
+        .Ok(response) => {
+            let taken = (std.sys.Clock.now() - started) / 1_000_000
+            let connection: Option<ConnectionIdentity> = match response.connection() {
+                .Some((remote, local_port)) => .Some(ConnectionIdentity { remote, local_port })
+                .None => .None
+            }
+            base.http.Response.release(move response)
+            .Some((taken, connection))
+        }
+        .Err(_) => .None
+    }
+}
+
+/// The sample when it came over the same connection as the one before.
+priv fn accept_keep_alive_sample(sample_ms: u64, connection: Option<ConnectionIdentity>, mut previous: Option<ConnectionIdentity>) -> Option<u64> {
+    let reused = connection.is_some() && connection == previous
+    previous = connection
+    if reused { .Some(sample_ms) } else { .None }
+}

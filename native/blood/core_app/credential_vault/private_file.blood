@@ -1,0 +1,6 @@
+/// Creating a file only this user can read.
+namespace core_app.credential_vault
+
+priv fn write_private_new(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_new(path, 0o600, [text])?
+}

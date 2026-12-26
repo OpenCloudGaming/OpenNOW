@@ -1,0 +1,111 @@
+/// `network_windows_tests.rs`: region pings use the proxy in the Windows Internet Settings. A child process
+/// reads them from a private registry key mapped over HKEY_CURRENT_USER, never the person's own.
+namespace core_app.network
+
+const CURRENT_USER: u64 = 0xffff_ffff_8000_0001
+const WORKER_KEY: str = "OPENNOW_PROXY_REGISTRY_TEST_KEY"
+const KEY_PREFIX: str = "Software\\OpenNOW-ProxyDiscoveryTest-"
+const WORKER_REPORT: str = "isolated native proxy received 8 HEAD requests"
+
+@target(os: "windows")
+priv shareable extern service Registry {
+    fn create(parent: u64, @ptr path: [u16], reserved: u32, class: u64, options: u32, access: u32, security: u64, mut key: u64, mut disposition: u32) -> i32 = "RegCreateKeyExW"
+    fn open(parent: u64, @ptr path: [u16], options: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW"
+    fn set(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u16], bytes: u32) -> i32 = "RegSetValueExW"
+    fn close(key: u64) -> i32 = "RegCloseKey"
+    fn delete_tree(parent: u64, @ptr path: [u16]) -> i32 = "RegDeleteTreeW"
+    fn map_over(predefined: u64, key: u64) -> i32 = "RegOverridePredefKey"
+}
+
+priv fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+/// A key that did not exist and that Windows forgets by itself, or 0.
+priv fn new_volatile_key(parent: u64, path: str) -> u64 needs { Registry } {
+    let key: u64 = 0
+    let disposition: u32 = 0
+    if Registry.create(parent, wide(path), 0, 0, 1, 0xf003f, 0, mut key, mut disposition) != 0 { return 0 }
+    if disposition != 1 {
+        let _ = Registry.close(key)
+        return 0
+    }
+    key
+}
+
+priv fn set_text(key: u64, name: str, text: str) -> bool needs { Registry } {
+    let data = wide(text)
+    Registry.set(key, wide(name), 0, 1, data, (data.len() * 2).to_u32()) == 0
+}
+
+@target(os: "windows")
+test "region pings use the proxy of the Windows settings" {
+    provide { std.sys.Host, base.net.WithHost, std.tasks.PoolTasks, Registry } {
+        if std.sys.Env.var(WORKER_KEY) is .Some(path) {
+            ping_through_registry(path)?
+            return
+        }
+        let path = "$KEY_PREFIX${std.enc.hex_str(base.crypto.random_bytes(16))}"
+        let key = new_volatile_key(CURRENT_USER, path)
+        assert key != 0
+        let ran = try run_worker(path)
+        let closed = Registry.close(key)
+        let deleted = Registry.delete_tree(CURRENT_USER, wide(path))
+        assert closed == 0 && deleted == 0
+        let output = ran?
+        std.sys.Stdio.eprintln("${output.stdout}${output.stderr}")
+        assert output.status == .Code(0)
+        assert output.stdout.contains(WORKER_REPORT)
+    }
+}
+
+/// This test again, in its own process.
+priv fn run_worker(path: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = std.os.args()
+    let environment: Vec<str> = ["$WORKER_KEY=$path"]
+    for entry in std.sys.Env.vars_bytes() { environment.push("${std.text.from_utf8_lossy(entry.key)}=${std.text.from_utf8_lossy(entry.value)}") }
+    command.env = .Some(move environment)
+    command.timeout_ns = 20_000 * MS
+    std.sys.Process.run_status(command)?
+}
+
+priv fn ping_through_registry(path: str) needs { base.net.Online, std.sys.Threads, std.tasks.Tasks, std.sys.Stdio, Registry } fails { std.sys.IoError, std.Malformed } {
+    assert path.starts_with(KEY_PREFIX) && path.len() == KEY_PREFIX.len() + 32
+    assert std.enc.hex_decode_vec(path[KEY_PREFIX.len()..])?.len() == 16
+    let root: u64 = 0
+    assert Registry.open(CURRENT_USER, wide(path), 0, 0xf003f, mut root) == 0
+    let settings = new_volatile_key(root, "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+    assert settings != 0
+    let site = open_site(.Origin(.None))?
+    defer close_site(move site)
+    let enabled: [u16; 2] = [1, 0]
+    assert Registry.set(settings, wide("ProxyEnable"), 0, 4, enabled, 4) == 0
+    assert set_text(settings, "ProxyServer", "localhost:${site.port}") && set_text(settings, "ProxyOverride", "")
+    assert Registry.map_over(CURRENT_USER, root) == 0
+    let url = "http://region.invalid/probe"
+    let outcomes: Vec<Result<core_app.json.Value, str>> = []
+    scope {
+        let serving = fork { serve_site(site) }
+        for text in ["{}", r#"{"sessionProxyEnabled":false,"sessionProxyUrl":"invalid"}"#] {
+            outcomes.push(provide { std.sys.Env.Empty } { ping_or_text(regions_of(url), core_app.json.literal(text)) })
+        }
+        site.stop.notify_all()
+        std.tasks.Task.join_ok(move serving)
+    }
+    assert Registry.map_over(CURRENT_USER, 0) == 0
+    for outcome in outcomes {
+        match outcome {
+            .Ok(result) => assert result.index("results").index_at(0).index("pingMs").as_u64().is_some()
+            .Err(message) => assert message == ""
+        }
+    }
+    let asked = seen(site)
+    assert asked.len() == 8
+    for line in asked { assert line == "HEAD $url HTTP/1.1" }
+    let _ = Registry.close(settings)
+    let _ = Registry.close(root)
+    std.sys.Stdio.write_out("$WORKER_REPORT\n")?
+}

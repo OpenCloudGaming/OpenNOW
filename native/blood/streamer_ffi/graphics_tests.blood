@@ -1,0 +1,217 @@
+namespace streamer_ffi
+
+/// Frames can be made without a decoder on Linux only. A Metal context makes drawing one fail without a GPU.
+priv fn context() -> GraphicsContext {
+    GraphicsContext {
+        version: 3, struct_size: std.mem.size_of<GraphicsContext>(), graphics_api: 3, instance: 1, physical_device: 1, device: 1, queue: 1, queue_family_index: 5
+        enabled_capabilities: 0
+    }
+}
+
+priv fn drawing() -> RecordCommand {
+    RecordCommand {
+        version: 3, struct_size: std.mem.size_of<RecordCommand>(), command_buffer: 1, frame_slot: 2, upscale_width: 0, upscale_height: 0, upscale_sharpness: 10
+        upscale_denoise: 0
+    }
+}
+
+priv fn Rig.show(r: Rig, producer: platform_linux.LinuxGpuFrameProducer, timestamp_us: u64) needs { Host } fails { platform_linux.Error, platform.GraphicsRuntimeError } {
+    let format = platform_linux.StreamFormat.video_default(64, 64)?
+    let luma = platform_linux.FramePlane { data: Vec.filled(4096, 16), stride: 64, rows: 64 }
+    let chroma = platform_linux.FramePlane { data: Vec.filled(2048, 128), stride: 64, rows: 32 }
+    let lease = r.streamer.publisher.context() ?? fail platform.GraphicsRuntimeError.SceneGraphInactive
+    let frame = platform.GraphicsFrame.linux(producer.frame(platform_linux.DecodedVideoFrame.from_planes(format, [luma, chroma], timestamp_us))?)
+    let _ = r.streamer.publisher.publish(lease, move frame)?
+}
+
+test "graphics devices must be of this version and have only known abilities" {
+    let vulkan = GraphicsContext { graphics_api: 2, ..context() }
+    for (bits, image, buffer) in [(0u32, false, false), (1u32, true, false), (2u32, false, true), (3u32, true, true)] {
+        let .Ok(c) = graphics_context(GraphicsContext { enabled_capabilities: bits, ..vulkan }) else { assert false }
+        assert c.api == .Vulkan && c.queue_family_index == 5 && c.vulkan_dmabuf_import_enabled == image && c.vulkan_dmabuf_buffer_import_enabled == buffer
+    }
+    for bad in [
+        GraphicsContext { enabled_capabilities: 4, ..vulkan }, GraphicsContext { graphics_api: 0, ..vulkan }, GraphicsContext { graphics_api: 4, ..vulkan }
+        GraphicsContext { graphics_api: 1, enabled_capabilities: 1, ..vulkan }, GraphicsContext { graphics_api: 3, enabled_capabilities: 2, ..vulkan }
+    ] { assert graphics_context(bad).err() == .Some(.InvalidConfig) }
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        assert c_set_graphics_context(0, r.put(context())) == 1 && c_set_graphics_context(r.handle, 0) == 1
+        for bad in [GraphicsContext { version: 2, ..context() }, GraphicsContext { struct_size: 63, ..context() }] { assert c_set_graphics_context(r.handle, r.put(bad)) == 2 }
+        assert c_set_graphics_context(r.handle, r.put(context())) == 0
+        // The scene graph holds the streamer.
+        assert c_destroy(r.handle) == 11
+        assert c_scene_graph_shutdown(r.handle) == 0 && c_destroy(r.handle) == 0 && c_scene_graph_shutdown(r.handle) == 5
+    } }
+}
+
+test "every graphics fault has its own status" {
+    assert graphics_status(.NoFrame) == .NoFrame && graphics_status(.StaleFrame) == .StaleFrame && graphics_status(.WrongThread) == .WrongThread
+    assert graphics_status(.FrameAlreadyRecorded) == .FrameAlreadyRecorded && graphics_status(.SceneGraphInactive) == .GraphicsUnavailable
+    assert graphics_status(.RecordUnsupported("no DMA-BUF import")) == .GraphicsUnsupported && graphics_status(.RecordFailed("device removed")) == .RenderFailed
+    assert graphics_status(.InvalidContext("")) == .InvalidConfig && graphics_status(.InvalidRenderCommand("")) == .InvalidConfig
+}
+
+test "a drawn frame keeps its colours, and HDR is never eight bits" {
+    for (space, wire_space) in [(platform.GraphicsColorSpace.Sdr709, 0u32), (platform.GraphicsColorSpace.Pq2020, 1u32), (platform.GraphicsColorSpace.Hlg2020, 2u32)] {
+        for (format, wire_format) in [(platform.GraphicsTextureFormat.Rgba8, 1u32), (platform.GraphicsTextureFormat.Rgb10A2, 2u32), (platform.GraphicsTextureFormat.Rgba16Float, 3u32)] {
+            let drawn = platform.GraphicsRecordedFrame {
+                resource: 1, resource_view: 2, texture_format: format, color_space: space, width: 1920, height: 1080, frame_slot: 1, generation: 7, presentation_time_ns: 123456789
+            }
+            let wanted: Result<RecordedFrame, Status> = if wire_space != 0 && wire_format == 1 { .Err(.RenderFailed) } else {
+                .Ok(RecordedFrame {
+                    resource: 1, resource_view: 2, graphics_api: 2, texture_format: wire_format, color_space: wire_space, width: 1920, height: 1080, frame_slot: 1
+                    generation: 7, presentation_time_ns: 123456789
+                })
+            }
+            assert recorded_frame(.Vulkan, drawn) == wanted
+            assert recorded_frame(.Vulkan, platform.GraphicsRecordedFrame { resource: 0, ..drawn }) == .Err(.RenderFailed)
+            assert recorded_frame(.Vulkan, platform.GraphicsRecordedFrame { height: 0, ..drawn }) == .Err(.RenderFailed)
+        }
+    }
+}
+
+test "a frame is acquired, drawn once and let go of" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let producer = platform_linux.LinuxGpuFrameProducer.new(3)?
+        defer producer.release()
+        let (token, info, output) = (r.memory.put_u64s([7]), r.put(FrameInfo { width: 9 }), r.put(RecordedFrame { resource: 9 }))
+        assert c_acquire_latest_frame(h, token, info) == 7 && at<u64>(token) == 0 && at<FrameInfo>(info).width == 0
+        assert c_set_graphics_context(h, r.put(context())) == 0
+        assert c_acquire_latest_frame(h, token, info) == 6
+        r.show(producer, 5)?
+        r.show(producer, 6)?
+        assert r.listener.frames() == 2
+        assert c_acquire_latest_frame(h, token, info) == 0
+        let seen = at<FrameInfo>(info)
+        assert seen.width == 64 && seen.height == 64 && seen.sequence == 2 && seen.presentation_time_ns == 6000 && seen.sender_timing_flags == 0
+        let frame = at<u64>(token)
+        for bad in [
+            RecordCommand { version: 2, ..drawing() }, RecordCommand { struct_size: 32, ..drawing() }, RecordCommand { upscale_sharpness: 16, ..drawing() }
+            RecordCommand { upscale_denoise: 21, ..drawing() }
+        ] { assert c_record_frame(h, frame, r.put(bad), output) == 2 }
+        assert at<RecordedFrame>(output) == RecordedFrame {}
+        assert c_record_frame(h, 0, r.put(drawing()), output) == 1 && c_record_frame(h, frame, 0, output) == 1
+        assert c_record_frame(h, frame, r.put(drawing()), output) == 10
+        assert c_record_frame(h, frame, r.put(drawing()), output) == 12
+        assert c_release_frame(frame) == 0 && c_release_frame(frame) == 9 && c_release_frame(0) == 1
+        assert c_record_frame(h, frame, r.put(drawing()), output) == 9
+
+        r.show(producer, 7)?
+        assert c_acquire_latest_frame(h, token, info) == 0 && c_scene_graph_shutdown(h) == 0
+        assert c_record_frame(h, at<u64>(token), r.put(drawing()), output) == 7 && c_release_frame(at<u64>(token)) == 0
+    } }
+}
+
+test "a frame carries what its sender said, unless that is in doubt" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let producer = platform_linux.LinuxGpuFrameProducer.new(3)?
+        defer producer.release()
+        assert c_set_graphics_context(h, r.put(context())) == 0
+        let (token, info) = (r.memory.put_u64s([0]), r.put(FrameInfo {}))
+        let timing = r.streamer.presentation.share()
+        defer timing.release()
+        timing.activate(7, 120, false, 0, false)
+        let said = [
+            transport.SenderFrameTiming { capture_time_us: 0 }
+            transport.SenderFrameTiming { capture_time_us: std.u32.MAX, sender_paced: .Some(0), presentation_time_us: .Some(0) }
+            transport.SenderFrameTiming { capture_time_us: 42, sender_paced: .Some(9), presentation_time_us: .Some(std.u64.MAX) }
+        ]
+        for i in 0..3u64 {
+            let time_us = (i + 1) * 8_333
+            timing.register_source(7, .Some(100 + i.to_u32()), time_us, 1_000_000, .Some(said[i]), std.sys.Clock.now())
+            r.show(producer, time_us)?
+            assert c_acquire_latest_frame(h, token, info) == 0 && c_release_frame(at<u64>(token)) == 0
+            let seen = at<FrameInfo>(info)
+            assert seen.presentation_time_ns == time_us * 1000 && seen.sender_frame_index == 100 + i.to_u32() && seen.sender_generation == 7
+            assert seen.sender_scene_epoch == timing.config().scene_epoch && seen.sender_capture_time_us == said[i].capture_time_us
+            assert seen.sender_paced == (said[i].sender_paced ?? 0).to_u32() && seen.sender_presentation_time_us == (said[i].presentation_time_us ?? 0)
+            assert seen.sender_timing_flags == (if i == 0 { 1u32 } else { 7u32 })
+        }
+        for doubt in 0..9u64 {
+            timing.activate(20 + doubt, 120, false, 0, false)
+            let known = 20 + doubt
+            let time_us = 100_000 + doubt * 10_000
+            let now = std.sys.Clock.now()
+            let simple = transport.SenderFrameTiming { capture_time_us: 0 }
+            timing.register_source(known, .Some(1), time_us, 1_000_000, .Some(simple), if doubt == 8 { now.saturating_sub(3_000_000_000) } else { now })
+            match doubt {
+                0 => timing.register_source(known, .Some(2), time_us, 1_000_000, .Some(simple), now)
+                1 => timing.invalidate_scene()
+                2 => timing.set_feedback_mode(1)
+                3 => timing.deactivate()
+                4 => timing.register_source(known, .Some(2), time_us, 1_000_000, .None, now)
+                5 => timing.register_source(known, .Some(2), time_us * 100 + 1, 100_000_000, .Some(simple), now)
+                7 => timing.activate(50, 120, false, 0, false)
+                _ => {}
+            }
+            r.show(producer, if doubt == 6 { time_us + 5_000 } else { time_us })?
+            assert c_acquire_latest_frame(h, token, info) == 0 && c_release_frame(at<u64>(token)) == 0
+            let seen = at<FrameInfo>(info)
+            assert seen.width == 64 && seen.sender_timing_flags == 0 && seen.sender_generation == 0 && seen.sender_frame_index == 0 && seen.sender_scene_epoch == 0
+        }
+        assert c_scene_graph_shutdown(h) == 0
+    } }
+}
+
+test "the shell reads the presentation policy and reports what it showed" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let empty = PresentationConfig {
+            version: 1, struct_size: std.mem.size_of<PresentationConfig>(), generation: 0, scene_epoch: 0, active: 7, fps: 0, cloud_gsync: 0, feedback_mode: 0, sender_pacing: 7
+        }
+        // Only the first two fields may be read before they are known to fit.
+        let prefix = r.put(Prefix { version: 1, struct_size: 16 })
+        assert c_get_presentation_config(h, prefix) == 2 && c_submit_presentation_sample(h, prefix) == 2
+        assert c_get_presentation_config(h, r.put(PresentationConfig { version: 0, ..empty })) == 2
+        let output = r.put(empty)
+        assert c_get_presentation_config(0, output) == 1 && c_get_presentation_config(h, 0) == 1
+        assert c_get_presentation_config(h, output) == 0 && at<PresentationConfig>(output).active == 0 && at<PresentationConfig>(output).sender_pacing == 0
+        let timing = r.streamer.presentation.share()
+        defer timing.release()
+        timing.activate(42, 120, false, 1, true)
+        timing.register_source(42, .Some(1), 900, 90_000, .Some(transport.SenderFrameTiming { capture_time_us: 0 }), std.sys.Clock.now())
+        assert c_get_presentation_config(h, output) == 0
+        let c = at<PresentationConfig>(output)
+        assert c.generation == 42 && c.active == 1 && c.fps == 120 && c.cloud_gsync == 0 && c.feedback_mode == 1 && c.sender_pacing == 1
+
+        timing.activate(42, 120, true, 1, true)
+        let good = PresentationSample {
+            version: 1, struct_size: std.mem.size_of<PresentationSample>(), generation: 42, scene_epoch: timing.config().scene_epoch, presentation_time_ns: 1_000_000
+            render_duration_ns: 1_000, render_present_to_complete_ns: 2_000, completion_age_ns: 0, vsync_interval_ns: 0, completion_kind: 3, valid_fields: 15
+        }
+        assert c_submit_presentation_sample(h, r.put(good)) == 0 && c_submit_presentation_sample(h, 0) == 1
+        assert c_submit_presentation_sample(h, r.put(PresentationSample { completion_kind: 1, ..good })) == 9
+        assert c_submit_presentation_sample(h, r.put(PresentationSample { valid_fields: 11, ..good })) == 9
+        timing.invalidate_scene()
+        assert c_submit_presentation_sample(h, r.put(good)) == 9
+        assert c_submit_presentation_sample(h, r.put(PresentationSample { struct_size: 0, ..good })) == 2
+    } }
+}
+
+test "Vulkan devices are refused without an address, and once destroyed" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        assert c_vulkan_device_create(0) == 1 && c_vulkan_device_info(0, 0) == 1 && c_vulkan_device_destroy(0) == 1
+        let memory = platform_linux.sys.Scratch.new()
+        defer memory.release()
+        let output = memory.put_u64s([7])
+        let made = c_vulkan_device_create(output)
+        if made == 0 {
+            let device = at<u64>(output)
+            let info = memory.reserve(std.mem.size_of<VulkanDeviceInfo>())
+            assert c_vulkan_device_info(device, info) == 0 && at<VulkanDeviceInfo>(info).device != 0
+            assert c_vulkan_device_destroy(device) == 0 && c_vulkan_device_destroy(device) == 5
+        } else { assert made == 7 && at<u64>(output) == 0 }
+    } }
+}

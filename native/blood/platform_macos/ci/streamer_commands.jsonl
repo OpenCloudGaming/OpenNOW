@@ -1,0 +1,8 @@
+{"id":"hello","type":"hello","protocolVersion":8}
+{"id":"audio","type":"audioDevices"}
+{"id":"stats","type":"stats-toggle"}
+{"id":"odd","type":"nope"}
+{"id":"paused","type":"input-paused","paused":true}
+{"id":"clip","type":"clip-save"}
+{"id":"stop","type":"stop","reason":"test"}
+{"id":"shutdown","type":"shutdown","reason":"test"}

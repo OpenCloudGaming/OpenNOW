@@ -1,0 +1,235 @@
+/// The rolling buffer behind "save clip": the last seconds of compressed media, always starting at a
+/// keyframe. The media threads feed it and never wait for it.
+namespace platform
+
+const FRAME_OVERHEAD: u64 = 256
+priv const MAX_FRAMES: u64 = 32_768
+priv const SECOND_NS: u64 = 1_000_000_000
+
+struct ReplayFrame {
+    frame: EncodedFrame
+    /// Since the buffer started.
+    time_ns: u64
+}
+
+/// Frames taken for one export. Until it is released its bytes count against the replay budget, also
+/// for the next session, and no second export can start.
+pub linear struct ReplaySnapshot {
+    frames: std.VecDeque<ReplayFrame>
+    session: u64
+    current: Shared<std.sync.Atomic<u64>>
+    reserved: Shared<std.sync.Atomic<u64>>
+}
+
+/// Whether the session the frames came from has ended.
+pub fn ReplaySnapshot.cancelled(s: ReplaySnapshot) -> bool { s.current.with { c => c.load(.Acquire) } != s.session }
+
+pub fn ReplaySnapshot.release(move s: ReplaySnapshot) {
+    let ReplaySnapshot { frames, current, reserved, .. } = move s
+    frames.clear()
+    reserved.with { r => r.store(0, .Release) }
+    Shared.release_atomic(move current)
+    Shared.release_atomic(move reserved)
+}
+
+struct ReplayClock {
+    timestamp: u64
+    rate: u32
+    time_ns: u64
+    codec: MediaCodec
+}
+
+/// Moves to the frame's timestamp, or returns `None` when the frame does not continue this clock.
+fn ReplayClock.advance(mut c: ReplayClock, frame: EncodedFrame) -> Option<u64> {
+    if frame.clock_rate_hz == 0 || c.rate != frame.clock_rate_hz || c.codec != frame.codec { return .None }
+    let delta: u64 = 0
+    if c.timestamp <= 0xFFFF_FFFF && frame.timestamp <= 0xFFFF_FFFF {
+        delta = frame.timestamp.wrapping_sub(c.timestamp) & 0xFFFF_FFFF
+    } else {
+        if frame.timestamp < c.timestamp { return .None }
+        delta = frame.timestamp - c.timestamp
+    }
+    let rate = c.rate.to_u64()
+    if delta > rate * 10 { return .None }
+    c.time_ns += (delta * SECOND_NS + rate / 2) / rate
+    c.timestamp = frame.timestamp
+    .Some(c.time_ns)
+}
+
+@derive(Copy)
+priv enum Tick {
+    At(u64)
+    Unclocked
+    Broken
+}
+
+/// A frame's time by its sender's clock, which starts where its first frame arrived.
+priv fn tick(mut slot: Option<ReplayClock>, frame: EncodedFrame, arrival_ns: u64) -> Tick {
+    if slot.is_some() {
+        let .Some(clock) = std.mem.replace(mut slot, .None) else { return .Broken }
+        let advanced = clock.advance(frame)
+        slot = .Some(move clock)
+        return match advanced { .Some(time_ns) => .At(time_ns), .None => .Broken }
+    }
+    if frame.clock_rate_hz == 0 { return .Unclocked }
+    slot = .Some(ReplayClock { timestamp: frame.timestamp, rate: frame.clock_rate_hz, time_ns: arrival_ns, codec: frame.codec.clone() })
+    .At(arrival_ns)
+}
+
+/// Idle, and without memory, unless `config.enabled` is set.
+struct ReplayBuffer {
+    config: protocol.ReplayBufferConfig
+    origin: std.time.Instant
+    frames: std.VecDeque<ReplayFrame>
+    bytes: u64 = 0
+    video: Option<ReplayClock> = .None
+    audio: Option<ReplayClock> = .None
+    latest_ns: u64 = 0
+}
+
+fn ReplayBuffer.new(config: protocol.ReplayBufferConfig, origin: std.time.Instant) -> ReplayBuffer {
+    ReplayBuffer { config, origin, frames: std.VecDeque.new<ReplayFrame>() }
+}
+
+fn ReplayBuffer.idle() -> ReplayBuffer {
+    ReplayBuffer.new(protocol.ReplayBufferConfig { enabled: false, duration_secs: 0, memory_bytes: 0 }, std.time.Instant { ns: 0 })
+}
+
+priv fn ReplayBuffer.reset(mut b: ReplayBuffer, now: std.time.Instant) { b = ReplayBuffer.new(b.config, now) }
+
+priv fn retained_bytes(frame: EncodedFrame) -> u64 { frame.data.len() + frame.mid.len() + FRAME_OVERHEAD }
+
+priv fn ReplayBuffer.pop_front(mut b: ReplayBuffer) {
+    if b.frames.pop_front() is .Some(dropped) { b.bytes -= retained_bytes(dropped.frame) }
+}
+
+priv fn ReplayBuffer.over_limit(b: ReplayBuffer, budget: u64) -> bool {
+    if b.bytes > budget || b.frames.len() > MAX_FRAMES { return true }
+    match b.frames.front() {
+        .Some(first) => b.latest_ns.saturating_sub(first.time_ns) > b.config.duration_secs * SECOND_NS
+        .None => false
+    }
+}
+
+priv fn ReplayBuffer.starts_mid_chain(b: ReplayBuffer) -> bool {
+    match b.frames.front() { .Some(first) => !first.frame.keyframe || first.frame.is_audio(), .None => false }
+}
+
+/// Keeps a copy of `frame` within the memory budget that `reserved` bytes of a running export leave.
+fn ReplayBuffer.push(mut b: ReplayBuffer, frame: EncodedFrame, reserved: u64, now: std.time.Instant) {
+    if !frame.contiguous {
+        b.reset(now)
+        return
+    }
+    let arrival_ns = now.ns.saturating_sub(b.origin.ns)
+    let clocked = if frame.is_audio() { tick(mut b.audio, frame, arrival_ns) } else { tick(mut b.video, frame, arrival_ns) }
+    let time_ns: u64 = match clocked {
+        .At(time_ns) => time_ns
+        .Unclocked => return
+        .Broken => {
+            b.reset(now)
+            return
+        }
+    }
+    b.latest_ns = std.num.max(b.latest_ns, time_ns)
+    if b.frames.front() is .Some(first) && time_ns < first.time_ns { return }
+    if b.frames.is_empty() && (frame.is_audio() || !frame.keyframe) { return }
+    let budget = b.config.memory_bytes.saturating_sub(reserved)
+    let bytes = retained_bytes(frame)
+    if bytes > budget {
+        b.reset(now)
+        return
+    }
+    b.frames.push_back(ReplayFrame { frame: frame.clone(), time_ns })
+    b.bytes += bytes
+    while b.over_limit(budget) { b.pop_front() }
+    while b.starts_mid_chain() { b.pop_front() }
+}
+
+/// A handle to one pipeline's replay buffer. `reserved` is the budget every pipeline in the process
+/// shares, so an export from the last session still counts against this one.
+linear struct ReplayTap {
+    enabled: Shared<std.sync.Atomic<bool>>
+    reset: Shared<std.sync.Atomic<bool>>
+    session: Shared<std.sync.Atomic<u64>>
+    reserved: Shared<std.sync.Atomic<u64>>
+    buffer: Shared<std.sync.Mutex<ReplayBuffer>>
+}
+
+fn ReplayTap.new(move reserved: Shared<std.sync.Atomic<u64>>) -> ReplayTap {
+    ReplayTap {
+        enabled: Shared.new_atomic<bool>(false)
+        reset: Shared.new_atomic<bool>(false)
+        session: Shared.new_atomic<u64>(0)
+        reserved: move reserved
+        buffer: Shared.new_mutex(ReplayBuffer.idle())
+    }
+}
+
+fn ReplayTap.share(t: ReplayTap) -> ReplayTap {
+    ReplayTap { enabled: t.enabled.share(), reset: t.reset.share(), session: t.session.share(), reserved: t.reserved.share(), buffer: t.buffer.share() }
+}
+
+fn ReplayTap.release(move t: ReplayTap) {
+    let ReplayTap { enabled, reset, session, reserved, buffer } = move t
+    Shared.release_atomic(move enabled)
+    Shared.release_atomic(move reset)
+    Shared.release_atomic(move session)
+    Shared.release_atomic(move reserved)
+    Shared.release_mutex(move buffer)
+}
+
+fn ReplayTap.start(t: ReplayTap, config: protocol.ReplayBufferConfig) needs { std.sys.Clock } {
+    t.stop()
+    if !config.enabled { return }
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    t.buffer.with_mutex { mut buffer => buffer = ReplayBuffer.new(config, now) }
+    t.enabled.with { e => e.store(true, .Release) }
+}
+
+/// Drops the buffer and cancels an export that is still running.
+fn ReplayTap.stop(t: ReplayTap) {
+    t.enabled.with { e => e.store(false, .Release) }
+    t.buffer.with_mutex { mut buffer => buffer = ReplayBuffer.idle() }
+    let _ = t.session.with { s => s.fetch_add(1, .AcqRel) }
+    t.reset.with { r => r.store(false, .Release) }
+}
+
+/// Never waits: a frame that finds the buffer in use breaks the chain, so the buffer starts over.
+fn ReplayTap.publish(t: ReplayTap, frame: EncodedFrame) needs { std.sys.Clock } {
+    if !t.enabled.with({ e => e.load(.Acquire) }) { return }
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    let reserved = t.reserved.with { r => r.load(.Acquire) }
+    let kept = t.buffer.try_with_mutex { mut buffer =>
+        if t.reset.with({ r => r.swap(false, .AcqRel) }) { buffer.reset(now) }
+        if buffer.config.enabled { buffer.push(frame, reserved, now) }
+        true
+    }
+    if kept.is_none() { t.reset.with { r => r.store(true, .Release) } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayRefusal { NotEnabled, AlreadySaving, NotReady }
+
+pub fn ReplayRefusal.code(r: ReplayRefusal) -> str {
+    match r { .NotEnabled => "replay-not-enabled", .AlreadySaving => "clip-already-saving", .NotReady => "replay-not-ready" }
+}
+
+/// Takes every buffered frame for an export. The buffer goes on from the next keyframe.
+fn ReplayTap.snapshot(t: ReplayTap) -> ReplaySnapshot needs { std.sys.Clock } fails { ReplayRefusal } {
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    let (frames, session) = t.buffer.with_mutex { mut buffer =>
+        if t.reset.with({ r => r.swap(false, .AcqRel) }) { buffer.reset(now) }
+        (buffer.take(t.reserved)?, t.session.with({ s => s.load(.Acquire) }))
+    }
+    ReplaySnapshot { frames: move frames, session, current: t.session.share(), reserved: t.reserved.share() }
+}
+
+priv fn ReplayBuffer.take(mut b: ReplayBuffer, reserved: Shared<std.sync.Atomic<u64>>) -> std.VecDeque<ReplayFrame> fails { ReplayRefusal } {
+    if !b.config.enabled { fail ReplayRefusal.NotEnabled }
+    if reserved.with({ r => r.load(.Acquire) }) != 0 { fail ReplayRefusal.AlreadySaving }
+    if b.frames.is_empty() { fail ReplayRefusal.NotReady }
+    reserved.with { r => r.store(b.bytes, .Release) }
+    b.bytes = 0
+    std.mem.replace(mut b.frames, std.VecDeque.new<ReplayFrame>())
+}

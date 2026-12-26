@@ -1,0 +1,92 @@
+/// What the windows of Windows and macOS decide, without their decoders.
+namespace platform
+
+test "AV1 stays on Direct3D 11 unless Direct3D 12 is asked for by name" {
+    for (codec, allows_12, allows_11, has_12, wants_12) in [
+        (MediaVideoCodec.H264, true, true, true, true), (.H265, true, true, true, true), (.Av1, true, true, true, false), (.Av1, true, false, false, true)
+        (.H264, true, true, false, false), (.H264, true, false, false, true), (.H264, false, true, true, false), (.H265, false, false, true, false)
+    ] {
+        assert (windows_graphics_api(codec, allows_12, allows_11, has_12) == .D3d12) == wants_12
+    }
+    assert windows_backend_name(.D3d12, .Hardware) == "Media Foundation hardware/D3D11-on-12/D3D12/WASAPI"
+    assert windows_backend_name(.D3d11, .Hardware) == "Media Foundation hardware/D3D11/WASAPI"
+    assert windows_backend_name(.D3d12, .Software) == "Media Foundation software/D3D11/WASAPI"
+}
+
+test "the Windows picture lies in the shell's window, and is hidden without a place" {
+    let rect = protocol.RenderSurfaceRect { x: -5, y: 7, width: 0, height: 360 }
+    let shown = protocol.RenderSurface { rect: .Some(rect), visible: true, window_handle: .Some("0x2a") }
+    assert windows_target(.Some(shown.clone()))? is .Owned(window) && window.visible && window.parent == platform_windows.WindowHandle.new(42)
+    assert windows_target(.Some(shown.clone()))? is .Owned(window) && window.bounds == platform_windows.Bounds { x: -5, y: 7, width: 2, height: 360 }
+    let hidden: Vec<Option<protocol.RenderSurface>> = [.None, .Some(protocol.RenderSurface { visible: false, ..shown.clone() }), .Some(protocol.RenderSurface { rect: .None, ..shown.clone() })]
+    for surface in hidden { assert windows_target(surface.clone())? is .Owned(window) && !window.visible && window.parent.is_none() }
+    assert (try windows_target(.Some(protocol.RenderSurface { window_handle: .None, ..shown.clone() }))) == .Err(MediaError { message: "visible native surface is missing the shell window handle" })
+    assert (try windows_target(.Some(protocol.RenderSurface { window_handle: .Some("none"), ..shown }))).is_err()
+}
+
+test "the macOS window is placed in points, from the shell's pixels" {
+    let bounds = protocol.RenderSurfaceRect { x: 101, y: -50, width: 1920, height: 1 }
+    assert mac_window_bounds(bounds, 2.0) == protocol.RenderSurfaceRect { x: 51, y: -25, width: 960, height: 2 }
+    assert mac_window_bounds(bounds, 1.0) == protocol.RenderSurfaceRect { x: 101, y: -50, width: 1920, height: 2 }
+    // A scale no display has counts as the nearest one that could be.
+    assert mac_window_bounds(bounds, 0.0) == protocol.RenderSurfaceRect { x: 202, y: -100, width: 3840, height: 2 }
+}
+
+test "the Windows feed asks for one keyframe per gap, and a queued keyframe ends the gap" {
+    provide { std.sys.Host, std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let f = WindowsFeed { pipeline: r.session.pipeline.share(), bridge: WindowsBridge.new() }
+        defer f.release()
+        let (key, delta) = (frame_of(.H264, 1, [1], true), frame_of(.H264, 2, [2], false))
+        assert f.bridge.is_desynced() && !f.bridge.uses_software()
+        f.settle(delta, "h264", .Ok(.DroppedOldest))
+        assert r.next() == .Some(.QueueDropped { media: "d3d11-video", count: 8 })
+        assert r.next() == .Some(.RequestKeyframe { mid: "video", reason: "D3D11 input queue overflow" })
+        f.settle(delta, "h264", .Ok(.Backpressured))
+        assert r.next() == .Some(.QueueDropped { media: "d3d11-video", count: 1 }) && r.next().is_none()
+        // The queue was cleared for it, so it is a fresh start.
+        f.settle(key, "h264", .Ok(.DroppedOldest))
+        assert r.next() == .Some(.QueueDropped { media: "d3d11-video", count: 7 }) && r.next() is .Some(.VideoFrameAccepted { keyframe: true, .. })
+        assert !f.bridge.is_desynced()
+        f.settle(delta, "h264", .Ok(.Queued))
+        assert r.next() is .Some(.VideoFrameAccepted { keyframe: false, .. })
+        f.settle(delta, "h264", .Ok(.Paused))
+        assert r.next().is_none() && !f.bridge.is_desynced()
+        f.settle(delta, "h264", .Err(.WorkerDisconnected))
+        assert r.next() is .Some(.DecoderError { codec: "h264", .. })
+        assert r.next() == .Some(.RequestKeyframe { mid: "video", reason: "D3D11 decoder rejected an access unit" }) && f.bridge.is_desynced()
+    } }
+}
+
+test "a Windows feed without its backend waits for a keyframe, and hands over to software" {
+    provide { std.sys.Host, std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let f = WindowsFeed { pipeline: r.session.pipeline.share(), bridge: WindowsBridge.new() }
+        defer f.release()
+        let clock = AdaptiveSampleClock.new(60)
+        f.offer(frame_of(.H264, 1, [1], false), mut clock)
+        assert r.next().is_none()
+        f.offer(frame_of(.H264, 2, [1], true), mut clock)
+        assert r.next() == .Some(.RequestKeyframe { mid: "video", reason: "D3D11 backend is unavailable" })
+        f.bridge.go_on_in_software()
+        let _ = f.pipeline.video.push(frame_of(.H264, 5, [1], true))
+        assert f.run_video() is .Some(rest) && rest.frame_index == .Some(5)
+    } }
+}
+
+@target(os: "macos")
+test "sound of a macOS window that went on in software is left to Opus" {
+    provide { std.sys.Host, std.Unsafe } { provide { MediaHost } {
+        let r = Rig.new(MediaStreamConfig.new())
+        defer r.release()
+        let owner = std.sync.Channel.unbounded<MacCommand>()
+        defer std.sync.Channel.close_drain(move owner) { move command => command.release() }
+        let f = MacFeed { pipeline: r.session.pipeline.share(), media: MacMedia.new(owner.sink(), true) }
+        defer f.release()
+        f.media.go_on_in_software()
+        let _ = f.pipeline.audio.push(frame_of(.Opus { channels: 2 }, 3, [1], true))
+        assert f.run_audio() is .Some(rest) && rest.frame_index == .Some(3)
+    } }
+}

@@ -1,0 +1,105 @@
+/// Playback through alsa-lib.
+namespace platform_linux
+
+priv const SND_PCM_STREAM_PLAYBACK: i32 = 0
+priv const SND_PCM_ACCESS_RW_INTERLEAVED: i32 = 3
+priv const SND_PCM_FORMAT_FLOAT_LE: i32 = 14
+priv const SND_PCM_NONBLOCK: i32 = 1
+priv const ALSA_LATENCY_US: u32 = 50_000
+priv const ESTRPIPE: i32 = 86
+
+/// The addresses of the alsa-lib functions playback calls.
+@derive(Copy)
+struct AlsaFns { open: u64, set_params: u64, writei: u64, recover: u64, drop: u64, close: u64, strerror: u64 }
+
+linear struct AlsaSink {
+    priv library: sys.Library
+    fns: AlsaFns
+    priv handle: u64
+    priv muted: Shared<std.sync.Atomic<bool>>
+    priv silence: Vec<f32>
+    priv channels: u64
+}
+
+fn AlsaSink.open(config: AudioConfig, muted: Shared<std.sync.Atomic<bool>>) -> AlsaSink needs { Host } fails { Error } {
+    let fixed = config.output_name("alsa:")
+    if fixed is .Some(_) { require_device(config.output_device, alsa_devices()?)? }
+    let device = fixed ?? config.alsa_device.clone()
+    let library = open_alsa()?
+    errdefer library.release()
+    let fns = match library.symbols([c"snd_pcm_open", c"snd_pcm_set_params", c"snd_pcm_writei", c"snd_pcm_recover", c"snd_pcm_drop", c"snd_pcm_close", c"snd_strerror"]) {
+        .Ok(at) => AlsaFns { open: at[0], set_params: at[1], writei: at[2], recover: at[3], drop: at[4], close: at[5], strerror: at[6] },
+        .Err(reason) => fail Error.unavailable(.Alsa, reason.clone()),
+    }
+    if std.bytes.of_str(device).contains(0) { fail Error.invalid("ALSA device contains an embedded NUL") }
+    let handle = fns.open_pcm(device, config)?
+    AlsaSink {
+        library: move library, fns, handle
+        muted: muted.share()
+        silence: Vec.filled<f32>(config.sample_rate.to_u64() * config.channels.to_u64() * OPUS_MAX_FRAME_MS / 1000, 0.0)
+        channels: config.channels.to_u64()
+    }
+}
+
+fn open_alsa() -> sys.Library needs { Host } fails { Error } {
+    match sys.Library.open([c"libasound.so.2", c"libasound.so"]) {
+        .Ok(opened) => opened,
+        .Err(reason) => fail Error.unavailable(.Alsa, reason.clone()),
+    }
+}
+
+priv fn AlsaFns.open_pcm(f: AlsaFns, device: str, config: AudioConfig) -> u64 needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let handle: u64 = 0
+    let status = sys.Alsa.open(f.open, mut handle, s.put_str(device), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK)
+    if status < 0 { fail Error.unavailable(.Alsa, f.error(status)) }
+    if handle == 0 { fail Error.backend(.Alsa, "ALSA returned a null PCM handle") }
+    status = sys.Alsa.set_params(f.set_params, handle, SND_PCM_FORMAT_FLOAT_LE, SND_PCM_ACCESS_RW_INTERLEAVED, config.channels.to_u32(), config.sample_rate, 1, ALSA_LATENCY_US)
+    if status < 0 {
+        let _ = sys.Alsa.end(f.close, handle)
+        fail Error.unavailable(.Alsa, f.error(status))
+    }
+    handle
+}
+
+priv fn AlsaFns.error(f: AlsaFns, code: i32) -> str needs { Host } {
+    let text = sys.Alsa.strerror(f.strerror, code)
+    if text == 0 { "ALSA error $code" } else { sys.c_string(text) }
+}
+
+fn AlsaSink.write(a: AlsaSink, pcm: [f32], cancelled: () -> bool) -> AudioWriteStatus needs { Host } fails { Error } {
+    let offset: u64 = 0
+    let deadline = std.sys.Clock.now() + AUDIO_WRITE_TIMEOUT_NS
+    while offset < pcm.len() {
+        if cancelled() { fail .QueueClosed }
+        if std.sys.Clock.now() >= deadline {
+            fail .OutputStalled { subsystem: .Alsa, reason: "PCM output did not complete within 250 ms" }
+        }
+        let count = std.num.min(pcm.len() - offset, a.silence.len())
+        let samples = if is_muted(a.muted) { a.silence.view_of()[0..count] } else { pcm[offset..offset + count] }
+        let written = sys.Alsa.writei(a.fns.writei, a.handle, samples, count / a.channels)
+        if written < 0 {
+            let code = written.to_i32()
+            if code == -sys.EAGAIN {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            if code == -ESTRPIPE { fail .DeviceLost { subsystem: .Alsa, reason: "PCM output was suspended" } }
+            let recovered = sys.Alsa.recover(a.fns.recover, a.handle, code, 1)
+            if recovered < 0 { fail .DeviceLost { subsystem: .Alsa, reason: a.fns.error(recovered) } }
+            continue
+        }
+        if written == 0 { fail Error.backend(.Alsa, "zero-length PCM write") }
+        offset += written.to_u64() * a.channels
+    }
+    .Accepted
+}
+
+fn AlsaSink.release(move a: AlsaSink) needs { Host } {
+    let AlsaSink { library, fns, handle, muted, .. } = move a
+    let _ = sys.Alsa.end(fns.drop, handle)
+    let _ = sys.Alsa.end(fns.close, handle)
+    muted.release_atomic()
+    library.release()
+}

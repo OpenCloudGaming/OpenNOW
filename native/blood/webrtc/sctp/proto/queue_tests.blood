@@ -1,0 +1,180 @@
+namespace webrtc.sctp.proto
+
+@derive(Copy)
+priv enum Piece { Whole, Begin, Middle, End }
+
+priv fn chunk(tsn: u32, bytes: u64) -> DataChunk { DataChunk { tsn, user_data: Vec.filled(bytes, 0) } }
+
+/// `tsn` only names the chunk here; the pending queue does not look at it.
+priv fn piece(tsn: u32, unordered: bool, kind: Piece) -> DataChunk {
+    let c = chunk(tsn, 10)
+    c.unordered = unordered
+    c.beginning_fragment = kind is .Whole || kind is .Begin
+    c.ending_fragment = kind is .Whole || kind is .End
+    c
+}
+
+test "the in-flight queue counts bytes and pops in order" {
+    let q = InflightQueue.new()
+    let bytes: u64 = 0
+    for i in 0u32..3 {
+        q.push(chunk(i, 10 + i.to_u64()))
+        bytes += 10 + i.to_u64()
+        assert q.n_bytes() == bytes
+        assert q.len() == i.to_u64() + 1
+    }
+    for i in 0u32..3 {
+        assert q.pop(i + 1).is_none()
+        let c = q.pop(i)
+        assert c is .Some(_)
+        if c is .Some(x) { assert x.tsn == i }
+    }
+    assert q.is_empty() && q.n_bytes() == 0
+    q.push(chunk(3, 13))
+    q.push(chunk(4, 14))
+    assert q.n_bytes() == 27
+    assert q.pop(3).is_some() && q.pop(4).is_some()
+    assert q.is_empty() && q.n_bytes() == 0
+}
+
+test "in-flight tsns are found across the wrap and after many pops" {
+    let q = InflightQueue.new()
+    let first: u32 = 0xFFFF_FFF0
+    for i in 0u32..300 { q.push(chunk(first.wrapping_add(i), 1)) }
+    for i in 0u32..250 {
+        let found = q.find(first.wrapping_add(i))
+        assert found is .Some(_)
+        if found is .Some(at) { assert q.items[at].tsn == first.wrapping_add(i) }
+        assert q.pop(first.wrapping_add(i)).is_some()
+        assert q.find(first.wrapping_add(i)).is_none()
+    }
+    assert q.len() == 50 && q.n_bytes() == 50
+    assert q.find(first.wrapping_add(299)).is_some()
+    assert q.find(first.wrapping_add(300)).is_none()
+}
+
+priv fn retransmits(q: InflightQueue, tsn: u32) -> bool {
+    match q.find(tsn) { .Some(i) => q.items[i].retransmit, .None => false }
+}
+
+test "everything but acknowledged chunks is marked for retransmission" {
+    let q = InflightQueue.new()
+    for i in 1u32..4 { q.push(chunk(i, 10)) }
+    if q.find(2) is .Some(i) { assert q.mark_as_acked(i) == 10 }
+    q.mark_all_to_retransmit()
+    assert retransmits(q, 1) && !retransmits(q, 2) && retransmits(q, 3)
+}
+
+test "an acknowledgement cancels a retransmission" {
+    let q = InflightQueue.new()
+    for i in 1u32..5 { q.push(chunk(i, 10)) }
+    q.mark_all_to_retransmit()
+    for tsn in [2u32, 4] { if q.find(tsn) is .Some(i) { let _ = q.mark_as_acked(i) } }
+    assert retransmits(q, 1) && !retransmits(q, 2) && retransmits(q, 3) && !retransmits(q, 4)
+}
+
+priv fn receive(mut q: ReceivedTsns, tsn: u32, cumulative_tsn: u32) -> bool {
+    if !q.can_push(tsn, cumulative_tsn) { return false }
+    q.push(tsn)
+    true
+}
+
+test "gap blocks" {
+    let q = ReceivedTsns.new()
+    for tsn in 1u32..7 { assert receive(mut q, tsn, 0) }
+    assert q.gap_ack_blocks(0) == [GapAckBlock { start: 1, end: 6 }]
+    assert receive(mut q, 8, 0) && receive(mut q, 9, 0)
+    assert q.gap_ack_blocks(0) == [GapAckBlock { start: 1, end: 6 }, GapAckBlock { start: 8, end: 9 }]
+    assert !receive(mut q, 9, 0) && !receive(mut q, 0, 0)
+}
+
+test "gap blocks across the wrap" {
+    let q = ReceivedTsns.new()
+    let cumulative: u32 = 0xFFFF_FFFD
+    for tsn in [1u32, 0xFFFF_FFFF, 0, 4] { assert receive(mut q, tsn, cumulative) }
+    assert q.gap_ack_blocks(cumulative) == [GapAckBlock { start: 2, end: 4 }, GapAckBlock { start: 7, end: 7 }]
+}
+
+test "the last tsn received" {
+    let q = ReceivedTsns.new()
+    assert q.last().is_none()
+    assert receive(mut q, 20, 0) && q.last() == .Some(20)
+    assert receive(mut q, 21, 0) && q.last() == .Some(21)
+    assert receive(mut q, 19, 0) && q.last() == .Some(21)
+}
+
+/// The payload bytes that wait in the queue.
+priv fn waiting(q: PendingQueue) -> u64 {
+    let n: u64 = 0
+    for i in 0..q.ordered.len() { if q.ordered.get(i) is .Some(c) { n += c.user_data.len() } }
+    for i in 0..q.unordered.len() { if q.unordered.get(i) is .Some(c) { n += c.user_data.len() } }
+    n
+}
+
+/// Takes chunks until the queue is empty and says which they were.
+priv fn drain(mut q: PendingQueue) -> Vec<u32> {
+    let order: Vec<u32> = []
+    while q.pop() is .Some(c) { order.push(c.tsn) }
+    order
+}
+
+test "the pending queue counts bytes and keeps the order" {
+    let q = PendingQueue.new()
+    assert q.pop().is_none() && q.next_len().is_none()
+    for i in 0u32..3 {
+        q.push(piece(i, false, .Whole))
+        assert waiting(q) == 10 * (i.to_u64() + 1)
+    }
+    assert q.next_len() == .Some(10)
+    assert drain(mut q) == [0, 1, 2]
+    assert waiting(q) == 0 && q.is_empty()
+    q.push(piece(3, false, .Whole))
+    q.push(piece(4, false, .Whole))
+    assert waiting(q) == 20
+    assert drain(mut q) == [3, 4]
+}
+
+test "unordered messages go first" {
+    let q = PendingQueue.new()
+    for i in 0u32..4 { q.push(piece(i, i % 2 == 1, .Whole)) }
+    assert waiting(q) == 40
+    assert drain(mut q) == [1, 3, 0, 2]
+    assert waiting(q) == 0
+}
+
+test "fragments stay together" {
+    let q = PendingQueue.new()
+    for unordered in [false, true] {
+        let base: u32 = if unordered { 3 } else { 0 }
+        q.push(piece(base, unordered, .Begin))
+        q.push(piece(base + 1, unordered, .Middle))
+        q.push(piece(base + 2, unordered, .End))
+    }
+    assert drain(mut q) == [3, 4, 5, 0, 1, 2]
+}
+
+test "a message that was started is finished first" {
+    let q = PendingQueue.new()
+    q.push(piece(0, false, .Begin))
+    let first = q.pop()
+    assert first is .Some(_)
+    q.push(piece(1, true, .Whole))
+    q.push(piece(2, false, .Middle))
+    q.push(piece(3, false, .End))
+    assert drain(mut q) == [2, 3, 1]
+}
+
+test "streams with pending data" {
+    let q = PendingQueue.new()
+    let c = piece(0, true, .Whole)
+    c.stream_identifier = 7
+    q.push(move c)
+    assert q.contains_stream(7) && !q.contains_stream(0)
+}
+
+test "serial numbers" {
+    assert sna32lt(0xFFFF_FFFF, 0) && !sna32lt(0, 0xFFFF_FFFF) && sna32gt(0, 0xFFFF_FFFF)
+    assert sna32lte(5, 5) && sna32gte(5, 5) && !sna32lt(5, 5) && !sna32gt(5, 5)
+    assert sna16lt(0xFFFF, 0) && sna16gt(0, 0xFFFF) && sna16lte(3, 3)
+    assert padding_size(4) == 0 && padding_size(5) == 3 && padding_size(7) == 1
+}

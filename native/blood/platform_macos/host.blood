@@ -1,0 +1,27 @@
+/// The services every call that touches the system needs.
+namespace platform_macos
+
+/// What a function that touches macOS lists in `needs`. Everything here is stateless and
+/// shareable, so worker threads can use it.
+pub bundle Host = {
+    std.sys.Clock.Live,
+    std.sys.SystemStdio,
+    std.sys.Threads.Live,
+    platform_macos.AppKit,
+    platform_macos.AudioObjects,
+    platform_macos.AudioUnits,
+    platform_macos.Cf,
+    platform_macos.ColorKeys,
+    platform_macos.DecoderSymbols,
+    platform_macos.DisplayLink,
+    platform_macos.Media,
+    platform_macos.Metal,
+    platform_macos.MetalFx,
+    platform_macos.OpusSys,
+    platform_macos.Toolbox,
+    objc.Runtime,
+    objc.TryRuntime,
+    objc.DarwinAutoreleasePool,
+    objc.BlockSys,
+    objc.DarwinBlockRuntime,
+}

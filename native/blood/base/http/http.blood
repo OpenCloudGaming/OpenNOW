@@ -1,0 +1,80 @@
+/// A blocking HTTP/1.1 client that behaves as the Rust core's reqwest does: the same proxies, redirects,
+/// timeouts, connection reuse and request bytes. See README.md for the reqwest-to-Blood table.
+namespace base.http
+
+/// Header names are lower case, as they are sent.
+@derive(Eq, Show) pub struct Header { pub name: str, pub value: str }
+
+/// The part of an exchange that failed.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// The request could not be built, so nothing was sent.
+    Builder
+    Request
+    Redirect
+    /// The status and headers arrived but the body did not.
+    Body
+}
+
+@derive(Eq, Show)
+pub enum Cause {
+    TimedOut
+    Cancelled
+    Dns
+    Connect(std.sys.IoKind)
+    Tls(str)
+    /// The proxy refused or broke the connection.
+    Proxy(str)
+    Io(std.sys.IoKind)
+    /// The peer sent something that is not HTTP.
+    Malformed(str)
+    /// A redirect was refused.
+    Refused(str)
+    Invalid(str)
+}
+
+@derive(Eq, Show) pub struct Error { pub stage: Stage, pub cause: Cause }
+
+/// The text of `reqwest::Error` after `without_url()`. It never contains a URL or server data.
+pub fn Error.message(e: Error) -> str {
+    match e.stage {
+        .Builder => "builder error"
+        .Request => "error sending request"
+        .Redirect => "error following redirect"
+        .Body => "error decoding response body"
+    }
+}
+
+pub fn Error.is_timeout(e: Error) -> bool { e.cause is .TimedOut }
+
+/// Which network step failed: `timeout`, `dns`, `tls` or `connect`. The core's `transport_failure`.
+pub fn Error.failed_step(e: Error) -> Option<str> {
+    match e.cause {
+        .TimedOut => .Some("timeout")
+        .Dns => .Some("dns")
+        .Tls(_) => .Some("tls")
+        .Connect(_) | .Proxy(_) => .Some("connect")
+        _ => .None
+    }
+}
+
+priv fn never() -> bool { false }
+
+priv fn cause_of(e: base.net.Error) -> Cause {
+    match e {
+        .TimedOut => .TimedOut
+        .Cancelled => .Cancelled
+        .Dns => .Dns
+        .Connect(kind) => .Connect(kind)
+        .Io(kind) => .Io(kind)
+        .Tls(reason) => .Tls(reason.clone())
+    }
+}
+
+/// The first value of a header, whatever the case of `name`.
+pub fn find_header(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}

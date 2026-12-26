@@ -1,0 +1,35 @@
+/// The statistics message of a WebRTC session, once a second.
+namespace engine.webrtc
+
+struct Telemetry {
+    window_started: std.time.Instant
+    frames: u64 = 0
+    bytes: u64 = 0
+    previous_socket_bytes: u64 = 0
+    peak_bitrate_mbps: f64 = 0.0
+    transport: transport.peer.TransportStats = transport.peer.TransportStats {}
+    decode_timings: Option<platform.DecodeTimingsReport> = .None
+}
+
+fn Telemetry.new(now: std.time.Instant) -> Telemetry { Telemetry { window_started: now } }
+
+/// Counts a video frame the decoder took.
+fn Telemetry.accepted(mut t: Telemetry, bytes: u32) {
+    t.frames = t.frames.saturating_add(1)
+    t.bytes = t.bytes.saturating_add(bytes.to_u64())
+}
+
+/// The message for a window that is at least a second old, which starts the next one.
+fn Telemetry.sample(mut t: Telemetry, now: std.time.Instant) -> Option<engine.json.Object> {
+    let elapsed = engine.time.since(t.window_started, now)
+    if elapsed < engine.TELEMETRY_INTERVAL { return .None }
+    let out = engine.media_telemetry(elapsed, t.frames, t.bytes, t.transport.socket_receive_bytes, mut t.previous_socket_bytes, mut t.peak_bitrate_mbps)
+    out.set("pingMs", engine.session.measured(t.transport.ping_ms))
+    out.set("jitterMs", engine.session.measured(t.transport.jitter_ms))
+    out.set("packetLossPercent", engine.session.measured(t.transport.packet_loss_percent))
+    engine.session.add_decode_timings(mut out, t.decode_timings)
+    t.window_started = now
+    t.frames = 0
+    t.bytes = 0
+    .Some(out)
+}

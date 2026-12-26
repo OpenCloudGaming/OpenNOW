@@ -1,0 +1,83 @@
+namespace platform_linux
+
+test "H.264 has no colour queries and no device" {
+    provide { std.Unsafe } { provide { Host } {
+        assert vaapi_device_for_profile(.H264, .TenBit420) is .None
+        assert vaapi_device_for_profile(.H264, .EightBit420) is .None
+        assert vaapi_probe_color_support(.H264) == VaapiColorSupport {}
+    } }
+    let queried = false
+    let support = color_support_from(.H264) { _ => queried = true; true }
+    assert !queried && support == VaapiColorSupport {}
+}
+
+test "each codec queries its own profile and format per depth" {
+    let requested: Vec<VaapiQuery> = []
+    let support = color_support_from(.H265) { q => requested.push(q); q.profile == 18 }
+    assert requested == [VaapiQuery { profile: 17, rt_format: 0x1 }, VaapiQuery { profile: 18, rt_format: 0x100 }].to_vec()
+    assert !support.eight_bit_420 && support.ten_bit_420
+    let av1 = color_support_from(.Av1) { q => q.rt_format == 0x1 }
+    assert av1.eight_bit_420 && !av1.ten_bit_420
+    assert VaapiDepth.EightBit420.query(.H265) == .Some(VaapiQuery { profile: 17, rt_format: 0x1 })
+    assert VaapiDepth.TenBit420.query(.H265) == .Some(VaapiQuery { profile: 18, rt_format: 0x100 })
+    assert VaapiDepth.EightBit420.query(.Av1) == .Some(VaapiQuery { profile: 32, rt_format: 0x1 })
+    assert VaapiDepth.TenBit420.query(.Av1) == .Some(VaapiQuery { profile: 32, rt_format: 0x100 })
+    assert VaapiDepth.EightBit420.query(.H264) is .None && VaapiDepth.TenBit420.query(.H264) is .None
+}
+
+test "colour support aggregates each query independently" {
+    for codec in [VideoCodec.H265, VideoCodec.Av1] {
+        assert color_support_from(codec) { _ => false } == VaapiColorSupport {}
+        assert color_support_from(codec) { _ => true } == VaapiColorSupport { eight_bit_420: true, ten_bit_420: true }
+    }
+}
+
+test "device selection skips failed devices and takes the first supported one" {
+    let probed: Vec<str> = []
+    let chosen = select_render_node(["a", "b", "c", "d"]) { path =>
+        probed.push(path.clone())
+        if path == "a" { .Some(false) } else if path == "b" { .None } else { .Some(true) }
+    }
+    assert probed == ["a", "b", "c"].to_vec() && chosen == .Some("c")
+    assert select_render_node(["a", "b"]) { _ => .Some(false) } is .None
+    assert select_render_node(["a", "b"]) { _ => .None } is .None
+}
+
+/// `handle` is the address of two numbers: the descriptor, and whether it was open at termination.
+@target(os: "linux")
+@c_fn("opennow_linux_test_va_terminate")
+priv fn va_terminate(handle: u64) -> i32 {
+    provide { sys.C } {
+        let open = sys.C.fcntl(sys.load_u64(handle).to_i32(), 1, 0) != -1
+        sys.store_u64(handle + 8, if open { 1 } else { 2 })
+        0
+    }
+}
+
+@target(os: "linux")
+@c_fn("opennow_linux_test_va_max")
+priv fn va_max(_handle: u64) -> i32 { 0 }
+
+priv extern service VaTestSymbols {
+    @c_symbol("opennow_linux_test_va_terminate") fn terminate() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("opennow_linux_test_va_max") fn max() -> std.ffi.CFn<fn(u64) -> i32>;
+}
+
+test "a display is terminated before its render node is closed" {
+    provide { std.Unsafe } { provide { Host, VaTestSymbols } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let fd = sys.C.open(s.put_str("/dev/null"), sys.O_RDWR | sys.O_CLOEXEC, 0)
+        assert fd >= 0
+        let handle = s.put_u64s([fd.to_u64(), 0])
+        let library = VaapiLibrary {
+            get_display: 0, initialize: 0, terminate: VaTestSymbols.terminate().raw(), max_entrypoints: VaTestSymbols.max().raw()
+            query_entrypoints: 0, get_attributes: 0
+        }
+        let display = VaapiDisplay { library, handle, fd }
+        assert !display.supports(VaapiQuery { profile: 17, rt_format: 1 })
+        display.release()
+        assert sys.load_u64(handle + 8) == 1
+        assert sys.C.fcntl(fd, 1, 0) == -1
+    } }
+}

@@ -34,7 +34,8 @@ function Invoke-OpenNowSignTool {
 function Get-OpenNowReleaseBinaries {
     param([Parameter(Mandatory)][string]$Root)
 
-    $names = @(Get-Content (Join-Path $PSScriptRoot "windows-release-binaries.txt"))
+    $names = @(Get-Content (Join-Path $PSScriptRoot "windows-release-binaries.txt")) +
+        @(Get-Content (Join-Path $PSScriptRoot "windows-blood-binaries.txt"))
     $files = @(Get-ChildItem $Root -Recurse -File)
     foreach ($name in $names) {
         $matches = @($files | Where-Object Name -EQ $name)
@@ -69,6 +70,18 @@ function Assert-OpenNowStandaloneUpdateHelper {
     }
 }
 
+function Assert-OpenNowVisualCppRuntime {
+    param([Parameter(Mandatory)][string]$Root)
+
+    # A clean Windows does not have these, and without them no program in the package starts.
+    $application = Get-ChildItem $Root -Recurse -File -Filter OpenNOW.exe
+    foreach ($name in @("vcruntime140.dll", "msvcp140.dll")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $application.DirectoryName $name) -PathType Leaf)) {
+            throw "The Visual C++ runtime is missing beside OpenNOW.exe: $name"
+        }
+    }
+}
+
 function Assert-OpenNowSignedPackage {
     param(
         [Parameter(Mandatory)][string]$Root,
@@ -85,6 +98,7 @@ function Assert-OpenNowSignedPackage {
             throw "Packaged $($file.Name) differs from the signed deployment copy"
         }
     }
+    Assert-OpenNowVisualCppRuntime -Root $Root
     Get-ChildItem $Root -Recurse -File -Filter *.exe | ForEach-Object {
         Invoke-OpenNowSignTool verify /pa /all $_.FullName
     }
@@ -105,4 +119,5 @@ function Assert-OpenNowPackagePayload {
             throw "Packaged $($file.Name) differs from the deployment copy"
         }
     }
+    Assert-OpenNowVisualCppRuntime -Root $Root
 }

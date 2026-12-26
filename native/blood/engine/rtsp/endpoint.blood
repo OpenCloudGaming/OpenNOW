@@ -1,0 +1,44 @@
+/// Checks and rewrites the RTSPS endpoint a session names.
+namespace engine.rtsp
+
+/// Where to connect: the WebSocket URL, and the target RTSP requests name.
+@derive(Eq, Show)
+pub struct EndpointUrls {
+    pub websocket: str
+    pub target: str
+}
+
+priv fn invalid_endpoint(message: str) -> NvstRtspError { NvstRtspError.new("invalid-rtsps-endpoint", message) }
+
+pub fn rtsp_endpoint_urls(endpoint: str) -> EndpointUrls fails { NvstRtspError } {
+    if endpoint.starts_with("rtsp://") {
+        fail NvstRtspError.new("nvst-raw-rtsp-unsupported", "Raw RTSP signaling is not supported by the NVST WebSocket client")
+    }
+    if !endpoint.starts_with("rtsps://") { fail invalid_endpoint("Unsupported RTSPS endpoint scheme") }
+    let .Some(uri) = engine.uri.parse(endpoint) else { fail invalid_endpoint("Invalid RTSPS endpoint") }
+    let .Some(authority) = uri.authority else { fail invalid_endpoint("Invalid RTSPS endpoint") }
+    if authority.contains("@") || endpoint.contains("#") || has_control(endpoint) {
+        fail invalid_endpoint("RTSPS endpoint contains invalid authority or characters")
+    }
+    let bracketed = authority.starts_with("[")
+    let host_end = (try std.text.find(authority, if bracketed { "]" } else { ":" })).ok()
+    let split = match host_end { .Some(at) => if bracketed { at + 1 } else { at }, .None => authority.len() }
+    let host = engine.text.cut(authority, 0, split)
+    if bracketed && (try std.sys.Ipv6Addr.parse(engine.text.cut(host, 1, host.len() - 1))).ok() is .None {
+        fail invalid_endpoint("RTSPS endpoint IPv6 host is invalid")
+    }
+    let port: u16 = 322
+    if split < authority.len() {
+        let explicit = engine.text.strip_prefix(engine.text.cut(authority, split, authority.len()), ":") ?? ""
+        let .Some(n) = engine.text.parse_u16(explicit) else { fail invalid_endpoint("RTSPS endpoint port is invalid") }
+        port = n
+    }
+    if port == 0 { fail invalid_endpoint("RTSPS endpoint port is zero") }
+    EndpointUrls { websocket: "wss://$host:$port/rtsp", target: "rtsps://$host:$port" }
+}
+
+/// `char::is_control`: the C0 and C1 controls and DEL.
+priv fn has_control(s: str) -> bool {
+    for c in std.text.chars(s) { if c < 32 || (c >= 127 && c < 160) { return true } }
+    false
+}

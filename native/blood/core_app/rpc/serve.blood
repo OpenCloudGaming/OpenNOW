@@ -1,0 +1,171 @@
+/// Reads requests from standard input and runs each on its own thread.
+namespace core_app.rpc
+
+const MAXIMUM_LINE_BYTES: u64 = 1024 * 1024
+
+/// What a request's thread takes with it.
+priv struct Job {
+    core: Shared<Core>
+    permit: core_app.requests.Permit
+    id: str
+    method: str
+    params: core_app.json.Value
+    output: Output
+}
+
+/// The threads that still run, or have ended since the last look.
+pub struct Workers {
+    pub threads: Vec<std.sys.Thread<()>>
+}
+
+pub fn Workers.new() -> Workers { Workers { threads: Vec.new_linear<std.sys.Thread<()>>() } }
+
+/// Waits for every request to end.
+pub fn Workers.join(move w: Workers) {
+    let Workers { threads } = move w
+    Vec.drain_with(move threads) { move thread => std.sys.Thread.join(move thread) }
+}
+
+/// Lets go of the threads that have ended.
+pub fn Workers.reap(mut w: Workers) {
+    let i: u64 = 0
+    while i < w.threads.len() {
+        if std.sys.Thread.is_finished(w.threads[i]) {
+            match move (try w.threads.swap_remove(i)) { .Ok(thread) => std.sys.Thread.join(move thread), .Err(_) => () }
+        } else { i += 1 }
+    }
+}
+
+/// Answers requests until the shell closes standard input. A malformed message ends the program:
+/// the shell and the core no longer agree on where a message starts.
+pub fn serve(core: Shared<Core>, output: Output, mut workers: Workers) -> () needs { Machine } fails { core_app.Failure } {
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAXIMUM_LINE_BYTES))
+    loop {
+        let read = lines.next_line() catch {
+            std.io.TooLong { .. } => fail core_app.Failure.new("protocol line exceeds the size limit")
+            std.Malformed { .. } => fail core_app.Failure.new("stream did not contain valid UTF-8")
+            std.sys.IoError { path, kind } => fail core_app.Failure.new(core_app.io_text(std.sys.IoError { path, kind }))
+        }
+        let .Some(line) = read else { return }
+        workers.reap()
+        accept(core, output, mut workers, line)?
+    }
+}
+
+priv fn accept(core: Shared<Core>, output: Output, mut workers: Workers, line: str) -> () needs { Machine } fails { core_app.Failure } {
+    let message = core_app.json.parse_str(line) catch { _ => fail core_app.Failure.new("malformed JSON protocol message") }
+    let id: str = message.index("id").str_or("")
+    let kind = message.index("type")
+    if kind.is_str("cancel") {
+        core.with { c => c.requests.cancel(id) }
+        return
+    }
+    if kind.is_str("ack") {
+        core.with { c => c.requests.acknowledge(id) }
+        return
+    }
+    if !kind.is_str("request") { fail core_app.Failure.new("unknown protocol message") }
+    let method: str = message.index("method").str_or("")
+    let params = message.remove("params") ?? core_app.json.empty_object()
+    if id.is_empty() || method.is_empty() {
+        let _ = output.refuse(id, "invalid_request", "Request requires string id and method")
+        return
+    }
+    match move core.with({ c => c.requests.admit(id, method) }) {
+        .Some(permit) => {
+            let job = Job { core: core.share(), permit: move permit, id: id.clone(), method, params: move params, output: output.share() }
+            let options = std.sys.Thread.Options { name: .Some("opennow-rpc-$id") }
+            match move std.sys.Thread.spawn(move job, options, { move started => run_request(move started) }) {
+                .Ok(thread) => workers.threads.push_linear(move thread)
+                .Err(refused) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move refused
+                    end_job(move arg)
+                    fail core_app.Failure.new(core_app.io_text(error))
+                }
+            }
+        }
+        .None => { let _ = output.refuse(id, "busy", "Core request limit reached") }
+    }
+}
+
+priv fn end_job(move job: Job) needs { base.net.Online } {
+    let Job { core, permit, output, .. } = move job
+    core.with { c => c.requests.vacate(permit) }
+    permit.release()
+    output.release()
+    Shared.release_with(move core) { move last => last.release() }
+}
+
+priv fn run_request(move job: Job) needs { Machine } {
+    job.core.with { c => run_job(c, job) }
+    end_job(move job)
+}
+
+priv fn run_job(c: Core, job: Job) needs { Machine } {
+    let request = Request { core: job.core.share(), id: job.id.clone(), method: job.method.clone(), params: job.params.clone(), output: job.output.share() }
+    provide { std.sys.Env.Fixed(c.environment.clone()) } {
+        provide { core_app.keyring.Keyring.System(c.bus), core_app.requests.Current.Of(job.permit.token) } {
+            c.run(move request, job.permit.token)
+        }
+    }
+}
+
+/// Runs one admitted request to its last message.
+pub fn Core.run(c: Core, move request: Request, token: core_app.requests.Cancellation) needs { Work } {
+    let started = std.sys.Clock.now()
+    let result = try c.dispatch_live(request)
+    let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+    c.diagnostics.record("rpc", request.method, "${outcome_text(request, result)} durationMs=$elapsed_ms")
+    if request.method == "session.create" {
+        let title = request.params.index("title").str_or("")
+        c.diagnostics.record("activity", "game_launch", "title=$title appId=${request.params.index("appId").str_or("")}")
+    }
+    let Request { core, id, method, output, .. } = move request
+    defer Shared.release_with(move core) { move last => last.release() }
+    let cancelled = token.cancelled()
+    let published = is_settings_method(method) && result.is_ok()
+    if method == "session.create" {
+        complete_session_create(id, token, move result, output, { session_id, accepted =>
+            let cleanup = try c.gfn.finish_session_create(session_id, accepted)
+            let code = match cleanup { .Ok(_) => "ok", .Err(e) => e.code }
+            c.diagnostics.record("session", "allocation-handoff", "accepted=$accepted cleanup=$code")
+            cleanup
+        })
+    } else {
+        c.publish_update_state(method, result, output)
+        if core_services.push.is_reconciled_after(method) { c.reconcile_push() }
+        if !cancelled && !published { output.publish(id, move result) }
+    }
+    output.release()
+}
+
+/// Dispatches a request that was not cancelled before it started, and marks DLSS games in catalogs.
+priv fn Core.dispatch_live(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    let answer = c.dispatch(request)?
+    if request.method.starts_with("catalog.") { c.gfn.annotate_dlss(mut answer.value, c.settings_now()) }
+    answer
+}
+
+/// Whether a failure of the method is worth a reason in the log.
+priv fn explains_failures(method: str) -> bool {
+    for prefix in ["session.", "catalog.", "network.", "streamer.", "auth."] { if method.starts_with(prefix) { return true } }
+    method == "account.subscription.get"
+}
+
+/// The request's outcome as the diagnostics log records it.
+priv fn outcome_text(request: Request, result: Result<Answer, core_gfn.gfn.ServiceError>) -> str {
+    let out: str = match result {
+        .Ok(_) => "outcome=ok"
+        .Err(e) => match upstream_http_status(e.message) { .Some(status) => "outcome=${e.code} httpStatus=$status", .None => "outcome=${e.code}" }
+    }
+    if request.method == "catalog.store.presentation" {
+        let section: str = request.params.index("section").str_or("")
+        if section == "panels" || section == "marquee" || section == "filters" || section == "newlyAdded" { out.push(" section=$section") }
+    }
+    if result is .Err(e) && explains_failures(request.method) && e.code != "cancelled" {
+        out.push(" reason=")
+        out.push(core_services.diagnostics.runtime_failure_reason(e.message))
+    }
+    out
+}

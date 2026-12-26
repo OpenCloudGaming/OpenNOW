@@ -1,0 +1,95 @@
+namespace platform
+
+/// Files of one 6x4 picture, with what Rust's `image` crate makes of them: as it is, at 4x3 and at 12x8.
+priv struct CursorFile { name: str, file: str, plain: str, smaller: str, larger: str }
+
+priv const CURSOR_FILES: [CursorFile; 6] = [
+    CursorFile {
+        name: "a PNG", file: "iVBORw0KGgoAAAANSUhEUgAAAAYAAAAECAYAAACtBE5DAAAALUlEQVR4nGNkYGBnUGVlsEXHLNymDLLcrMLoGFlCDQWjSVjKcrNa2nKzWsoCAHyWCABl9zP9AAAAAElFTkSuQmCC"
+        plain: "000007002505073d4a0a077a6f0f07b7941407f4b91907310b35071d303a1a5a553f2d977a4440d49f495311c44e664e166a073a3b6f2d77607453b4857979f1aa7e9f2ecf83c56b219f075746a440946ba979d190aeb20eb5b3eb4bdab82488"
+        smaller: "11120920451911757b2019b4ae2721661e51124252583a988860639bbc678b462c911a655f9862a7959fac5ac9a68468"
+        larger: "000007000901070f1c04072e2e06074c4109076b530b0789660e07a8781007c68b1307e59d1507c3b0180762b9190731030d07070c0f08171f110b3531140d5444160f7256191291691b14af7b1e16be8e2019bca0231b9bb3251e59bc261f380828071612290b25242c1244372e1962493120815c33279f6e362ebe813835ac933b3c6ba63d4449b8404b48c1414e470e42072417440d342a4619523c4925714f4b318f614e3cae745048cc865354ab99556049ab586c28be5a7846c75b7e55135d07331d5e0f422f6120614263317f5466419e676852bc796b62db8c6d73b99e708458b1729436c375a555cc76ad641977074122791251357b276f477e3c8e5a8052ac6c8367bb7f857db991889298a48aa756b68dad45c98fa263d2909d721e9207502893145f3a962e7e4d98489c5f9b62bb729d7da984a0976897a2b146a9a5cb45bca7b553ceaa6f72d7ab4c81219f07572aa015663da332854fa54ea362a86bc274aa87a087ada43f99afc01dacb2dd3cbeb4b95ad1b75679dab82488"
+    }
+    CursorFile {
+        name: "a PNG with a palette", file: "iVBORw0KGgoAAAANSUhEUgAAAAYAAAAEBAMAAABfKlNwAAAAHlBMVEUQEwdiJxowOhoWagc7by0hnwdKCgdgdFMAAAAAAAAof5nEAAAACHRSTlMep1o6d1d6tJyZURcAAAAYSURBVHicY2BIZGBgEmBgMClgYAhgYAAACxABaB3XNG0AAAAASUVORK5CYII="
+        plain: "1013071e1013071e4a0a077a62271aa71013071e1013071e1013071e303a1a5a62271aa71013071e1013071e1013071e166a073a3b6f2d77607453b41013071e1013071e1013071e219f07571013071e1013071e1013071e1013071e1013071e"
+        smaller: "141709253e180e69371b0f5f1013071e204712434a492b87191a0c2e1013071e1d6b0b46222c174013160a231013071e"
+        larger: "1013071e1013071e1013071e1f1107353c0c076350110c855c20159c4e22158525180c401013071e1013071e1013071e1013071e12150822161a0b29261a0c4342140c6f4f150e854e1e13853e1e126b1f170b381013071e1013071e1013071e1013071e161a0b2922291240352c155f4f2415884e1e1385321a0e571f170b38151408271013071e1013071e1013071e122907251a300d342a4019523e442174563e26984d302087241d0f411013071e1013071e1013071e1013071e1013071e155407331d580f422f5e206142622f8056613ea14c4d358c242616431013071e1013071e1013071e1013071e1013071e197707411f6f0e492a601c5937592b6c455b39833d4a32721f25153a1013071e1013071e1013071e1013071e1013071e1e9207501d7809491c440e3b1d2a1338222b18401f25153a15190c271013071e1013071e1013071e1013071e1013071e219f07571d7c07491436072c1013071e1013071e1013071e1013071e1013071e1013071e1013071e1013071e1013071e"
+    }
+    CursorFile {
+        name: "a grey PNG", file: "iVBORw0KGgoAAAANSUhEUgAAAAYAAAAECAAAAACIbxGfAAAAJElEQVR4nGNk5OPj4+NjURIQFBAQYFEWEhIWEmJREhEVEf0OABfLArGqGNAVAAAAAElFTkSuQmCC"
+        plain: "010101ff0f0f0fff1d1d1dff2b2b2bff393939ff474747ff232323ff333333ff444444ff545454ff646464ff747474ff464646ff585858ff6a6a6aff7d7d7dff8f8f8fffa1a1a1ff686868ff7c7c7cff919191ffa5a5a5ffbababaffb1b1b1ff"
+        smaller: "111111ff252525ff3b3b3bff4f4f4fff3b3b3bff535353ff6c6c6cff848484ff656565ff818181ff9e9e9effadadadff"
+        larger: "010101ff050505ff0c0c0cff131313ff1a1a1aff212121ff282828ff2f2f2fff363636ff3d3d3dff444444ff474747ff0a0a0aff0d0d0dff141414ff1c1c1cff232323ff2a2a2aff323232ff393939ff404040ff474747ff4f4f4fff525252ff1b1b1bff1e1e1eff262626ff2e2e2eff363636ff3e3e3eff464646ff4e4e4eff555555ff5d5d5dff656565ff696969ff2c2c2cff303030ff383838ff414141ff494949ff525252ff5a5a5aff626262ff6b6b6bff737373ff7b7b7bff7f7f7fff3d3d3dff424242ff4a4a4aff535353ff5c5c5cff656565ff6e6e6eff777777ff808080ff898989ff919191ff969696ff4f4f4fff535353ff5c5c5cff666666ff6f6f6fff797979ff828282ff8c8c8cff959595ff9d9d9dffa2a2a2ffa5a5a5ff606060ff646464ff6e6e6eff787878ff828282ff8c8c8cff969696ffa0a0a0ffaaaaaaffafafafffaeaeaeffadadadff686868ff6d6d6dff777777ff818181ff8c8c8cff969696ffa0a0a0ffaaaaaaffb5b5b5ffb8b8b8ffb3b3b3ffb1b1b1ff"
+    }
+    CursorFile {
+        name: "a BMP", file: "Qk2GAAAAAAAAADYAAAAoAAAABgAAAAQAAAABABgAAAAAAFAAAADEDgAAxA4AAAAAAAAAAAAAB58hQKRGealrsq6Q67O1JLjaAAAHahYtbztTdGB5eYWffqrFg88AAAc1Cxo6MC0/VUBEelNJn2ZOxAAABwAABwUlBwpKBw9vBxSUBxm5AAA="
+        plain: "000007ff250507ff4a0a07ff6f0f07ff941407ffb91907ff0b3507ff303a1aff553f2dff7a4440ff9f4953ffc44e66ff166a07ff3b6f2dff607453ff857979ffaa7e9fffcf83c5ff219f07ff46a440ff6ba979ff90aeb2ffb5b3ebffdab824ff"
+        smaller: "111209ff451911ff7b2019ffae2721ff1e5112ff52583aff886063ffbc678bff2c911aff5f9862ff959facffc9a684ff"
+        larger: "000007ff090107ff1c0407ff2e0607ff410907ff530b07ff660e07ff781007ff8b1307ff9d1507ffb01807ffb91907ff030d07ff0c0f08ff1f110bff31140dff44160fff561912ff691b14ff7b1e16ff8e2019ffa0231bffb3251effbc261fff082807ff12290bff242c12ff372e19ff493120ff5c3327ff6e362eff813835ff933b3cffa63d44ffb8404bffc1414eff0e4207ff17440dff2a4619ff3c4925ff4f4b31ff614e3cff745048ff865354ff995560ffab586cffbe5a78ffc75b7eff135d07ff1d5e0fff2f6120ff426331ff546641ff676852ff796b62ff8c6d73ff9e7084ffb17294ffc375a5ffcc76adff197707ff227912ff357b27ff477e3cff5a8052ff6c8367ff7f857dff918892ffa48aa7ffb68dadffc98fa2ffd2909dff1e9207ff289314ff3a962eff4d9848ff5f9b62ff729d7dff84a097ff97a2b1ffa9a5cbffbca7b5ffceaa6fffd7ab4cff219f07ff2aa015ff3da332ff4fa54eff62a86bff74aa87ff87ada4ff99afc0ffacb2ddffbeb4b9ffd1b756ffdab824ff"
+    }
+    CursorFile {
+        name: "an icon with bitmaps", file: "AAABAAMAAwMAAAEAIABYAAAANgAAAAYEAAABACAAmAAAAI4AAAAFBQAAAQAYAAgAAAAmAQAAKAAAAAMAAAAGAAAAAQAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdqFjotbzt3U3RgtAc1Cx0aOjBaLT9VlwcAAAAHBSU9BwpKegAAAAAAAAAAgAAAACgAAAAGAAAACAAAAAEAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHnyFXQKRGlHmpa9GyrpAO67O1SyS42ogHahY6LW87d1N0YLR5eYXxn36qLsWDz2sHNQsdGjowWi0/VZdARHrUU0mfEWZOxE4HAAAABwUlPQcKSnoHD2+3BxSU9AcZuTEgAAAAEAAAAAgAAACEAAAAeHh4eHh4eHg="
+        plain: "000007002505073d4a0a077a6f0f07b7941407f4b91907000b35071d303a1a5a553f2d977a4440d49f495300c44e664e166a073a3b6f2d77607453b485797900aa7e9f2ecf83c56b219f075746a440946ba9790090aeb20eb5b3eb4bdab82488"
+        smaller: "11120920451911757b2019b2ae27214f1e51124252583a8b88606355bc678b422c911a655f98624e959fac22c9a68468"
+        larger: "000007000901070f1c04072e2e06074c4109076b530b0789660e07a8781007c68b1307e59d1507b7b018073db9190700030d07070c0f08171f110b3531140d5444160f7256191291691b14af7b1e16bc8e2019b9a0231b8eb3251e3cbc261f140828071612290b25242c1244372e1962493120815c33279f6e362ebe813835a9933b3c61a63d443cb8404b3bc1414e3b0e42072417440d342a4619523c4925714f4b318f614e3c9e7450489f8653547a99556030ab586c1ebe5a7843c75b7e55135d07331d5e0f422f6120614263317f5466419e6768528f796b62538c6d73309e708427b1729433c375a553cc76ad641977074122791251357b276f477e3c805a8052856c8367667f857d2491889210a48aa729b68dad45c98fa263d2909d721e9207502893145f3a962e7e4d9848755f9b6245729d7d2484a0971397a2b119a9a5cb35bca7b553ceaa6f72d7ab4c81219f07572aa015663da332854fa54e6f62a86b2574aa870487ada40b99afc01dacb2dd3cbeb4b95ad1b75679dab82488"
+    }
+    CursorFile {
+        name: "an icon with a PNG", file: "AAABAAEABgQAAAEAIABmAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAGAAAABAgGAAAArQROQwAAAC1JREFUeJxjZGBgZ1BlZbBFxyzcpgyy3KzC6BhZQg0Fo0lYynKzWtpys1rKAgB8lggAZfcz/QAAAABJRU5ErkJggg=="
+        plain: "000007002505073d4a0a077a6f0f07b7941407f4b91907310b35071d303a1a5a553f2d977a4440d49f495311c44e664e166a073a3b6f2d77607453b4857979f1aa7e9f2ecf83c56b219f075746a440946ba979d190aeb20eb5b3eb4bdab82488"
+        smaller: "11120920451911757b2019b4ae2721661e51124252583a988860639bbc678b462c911a655f9862a7959fac5ac9a68468"
+        larger: "000007000901070f1c04072e2e06074c4109076b530b0789660e07a8781007c68b1307e59d1507c3b0180762b9190731030d07070c0f08171f110b3531140d5444160f7256191291691b14af7b1e16be8e2019bca0231b9bb3251e59bc261f380828071612290b25242c1244372e1962493120815c33279f6e362ebe813835ac933b3c6ba63d4449b8404b48c1414e470e42072417440d342a4619523c4925714f4b318f614e3cae745048cc865354ab99556049ab586c28be5a7846c75b7e55135d07331d5e0f422f6120614263317f5466419e676852bc796b62db8c6d73b99e708458b1729436c375a555cc76ad641977074122791251357b276f477e3c8e5a8052ac6c8367bb7f857db991889298a48aa756b68dad45c98fa263d2909d721e9207502893145f3a962e7e4d98489c5f9b62bb729d7da984a0976897a2b146a9a5cb45bca7b553ceaa6f72d7ab4c81219f07572aa015663da332854fa54ea362a86bc274aa87a087ada43f99afc01dacb2dd3cbeb4b95ad1b75679dab82488"
+    }
+]
+
+/// The message in which the server sends `file`, drawn at `percent` of its size, with its place at 1, 2.
+fn cursor_message(file: str, percent: u16, hotspot: (u8, u8)) -> Vec<u8> {
+    let (x, y) = hotspot
+    let message: Vec<u8> = [1, 7, x, y, 9]
+    message.push_bytes(std.bytes.of_str("image/png"))
+    message.push((file.len() & 0xff).to_u8())
+    message.push((file.len() >> 8).to_u8())
+    message.push_bytes(std.bytes.of_str(file))
+    message.push_bytes([1u8, 0, 2, 0, (percent & 0xff).to_u8(), (percent >> 8).to_u8()])
+    message
+}
+
+fn cursor_png() -> str { CURSOR_FILES[0].file.clone() }
+
+priv fn drawn(file: str, percent: u16) -> CursorPicture fails { MediaError } { CustomCursor.parse(cursor_message(file, percent, (5, 3)))?.picture()? }
+
+/// The largest difference between two pictures of one size.
+fn difference(a: [u8], b: [u8]) -> u8 {
+    assert a.len() == b.len()
+    let most: u8 = 0
+    for at in 0..a.len() { most = std.num.max(most, if a[at] > b[at] { a[at] - b[at] } else { b[at] - a[at] }) }
+    most
+}
+
+test "draws the cursor files that Rust draws" {
+    for c in CURSOR_FILES {
+        let plain = drawn(c.file, 100)?
+        assert plain.width == 6 && plain.height == 4 && plain.hotspot_x == 5 && plain.hotspot_y == 3
+        assert "${c.name} ${std.enc.hex_str(plain.pixels)}" == "${c.name} ${c.plain}"
+        let smaller = drawn(c.file, 150)?
+        assert smaller.width == 4 && smaller.height == 3 && smaller.hotspot_x == 3 && smaller.hotspot_y == 2
+        let larger = drawn(c.file, 50)?
+        assert larger.width == 12 && larger.height == 8 && larger.hotspot_x == 10 && larger.hotspot_y == 6
+        let off = (difference(smaller.pixels, std.enc.hex_decode_vec(c.smaller)?), difference(larger.pixels, std.enc.hex_decode_vec(c.larger)?))
+        // Rust rounds floats, and Blood's package rounds fixed-point numbers.
+        assert off.0 <= 1 && off.1 <= 1
+    }
+}
+
+test "refuses what is no cursor picture" {
+    for (file, why) in [
+        ("%%%%", "cursor image base64 is invalid"), ("aGVsbG8gd29ybGQ=", "cursor image format is unknown"), ("", "cursor image format is unknown")
+    ] {
+        match try drawn(file, 100) { .Ok(_) => assert false, .Err(e) => assert e.message == why }
+    }
+    for c in CURSOR_FILES {
+        let whole = std.enc.base64_decode_vec(std.bytes.of_str(c.file), .Standard)?
+        // Any file cut short is refused, never read past its end.
+        for length in 0..whole.len() / 2 { assert (try drawn(std.enc.base64_str(whole[..length], .Standard), 100)).is_err() }
+    }
+}

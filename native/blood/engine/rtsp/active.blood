@@ -1,0 +1,147 @@
+/// The RTSPS connection while a session streams: keepalive pings until either side closes it.
+namespace engine.rtsp
+
+const KEEPALIVE_INTERVAL: std.time.Duration = std.time.seconds(2)
+/// An answered ping stops counting after this long.
+const PING_EXPIRY: std.time.Duration = std.time.seconds(5)
+const MAX_CONTROL_RESPONSE_BYTES: u64 = 65536
+
+@derive(Copy, Eq) struct PingSample { received_at: std.time.Instant, elapsed: std.time.Duration }
+
+/// The newest answered keepalive ping, shared between the session and its worker.
+pub linear struct NvstControlPing { sample: std.sync.Shared<std.sync.Mutex<Option<PingSample>>> }
+
+pub fn NvstControlPing.new() -> NvstControlPing {
+    NvstControlPing { sample: std.sync.Shared.new_mutex<Option<PingSample>>(.None) }
+}
+
+pub fn NvstControlPing.share(p: NvstControlPing) -> NvstControlPing { NvstControlPing { sample: p.sample.share() } }
+
+pub fn NvstControlPing.release(move p: NvstControlPing) {
+    let NvstControlPing { sample } = move p
+    std.sync.Shared.release_mutex(move sample)
+}
+
+fn NvstControlPing.record(p: NvstControlPing, sent_at: std.time.Instant, received_at: std.time.Instant) {
+    let found: Option<PingSample> = match engine.time.checked_since(sent_at, received_at) {
+        .Some(elapsed) => .Some(PingSample { received_at, elapsed })
+        .None => .None
+    }
+    std.sync.Shared.with_mutex(p.sample) { mut sample => sample = found }
+}
+
+/// The round trip of the newest answered ping, in milliseconds, while it is still fresh.
+pub fn NvstControlPing.ping_ms(p: NvstControlPing, now: std.time.Instant) -> Option<f64> {
+    std.sync.Shared.with_mutex(p.sample) { mut sample =>
+        let .Some(found) = sample else { return .None }
+        let .Some(age) = engine.time.checked_since(found.received_at, now) else { return .None }
+        if age >= PING_EXPIRY {
+            sample = .None
+            return .None
+        }
+        .Some(engine.time.seconds_of(found.elapsed) * 1000.0)
+    }
+}
+
+fn NvstControlPing.clear(p: NvstControlPing) { std.sync.Shared.with_mutex(p.sample) { mut sample => sample = .None } }
+
+pub linear struct ActiveNvstRtspSession {
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>
+    worker: std.sys.Thread<()>
+}
+
+priv linear struct Keepalive {
+    client: RtspClient
+    ping: NvstControlPing
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+fn ActiveNvstRtspSession.spawn(move client: RtspClient, move ping: NvstControlPing) -> ActiveNvstRtspSession needs { std.sys.Threads, Online } fails { NvstRtspError } {
+    let stopping = std.sync.Shared.new_atomic<bool>(false)
+    let job = Keepalive { client: move client, ping: move ping, stopping: stopping.share() }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-nvst-rtsps") }, { move j => keep_alive(move j) }) {
+        .Ok(worker) => ActiveNvstRtspSession { stopping: move stopping, worker: move worker }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            end_keepalive(move arg)
+            std.sync.Shared.release_atomic(move stopping)
+            fail NvstRtspError.new("nvst-control-failed", std.sys.IoKind.message(error.kind))
+        }
+    }
+}
+
+/// Closes the connection without TEARDOWN, as the official client does, and waits for the worker.
+pub fn ActiveNvstRtspSession.shutdown(move s: ActiveNvstRtspSession) {
+    let ActiveNvstRtspSession { stopping, worker } = move s
+    std.sync.Shared.with(stopping) { f => f.store(true, .Release) }
+    std.sys.Thread.join(move worker)
+    std.sync.Shared.release_atomic(move stopping)
+}
+
+priv fn is_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool { std.sync.Shared.with(flag) { f => f.load(.Acquire) } }
+
+priv fn end_keepalive(move k: Keepalive) needs { base.net.Online } {
+    let Keepalive { client, ping, stopping } = move k
+    ping.clear()
+    ping.release()
+    client.release()
+    std.sync.Shared.release_atomic(move stopping)
+}
+
+priv fn keep_alive(move k: Keepalive) needs { base.net.Online } {
+    k.run()
+    end_keepalive(move k)
+}
+
+priv fn Keepalive.run(mut k: Keepalive) needs { base.net.Online } {
+    let last_ping = engine.time.now()
+    let outstanding: Option<(u64, std.time.Instant)> = .None
+    let sequence: u64 = 0
+    loop {
+        if is_set(k.stopping) {
+            k.ping.clear()
+            let _ = try k.client.socket.close(.None)
+            return
+        }
+        let now = engine.time.now()
+        if outstanding is .Some((_, sent_at)) {
+            if engine.time.since(sent_at, now) >= KEEPALIVE_INTERVAL {
+                outstanding = .None
+                k.ping.clear()
+            }
+        }
+        if outstanding.is_none() && engine.time.since(last_ping, now) >= KEEPALIVE_INTERVAL {
+            sequence = sequence.wrapping_add(1)
+            if (try k.client.send_all(.Ping(ping_payload(sequence)))).is_err() { return }
+            outstanding = .Some((sequence, now))
+            last_ping = now
+        }
+        match try k.client.socket.read(base.net.Deadline.after(CONTROL_IO_TIMEOUT), never) {
+            .Ok(.Text(text)) => k.client.buffer.push(text)
+            .Ok(.Binary(data)) => k.client.buffer.push(std.text.from_utf8_lossy(data))
+            .Ok(.Pong(data)) => if outstanding is .Some((expected, sent_at)) {
+                if data == ping_payload(expected) {
+                    outstanding = .None
+                    k.ping.record(sent_at, engine.time.now())
+                }
+            }
+            .Ok(.Close(_)) => return
+            .Ok(_) | .Err(.Net(.TimedOut)) => {}
+            .Err(_) => return
+        }
+        if k.client.buffer.len() > MAX_CONTROL_RESPONSE_BYTES { return }
+        while !k.client.buffer.is_empty() {
+            match try take_rtsp_response(mut k.client.buffer, k.client.cseq) {
+                .Ok(.Some(_)) => {}
+                .Ok(.None) => break
+                .Err(e) => if e.code != "nvst-rtsp-sequence-mismatch" { return }
+            }
+        }
+    }
+}
+
+priv fn ping_payload(sequence: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u64_be(sequence)
+    std.bytes.Bytes.into_vec(move out)
+}

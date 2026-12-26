@@ -1,0 +1,138 @@
+namespace core_services.push
+
+/// How often the worker looks whether the right account has signed in.
+const ACCOUNT_CHECK_MS: u64 = 250
+
+/// Keeps the account's devices informed. Threads borrow it; one of them runs [[PushRegistry.run]].
+pub struct PushRegistry {
+    priv data_dir: str
+    priv client: base.http.Client
+    priv tls: base.tls.Config
+    /// What to listen with. `None` while nothing should be listened for.
+    priv wanted: Mutex<Option<Config>>
+    /// Holds one message after a change, and is closed to stop the worker.
+    priv wake: std.sync.Channel<()>
+}
+
+pub fn PushRegistry.new(data_dir: str) -> PushRegistry needs { base.net.Online, std.sys.Env } fails { core_app.Failure } {
+    PushRegistry.with_roots(data_dir, .Webpki)?
+}
+
+/// A registry that trusts `roots`. For tests with a server of their own.
+pub fn PushRegistry.with_roots(data_dir: str, roots: base.tls.Roots) -> PushRegistry
+    needs { base.net.Online, std.sys.Env } fails { core_app.Failure } {
+    let tls = base.tls.Config.client(roots) catch { base.tls.Error { .. } => fail core_app.Failure.new("Could not start the push connection") }
+    errdefer base.tls.Config.release(move tls)
+    let client = base.http.Client.new(base.http.Options { roots: roots.clone() }) catch { _ => fail core_app.Failure.new("Could not start the push requests") }
+    PushRegistry { data_dir: data_dir.clone(), client: move client, tls: move tls, wanted: Mutex.new(.None), wake: std.sync.Channel.new(1) }
+}
+
+/// Only once [[PushRegistry.run]] has returned.
+pub fn PushRegistry.release(move p: PushRegistry) needs { base.net.Online } {
+    let PushRegistry { data_dir: _, client, tls, wanted, wake } = move p
+    base.http.Client.release(move client)
+    base.tls.Config.release(move tls)
+    let _ = Mutex.into_inner(move wanted)
+    std.sync.Channel.release(move wake)
+}
+
+/// Ends the worker, which closes the connection.
+pub fn PushRegistry.shutdown(p: PushRegistry) { p.wake.close() }
+
+/// Whether the account or the settings may have changed after this request, which calls for
+/// [[PushRegistry.reconcile]].
+pub fn is_reconciled_after(method: str) -> bool {
+    match method {
+        "auth.session.get" | "auth.device.complete" | "auth.logout" | "auth.accounts.logoutAll" | "auth.accounts.switch" | "auth.accounts.remove" | "settings.set" => true
+        _ => false
+    }
+}
+
+/// Makes the worker listen for `signed_in`, or stop listening without an account. Also ends its wait
+/// for another attempt.
+pub fn PushRegistry.reconcile(p: PushRegistry, signed_in: Option<core_gfn.gfn.AccountIdentity>, device_id: str) needs { std.sys.Fs } {
+    p.want(match signed_in { .Some(who) => load_config(p.data_dir, who.provider_idp_id, device_id), .None => .None })
+}
+
+/// Makes the worker use `config`, whatever the data directory says.
+pub fn PushRegistry.want(p: PushRegistry, config: Option<Config>) {
+    p.wanted.with { mut wanted => wanted = config.clone() }
+    let _ = p.wake.try_send(())
+}
+
+/// The signed-in account, as the worker sees it.
+pub service Account {
+    fn identity() -> Option<core_gfn.gfn.AccountIdentity>
+}
+
+pub layer Account.Of(accounts: view core_gfn.gfn.Accounts): Account {
+    fn identity() -> Option<core_gfn.gfn.AccountIdentity> { accounts.identity() }
+}
+
+/// Registers and listens for whatever [[PushRegistry.reconcile]] asked for, until
+/// [[PushRegistry.shutdown]]. Run it on a thread of its own. `token_for` answers with an account's
+/// service token, or `None` once another account is signed in; it is no op of [[Account]], because it
+/// looks up hosts on threads, which a layer with state may not do there. `publish` gets each event.
+pub fn PushRegistry.run(p: PushRegistry, token_for: core_gfn.gfn.AccountIdentity -> Option<str>, publish: core_app.json.Value -> ()) needs { base.net.Online, core_app.keyring.Keyring, Account } {
+    let renew = false
+    let retry_ms: Option<u64> = .None
+    while !p.wake.is_closed() {
+        let .Some(job) = p.next_job() else { continue }
+        match try listen(p, job, mut renew, token_for, publish) {
+            .Ok(_) => {
+                retry_ms = .None
+                p.pause(ACCOUNT_CHECK_MS)
+            }
+            .Err(.ScopeChanged) => { retry_ms = .None }
+            .Err(_) => {
+                let wait = retry_ms ?? job.config.timing.first_retry_ms
+                p.pause(wait)
+                retry_ms = .Some(std.num.min(wait * 2, job.config.timing.last_retry_ms))
+            }
+        }
+    }
+}
+
+priv fn PushRegistry.pause(p: PushRegistry, ms: u64) {
+    // Only what changes from now on ends the wait.
+    let _ = p.wake.try_recv()
+    let _ = p.wake.recv_timeout(ms * 1_000_000)
+}
+
+/// One account and what to listen with.
+priv struct Job {
+    config: Config
+    who: core_gfn.gfn.AccountIdentity
+}
+
+/// The account's name in the credential store and in fingerprints.
+priv fn account_name(j: Job) -> str { "${j.who.provider_idp_id}:${j.who.user_id}" }
+
+/// What to listen for now. Waits for a change before it answers `None`.
+priv fn PushRegistry.next_job(p: PushRegistry) -> Option<Job> needs { Account } {
+    let .Some(config) = p.wanted.with { mut wanted => wanted.clone() } else {
+        let _ = try p.wake.recv()
+        return .None
+    }
+    if Account.identity() is .Some(who) {
+        if !who.user_id.is_empty() && !who.provider_idp_id.is_empty() && who.provider_idp_id == config.provider_id {
+            return .Some(Job { config, who })
+        }
+    }
+    let _ = p.wake.recv_timeout(ACCOUNT_CHECK_MS * 1_000_000)
+    .None
+}
+
+/// The account's present generation, or `None` once `j` is no longer what to listen for.
+priv fn generation(p: PushRegistry, j: Job) -> Option<u64> needs { Account } {
+    if p.wake.is_closed() { return .None }
+    let wanted = p.wanted.with { mut wanted => match wanted { .Some(config) => config == j.config, .None => false } }
+    if !wanted { return .None }
+    let who = Account.identity()?
+    if who.user_id == j.who.user_id && who.provider_idp_id == j.who.provider_idp_id { .Some(who.generation) } else { .None }
+}
+
+priv fn is_over(p: PushRegistry, j: Job) -> bool needs { Account } { generation(p, j).is_none() }
+
+/// The failure to report for one of the network's.
+priv fn failure_of(e: base.net.Error, code: str) -> Failure { if e is .Cancelled { .ScopeChanged } else { .Failed(code.clone()) } }

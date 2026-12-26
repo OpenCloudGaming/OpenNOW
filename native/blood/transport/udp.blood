@@ -1,0 +1,235 @@
+/// UDP sockets for the bundle and the video path, and the port pair they are reserved on.
+namespace transport
+
+/// GeForce NOW's own client asks for this pair first, and some servers send video nowhere else.
+const PREFERRED_VIDEO_PORT: u16 = 49_005
+const RECEIVE_BUFFER_BYTES: i32 = 8 * 1024 * 1024
+/// The largest payload a UDP datagram holds.
+const MAX_DATAGRAM_BYTES: u64 = 65_527
+priv const MAX_PAIR_ATTEMPTS: u64 = 32
+/// `ENETDOWN`, which `std.os` leaves out. On Windows Blood reports it as `ENETUNREACH`.
+priv const NETWORK_DOWN: i32 = if std.os.target() is .Linux { 100 } else { 50 }
+
+/// A failed socket call. `kind` is the name Rust's `std::io::ErrorKind` prints, which reports and logs
+/// have always carried. On Windows `os_code` is the POSIX number, since Blood translates Winsock's.
+@derive(Eq)
+pub struct UdpError { pub kind: str, pub os_code: Option<i32> = .None, pub message: str }
+
+impl Show for UdpError { fn show(e: UdpError, mut out: str) { out.push(e.message) } }
+
+fn udp_error(e: std.os.Errno) -> UdpError {
+    UdpError { kind: io_kind(e.code), os_code: .Some(e.code), message: "${e.message()} (os error ${e.code})" }
+}
+
+fn io_kind(code: i32) -> str {
+    if code == NETWORK_DOWN && !(std.os.target() is .Windows) { return "NetworkDown" }
+    let names: [(i32, str); 18] = [
+        (std.os.ECONNRESET, "ConnectionReset"), (std.os.EAGAIN, "WouldBlock"), (std.os.ETIMEDOUT, "TimedOut"), (std.os.EINTR, "Interrupted")
+        (std.os.ECONNREFUSED, "ConnectionRefused"), (std.os.ECONNABORTED, "ConnectionAborted"), (std.os.ENOTCONN, "NotConnected")
+        (std.os.EADDRINUSE, "AddrInUse"), (std.os.EADDRNOTAVAIL, "AddrNotAvailable"), (std.os.EACCES, "PermissionDenied"), (std.os.EPERM, "PermissionDenied")
+        (std.os.ENETUNREACH, "NetworkUnreachable"), (std.os.EHOSTUNREACH, "HostUnreachable"), (std.os.EPIPE, "BrokenPipe")
+        (std.os.EINVAL, "InvalidInput"), (std.os.ENOMEM, "OutOfMemory"), (std.os.ENOENT, "NotFound"), (std.os.ENOSYS, "Unsupported")
+    ]
+    for (known, name) in names { if known == code { return name.clone() } }
+    "Uncategorized"
+}
+
+/// Windows can report an unreachable port for an earlier send as a reset. A ping to a peer that is not
+/// listening yet does that, so it must not end the receiver.
+fn UdpError.is_port_unreachable(e: UdpError) -> bool { e.kind == "ConnectionReset" }
+
+fn UdpError.is_idle(e: UdpError) -> bool {
+    e.is_port_unreachable() || e.kind == "WouldBlock" || e.kind == "TimedOut" || e.kind == "Interrupted"
+}
+
+/// `operation` and codes only: never an endpoint, a payload or a credential.
+fn log_udp_error(operation: str, local_port: u16, error: UdpError) needs { protocol.log.LogSink } {
+    let code = if error.os_code is .Some(n) { "Some($n)" } else { "None" }
+    protocol.log.log_async("WARN", "nvst-udp", "operation=$operation local_port=$local_port kind=${error.kind} os_code=$code")
+}
+
+priv fn unwrapped<T>(move result: Result<T, std.os.Errno>) -> T fails { UdpError } {
+    match move result { .Ok(value) => value, .Err(e) => fail udp_error(e) }
+}
+
+/// A socket that several threads may send on. Every handle needs a `release`; the last one closes it.
+pub linear struct UdpSocket {
+    fd: Shared<std.os.Fd>
+    /// Where it is bound, with the port the system chose.
+    address: std.sys.SocketAddr
+}
+
+pub fn UdpSocket.share(s: UdpSocket) -> UdpSocket { UdpSocket { fd: s.fd.share(), address: s.address } }
+
+pub fn UdpSocket.release(move s: UdpSocket) needs { std.os.Libc } {
+    let UdpSocket { fd, .. } = move s
+    Shared.release_with(move fd) { move last => std.os.close_quiet(move last) }
+}
+
+pub fn UdpSocket.local_port(s: UdpSocket) -> u16 needs { std.os.Libc } fails { UdpError } {
+    unwrapped(s.fd.with({ fd => try std.os.port_of(fd) }))?
+}
+
+/// Sends one datagram, waiting for room as a blocking socket would.
+pub fn UdpSocket.send_to(s: UdpSocket, payload: [u8], to: std.sys.SocketAddr) needs { std.os.Libc } fails { UdpError } {
+    unwrapped(s.fd.with({ fd => try send_waiting(fd, payload, to) }))?
+}
+
+priv fn send_waiting(fd: std.os.Fd, payload: [u8], to: std.sys.SocketAddr) needs { std.os.Libc } fails { std.os.Errno } {
+    let full = try { let _ = std.os.send_to(fd, to, payload)?; false } catch { e => if e.code == std.os.EAGAIN { true } else { fail e } }
+    if !full { return }
+    std.os.fcntl_nonblocking(fd.borrow().raw_fd(), false)?
+    defer { let _ = try std.os.fcntl_nonblocking(fd.borrow().raw_fd(), true) }
+    let _ = std.os.send_to(fd, to, payload)?
+}
+
+/// As [[UdpSocket.send_to]], but fails when there is still no room after `timeout` nanoseconds.
+fn UdpSocket.send_within(s: UdpSocket, payload: [u8], to: std.sys.SocketAddr, timeout: u64) needs { std.os.Libc, std.sys.Clock } fails { UdpError } {
+    let deadline = std.perf.now_ns() + timeout
+    loop {
+        match s.fd.with({ fd => try std.os.send_to(fd, to, payload) }) {
+            .Ok(_) => return
+            .Err(e) => { if e.code != std.os.EAGAIN || std.perf.now_ns() >= deadline { fail udp_error(e) } }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// A plain socket with the system's own buffer sizes.
+fn bind_udp_socket(address: std.sys.SocketAddr) -> UdpSocket needs { std.os.Libc } fails { UdpError } {
+    let raw = try { if address.is_v4() { std.os.socket_of(std.os.SOCK_DGRAM)? } else { std.os.socket_of_v6(std.os.SOCK_DGRAM)? } } catch { e => fail udp_error(e) }
+    let fd = std.os.from_raw(raw)
+    let bound = try {
+        std.os.bind(fd, address)?
+        std.os.set_nonblocking(fd)?
+        std.os.port_of(fd)?
+    } catch { e => { std.os.close_quiet(move fd); fail udp_error(e) } }
+    UdpSocket { fd: Shared.new(move fd), address: std.sys.SocketAddr.from_ip(address.ip(), bound) }
+}
+
+/// Binds `address`, port 0 for any. The port is ours alone from here on, so nothing probes, closes and
+/// binds it again.
+pub fn bind_nvst_udp_socket(address: std.sys.SocketAddr) -> UdpSocket needs { std.os.Libc, protocol.log.LogSink } fails { UdpError } {
+    let port = address.port()
+    let raw = try { if address.is_v4() { std.os.socket_of(std.os.SOCK_DGRAM)? } else { std.os.socket_of_v6(std.os.SOCK_DGRAM)? } } catch { e => fail udp_error(e) }
+    let fd = std.os.from_raw(raw)
+    let enlarged = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, RECEIVE_BUFFER_BYTES)
+    match enlarged {
+        .Ok(_) => {}
+        .Err(e) => {
+            log_udp_error("receive-buffer", port, udp_error(e))
+            protocol.log.LogSink.stderr("NVST could not enlarge UDP receive buffer to $RECEIVE_BUFFER_BYTES bytes: ${udp_error(e)}")
+        }
+    }
+    let bound = try {
+        std.os.bind(fd, address)?
+        std.os.set_nonblocking(fd)?
+        std.os.port_of(fd)?
+    } catch { e => {
+        std.os.close_quiet(move fd)
+        let error = udp_error(e)
+        log_udp_error("bind-unavailable", port, error)
+        fail error
+    } }
+    let buffer = std.os.get_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF) ?? 0
+    protocol.log.log_async("INFO", "nvst-udp", "bound local_port=$bound ipv4=${address.is_v4()} exclusive=${std.os.target() is .Windows} receive_buffer_bytes=$buffer reachability=unverified")
+    UdpSocket { fd: Shared.new(move fd), address: std.sys.SocketAddr.from_ip(address.ip(), bound) }
+}
+
+/// The separate video socket, always our own.
+pub fn reserve_nvst_mjolnir_udp_socket() -> UdpSocket needs { std.os.Libc, protocol.log.LogSink } fails { UdpError } {
+    bind_nvst_udp_socket(std.sys.SocketAddr.unspecified(0))?
+}
+
+/// The bundle socket's port follows the video socket's, and servers rely on that.
+pub linear struct NvstSocketPair { pub bundle: UdpSocket, pub video: UdpSocket }
+
+pub fn NvstSocketPair.release(move p: NvstSocketPair) needs { std.os.Libc } {
+    let NvstSocketPair { bundle, video } = move p
+    bundle.release()
+    video.release()
+}
+
+pub fn reserve_nvst_socket_pair() -> NvstSocketPair needs { std.os.Libc, protocol.log.LogSink } fails { UdpError } {
+    reserve_nvst_socket_pair_preferred(PREFERRED_VIDEO_PORT, PREFERRED_VIDEO_PORT + 1)?
+}
+
+/// Falls back to any two adjacent ports, for people who already have either one in use.
+fn reserve_nvst_socket_pair_preferred(video_port: u16, bundle_port: u16) -> NvstSocketPair needs { std.os.Libc, protocol.log.LogSink } fails { UdpError } {
+    let refused = match move try bind_pair(video_port, bundle_port) {
+        .Ok(pair) => { log_reserved_pair("preferred", pair); return pair }
+        .Err(error) => error
+    }
+    protocol.log.log_async("WARN", "nvst-udp", "preferred-pair-unavailable falling_back=dynamic-adjacent")
+    protocol.log.log_async("INFO", "transport", "NVST preferred UDP pair unavailable; reserving an exclusive dynamic pair: $refused")
+    for _ in 0..MAX_PAIR_ATTEMPTS {
+        let video = reserve_nvst_mjolnir_udp_socket()?
+        let port = video.local_port() catch { e => { video.release(); fail e } }
+        if port == 65_535 { video.release(); continue }
+        match move try bind_nvst_udp_socket(std.sys.SocketAddr.unspecified(port + 1)) {
+            .Ok(bundle) => {
+                let pair = NvstSocketPair { bundle: move bundle, video: move video }
+                log_reserved_pair("dynamic", pair)
+                return pair
+            }
+            .Err(error) => { video.release(); refused = error }
+        }
+    }
+    fail refused
+}
+
+priv fn bind_pair(video_port: u16, bundle_port: u16) -> NvstSocketPair needs { std.os.Libc, protocol.log.LogSink } fails { UdpError } {
+    let video = bind_nvst_udp_socket(std.sys.SocketAddr.unspecified(video_port))?
+    let bundle = bind_nvst_udp_socket(std.sys.SocketAddr.unspecified(bundle_port)) catch { e => { video.release(); fail e } }
+    NvstSocketPair { bundle: move bundle, video: move video }
+}
+
+/// The port for a log line, where not knowing it is 0.
+fn UdpSocket.port_or_zero(s: UdpSocket) -> u16 needs { std.os.Libc } { s.local_port() ?? 0 }
+
+priv fn log_reserved_pair(selection: str, pair: NvstSocketPair) needs { std.os.Libc, protocol.log.LogSink } {
+    protocol.log.log_async("INFO", "nvst-udp", "reserved selection=$selection video_local_port=${pair.video.port_or_zero()} bundle_local_port=${pair.bundle.port_or_zero()} sockets_retained=true reachability=unverified")
+}
+
+/// The receiving end of one socket, for one thread.
+linear struct UdpReader { socket: UdpSocket, poller: std.sys.Poller, ready: Vec<std.sys.PollEvent>, datagram: std.bytes.Bytes }
+
+fn UdpReader.new(move socket: UdpSocket) -> UdpReader needs { std.os.Libc, std.sys.Poll } fails { UdpError } {
+    let opened = try {
+        let poller = std.sys.Poll.open()?
+        socket.fd.with({ fd => try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) })?
+        poller
+    } catch { e => {
+        socket.release()
+        fail UdpError { kind: "Uncategorized", message: "$e" }
+    } }
+    UdpReader { socket: move socket, poller: move opened, ready: [], datagram: std.bytes.Bytes.with_capacity(MAX_DATAGRAM_BYTES + 1) }
+}
+
+/// Ends a wait in [[UdpReader.receive]] from another thread. `None` when the system refuses one.
+fn UdpReader.waker(mut r: UdpReader) -> Option<std.sys.Waker> {
+    match move try r.poller.waker(std.sys.Token { raw: 2 }) { .Ok(waker) => .Some(move waker), .Err(_) => .None }
+}
+
+fn UdpReader.release(move r: UdpReader) needs { std.os.Libc, std.sys.Poll } {
+    let UdpReader { socket, poller, .. } = move r
+    let _ = try std.sys.Poll.close(mut poller)
+    socket.release()
+}
+
+/// Reads the next datagram into `r.datagram` and answers its sender, or `None` after `timeout`
+/// nanoseconds without one. A waiting datagram costs one system call.
+fn UdpReader.receive(mut r: UdpReader, timeout: u64) -> Option<std.sys.SocketAddr> needs { std.os.Libc, std.sys.Poll } fails { UdpError } {
+    if take(r.socket, mut r.datagram)? is .Some(source) { return .Some(source) }
+    if timeout == 0 { return .None }
+    let _ = std.sys.Poll.wait(mut r.poller, mut r.ready, .Some(timeout)) catch { e => fail UdpError { kind: "Uncategorized", message: "$e" } }
+    take(r.socket, mut r.datagram)?
+}
+
+priv fn take(socket: UdpSocket, mut datagram: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.os.Libc } fails { UdpError } {
+    datagram.clear()
+    match socket.fd.with({ fd => try std.os.recv_from_into(fd, mut datagram, MAX_DATAGRAM_BYTES) }) {
+        .Ok(info) => .Some(info.addr)
+        .Err(e) => { if e.code == std.os.EAGAIN { .None } else { fail udp_error(e) } }
+    }
+}

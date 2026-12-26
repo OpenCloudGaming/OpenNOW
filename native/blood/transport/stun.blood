@@ -1,0 +1,162 @@
+/// The STUN messages both sockets use to open a path through NAT and to measure the round trip.
+namespace transport
+
+const STUN_HEADER_LEN: u64 = 20
+const STUN_MAGIC_COOKIE: u32 = 0x2112_a442
+const STUN_BINDING_REQUEST: u16 = 0x0001
+const STUN_BINDING_SUCCESS_RESPONSE: u16 = 0x0101
+const STUN_ATTR_USERNAME: u16 = 0x0006
+const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008
+const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020
+const STUN_ATTR_PRIORITY: u16 = 0x0024
+const STUN_ATTR_FINGERPRINT: u16 = 0x8028
+priv const FINGERPRINT_XOR: u32 = 0x5354_554e
+priv const INTEGRITY_ATTRIBUTE_LEN: u64 = 24
+priv const FINGERPRINT_ATTRIBUTE_LEN: u64 = 8
+
+fn looks_like_stun(datagram: [u8]) -> bool {
+    datagram.len() >= STUN_HEADER_LEN && std.bytes.load_u32_be(datagram, 4) == STUN_MAGIC_COOKIE
+}
+
+fn looks_like_dtls(datagram: [u8]) -> bool { datagram.len() > 0 && datagram[0] >= 20 && datagram[0] <= 63 }
+
+fn looks_like_rtcp(datagram: [u8]) -> bool {
+    datagram.len() >= 4 && datagram[0] >> 6 == 2 && datagram[1] >= 192 && datagram[1] <= 223
+}
+
+fn looks_like_rtp(datagram: [u8]) -> bool {
+    datagram.len() >= RTP_FIXED_HEADER_LEN && datagram[0] >> 6 == 2 && !looks_like_stun(datagram) && !looks_like_rtcp(datagram)
+}
+
+fn peek_rtp_ssrc(datagram: [u8]) -> Option<u32> {
+    if looks_like_rtp(datagram) { .Some(std.bytes.load_u32_be(datagram, 8)) } else { .None }
+}
+
+fn transaction_of(packet: [u8]) -> [u8; 12] requires packet.len() >= STUN_HEADER_LEN {
+    let id: [u8; 12] = [0; 12]
+    for i in 0..12 { id[i] = packet[8 + i] }
+    id
+}
+
+/// `None` when the system has no randomness to give.
+fn random_transaction() -> Option<[u8; 12]> needs { base.crypto.Native } {
+    let id: [u8; 12] = [0; 12]
+    if base.crypto.Native.rand_bytes(mut id, 12) == 1 { .Some(id) } else { .None }
+}
+
+/// One attribute, as ranges of its packet: its header starts at `offset`, its value is `start..end`.
+@derive(Copy)
+struct StunAttribute { offset: u64, start: u64, end: u64 }
+
+fn find_stun_attribute(packet: [u8], wanted: u16) -> Option<StunAttribute> {
+    let offset = STUN_HEADER_LEN
+    while offset + 4 <= packet.len() {
+        let start = offset + 4
+        let end = start + std.bytes.load_u16_be(packet, offset + 2).to_u64()
+        if end > packet.len() { return .None }
+        if std.bytes.load_u16_be(packet, offset) == wanted { return .Some(StunAttribute { offset, start, end }) }
+        offset = (end + 3) / 4 * 4
+    }
+    .None
+}
+
+priv fn append_attribute(mut packet: Vec<u8>, kind: u16, value: [u8]) requires value.len() <= 65_535 {
+    packet.push_u16_be(kind)
+    packet.push_u16_be(value.len().to_u16())
+    packet.push_bytes(value)
+    while packet.len() % 4 != 0 { packet.push(0) }
+}
+
+priv fn set_length(mut packet: Vec<u8>, following: u64) {
+    packet.put_u16_be(2, (packet.len() - STUN_HEADER_LEN + following).to_u16())
+}
+
+/// A message with one attribute at most, then MESSAGE-INTEGRITY made with `key`, then FINGERPRINT.
+fn build_authenticated_stun_packet(kind: u16, transaction: [u8; 12], key: [u8], attribute: Option<(u16, Vec<u8>)>) -> Vec<u8> needs { base.crypto.Native } {
+    let packet: Vec<u8> = Vec.with_capacity(128)
+    packet.push_u16_be(kind)
+    packet.push_u16_be(0)
+    packet.push_u32_be(STUN_MAGIC_COOKIE)
+    packet.push_bytes(transaction)
+    if attribute is .Some((name, value)) { append_attribute(mut packet, name, value) }
+    set_length(mut packet, INTEGRITY_ATTRIBUTE_LEN)
+    let mac = base.crypto.hmac(.Sha1, key, packet)
+    append_attribute(mut packet, STUN_ATTR_MESSAGE_INTEGRITY, mac)
+    set_length(mut packet, FINGERPRINT_ATTRIBUTE_LEN)
+    let sum = std.hash.crc32(packet) ^ FINGERPRINT_XOR
+    packet.push_u16_be(STUN_ATTR_FINGERPRINT)
+    packet.push_u16_be(4)
+    packet.push_u32_be(sum)
+    packet
+}
+
+fn build_stun_binding_request(credentials: NvstStunCredentials, transaction: [u8; 12]) -> Vec<u8> needs { base.crypto.Native } {
+    let username = "${credentials.remote_username_fragment}:${credentials.local_username_fragment}"
+    build_authenticated_stun_packet(STUN_BINDING_REQUEST, transaction, credentials.remote_password, .Some((STUN_ATTR_USERNAME, std.bytes.of_str(username))))
+}
+
+/// The version 6 ping: the server's ping payload stands where ICE has the remote ufrag.
+fn build_natt_hole_punch_request(credentials: NvstStunCredentials, ping_payload: [u8], transaction: [u8; 12]) -> Vec<u8> needs { base.crypto.Native } {
+    let username = std.bytes.of_str("${std.text.from_utf8_lossy(ping_payload)}:${credentials.local_username_fragment}")
+    build_authenticated_stun_packet(STUN_BINDING_REQUEST, transaction, credentials.remote_password, .Some((STUN_ATTR_USERNAME, move username)))
+}
+
+fn xor_mapped_address(source: std.sys.SocketAddr, transaction: [u8; 12]) -> Vec<u8> {
+    let mask: Vec<u8> = Vec.with_capacity(16)
+    mask.push_u32_be(STUN_MAGIC_COOKIE)
+    mask.push_bytes(transaction)
+    let value: Vec<u8> = Vec.with_capacity(20)
+    value.push(0)
+    value.push(if source.is_v4() { 1u8 } else { 2u8 })
+    value.push_u16_be(source.port() ^ (STUN_MAGIC_COOKIE >> 16).to_u16())
+    match source.ip() {
+        .V4(ip) => { let octets = ip.octets(); for i in 0..4 { value.push(octets[i] ^ mask[i]) } }
+        .V6(ip) => { let octets = ip.octets(); for i in 0..16 { value.push(octets[i] ^ mask[i]) } }
+    }
+    value
+}
+
+fn valid_stun_fingerprint(packet: [u8]) -> bool {
+    let .Some(found) = find_stun_attribute(packet, STUN_ATTR_FINGERPRINT) else { return false }
+    if found.end - found.start != 4 || found.end != packet.len() { return false }
+    std.bytes.load_u32_be(packet, found.start) == std.hash.crc32(packet[..found.offset]) ^ FINGERPRINT_XOR
+}
+
+fn valid_stun_message_integrity(packet: [u8], key: [u8]) -> bool needs { base.crypto.Native } {
+    let .Some(found) = find_stun_attribute(packet, STUN_ATTR_MESSAGE_INTEGRITY) else { return false }
+    if found.end - found.start != 20 { return false }
+    let after = if find_stun_attribute(packet, STUN_ATTR_FINGERPRINT) is .Some(_) { FINGERPRINT_ATTRIBUTE_LEN } else { 0 }
+    if packet.len() < STUN_HEADER_LEN + after { return false }
+    let covered = packet[..found.offset].to_vec()
+    covered.put_u16_be(2, (packet.len() - STUN_HEADER_LEN - after).to_u16())
+    base.crypto.constant_time_eq(base.crypto.hmac(.Sha1, key, covered), packet[found.start..found.end])
+}
+
+enum StunDatagram {
+    NotStun
+    Invalid
+    /// Authenticated. A request comes with the answer to send back.
+    Handled { response: Option<Vec<u8>> }
+}
+
+fn handle_stun_datagram(datagram: [u8], source: std.sys.SocketAddr, credentials: NvstStunCredentials) -> StunDatagram needs { base.crypto.Native } {
+    if !looks_like_stun(datagram) || datagram[0] & 0xc0 != 0 { return .NotStun }
+    if STUN_HEADER_LEN + std.bytes.load_u16_be(datagram, 2).to_u64() != datagram.len() || !valid_stun_fingerprint(datagram) { return .Invalid }
+    match std.bytes.load_u16_be(datagram, 0) {
+        STUN_BINDING_REQUEST => {
+            let .Some(username) = find_stun_attribute(datagram, STUN_ATTR_USERNAME) else { return .Invalid }
+            let expected = "${credentials.local_username_fragment}:${credentials.remote_username_fragment}"
+            let password = credentials.local_password.clone()
+            if !base.crypto.constant_time_eq(expected, datagram[username.start..username.end]) || !valid_stun_message_integrity(datagram, password) {
+                return .Invalid
+            }
+            let id = transaction_of(datagram)
+            let mapped: Option<(u16, Vec<u8>)> = .Some((STUN_ATTR_XOR_MAPPED_ADDRESS, xor_mapped_address(source, id)))
+            .Handled { response: .Some(build_authenticated_stun_packet(STUN_BINDING_SUCCESS_RESPONSE, id, password, mapped)) }
+        }
+        STUN_BINDING_SUCCESS_RESPONSE => {
+            if valid_stun_message_integrity(datagram, credentials.remote_password) { .Handled { response: .None } } else { .Invalid }
+        }
+        _ => .Invalid
+    }
+}

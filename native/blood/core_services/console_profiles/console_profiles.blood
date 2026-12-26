@@ -1,0 +1,256 @@
+/// The PIN of each saved account, for the console's profile picker.
+namespace core_services.console_profiles
+
+const PIN_MAX_ATTEMPTS: u32 = 5
+const LOCKOUT_STEPS_MS: [u64; 4] = [30_000, 60_000, 300_000, 900_000]
+const KEY_LENGTH: u64 = 32
+const SALT_LENGTH: u64 = 16
+
+pub struct ConsoleProfiles {
+    priv path: str
+    /// Held for a whole change, hashing included, so that changes happen one after another.
+    priv mutation: Mutex<()>
+    /// What the file holds, in user order.
+    priv profiles: Mutex<Vec<Profile>>
+}
+
+pub fn ConsoleProfiles.load(data_dir: str) -> ConsoleProfiles needs { std.sys.Fs } {
+    // Electron owns console-profiles.json and wraps it with safeStorage.
+    // Keep this format separate so a migration trial never makes
+    // the shipping rollback client unable to read its profile locks.
+    let path = core_services.files.join(data_dir, "console-profiles-qt.json")
+    let profiles = read_profiles(path) ?? []
+    ConsoleProfiles { path, mutation: Mutex.new(()), profiles: Mutex.new(move profiles) }
+}
+
+pub fn ConsoleProfiles.release(move c: ConsoleProfiles) {
+    let ConsoleProfiles { path: _, mutation, profiles } = move c
+    Mutex.into_inner(move mutation)
+    let _ = Mutex.into_inner(move profiles)
+}
+
+pub fn ConsoleProfiles.has_pin(c: ConsoleProfiles, user_id: str) -> bool {
+    c.profiles.with { mut profiles =>
+        match find(profiles, user_id) { .Ok(at) => profiles[at].pin.is_some(), .Err(_) => false }
+    }
+}
+
+pub fn ConsoleProfiles.status(c: ConsoleProfiles, user_id: str) -> core_app.json.Value needs { std.sys.Clock } {
+    let now = core_services.now_ms()
+    let gate = c.profiles.with { mut profiles =>
+        let found: Option<Gate> = .None
+        if find(profiles, user_id) is .Ok(at) { if profiles[at].pin.is_some() { found = .Some(gate_at(profiles[at].attempts, now)) } }
+        found
+    }
+    let open = gate ?? Gate { allowed: true, locked_until_ms: .None, remaining_attempts: PIN_MAX_ATTEMPTS }
+    core_app.json.Object.new()
+        .with("userId", core_app.json.string(user_id))
+        .with("hasPin", core_app.json.bool(gate.is_some()))
+        .with("lockedUntilMs", number_or_null(open.locked_until_ms))
+        .with("remainingAttempts", core_app.json.u64(open.remaining_attempts.to_u64()))
+        .into_value()
+}
+
+/// Sets or changes a PIN. Changing one needs the current PIN.
+pub fn ConsoleProfiles.set_pin(c: ConsoleProfiles, user_id: str, pin: str, current_pin: Option<str>) -> core_app.json.Value
+    needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    c.mutation.with { mut _ =>
+        if !valid_pin(pin) { return changed("invalid_format", c.has_pin(user_id)) }
+        let next = c.duplicate()
+        let now = core_services.now_ms()
+        let at = match find(next, user_id) {
+            .Ok(at) => at
+            .Err(at) => {
+                let _ = try next.insert(at, Profile { user_id: user_id.clone(), pin: .None, attempts: AttemptState {}, updated_at_ms: 0 })
+                at
+            }
+        }
+        if next[at].pin.is_some() {
+            let gate = gate_at(next[at].attempts, now)
+            if !gate.allowed { return locked_out(gate) }
+            let current = current_pin ?? ""
+            if !valid_pin(current) { return changed("invalid_format", true) }
+            if !next[at].accepts(current) {
+                register_failure(mut next[at].attempts, now)
+                c.persist_and_replace(move next)?
+                return changed("invalid_pin", true)
+            }
+        }
+        next[at].pin = .Some(hash_pin(pin)?)
+        next[at].attempts = AttemptState {}
+        next[at].updated_at_ms = now
+        c.persist_and_replace(move next)?
+        succeeded(true)
+    }
+}
+
+pub fn ConsoleProfiles.clear_pin(c: ConsoleProfiles, user_id: str, current_pin: str) -> core_app.json.Value
+    needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    c.mutation.with { mut _ =>
+        let next = c.duplicate()
+        let .Ok(at) = find(next, user_id) else { return changed("no_pin_set", false) }
+        if next[at].pin.is_none() { return changed("no_pin_set", false) }
+        let now = core_services.now_ms()
+        let gate = gate_at(next[at].attempts, now)
+        if !gate.allowed { return locked_out(gate) }
+        if !valid_pin(current_pin) { return changed("invalid_format", true) }
+        if !next[at].accepts(current_pin) {
+            register_failure(mut next[at].attempts, now)
+            c.persist_and_replace(move next)?
+            return changed("invalid_pin", true)
+        }
+        next[at].pin = .None
+        next[at].attempts = AttemptState {}
+        next[at].updated_at_ms = now
+        c.persist_and_replace(move next)?
+        succeeded(false)
+    }
+}
+
+/// Checks a PIN and counts a wrong one. The fifth wrong one locks the profile, longer each time.
+pub fn ConsoleProfiles.verify(c: ConsoleProfiles, user_id: str, pin: str) -> core_app.json.Value
+    needs { std.sys.Fs, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    c.mutation.with { mut _ =>
+        let next = c.duplicate()
+        let .Ok(at) = find(next, user_id) else { return verified(true, "no_pin_set", PIN_MAX_ATTEMPTS, .None) }
+        if next[at].pin.is_none() { return verified(true, "no_pin_set", PIN_MAX_ATTEMPTS, .None) }
+        let now = core_services.now_ms()
+        let gate = gate_at(next[at].attempts, now)
+        if !gate.allowed { return verified(false, "locked_out", 0, gate.locked_until_ms) }
+        if !valid_pin(pin) { return verified(false, "invalid_format", gate.remaining_attempts, .None) }
+        if next[at].accepts(pin) {
+            next[at].attempts = AttemptState {}
+            c.persist_and_replace(move next)?
+            return verified(true, "", PIN_MAX_ATTEMPTS, .None)
+        }
+        register_failure(mut next[at].attempts, now)
+        let after = gate_at(next[at].attempts, now)
+        c.persist_and_replace(move next)?
+        verified(false, if after.allowed { "invalid_pin" } else { "locked_out" }, after.remaining_attempts, after.locked_until_ms)
+    }
+}
+
+pub fn ConsoleProfiles.forget(c: ConsoleProfiles, user_id: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    c.mutation.with { mut _ =>
+        let next = c.duplicate()
+        if find(next, user_id) is .Ok(at) {
+            let _ = try next.remove(at)
+            c.persist_and_replace(move next)?
+        }
+    }
+}
+
+pub fn ConsoleProfiles.forget_all(c: ConsoleProfiles) needs { std.sys.Fs } fails { core_app.Failure } {
+    c.mutation.with { mut _ => c.persist_and_replace([])? }
+}
+
+priv fn ConsoleProfiles.duplicate(c: ConsoleProfiles) -> Vec<Profile> { c.profiles.with { mut profiles => profiles.clone() } }
+
+/// Writes the profiles and only then lets other calls see them.
+priv fn ConsoleProfiles.persist_and_replace(c: ConsoleProfiles, move next: Vec<Profile>) needs { std.sys.Fs } fails { core_app.Failure } {
+    try {
+        std.sys.Fs.make_dir_all(core_services.files.parent(c.path) ?? ".")?
+        let temporary = "${c.path}.tmp"
+        core_app.files.write_synced(temporary, 0o600, std.bytes.of_str(document(next)).view_of())?
+        std.sys.Fs.rename(temporary, c.path)?
+    } catch { error => fail core_app.Failure.new(core_app.io_text(error)) }
+    c.profiles.with { mut profiles => profiles = move next }
+}
+
+@derive(Copy)
+priv struct Gate {
+    allowed: bool
+    locked_until_ms: Option<u64>
+    remaining_attempts: u32
+}
+
+priv fn gate_at(state: AttemptState, now: u64) -> Gate {
+    if state.locked_until_ms is .Some(until) {
+        if now < until { return Gate { allowed: false, locked_until_ms: .Some(until), remaining_attempts: 0 } }
+    }
+    let used = std.num.min(state.failed_attempts, PIN_MAX_ATTEMPTS)
+    Gate { allowed: true, locked_until_ms: .None, remaining_attempts: PIN_MAX_ATTEMPTS - used }
+}
+
+priv fn register_failure(mut state: AttemptState, now: u64) {
+    if state.failed_attempts < PIN_MAX_ATTEMPTS - 1 {
+        state.failed_attempts += 1
+        state.locked_until_ms = .None
+        return
+    }
+    let steps = LOCKOUT_STEPS_MS.len()
+    let duration = LOCKOUT_STEPS_MS[std.num.min(state.lockout_level, steps - 1)]
+    state.failed_attempts = 0
+    state.lockout_level = std.num.min(state.lockout_level, steps - 1) + 1
+    state.locked_until_ms = .Some(if now > std.u64.MAX - duration { std.u64.MAX } else { now + duration })
+}
+
+priv fn hash_pin(pin: str) -> PinRecord needs { base.crypto.Native } fails { core_app.Failure } {
+    let salt = base.crypto.random_bytes(SALT_LENGTH)
+    let hash = base.crypto.scrypt(pin, salt, 15, 8, 1, KEY_LENGTH) catch {
+        base.crypto.InvalidLength { .. } => fail core_app.Failure.new("invalid scrypt parameters")
+    }
+    PinRecord {
+        version: 1
+        algorithm: "scrypt"
+        log_n: 15
+        r: 8
+        p: 1
+        key_length: KEY_LENGTH
+        salt: std.enc.base64_str(salt, .Standard)
+        hash: std.enc.base64_str(hash, .Standard)
+    }
+}
+
+priv fn Profile.accepts(p: Profile, pin: str) -> bool needs { base.crypto.Native } {
+    let .Some(record) = p.pin else { return false }
+    // The scrypt crate accepts keys of 10 to 64 bytes.
+    if record.version != 1 || record.algorithm != "scrypt" || record.key_length < 10 || record.key_length > 64 { return false }
+    let .Ok(salt) = try std.enc.base64_decode_vec(record.salt, .Standard) else { return false }
+    let .Ok(expected) = try std.enc.base64_decode_vec(record.hash, .Standard) else { return false }
+    if expected.len() != record.key_length { return false }
+    let hashed = try base.crypto.scrypt(pin, salt, record.log_n, record.r, record.p, record.key_length)
+    match hashed {
+        .Ok(actual) => base.crypto.constant_time_eq(actual, expected)
+        .Err(_) => false
+    }
+}
+
+priv fn valid_pin(pin: str) -> bool {
+    let bytes: [u8] = pin
+    for b in bytes { if !std.text.is_ascii_digit(b) { return false } }
+    bytes.len == 4
+}
+
+priv fn number_or_null(value: Option<u64>) -> core_app.json.Value {
+    match value { .Some(n) => core_app.json.u64(n), .None => .Null }
+}
+
+priv fn succeeded(has_pin: bool) -> core_app.json.Value {
+    core_app.json.Object.new().with("ok", core_app.json.bool(true)).with("hasPin", core_app.json.bool(has_pin)).into_value()
+}
+
+/// A refused change.
+priv fn changed(reason: str, has_pin: bool) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("ok", core_app.json.bool(false))
+        .with("reason", core_app.json.string(reason))
+        .with("hasPin", core_app.json.bool(has_pin))
+        .into_value()
+}
+
+priv fn locked_out(gate: Gate) -> core_app.json.Value {
+    let answer = changed("locked_out", true)
+    answer.set("lockedUntilMs", number_or_null(gate.locked_until_ms))
+    answer
+}
+
+priv fn verified(ok: bool, reason: str, remaining: u32, locked_until_ms: Option<u64>) -> core_app.json.Value {
+    let answer = core_app.json.Object.new()
+        .with("ok", core_app.json.bool(ok))
+        .with("remainingAttempts", core_app.json.u64(remaining.to_u64()))
+        .with("lockedUntilMs", number_or_null(locked_until_ms))
+        .into_value()
+    if !reason.is_empty() { answer.set("reason", core_app.json.string(reason)) }
+    answer
+}

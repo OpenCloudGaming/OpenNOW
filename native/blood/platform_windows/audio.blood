@@ -1,0 +1,161 @@
+/// Audio output through WASAPI in shared mode.
+namespace platform_windows
+
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3
+const BUFFER_DURATION_100NS: i64 = 200_000
+const ENDPOINT_CHECK_NS: u64 = 250_000_000
+const MAX_PENDING_AUDIO_MS: u64 = 200
+
+linear struct AudioRenderer {
+    priv enumerator: win.Com<win.IMMDeviceEnumerator>
+    priv client: win.Com<win.IAudioClient>
+    priv render: win.Com<win.IAudioRenderClient>
+    priv buffer_frames: u32
+    priv format: AudioFormat
+    priv pending: PendingAudio
+    priv paused: bool = false
+    priv started: bool = false
+    priv preroll: AdaptivePreroll
+    priv endpoint: DefaultEndpointTracker
+    priv next_endpoint_check: u64
+}
+
+/// Whether the default output device plays 48 kHz stereo.
+fn probe_audio() needs { Host } fails { win.WinError } {
+    let renderer = AudioRenderer.new(AudioFormat { sample_rate: 48_000, channels: 2 })?
+    defer AudioRenderer.release(move renderer)
+    win.start_audio(renderer.client) catch { e => fail e.plain() }
+    renderer.started = true
+}
+
+fn AudioRenderer.new(format: AudioFormat) -> AudioRenderer needs { Host } fails { win.WinError } {
+    AudioRenderer.open(format) catch { e => fail e.plain() }
+}
+
+fn AudioRenderer.open(format: AudioFormat) -> AudioRenderer needs { Host } fails { win.ComError } {
+    let block_align = format.channels * 4
+    let wave = win.WaveFormat {
+        tag: WAVE_FORMAT_IEEE_FLOAT, channels: format.channels, samples_per_second: format.sample_rate
+        bytes_per_second: format.sample_rate * block_align.to_u32(), block_align, bits_per_sample: 32, extra: 0
+    }
+    let raw: u64 = 0
+    win.check(win.Ole.create_instance(win.MM_DEVICE_ENUMERATOR, 0, win.CLSCTX_ALL, win.IID_IMMDEVICEENUMERATOR, mut raw))?
+    let enumerator = win.Com.adopt<win.IMMDeviceEnumerator>(raw)?
+    errdefer win.Com.release(move enumerator)
+    let device = win.default_audio_endpoint(enumerator, win.RENDER, win.CONSOLE)?
+    defer win.Com.release(move device)
+    let active_id = device_id(device)?
+    let client = win.activate_audio_client(device, win.CLSCTX_ALL, 0)?
+    errdefer win.Com.release(move client)
+    let flags = win.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | win.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+    win.initialize_audio(client, win.AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_DURATION_100NS, 0, wave, 0)?
+    let buffer_frames = win.audio_buffer_size(client)?
+    let render = win.audio_render_service(client)?
+    let now = std.sys.Clock.now()
+    let pending_frames = std.num.max(format.sample_rate.to_u64() * MAX_PENDING_AUDIO_MS / 1_000, buffer_frames.to_u64() * 4)
+    AudioRenderer {
+        enumerator, client, render, buffer_frames, format
+        pending: PendingAudio { capacity: pending_frames * format.channels.to_u64() }
+        preroll: AdaptivePreroll { stable_since: now }
+        endpoint: DefaultEndpointTracker { active_id }
+        next_endpoint_check: now + ENDPOINT_CHECK_NS
+    }
+}
+
+fn device_id(device: win.Com<win.IMMDevice>) -> str needs { Host } fails { win.ComError } {
+    let address = win.audio_device_id(device)?
+    let length = win.Kernel.wide_length(address)
+    let units: Vec<u16> = Vec.filled(length, 0)
+    let _ = win.Memory.copy_out_u16(mut units.view_of_mut(), address, length * 2)
+    win.Ole.free(address)
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// Checks four times a second, and reports each change once.
+fn AudioRenderer.default_endpoint_changed(mut a: AudioRenderer) -> bool needs { Host } fails { win.WinError } {
+    let now = std.sys.Clock.now()
+    if now < a.next_endpoint_check { return false }
+    a.next_endpoint_check = now + ENDPOINT_CHECK_NS
+    let device = win.default_audio_endpoint(a.enumerator, win.RENDER, win.CONSOLE) catch { e => fail e.plain() }
+    defer win.Com.release(move device)
+    let current = device_id(device) catch { e => fail e.plain() }
+    a.endpoint.observe(current)
+}
+
+/// Moves queued audio to the device and says whether samples were dropped.
+fn AudioRenderer.render(mut a: AudioRenderer, queue: BoundedQueue<PcmFrame>, muted: bool) -> bool
+    needs { Host } fails { win.WinError } {
+    let dropped = false
+    loop {
+        let .Some(frame) = queue.try_pop() else { break }
+        if frame.format != a.format {
+            fail win.WinError { message: "PCM packet format ${frame.format} does not match active format ${a.format}" }
+        }
+        if a.pending.append(frame.samples) { dropped = true }
+    }
+    if !a.paused { a.fill_device(muted) catch { e => fail e.plain() } }
+    dropped
+}
+
+fn AudioRenderer.fill_device(mut a: AudioRenderer, muted: bool) needs { Host } fails { win.ComError } {
+    let padding = win.audio_padding(a.client)?
+    if padding != 0 {
+        a.preroll.on_buffered()
+    } else if a.started && a.preroll.on_underrun(std.sys.Clock.now()) {
+        // Shared-mode WASAPI plays silence while it is starved. Its clock keeps running and it is
+        // refilled below: a stop and reset would turn a short network gap into a click and another
+        // full pre-roll.
+        protocol.log.LogSink.stderr("WASAPI underrun: increasing audio pre-roll to ${a.preroll.target_ms}ms")
+    }
+    let channels = a.format.channels.to_u64()
+    let pending = a.pending.len() / channels
+    if !a.started && pending < a.preroll.target_frames(a.format.sample_rate) { return }
+    let frames = std.num.min(a.buffer_frames.saturating_sub(padding).to_u64(), pending)
+    if frames == 0 { return }
+
+    let destination = win.render_buffer(a.render, frames.to_u32())?
+    let count = frames * channels
+    if muted {
+        let silence: Vec<f32> = Vec.filled(count, 0.0)
+        let _ = win.Memory.copy_in_f32(destination, silence, count * 4)
+    } else {
+        let _ = win.Memory.copy_in_f32(destination, a.pending.next(count), count * 4)
+    }
+    a.pending.consume(count)
+    win.release_render_buffer(a.render, frames.to_u32(), 0)?
+    if !a.started {
+        win.start_audio(a.client)?
+        a.started = true
+        a.preroll.on_started(std.sys.Clock.now())
+    } else if a.preroll.observe_stable(std.sys.Clock.now()) {
+        protocol.log.LogSink.stderr("WASAPI playback stable: reducing audio pre-roll to ${a.preroll.target_ms}ms")
+    }
+}
+
+fn AudioRenderer.stop(mut a: AudioRenderer) needs { Host } {
+    if a.started { let _ = try win.stop_audio(a.client) }
+    a.pending.clear()
+    a.started = false
+    a.paused = true
+}
+
+fn AudioRenderer.set_paused(mut a: AudioRenderer, paused: bool) needs { Host } fails { win.WinError } {
+    if a.paused == paused { return }
+    a.pending.clear()
+    if paused {
+        if a.started { win.stop_audio(a.client) catch { e => fail e.plain() } }
+        win.reset_audio(a.client) catch { e => fail e.plain() }
+    }
+    a.started = false
+    // Playback starts again only after a pre-roll. Starting an empty endpoint makes audible glitches.
+    if !paused { a.preroll.on_started(std.sys.Clock.now()) }
+    a.paused = paused
+}
+
+fn AudioRenderer.release(move a: AudioRenderer) needs { Host } {
+    a.stop()
+    let AudioRenderer { enumerator, client, render, .. } = move a
+    win.Com.release(move render)
+    win.Com.release(move client)
+    win.Com.release(move enumerator)
+}

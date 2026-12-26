@@ -1,0 +1,230 @@
+/// From `webrtc/{input,stats,diagnostics}.rs` and the parts of `webrtc/tests.rs` that need no connection.
+namespace transport.peer
+
+test "versions and event classes use verified wire wrappers" {
+    let start: u64 = 1_000_000_000
+    for version in 1..5u16 {
+        let state = InputChannelState { reliable_open: true, partial_open: true, handshake: .Some(Handshake { version, at: start }), reported: true }
+        let cases: [(u32, u64, bool); 8] = [(3, 18, false), (4, 18, false), (5, 26, true), (7, 22, true), (8, 18, false), (9, 18, false), (10, 22, false), (12, 38, true)]
+        for (kind, length, batched) in cases {
+            let body = input_packet(kind, length)
+            let encoded = state.encode(body, start + 1234 * webrtc.NS_PER_US)?
+            if version <= 2 {
+                assert encoded == body
+                continue
+            }
+            let expected: Vec<u8> = [0x23]
+            expected.push_u64_be(1234)
+            expected.push(if batched { 0x21 } else { 0x22 })
+            if batched { expected.push_u16_be(length.to_u16()) }
+            expected.push_bytes(body)
+            assert encoded == expected
+        }
+        assert state.encode([2, 0, 0, 0], start)? == [2, 0, 0, 0]
+    }
+}
+
+test "input packets are refused by kind and length" {
+    assert (try validate_packet([1, 2, 3])) == .Err(.MalformedInput)
+    assert (try validate_packet(input_packet(6, 18))) == .Err(.UnsupportedInput)
+    assert (try validate_packet(input_packet(3, 17))) == .Err(.MalformedInput)
+    let sizes: [(u32, u64); 4] = [(2, 4), (13, 6), (19, 5), (10, 22)]
+    for (kind, length) in sizes { assert validate_packet(input_packet(kind, length))? == kind }
+}
+
+test "handshake requires supported layout and both input channels" {
+    provide { webrtc.Native } {
+        let rtc = webrtc.RtcConfig.new().build(std.perf.now_ns())?
+        defer rtc.free()
+        let channels = InputChannels.create(mut rtc, 300)
+        let state = InputChannelState {}
+        assert state.channel_opened(channels, channels.reliable) == .None
+        assert state.channel_data(channels, channels.reliable, [0x0d, 2], 1) == .None
+        assert state.channel_data(channels, channels.partial, [0x0e, 2, 3, 0], 1) == .None
+        assert state.channel_data(channels, channels.reliable, [0x0e, 2, 3, 0], 1) == .None
+        assert state.channel_opened(channels, channels.partial) == .Some(3)
+        assert state.is_ready()
+        assert state.channel_closed(channels, channels.partial)
+        assert !state.is_ready()
+    }
+}
+
+test "handshake accepts android and historical legacy layouts" {
+    provide { webrtc.Native } {
+        let layouts: Vec<(Vec<u8>, u16)> = [([0x0e, 2], 2), ([0x0e, 2, 3, 0], 3), ([0x0e, 3], 0x030e)]
+        for (packet, version) in layouts {
+            let rtc = webrtc.RtcConfig.new().build(std.perf.now_ns())?
+            defer rtc.free()
+            let channels = InputChannels.create(mut rtc, 300)
+            let state = InputChannelState {}
+            let _ = state.channel_opened(channels, channels.reliable)
+            let _ = state.channel_opened(channels, channels.partial)
+            assert state.channel_data(channels, channels.reliable, packet, 1) == .Some(version)
+            assert state.is_ready()
+        }
+    }
+}
+
+priv fn peer_stats(now: u64, round_trip: Option<u64>, responses: u64, loss: Option<f32>) -> webrtc.stats.PeerStats {
+    let side = webrtc.stats.CandidateStats { addr: std.sys.SocketAddr.localhost(1000) }
+    webrtc.stats.PeerStats {
+        peer_bytes_rx: 1_000_000, peer_bytes_tx: 0, bytes_rx: 900_000, bytes_tx: 0, timestamp: now
+        egress_loss_fraction: .None, ingress_loss_fraction: loss, rtt: .Some(99 * webrtc.NS_PER_MS)
+        selected_candidate_pair: .Some(webrtc.stats.CandidatePairStats { protocol: .Udp, local: side, remote: side, current_round_trip_time: round_trip, total_round_trip_time: 0, responses_received: responses })
+    }
+}
+
+priv fn near(value: Option<f64>, wanted: f64) -> bool { if value is .Some(v) { (v - wanted).abs() < 0.000001 } else { false } }
+
+test "transport stats translate video jitter and ingress loss without inventing rtt" {
+    let now: u64 = 1_000_000_000
+    let ms = webrtc.NS_PER_MS
+    let video = webrtc.media.Mid.from_str("video")
+    let stats = Stats.new(video, webrtc.media.Frequency.NINETY_KHZ)
+    let first = stats.peer(peer_stats(now, .Some(12 * ms), 1, .Some(0.025)))
+    assert first.socket_receive_bytes == .Some(1_000_000)
+    assert first.ping_ms == .Some(12.0)
+    assert near(first.packet_loss_percent, 2.5)
+    assert first.jitter_ms == .None
+    let media = webrtc.stats.MediaIngressStats { mid: video, rid: .None, bytes: 900_000, packets: 100, firs: 0, plis: 0, nacks: 0, jitter: 225, rtt: .Some(99 * ms), loss: .None, timestamp: now, remote: .None }
+    let with_jitter = stats.media(media)
+    assert with_jitter is .Some(_)
+    if with_jitter is .Some(s) { assert s.jitter_ms == .Some(2.5) }
+    media.mid = webrtc.media.Mid.from_str("audio")
+    assert stats.media(media) == .None
+    assert stats.peer(peer_stats(now + 1000 * ms, .Some(50 * ms), 1, .None)).ping_ms == .Some(12.0)
+    assert stats.peer(peer_stats(now + 5000 * ms, .Some(50 * ms), 1, .None)).ping_ms == .None
+    assert stats.peer(peer_stats(now + 5000 * ms, .Some(50 * ms), 2, .None)).ping_ms == .Some(50.0)
+    assert stats.peer(peer_stats(now + 5000 * ms, .None, 3, .None)).ping_ms == .None
+    let unpaired = peer_stats(now + 5000 * ms, .None, 3, .None)
+    unpaired.selected_candidate_pair = .None
+    let last = stats.peer(unpaired)
+    assert last.ping_ms == .None && last.packet_loss_percent == .None
+
+    let slower = Stats.new(video, webrtc.media.Frequency.FORTY_EIGHT_KHZ)
+    media.mid = video
+    media.jitter = 120
+    media.loss = .Some(0.125)
+    let alone = slower.media(media) ?? TransportStats {}
+    assert alone == TransportStats { jitter_ms: .Some(2.5), packet_loss_percent: .Some(12.5) }
+    assert slower.peer(peer_stats(now, .Some(12 * ms), 1, .None)).packet_loss_percent == .Some(12.5)
+    media.loss = .Some(0.0)
+    assert (slower.media(media) ?? TransportStats {}).packet_loss_percent == .Some(0.0)
+    media.loss = .None
+    media.jitter = 0
+    let cleared = slower.media(media) ?? TransportStats {}
+    assert cleared.packet_loss_percent == .None && cleared.jitter_ms == .Some(0.0)
+}
+
+test "trace summaries exclude credentials addresses and payloads" {
+    let sdp = "a=ice-ufrag:private-user\na=ice-pwd:private-password\na=setup:private-role\na=group:BUNDLE private-mid\na=candidate:private-foundation 1 udp 123 192.0.2.42 5555 typ host\na=rtcp-fb:96 nack\na=rtcp-fb:96 nack pli\na=fmtp:97 apt=96\n"
+    assert sdp_summary(sdp) == r#"{"bundleSize":1,"candidateCount":1,"iceLite":false,"nackFeedback":1,"passwordLengths":[16],"passwordVariants":1,"pliFeedback":1,"rtxPayloads":1,"setupRoles":["other"],"ufragLengths":[12],"ufragVariants":1}"#
+    let candidate = candidate_summary("candidate:private-foundation 1 udp 123 private-host 5555 typ host ufrag private-user", .None)
+    assert candidate == r#"{"accepted":false,"advertisedClass":"hostname","advertisedPort":5555,"kind":"host","protocol":"udp","selectedClass":null,"selectedPort":null}"#
+    let packets = PacketCounts {}
+    packets.record([0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42])
+    packets.record([22, 0, 0])
+    packets.record([128, 0, 0])
+    packets.record(std.bytes.of_str("private-payload"))
+    assert std.json.encode(packets.to_value()) == r#"{"dtls":1,"other":1,"rtp":1,"stun":1}"#
+    let video = VideoAssembly {}
+    video.assembled(true, true)
+    video.assembled(false, false)
+    assert std.json.encode(video.to_value()) == r#"{"awaitingReference":0,"consumerFull":0,"delivered":0,"discontinuities":1,"frames":2,"keyframeRequests":0,"keyframes":1}"#
+}
+
+test "addresses are named by class" {
+    let cases: [(str, str); 14] = [
+        ("0.0.0.0", "unspecified"), ("127.3.0.1", "loopback"), ("224.0.0.1", "multicast"), ("10.1.2.3", "private"), ("172.31.0.1", "private")
+        ("172.32.0.1", "public"), ("192.168.1.1", "private"), ("169.254.1.1", "link-local"), ("8.8.8.8", "public")
+        ("::", "unspecified"), ("::1", "loopback"), ("ff02::1", "multicast"), ("fd00::1", "private"), ("fe80::1", "link-local")
+    ]
+    for (address, class) in cases { assert address_class(std.sys.IpAddr.parse(address)?) == class }
+    assert address_class(std.sys.IpAddr.parse("2001:db8::1")?) == "public"
+}
+
+test "icmp and interruption are transient but device errors are not" {
+    for kind in ["ConnectionReset", "ConnectionRefused", "Interrupted"] { assert is_transient(transport.UdpError { kind: kind.clone(), message: "" }) }
+    assert !is_transient(transport.UdpError { kind: "PermissionDenied", message: "" })
+}
+
+/// A control whose queue holds one command and is emptied by the test alone.
+priv fn stalled() -> (TransportControl, std.sync.Channel<TransportCommand>) {
+    let commands = std.sync.Channel.new<TransportCommand>(1)
+    let control = TransportControl { commands: commands.sink(), cancelled: Shared.new_atomic(false), input_ready: Shared.new_atomic(true) }
+    (move control, move commands)
+}
+
+test "command bounds and stop do not depend on queue space" {
+    let (control, commands) = stalled()
+    defer control.release()
+    defer commands.close_drain({ move c => c.release() })
+    control.request_keyframe("video")?
+    assert (try control.request_keyframe("video")) == .Err(.Backpressured)
+    assert (try control.send_input(Vec.zeroed_u8(MAX_INPUT_BYTES + 1), false)) == .Err(.OversizedCommand)
+    assert (try control.send_input(input_packet(3, 18), true)) == .Err(.UnsupportedInput)
+    for mid in ["", "seventeen-letters", "vidéo"] { assert (try control.request_keyframe(mid)) == .Err(.OversizedCommand) }
+    control.stop()
+    assert is_set(control.cancelled) && !is_set(control.input_ready)
+    assert (try control.request_keyframe("video")) == .Err(.Closed)
+    assert (try control.send_input(input_packet(3, 18), false)) == .Err(.InputNotReady)
+    assert commands.len() == 1
+}
+
+test "flush is bounded when command consumer is stalled or cancelled" {
+    provide { std.sys.Clock.Live } {
+        let (control, commands) = stalled()
+        defer control.release()
+        defer commands.close_drain({ move c => c.release() })
+        control.request_keyframe("video")?
+        let start = std.perf.now_ns()
+        assert (try control.flush_input(30 * webrtc.NS_PER_SEC)) == .Err(.FlushTimeout)
+        assert std.perf.now_ns() - start < 500 * webrtc.NS_PER_MS
+        control.stop()
+        let again = std.perf.now_ns()
+        assert (try control.flush_input(30 * webrtc.NS_PER_SEC)) == .Err(.Closed)
+        assert std.perf.now_ns() - again < 100 * webrtc.NS_PER_MS
+    }
+}
+
+test "cancellation interrupts a flush waiting for its local acknowledgement" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        let (control, commands) = stalled()
+        defer control.release()
+        defer commands.close_drain({ move c => c.release() })
+        let answers = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move answers)
+        let spawned = std.sys.Thread.spawn(move Flusher { control: control.share(), answer: answers.sink() }, std.sys.Thread.Options { name: .Some("flush") }, { move f => f.run() })
+        assert spawned.is_ok()
+        match move spawned {
+            .Ok(thread) => {
+                let barrier = commands.recv_timeout(webrtc.NS_PER_SEC)
+                assert barrier is .Ok(.FlushInput { .. })
+                let start = std.perf.now_ns()
+                control.stop()
+                assert answers.recv_timeout(webrtc.NS_PER_SEC) == .Ok(true)
+                assert std.perf.now_ns() - start < 100 * webrtc.NS_PER_MS
+                thread.join()
+                if move barrier is .Ok(command) { command.release() }
+            }
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refused
+                arg.release()
+            }
+        }
+    }
+}
+
+/// A thread that waits for a flush, and says whether it was refused as closed.
+priv linear struct Flusher { control: TransportControl, answer: std.sync.Sink<bool> }
+
+priv fn Flusher.release(move f: Flusher) {
+    let Flusher { control, answer } = move f
+    control.release()
+    answer.release()
+}
+
+priv fn Flusher.run(move f: Flusher) needs { std.sys.Clock } {
+    let _ = f.answer.try_send((try f.control.flush_input(30 * webrtc.NS_PER_SEC)) == .Err(.Closed))
+    f.release()
+}

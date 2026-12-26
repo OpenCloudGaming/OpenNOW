@@ -1,0 +1,172 @@
+/// What `streamer.status.get` and the acceptance report say about the child streamer.
+namespace core_gfn.streamer
+
+priv struct Snapshot {
+    status: str = "stopped"
+    message: str = "Native NVST streamer is not running"
+    session_id: Option<str> = .None
+    process_id: Option<u64> = .None
+    transport: Option<str> = .None
+    capabilities: core_app.json.Value = .Null
+    executable: Option<str> = .None
+    error_code: Option<str> = .None
+    overlay_request_generation: u64 = 0
+    screenshot_request_generation: u64 = 0
+    recording_toggle_request_generation: u64 = 0
+    shortcut_action_generation: u64 = 0
+    shortcut_action: Option<str> = .None
+    microphone_state: str = "disabled"
+    microphone_enabled: bool = false
+    microphone_message: Option<str> = .None
+    /// On the `std.perf.now_ns` clock.
+    started_at: Option<u64> = .None
+    session_started_at_ms: Option<u64> = .None
+    first_frame_latency_ms: Option<u64> = .None
+    media_backend: Option<str> = .None
+    frames_per_second: Option<f64> = .None
+    bitrate_mbps: Option<f64> = .None
+    peak_bitrate_mbps: Option<f64> = .None
+    backend_fallback_count: u64 = 0
+    decoder_error_count: u64 = 0
+    output_error_count: u64 = 0
+    device_loss_count: u64 = 0
+    device_recovery_count: u64 = 0
+    queue_drop_count: u64 = 0
+    input_ready: bool = false
+    input_unavailable_reason: Option<str> = .None
+    input_pause_count: u64 = 0
+    input_resume_count: u64 = 0
+    surface_update_count: u64 = 0
+    fullscreen_toggle_count: u64 = 0
+    stats_toggle_count: u64 = 0
+    recording_start_count: u64 = 0
+    recording_stop_count: u64 = 0
+    /// Numbers recording commands. Not reported, and never reset, so an id is used once.
+    recording_sequence: u64 = 0
+}
+
+priv fn elapsed_ms(since_ns: u64) -> u64 { std.perf.now_ns().saturating_sub(since_ns) / 1_000_000 }
+
+priv fn opt_u64(value: Option<u64>) -> core_app.json.Value {
+    match value { .Some(n) => core_app.json.u64(n), .None => .Null }
+}
+
+priv fn opt_f64(value: Option<f64>) -> core_app.json.Value {
+    match value { .Some(n) => core_app.json.f64(n), .None => .Null }
+}
+
+/// The members both reports share.
+priv fn shared_members(s: Snapshot) -> core_app.json.Object {
+    let uptime: Option<u64> = match s.started_at { .Some(at) => .Some(elapsed_ms(at)), .None => .None }
+    let started: Option<str> = match s.session_started_at_ms { .Some(at) => .Some("$at"), .None => .None }
+    core_app.json.Object.new()
+        .with("status", core_app.json.string(s.status))
+        .with("transport", core_app.json.opt_string(s.transport))
+        .with("errorCode", core_app.json.opt_string(s.error_code))
+        .with("microphoneState", core_app.json.string(s.microphone_state))
+        .with("microphoneEnabled", core_app.json.bool(s.microphone_enabled))
+        .with("sessionUptimeMs", opt_u64(uptime))
+        .with("sessionStartedAtMs", core_app.json.opt_string(started))
+        .with("firstFrameLatencyMs", opt_u64(s.first_frame_latency_ms))
+        .with("mediaBackend", core_app.json.opt_string(s.media_backend))
+        .with("framesPerSecond", opt_f64(s.frames_per_second))
+        .with("bitrateMbps", opt_f64(s.bitrate_mbps))
+        .with("peakBitrateMbps", opt_f64(s.peak_bitrate_mbps))
+        .with("backendFallbackCount", core_app.json.u64(s.backend_fallback_count))
+        .with("decoderErrorCount", core_app.json.u64(s.decoder_error_count))
+        .with("outputErrorCount", core_app.json.u64(s.output_error_count))
+        .with("deviceLossCount", core_app.json.u64(s.device_loss_count))
+        .with("deviceRecoveryCount", core_app.json.u64(s.device_recovery_count))
+        .with("queueDropCount", core_app.json.u64(s.queue_drop_count))
+        .with("inputReady", core_app.json.bool(s.input_ready))
+        .with("inputUnavailableReason", core_app.json.opt_string(s.input_unavailable_reason))
+        .with("inputPauseCount", core_app.json.u64(s.input_pause_count))
+        .with("inputResumeCount", core_app.json.u64(s.input_resume_count))
+        .with("surfaceUpdateCount", core_app.json.u64(s.surface_update_count))
+        .with("fullscreenToggleCount", core_app.json.u64(s.fullscreen_toggle_count))
+        .with("statsToggleCount", core_app.json.u64(s.stats_toggle_count))
+        .with("recordingStartCount", core_app.json.u64(s.recording_start_count))
+        .with("recordingStopCount", core_app.json.u64(s.recording_stop_count))
+}
+
+priv fn status_value(s: Snapshot) -> core_app.json.Value {
+    let streamer = shared_members(s)
+        .with("message", core_app.json.string(s.message))
+        .with("sessionId", core_app.json.opt_string(s.session_id))
+        .with("processId", opt_u64(s.process_id))
+        .with("capabilities", s.capabilities.clone())
+        .with("executable", core_app.json.opt_string(s.executable))
+        .with("overlayRequestGeneration", core_app.json.u64(s.overlay_request_generation))
+        .with("screenshotRequestGeneration", core_app.json.u64(s.screenshot_request_generation))
+        .with("recordingToggleRequestGeneration", core_app.json.u64(s.recording_toggle_request_generation))
+        .with("shortcutActionGeneration", core_app.json.u64(s.shortcut_action_generation))
+        .with("shortcutAction", core_app.json.opt_string(s.shortcut_action))
+        .with("microphoneMessage", core_app.json.opt_string(s.microphone_message))
+        .into_value()
+    core_app.json.Object.new().with("streamer", move streamer).into_value()
+}
+
+/// The report kept as evidence: no session, process or file names.
+priv fn acceptance_value(s: Snapshot) -> core_app.json.Value {
+    let names: Vec<str> = []
+    let backends = s.capabilities.index("videoBackends")
+    for i in 0..count(backends) {
+        let backend = backends.index_at(i)
+        if !backend.index("available").is_true() { continue }
+        if backend.index("backend").as_str() is .Some(name) { names.push(name.to_owned()) }
+    }
+    shared_members(s)
+        .with("schemaVersion", core_app.json.u64(1))
+        .with("kind", core_app.json.string("opennow.stream.acceptance"))
+        .with("availableVideoBackends", core_app.json.strings(names))
+        .with("availableCodecs", core_app.json.strings(available_codecs(s.capabilities)))
+        .into_value()
+}
+
+/// Readies the report for a new session, keeping the request generations the shell has counted.
+priv fn begin_session(mut s: Snapshot, session_id: str, executable: str, microphone_mode: str, now_ms: u64) {
+    let fresh = Snapshot {
+        status: "starting"
+        message: "Launching the native NVST media runtime…"
+        session_id: .Some(session_id.clone())
+        transport: .Some("nvst")
+        capabilities: std.mem.replace(mut s.capabilities, .Null)
+        executable: .Some(executable.clone())
+        overlay_request_generation: s.overlay_request_generation
+        screenshot_request_generation: s.screenshot_request_generation
+        recording_toggle_request_generation: s.recording_toggle_request_generation
+        shortcut_action_generation: s.shortcut_action_generation
+        shortcut_action: std.mem.replace(mut s.shortcut_action, .None)
+        started_at: .Some(std.perf.now_ns())
+        session_started_at_ms: .Some(now_ms)
+        recording_sequence: s.recording_sequence
+    }
+    if microphone_mode == "voice-activity" { fresh.microphone_state = "muted" }
+    if microphone_mode == "push-to-talk" {
+        fresh.microphone_state = "unavailable"
+        fresh.microphone_message = .Some("Push-to-talk is not supported by the native NVST runtime")
+    }
+    s = move fresh
+}
+
+priv fn set_error(mut s: Snapshot, error: StreamerError) {
+    s.status = "error"
+    s.message = error.message.clone()
+    s.error_code = .Some(error.code.clone())
+    s.process_id = .None
+    s.microphone_enabled = false
+    if s.microphone_state != "disabled" { s.microphone_state = "unavailable" }
+}
+
+priv fn set_stopped(mut s: Snapshot, reason: str) {
+    s.status = "stopped"
+    s.message = reason.clone()
+    s.session_id = .None
+    s.process_id = .None
+    s.transport = .None
+    s.error_code = .None
+    s.microphone_state = "disabled"
+    s.microphone_enabled = false
+    s.microphone_message = .None
+    s.started_at = .None
+}

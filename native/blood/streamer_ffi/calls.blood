@@ -1,0 +1,658 @@
+/// What each function of the C interface does. An address is 0 where C passes `NULL`.
+namespace streamer_ffi
+
+priv const STREAMER: std.hot.BoxKey<Streamer> = std.hot.box_key<Streamer>()
+priv const FRAME: std.hot.BoxKey<platform.GraphicsFrameToken> = std.hot.box_key<platform.GraphicsFrameToken>()
+priv const DEVICE: std.hot.BoxKey<platform_linux.SharedVulkanDevice> = std.hot.box_key<platform_linux.SharedVulkanDevice>()
+
+priv fn read<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+
+priv fn write<T: std.Copy>(at: u64, move value: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move value) }
+
+priv fn copy_bytes(at: u64, length: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    out.reserve(length)
+    let from = std.ffi.Ptr.from_raw<u8>(at)
+    for i in 0..length { out.push(from.read_at(i)) }
+    out
+}
+
+/// Whether the struct at `at` is of this version and at least as large as ours. Only then may the rest be read.
+priv fn has_version(at: u64, version: u32, size: u64) -> bool needs { std.Unsafe } {
+    let prefix = read<Prefix>(at)
+    prefix.version == version && prefix.struct_size >= size
+}
+
+/// A hold on the streamer behind a handle, or nothing for one that was destroyed.
+priv fn hold(handle: u64) -> Option<Streamer> {
+    loop {
+        match move std.hot.try_box_lease(handle, STREAMER) {
+            .Claimed(claimed) => {
+                let (lease, streamer) = move claimed
+                let held = streamer.share()
+                std.hot.box_restore(move lease, move streamer)
+                return .Some(move held)
+            }
+            .Invalid => return .None
+            .Busy => {}
+        }
+    }
+}
+
+/// Runs `body` on the streamer behind `handle`.
+priv fn with_streamer(handle: u64, body: |Streamer| -> Status) -> Status needs { Host } {
+    if handle == 0 { return .NullPointer }
+    let .Some(streamer) = hold(handle) else { return .Closed }
+    let status = body(streamer)
+    streamer.release()
+    status
+}
+
+fn run(call: Call, a: u64, b: u64, c: u64, d: u64, e: u64) -> Status needs { Host, std.sys.Env, std.Unsafe } {
+    match call {
+        .Worker => {
+            std.hot.box_into_inner<WorkerJob>(a).run()
+            .Ok
+        }
+        .SetLogFile => set_log_file(a)
+        .VulkanCreate => vulkan_create(a)
+        .VulkanInfo => vulkan_info(a, b)
+        .VulkanDestroy => vulkan_destroy(a)
+        .Create => create(a, b)
+        .Destroy => destroy(a)
+        .Send => if a == 0 || (b == 0 && c != 0) { .NullPointer } else { send(a, b, c) }
+        .Key => with_streamer(a) { s => s.capture(.Key { virtual_key: b.to_u16(), modifiers: c.to_u16(), pressed: d != 0 }) }
+        .Text => submit_text(a, b, c)
+        .MouseRelative => with_streamer(a) { s => s.capture(.MouseMove { delta_x: b.to_i16(), delta_y: c.to_i16() }) }
+        .MouseAbsolute => with_streamer(a) { s =>
+            if d == 0 || e == 0 { Status.InvalidConfig } else { s.capture(.MouseAbsolute { x: b.to_u16(), y: c.to_u16(), width: d.to_u16(), height: e.to_u16() }) }
+        }
+        .MouseButton => with_streamer(a) { s => if b < 1 || b > 5 { Status.InvalidConfig } else { s.capture(.MouseButton { button: b.to_u8(), pressed: c != 0 }) } }
+        .MouseWheel => with_streamer(a) { s => s.capture(.MouseWheel { delta_x: b.to_i16(), delta_y: c.to_i16() }) }
+        .Gamepad => with_streamer(a) { s => if b >= 4 { Status.InvalidConfig } else { s.capture(gamepad(b, c, d)) } }
+        .LocalAction => with_streamer(a) { s =>
+            let action: platform.EmbeddedLocalAction = match b { 1 => .Guide, 2 => .Screenshot, 3 => .RecordingToggle, _ => return .InvalidConfig }
+            s.input.submit_local_action(action)
+            .Ok
+        }
+        .CaptureActive => if a == 0 || e == 0 { .NullPointer } else { set_capture_active(a, b != 0, c != 0, d, e) }
+        .SdlClaims => replace_sdl_claims(a, b, c)
+        .SonySnapshot => submit_sony_snapshot(a, b)
+        .HidInventory => replace_hid_inventory(a, b, c)
+        .HidReport => submit_hid_report(a, b)
+        .HidOutput => take_hid_output(a, b)
+        .HidAdmissions => get_hid_admissions(a, b)
+        .GraphicsContext => if a == 0 || b == 0 { .NullPointer } else { set_graphics_context(a, b) }
+        .AcquireFrame => if a == 0 || b == 0 || c == 0 { .NullPointer } else { acquire_frame(a, b, c) }
+        .RecordFrame => if a == 0 || b == 0 || c == 0 || d == 0 { .NullPointer } else { record_frame(a, b, c, d) }
+        .ReleaseFrame => release_frame(a)
+        .SceneShutdown => scene_graph_shutdown(a)
+        .PresentationConfig => if a == 0 || b == 0 { .NullPointer } else { get_presentation_config(a, b) }
+        .PresentationSample => if a == 0 || b == 0 { .NullPointer } else { submit_presentation_sample(a, b) }
+    }
+}
+
+priv fn set_log_file(path: u64) -> Status needs { Host, std.Unsafe } {
+    if path == 0 { return .NullPointer }
+    let length = 0u64
+    let from = std.ffi.Ptr.from_raw<u8>(path)
+    while from.read_at(length) != 0 { length += 1 }
+    let .Ok(name) = (try std.text.from_utf8(copy_bytes(path, length))) else { return .InvalidConfig }
+    match try protocol.log.set_log_file(name) {
+        .Ok(_) => {
+            protocol.log.log_line("INFO", "engine", "file log configured")
+            .Ok
+        }
+        .Err(why) => {
+            protocol.log.log_line("WARN", "engine", "file log unavailable: ${why.message}")
+            .InvalidConfig
+        }
+    }
+}
+
+priv fn vulkan_create(output: u64) -> Status needs { Host, std.sys.Stdio, std.Unsafe } {
+    if output == 0 { return .NullPointer }
+    write<u64>(output, 0)
+    if !(std.os.target() is .Linux) { return .GraphicsUnavailable }
+    match move (try platform_linux.SharedVulkanDevice.create()) {
+        .Ok(device) => match move std.hot.try_box_new_shared_with_key(move device, DEVICE) {
+            .Ok(raw) => {
+                write<u64>(output, raw)
+                .Ok
+            }
+            .Err(refused) => {
+                refused.release()
+                .GraphicsUnavailable
+            }
+        }
+        .Err(why) => {
+            let reason = plain_text(why.message(), 1536)
+            protocol.log.log_line("WARN", "vulkan-device", reason)
+            // Nothing may read the shell's stderr any more, and a plain write would then end its process.
+            let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str("embedded Vulkan unavailable: $reason\n"))
+            .GraphicsUnavailable
+        }
+    }
+}
+
+/// The first `limit` characters, with spaces for control characters.
+fn plain_text(text: str, limit: u64) -> str {
+    let out = ""
+    for c in engine.text.first_chars(text, limit).chars() { if c < 0x20 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { std.text.push_char(mut out, c) } }
+    out
+}
+
+priv fn hold_device(raw: u64) -> Option<platform_linux.SharedVulkanDevice> {
+    loop {
+        match move std.hot.try_box_lease(raw, DEVICE) {
+            .Claimed(claimed) => {
+                let (lease, device) = move claimed
+                let held = device.share()
+                std.hot.box_restore(move lease, move device)
+                return .Some(move held)
+            }
+            .Invalid => return .None
+            .Busy => {}
+        }
+    }
+}
+
+priv fn vulkan_info(handle: u64, output: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 || output == 0 { return .NullPointer }
+    let device = hold_device(handle)
+    let info: Option<platform_linux.VulkanDeviceInfo> = if device is .Some(d) { .Some(d.info()) } else { .None }
+    release_device(move device)
+    let .Some(i) = info else { return .GraphicsUnavailable }
+    write(output, VulkanDeviceInfo {
+        version: VULKAN_DEVICE_INFO_VERSION, struct_size: std.mem.size_of<VulkanDeviceInfo>(), instance: i.instance, physical_device: i.physical_device
+        device: i.device, graphics_queue: i.graphics_queue, graphics_queue_family_index: i.graphics_queue_family_index
+        graphics_queue_index: i.graphics_queue_index, api_version: i.api_version
+    })
+    .Ok
+}
+
+priv fn vulkan_destroy(handle: u64) -> Status needs { Host } {
+    if handle == 0 { return .NullPointer }
+    let device = std.hot.try_box_take<platform_linux.SharedVulkanDevice>(handle)
+    if device.is_none() {
+        release_device(move device)
+        return .Closed
+    }
+    release_device(move device)
+    .Ok
+}
+
+priv fn create(config: u64, output: u64) -> Status needs { Host, std.Unsafe } {
+    if config == 0 || output == 0 { return .NullPointer }
+    write<u64>(output, 0)
+    if !has_version(config, ABI_VERSION, std.mem.size_of<Config>()) { return .InvalidConfig }
+    let c = read<Config>(config)
+    let vulkan = if c.vulkan_device == 0 { Option<platform_linux.SharedVulkanDevice>.None } else { hold_device(c.vulkan_device) }
+    let parts = EngineParts { without_decoder: false, input: platform.CapturedInputQueue.new(), vulkan: move vulkan, adapter: platform_windows.WindowsAdapterLuid.new(c.windows_adapter_luid) }
+    match open(c, move parts) {
+        .Ok(raw) => {
+            write<u64>(output, raw)
+            protocol.log.log_line("INFO", "engine",
+                "engine created (abi=${c.abi_version} cmdq=${c.command_queue_capacity} rspq=${c.response_queue_capacity} evtq=${c.event_queue_capacity} max_bytes=${c.max_command_bytes})")
+            .Ok
+        }
+        .Err(status) => {
+            protocol.log.log_line("WARN", "engine", "engine create failed: $status")
+            status
+        }
+    }
+}
+
+/// Starts a streamer, and gives its handle.
+fn open(c: Config, move parts: EngineParts) -> Result<u64, Status> needs { Host } {
+    match move Streamer.create(c, move parts) {
+        .Err(status) => .Err(status)
+        .Ok(streamer) => match move std.hot.try_box_new_shared_with_key(move streamer, STREAMER) {
+            .Ok(raw) => .Ok(raw)
+            .Err(refused) => {
+                refused.release()
+                .Err(.Closed)
+            }
+        }
+    }
+}
+
+fn destroy(handle: u64) -> Status needs { Host } {
+    if handle == 0 { return .NullPointer }
+    let streamer = loop {
+        match move std.hot.try_box_lease(handle, STREAMER) {
+            .Claimed(claimed) => {
+                let (lease, held) = move claimed
+                if held.graphics.is_active() {
+                    std.hot.box_restore(move lease, move held)
+                    return .SceneGraphActive
+                }
+                std.hot.box_retire(move lease)
+                break move held
+            }
+            .Invalid => return .Closed
+            .Busy => {}
+        }
+    }
+    streamer.shutdown()
+    streamer.release()
+    protocol.log.log_line("INFO", "engine", "engine destroyed")
+    .Ok
+}
+
+priv fn send(handle: u64, bytes: u64, length: u64) -> Status needs { Host, std.Unsafe } {
+    let .Some(streamer) = hold(handle) else { return .Closed }
+    // An oversized message is refused before anything reads it.
+    let command = if length > MAX_COMMAND_BYTES { Vec<u8>.new() } else { copy_bytes(bytes, length) }
+    let status = if length > MAX_COMMAND_BYTES { Status.MessageTooLarge } else { streamer.send(command) }
+    streamer.release()
+    // A command can carry secrets, so the log gets only what [[protocol.log.message_summary]] picks.
+    let summary = match try protocol.parse_value(command) { .Ok(value) => protocol.log.message_summary(value), .Err(_) => "<unparsed>" }
+    protocol.log.log_line("INFO", "qt-to-native", "$summary bytes=$length queue_result=$status")
+    status
+}
+
+priv fn Streamer.capture(s: Streamer, input: platform.CapturedInput) -> Status needs { std.sys.Clock } {
+    s.input.submit(input)
+    .Ok
+}
+
+priv fn submit_text(handle: u64, text: u64, length: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 { return .NullPointer }
+    if length > protocol.text_input.MAX_TEXT_BYTES { return .MessageTooLarge }
+    if text == 0 { return .NullPointer }
+    if length == 0 { return .InvalidConfig }
+    let bytes = copy_bytes(text, length)
+    if bytes.contains(0) || (try std.text.from_utf8(bytes)) is .Err(_) { return .InvalidConfig }
+    with_streamer(handle) { s =>
+        match try s.input.submit_text(bytes) {
+            .Ok(_) => .Ok
+            .Err(why) => match why { .Invalid => .InvalidConfig, .TooLarge => .MessageTooLarge, .Busy => .QueueFull, .Unavailable => .Closed }
+        }
+    }
+}
+
+/// Packs a gamepad's state into two numbers for the guard.
+fn pack_gamepad(bitmap: u16, buttons: u16, left_trigger: u8, right_trigger: u8, sticks: [i16; 4]) -> (u64, u64) {
+    let pressed = bitmap.to_u64() | (buttons.to_u64() << 16) | (left_trigger.to_u64() << 32) | (right_trigger.to_u64() << 40)
+    let leaned = 0u64
+    for i in 0..4u64 { leaned |= (sticks[i].to_u64() & 0xffff) << (i * 16) }
+    (pressed, leaned)
+}
+
+fn gamepad(controller: u64, pressed: u64, leaned: u64) -> platform.CapturedInput {
+    .Gamepad {
+        controller_id: controller.to_u8(), bitmap: pressed.to_u16(), buttons: (pressed >> 16).to_u16(), left_trigger: (pressed >> 32).to_u8(), right_trigger: (pressed >> 40).to_u8()
+        left_stick_x: leaned.to_i16(), left_stick_y: (leaned >> 16).to_i16(), right_stick_x: (leaned >> 32).to_i16(), right_stick_y: (leaned >> 48).to_i16()
+    }
+}
+
+priv fn set_capture_active(handle: u64, active: bool, relative_mouse: bool, window: u64, raw_input_active: u64) -> Status needs { Host, std.Unsafe } {
+    with_streamer(handle) { s =>
+        s.hid.set_active(active)
+        write<u8>(raw_input_active, if s.input.set_active(active, relative_mouse, window) { 1 } else { 0 })
+        .Ok
+    }
+}
+
+priv fn replace_sdl_claims(handle: u64, claims: u64, count: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 { return .NullPointer }
+    if count > 4 { return .InvalidConfig }
+    if count > 0 && claims == 0 { return .NullPointer }
+    let entries: [Option<hid.SdlDeviceClaim>; 4] = [.None; 4]
+    for i in 0..count {
+        let raw = std.ffi.Ptr.from_raw<SdlDeviceClaim>(claims).read_at(i)
+        let .Some(claim) = hid.SdlDeviceClaim.new(raw.slot, raw.incarnation, raw.vendor, raw.product) else { return .SdlClaimRejected }
+        entries[i] = .Some(claim)
+    }
+    with_streamer(handle) { s => if s.hid.replace_inventory(entries).outcome == .Replaced { Status.Ok } else { .SdlClaimRejected } }
+}
+
+priv fn hid_status(result: Result<(), hid.GenericError>) -> Status {
+    match result {
+        .Ok(_) => .Ok
+        .Err(why) => match why {
+            .StaleSource | .Unbound | .Inactive => .Closed
+            .Overflow | .Faulted => .QueueFull
+            .DescriptorTooLarge => .MessageTooLarge
+            _ => .InvalidConfig
+        }
+    }
+}
+
+priv fn replace_hid_inventory(handle: u64, interfaces: u64, count: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 { return .NullPointer }
+    if count > 128 { return .InvalidConfig }
+    if count > 0 && interfaces == 0 { return .NullPointer }
+    let size = std.mem.size_of<GenericHidInterface>()
+    let devices: Vec<hid.GenericDevice> = []
+    for i in 0..count {
+        let at = interfaces + i * size
+        if !has_version(at, GENERIC_HID_VERSION, size) { return .InvalidConfig }
+        let entry = read<GenericHidInterface>(at)
+        if entry.slot >= 8 || entry.incarnation == 0 || entry.reserved != 0 || entry.reserved2 != 0 { return .InvalidConfig }
+        if entry.descriptor_len > 4096 { return .MessageTooLarge }
+        if entry.descriptor_len > 0 && entry.descriptor == 0 { return .NullPointer }
+        let known: Option<u64> = .None
+        for k in 0..devices.len() { if devices[k].slot == entry.slot { known = .Some(k) } }
+        let place = match known {
+            .Some(k) => {
+                let same = devices[k].incarnation == entry.incarnation && devices[k].vendor == entry.vendor && devices[k].product == entry.product && devices[k].revision == entry.revision
+                if !same { return .InvalidConfig }
+                k
+            }
+            .None => {
+                devices.push(hid.GenericDevice { slot: entry.slot, incarnation: entry.incarnation, vendor: entry.vendor, product: entry.product, revision: entry.revision, interfaces: [] })
+                devices.len() - 1
+            }
+        }
+        if devices[place].interfaces.len() >= 16 { return .InvalidConfig }
+        devices[place].interfaces.push(hid.GenericInterface { number: entry.interface_number, descriptor: copy_bytes(entry.descriptor, entry.descriptor_len) })
+    }
+    let .Some(streamer) = hold(handle) else { return .Closed }
+    let status = hid_status(try streamer.hid.generic.replace_inventory(move devices))
+    streamer.release()
+    status
+}
+
+priv fn submit_hid_report(handle: u64, report: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 || report == 0 { return .NullPointer }
+    if !has_version(report, GENERIC_HID_VERSION, std.mem.size_of<GenericHidReport>()) { return .InvalidConfig }
+    let r = read<GenericHidReport>(report)
+    if r.slot >= 8 || r.incarnation == 0 || r.error > 1 || r.operation > 4 { return .InvalidConfig }
+    if r.byte_count > 256 { return .MessageTooLarge }
+    if r.byte_count > 0 && r.bytes == 0 { return .NullPointer }
+    let given = hid.GenericReport { slot: r.slot, incarnation: r.incarnation, interface: r.interface_number, operation: r.operation, error: r.error == 1, bytes: copy_bytes(r.bytes, r.byte_count) }
+    let .Some(streamer) = hold(handle) else { return .Closed }
+    let status = hid_status(try streamer.hid.generic.submit_report(move given))
+    streamer.release()
+    status
+}
+
+priv fn take_hid_output(handle: u64, output: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 || output == 0 { return .NullPointer }
+    if !has_version(output, GENERIC_HID_VERSION, std.mem.size_of<GenericHidOutput>()) { return .InvalidConfig }
+    with_streamer(handle) { s =>
+        let .Some(command) = s.hid.generic.take_output() else { return .Closed }
+        let bytes: [u8; 256] = [0; 256]
+        for i in 0..command.bytes.len() { bytes[i] = command.bytes[i] }
+        write(output, GenericHidOutput {
+            version: GENERIC_HID_VERSION, struct_size: std.mem.size_of<GenericHidOutput>(), slot: command.slot, interface_number: command.interface
+            operation: command.operation, reserved: 0, incarnation: command.incarnation, byte_count: command.bytes.len(), bytes
+        })
+        .Ok
+    }
+}
+
+priv fn get_hid_admissions(handle: u64, output: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 || output == 0 { return .NullPointer }
+    if !has_version(output, GENERIC_HID_VERSION, std.mem.size_of<GenericHidAdmissions>()) { return .InvalidConfig }
+    with_streamer(handle) { s =>
+        let found = s.hid.generic.admissions_snapshot()
+        let devices: [GenericHidAdmission; 8] = [GenericHidAdmission {}; 8]
+        for i in 0..std.num.min(found.len(), 8) {
+            devices[i] = GenericHidAdmission {
+                slot: found[i].slot, incarnation: found[i].incarnation, admission: match found[i].admission { .Pending => 0, .Admitted => 1, .Declined => 2 }
+            }
+        }
+        write(output, GenericHidAdmissions { version: GENERIC_HID_VERSION, struct_size: std.mem.size_of<GenericHidAdmissions>(), count: found.len(), devices })
+        .Ok
+    }
+}
+
+priv fn submit_sony_snapshot(handle: u64, snapshot: u64) -> Status needs { Host, std.Unsafe } {
+    if handle == 0 || snapshot == 0 { return .NullPointer }
+    if !has_version(snapshot, SONY_SNAPSHOT_VERSION, std.mem.size_of<SonySnapshot>()) { return .InvalidConfig }
+    let raw = read<SonySnapshot>(snapshot)
+    if raw.reserved[0] != 0 || raw.reserved[1] != 0 || raw.reserved2[0] != 0 || raw.reserved2[1] != 0 || raw.reserved3 != 0 { return .InvalidConfig }
+    if raw.touchpad_click > 1 { return .InvalidConfig }
+    for i in 0..2u64 { if raw.contact_active[i] > 1 || !raw.contact_x[i].is_finite() || !raw.contact_y[i].is_finite() { return .InvalidConfig } }
+    let given = hid.SonySnapshot.neutral(raw.slot, raw.incarnation, raw.observed_at_us)
+    given.buttons = raw.buttons
+    given.left_trigger = raw.left_trigger
+    given.right_trigger = raw.right_trigger
+    given.left_stick_x = raw.left_stick_x
+    given.left_stick_y = raw.left_stick_y
+    given.right_stick_x = raw.right_stick_x
+    given.right_stick_y = raw.right_stick_y
+    given.touchpad_click = raw.touchpad_click == 1
+    for i in 0..2u64 {
+        given.contacts[i] = hid.SonyContact { active: raw.contact_active[i] == 1, x: hid.normalize_touch_axis(raw.contact_x[i]), y: hid.normalize_touch_axis(raw.contact_y[i]) }
+    }
+    with_streamer(handle) { s =>
+        let admission = s.hid.submit_snapshot_with(given, { pad, bitmap => s.input.submit(ordinary_gamepad(pad, bitmap)) })
+        match admission {
+            .Admitted => .Ok
+            .AdmittedInactive => .SonyInactive
+            .Unbound | .StaleSource => .Closed
+            .Faulted | .Overflow => .QueueFull
+        }
+    }
+}
+
+priv fn up(down: i16) -> i16 { if down == -32768 { 32767 } else { -down } }
+
+/// SDL's sticks point down, and the stream's point up.
+priv fn ordinary_gamepad(pad: hid.SonySnapshot, bitmap: u16) -> platform.CapturedInput {
+    .Gamepad {
+        controller_id: pad.slot, bitmap, buttons: pad.buttons, left_trigger: pad.left_trigger, right_trigger: pad.right_trigger
+        left_stick_x: pad.left_stick_x, left_stick_y: up(pad.left_stick_y), right_stick_x: pad.right_stick_x, right_stick_y: up(pad.right_stick_y)
+    }
+}
+
+/// Reads the shell's graphics device, whose version is known to match.
+fn graphics_context(c: GraphicsContext) -> Result<platform.GraphicsContext, Status> {
+    let api: platform.GraphicsApi = match c.graphics_api { 1 => .D3d11, 2 => .Vulkan, 3 => .Metal, _ => return .Err(.InvalidConfig) }
+    let known = CAP_VULKAN_DMABUF_IMPORT | CAP_VULKAN_DMABUF_BUFFER_IMPORT
+    if c.enabled_capabilities > known || (api != .Vulkan && c.enabled_capabilities != 0) { return .Err(.InvalidConfig) }
+    .Ok(platform.GraphicsContext {
+        api, instance: c.instance, physical_device: c.physical_device, device: c.device, queue: c.queue, queue_family_index: c.queue_family_index
+        vulkan_dmabuf_import_enabled: c.enabled_capabilities & CAP_VULKAN_DMABUF_IMPORT != 0
+        vulkan_dmabuf_buffer_import_enabled: c.enabled_capabilities & CAP_VULKAN_DMABUF_BUFFER_IMPORT != 0
+    })
+}
+
+fn graphics_status(why: platform.GraphicsRuntimeError) -> Status {
+    match why {
+        .InvalidContext(_) | .InvalidRenderCommand(_) => .InvalidConfig
+        .SceneGraphInactive => .GraphicsUnavailable
+        .WrongThread => .WrongThread
+        .NoFrame => .NoFrame
+        .StaleFrame => .StaleFrame
+        .FrameAlreadyRecorded => .FrameAlreadyRecorded
+        .RecordUnsupported(_) => .GraphicsUnsupported
+        .RecordFailed(_) => .RenderFailed
+    }
+}
+
+/// Why Qt's Windows device is not the one the streamer was made for.
+fn adapter_mismatch(configured: u64, actual: u64) -> Option<str> {
+    if configured == actual { return .None }
+    .Some("configured Windows adapter LUID ${long_hex(configured)} does not match Qt D3D11 device LUID ${long_hex(actual)}")
+}
+
+priv fn long_hex(value: u64) -> str {
+    let out = "0x"
+    std.text.push_hex_u64(mut out, value, 16)
+    out
+}
+
+priv fn set_graphics_context(handle: u64, context: u64) -> Status needs { Host, std.Unsafe } {
+    if !has_version(context, GRAPHICS_CONTEXT_VERSION, std.mem.size_of<GraphicsContext>()) { return .InvalidConfig }
+    let given = read<GraphicsContext>(context)
+    let api = match given.graphics_api { 1 => "d3d11", 2 => "vulkan", 3 => "metal", _ => "unknown" }
+    let found = match graphics_context(given) {
+        .Ok(found) => found
+        .Err(status) => {
+            protocol.log.log_line("WARN", "graphics", "graphics context rejected (api=$api): $status")
+            return status
+        }
+    }
+    with_streamer(handle) { s =>
+        if std.os.target() is .Windows && found.api == .D3d11 && s.adapter is .Some(configured) {
+            let refusal: Option<str> = match try platform_windows.d3d11_adapter_luid(found.device) { .Ok(actual) => adapter_mismatch(configured.get(), actual.get()), .Err(why) => .Some("$why") }
+            if refusal is .Some(why) {
+                protocol.log.log_line("WARN", "graphics", "graphics context rejected: $why")
+                return .GraphicsUnavailable
+            }
+        }
+        let status = match try s.graphics.initialize(found) { .Ok(_) => Status.Ok, .Err(why) => graphics_status(why) }
+        let level = if status == .Ok { "INFO" } else { "WARN" }
+        protocol.log.log_line(level, "graphics",
+            "graphics context initialized (api=$api dmabuf_image_import=${found.vulkan_dmabuf_import_enabled} dmabuf_buffer_import=${found.vulkan_dmabuf_buffer_import_enabled}): $status")
+        status
+    }
+}
+
+/// What the sender said about the frame shown at `info`'s time.
+priv fn Streamer.describe(s: Streamer, info: platform.GraphicsFrameInfo) -> FrameInfo needs { std.sys.Clock } {
+    let out = FrameInfo { width: info.width, height: info.height, sequence: info.sequence, presentation_time_ns: info.presentation_time_ns }
+    let precision: transport.PresentationTimestampPrecision = match std.os.target() { .Windows => .Windows, .MacOs => .MacOs, _ => .Linux }
+    let config = s.presentation.config()
+    let .Some(source) = s.presentation.lookup_source(config.generation, config.scene_epoch, info.presentation_time_ns, precision, std.sys.Clock.now()) else { return out }
+    out.sender_generation = source.generation
+    out.sender_scene_epoch = source.scene_epoch
+    out.sender_frame_index = source.frame_index
+    out.sender_timing_flags = FRAME_TIMING_CAPTURE
+    out.sender_capture_time_us = source.timing.capture_time_us
+    if source.timing.sender_paced is .Some(paced) {
+        out.sender_timing_flags |= FRAME_TIMING_PACED
+        out.sender_paced = paced.to_u32()
+    }
+    if source.timing.presentation_time_us is .Some(at) {
+        out.sender_timing_flags |= FRAME_TIMING_PRESENTATION
+        out.sender_presentation_time_us = at
+    }
+    out
+}
+
+priv fn acquire_frame(handle: u64, output: u64, info: u64) -> Status needs { Host, std.Unsafe } {
+    write<u64>(output, 0)
+    write(info, FrameInfo {})
+    with_streamer(handle) { s =>
+        let token = match move (try s.graphics.acquire_latest()) {
+            .Ok(token) => move token
+            .Err(why) => {
+                let status = graphics_status(why)
+                if status != .NoFrame { protocol.log.log_throttled("acquire-latest-frame", "WARN", "present", "acquire latest frame failed: $status") }
+                return status
+            }
+        }
+        let seen = token.info()
+        let described = s.describe(seen)
+        if !s.first_frame_logged.with({ flag => flag.swap(true, .Relaxed) }) {
+            protocol.log.log_line("INFO", "present", "first frame acquired (${seen.width}x${seen.height} seq=${seen.sequence})")
+        }
+        match move std.hot.try_box_new_shared_with_key(move token, FRAME) {
+            .Ok(raw) => {
+                write(info, described)
+                write<u64>(output, raw)
+                .Ok
+            }
+            .Err(refused) => {
+                refused.release()
+                .RenderFailed
+            }
+        }
+    }
+}
+
+/// Reads what the platform drew for the shell. HDR never comes in eight bits.
+fn recorded_frame(api: platform.GraphicsApi, f: platform.GraphicsRecordedFrame) -> Result<RecordedFrame, Status> {
+    if f.resource == 0 || f.width == 0 || f.height == 0 { return .Err(.RenderFailed) }
+    if f.color_space != .Sdr709 && f.texture_format == .Rgba8 { return .Err(.RenderFailed) }
+    .Ok(RecordedFrame {
+        resource: f.resource, resource_view: f.resource_view, graphics_api: match api { .D3d11 => 1, .Vulkan => 2, .Metal => 3 }
+        texture_format: match f.texture_format { .Rgba8 => 1, .Rgb10A2 => 2, .Rgba16Float => 3 }, color_space: match f.color_space { .Sdr709 => 0, .Pq2020 => 1, .Hlg2020 => 2 }
+        width: f.width, height: f.height, frame_slot: f.frame_slot, generation: f.generation, presentation_time_ns: f.presentation_time_ns
+    })
+}
+
+priv fn record_frame(handle: u64, frame: u64, command: u64, output: u64) -> Status needs { Host, std.Unsafe } {
+    write(output, RecordedFrame {})
+    if !has_version(command, RENDER_COMMAND_VERSION, std.mem.size_of<RecordCommand>()) { return .InvalidConfig }
+    let c = read<RecordCommand>(command)
+    if c.upscale_sharpness > 15 || c.upscale_denoise > 20 { return .InvalidConfig }
+    let given = platform.GraphicsRecordCommand {
+        command_buffer: c.command_buffer, frame_slot: c.frame_slot, upscale_width: c.upscale_width, upscale_height: c.upscale_height
+        upscale_sharpness: c.upscale_sharpness, upscale_denoise: c.upscale_denoise
+    }
+    with_streamer(handle) { s =>
+        let result = match move std.hot.try_box_lease(frame, FRAME) {
+            .Claimed(claimed) => {
+                let (lease, token) = move claimed
+                let result = try s.graphics.record(mut token, given)
+                std.hot.box_restore(move lease, move token)
+                result
+            }
+            .Invalid | .Busy => return .StaleFrame
+        }
+        let drawn = match result {
+            .Ok(drawn) => drawn
+            .Err(why) => {
+                if why == .NoFrame {
+                    // The decoder can still be starting. Qt keeps its picture and waits for the next frame.
+                    protocol.log.log_throttled("record-not-ready", "INFO", "present", "decoder output pending; waiting for frame-ready")
+                    return .NoFrame
+                }
+                let status = graphics_status(why)
+                protocol.log.log_throttled("record-frame", "WARN", "present", "record frame failed: $status detail=${engine.text.first_chars(why.message(), 512)}")
+                return status
+            }
+        }
+        let .Some(lease) = s.publisher.context() else { return .GraphicsUnavailable }
+        match recorded_frame(lease.context.api, drawn) {
+            .Ok(shown) => {
+                write(output, shown)
+                .Ok
+            }
+            .Err(status) => status
+        }
+    }
+}
+
+priv fn release_frame(frame: u64) -> Status needs { Host } {
+    if frame == 0 { return .NullPointer }
+    match move std.hot.try_box_take<platform.GraphicsFrameToken>(frame) {
+        .Some(token) => {
+            token.release()
+            .Ok
+        }
+        .None => .StaleFrame
+    }
+}
+
+priv fn scene_graph_shutdown(handle: u64) -> Status needs { Host } {
+    with_streamer(handle) { s =>
+        let status = match try s.graphics.shutdown() { .Ok(_) => Status.Ok, .Err(why) => graphics_status(why) }
+        if status != .WrongThread { s.presentation.invalidate_scene() }
+        s.first_frame_logged.with { flag => flag.store(false, .Relaxed) }
+        protocol.log.log_line("INFO", "graphics", "scene graph shutdown: $status")
+        status
+    }
+}
+
+priv fn get_presentation_config(handle: u64, output: u64) -> Status needs { Host, std.Unsafe } {
+    if !has_version(output, PRESENTATION_VERSION, std.mem.size_of<PresentationConfig>()) { return .InvalidConfig }
+    with_streamer(handle) { s =>
+        let c = s.presentation.config()
+        write(output, PresentationConfig {
+            version: PRESENTATION_VERSION, struct_size: std.mem.size_of<PresentationConfig>(), generation: c.generation, scene_epoch: c.scene_epoch
+            active: if c.active { 1 } else { 0 }, fps: c.fps, cloud_gsync: if c.cloud_gsync { 1 } else { 0 }, feedback_mode: c.feedback_mode, sender_pacing: c.sender_pacing
+        })
+        .Ok
+    }
+}
+
+priv fn submit_presentation_sample(handle: u64, sample: u64) -> Status needs { Host, std.Unsafe } {
+    if !has_version(sample, PRESENTATION_VERSION, std.mem.size_of<PresentationSample>()) { return .InvalidConfig }
+    let g = read<PresentationSample>(sample)
+    with_streamer(handle) { s =>
+        let accepted = s.presentation.submit(transport.PresentationSample {
+            generation: g.generation, scene_epoch: g.scene_epoch, presentation_time_ns: g.presentation_time_ns, render_duration_ns: g.render_duration_ns
+            render_present_to_complete_ns: g.render_present_to_complete_ns, completion_age_ns: g.completion_age_ns, vsync_interval_ns: g.vsync_interval_ns
+            completion_kind: g.completion_kind, valid_fields: g.valid_fields
+        }, std.sys.Clock.now())
+        if accepted { Status.Ok } else { .StaleFrame }
+    }
+}

@@ -1,0 +1,118 @@
+/// The provider's regions, the VPC an account plays in and the region a session starts in.
+namespace core_gfn.gfn
+
+priv fn server_info_url(s: GfnService, base_url: std.url.Url) -> str fails { ServiceError } {
+    if s.endpoints.server_info is .Some(fixture) { return fixture.clone() }
+    let url = base_url.resolve("v2/serverInfo") catch { _ => fail ServiceError.invalid("Invalid provider URL") }
+    url.text.clone()
+}
+
+priv fn unreachable(provider: LoginProvider, context: str, e: base.http.Error) -> ServiceError {
+    server_info_error(provider, ServiceError.network(context, e), e.failed_step() == Option.Some("dns"))
+}
+
+/// The regions of the signed-in account's provider.
+pub fn GfnService.regions(s: GfnService, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    s.accounts.authenticated_read({ view => try current_regions(s, client, view) })?
+}
+
+priv fn current_regions(s: GfnService, client: base.http.Client, view: AccountView) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.check_scope(view)?
+    provider_regions(s, client, view.session)?
+}
+
+priv fn provider_regions(s: GfnService, client: base.http.Client, session: AuthSession) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let request = base.http.Request.get(server_info_url(s, provider_streaming_base(session.provider)?)?)
+    for (name, value) in lcars_headers(session.tokens.service_token(), "BROWSER", "WEBRTC", false)? { request.header(name, value) }
+    let response = client.send(request) catch { e => fail unreachable(session.provider, "Region discovery failed", e) }
+    if !response.is_success() { fail refused("Region discovery failed", move response) }
+    let payload = json_body("Invalid region response", move response)?
+    let vpc = verified_vpc(payload)?
+    if !payload.index("metaData").is_array() { fail ServiceError.new("invalid_upstream_response", "Provider server info has no regions or verified VPC") }
+    core_app.json.Object.new()
+        .with("regions", core_app.json.array(provider_region_entries(payload)))
+        .with("vpcId", core_app.json.string(vpc))
+        .with("providerIdpId", core_app.json.string(session.provider.idp_id))
+        .into_value()
+}
+
+/// The VPC `view` plays in. With `paced`, the request waits its turn among the Store requests.
+pub fn GfnService.vpc_id(s: GfnService, client: base.http.Client, view: AccountView, settings: core_app.json.Value, paced: bool) -> str needs { ServiceWork } fails { ServiceError } {
+    s.accounts.check_scope(view)?
+    let base_url = provider_streaming_base(view.session.provider)?
+    let url = server_info_url(s, base_url)?
+    let token = view.session.tokens.service_token().to_owned()
+    let request = base.http.Request.get(url)
+    for (name, value) in lcars_headers(token, "NATIVE", "NVIDIA-CLASSIC", false)? { request.header(name, value) }
+    let proxy: Option<str> = match proxy_config(settings)? { .Some(config) => .Some(config.cache_scope.clone()), .None => .None }
+    let scope = core_app.json.array([core_app.json.string(base_url.text), core_app.json.u64(view.generation), core_app.json.opt_string(proxy)]).to_text()
+    s.vpcs.resolve(scope, view.session.user.user_id, token, { => try fetch_vpc(s, client, view, request, paced) })?
+}
+
+priv fn fetch_vpc(s: GfnService, client: base.http.Client, view: AccountView, request: base.http.Request, paced: bool) -> Option<str> needs { ServiceWork } fails { ServiceError } {
+    s.accounts.check_scope(view)?
+    let response = if paced {
+        try { s.requests.exchange(client, request)? } catch {
+            base.http.Error { stage, cause } => fail unreachable(view.session.provider, "Store server info failed", base.http.Error { stage, cause: cause.clone() })
+            _ => ?
+        }
+    } else {
+        client.send(request) catch { e => fail unreachable(view.session.provider, "Server info failed", e) }
+    }
+    if !response.is_success() { fail refused("Server info failed", move response) }
+    let payload = json_body("Invalid server info", move response)?
+    s.accounts.check_scope(view)?
+    .Some(verified_vpc(payload)?)
+}
+
+/// `params` and `settings` with the region to use: the one asked for, else the one saved for this
+/// provider, and none when the provider does not list it.
+priv fn scoped_session_route(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value, session: AuthSession) -> (core_app.json.Value, core_app.json.Value) needs { ServiceWork } fails { ServiceError } {
+    let gone = s.accounts.state.with { a => a.providers_expire_ns.is_some() && find_provider(a.providers, session.provider.idp_id).is_none() }
+    if gone { fail ServiceError.new("provider_unavailable", "The selected provider is unavailable") }
+    let routed = params.clone()
+    let effective = settings.clone()
+    effective.set("region", core_app.json.string(""))
+    if is_queue_route(params, session.provider) { return (routed, effective) }
+    let selected = selected_region(params, settings, session.provider)
+    if routed.is_object() {
+        let _ = routed.remove("streamingBaseUrl")
+        let _ = routed.remove("zone")
+    }
+    if selected.is_empty() { return (routed, effective) }
+    let client = s.client_for(effective)?
+    defer base.http.Client.release(move client)
+    match try provider_regions(s, client, session) {
+        .Ok(found) => {
+            if found.index("regions").as_array() is .Some(regions) {
+                for listed in regions.view_of() {
+                    if listed.index("url").is_str(selected) || listed.index("name").is_str(selected) {
+                        routed.set("streamingBaseUrl", listed.index("url").to_value())
+                        routed.set("zone", listed.index("name").to_value())
+                        break
+                    }
+                }
+            }
+        }
+        .Err(e) => if e.code == "http_unauthorized" || e.code == "cancelled" { fail e.clone() }
+    }
+    (routed, effective)
+}
+
+/// Whether `params` name a zone of NVIDIA's own queue list with its address, which needs no lookup.
+priv fn is_queue_route(params: core_app.json.Value, provider: LoginProvider) -> bool {
+    if provider.idp_id != DEFAULT_IDP_ID || std.text.ascii_lower_str(provider.code) != "nvidia" { return false }
+    let .Some(zone) = params.index("zone").as_str() else { return false }
+    match core_gfn.queue_servers.zone_url(zone) { .Some(url) => params.index("streamingBaseUrl").is_str(url), .None => false }
+}
+
+priv fn selected_region(params: core_app.json.Value, settings: core_app.json.Value, provider: LoginProvider) -> str {
+    let asked = params.index("streamingBaseUrl").str_or("")
+    if !asked.is_empty() { return asked }
+    if settings.index("providerRegions").index(provider.idp_id).as_str() is .Some(saved) { return saved.to_owned() }
+    let owner = settings.index("regionProviderIdpId")
+    let applies = owner.is_str(provider.idp_id) || (owner.str_or("").is_empty() && provider.idp_id == DEFAULT_IDP_ID)
+    if applies { settings.index("region").str_or("") } else { "" }
+}

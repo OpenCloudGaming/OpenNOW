@@ -1,0 +1,83 @@
+/// One Store RPC contains one complete upstream page, never an entire catalog.
+namespace core_gfn.store_catalog_page
+
+/// Leaves ample room for the protocol envelope within the unchanged 1 MiB limit.
+pub const RESULT_BUDGET: u64 = 786432
+pub const PANEL_CACHE_BUDGET: u64 = 8388608
+const MAX_CURSOR_BYTES: u64 = 4096
+
+pub struct PageRequest {
+    pub limit: u64
+    pub cursor: str
+    pub search: str
+}
+
+pub fn PageRequest.parse(params: core_app.json.Value) -> PageRequest fails { core_gfn.gfn.ServiceError } {
+    PageRequest {
+        limit: std.num.clamp(params.index("limit").as_u64() ?? 100, 1, 100)
+        cursor: page_text(params, "cursor", MAX_CURSOR_BYTES)?
+        search: core_services.text.trim(page_text(params, "searchQuery", 512)?).to_owned()
+    }
+}
+
+priv fn page_text(params: core_app.json.Value, key: str, max: u64) -> str fails { core_gfn.gfn.ServiceError } {
+    let .Some(value) = params.get(key) else { return "" }
+    let .Some(text) = value.as_str() else {
+        fail core_gfn.gfn.ServiceError.invalid("Store cursor and search must be strings")
+    }
+    if text.len() > max { fail core_gfn.gfn.ServiceError.invalid("Store cursor or search exceeds its size limit") }
+    text.to_owned()
+}
+
+priv fn too_large(message: str) -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("catalog_response_too_large", message)
+}
+
+pub fn bounded_result(move value: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    bounded_value(move value, RESULT_BUDGET)?
+}
+
+pub fn bounded_value(move value: core_app.json.Value, limit: u64) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    if value.to_vec().len() > limit { fail too_large("Store response exceeds the safe page size") }
+    value
+}
+
+/// Runs `fetch` with a page size, halving it until the result fits `RESULT_BUDGET`.
+pub fn fetch_bounded_page(
+    limit: u64
+    fetch: u64 -> Result<core_app.json.Value, core_gfn.gfn.ServiceError>
+) -> core_app.json.Value needs { core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    let count = std.num.clamp(limit, 1, 100)
+    loop {
+        core_app.requests.check()?
+        match move fetch(count) {
+            .Ok(page) => {
+                core_app.requests.check()?
+                if page.to_vec().len() <= RESULT_BUDGET { return page }
+                if count == 1 { fail too_large("A Store game exceeds the safe page size") }
+            }
+            .Err(error) => if error.code != "catalog_response_too_large" || count == 1 { fail error }
+        }
+        count = count / 2
+    }
+}
+
+pub fn page_result(cursor: str, move games: Vec<core_app.json.Value>, info: core_app.json.Ref, fetched_at: u64) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let .Some(has_more) = info.index("hasNextPage").as_bool() else {
+        fail core_gfn.gfn.ServiceError.new("invalid_upstream_response", "Store response has no pagination state")
+    }
+    let next = info.index("endCursor").str_or("")
+    if has_more && (next.is_empty() || next == cursor || next.len() > MAX_CURSOR_BYTES) {
+        fail core_gfn.gfn.ServiceError.new("invalid_upstream_response", "Store pagination did not advance")
+    }
+    let total: core_app.json.Value = match info.index("totalCount").as_u64() { .Some(n) => core_app.json.u64(n), .None => .Null }
+    core_app.json.Object.new()
+        .with("count", core_app.json.u64(games.len()))
+        .with("totalCount", move total)
+        .with("games", core_app.json.array(move games))
+        .with("hasNextPage", core_app.json.bool(has_more))
+        .with("nextCursor", core_app.json.string(if has_more { next } else { "" }))
+        .with("source", core_app.json.string("store-browse"))
+        .with("fetchedAt", core_app.json.u64(fetched_at))
+        .into_value()
+}

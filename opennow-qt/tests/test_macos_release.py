@@ -500,13 +500,14 @@ class MacOSCandidateWorkflowTest(unittest.TestCase):
         for name in RELEASE.SECRET_NAMES:
             self.assertIn("secrets." + name, macos)
 
-    def test_production_candidate_does_not_require_ccache_on_intel(self):
+    def test_production_candidate_builds_both_architectures_with_ccache_on_apple_silicon(self):
         macos = WORKFLOW.read_text().split("  macos:\n", 1)[1].split("  inventory:\n", 1)[0]
-        self.assertIn("OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}", macos)
+        self.assertNotIn("macos-15-intel", macos)
+        self.assertIn("OPENNOW_MACOS_HOST_ARCH: arm64\n", macos)
         cache = macos.split("- name: Cache Qt C++ compilation\n", 1)[1].split("\n      - name:", 1)[0]
-        self.assertIn("if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'", cache)
+        self.assertNotIn("if:", cache)
         for language in ("C", "CXX"):
-            self.assertIn(f'-DCMAKE_{language}_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER"', macos)
+            self.assertIn(f"-DCMAKE_{language}_COMPILER_LAUNCHER=ccache", macos)
 
 
 if __name__ == "__main__":

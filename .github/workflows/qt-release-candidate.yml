@@ -144,6 +144,8 @@ jobs:
         if: matrix.arch == 'arm64'
         run: sudo apt-get install -y libudev-dev
 
+      - uses: ./.github/actions/setup-blood
+
       - name: Cache Rust dependencies and build artifacts
         uses: ./.github/actions/rust-build-cache
         with:
@@ -191,6 +193,8 @@ jobs:
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          # linuxdeploy's own strip cannot read what Blood links. The installation below strips instead.
+          NO_STRIP: "1"
           EXTRA_QT_MODULES: waylandcompositor
           LINUXDEPLOY_ARCH: ${{ matrix.linuxdeploy_arch }}
           LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy_sha256 }}
@@ -198,9 +202,9 @@ jobs:
           APPIMAGE_RUNTIME_SHA256: ${{ matrix.arch == 'arm64' && '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444' || '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d' }}
           PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/SDL-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$RUNNER_TEMP/SDL-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           mkdir -p build/release-artifacts
-          cmake --install build/opennow-qt-release --config Release --prefix "$PWD/build/AppDir/usr"
+          cmake --install build/opennow-qt-release --config Release --prefix "$PWD/build/AppDir/usr" --strip
           test -f build/AppDir/usr/lib/libopennow_streamer_ffi.so
           test -x build/AppDir/usr/bin/opennow-streamer
           python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib
@@ -235,20 +239,23 @@ jobs:
             -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
           export EXTRA_PLATFORM_PLUGINS
           EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")
-          QMAKE="$QT_ROOT_DIR/bin/qmake" QML_SOURCES_PATHS="$PWD/opennow-qt/qml" \
+          deploy=("build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
+            --appdir build/AppDir
+            --desktop-file build/AppDir/usr/share/applications/io.github.opencloudgaming.OpenNOW.desktop
+            --icon-file build/AppDir/usr/share/icons/hicolor/scalable/apps/io.github.opencloudgaming.OpenNOW.svg
+            --exclude-library 'libva.so.*'
+            --exclude-library 'libva-drm.so.*'
+            --exclude-library libglib-2.0.so.0
+            --exclude-library libgthread-2.0.so.0
+            --exclude-library libgobject-2.0.so.0
+            --exclude-library libgio-2.0.so.0
+            --exclude-library libgmodule-2.0.so.0)
+          QMAKE="$QT_ROOT_DIR/bin/qmake" QML_SOURCES_PATHS="$PWD/opennow-qt/qml" "${deploy[@]}" --plugin qt
+          # The Qt plugin ignores the exclusions. Video drivers bring the system's GLib libraries, which fail with an older GLib.
+          rm -f build/AppDir/usr/lib/libglib-2.0.so.0 build/AppDir/usr/lib/libgthread-2.0.so.0
           LDAI_RUNTIME_FILE="$PWD/build/appimage-runtime-${LINUXDEPLOY_ARCH}" \
           OUTPUT="OpenNOW-Qt-${{ inputs.version }}-Linux-${{ matrix.arch }}.AppImage" \
-            "build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
-              --appdir build/AppDir \
-              --desktop-file build/AppDir/usr/share/applications/io.github.opencloudgaming.OpenNOW.desktop \
-              --icon-file build/AppDir/usr/share/icons/hicolor/scalable/apps/io.github.opencloudgaming.OpenNOW.svg \
-              --exclude-library 'libva.so.*' \
-              --exclude-library 'libva-drm.so.*' \
-              --exclude-library libglib-2.0.so.0 \
-              --exclude-library libgobject-2.0.so.0 \
-              --exclude-library libgio-2.0.so.0 \
-              --exclude-library libgmodule-2.0.so.0 \
-              --plugin qt --output appimage
+            "${deploy[@]}" --output appimage
           cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins" \
             -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
           LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$LD_LIBRARY_PATH" \
@@ -342,9 +349,9 @@ jobs:
           if (-not (Test-Path $linker)) { throw "ARM64 linker is unavailable after installation" }
           "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ./.github/actions/setup-blood
         with:
-          arch: ${{ matrix.arch == 'arm64' && 'amd64_arm64' || 'x64' }}
+          windows-arch: ${{ matrix.arch == 'arm64' && 'amd64_arm64' || 'x64' }}
 
       - name: Pin the Windows x64 Rust linker
         if: matrix.arch == 'x64'
@@ -561,7 +568,7 @@ jobs:
             macos-arch: arm64
             rust-target: aarch64-apple-darwin
           - arch: x64
-            os: macos-15-intel
+            os: macos-15
             macos-arch: x86_64
             rust-target: x86_64-apple-darwin
     timeout-minutes: 120
@@ -569,9 +576,9 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       OPENNOW_MACOS_ARCH: ${{ matrix.macos-arch }}
+      # Blood has no compiler for Intel Macs, so both rows build on Apple silicon, as the nightly does.
+      OPENNOW_MACOS_HOST_ARCH: arm64
       OPENNOW_PACKAGE_ARCH: ${{ matrix.arch }}
-      # Homebrew builds ccache and its toolchain dependencies from source on Intel.
-      OPENNOW_COMPILER_LAUNCHER: ${{ matrix.arch == 'arm64' && 'ccache' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -581,6 +588,12 @@ jobs:
         with:
           components: clippy, rustfmt
           targets: ${{ matrix.rust-target }}
+
+      - name: Prepare macOS build target
+        shell: bash
+        run: bash .github/scripts/prepare-macos-target.sh
+
+      - uses: ./.github/actions/setup-blood
 
       - uses: jurplel/install-qt-action@v4
         with:
@@ -605,7 +618,6 @@ jobs:
             native/opennow-streamer -> ../../build/opennow-qt-release/streamer-rust-target
 
       - name: Cache Qt C++ compilation
-        if: env.OPENNOW_COMPILER_LAUNCHER == 'ccache'
         uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
         with:
           key: qt-ci-macos-${{ matrix.arch }}
@@ -624,11 +636,15 @@ jobs:
       - name: Test macOS native and signing contracts
         shell: bash
         run: |
-          [[ "$(uname -m)" == "$OPENNOW_MACOS_ARCH" ]]
+          [[ "$(uname -m)" == "$OPENNOW_MACOS_HOST_ARCH" ]]
           python3 -m unittest discover -s opennow-qt/tests -p 'test_macos_*.py'
           python3 -m unittest discover -s opennow-qt/packaging -p test_macos_awdl.py
-          cargo test --manifest-path native/opennow-core/Cargo.toml --locked
-          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked \
+          rust_test_target=()
+          if [[ "$OPENNOW_MACOS_HOST_ARCH" != "$OPENNOW_MACOS_ARCH" ]]; then
+            rust_test_target=(--target "${{ matrix.rust-target }}")
+          fi
+          cargo test --manifest-path native/opennow-core/Cargo.toml --locked "${rust_test_target[@]}"
+          cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked "${rust_test_target[@]}" \
             -p opennow-streamer-platform-macos -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
 
       - name: Configure and build Qt native release
@@ -639,8 +655,7 @@ jobs:
         run: |
           cmake -S opennow-qt -B build/opennow-qt-release \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" \
-            -DCMAKE_C_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
-            -DCMAKE_CXX_COMPILER_LAUNCHER="$OPENNOW_COMPILER_LAUNCHER" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
             -DOPENNOW_BUILD_VERSION="$RELEASE_VERSION" \
             -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" \
@@ -652,16 +667,6 @@ jobs:
         run: |
           ctest --test-dir build/opennow-qt-release --output-on-failure --parallel ${{ matrix.arch == 'x64' && 2 || 3 }} --no-tests=error -LE interactive-desktop \
             -R '^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^qml-(desktop-route-(home|settings|stream)|fullscreen-.*stats-shortcut|desktop-stream-.*|streamer-event-contract)$'
-
-      # GitHub's Intel runner intermittently drops Apple's HTTP/3 ticket lookups.
-      # Force HTTPS over TCP only on this disposable runner; retain ticket validation.
-      # https://github.com/actions/runner-images/issues/14924
-      - name: Use reliable notarization transport on Intel runners
-        if: matrix.arch == 'x64'
-        shell: bash
-        run: |
-          printf '%s\n' 'block return out quick proto udp from any to any port 443' | sudo pfctl -f -
-          sudo pfctl -E
 
       - name: Sign and notarize deployed macOS app and final packages
         shell: bash

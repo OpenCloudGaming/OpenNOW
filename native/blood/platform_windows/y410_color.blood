@@ -1,0 +1,27 @@
+namespace platform_windows
+
+/// Constants for the shader that converts packed 10-bit 4:4:4 video to RGB.
+@repr(C)
+@derive(Copy)
+pub struct Y410Constants { pub scale_bias: [f32; 4], pub matrix: [f32; 4] }
+
+@derive(Eq, Show)
+pub struct Y410Error { pub message: str }
+
+pub fn Y410Constants.new(format: VideoFormat) -> Y410Constants fails { Y410Error } {
+    format.validate_color() catch { e => fail Y410Error { message: e.message() } }
+    if format.pixel_format != .Y410 {
+        fail Y410Error { message: "Y410 shader conversion requires packed 10-bit 4:4:4 output" }
+    }
+    let matrix: [f32; 4] = match (format.transfer_function, format.color_primaries, format.color_matrix) {
+        (.Sdr, .Bt709, .Bt709) => [1.5748, -0.187_324_27, -0.468_124_27, 1.8556]
+        (.Pq, .Bt2020, .Bt2020) => [1.4746, -0.164_553_12, -0.571_353_14, 1.8814]
+        _ => fail Y410Error { message: "Y410 shader conversion requires SDR BT.709 or PQ BT.2020" }
+    }
+    let scale_bias: [f32; 4] = if format.full_range {
+        [1.0 / 1023.0, 0.0, 1.0 / 1023.0, -512.0 / 1023.0]
+    } else {
+        [1.0 / 876.0, -64.0 / 876.0, 1.0 / 896.0, -512.0 / 896.0]
+    }
+    Y410Constants { scale_bias, matrix }
+}

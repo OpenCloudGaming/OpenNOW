@@ -1,0 +1,261 @@
+namespace platform_linux
+
+/// The packets come from libopus's own encoder, as the Rust tests' do.
+priv extern service TestEncoder {
+    @indirect fn create(fp: u64, sample_rate: i32, channels: i32, application: i32, mut status: i32) -> u64;
+    @indirect fn encode_float(fp: u64, encoder: u64, @ptr pcm: [f32], samples: i32, @ptr mut packet: [u8], bytes: i32) -> i32;
+    @indirect fn destroy(fp: u64, encoder: u64);
+}
+
+priv const OPUS_APPLICATION_AUDIO: i32 = 2049
+
+priv linear struct Encoder { library: sys.Library, handle: u64, fns: Vec<u64> }
+
+/// `.None`, after saying so, on a machine without libopus.
+priv fn Encoder.open() -> Option<Encoder> needs { Host, TestEncoder } {
+    let library = match sys.Library.open([c"libopus.so.0", c"libopus.so"]) {
+        .Ok(opened) => opened,
+        .Err(reason) => {
+            sys.log("SKIPPED an Opus test: $reason")
+            return .None
+        },
+    }
+    let fns = (library.symbols([c"opus_encoder_create", c"opus_encode_float", c"opus_encoder_destroy"])).ok() ?? []
+    assert fns.len() == 3
+    let status: i32 = 0
+    let handle = TestEncoder.create(fns[0], 48_000, 2, OPUS_APPLICATION_AUDIO, mut status)
+    assert handle != 0 && status == 0
+    .Some(Encoder { library: move library, handle, fns: move fns })
+}
+
+priv fn Encoder.release(move e: Encoder) needs { Host, TestEncoder } {
+    let Encoder { library, handle, fns } = move e
+    TestEncoder.destroy(fns[2], handle)
+    library.release()
+}
+
+priv fn Encoder.frame(e: Encoder, samples_per_channel: u64, frequency: f32) -> Vec<u8> needs { TestEncoder } {
+    let input: Vec<f32> = []
+    for sample in 0..samples_per_channel * 2 {
+        let seconds = (sample / 2).to_f32() / 48_000.0
+        input.push((seconds * frequency * 6.2831855).sin() * 0.25)
+    }
+    let packet = Vec.filled<u8>(1275, 0)
+    let bytes = TestEncoder.encode_float(e.fns[1], e.handle, input, samples_per_channel.to_i32(), mut packet.view_of_mut(), 1275)
+    assert bytes > 0
+    packet.truncate(bytes.to_u64())
+    packet
+}
+
+/// A 20 ms packet at `rtp_timestamp` from the usual source.
+priv fn Encoder.packet(e: Encoder, rtp_timestamp: u32) -> AudioPacket needs { TestEncoder } {
+    AudioPacket { data: e.frame(960, 440.0), rtp_timestamp, clock_rate_hz: 48_000, ssrc: 7 }
+}
+
+test "tick spans scale by the clock and decoder rates" {
+    assert ticks_to_samples(960, 48_000, 48_000) == 960
+    assert ticks_to_samples(960, 48_000, 24_000) == 480
+    assert ticks_to_samples(1_440, 48_000, 24_000) == 720
+    assert ticks_to_samples(0, 48_000, 48_000) == 0
+}
+
+test "concealment matches the gap measured from RTP timestamps" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        assert decoder.decode(encoder.packet(0))? == 1_920
+
+        let contiguous = encoder.packet(960)
+        assert decoder.conceal_before(contiguous)? == 0
+        assert decoder.decode(contiguous)? == 1_920
+
+        let one_lost = encoder.packet(2_880)
+        assert decoder.conceal_before(one_lost)? == 1_920
+        let concealed = decoder.pcm.view_of()[0..1_920]
+        assert concealed.all({ sample => sample.is_finite() })
+        assert concealed.any({ sample => sample > 0.001 || sample < -0.001 })
+        assert decoder.decode(one_lost)? == 1_920
+    } }
+}
+
+test "a dropped packet is concealed once by the next gap" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        assert decoder.decode(encoder.packet(0))? == 1_920
+
+        let malformed = AudioPacket.new(Vec.filled<u8>(40, 0xff), 1_920, 48_000, 7)?
+        assert decoder.conceal_before(malformed)? == 1_920
+        assert (try decoder.decode(malformed)).err() == .Some(Error.Backend { subsystem: .Opus, reason: "corrupted stream" })
+        decoder.record_dropped_packet(malformed)
+
+        let next = encoder.packet(2_880)
+        assert decoder.conceal_before(next)? == 1_920
+        assert decoder.decode(next)? == 1_920
+        assert decoder.conceal_before(encoder.packet(3_840))? == 0
+    } }
+}
+
+test "burst losses conceal every missing frame duration" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let _ = decoder.decode(encoder.packet(0))?
+        for missing in 1u32..=4 {
+            assert decoder.conceal_before(encoder.packet((missing + 1) * 960))? == missing.to_u64() * 1_920
+        }
+    } }
+}
+
+test "concealment is bounded by the configured time budget" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let _ = decoder.decode(encoder.packet(0))?
+        let budget_frames = 48_000 * MAX_PLC_MS / 1000 / 960
+        assert decoder.conceal_before(encoder.packet(960_000))? == budget_frames * 1_920
+    } }
+}
+
+test "concealment follows the last decoded frame duration" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let ten_ms = AudioPacket.new(encoder.frame(480, 440.0), 0, 48_000, 7)?
+        assert decoder.decode(ten_ms)? == 960
+        assert decoder.conceal_before(encoder.packet(1_920))? == 2_880
+    } }
+}
+
+test "concealment covers a partial frame gap exactly" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let _ = decoder.decode(encoder.packet(0))?
+        assert decoder.conceal_before(encoder.packet(1_200))? == 240 * 2
+        assert decoder.pcm.view_of()[0..480].all({ sample => sample.is_finite() })
+    } }
+}
+
+test "concealment covers a shorter gap after a long frame" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let sixty_ms = AudioPacket.new(encoder.frame(2_880, 440.0), 0, 48_000, 7)?
+        assert decoder.decode(sixty_ms)? == 5_760
+        assert decoder.conceal_before(encoder.packet(3_840))? == 960 * 2
+        assert decoder.pcm.view_of()[0..1_920].all({ sample => sample.is_finite() })
+    } }
+}
+
+test "a source change makes the decoder match a fresh one, whether or not its first packet arrived" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        for first_seen in [4_000_000u32, 4_000_960u32] {
+            let .Some(encoder) = Encoder.open() else { return }
+            defer encoder.release()
+            let .Some(other) = Encoder.open() else { return }
+            defer other.release()
+            let fresh = OpusDecoder.open(AudioConfig.default())?
+            defer fresh.release()
+            let poisoned = OpusDecoder.open(AudioConfig.default())?
+            defer poisoned.release()
+
+            let poison = encoder.frame(960, 220.0)
+            for timestamp in [0u32, 960u32, 1_920u32] {
+                let _ = poisoned.decode(AudioPacket.new(poison.clone(), timestamp, 48_000, 7)?)?
+            }
+            let changed = AudioPacket.new(other.frame(960, 880.0), first_seen, 48_000, 9)?
+            assert poisoned.conceal_before(changed)? == 0
+            let actual = poisoned.decode(changed)?
+            let expected = fresh.decode(changed)?
+            assert actual == expected
+            assert poisoned.pcm.view_of()[0..actual] == fresh.pcm.view_of()[0..expected]
+        }
+    } }
+}
+
+test "a source change resets instead of concealing, and the next gap counts from it" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let _ = decoder.decode(encoder.packet(0))?
+        let changed = AudioPacket.new(encoder.frame(960, 440.0), 4_000_000, 48_000, 9)?
+        assert decoder.conceal_before(changed)? == 0
+        let _ = decoder.decode(changed)?
+        assert decoder.conceal_before(encoder.packet(4_000_960))? == 0
+    } }
+}
+
+test "backward timestamps are discontinuities, not gaps" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let _ = decoder.decode(encoder.packet(1_920))?
+        assert decoder.conceal_before(encoder.packet(960))? == 0
+    } }
+}
+
+test "packets recovered by redundancy are not concealed again" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let _ = decoder.decode(encoder.packet(0))?
+        let recovered_older = encoder.packet(1_920)
+        assert decoder.conceal_before(recovered_older)? == 1_920
+        let _ = decoder.decode(recovered_older)?
+        assert decoder.conceal_before(encoder.packet(2_880))? == 0
+    } }
+}
+
+test "a fresh decoder fabricates nothing" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        assert decoder.conceal_before(AudioPacket.new([0xf8], 960_000, 48_000, 7)?)? == 0
+    } }
+}
+
+test "timestamps that wrap around keep the gap measurable" {
+    provide { std.Unsafe } { provide { Host, TestEncoder } {
+        let .Some(encoder) = Encoder.open() else { return }
+        defer encoder.release()
+        let decoder = OpusDecoder.open(AudioConfig.default())?
+        defer decoder.release()
+        let _ = decoder.decode(encoder.packet(std.u32.MAX - 959))?
+        assert decoder.conceal_before(encoder.packet(960))? == 1_920
+    } }
+}
+
+test "a decoder refuses a config it cannot decode before touching libopus" {
+    provide { std.Unsafe } { provide { Host } {
+        match try OpusDecoder.open(AudioConfig { sample_rate: 44_100, ..AudioConfig.default() }) {
+            .Ok(decoder) => {
+                decoder.release()
+                assert false
+            },
+            .Err(e) => assert e.message() == "invalid media format: Opus sample rate 44100 is unsupported",
+        }
+    } }
+}

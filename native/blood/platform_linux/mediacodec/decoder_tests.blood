@@ -1,0 +1,445 @@
+namespace platform_linux
+
+priv const IDENTITY_NAME: str = "test.hardware.avc"
+
+priv fn bridge_identity(hardware: u32, software: u32, name: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_u32_be(hardware)
+    payload.push_u32_be(software)
+    payload.push_u32_be(name.len().to_u32())
+    payload.push_bytes(name)
+    payload
+}
+
+/// A `RESULT` payload with one 2x2 picture per timestamp.
+priv fn bridge_results(status: u32, frames: [u64]) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_u32_be(status)
+    payload.push_u32_be(frames.len().to_u32())
+    for timestamp in frames {
+        payload.push_u64_be(timestamp)
+        payload.push_u32_be(4)
+        payload.push_u32_be(2)
+        payload.push_bytes([16u8, 16, 16, 16, 128, 128])
+    }
+    payload
+}
+
+priv fn bridge_result(status: u32, frames: [u64]) -> mediacodec.Reply {
+    .Message { kind: mediacodec.RESULT, payload: bridge_results(status, frames) }
+}
+
+priv fn bridge_opened() -> mediacodec.Reply {
+    .Message { kind: mediacodec.OPENED, payload: bridge_identity(1, 0, std.bytes.of_str(IDENTITY_NAME)) }
+}
+
+priv fn bridge_closed() -> mediacodec.Reply { .Message { kind: mediacodec.CLOSED, payload: [] } }
+
+priv fn bridge_error(code: u32, text: str) -> mediacodec.Reply {
+    let payload: Vec<u8> = []
+    payload.push_u32_be(code)
+    payload.push_bytes(std.bytes.of_str(text))
+    .Message { kind: mediacodec.ERROR, payload }
+}
+
+priv fn bridge_format() -> StreamFormat fails { Error } { StreamFormat.video_default(2, 2)? }
+
+priv fn open_bridge(path: str) -> MediaCodecDecoder needs { Host } fails { Error } {
+    MediaCodecDecoder.open(.H264, bridge_format()?, .Some(path.clone()))?
+}
+
+priv fn bridge_input(timestamp_us: u64) -> EncodedVideoFrame fails { Error } {
+    EncodedVideoFrame.new(b"\x00\x00\x00\x01\x65", timestamp_us, true)?
+}
+
+/// Releases the pictures and returns their timestamps.
+priv fn frame_timestamps(move frames: Vec<DecodedVideoFrame>) -> Vec<u64> needs { Host } {
+    let found: Vec<u64> = []
+    for frame in frames.view_linear() { found.push(frame.timestamp_us) }
+    release_frames(move frames)
+    found
+}
+
+/// The failure of a call that must fail, as the text a user would read.
+priv fn decode_failure(move outcome: Result<Vec<DecodedVideoFrame>, Error>) -> str needs { Host } {
+    match move outcome {
+        .Ok(frames) => {
+            release_frames(move frames)
+            "succeeded"
+        },
+        .Err(e) => e.message(),
+    }
+}
+
+priv fn request_kinds(log: Vec<mediacodec.Request>) -> Vec<u32> { [request.kind for request in log] }
+
+test "mediacodec probe requires strict hardware identity and utf8 name" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        for bad in [(0u32, 0u32, "codec"), (1, 1, "codec"), (1, 0, ""), (1, 0, "\ncodec"), (1, 0, " \u{a0}"), (1, 0, "co\u{85}dec")] {
+            assert (try mediacodec.codec_name(bridge_identity(bad.0, bad.1, std.bytes.of_str(bad.2)))) is .Err(_)
+        }
+        assert (try mediacodec.codec_name(bridge_identity(1, 0, b"\xff"))) is .Err(_)
+        let trailing = bridge_identity(1, 0, b"codec")
+        trailing.push(0)
+        assert (try mediacodec.codec_name(trailing)) is .Err(e) && e.message() == "MediaCodec operation failed: protocol: trailing payload bytes"
+        let probe: mediacodec.Reply = .Message { kind: mediacodec.CAPABILITY, payload: bridge_identity(1, 0, std.bytes.of_str(IDENTITY_NAME)) }
+        let logs = mediacodec.with_bridge<Error>([[probe]]) { path =>
+            assert (try probe_mediacodec_at(path)) == .Ok(IDENTITY_NAME)
+        }?
+        assert logs[0] == [mediacodec.Request { kind: mediacodec.PROBE, payload: [] }]
+    } } }
+}
+
+test "mediacodec reordered pts and delayed poll output are exact" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_result(0, []), bridge_result(0, []), bridge_result(0, [1220, 1234]), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            assert frame_timestamps(decoder.decode(bridge_input(1234)?)?) == []
+            assert frame_timestamps(decoder.decode(bridge_input(1220)?)?) == []
+            let frames = decoder.poll()?
+            assert frames.view_linear()[0].planes[0].data == [16u8, 16, 16, 16]
+            assert frames.view_linear()[0].planes[1].data == [128u8, 128]
+            assert frame_timestamps(move frames) == [1220, 1234]
+            assert decoder.pending.len() == 0
+            decoder.close()?
+            decoder.close()?
+        }?
+        assert request_kinds(logs[0]) == [mediacodec.OPEN, mediacodec.SUBMIT, mediacodec.SUBMIT, mediacodec.POLL, mediacodec.CLOSE]
+        assert logs[0][0].payload == [0u8, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0]
+        assert logs[0][1].payload == [0u8, 0, 0, 0, 0, 0, 4, 210, 0, 0, 0, 1, 0, 0, 0, 1, 0x65]
+    } } }
+}
+
+test "mediacodec busy retries the same access unit without retiring admission" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_result(2, []), bridge_result(0, []), bridge_result(0, []), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            assert frame_timestamps(decoder.decode(bridge_input(42)?)?) == []
+            assert decoder.pending.keys_view().to_vec() == [42u64]
+            let refused = "MediaCodec operation failed: protocol: input PTS must be signed-i64 and unique among pending inputs"
+            assert decode_failure(try decoder.decode(bridge_input(42)?)) == refused
+            assert decode_failure(try decoder.decode(bridge_input(std.i64.MAX.to_u64() + 1)?)) == refused
+            decoder.close()?
+        }?
+        assert request_kinds(logs[0]) == [mediacodec.OPEN, mediacodec.SUBMIT, mediacodec.POLL, mediacodec.SUBMIT, mediacodec.CLOSE]
+        assert logs[0][1] == logs[0][3]
+    } } }
+}
+
+test "mediacodec drain retrieves frames then requires eos and close ack" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_result(0, []), bridge_result(0, [42]), bridge_result(1, []), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            assert frame_timestamps(decoder.decode(bridge_input(42)?)?) == []
+            assert frame_timestamps(decoder.flush()?) == [42]
+            assert frame_timestamps(decoder.flush()?) == []
+            assert frame_timestamps(decoder.poll()?) == []
+            assert decode_failure(try decoder.decode(bridge_input(43)?)) == "MediaCodec operation failed: protocol: submission after drain or close"
+            decoder.close()?
+            assert decode_failure(try decoder.poll()) == "queue is closed"
+        }?
+        assert request_kinds(logs[0]) == [mediacodec.OPEN, mediacodec.SUBMIT, mediacodec.DRAIN, mediacodec.POLL, mediacodec.CLOSE]
+    } } }
+}
+
+test "mediacodec reference loss retains the connection for a graceful close" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_error(2, "reference lost"), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            assert decode_failure(try decoder.decode(bridge_input(42)?)) == "MediaCodec decoder reference was lost: reference lost"
+            decoder.close()?
+        }?
+        assert request_kinds(logs[0]) == [mediacodec.OPEN, mediacodec.SUBMIT, mediacodec.CLOSE]
+    } } }
+}
+
+test "mediacodec remote errors keep their kind and text" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let short: mediacodec.Reply = .Message { kind: mediacodec.ERROR, payload: [0u8, 0, 1] }
+        let empty: mediacodec.Reply = .Message { kind: mediacodec.ERROR, payload: [0u8, 0, 0, 1] }
+        let garbled: mediacodec.Reply = .Message { kind: mediacodec.ERROR, payload: [0u8, 0, 0, 1, 0xff] }
+        let oversized: mediacodec.Reply = .Message { kind: mediacodec.ERROR, payload: Vec.filled<u8>(1029, 'x') }
+        let cases = [
+            (bridge_error(1, "no codec"), "MediaCodec is unavailable: no codec"),
+            (bridge_error(3, "bad order"), "MediaCodec operation failed: protocol: bad order"),
+            (bridge_error(4, "codec died"), "MediaCodec operation failed: codec died"),
+            (bridge_error(5, "news"), "MediaCodec operation failed: protocol: unknown remote error code"),
+            (short, "MediaCodec operation failed: protocol: truncated payload"),
+            (empty, "MediaCodec operation failed: protocol: empty remote error"),
+            (garbled, "MediaCodec operation failed: protocol: invalid error UTF-8"),
+            (oversized, "MediaCodec operation failed: protocol: unexpected response kind or oversized payload"),
+        ]
+        let connections: Vec<Vec<mediacodec.Reply>> = []
+        for case in cases { connections.push([bridge_opened(), case.0.clone()]) }
+        let _ = mediacodec.with_bridge<Error>(connections) { path =>
+            for case in cases {
+                let decoder = open_bridge(path)?
+                defer decoder.release()
+                assert decode_failure(try decoder.poll()) == case.1
+                assert !decoder.wire.is_open()
+            }
+        }?
+    } } }
+}
+
+test "mediacodec oldest pts not last submission controls stall detection" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let _ = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            let now = std.sys.Clock.now()
+            decoder.pending.insert(42, now - RESIDENCE_TIMEOUT)
+            decoder.pending.insert(43, now)
+            assert decode_failure(try decoder.poll()) == "MediaCodec decoder reference was lost: accepted input exceeded two-second output residence"
+            decoder.close()?
+        }?
+    } } }
+}
+
+/// Parses `response` as an answer and returns the failure's text, or the timestamps it gave.
+priv fn parse_outcome(mut decoder: MediaCodecDecoder, response: [u8], submitted: Option<MediaCodecInput>) -> str needs { Host } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    let outcome = try decoder.parse_result(response, submitted, mut frames)
+    let found = frame_timestamps(move frames)
+    match outcome { .Ok(status) => "$status $found", .Err(e) => e.message() }
+}
+
+test "mediacodec rejects unmatched duplicate and malformed output" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let _ = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            let now = std.sys.Clock.now()
+            let unmatched = "MediaCodec operation failed: protocol: duplicate or unmatched output PTS"
+            let bad_status = "MediaCodec operation failed: protocol: invalid result status or frame count"
+            assert parse_outcome(mut decoder, bridge_results(0, [1]), .None) == unmatched
+            decoder.pending.insert(1, now)
+            assert parse_outcome(mut decoder, bridge_results(0, [1, 1]), .None) == unmatched
+            decoder.pending.insert(1, now)
+            let bad = bridge_results(0, [1])
+            bad.put_u32_be(16, 5)
+            assert parse_outcome(mut decoder, bad, .None) == "MediaCodec operation failed: protocol: invalid output PTS or NV12 lengths"
+            assert parse_outcome(mut decoder, bridge_results(0, [std.i64.MAX.to_u64() + 1]), .None) == "MediaCodec operation failed: protocol: invalid output PTS or NV12 lengths"
+            assert parse_outcome(mut decoder, bridge_results(2, []), .None) == bad_status
+            assert parse_outcome(mut decoder, bridge_results(3, []), .None) == bad_status
+            assert parse_outcome(mut decoder, bridge_results(1, []), .None) == bad_status
+            decoder.pending.clear()
+            for pts in 0..MAX_PENDING { decoder.pending.insert(pts, now) }
+            let ledger = "MediaCodec operation failed: protocol: duplicate or overflowing submission ledger"
+            assert parse_outcome(mut decoder, bridge_results(0, []), .Some(MediaCodecInput { timestamp_us: 99, accepted_at: now })) == ledger
+            decoder.draining = true
+            assert parse_outcome(mut decoder, bridge_results(1, []), .None) == "MediaCodec decoder reference was lost: EOS left accepted inputs without output"
+            decoder.close()?
+        }?
+    } } }
+}
+
+test "mediacodec results cut anywhere or padded are refused" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let _ = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            let whole = bridge_results(0, [7, 8])
+            for length in 0..whole.len() {
+                decoder.pending.clear()
+                decoder.pending.insert(7, std.sys.Clock.now())
+                decoder.pending.insert(8, std.sys.Clock.now())
+                assert parse_outcome(mut decoder, whole[..length], .None) == "MediaCodec operation failed: protocol: truncated payload"
+            }
+            decoder.pending.clear()
+            decoder.pending.insert(7, std.sys.Clock.now())
+            decoder.pending.insert(8, std.sys.Clock.now())
+            let padded = whole.clone()
+            padded.push(0)
+            assert parse_outcome(mut decoder, padded, .None) == "MediaCodec operation failed: protocol: trailing payload bytes"
+            let three = bridge_results(0, [])
+            three.put_u32_be(4, 3)
+            assert parse_outcome(mut decoder, three, .None) == "MediaCodec operation failed: protocol: invalid result status or frame count"
+            decoder.close()?
+        }?
+    } } }
+}
+
+/// A header with any four numbers.
+priv fn bridge_header(magic: u32, version: u32, kind: u32, size: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for value in [magic, version, kind, size] { bytes.push_u32_be(value) }
+    bytes
+}
+
+test "mediacodec payload is bounded before allocation and headers are checked" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let magic = mediacodec.MAGIC
+        let cases = [
+            (bridge_header(magic, 1, mediacodec.CAPABILITY, std.u32.MAX), "unexpected response kind or oversized payload"),
+            (bridge_header(magic, 1, mediacodec.CAPABILITY, 269), "unexpected response kind or oversized payload"),
+            (bridge_header(magic, 1, mediacodec.OPENED, 0), "unexpected response kind or oversized payload"),
+            (bridge_header(magic + 1, 1, mediacodec.CAPABILITY, 0), "invalid magic or version"),
+            (bridge_header(magic, 2, mediacodec.CAPABILITY, 0), "invalid magic or version"),
+            (bridge_header(magic, 1, mediacodec.CAPABILITY, 12), "socket EOF inside response"),
+            (bridge_header(magic, 1, mediacodec.CAPABILITY, 0)[..15].to_vec(), "socket EOF inside response"),
+            (bridge_header(magic, 1, mediacodec.CAPABILITY, 0), "truncated payload"),
+        ]
+        let connections: Vec<Vec<mediacodec.Reply>> = []
+        for case in cases { connections.push([mediacodec.Reply.Raw { bytes: case.0.clone(), gap_ms: 0 }]) }
+        let _ = mediacodec.with_bridge<Error>(connections) { path =>
+            for case in cases {
+                assert (try probe_mediacodec_at(path)) is .Err(e) && e.message() == "MediaCodec operation failed: protocol: ${case.1}"
+            }
+        }?
+    } } }
+}
+
+test "mediacodec incomplete exchange invalidates the socket and cannot close ack" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let magic = bridge_header(mediacodec.MAGIC, 1, 0, 0)[..4].to_vec()
+        let _ = mediacodec.with_bridge<Error>([[bridge_opened(), mediacodec.Reply.Raw { bytes: magic, gap_ms: 0 }]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            assert decode_failure(try decoder.poll()) == "MediaCodec operation failed: protocol: socket EOF inside response"
+            assert !decoder.wire.is_open()
+            assert (try decoder.close()) == .Err(Error.QueueClosed)
+        }?
+    } } }
+}
+
+test "mediacodec partial progress does not reset the absolute deadline" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let magic = bridge_header(mediacodec.MAGIC, 1, 0, 0)[..4].to_vec()
+        let _ = mediacodec.with_bridge<Error>([[mediacodec.Reply.Raw { bytes: magic, gap_ms: 20 }]]) { path =>
+            let start = std.sys.Clock.now()
+            let wire = mediacodec.Wire.connect(path, start + 2_000_000_000)?
+            let deadline = std.sys.Clock.now() + 45_000_000
+            let outcome = try wire.exchange(mediacodec.PROBE, [], mediacodec.CAPABILITY, 268, deadline)
+            assert outcome is .Err(e) && e.message() == "MediaCodec I/O failed: absolute socket deadline expired"
+            assert std.sys.Clock.now() - start < 150_000_000
+            assert !wire.is_open()
+            wire.release()
+        }?
+    } } }
+}
+
+test "mediacodec close eof does not claim codec release" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), mediacodec.Reply.Silence]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            assert (try decoder.close()) is .Err(_)
+        }?
+        assert request_kinds(logs[0]) == [mediacodec.OPEN, mediacodec.CLOSE]
+    } } }
+}
+
+test "mediacodec release closes the codec that nobody closed" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_closed()], [bridge_error(1, "busy"), bridge_closed()]]) { path =>
+            open_bridge(path)?.release()
+            let refused = match move try open_bridge(path) {
+                .Ok(decoder) => { decoder.release(); "opened" },
+                .Err(e) => e.message(),
+            }
+            assert refused == "MediaCodec is unavailable: busy"
+        }?
+        assert request_kinds(logs[0]) == [mediacodec.OPEN, mediacodec.CLOSE]
+        assert request_kinds(logs[1]) == [mediacodec.OPEN]
+    } } }
+}
+
+/// The failure to open, as text.
+priv fn bridge_open_failure(codec: VideoCodec, format: StreamFormat, move socket: str) -> str needs { Host } {
+    match move try MediaCodecDecoder.open(codec, format, .Some(socket)) {
+        .Ok(decoder) => { decoder.release(); "opened" },
+        .Err(e) => e.message(),
+    }
+}
+
+test "mediacodec rejects unsupported formats without connecting" {
+    provide { std.Unsafe } { provide { Host } {
+        let format = bridge_format()?
+        let refused = "MediaCodec is unavailable: bridge requires H.264 NV12 SDR BT.709 left-chroma up to 2560x1440"
+        assert bridge_open_failure(.H265, format, "/not-a-socket") == refused
+        assert bridge_open_failure(.H264, StreamFormat { color_matrix: .Bt601, ..format }, "/not-a-socket") == refused
+        assert bridge_open_failure(.H264, StreamFormat { width: 2562, ..format }, "/not-a-socket") == refused
+        assert bridge_open_failure(.H264, StreamFormat { height: 1442, ..format }, "/not-a-socket") == refused
+        assert bridge_open_failure(.H264, StreamFormat { chroma_location: .Center, ..format }, "/not-a-socket") == refused
+        assert bridge_open_failure(.H264, format, "/not-a-socket") == "MediaCodec I/O failed: No such file or directory (os error 2)"
+        let bad_path = "MediaCodec operation failed: protocol: invalid Unix socket path"
+        assert bridge_open_failure(.H264, format, "") == bad_path
+        assert bridge_open_failure(.H264, format, "/a\0b") == bad_path
+        assert bridge_open_failure(.H264, format, std.text.from_utf8_lossy(Vec.filled<u8>(108, 'a'))) == bad_path
+    } }
+}
+
+test "mediacodec retry outputs are bounded by the existing ledger plus the new input" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let _ = mediacodec.with_bridge<Error>([[bridge_opened(), bridge_closed()]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            let now = std.sys.Clock.now()
+            for pts in 0..MAX_PENDING { decoder.pending.insert(pts, now) }
+            let frames = Vec.new_linear<DecodedVideoFrame>()
+            let outcome = try {
+                for pair in 0..MAX_PENDING / 2 {
+                    let _ = decoder.parse_result(bridge_results(0, [pair * 2, pair * 2 + 1]), .None, mut frames)?
+                }
+                decoder.parse_result(bridge_results(0, [100]), .Some(MediaCodecInput { timestamp_us: 100, accepted_at: now }), mut frames)?
+            }
+            assert outcome == .Ok(0)
+            assert frame_timestamps(move frames).len() == MAX_PENDING + 1
+            assert decoder.pending.len() == 0
+            decoder.close()?
+        }?
+    } } }
+}
+
+test "mediacodec full listener backlog fails without blocking or spinning" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let directory = std.r#test.TempDir.new_in("/tmp", "opennow-mc")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = directory.join("bridge")?
+        let listener = mediacodec.listen_at(path, 0)
+        let queued = mediacodec.Wire.connect(path, std.sys.Clock.now() + 1_000_000_000)?
+        let start = std.sys.Clock.now()
+        let outcome = match move try mediacodec.Wire.connect(path, start + 50_000_000) {
+            .Ok(wire) => { wire.release(); "connected" },
+            .Err(e) => e.message(),
+        }
+        assert outcome == "MediaCodec I/O failed: Resource temporarily unavailable (os error 11)"
+        assert std.sys.Clock.now() - start < 100_000_000
+        queued.release()
+        let _ = sys.C.close(listener)
+    } } }
+}
+
+test "mediacodec busy budget is bounded and an incomplete exchange is not reused" {
+    provide { std.Unsafe } { provide { std.sys.Host } { provide { Host, mediacodec.Listener } {
+        let busy: mediacodec.Reply = .Always { submit: bridge_results(2, []), poll: bridge_results(0, []), drain: bridge_results(1, []) }
+        let logs = mediacodec.with_bridge<Error>([[bridge_opened(), busy]]) { path =>
+            let decoder = open_bridge(path)?
+            defer decoder.release()
+            let start = std.sys.Clock.now()
+            // Which limit ends it depends on where in an exchange the time runs out.
+            assert decode_failure(try decoder.decode(bridge_input(42)?)).starts_with("MediaCodec decoder reference was lost: codec ")
+            let elapsed = std.sys.Clock.now() - start
+            assert elapsed >= 450_000_000 && elapsed < 700_000_000
+            assert decoder.pending.len() == 0
+            let reusable = decoder.wire.is_open()
+            assert (try decoder.close()).is_ok() == reusable
+        }?
+        assert logs[0].len() > 2 && logs[0].len() < 1200
+    } } }
+}
+
+test "mediacodec picks the socket from the environment only when it is set" {
+    provide { std.Unsafe } { provide { Host } {
+        if sys.env(c"OPENNOW_MEDIACODEC_SOCKET") is .Some(path) && !path.is_empty() {
+            sys.log("skipped: OPENNOW_MEDIACODEC_SOCKET is set to $path")
+            return
+        }
+        assert (try probe_mediacodec()) is .Err(e) && e.message == "MediaCodec is unavailable: OPENNOW_MEDIACODEC_SOCKET is not set"
+    } }
+}

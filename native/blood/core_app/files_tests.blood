@@ -1,0 +1,19 @@
+namespace core_app.files
+
+test "the parent of a path is the one Rust gives, on every system" {
+    for (path, expected) in [("/a/b.json", Option<str>.Some("/a")), ("/a", .Some("/")), ("b.json", .Some("")), ("a/b/", .Some("a")), ("/", .None), ("", .None)] {
+        assert parent_in(.Posix, path) == expected
+    }
+    for (path, expected) in [
+        ("C:\\Users\\x y\\OpenNOW\\file.json", Option<str>.Some("C:\\Users\\x y\\OpenNOW"))
+        ("C:\\Users/x/file.json", .Some("C:\\Users/x"))
+        ("\\\\server\\share\\file", .Some("\\\\server\\share\\"))
+        ("C:\\file", .Some("C:\\"))
+        ("file.json", .Some(""))
+        ("C:\\", .None)
+        ("C:", .None)
+        ("", .None)
+    ] {
+        assert parent_in(.Windows, path) == expected
+    }
+}

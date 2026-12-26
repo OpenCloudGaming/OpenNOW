@@ -1,0 +1,238 @@
+/// What `ash` adds on top of the raw Vulkan entry points: loading, failures and enumerations.
+namespace platform_linux.vk
+
+/// A `VkResult` that is not a success.
+@derive(Copy, Eq)
+pub struct Failure { pub code: i32 }
+
+impl std.Show for Failure {
+    fn show(f: Failure, mut s: str) { s.push(result_text(f.code)) }
+}
+
+pub const API_VERSION_1_1: u32 = 4198400
+pub const API_VERSION_1_2: u32 = 4202496
+pub const API_VERSION_1_3: u32 = 4206592
+pub const COLOR_COMPONENT_RGBA: u32 = 15
+
+pub fn api_version_major(version: u32) -> u32 { (version >> 22) & 127 }
+pub fn api_version_minor(version: u32) -> u32 { (version >> 12) & 1023 }
+pub fn api_version_patch(version: u32) -> u32 { version & 4095 }
+
+/// The name `ash` prints for a result code with `{:?}`, or the number for one it does not know.
+pub fn result_name(code: i32) -> str {
+    match code {
+        0 => "SUCCESS",
+        1 => "NOT_READY",
+        2 => "TIMEOUT",
+        3 => "EVENT_SET",
+        4 => "EVENT_RESET",
+        5 => "INCOMPLETE",
+        -1 => "ERROR_OUT_OF_HOST_MEMORY",
+        -2 => "ERROR_OUT_OF_DEVICE_MEMORY",
+        -3 => "ERROR_INITIALIZATION_FAILED",
+        -4 => "ERROR_DEVICE_LOST",
+        -5 => "ERROR_MEMORY_MAP_FAILED",
+        -6 => "ERROR_LAYER_NOT_PRESENT",
+        -7 => "ERROR_EXTENSION_NOT_PRESENT",
+        -8 => "ERROR_FEATURE_NOT_PRESENT",
+        -9 => "ERROR_INCOMPATIBLE_DRIVER",
+        -10 => "ERROR_TOO_MANY_OBJECTS",
+        -11 => "ERROR_FORMAT_NOT_SUPPORTED",
+        -12 => "ERROR_FRAGMENTED_POOL",
+        -13 => "ERROR_UNKNOWN",
+        -1000000000 => "ERROR_SURFACE_LOST_KHR",
+        -1000000001 => "ERROR_NATIVE_WINDOW_IN_USE_KHR",
+        1000001003 => "SUBOPTIMAL_KHR",
+        -1000001004 => "ERROR_OUT_OF_DATE_KHR",
+        -1000003001 => "ERROR_INCOMPATIBLE_DISPLAY_KHR",
+        -1000011001 => "ERROR_VALIDATION_FAILED_EXT",
+        -1000012000 => "ERROR_INVALID_SHADER_NV",
+        -1000023000 => "ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR",
+        -1000023001 => "ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR",
+        -1000023002 => "ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR",
+        -1000023003 => "ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR",
+        -1000023004 => "ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR",
+        -1000023005 => "ERROR_VIDEO_STD_VERSION_NOT_SUPPORTED_KHR",
+        -1000158000 => "ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT",
+        -1000174001 => "ERROR_NOT_PERMITTED_KHR",
+        -1000255000 => "ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT",
+        1000268000 => "THREAD_IDLE_KHR",
+        1000268001 => "THREAD_DONE_KHR",
+        1000268002 => "OPERATION_DEFERRED_KHR",
+        1000268003 => "OPERATION_NOT_DEFERRED_KHR",
+        -1000299000 => "ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR",
+        -1000338000 => "ERROR_COMPRESSION_EXHAUSTED_EXT",
+        1000482000 => "INCOMPATIBLE_SHADER_BINARY_EXT",
+        -1000069000 => "ERROR_OUT_OF_POOL_MEMORY",
+        -1000072003 => "ERROR_INVALID_EXTERNAL_HANDLE",
+        -1000161000 => "ERROR_FRAGMENTATION",
+        -1000257000 => "ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS",
+        1000297000 => "PIPELINE_COMPILE_REQUIRED",
+        _ => "$code",
+    }
+}
+
+/// The sentence `ash` prints for a result code with `{}`.
+pub fn result_text(code: i32) -> str {
+    match code {
+        SUCCESS => "Command completed successfully",
+        NOT_READY => "A fence or query has not yet completed",
+        TIMEOUT => "A wait operation has not completed in the specified time",
+        EVENT_SET => "An event is signaled",
+        EVENT_RESET => "An event is unsignaled",
+        INCOMPLETE => "A return array was too small for the result",
+        ERROR_OUT_OF_HOST_MEMORY => "A host memory allocation has failed",
+        ERROR_OUT_OF_DEVICE_MEMORY => "A device memory allocation has failed",
+        ERROR_INITIALIZATION_FAILED => "Initialization of an object has failed",
+        ERROR_DEVICE_LOST => "The logical device has been lost. See <https://registry.khronos.org/vulkan/specs/1.3-extensions/html/vkspec.html#devsandqueues-lost-device>",
+        ERROR_MEMORY_MAP_FAILED => "Mapping of a memory object has failed",
+        ERROR_LAYER_NOT_PRESENT => "Layer specified does not exist",
+        ERROR_EXTENSION_NOT_PRESENT => "Extension specified does not exist",
+        ERROR_FEATURE_NOT_PRESENT => "Requested feature is not available on this device",
+        ERROR_INCOMPATIBLE_DRIVER => "Unable to find a Vulkan driver",
+        ERROR_TOO_MANY_OBJECTS => "Too many objects of the type have already been created",
+        ERROR_FORMAT_NOT_SUPPORTED => "Requested format is not supported on this device",
+        ERROR_FRAGMENTED_POOL => "A requested pool allocation has failed due to fragmentation of the pool's memory",
+        ERROR_UNKNOWN => "An unknown error has occurred, due to an implementation or application bug",
+        _ => result_name(code),
+    }
+}
+
+/// Fails on every negative code. Positive codes are statuses and pass.
+pub fn check(code: i32) fails { Failure } {
+    if code < 0 { fail Failure { code } }
+}
+
+/// `dlsym` and `vk*ProcAddr`, which hand out every other entry point.
+pub shareable extern service Lookup {
+    @indirect fn proc_addr(fp: u64, object: u64, name: std.ffi.CStr) -> u64;
+}
+
+/// The Vulkan loader. The library stays open for the life of the process, as `ash::Entry` leaves it
+/// for every instance built from it.
+@derive(Copy)
+pub struct Entry { priv get_instance_proc_addr: u64 }
+
+pub fn Entry.load() -> Result<Entry, str> needs { platform_linux.sys.C } {
+    match platform_linux.sys.open_library([c"libvulkan.so.1", c"libvulkan.so"]) {
+        .Ok(library) => {
+            let address = platform_linux.sys.symbol(library, c"vkGetInstanceProcAddr")
+            if address == 0 { return .Err("libvulkan.so.1 has no vkGetInstanceProcAddr") }
+            .Ok(Entry { get_instance_proc_addr: address })
+        },
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// An entry over a `vkGetInstanceProcAddr` another library (FFmpeg) already resolved.
+pub fn Entry.from_proc_addr(address: u64) -> Entry { Entry { get_instance_proc_addr: address } }
+
+priv fn Entry.global(e: Entry, name: std.ffi.CStr) -> u64 needs { Lookup } {
+    Lookup.proc_addr(e.get_instance_proc_addr, 0, name)
+}
+
+pub fn Entry.enumerate_instance_extension_names(e: Entry) -> Vec<str> needs { Raw, Lookup, Memory, platform_linux.sys.C } fails { Failure } {
+    let fp = e.global(c"vkEnumerateInstanceExtensionProperties")
+    let found = enumerate<ExtensionProperties>(std.mem.size_of<ExtensionProperties>(), { mut count, address =>
+        Raw.enumerate_instance_extension_properties(fp, 0, mut count, address)
+    }, { address, count => ExtensionProperties.load_all(address, count) })?
+    [fixed_text(x.extension_name) for x in found]
+}
+
+pub fn Entry.create_instance(e: Entry, info: InstanceCreateInfo) -> Instance needs { Raw, Lookup } fails { Failure } {
+    let handle: u64 = 0
+    check(Raw.create_instance(e.global(c"vkCreateInstance"), info, 0, mut handle))?
+    e.instance(handle)
+}
+
+/// Wraps an instance that already exists.
+pub fn Entry.instance(e: Entry, handle: u64) -> Instance needs { Lookup } {
+    let fp = e.get_instance_proc_addr
+    Instance { handle, fns: InstanceFns.load({ name => Lookup.proc_addr(fp, handle, name) }) }
+}
+
+/// Wraps a logical device that already exists.
+pub fn Instance.device(d: Instance, handle: u64) -> Device needs { Lookup } {
+    let fp = d.fns.get_device_proc_addr
+    Device { handle, fns: DeviceFns.load({ name => Lookup.proc_addr(fp, handle, name) }) }
+}
+
+/// The two-call Vulkan enumeration, repeated while the driver says the count grew. `load` copies the
+/// results out.
+pub fn enumerate<T>(bytes: u64, call: (mut u32, u64) -> i32, load: (u64, u64) -> Vec<T>) -> Vec<T> needs { platform_linux.sys.C } fails { Failure } {
+    enumerate_typed<T>(bytes, { _, _ => () }, call, load)?
+}
+
+/// `enumerate` for structs that must carry their `sType` before the call; `prepare` writes them.
+pub fn enumerate_typed<T>(bytes: u64, prepare: (u64, u64) -> (), call: (mut u32, u64) -> i32, load: (u64, u64) -> Vec<T>) -> Vec<T> needs { platform_linux.sys.C } fails { Failure } {
+    while true {
+        let count: u32 = 0
+        check(call(mut count, 0))?
+        if count == 0 { return [] }
+        let address = platform_linux.sys.C.calloc(count.to_u64(), bytes)
+        assert address != 0
+        prepare(address, count.to_u64())
+        let code = call(mut count, address)
+        let items = load(address, count.to_u64())
+        platform_linux.sys.C.free(address)
+        check(code)?
+        if code != INCOMPLETE { return items }
+    }
+    []
+}
+
+pub fn Instance.physical_devices(d: Instance) -> Vec<u64> needs { Raw, Memory, platform_linux.sys.C } fails { Failure } {
+    enumerate<u64>(8, { mut count, address =>
+        Raw.enumerate_physical_devices(d.fns.enumerate_physical_devices, d.handle, mut count, address)
+    }, { address, count => platform_linux.sys.load_u64_all(address, count) })?
+}
+
+pub fn Instance.queue_families(d: Instance, physical: u64) -> Vec<QueueFamilyProperties> needs { Raw, Memory, platform_linux.sys.C } {
+    let found = try enumerate<QueueFamilyProperties>(std.mem.size_of<QueueFamilyProperties>(), { mut count, address =>
+        let _ = Raw.get_physical_device_queue_family_properties(d.fns.get_physical_device_queue_family_properties, physical, mut count, address)
+        SUCCESS
+    }, { address, count => QueueFamilyProperties.load_all(address, count) })
+    match move found { .Ok(families) => families, .Err(_) => [] }
+}
+
+pub fn Instance.device_extension_names(d: Instance, physical: u64) -> Vec<str> needs { Raw, Memory, platform_linux.sys.C } fails { Failure } {
+    let found = enumerate<ExtensionProperties>(std.mem.size_of<ExtensionProperties>(), { mut count, address =>
+        Raw.enumerate_device_extension_properties(d.fns.enumerate_device_extension_properties, physical, 0, mut count, address)
+    }, { address, count => ExtensionProperties.load_all(address, count) })?
+    [fixed_text(x.extension_name) for x in found]
+}
+
+pub fn Instance.surface_formats(d: Instance, physical: u64, surface: u64) -> Vec<SurfaceFormatKHR> needs { Raw, Memory, platform_linux.sys.C } fails { Failure } {
+    enumerate<SurfaceFormatKHR>(std.mem.size_of<SurfaceFormatKHR>(), { mut count, address =>
+        Raw.get_physical_device_surface_formats_khr(d.fns.get_physical_device_surface_formats_khr, physical, surface, mut count, address)
+    }, { address, count => SurfaceFormatKHR.load_all(address, count) })?
+}
+
+pub fn Instance.surface_present_modes(d: Instance, physical: u64, surface: u64) -> Vec<i32> needs { Raw, Memory, platform_linux.sys.C } fails { Failure } {
+    enumerate<i32>(4, { mut count, address =>
+        Raw.get_physical_device_surface_present_modes_khr(d.fns.get_physical_device_surface_present_modes_khr, physical, surface, mut count, address)
+    }, { address, count => platform_linux.sys.load_i32_all(address, count) })?
+}
+
+pub fn Device.swapchain_images(d: Device, swapchain: u64) -> Vec<u64> needs { Raw, Memory, platform_linux.sys.C } fails { Failure } {
+    enumerate<u64>(8, { mut count, address =>
+        Raw.get_swapchain_images_khr(d.fns.get_swapchain_images_khr, d.handle, swapchain, mut count, address)
+    }, { address, count => platform_linux.sys.load_u64_all(address, count) })?
+}
+
+/// Allocates one primary command buffer from `pool`.
+pub fn Device.allocate_command_buffer(d: Device, pool: u64) -> u64 needs { Raw, Memory, platform_linux.sys.C } fails { Failure } {
+    let out = platform_linux.sys.C.calloc(1, 8)
+    let info = CommandBufferAllocateInfo { command_pool: pool, level: COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: 1 }
+    let made = try d.allocate_command_buffers(info, out)
+    let buffer = platform_linux.sys.load_u64(out)
+    platform_linux.sys.C.free(out)
+    if made is .Err(failure) { fail failure }
+    buffer
+}
+
+/// Text in a fixed `char[N]` field, up to its NUL.
+pub fn fixed_text(bytes: [u8]) -> str {
+    let end = bytes.find_byte(0, bytes.len(), 0)
+    std.text.from_utf8_lossy(bytes[0..end])
+}

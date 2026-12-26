@@ -1,0 +1,122 @@
+/// Changing favorites and the library, from `gfn/catalog_actions.rs`.
+namespace core_gfn.gfn
+
+const NOT_CONFIRMED: str = "Could not confirm the update. Refresh this game before trying again; the update may already have reached GeForce NOW."
+
+/// The right to update or launch one game. Give it back with [[GfnService.finish_catalog_action]];
+/// Rust does so when its `MutationPermit` is dropped.
+pub linear struct CatalogPermit { priv key: CatalogActionKey }
+
+/// Claims `app_id` for an update or a launch by `session`'s account, whatever its generation.
+pub fn GfnService.admit_catalog_action(s: GfnService, session: AuthSession, app_id: str) -> CatalogPermit needs { core_app.requests.Current } fails { ServiceError } {
+    let key = CatalogActionKey { provider_id: session.provider.idp_id.clone(), user_id: session.user.user_id.clone(), app_id: app_id.clone() }
+    let free = core_gfn.store_requests.lock(s.catalog_mutations, { mut pending =>
+        let free = !pending.contains(key)
+        if free { pending.push(key.clone()) }
+        free
+    })?
+    if !free { fail ServiceError.new("catalog_mutation_busy", "An update or launch for this game is already in progress.") }
+    CatalogPermit { key }
+}
+
+pub fn GfnService.finish_catalog_action(s: GfnService, move permit: CatalogPermit) {
+    let CatalogPermit { key } = move permit
+    s.catalog_mutations.with { mut pending => pending.retain({ held => held != key }) }
+}
+
+/// Runs one of the `catalog.favorites.*` and `catalog.ownership.*` updates, then reads the game again
+/// to see whether it took. The update is sent once, and an unclear answer is reported as such.
+pub fn GfnService.catalog_mutate(s: GfnService, method: str, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let mutation = core_gfn.gfn.catalog_actions.Mutation.parse(method)?
+    let app_id = core_gfn.gfn.catalog.bounded_id(params, "appId", true)?
+    let variant_id = if mutation.favorite() { "" } else { core_gfn.gfn.catalog.bounded_id(params, "variantId", true)? }
+    if mutation == .AddOwned && !params.index("confirmedExistingLicense").is_true() { fail ServiceError.invalid("Confirm existing ownership of the selected store license first") }
+    let view = s.accounts.authenticated(.ServiceId, false)?
+    if params.index("scope").to_value() != account_scope(view.session, view.generation) { fail stale("The catalog update belongs to a different account context.") }
+    let permit = s.admit_catalog_action(view.session, app_id)?
+    defer s.finish_catalog_action(move permit)
+    let before = s.catalog_game(app_named(app_id), settings)?.index("game").to_value()
+    s.accounts.check_scope(view)?
+    if !mutation.favorite() && core_gfn.gfn.catalog_actions.selected_variant(before, variant_id).is_none() { fail ServiceError.invalid("The selected variant does not belong to this game") }
+    if mutation == .SelectOwned && !core_gfn.gfn.catalog_actions.Mutation.AddOwned.confirmed(before, variant_id) { fail ServiceError.invalid("Only an owned store version can be selected for play") }
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    // Reading the game may have renewed the credential.
+    let token = s.accounts.authenticated_for(view, .ServiceId)?.tokens.service_token().to_owned()
+    s.accounts.check_scope(view)?
+    s.invalidate_catalog()?
+    let request = graphql_request(s, token, mutation.query(), mutation.variables(app_id, variant_id))?
+    let sent = send_mutation(s, client, request, mutation, app_id)
+    let invalidated = try s.invalidate_catalog()
+    s.accounts.check_scope(view)?
+    let fresh = try s.catalog_game(app_named(app_id), settings)
+    s.accounts.check_scope(view)?
+    let confirmed = invalidated.is_ok() && match fresh { .Ok(read) => mutation.confirmed(read.index("game").to_value(), variant_id), .Err(_) => false }
+    let failure = core_app.json.Object.new()
+        .with("code", core_app.json.opt_string(sent.code))
+        .with("graphql", core_app.json.array(sent.graphql.clone()))
+        .with("httpStatus", match sent.status { .Some(status) => core_app.json.u64(status.to_u64()), .None => .Null })
+        .with("invalidationCode", match invalidated { .Ok(_) => .Null, .Err(e) => core_app.json.string(e.code) })
+        .with("reconciliationCode", match fresh { .Ok(_) => .Null, .Err(e) => core_app.json.string(e.code) })
+        .into_value()
+    scoped_result(core_app.json.Object.new()
+        .with("appId", core_app.json.string(app_id))
+        .with("catalogRevision", core_app.json.u64(revision_of(s)))
+        .with("error", move failure)
+        .with("game", match fresh { .Ok(read) => read.index("game").to_value(), .Err(_) => .Null })
+        .with("message", core_app.json.string(if confirmed { "The current cloud library state is confirmed." } else { NOT_CONFIRMED }))
+        .with("operation", core_app.json.string(method))
+        .with("outcome", core_app.json.string(if sent.code.is_none() { "acknowledged" } else { "unconfirmed" }))
+        .with("reconciliation", core_app.json.string(if confirmed { "confirmed" } else { "unconfirmed" }))
+        .with("variantId", core_app.json.string(variant_id))
+        .into_value(), view.session, view.generation)
+}
+
+/// What came of sending an update; `status` is absent when no answer arrived.
+priv struct SentMutation {
+    status: Option<u16>
+    code: Option<str>
+    graphql: Vec<core_app.json.Value>
+}
+
+priv fn send_mutation(s: GfnService, client: base.http.Client, request: base.http.Request, mutation: core_gfn.gfn.catalog_actions.Mutation, app_id: str) -> SentMutation needs { ServiceWork } {
+    match move (try s.requests.send(client, request, "Catalog update could not be confirmed")) {
+        .Ok(response) => {
+            let status = response.status
+            let body = base.http.Response.bytes_within(move response, core_gfn.gfn.catalog_actions.MUTATION_BUDGET) catch { base.http.Error { .. } => .None }
+            let answer = match body {
+                .Some(bytes) => {
+                    let read = bytes.view_of()
+                    core_gfn.gfn.catalog_actions.mutation_answer(status, .Some(read), mutation.root(), app_id)
+                }
+                .None => core_gfn.gfn.catalog_actions.mutation_answer(status, .None, mutation.root(), app_id)
+            }
+            SentMutation { status: .Some(status), code: answer.code.clone(), graphql: answer.graphql.clone() }
+        }
+        .Err(e) => SentMutation { status: .None, code: .Some(e.code.clone()), graphql: [] }
+    }
+}
+
+/// The favorites panel. It has no cursor, so whether it is complete stays unknown.
+pub fn GfnService.catalog_favorites(s: GfnService, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try current_favorites(s, view, settings) })?
+}
+
+priv fn current_favorites(s: GfnService, view: AccountView, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let revision = revision_of(s)
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let vpc = s.vpc_id(client, view, settings, true)?
+    let payload = s.catalog_document(client, view.session.tokens.service_token().to_owned(), core_gfn.gfn.catalog_actions.favorites_query(), core_gfn.gfn.catalog.panel_variables(vpc, "FAVORITES"))?
+    let found = core_gfn.gfn.catalog_actions.parse_favorites(payload)?
+    s.accounts.check_scope(view)?
+    if revision_of(s) != revision { fail stale("Favorites changed while loading. Refresh again.") }
+    core_gfn.store_catalog_page.bounded_result(core_app.json.Object.new()
+        .with("catalogRevision", core_app.json.u64(revision))
+        .with("complete", core_app.json.bool(false))
+        .with("coverage", core_app.json.string("unknown"))
+        .with("fetchedAt", core_app.json.u64(now_ms()))
+        .with("games", core_app.json.array(found.games.clone()))
+        .with("sections", core_app.json.array(found.sections.clone()))
+        .into_value())?
+}

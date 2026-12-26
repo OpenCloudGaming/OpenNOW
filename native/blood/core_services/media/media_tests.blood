@@ -1,0 +1,115 @@
+namespace core_services.media
+
+bundle Real = {
+    std.sys.SystemFs,
+    std.sys.Clock.Live,
+    std.os.Libc,
+    base.crypto.Native,
+    Sys,
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { core_services.files.write(path, text)? }
+
+@target(os = "windows")
+test "the pictures directory on Windows is absolute and in the profile" {
+    provide { Real } {
+        assert pictures_directory(.Some("C:\\captures\\.\\today"), .None) == .Some("C:\\captures\\today")
+        let relative = pictures_directory(.Some("relative\\captures"), .None) ?? ""
+        assert relative.byte(1) == ':' && relative.ends_with("\\relative\\captures")
+        for partial in ["C:Pictures", "\\Pictures"] {
+            let whole = pictures_directory(.Some(partial.clone()), .None) ?? ""
+            assert whole != partial && whole.byte(1) == ':' && whole.byte(2) == '\\' && whole.ends_with("\\Pictures")
+        }
+        assert pictures_directory(.None, .Some("C:\\Users\\player")) == .Some("C:\\Users\\player\\Pictures")
+        assert pictures_directory(.Some(""), .Some("C:\\Users\\player")).is_none()
+        assert pictures_directory(.None, .Some("home\\user")).is_none()
+    }
+}
+
+@target(os = "linux", os = "macos")
+test "the pictures directory prefers an override and refuses blank values" {
+    provide { Real } {
+        assert pictures_directory(.Some("/tmp/captures"), .None) == .Some("/tmp/captures")
+        let relative = pictures_directory(.Some("relative/captures"), .None) ?? ""
+        assert relative.starts_with("/") && relative.ends_with("/relative/captures")
+        assert pictures_directory(.None, .Some("/home/player")) == .Some("/home/player/Pictures")
+        assert pictures_directory(.Some(""), .Some("/home/player")).is_none()
+        assert pictures_directory(.None, .Some("home/user")).is_none()
+        assert pictures_directory(.None, .Some("")).is_none()
+        assert pictures_directory(.None, .None).is_none()
+        assert absolute("//a/./b//c/../d/") == .Some("//a/b/c/../d/")
+    }
+}
+
+test "without a pictures directory every request is refused" {
+    provide { Real, std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENNOW_PICTURES_DIR", "")])?) } {
+        let service = MediaService.new()?
+        assert (try service.root()).is_err() && (try service.list(.Null)).is_err()
+        assert (try service.recording_target(core_app.json.literal("{\"gameTitle\":\"Test\"}"))).is_err()
+        assert (try service.delete(core_app.json.literal("{\"kind\":\"screenshot\",\"id\":\"shot.png\",\"confirmed\":true}"))) is .Err(failure)
+            && failure.message == "No pictures directory is available for the media library"
+    }
+}
+
+test "listing is bounded to media files and deletion to their directories" {
+    provide { Real, std.sys.Env.Empty } {
+        std.r#test.with_temp_dir("opennow-media") { dir =>
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENNOW_PICTURES_DIR", dir.clone())])?) } {
+                let service = MediaService.new()?
+                let root = core_services.files.join(dir, "OpenNOW")
+                let recordings = core_services.files.join(root, "Recordings")
+                let target = service.recording_target(core_app.json.literal("{\"gameTitle\":\"Test / Game\"}"))?
+                let path = target.index("path").str_or("")
+                assert path.starts_with(core_services.files.join(recordings, "OpenNOW-test---game-")) && path.ends_with(".mkv")
+                let request = core_app.json.Object.new().with("outputPath", core_app.json.string(path)).into_value()
+                assert service.validate_recording_target(request)?.index("outputPath").is_str(path)
+                request.set("outputPath", core_app.json.string("$dir/OpenNOW-escape.mkv"))
+                assert (try service.validate_recording_target(request)) is .Err(outside)
+                    && outside.message == "Recording output is outside the OpenNOW recordings directory"
+                let nothing = if std.os.target() is .Windows { "The system cannot find the file specified." } else { "No such file or directory" }
+                request.set("outputPath", core_app.json.string("$dir/missing/OpenNOW-new.mkv"))
+                assert (try service.validate_recording_target(request)) is .Err(missing)
+                    && missing.message == "Could not validate recording output directory: $nothing (os error 2)"
+                write("$root/Screenshots/shot.png", "png")?
+                write("$root/Screenshots/nope.txt", "no")?
+                write("$root/Recordings/OpenNOW-test.mkv", "mkv")?
+                write("$root/Recordings/OpenNOW-test-thumb.jpg", "jpg")?
+                let listed = service.list(.Null)?
+                assert listed.index("items").len() == 2
+                assert listed.index("screenshots").as_u64() == .Some(1) && listed.index("recordings").as_u64() == .Some(1)
+                assert service.list(core_app.json.literal("{\"gameTitle\":\"SHOT\"}"))?.index("items").len() == 1
+                let evidence = service.acceptance_evidence(.Some(0))?
+                assert evidence.index("complete").is_true()
+                assert evidence.index("screenshot").index("sha256").is_str("8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c")
+                assert evidence.index("recording").index("thumbnail").index("sizeBytes").as_u64() == .Some(3)
+                assert !evidence.to_text().contains(dir)
+                assert !service.acceptance_evidence(.Some(std.u64.MAX))?.index("complete").is_true()
+                for refused in ["{\"kind\":\"screenshot\",\"id\":\"../shot.png\",\"confirmed\":true}", "{\"kind\":\"screenshot\",\"id\":\"shot.png\"}",
+                    "{\"kind\":\"other\",\"id\":\"shot.png\",\"confirmed\":true}", "{\"kind\":\"screenshot\",\"id\":\"/shot.png\",\"confirmed\":true}"] {
+                    assert (try service.delete(core_app.json.literal(refused))).is_err()
+                }
+                let _ = service.delete(core_app.json.literal("{\"kind\":\"recording\",\"id\":\"OpenNOW-test.mkv\",\"confirmed\":true}"))?
+                assert std.sys.Fs.list("$root/Recordings")?.is_empty()
+                assert core_services.files.is_file("$root/Screenshots/shot.png")
+            }
+        }?
+    }
+}
+
+test "items are ordered by creation, which later writes leave alone" {
+    provide { Real, std.sys.Env.Empty } {
+        std.r#test.with_temp_dir("opennow-created") { dir =>
+            write("$dir/first", "1")?
+            let created = created_ns("$dir/first")
+            let later = false
+            for n in 0..100_000 {
+                write("$dir/$n", "2")?
+                // A file system without creation times answers `.None` for both.
+                if (created_ns("$dir/$n") ?? 1) > (created ?? 0) { later = true; break }
+            }
+            assert later
+            write("$dir/first", "2")?
+            assert created_ns("$dir/first") == created
+        }?
+    }
+}

@@ -1,0 +1,81 @@
+namespace core_gfn.text
+
+/// The clock of a machine set to UTC, where the recordings were made. Requests name the local offset, and its
+/// digits change their length.
+pub layer UtcClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// A recording made on Linux, with what Rust's `device_os`, `device_make`, `platform_name` and
+/// `bifrost_user_agent` answer on this system in place of their Linux values.
+pub fn on_this_system(recorded: str) -> str {
+    if std.os.linux() { recorded.clone() } else { recorded_on(recorded, std.os.windows()) }
+}
+
+/// The recording as Windows or macOS would have made it.
+priv fn recorded_on(recorded: str, windows: bool) -> str {
+    let lines: Vec<str> = []
+    for line in recorded.split("\n") { lines.push(with_body_lengths(if windows { line } else { with_make(line) }, windows)) }
+    std.text.join(lines, "\n")
+}
+
+priv fn with_names(text: str, windows: bool) -> str {
+    let platform = if windows { "Windows" } else { "MacOSX" }
+    text.replace("GFN-PC/30.0 (Linux)", if windows { "GFN-PC/30.0 (Windows NT 10.0)" } else { "GFN-PC/30.0 (MacOSX)" })
+        .replace("LINUX", if windows { "WINDOWS" } else { "MACOS" })
+        .replace("Linux\"", "$platform\"")
+        .replace("Linux\\", "$platform\\")
+}
+
+/// Only native requests name the make; browser requests always claim Windows and no make.
+priv fn with_make(line: str) -> str {
+    let out = ""
+    let first = true
+    for part in line.split("nv-device-os: LINUX") {
+        if first {
+            out.push(part)
+            first = false
+            continue
+        }
+        let make = "nv-device-make: UNKNOWN"
+        let at = part.find(make) ?? part.len()
+        out.push("nv-device-os: LINUX${part[..at]}")
+        if at < part.len() { out.push("nv-device-make: Apple${part[at + make.len()..]}") }
+    }
+    out
+}
+
+/// Renames, and corrects the length of each request body that a name made longer.
+priv fn with_body_lengths(line: str, windows: bool) -> str {
+    let marker = "content-length: "
+    let out = ""
+    let first = true
+    for part in line.split(marker) {
+        let renamed = with_names(part, windows)
+        if first {
+            out.push(renamed)
+            first = false
+            continue
+        }
+        let digits: u64 = 0
+        while digits < part.len() && part.byte(digits) >= '0' && part.byte(digits) <= '9' { digits += 1 }
+        let end = part.find(" HTTP/1.1") ?? part.len()
+        let body = part[digits..end].clone()
+        let length = (std.num.parse_u64(part[..digits]) ?? 0) + with_names(body, windows).len() - body.len()
+        out.push("$marker$length")
+        out.push(renamed[digits..])
+    }
+    out
+}
+
+test "recordings read as if made on the system the tests run on" {
+    let native = "nv-device-os: LINUX\\r\\nnv-device-make: UNKNOWN\\r\\ncontent-length: 30\\r\\n\\r\\n{\"clientPlatformName\":\"Linux\"}"
+    let browser = "nv-device-os: WINDOWS\\r\\nnv-device-make: UNKNOWN\\r\\ncontent-length: 2\\r\\n\\r\\n{}"
+    let macos = "nv-device-os: MACOS\\r\\nnv-device-make: Apple\\r\\ncontent-length: 31\\r\\n\\r\\n{\"clientPlatformName\":\"MacOSX\"}"
+    let windows = "nv-device-os: WINDOWS\\r\\nnv-device-make: UNKNOWN\\r\\ncontent-length: 32\\r\\n\\r\\n{\"clientPlatformName\":\"Windows\"}"
+    assert recorded_on("$native\n$browser $native", false) == "$macos\n$browser $macos"
+    assert recorded_on("$native\n$browser", true) == "$windows\n$browser"
+}

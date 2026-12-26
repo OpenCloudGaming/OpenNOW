@@ -1,0 +1,138 @@
+/// Makes the same requests as `src/main.rs` does through reqwest and prints one line per result, so a
+/// script can compare the results and the bytes that `server.py` received. See `compare.py`.
+namespace base.parity
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, base.net.WithHost } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: parity BASE_URL | system")
+            return 2
+        }
+        match (if args[0] == "system" { try run_system() } else { try run(args[0]) }) {
+            .Ok(_) => 0
+            .Err(e) => { std.sys.Stdio.eprintln("$e"); 1 }
+        }
+    }
+}
+
+/// What goes through the proxy that the machine's settings name.
+priv fn run_system() needs { base.net.Online, std.sys.Env, std.sys.Stdio } fails { base.http.Error } {
+    let c = base.http.Client.new(base.http.Options { timeout: .Some(std.time.seconds(5)) })?
+    defer base.http.Client.release(move c)
+    for url in ["http://proxied.test/a?b", "https://proxied.test/", "http://skipped.test/", "http://10.1.2.3/"] { show(c, url, base.http.Request.get(url)) }
+}
+
+priv fn options(move proxy: base.http.Proxy) -> base.http.Options {
+    base.http.Options { proxy, timeout: .Some(std.time.seconds(6)) }
+}
+
+priv fn show(c: base.http.Client, label: str, request: base.http.Request) needs { base.net.Online, std.sys.Stdio } {
+    let text = match try c.send(request) {
+        .Ok(r) => {
+            let intro = "${r.status} ${r.url} ${match r.content_length() { .Some(n) => "Some($n)", .None => "None" }}"
+            match try base.http.Response.text(move r) { .Ok(body) => "$intro ${std.json.encode(body)}", .Err(e) => failure(e) }
+        }
+        .Err(e) => failure(e)
+    }
+    let _ = try std.sys.Stdio.write_out("$label: $text\n")
+}
+
+priv fn failure(e: base.http.Error) -> str { "${e.message()} [${e.failed_step() ?? "-"}]" }
+
+priv fn run(url: str) needs { base.net.Online, std.sys.Env, std.sys.Stdio } fails { base.http.Error } {
+    let c = base.http.Client.new(options(.Direct))?
+    defer base.http.Client.release(move c)
+    let echo = "$url/echo"
+    let r = base.http.Request.get("$url/a b/%7e?x=1 2&é")
+    r.query("q", "a b&c~*")
+    r.header("X-A", "1")
+    r.header("x-a", "2")
+    show(c, "get", r)
+    show(c, "post-empty", base.http.Request.post(echo))
+    r = base.http.Request.post(echo)
+    r.body("")
+    show(c, "post-emptybody", r)
+    r = base.http.Request.post(echo)
+    r.json("{\"a\":1}")
+    r.bearer_auth("t")
+    show(c, "json", r)
+    r = base.http.Request.post(echo)
+    r.form([("a", "1 2"), ("b", "&~é")])
+    show(c, "form", r)
+    r = base.http.Request.put(echo)
+    r.basic_auth("u", "p")
+    r.body("x")
+    show(c, "put", r)
+    show(c, "delete", base.http.Request.delete(echo))
+    r = base.http.Request.post(echo)
+    r.header("content-type", "text/plain")
+    r.json("1")
+    show(c, "ct", r)
+    show(c, "userinfo", base.http.Request.get(url.replace("http://", "http://us%40:p%3A@")))
+    for status in ["301", "302", "303", "307", "308"] {
+        r = base.http.Request.post("$url/r/$status?z=1#frag")
+        r.body("abc")
+        r.header("content-type", "x/y")
+        r.header("cookie", "k")
+        show(c, "post$status", r)
+        r = base.http.Request.put("$url/r/$status")
+        r.body("abc")
+        show(c, "put$status", r)
+    }
+    show(c, "loop", base.http.Request.get("$url/loop"))
+    r = base.http.Request.get("$url/away")
+    r.bearer_auth("t")
+    show(c, "away", r)
+    show(c, "noloc", base.http.Request.get("$url/noloc"))
+    show(c, "scheme", base.http.Request.get("$url/scheme"))
+    for name in ["chunked", "close", "short", "chunkshort", "badchunk", "dupsame", "dupdiff", "tegzip", "http10te", "garbage", "empty", "status204", "badlen", "lf", "fold", "space", "one00", "slowbody", "slowhead", "neglen", "pluslen", "http2ver", "nophrase", "biglen", "status099", "teident", "gzipchunk", "chunkext", "chunklf", "nocolon", "latin1"] {
+        show(c, name, base.http.Request.get("$url/raw/$name"))
+    }
+    show(c, "head", base.http.Request.new("HEAD", "$url/raw/head"))
+    show(c, "scheme-in", base.http.Request.get("ftp://a/"))
+    show(c, "bad", base.http.Request.get("nonsense"))
+    r = base.http.Request.get(url)
+    r.header("a", "b\r\nc")
+    show(c, "crlf", r)
+    r = base.http.Request.get(url)
+    r.header("a b", "c")
+    show(c, "hname", r)
+    show(c, "refused", base.http.Request.get("http://127.0.0.1:1/"))
+    show(c, "dns", base.http.Request.get("http://does-not-exist.invalid/"))
+    let p = base.http.Client.new(options(.All(url.replace("http://", "http://us%40:p%3A@"))))?
+    defer base.http.Client.release(move p)
+    r = base.http.Request.get("http://origin.test/p?q")
+    r.header("user-agent", "ua")
+    show(p, "proxy-http", r)
+    r = base.http.Request.get("https://origin.test/p")
+    r.header("user-agent", "ua")
+    show(p, "proxy-https", r)
+    show(p, "proxy-v6", base.http.Request.get("https://[::1]:99/p"))
+    let tls = base.tls.Config.client(.Webpki) catch { base.tls.Error { reason } => fail base.http.Error { stage: .Builder, cause: .Tls(reason.clone()) } }
+    defer base.tls.Config.release(move tls)
+    for name in ["text", "frag", "ping", "pingfrag", "binary", "len16", "len64", "close", "closenone", "closebad", "closeone", "closeutf8", "masked", "rsv", "ctlfrag", "ctlbig", "badop", "badctl", "contfirst", "newfrag", "toobig", "toobigfrag", "utf8bad", "utf8split", "cut", "end", "afterclose", "pong", "empty", "s403", "s302", "s200", "noupgrade", "badconn", "badkey", "noproto", "wrongproto", "early"] {
+        let log: Vec<str> = []
+        match try talk("${url.replace("http://", "ws://")}/ws/$name?a=b", tls, mut log) { .Ok(_) => {}, .Err(e) => log.push(e.detail()) }
+        let _ = try std.sys.Stdio.write_out("ws-$name: ${std.text.join(log, ", ")}\n")
+    }
+}
+
+/// Greets the server and logs what it says until the connection fails or ends.
+priv fn talk(url: str, tls: base.tls.Config, mut log: Vec<str>) needs { base.net.Online } fails { base.ws.Error } {
+    let never = base.net.Deadline.never()
+    let headers: Vec<base.http.Header> = [base.http.Header { name: "origin", value: "https://o.test" }, base.http.Header { name: "x-a", value: "1" }, base.http.Header { name: "sec-websocket-protocol", value: "p1, p2" }]
+    let s = base.ws.Socket.connect(url, base.ws.Options { headers, max_message: 80000 }, tls, never, { => false })?
+    defer base.ws.Socket.release(move s)
+    let _ = s.send(.Text("hello"))?
+    while true {
+        log.push(match s.read(never, { => false })? {
+            .Text(t) => "text ${t.len()} ${std.json.encode(if t.len() > 9 { t[..9].clone() } else { t })}"
+            .Binary(b) => "binary $b"
+            .Ping(b) => "ping $b"
+            .Pong(b) => "pong $b"
+            .Close(.Some(f)) => "close ${f.code} ${std.json.encode(f.reason)}"
+            .Close(.None) => "close none"
+        })
+    }
+}

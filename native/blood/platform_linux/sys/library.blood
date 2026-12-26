@@ -1,0 +1,38 @@
+/// A C library opened at runtime.
+namespace platform_linux.sys
+
+/// An open library. Its functions may be called until `release`.
+pub linear struct Library { priv handle: u64 }
+
+/// Opens the first of `names` that loads. `.Err` carries what the loader said last.
+pub fn Library.open(names: [std.ffi.CStr]) -> Result<Library, str> needs { C } {
+    match open_library(names) {
+        .Ok(handle) => .Ok(Library { handle }),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// The address of `name`. `.Err` carries what the loader said.
+pub fn Library.symbol(l: Library, name: std.ffi.CStr) -> Result<u64, str> needs { C } {
+    let address = symbol(l.handle, name)
+    if address == 0 { return .Err(loader_error()) }
+    .Ok(address)
+}
+
+/// Fills `addresses` with the address of each of `names`. `.Err` carries what the loader said
+/// about the first one that is missing.
+pub fn Library.symbols(l: Library, names: [std.ffi.CStr]) -> Result<Vec<u64>, str> needs { C } {
+    let addresses: Vec<u64> = []
+    for name in names {
+        match l.symbol(name) {
+            .Ok(address) => addresses.push(address),
+            .Err(reason) => return .Err(reason.clone()),
+        }
+    }
+    .Ok(addresses)
+}
+
+pub fn Library.release(move l: Library) needs { C } {
+    let Library { handle } = move l
+    let _ = C.dlclose(handle)
+}

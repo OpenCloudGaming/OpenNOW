@@ -1,0 +1,34 @@
+namespace platform_windows.win
+
+/// Process-wide storage in `c/state.c`. Each slot holds bytes behind its own lock.
+@target(os: "windows")
+pub shareable extern service State {
+    fn lock(slot: u32) = "on_windows_state_lock";
+    fn unlock(slot: u32) = "on_windows_state_unlock";
+    fn load(slot: u32, @ptr mut out: [u8], capacity: u64) -> u64 = "on_windows_state_load";
+    fn store(slot: u32, @ptr value: [u8], length: u64) = "on_windows_state_store";
+    fn acquire_worker(limit: i32) -> i32 = "on_windows_worker_acquire";
+    fn release_worker() = "on_windows_worker_release";
+    /// Runs a `@c_fn` on a thread that releases its worker place when it ends. Returns the thread's
+    /// handle, or 0 with the reason in `last_error`.
+    fn start_worker(entry: u64, context: u64) -> u64 = "on_windows_worker_start";
+    /// Non-zero the first time this process passes `bit`.
+    fn report_once(bit: u32) -> i32 = "on_windows_report_once";
+}
+
+pub const ADAPTER_SLOT: u32 = 0
+/// The first of two slots: D3D11 devices, then D3D11-on-12 devices.
+pub const FORMAT_SLOT: u32 = 1
+
+/// What the slot holds, or empty text. The caller holds the slot's lock.
+pub fn load_state(slot: u32) -> str needs { State } {
+    let bytes: Vec<u8> = Vec.filled(4096, 0)
+    let length = State.load(slot, mut bytes.view_of_mut(), 4096)
+    if length > 4096 {
+        bytes = Vec.filled(length, 0)
+        let _ = State.load(slot, mut bytes.view_of_mut(), length)
+    }
+    std.text.from_utf8_lossy(bytes.view_of()[..length])
+}
+
+pub fn store_state(slot: u32, text: str) needs { State } { State.store(slot, text, text.len()) }

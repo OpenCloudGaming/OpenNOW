@@ -1,0 +1,489 @@
+/// The Vulkan device that Qt and FFmpeg's Vulkan Video decoder share.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub struct VulkanDeviceInfo {
+    pub instance: u64
+    pub physical_device: u64
+    pub device: u64
+    pub graphics_queue: u64
+    pub graphics_queue_family_index: u32
+    pub graphics_queue_index: u32
+    pub api_version: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProfileLimits { minimum: (u32, u32), maximum: (u32, u32) }
+
+priv struct DeviceCell {
+    library: av.Library
+    /// FFmpeg's `AVBufferRef`, which owns the instance and the device.
+    device: u64
+    info: VulkanDeviceInfo
+    /// Indexed by `format_profile_index`.
+    profiles: [Option<ProfileLimits>; 12]
+    failed: std.sync.Atomic<bool>
+    /// A retirement thread waits for the device in place of the last `release`.
+    retiring: std.sync.Atomic<bool>
+    copy_queue: (u32, u32)
+}
+
+/// One counted reference to the device. The last `release` waits for the device and frees it.
+pub linear struct SharedVulkanDevice { priv cell: Shared<DeviceCell> }
+
+priv fn unavailable(move reason: str) -> Error { Error.unavailable(.Vulkan, reason) }
+
+pub fn SharedVulkanDevice.share(d: SharedVulkanDevice) -> SharedVulkanDevice {
+    SharedVulkanDevice { cell: d.cell.share() }
+}
+
+pub fn SharedVulkanDevice.release(move d: SharedVulkanDevice) needs { Host } {
+    let SharedVulkanDevice { cell } = move d
+    Shared.release_with(move cell) { move last =>
+        if last.device != 0 {
+            if !last.retiring.load(.Acquire) { wait_idle(last.info.instance, last.info.device) }
+            av.dispose(last.library.buffer_unref, last.device)
+        }
+    }
+}
+
+priv fn wait_idle(instance: u64, device: u64) needs { Host } {
+    if instance == 0 || device == 0 { return }
+    if vk.Entry.load() is .Ok(entry) {
+        let _ = try entry.instance(instance).device(device).device_wait_idle()
+    }
+}
+
+pub fn SharedVulkanDevice.info(d: SharedVulkanDevice) -> VulkanDeviceInfo { d.cell.with { c => c.info } }
+
+/// The queue family and index that decoded pictures are copied on.
+pub fn SharedVulkanDevice.copy_queue(d: SharedVulkanDevice) -> (u32, u32) { d.cell.with { c => c.copy_queue } }
+
+/// Marks the device lost, so that no decoder starts on it again.
+pub fn SharedVulkanDevice.invalidate(d: SharedVulkanDevice) { d.cell.with { c => c.failed.store(true, .Release) } }
+
+/// A new `AVBufferRef` to the device, which the caller frees; 0 when FFmpeg is out of memory.
+pub fn SharedVulkanDevice.retain(d: SharedVulkanDevice) -> u64 needs { Host } {
+    d.cell.with { c => av.Calls.retain(c.library.buffer_ref, c.device) }
+}
+
+/// `retain` for a thread that waits for the device before it frees the reference.
+pub fn SharedVulkanDevice.retain_for_retirement(d: SharedVulkanDevice) -> u64 needs { Host } {
+    d.cell.with { c => c.retiring.store(true, .Release) }
+    d.retain()
+}
+
+priv fn limits_of(c: DeviceCell, codec: VideoCodec, format: PixelFormat) -> Option<ProfileLimits> {
+    if c.failed.load(.Acquire) { return .None }
+    match format_profile_index(codec, format) { .Some(index) => c.profiles[index], .None => .None }
+}
+
+pub fn SharedVulkanDevice.codec_support(d: SharedVulkanDevice, codec: VideoCodec, ten_bit: bool) -> bool {
+    d.codec_format_support(codec, if ten_bit { .P010 } else { .Nv12 })
+}
+
+pub fn SharedVulkanDevice.codec_format_support(d: SharedVulkanDevice, codec: VideoCodec, pixel_format: PixelFormat) -> bool {
+    d.cell.with { c => limits_of(c, codec, pixel_format).is_some() }
+}
+
+/// The largest picture that every supported format of `codec` can decode.
+pub fn SharedVulkanDevice.max_decode_dimensions(d: SharedVulkanDevice, codec: VideoCodec) -> Option<(u32, u32)> {
+    d.cell.with { c =>
+        let smallest: Option<(u32, u32)> = .None
+        for format in [PixelFormat.Nv12, PixelFormat.P010, PixelFormat.Nv24, PixelFormat.P410] {
+            let decodes = match codec { .H264 => format == .Nv12, .Av1 => !format.is_444(), .H265 => true }
+            if decodes {
+                if limits_of(c, codec, format) is .Some(limits) {
+                    let most = smallest ?? limits.maximum
+                    smallest = .Some((std.num.min(most.0, limits.maximum.0), std.num.min(most.1, limits.maximum.1)))
+                }
+            }
+        }
+        smallest
+    }
+}
+
+pub fn SharedVulkanDevice.supports(d: SharedVulkanDevice, codec: VideoCodec, ten_bit: bool, width: u32, height: u32) -> bool {
+    d.supports_format(codec, if ten_bit { .P010 } else { .Nv12 }, width, height)
+}
+
+pub fn SharedVulkanDevice.supports_format(d: SharedVulkanDevice, codec: VideoCodec, pixel_format: PixelFormat, width: u32, height: u32) -> bool {
+    let limits = d.cell.with { c => limits_of(c, codec, pixel_format) }
+    match limits {
+        .Some(limits) => width >= limits.minimum.0 && height >= limits.minimum.1 && width <= limits.maximum.0 && height <= limits.maximum.1,
+        .None => false,
+    }
+}
+
+priv fn profile_index(codec: VideoCodec, ten_bit: bool) -> u64 {
+    let base: u64 = match codec { .H264 => 0, .H265 => 2, .Av1 => 4 }
+    if ten_bit { base + 1 } else { base }
+}
+
+priv fn format_profile_index(codec: VideoCodec, pixel_format: PixelFormat) -> Option<u64> {
+    match pixel_format {
+        .Nv12 | .P010 => .Some(profile_index(codec, pixel_format.is_ten_bit())),
+        .Nv24 | .P410 => .Some(profile_index(codec, pixel_format.is_ten_bit()) + 6),
+        _ => .None,
+    }
+}
+
+/// Whether any Vulkan device has a video decode queue family, looked up once per process. FFmpeg's
+/// Vulkan setup is not safe to reach without one, so Vulkan Video is skipped before it runs.
+pub fn any_video_decode_queue() -> bool needs { Host } {
+    let marks = av.State.mark(0)
+    if marks & av.MARK_DECODE_QUEUE_KNOWN != 0 { return marks & av.MARK_DECODE_QUEUE != 0 }
+    let found = match vk.Entry.load() {
+        .Ok(entry) => with_probe_instance(entry, false) { instance, devices =>
+            devices.any { device => has_video_decode_queue(instance.queue_families(device)) }
+        },
+        .Err(_) => false,
+    }
+    let _ = av.State.mark(av.MARK_DECODE_QUEUE_KNOWN | (if found { av.MARK_DECODE_QUEUE } else { 0 }))
+    found
+}
+
+/// Runs `look` on the devices of a throwaway Vulkan 1.1 instance, or returns `otherwise` when Vulkan
+/// cannot list any.
+priv fn with_probe_instance<R>(entry: vk.Entry, move otherwise: R, look: (vk.Instance, [u64]) -> R) -> R needs { Host } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let app = vk.ApplicationInfo { api_version: vk.API_VERSION_1_1 }.put(mut s)
+    match try entry.create_instance(vk.InstanceCreateInfo { p_application_info: app }) {
+        .Err(_) => otherwise,
+        .Ok(instance) => {
+            let result = match try instance.physical_devices() {
+                .Ok(devices) => look(instance, devices),
+                .Err(_) => otherwise,
+            }
+            instance.destroy_instance()
+            result
+        },
+    }
+}
+
+priv struct Candidate { index: u64, name: str, score: i64 }
+priv struct Survey { candidates: Vec<Candidate>, no_decode: Vec<str> }
+
+/// Every usable device, best score first and in Vulkan's order within a score.
+priv fn survey(entry: vk.Entry) -> Survey needs { Host } {
+    with_probe_instance(entry, Survey { candidates: [], no_decode: [] }) { instance, devices =>
+        let found = Survey { candidates: [], no_decode: [] }
+        for index in 0..devices.len() {
+            let properties = instance.get_physical_device_properties(devices[index])
+            if !physical_device_allowed(properties.device_type) { continue }
+            let queues = instance.queue_families(devices[index])
+            let name = vk.fixed_text(properties.device_name)
+            // Without a video decode queue, FFmpeg's Vulkan device setup fetches a queue that does not
+            // exist and the gamescope WSI layer aborts on the NULL VkQueue (Turnip, Adreno 740).
+            if !has_video_decode_queue(queues) {
+                found.no_decode.push(name)
+                continue
+            }
+            rank(mut found.candidates, Candidate { index, name, score: score_physical_device(index, properties, queues) })
+        }
+        found
+    }
+}
+
+priv fn rank(mut candidates: Vec<Candidate>, move next: Candidate) {
+    let at = candidates.len()
+    while at > 0 && candidates[at - 1].score < next.score { at -= 1 }
+    let _ = try candidates.insert(at, next)
+}
+
+pub fn SharedVulkanDevice.create() -> SharedVulkanDevice needs { Host } fails { Error } {
+    let library = av.Library.load()?
+    let entry = match vk.Entry.load() { .Ok(entry) => entry, .Err(reason) => fail unavailable(reason.clone()) }
+    let extensions = match try entry.enumerate_instance_extension_names() {
+        .Ok(names) => names,
+        .Err(e) => fail unavailable(vk.result_text(e.code)),
+    }
+    let hdr = extensions.contains(vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
+    let found = survey(entry)
+    if found.candidates.is_empty() && !found.no_decode.is_empty() {
+        fail unavailable("no Vulkan device exposes a video decode queue (${std.text.join(found.no_decode, ", ")})")
+    }
+    if HARDWARE_ONLY && found.candidates.is_empty() { fail unavailable("hardware-only build found no hardware Vulkan GPU") }
+    let rejections: Vec<str> = []
+    if found.candidates.is_empty() {
+        match open_candidate(library, entry, .None, "default", hdr) {
+            .Ok(cell) => return SharedVulkanDevice { cell: Shared.new(move cell) },
+            .Err(reason) => rejections.push(reason.clone()),
+        }
+    }
+    for c in found.candidates {
+        match open_candidate(library, entry, .Some(c.index), "${c.name} (index ${c.index}, score ${c.score})", hdr) {
+            .Ok(cell) => return SharedVulkanDevice { cell: Shared.new(move cell) },
+            .Err(reason) => rejections.push(reason.clone()),
+        }
+    }
+    fail unavailable(std.text.join(rejections, "; "))
+}
+
+/// Creates FFmpeg's device on one candidate. `.Err` is why it was rejected, already logged.
+priv fn open_candidate(library: av.Library, entry: vk.Entry, index: Option<u64>, name: str, hdr: bool) -> Result<DeviceCell, str> needs { Host } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let options = s.put_u64s([0])
+    let set = library.dict_set
+    let _ = av.Calls.dict_set(set, options, c"instance_extensions", if hdr {
+        c"VK_KHR_surface+VK_KHR_xlib_surface+VK_KHR_xcb_surface+VK_KHR_wayland_surface+VK_EXT_swapchain_colorspace"
+    } else {
+        c"VK_KHR_surface+VK_KHR_xlib_surface+VK_KHR_xcb_surface+VK_KHR_wayland_surface"
+    }, 0)
+    let _ = av.Calls.dict_set(set, options, c"device_extensions", c"VK_KHR_swapchain", 0)
+    let _ = av.Calls.dict_set(set, options, c"limit_queues", c"2", 0)
+    let slot = s.put_u64s([0])
+    let which = match index { .Some(i) => s.put_str("$i"), .None => 0 }
+    let code = av.Calls.device_create(library.hwdevice_create, slot, av.AV_HWDEVICE_TYPE_VULKAN, which, sys.load_u64(options), 0)
+    av.Calls.clear(library.dict_free, options)
+    let device = sys.load_u64(slot)
+    if code < 0 || device == 0 {
+        let reason = "candidate Vulkan device $name creation failed: ${library.error_text(code)}"
+        sys.log(reason)
+        return .Err(reason)
+    }
+    match try initialize(library, entry, device) {
+        .Ok(cell) => .Ok(cell),
+        .Err(e) => {
+            let reason = "candidate Vulkan device $name rejected: ${e.message()}"
+            sys.log(reason)
+            let vulkan = vulkan_context(device)
+            wait_idle(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_INST), sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ACT_DEV))
+            av.dispose(library.buffer_unref, device)
+            .Err(reason)
+        },
+    }
+}
+
+/// The `AVVulkanDeviceContext` behind an `AVBufferRef`.
+pub fn vulkan_context(device: u64) -> u64 needs { Host } {
+    sys.load_u64(sys.load_u64(device + av.AVBUFFERREF_DATA) + av.AVHWDEVICECONTEXT_HWCTX)
+}
+
+/// Reserves Qt's queue on a new device and asks which pictures it decodes.
+priv fn initialize(library: av.Library, entry: vk.Entry, device: u64) -> DeviceCell needs { Host } fails { Error } {
+    let vulkan = vulkan_context(device)
+    let instance_handle = sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_INST)
+    let physical = sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_PHYS_DEV)
+    let logical_handle = sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ACT_DEV)
+    let instance = entry.instance(instance_handle)
+    let logical = instance.device(logical_handle)
+    let properties = instance.get_physical_device_properties(physical)
+    if !physical_device_allowed(properties.device_type) { fail unavailable("hardware-only build forbids software Vulkan devices") }
+    let api = properties.api_version
+    sys.log("embedded Vulkan adapter=${vk.fixed_text(properties.device_name)} vendor=0x${sys.hex(properties.vendor_id.to_u64(), 1)} device=0x${sys.hex(properties.device_id.to_u64(), 1)} driver=${properties.driver_version} api=${vk.api_version_major(api)}.${vk.api_version_minor(api)}.${vk.api_version_patch(api)}")
+
+    let table = vulkan + av.AVVULKANDEVICECONTEXT_QF
+    let count = std.num.clamp(sys.load_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_QF), 0, 64)
+    let families = av.QueueFamily.load_all(table, count.to_u64())
+    let (family, reserved, copy_family) = reserve_graphics_queue(mut families)?
+    sys.store_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_QF, families.len().to_i32())
+    for i in 0..families.len() { families[i].store(table + i * av.SIZEOF_AVVULKANDEVICEQUEUEFAMILY) }
+    let shown = std.text.join([
+        "(${f.idx}, ${f.num}, ${f.flags}, ${f.video_caps})" for f in families
+    ], ", ")
+    sys.log("embedded Vulkan Qt queue=$family:$reserved, native copy queue=$copy_family:0, native families=[$shown]")
+    let queue = logical.get_device_queue(family, reserved)
+    if queue == 0 || logical.get_device_queue(copy_family, 0) == 0 { fail unavailable("FFmpeg made the shared device's queues in a way Qt cannot fetch") }
+
+    let extension_count = std.num.max(sys.load_i32(vulkan + av.AVVULKANDEVICECONTEXT_NB_ENABLED_DEV_EXTENSIONS), 0).to_u64()
+    let extensions = [sys.c_string(a) for a in sys.load_u64_all(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_ENABLED_DEV_EXTENSIONS), extension_count)]
+    if !extensions.contains(vk.KHR_SWAPCHAIN_EXTENSION_NAME) || !extensions.contains(vk.KHR_VIDEO_QUEUE_EXTENSION_NAME)
+        || !extensions.contains(vk.KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME) {
+        fail unavailable("shared Vulkan device lacks enabled swapchain/video decode extensions")
+    }
+    let encode_source = extensions.contains(vk.KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME) && extensions.contains(vk.KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME)
+    let profiles: [Option<ProfileLimits>; 12] = [.None; 12]
+    let any = false
+    for codec in [VideoCodec.H264, VideoCodec.H265, VideoCodec.Av1] {
+        let (extension, operation) = match codec {
+            .H264 => (vk.KHR_VIDEO_DECODE_H264_EXTENSION_NAME, vk.VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR),
+            .H265 => (vk.KHR_VIDEO_DECODE_H265_EXTENSION_NAME, vk.VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR),
+            .Av1 => (vk.KHR_VIDEO_DECODE_AV1_EXTENSION_NAME, vk.VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR),
+        }
+        let decodes = families.any { f => f.video_caps & operation != 0 }
+        if !extensions.contains(extension) || !decodes { continue }
+        for pixel_format in [PixelFormat.Nv12, PixelFormat.P010, PixelFormat.Nv24, PixelFormat.P410] {
+            let index = format_profile_index(codec, pixel_format) ?? 0
+            let required = vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | vk.FORMAT_FEATURE_TRANSFER_DST_BIT
+            let planes = plane_formats(pixel_format)
+            let samples = true
+            for format in planes {
+                let features = instance.get_physical_device_format_properties(physical, format).optimal_tiling_features
+                samples = samples && features & required == required
+            }
+            if samples { profiles[index] = query_profile(instance, physical, codec, pixel_format, encode_source) }
+            any = any || profiles[index].is_some()
+            sys.log("embedded Vulkan codec=${codec.label()} format=${debug_name(pixel_format)} supported=${profiles[index].is_some()}")
+        }
+    }
+    if !any { fail unavailable("shared Vulkan device has no supported decode profile") }
+    DeviceCell {
+        library, device, profiles
+        info: VulkanDeviceInfo {
+            instance: instance_handle, physical_device: physical, device: logical_handle, graphics_queue: queue
+            graphics_queue_family_index: family, graphics_queue_index: reserved, api_version: vk.API_VERSION_1_3
+        }
+        failed: std.sync.Atomic.new(false)
+        retiring: std.sync.Atomic.new(false)
+        copy_queue: (copy_family, 0)
+    }
+}
+
+/// The formats of the two images a decoded picture is copied to.
+pub fn plane_formats(pixel_format: PixelFormat) -> [i32; 2] {
+    if pixel_format.is_ten_bit() { [vk.FORMAT_R16_UNORM, vk.FORMAT_R16G16_UNORM] } else { [vk.FORMAT_R8_UNORM, vk.FORMAT_R8G8_UNORM] }
+}
+
+/// The variant name alone, as Rust's `{:?}` prints it.
+pub fn debug_name<T: Show>(value: T) -> str {
+    let text = std.text.show(value)
+    let from: u64 = 0
+    for i in 0..text.len() { if std.text.byte(text, i) == '.' { from = i + 1 } }
+    let part: view str = text[from..text.len()]
+    part.to_owned()
+}
+
+/// Takes the last graphics queue away from FFmpeg and gives it to Qt. Returns the family and index
+/// of that queue, and the family that pictures are copied on.
+priv fn reserve_graphics_queue(mut families: Vec<av.QueueFamily>) -> (u32, u32, u32) fails { Error } {
+    let index: i32 = -1
+    let graphics = false
+    for f in families {
+        if !graphics && f.flags & vk.QUEUE_GRAPHICS_BIT != 0 {
+            graphics = true
+            index = f.idx
+        }
+    }
+    if !graphics { fail unavailable("shared Vulkan device has no graphics queue") }
+    let count = std.i32.MAX
+    for f in families { if f.idx == index { count = std.num.min(count, f.num) } }
+    if index < 0 || count < 1 { fail unavailable("shared Vulkan device has no usable graphics queue") }
+    if count > 1 {
+        for f in mut families { if f.idx == index { f.num = count - 1 } }
+        return (index.to_u32(), (count - 1).to_u32(), index.to_u32())
+    }
+    let copy: i32 = -1
+    let decode = false
+    for f in families {
+        if f.idx != index && f.num > 0 {
+            if copy < 0 && f.flags & vk.QUEUE_COMPUTE_BIT != 0 { copy = f.idx }
+            decode = decode || f.flags & vk.QUEUE_VIDEO_DECODE_BIT_KHR != 0
+        }
+    }
+    if copy < 0 || !decode {
+        fail unavailable("cannot isolate the Qt graphics queue from native compute, copy and video decode queues")
+    }
+    families.retain { f => f.idx != index }
+    (index.to_u32(), 0, copy.to_u32())
+}
+
+/// The picture sizes `physical` decodes for one codec and format, or `.None` when it cannot.
+priv fn query_profile(instance: vk.Instance, physical: u64, codec: VideoCodec, pixel_format: PixelFormat, encode_source: bool) -> Option<ProfileLimits> needs { Host } {
+    let ten_bit = pixel_format.is_ten_bit()
+    let chroma_444 = pixel_format.is_444()
+    if codec == .H264 && (ten_bit || chroma_444) { return .None }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let (operation, details, codec_capabilities) = match codec {
+        .H264 => (
+            vk.VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+            vk.VideoDecodeH264ProfileInfoKHR { std_profile_idc: H264_PROFILE_HIGH, picture_layout: vk.VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR }.put(mut s),
+            vk.VideoDecodeH264CapabilitiesKHR {}.put(mut s),
+        ),
+        .H265 => (
+            vk.VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR,
+            vk.VideoDecodeH265ProfileInfoKHR { std_profile_idc: h265_profile(pixel_format) }.put(mut s),
+            vk.VideoDecodeH265CapabilitiesKHR {}.put(mut s),
+        ),
+        .Av1 => (
+            vk.VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR,
+            vk.VideoDecodeAV1ProfileInfoKHR { std_profile: if chroma_444 { AV1_PROFILE_HIGH } else { AV1_PROFILE_MAIN }, film_grain_support: 1 }.put(mut s),
+            vk.VideoDecodeAV1CapabilitiesKHR {}.put(mut s),
+        ),
+    }
+    let depth = if ten_bit { vk.VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR } else { vk.VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR }
+    let profile = vk.VideoProfileInfoKHR {
+        p_next: details
+        video_codec_operation: operation
+        chroma_subsampling: if chroma_444 { vk.VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR } else { vk.VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR }
+        luma_bit_depth: depth
+        chroma_bit_depth: depth
+    }
+    let decode = vk.VideoDecodeCapabilitiesKHR { p_next: codec_capabilities }.put(mut s)
+    let capabilities = vk.VideoCapabilitiesKHR { p_next: decode }
+    if vk.Raw.get_physical_device_video_capabilities_khr(instance.fns.get_physical_device_video_capabilities_khr, physical, profile, mut capabilities) != vk.SUCCESS {
+        return .None
+    }
+    let .Some(usages) = decode_image_usage(vk.VideoDecodeCapabilitiesKHR.load(decode).flags, encode_source) else { return .None }
+    let list = vk.VideoProfileListInfoKHR { profile_count: 1, p_profiles: profile.put(mut s) }.put(mut s)
+    let .Some(expected) = decode_output_format(pixel_format) else { return .None }
+    let .Some(formats) = query_formats(instance, physical, list, usages.0) else { return .None }
+    if !unambiguous_output(formats, expected) { return .None }
+    if usages.0 != usages.1 {
+        let .Some(outputs) = query_formats(instance, physical, list, usages.1) else { return .None }
+        let offered = outputs.any { f => f.format == expected && f.image_tiling == vk.IMAGE_TILING_OPTIMAL }
+        if !offered { return .None }
+    }
+    .Some(ProfileLimits {
+        minimum: (capabilities.min_coded_extent.width, capabilities.min_coded_extent.height)
+        maximum: (capabilities.max_coded_extent.width, capabilities.max_coded_extent.height)
+    })
+}
+
+/// The usages FFmpeg gives its reference images and its output images, or `.None` when the driver
+/// offers neither way of combining them.
+priv fn decode_image_usage(flags: u32, encode_source: bool) -> Option<(u32, u32)> {
+    let coincide = flags & vk.VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR != 0
+    if !coincide && flags & vk.VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR == 0 { return .None }
+    let output = vk.IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    if coincide { output |= vk.IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR }
+    if encode_source { output |= vk.IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR }
+    .Some((if coincide { output } else { vk.IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR }, output))
+}
+
+/// FFmpeg takes the first format the driver lists, so every one must be the expected one.
+priv fn unambiguous_output(formats: [vk.VideoFormatPropertiesKHR], expected: i32) -> bool {
+    formats.len() > 0 && formats.all { f => f.format == expected && f.image_tiling == vk.IMAGE_TILING_OPTIMAL }
+}
+
+priv fn query_formats(instance: vk.Instance, physical: u64, profiles: u64, image_usage: u32) -> Option<Vec<vk.VideoFormatPropertiesKHR>> needs { Host } {
+    let info = vk.PhysicalDeviceVideoFormatInfoKHR { p_next: profiles, image_usage }
+    let count: u32 = 0
+    if instance.get_physical_device_video_format_properties_khr(physical, info, mut count, 0) != vk.SUCCESS { return .None }
+    if count == 0 || count > 64 { return .None }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let room = count
+    let address = vk.VideoFormatPropertiesKHR.put_all(Vec.filled<vk.VideoFormatPropertiesKHR>(room.to_u64(), vk.VideoFormatPropertiesKHR {}), mut s)
+    if instance.get_physical_device_video_format_properties_khr(physical, info, mut count, address) != vk.SUCCESS { return .None }
+    if count > room { return .None }
+    .Some(vk.VideoFormatPropertiesKHR.load_all(address, count.to_u64()))
+}
+
+/// Values of the codec headers' `StdVideo...` enumerations.
+priv const H264_PROFILE_HIGH: i32 = 100
+priv const H265_PROFILE_MAIN: i32 = 1
+priv const H265_PROFILE_MAIN_10: i32 = 2
+priv const H265_PROFILE_RANGE_EXTENSIONS: i32 = 4
+priv const AV1_PROFILE_MAIN: i32 = 0
+priv const AV1_PROFILE_HIGH: i32 = 1
+
+priv fn h265_profile(pixel_format: PixelFormat) -> i32 {
+    if pixel_format.is_444() { H265_PROFILE_RANGE_EXTENSIONS }
+    else if pixel_format.is_ten_bit() { H265_PROFILE_MAIN_10 }
+    else { H265_PROFILE_MAIN }
+}
+
+/// The single multi-planar image format a picture decodes to.
+pub fn decode_output_format(pixel_format: PixelFormat) -> Option<i32> {
+    match pixel_format {
+        .Nv12 => .Some(vk.FORMAT_G8_B8R8_2PLANE_420_UNORM),
+        .P010 => .Some(vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
+        .Nv24 => .Some(vk.FORMAT_G8_B8R8_2PLANE_444_UNORM),
+        .P410 => .Some(vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16),
+        _ => .None,
+    }
+}

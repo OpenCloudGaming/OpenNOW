@@ -1,0 +1,341 @@
+/// Runs the frames `cases.py` writes through the Blood frame producer and prints one answer per line.
+/// `rust/parity.rs` does the same with the Rust producer.
+namespace platform_linux
+
+priv struct ScriptWords { all: Vec<str>, at: u64 = 1 }
+
+/// A malformed script is a bug in `cases.py` and stops the program.
+priv fn ScriptWords.next(mut w: ScriptWords) -> u64 {
+    let value: Option<u64> = try std.num.parse_u64(w.all[w.at])
+    w.at += 1
+    assert value.is_some()
+    value ?? 0
+}
+
+priv fn ScriptWords.small(mut w: ScriptWords) -> u32 { w.next().to_u32() }
+priv fn ScriptWords.flag(mut w: ScriptWords) -> bool { w.next() != 0 }
+
+priv fn ScriptWords.format(mut w: ScriptWords) -> StreamFormat {
+    let pixel_formats: [PixelFormat; 7] = [.Nv12, .P010, .Nv24, .P410, .I420, .Bgra8, .Rgba8]
+    let ranges: [ColorRange; 2] = [.Limited, .Full]
+    let matrices: [ColorMatrix; 3] = [.Bt601, .Bt709, .Bt2020]
+    let transfers: [ColorTransfer; 3] = [.Sdr, .Pq, .Hlg]
+    let primaries: [ColorPrimaries; 2] = [.Bt709, .Bt2020]
+    let locations: [ChromaLocation; 3] = [.Left, .Center, .TopLeft]
+    let pixel_format = pixel_formats[w.next()]
+    let width = w.small()
+    let height = w.small()
+    let color_range = ranges[w.next()]
+    let color_matrix = matrices[w.next()]
+    let color_transfer = transfers[w.next()]
+    let color_primaries = primaries[w.next()]
+    let chroma_location = locations[w.next()]
+    StreamFormat { width, height, pixel_format, color_range, color_matrix, color_transfer, color_primaries, chroma_location }
+}
+
+priv fn ScriptWords.dmabuf(mut w: ScriptWords) -> DmaBufFrame {
+    let objects: Vec<DmaBufObject> = []
+    for _ in 0..w.next() {
+        let fd = w.next().to_i32()
+        let size = w.next()
+        objects.push(DmaBufObject { fd, size, format_modifier: w.next() })
+    }
+    let layers: Vec<DmaBufLayer> = []
+    for _ in 0..w.next() {
+        let format = w.small()
+        let planes: Vec<DmaBufPlane> = []
+        for _ in 0..w.next() {
+            let object_index = w.next()
+            let offset = w.next()
+            planes.push(DmaBufPlane { object_index, offset, pitch: w.next() })
+        }
+        layers.push(DmaBufLayer { format, planes })
+    }
+    DmaBufFrame { objects, layers, owner: .Nothing }
+}
+
+priv fn noise(mut seed: u32, count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.reserve(count)
+    for _ in 0..count {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+        bytes.push(((seed >> 16) & 255).to_u8())
+    }
+    bytes
+}
+
+priv fn script_frame(
+    format: StreamFormat, move planes: Vec<FramePlane>,
+    move dmabuf: Option<DmaBufFrame>, move vulkan: Option<VulkanVideoFrame>,
+) -> Shared<Mutex<DecodedVideoFrame>> {
+    Shared.new_mutex(DecodedVideoFrame { format, planes: move planes, dmabuf: move dmabuf, vulkan: move vulkan, timestamp_us: 7 })
+}
+
+priv struct ScriptRun { bench: Bench, semaphore: u64 }
+
+priv fn plane_copy(offset: u64, aspect_mask: u32, width: u32, height: u32) -> vk.BufferImageCopy {
+    vk.BufferImageCopy {
+        buffer_offset: offset
+        image_subresource: vk.ImageSubresourceLayers { aspect_mask, layer_count: 1 }
+        image_extent: vk.Extent3D { width, height, depth: 1 }
+    }
+}
+
+priv fn ScriptRun.filled(r: ScriptRun, bytes: [u8]) -> SandBuffer needs { Host } fails { vk.Failure, Error } {
+    let made = r.bench.buffer(bytes.len(), vk.BUFFER_USAGE_TRANSFER_SRC_BIT)?
+    r.bench.write(made, bytes)?
+    made
+}
+
+/// Gives the slot an output like the producer's own that can also be read back.
+priv fn ScriptRun.readable_slot(r: ScriptRun, mut p: LinuxFrameProducer, slot: u64, format: StreamFormat) needs { Host } fails { Error } {
+    let .Ok(texture_format) = try GpuTextureFormat.for_stream_format(format) else { return }
+    if p.slots[slot].resources is .Some(shown) {
+        if shown.reusable(format.width, format.height, texture_format) { return }
+    }
+    p.clear_slot(slot)
+    let _ = r.bench.make_readable(mut p, slot, format.width, format.height, texture_format)?
+}
+
+/// Records a copy of the slot's output, submits everything recorded and returns the pixels.
+priv fn ScriptRun.read_slot(r: ScriptRun, p: LinuxFrameProducer, slot: u64) -> Vec<u8> needs { Host } fails { vk.Failure, Error } {
+    let .Some(shown) = p.slots[slot].resources else { fail Error.NotRunning }
+    let pixel: u64 = if shown.texture_format == .Rgba16Float { 8 } else { 4 }
+    let size = shown.width.to_u64() * shown.height.to_u64() * pixel
+    let readback = r.bench.buffer(size, vk.BUFFER_USAGE_TRANSFER_DST_BIT)?
+    defer r.bench.gpu.destroy_sand_buffers([readback])
+    r.bench.copy_out(shown.output.image, readback, 0, shown.width, shown.height)
+    r.bench.finish()?
+    r.bench.read(readback, size)?
+}
+
+priv fn ScriptRun.convert(
+    r: ScriptRun, mut p: LinuxFrameProducer, slot: u32, format: StreamFormat,
+    move source: Shared<Mutex<DecodedVideoFrame>>,
+) -> str needs { Host } fails { vk.Failure, Error } {
+    defer DecodedVideoFrame.release_shared(move source)
+    if slot.to_u64() < p.slots.len_linear() { r.readable_slot(mut p, slot.to_u64(), format)? }
+    r.bench.begin()?
+    match try p.record_frame(source, r.bench.command, slot) {
+        .Ok(done) => {
+            let pixels = r.read_slot(p, slot.to_u64())?
+            "ok ${debug_name(done.color_space)} ${debug_name(done.texture_format)} ${done.width}x${done.height} slot=${done.slot} generation=${done.generation} at=${done.timestamp_us} ${std.enc.hex_str(pixels)}"
+        },
+        .Err(e) => {
+            r.bench.finish()?
+            "err ${e.message()}"
+        },
+    }
+}
+
+/// An image filled from `upload` and left in `layout`, or `.None` when the driver has no such format.
+priv fn ScriptRun.stored(
+    r: ScriptRun, format: i32, flags: u32, width: u32, height: u32, layout: i32, upload: SandBuffer, copies: [vk.BufferImageCopy],
+) -> Option<SandBuffer> needs { Host } fails { vk.Failure, Error } {
+    let gpu = r.bench.gpu
+    let usage = vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT
+    let known = try gpu.instance.get_physical_device_image_format_properties(
+        gpu.physical, format, vk.IMAGE_TYPE_2D, vk.IMAGE_TILING_OPTIMAL, usage, flags)
+    if known.is_err() { return .None }
+    let image = gpu.device.create_image(vk.ImageCreateInfo {
+        flags
+        image_type: vk.IMAGE_TYPE_2D
+        format
+        extent: vk.Extent3D { width, height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        usage
+    })?
+    let requirements = gpu.device.get_image_memory_requirements(image)
+    let memory_type_index = gpu.memory_type(requirements.memory_type_bits, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+    let memory = gpu.device.allocate_memory(vk.MemoryAllocateInfo { allocation_size: requirements.size, memory_type_index })?
+    gpu.device.bind_image_memory(image, memory, 0)?
+    let transfer = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    r.bench.begin()?
+    r.bench.barrier(image, vk.IMAGE_LAYOUT_UNDEFINED, transfer)
+    gpu.device.cmd_copy_buffer_to_image(r.bench.command, upload.buffer, image, transfer, copies)
+    r.bench.barrier(image, transfer, layout)
+    r.bench.finish()?
+    .Some(SandBuffer { buffer: image, memory })
+}
+
+/// The decoder images for a `direct` case: one with both planes when `storage` is 2, else one per plane.
+priv fn ScriptRun.decoder_images(
+    r: ScriptRun, format: StreamFormat, storage: u64, layout: i32, mut seed: u32,
+) -> Vec<Option<SandBuffer>> needs { Host } fails { vk.Failure, Error } {
+    let ten = format.pixel_format.is_ten_bit()
+    let divisor: u32 = if format.pixel_format.is_444() { 1 } else { 2 }
+    let (width, height) = (format.width, format.height)
+    let (chroma_width, chroma_height) = (width / divisor, height / divisor)
+    let sample: u64 = if ten { 2 } else { 1 }
+    let chroma_at = (width.to_u64() * height.to_u64() * sample + 3) / 4 * 4
+    let upload = r.filled(noise(mut seed, chroma_at + chroma_width.to_u64() * chroma_height.to_u64() * 2 * sample))?
+    defer r.bench.gpu.destroy_sand_buffers([upload])
+    if storage == 2 {
+        let packed = match format.pixel_format {
+            .Nv12 => vk.FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            .P010 => vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            .Nv24 => vk.FORMAT_G8_B8R8_2PLANE_444_UNORM,
+            _ => vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
+        }
+        return [r.stored(packed, vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT, width, height, layout, upload, [
+            plane_copy(0, vk.IMAGE_ASPECT_PLANE_0_BIT, width, height),
+            plane_copy(chroma_at, vk.IMAGE_ASPECT_PLANE_1_BIT, chroma_width, chroma_height),
+        ])?]
+    }
+    let (luma_format, chroma_format) = if !ten {
+        (vk.FORMAT_R8_UNORM, vk.FORMAT_R8G8_UNORM)
+    } else if storage == 0 {
+        (vk.FORMAT_R16_UNORM, vk.FORMAT_R16G16_UNORM)
+    } else {
+        (vk.FORMAT_R10X6_UNORM_PACK16, vk.FORMAT_R10X6G10X6_UNORM_2PACK16)
+    }
+    let color = vk.IMAGE_ASPECT_COLOR_BIT
+    [
+        r.stored(luma_format, 0, width, height, layout, upload, [plane_copy(0, color, width, height)])?,
+        r.stored(chroma_format, 0, chroma_width, chroma_height, layout, upload, [plane_copy(chroma_at, color, chroma_width, chroma_height)])?,
+    ]
+}
+
+priv fn ScriptRun.direct(r: ScriptRun, mut p: LinuxFrameProducer, mut w: ScriptWords) -> str needs { Host } fails { vk.Failure, Error } {
+    let slot = w.small()
+    let format = w.format()
+    let seed = w.small()
+    let storage = w.next()
+    let made = r.decoder_images(format, storage, w.next().to_i32(), mut seed)?
+    let answer = if made.view_of().any({ image => image is .None }) { "unsupported storage" } else {
+        r.convert(mut p, slot, format, script_frame(format, [], .None, .Some(r.vulkan_frame(made, mut w))))?
+    }
+    if slot.to_u64() < p.slots.len_linear() { p.set_slot_frame(slot.to_u64(), .None) }
+    for entry in made {
+        let .Some(image) = entry else { continue }
+        r.bench.gpu.device.destroy_image(image.buffer)
+        r.bench.gpu.device.free_memory(image.memory)
+    }
+    answer
+}
+
+priv fn ScriptRun.vulkan_frame(r: ScriptRun, made: Vec<Option<SandBuffer>>, mut w: ScriptWords) -> VulkanVideoFrame {
+    let image_usage = w.small()
+    let image_flags = w.small()
+    let queue_families: Vec<u32> = []
+    for _ in 0..w.next() { queue_families.push(w.small()) }
+    let foreign = w.next()
+    let images: Vec<VulkanImage> = []
+    for _ in 0..w.next() {
+        let source = w.next()
+        let image: u64 = if source == 0 { 0 } else if made[source - 1] is .Some(known) { known.buffer } else { 0 }
+        let width = w.small()
+        let height = w.small()
+        let format = w.next().to_i32()
+        let layout = w.next().to_i32()
+        let semaphore: u64 = if w.flag() { r.semaphore } else { 0 }
+        let semaphore_value = w.next()
+        images.push(VulkanImage { image, width, height, format, layout, access: 0, semaphore, semaphore_value, queue_family: w.small() })
+    }
+    VulkanVideoFrame {
+        instance: r.bench.render.instance, physical_device: r.bench.render.physical_device, device: r.bench.render.device + foreign
+        queue_families, image_usage, image_flags, images, queue_lock: QueueLock {}, owner: .Nothing
+    }
+}
+
+priv fn ScriptRun.sand(r: ScriptRun, mut p: LinuxFrameProducer, mut w: ScriptWords) -> str needs { Host } fails { vk.Failure, Error } {
+    let format = w.format()
+    let seed = w.small()
+    let metadata = w.dmabuf()
+    let sizes = [object.size for object in metadata.objects]
+    let planned = try SandLayout.new(metadata, format)
+    metadata.release()
+    let layout = match planned { .Ok(made) => made, .Err(e) => return "err ${e.message()}" }
+    let plan = "sizes=[${std.text.join(["$size" for size in layout.buffer_sizes], ", ")}]"
+    for plane in layout.planes {
+        plan.push(" object=${plane.object}")
+        for area in plane.regions {
+            plan.push(" ${area.buffer_offset}/${area.buffer_row_length}/${area.buffer_image_height}/${area.image_offset.x}/${area.image_extent.width}x${area.image_extent.height}")
+        }
+    }
+    let buffers: Vec<SandBuffer> = []
+    for size in sizes {
+        buffers.push(r.filled(noise(mut seed, size))?)
+    }
+    let import = SandImport { buffers, layout }
+    r.readable_slot(mut p, 0, format)?
+    p.set_slot_frame(0, .None)
+    let .Some(shown) = p.slots[0].resources else { fail Error.NotRunning }
+    let images = if shown.sand is .Some(existing) { existing } else { p.gpu.create_sand_images(format.width, format.height)? }
+    r.bench.begin()?
+    p.gpu.record_sand_pixels(r.bench.command, mut images, import)
+    shown.sand = .Some(images)
+    p.slots[0].resources = .Some(shown)
+    p.update_descriptors(0, images.luma.view, images.chroma.view)
+    let prepared = PreparedLinuxFrame.Sand { import, source: script_frame(format, [], .None, .None) }
+    p.record_conversion(0, r.bench.command, prepared, format)
+    p.set_slot_frame(0, .Some(move prepared))
+    "ok $plan ${std.enc.hex_str(r.read_slot(p, 0)?)}"
+}
+
+priv fn ScriptRun.cpu(r: ScriptRun, mut p: LinuxFrameProducer, mut w: ScriptWords) -> str needs { Host } fails { vk.Failure, Error } {
+    let slot = w.small()
+    let format = w.format()
+    let seed = w.small()
+    let planes: Vec<FramePlane> = []
+    for _ in 0..w.next() {
+        let stride = w.next()
+        let rows = w.next()
+        let count = w.next()
+        planes.push(FramePlane { data: noise(mut seed, count), stride, rows })
+    }
+    r.convert(mut p, slot, format, script_frame(format, move planes, .None, .None))?
+}
+
+priv fn ScriptRun.route(r: ScriptRun, mut w: ScriptWords) -> str needs { Host } {
+    let image = w.flag()
+    let render = VulkanRenderDevice { dmabuf_import_enabled: image, dmabuf_buffer_import_enabled: w.flag(), ..r.bench.render }
+    let format = w.format()
+    let metadata = w.dmabuf()
+    let planes = match try metadata.yuv_planes(format.pixel_format) {
+        .Ok((luma, chroma)) => "${luma.object_index} ${luma.offset} ${luma.pitch} ${chroma.offset} ${chroma.pitch} coded=${nv12_coded_height(luma, chroma, format.height)}",
+        .Err(e) => e.message(),
+    }
+    let frame = DecodedVideoFrame { format, planes: [], dmabuf: .Some(move metadata), vulkan: .None, timestamp_us: 7 }
+    defer frame.release()
+    let valid = match try frame.validate() { .Ok(_) => "valid", .Err(e) => e.message() }
+    let route = match try frame.dmabuf_import_route(render) {
+        .Ok(.Nothing) => "None",
+        .Ok(found) => debug_name(found),
+        .Err(e) => e.message(),
+    }
+    "$valid; $route; $planes"
+}
+
+priv fn ScriptRun.answer(r: ScriptRun, mut p: LinuxFrameProducer, line: str) -> str needs { Host } fails { vk.Failure, Error } {
+    let w = ScriptWords { all: line.split(" ") }
+    match w.all[0] {
+        "cpu" => r.cpu(mut p, mut w)?,
+        "direct" => r.direct(mut p, mut w)?,
+        "sand" => r.sand(mut p, mut w)?,
+        "route" => r.route(mut w),
+        _ => {
+            assert false
+            ""
+        },
+    }
+}
+
+/// The answers to `script`, one per line.
+pub fn run_frame_script(script: str) -> str needs { Host } fails { vk.Failure, Error } {
+    let .Some(bench) = Bench.open()? else { fail Error.NotRunning }
+    let semaphore = bench.signaled()?
+    let run = ScriptRun { bench, semaphore }
+    defer run.bench.close()
+    defer run.bench.gpu.device.destroy_semaphore(semaphore)
+    let producer = LinuxFrameProducer.new_with_slots(run.bench.render, 2)?
+    defer producer.release()
+    let out = ""
+    for line in script.lines() {
+        out.push(run.answer(mut producer, line)?)
+        out.push("\n")
+    }
+    out
+}

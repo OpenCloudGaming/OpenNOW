@@ -1,0 +1,293 @@
+namespace platform_linux
+
+priv struct FakeTopology { code: i32 = 0, version: u64 = 7, interfaces: Vec<v4l2.MediaInterface> = [], claimed: Option<u32> = .None }
+
+/// A stateless decoder at `/dev/video3` and the media device its requests come from.
+priv struct FakeRequestState {
+    names: Vec<str> = ["media1", "video3", "video12", "media0", "null", "videoX"]
+    device_caps: u32 = v4l2.V4L2_CAP_STREAMING
+    m2m_caps: u32 = v4l2.V4L2_CAP_VIDEO_M2M_MPLANE
+    coded: Vec<u32> = [coded_format(.H264), coded_format(.H265)]
+    captures: Vec<u32> = [v4l2.fourcc(b"NV15"), V4L2_NV12]
+    max_width: u32 = 4096
+    max_height: u32 = 2304
+    stepwise: bool = true
+    sizes: Vec<(u32, u32)> = []
+    /// What each topology call answers; the last one repeats.
+    topologies: Vec<FakeTopology> = [FakeTopology { interfaces: [video_interface(81, 7)] }]
+    request_fd: i32 = 3000
+    fail_request: u64 = 0
+    fail_code: i32 = 0
+    calls: u64 = 0
+    opened: Vec<i32> = []
+    twice: bool = false
+}
+
+priv fn video_interface(major: u32, minor: u32) -> v4l2.MediaInterface {
+    v4l2.MediaInterface { intf_type: v4l2.MEDIA_INTF_T_V4L_VIDEO, major, minor }
+}
+
+priv fn FakeRequestState.ioctl(mut s: FakeRequestState, fd: i32, request: u64, address: u64) -> i32 needs { Host } {
+    if !s.opened.contains(fd) { return 9 }
+    if request == s.fail_request { return s.fail_code }
+    match request {
+        v4l2.VIDIOC_QUERYCAP => v4l2.Capability { capabilities: v4l2.V4L2_CAP_DEVICE_CAPS, device_caps: s.device_caps | s.m2m_caps }.store(address),
+        v4l2.VIDIOC_ENUM_FMT => {
+            let asked = v4l2.FormatDescription.load(address)
+            let output = asked.kind == v4l2.V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE || asked.kind == v4l2.V4L2_BUF_TYPE_VIDEO_OUTPUT
+            let listed = if output { s.coded.clone() } else { s.captures.clone() }
+            let .Some(format) = listed.get_cloned(asked.index.to_u64()) else { return v4l2.EINVAL }
+            asked.pixelformat = format
+            asked.store(address)
+        },
+        v4l2.VIDIOC_S_FMT => {
+            let pixel = address + v4l2.FORMAT_PIXEL
+            let asked = v4l2.PixFormatMplane.load(pixel)
+            asked.width = std.num.min(asked.width, s.max_width)
+            asked.height = std.num.min(asked.height, s.max_height)
+            asked.num_planes = 1
+            asked.store(pixel)
+        },
+        v4l2.VIDIOC_ENUM_FRAMESIZES => {
+            s.calls += 1
+            let asked = v4l2.FrameSizeEnum.load(address)
+            if s.stepwise {
+                asked.kind = 3
+                asked.sizes = [48, s.max_width, 16, 48, s.max_height, 16]
+            } else {
+                let .Some(size) = s.sizes.get_cloned(asked.index.to_u64()) else { return v4l2.EINVAL }
+                asked.kind = v4l2.V4L2_FRMSIZE_TYPE_DISCRETE
+                asked.sizes[0] = size.0
+                asked.sizes[1] = size.1
+            }
+            asked.store(address)
+        },
+        v4l2.MEDIA_IOC_G_TOPOLOGY => {
+            let answer = s.topologies[std.num.min(s.calls, s.topologies.len() - 1)].clone()
+            s.calls += 1
+            if answer.code != 0 { return answer.code }
+            let asked = v4l2.MediaTopology.load(address)
+            if asked.ptr_interfaces != 0 {
+                for i in 0..std.num.min(answer.interfaces.len(), asked.num_interfaces.to_u64()) {
+                    answer.interfaces[i].store(asked.ptr_interfaces + i * std.mem.size_of<v4l2.MediaInterface>())
+                }
+            }
+            asked.num_interfaces = answer.claimed ?? answer.interfaces.len().to_u32()
+            asked.topology_version = answer.version
+            asked.store(address)
+        },
+        v4l2.MEDIA_IOC_REQUEST_ALLOC => {
+            sys.store_i32(address, s.request_fd)
+            if s.request_fd >= 0 { s.opened.push(s.request_fd) }
+        },
+        _ => return 25,
+    }
+    0
+}
+
+priv layer FakeRequest(state: Shared<Mutex<FakeRequestState>>): v4l2.Device needs { Host } {
+    fn open(path: str) -> Result<i32, i32> {
+        let fd = match path { "/dev/video3" => 1003i32, "/dev/media0" => 2000, "/dev/media1" => 2001, _ => return .Err(13) }
+        state.with_mutex { mut s => s.opened.push(fd) }
+        .Ok(fd)
+    }
+    fn close(fd: i32) {
+        state.with_mutex { mut s =>
+            match s.opened.find_index({ held => held == fd }) {
+                .Some(at) => { let _ = s.opened.try_remove(at) },
+                .None => s.twice = true,
+            }
+        }
+    }
+    fn ioctl(fd: i32, request: u64, argument: u64) -> i32 { state.with_mutex { mut s => s.ioctl(fd, request, argument) } }
+    fn map(_fd: i32, _bytes: u64, _offset: u64) -> Result<u64, i32> { .Err(25) }
+    fn unmap(_address: u64, _bytes: u64) {}
+    fn poll(_fd: i32, _events: i16, _timeout_ms: i32) -> Result<i16, i32> { .Err(25) }
+    fn number(_fd: i32) -> Result<(u32, u32), i32> { .Ok((81, 7)) }
+    fn names(_directory: str) -> Result<Vec<str>, i32> { .Ok(state.with_mutex({ mut s => s.names.clone() })) }
+}
+
+/// Puts the fake in `state` and returns what `body` makes of it, with how many topology and frame
+/// size calls it took. Every descriptor must have been closed, and closed once.
+priv fn against<T>(fake: Shared<Mutex<FakeRequestState>>, move state: FakeRequestState, body: () -> T) -> (T, u64) needs { Host, std.r#test.Asserts } {
+    fake.with_mutex { mut s => s = state }
+    let outcome = body()
+    let (left, twice, calls) = fake.with_mutex { mut s => (s.opened.len(), s.twice, s.calls) }
+    assert left == 0 && !twice
+    (outcome, calls)
+}
+
+/// Whether a media device answering `topologies` holds `device`, and how often it was asked.
+priv fn topology_search(fake: Shared<Mutex<FakeRequestState>>, topologies: Vec<FakeTopology>, device: (u32, u32)) -> (Result<bool, v4l2.IoError>, u64) needs { Host, std.r#test.Asserts } {
+    against(fake, FakeRequestState { topologies: topologies.clone(), opened: [2000] }) {
+        let outcome = try media_contains_video(2000, device.0, device.1)
+        v4l2.Device.close(2000)
+        outcome
+    }
+}
+
+test "v4l2 request topology matches the device number and nothing else" {
+    provide { std.Unsafe } { provide { Host } {
+        let fake = Shared.new_mutex(FakeRequestState {})
+        defer fake.release_mutex()
+        provide { FakeRequest(fake) } {
+            let graph: Vec<FakeTopology> = [FakeTopology { interfaces: [video_interface(81, 16)] }]
+            for case in [((81u32, 16u32), true), ((81, 19), false), ((82, 16), false)] {
+                assert topology_search(fake, graph, case.0) == (.Ok(case.1), 2)
+            }
+            let other = v4l2.MediaInterface { intf_type: 0x201, ..video_interface(81, 16) }
+            assert topology_search(fake, [FakeTopology { interfaces: [other] }], (81, 16)) == (.Ok(false), 2)
+            assert topology_search(fake, [FakeTopology {}], (81, 16)) == (.Ok(false), 1)
+            let second: Vec<FakeTopology> = [FakeTopology { interfaces: [other, video_interface(81, 16)] }]
+            assert topology_search(fake, second, (81, 16)) == (.Ok(true), 2)
+        }
+    } }
+}
+
+test "v4l2 request topology retries version changes and growth" {
+    provide { std.Unsafe } { provide { Host } {
+        let fake = Shared.new_mutex(FakeRequestState {})
+        defer fake.release_mutex()
+        provide { FakeRequest(fake) } {
+            let interfaces: Vec<v4l2.MediaInterface> = [video_interface(81, 16)]
+            let grown: Vec<v4l2.MediaInterface> = [other_interface(), video_interface(81, 16)]
+            let first = FakeTopology { interfaces: interfaces.clone() }
+            let changed = FakeTopology { version: 8, interfaces }
+            assert topology_search(fake, [first.clone(), changed.clone()], (81, 16)) == (.Ok(true), 4)
+            assert topology_search(fake, [first.clone(), FakeTopology { code: v4l2.ENOSPC }, changed], (81, 16)) == (.Ok(true), 4)
+            assert topology_search(fake, [first, FakeTopology { interfaces: grown }], (81, 16)) == (.Ok(true), 4)
+        }
+    } }
+}
+
+priv fn other_interface() -> v4l2.MediaInterface { v4l2.MediaInterface { intf_type: 0x201 } }
+
+test "v4l2 request topology churn is bounded and errors are kept" {
+    provide { std.Unsafe } { provide { Host } {
+        let fake = Shared.new_mutex(FakeRequestState {})
+        defer fake.release_mutex()
+        provide { FakeRequest(fake) } {
+            let churn = [FakeTopology { version, interfaces: [video_interface(81, 16)] } for version in 1u64..=8]
+            let text = "media topology changed during three attempts"
+            assert topology_search(fake, churn, (81, 16)) == (.Err(.Other { text }), 6)
+            for code in [13i32, 25, 19] {
+                assert topology_search(fake, [FakeTopology { code }], (81, 16)) == (.Err(.System { code }), 1)
+            }
+            let huge = "more than 1024 media interfaces"
+            assert topology_search(fake, [FakeTopology { claimed: .Some(1025) }], (81, 16)) == (.Err(.Other { text: huge }), 1)
+        }
+    } }
+}
+
+test "v4l2 request device nodes are sorted by number and bounded" {
+    provide { std.Unsafe } { provide { Host } {
+        let state = Shared.new_mutex(FakeRequestState { names: ["video128", "video19", "video2", "video-old", "video", "media71", "video4294967296"] })
+        defer state.release_mutex()
+        provide { FakeRequest(state) } {
+            assert device_paths("/dev", "video")? == ["/dev/video2", "/dev/video19", "/dev/video128"]
+            assert device_paths("/dev", "media")? == ["/dev/media71"]
+            state.with_mutex { mut s => s.names = ["media$index" for index in 0..256] }
+            assert device_paths("/dev", "media")?.len() == 256
+            state.with_mutex { mut s => s.names = ["media$index" for index in 0..257] }
+            assert (try device_paths("/dev", "media")) == .Err(.Other { text: "more than 256 media nodes" })
+        }
+        assert device_paths("/proc/self", "stat")? == []
+        assert (try device_paths("/not-a-directory", "video")) == .Err(.System { code: v4l2.ENOENT })
+    } }
+}
+
+test "v4l2 request capture requires eight bit linear or sand nv12" {
+    for accepted in [b"NV12", b"NC12", b"Nc12"] {
+        assert presentable_capture([v4l2.fourcc(accepted)]) == .Some(v4l2.fourcc(accepted))
+    }
+    for rejected in [b"NC30", b"Nc30", b"NV15", b"NV16", b"ST12"] {
+        assert presentable_capture([v4l2.fourcc(rejected)]) is .None
+    }
+    assert presentable_capture([v4l2.fourcc(b"NV15"), V4L2_NV12]) == .Some(V4L2_NV12)
+    assert presentable_capture([]) is .None
+}
+
+test "v4l2 request coded formats match the stateless fourccs" {
+    let names = [v4l2.fourcc_name(coded_format(codec)) for codec in [VideoCodec.H264, VideoCodec.H265, VideoCodec.Av1]]
+    assert names == ["S264", "S265", "AV1F"]
+}
+
+test "v4l2 request frame sizes report the driver maximum" {
+    provide { std.Unsafe } { provide { Host } {
+        let fake = Shared.new_mutex(FakeRequestState {})
+        defer fake.release_mutex()
+        provide { FakeRequest(fake) } {
+        let fake = Shared.new_mutex(FakeRequestState {})
+        defer fake.release_mutex()
+        provide { FakeRequest(fake) } {
+            let cases: Vec<(bool, Vec<(u32, u32)>, i32, Option<(u32, u32)>, u64)> = [
+                (true, [], 0, .Some((1920, 1088)), 1)
+                (false, [(1280, 720), (3840, 2160), (1920, 1080)], 0, .Some((3840, 2160)), 4)
+                (false, [(0, 720)], 0, .None, 2)
+                (true, [], 25, .None, 0)
+            ]
+            for case in cases {
+                let state = FakeRequestState {
+                    stepwise: case.0, sizes: case.1.clone(), max_width: 1920, max_height: 1088, opened: [1003]
+                    fail_request: if case.2 == 0 { 0 } else { v4l2.VIDIOC_ENUM_FRAMESIZES }, fail_code: case.2
+                }
+                let found = against(fake, move state) {
+                    let largest = max_frame_size(1003, coded_format(.H264))
+                    v4l2.Device.close(1003)
+                    largest
+                }
+                assert found == (case.3, case.4)
+            }
+        }
+        }
+    } }
+}
+
+/// What the probe says of a decoder set up as `state`.
+priv fn probe_text(fake: Shared<Mutex<FakeRequestState>>, move state: FakeRequestState, codec: VideoCodec) -> str needs { Host, std.r#test.Asserts } {
+    let (outcome, _) = against(fake, move state) { try probe_v4l2_request_device(codec, 1920, 1080) }
+    match move outcome {
+        .Ok(found) => {
+            let (width, height) = found.max_dimensions ?? (0, 0)
+            "${found.detail}, up to ${width}x$height"
+        },
+        .Err(e) => e.message,
+    }
+}
+
+test "v4l2 request probe finds the decoder and names what stops it" {
+    provide { std.Unsafe } { provide { Host } {
+        let fake = Shared.new_mutex(FakeRequestState {})
+        defer fake.release_mutex()
+        provide { FakeRequest(fake) } {
+            let found = "h264 request decode to NV12 via /dev/video3 and /dev/media0, up to 4096x2304"
+            assert probe_text(fake, FakeRequestState {}, .H264) == found
+            assert probe_text(fake, FakeRequestState { m2m_caps: v4l2.V4L2_CAP_VIDEO_M2M }, .H264) == found
+            let failed = "h264 request discovery failed: /dev/video3: "
+            assert probe_text(fake, FakeRequestState { max_width: 1280, max_height: 720 }, .H264) == "${failed}decoder limits S264 to 1280x720, below 1920x1080"
+            assert probe_text(fake, FakeRequestState { captures: [v4l2.fourcc(b"NV15")] }, .H264) == "${failed}capture formats lack 8-bit NV12 or SAND128 NC12/Nc12"
+            assert probe_text(fake, FakeRequestState { topologies: [FakeTopology {}] }, .H264) == "${failed}no /dev/media* topology contains video device 81:7"
+            let invalid = "MEDIA_IOC_REQUEST_ALLOC returned an invalid descriptor"
+            assert probe_text(fake, FakeRequestState { request_fd: -1 }, .H264) == "${failed}/dev/media0: $invalid; /dev/media1: $invalid"
+            let refused = "Inappropriate ioctl for device (os error 25)"
+            for case in [
+                (v4l2.VIDIOC_S_FMT, "VIDIOC_S_FMT S264 failed: V4l2 I/O failed: $refused"),
+                (v4l2.MEDIA_IOC_G_TOPOLOGY, "/dev/media0: MEDIA_IOC_G_TOPOLOGY failed: $refused; /dev/media1: MEDIA_IOC_G_TOPOLOGY failed: $refused"),
+                (v4l2.MEDIA_IOC_REQUEST_ALLOC, "/dev/media0: MEDIA_IOC_REQUEST_ALLOC failed: $refused; /dev/media1: MEDIA_IOC_REQUEST_ALLOC failed: $refused"),
+            ] {
+                assert probe_text(fake, FakeRequestState { fail_request: case.0, fail_code: 25 }, .H264) == "$failed${case.1}"
+            }
+            let busy = "/dev/video12: open failed: Permission denied (os error 13)"
+            for case in [(v4l2.VIDIOC_QUERYCAP, "VIDIOC_QUERYCAP"), (v4l2.VIDIOC_ENUM_FMT, "VIDIOC_ENUM_FMT output")] {
+                assert probe_text(fake, FakeRequestState { fail_request: case.0, fail_code: 25 }, .H264) == "$failed${case.1} failed: $refused; $busy"
+            }
+            assert probe_text(fake, FakeRequestState {}, .Av1) == "av1 request discovery failed: $busy"
+            let none = "no accessible streaming h264 stateless (S264) decoder under /dev/video*"
+            let listings: Vec<Vec<str>> = [[], ["media0"], ["video3"]]
+            for names in listings {
+                assert probe_text(fake, FakeRequestState { names: names.clone(), m2m_caps: 0 }, .H264) == none
+            }
+        }
+    } }
+}
+

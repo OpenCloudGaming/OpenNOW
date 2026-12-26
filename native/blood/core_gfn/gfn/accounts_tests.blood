@@ -1,0 +1,174 @@
+namespace core_gfn.gfn
+
+priv fn jwt_with(claims: str) -> str { "header.${std.enc.base64_str(claims, .UrlNoPad)}.signature" }
+
+priv fn jwt_for(user: str, expiry_ms: u64) -> str { jwt_with("{\"sub\":\"$user\",\"exp\":${expiry_ms / 1000}}") }
+
+priv fn jwt_issued_at(user: str, issued_ms: u64, expiry_ms: u64) -> str {
+    jwt_with("{\"sub\":\"$user\",\"iat\":${issued_ms / 1000},\"exp\":${expiry_ms / 1000}}")
+}
+
+priv fn with_id_token(token: Option<str>) -> AuthTokens {
+    let tokens = no_tokens()
+    tokens.access_token = "access-token"
+    tokens.id_token = token.clone()
+    tokens
+}
+
+test "the service token prefers the id token and falls back to access" {
+    assert with_id_token(.Some("id-token")).service_token() == "id-token"
+    assert with_id_token(.None).service_token() == "access-token"
+}
+
+test "clock skew beyond tolerance names its direction" {
+    assert clock_skew_error(CLOCK_SKEW_TOLERANCE_MS).is_none()
+    assert clock_skew_error(-CLOCK_SKEW_TOLERANCE_MS).is_none()
+    let .Some(ahead) = clock_skew_error(7 * 3_600_000) else { assert false; return }
+    assert ahead.code == "system_clock_wrong"
+    assert ahead.message.contains("420 minutes ahead of")
+    let .Some(behind) = clock_skew_error(-(CLOCK_SKEW_TOLERANCE_MS + 1)) else { assert false; return }
+    assert behind.message.contains("6 minutes behind")
+}
+
+test "token expiries are independent and do not invent lifetimes" {
+    assert token_expiry(core_app.json.literal("{}"), NOW_MS) == 0
+    assert token_expiry(core_app.json.literal("{\"expires_in\":18446744073709551615}"), NOW_MS) == 0
+    assert token_expiry(core_app.json.literal("{\"expires_in\":-1}"), NOW_MS) == 0
+    assert jwt_expiry("malformed").is_none()
+    let tokens = with_id_token(.Some(jwt_for("user", 1000)))
+    tokens.expires_at = NOW_MS + 3_600_000
+    assert tokens.expiry(.ServiceId) == 1000
+    assert tokens.expiry(.StarfleetAccess) > NOW_MS
+    tokens.id_token = .Some(jwt_for("user", NOW_MS + 3_600_000))
+    tokens.expires_at = 0
+    assert tokens.expiry(.StarfleetAccess) == 0
+    assert tokens.expiry(.ServiceId) > NOW_MS
+}
+
+test "received id expiry follows token lifetime not local wall clock" {
+    let server_now = NOW_MS - 7 * 3_600_000
+    let token = jwt_issued_at("user", server_now, server_now + 3_600_000)
+    assert (jwt_expiry(token) ?? 0) < NOW_MS
+    assert received_jwt_expiry(token, NOW_MS) == .Some(NOW_MS + 3_600_000)
+    assert received_jwt_expiry(jwt_for("user", 5_000_000), NOW_MS) == .Some(5_000_000)
+    assert received_jwt_expiry(jwt_issued_at("user", 9_000_000, 5_000_000), NOW_MS) == .Some(5_000_000)
+}
+
+test "refresh revocation is detected from oauth errors" {
+    assert is_definitive_auth_revocation(ServiceError.new("upstream_error", "Refresh-token exchange failed (400): {\"error\":\"invalid_grant\"}"))
+    assert is_definitive_auth_revocation(ServiceError.new("upstream_error", "token has been revoked by the user"))
+    assert !is_definitive_auth_revocation(ServiceError.new("network_error", "Refresh-token exchange failed: connection reset"))
+}
+
+test "all revoked refresh mechanisms are definitive" {
+    let error = refresh_failure([
+        ServiceError.response("Client-token refresh failed", 400, "{\"error\":\"invalid_grant\"}"),
+        ServiceError.response("Refresh-token exchange failed", 401, "{\"error\":\"invalid_token\"}"),
+    ])
+    assert error.code == "session_revoked"
+    assert is_definitive_auth_revocation(error)
+}
+
+test "upstream errors do not echo credentials or trust server error revocation" {
+    let refused = ServiceError.response("Test", 400, "{\"error\":\"invalid_grant\",\"error_description\":\"test-secret-token\"}")
+    assert !refused.message.contains("test-secret-token")
+    assert is_definitive_auth_revocation(refused)
+    let failed = ServiceError.response("Test", 503, "{\"error\":\"invalid_grant\",\"access_token\":\"test-secret-token\"}")
+    assert !failed.message.contains("test-secret-token")
+    assert !is_definitive_auth_revocation(failed)
+}
+
+priv fn header_of(headers: Vec<(str, str)>, name: str) -> str {
+    for header in headers { if header.0 == name { return header.1.clone() } }
+    ""
+}
+
+test "browser service identity keeps nvidia required webrtc label" {
+    let headers = lcars_headers("token", "BROWSER", "WEBRTC", false)?
+    assert header_of(headers, "nv-client-type") == "BROWSER"
+    assert header_of(headers, "nv-client-streamer") == "WEBRTC"
+}
+
+test "steam deck identity advertises valve console profile" {
+    let headers = lcars_headers("token", "NATIVE", "NVIDIA-CLASSIC", true)?
+    assert header_of(headers, "nv-device-os") == "STEAMOS"
+    assert header_of(headers, "nv-device-type") == "CONSOLE"
+    assert header_of(headers, "nv-device-make") == "VALVE"
+    assert header_of(headers, "nv-device-model") == "STEAMDECK"
+}
+
+test "desktop identity keeps generic pc profile" {
+    let headers = lcars_headers("token", "NATIVE", "NVIDIA-CLASSIC", false)?
+    assert header_of(headers, "nv-device-type") == "DESKTOP"
+    assert header_of(headers, "nv-device-make") == "GENERIC"
+    assert header_of(headers, "nv-device-model") == "PC"
+}
+
+test "provider codes map to one display name" {
+    assert provider_display_name("BPC", .Some("BPC")) == .Some("bro.game")
+    assert provider_display_name("BPC", .None) == .Some("bro.game")
+    assert provider_display_name("DIG", .Some(" Digevo ")) == .Some("Digevo")
+    assert provider_display_name("NEW", .Some("  ")).is_none()
+    assert provider_display_name("NEW", .None).is_none()
+    assert !is_alliance_provider("NVIDIA")
+    assert is_alliance_provider("BPC")
+    assert is_alliance_provider("UNKNOWN")
+}
+
+test "provider discovery is normalized and sorted" {
+    provide { std.sys.Host } {
+        let payload = core_app.json.literal("{\"gfnServiceInfo\":{\"gfnServiceEndpoints\":[{\"idpId\":\"two\",\"loginProviderCode\":\"BPC\",\"loginProviderDisplayName\":\"BPC\",\"streamingServiceUrl\":\"https://two.example\",\"loginProviderPriority\":20},{\"idpId\":\"one\",\"loginProviderCode\":\"NVIDIA\",\"loginProviderDisplayName\":\"NVIDIA\",\"streamingServiceUrl\":\"https://one.example/\",\"loginProviderPriority\":1}]}}")
+        let providers = parse_providers(payload)
+        assert providers[0].idp_id == "one"
+        assert providers[1].display_name == "bro.game"
+        assert providers[1].streaming_service_url.ends_with("/")
+    }
+}
+
+test "digevo unreachable discovery endpoint falls back to latam west" {
+    let stale = LoginProvider {
+        idp_id: PROVIDER_FALLBACKS[0].idp_id
+        code: "DIG"
+        display_name: "Digevo"
+        streaming_service_url: "https://prod.DIG.geforcenow.nvidiagrid.net/"
+        priority: 10
+    }
+    assert effective_provider_url_with(stale, { _ => false }) == "https://latam-west.dig.geforcenow.nvidiagrid.net/"
+    assert effective_provider_url_with(stale, { _ => true }) == "https://prod.DIG.geforcenow.nvidiagrid.net/"
+    assert effective_provider_url_with(LoginProvider.default_nvidia(), { _ => false }) == "https://prod.cloudmatchbeta.nvidiagrid.net/"
+    let current = stale.clone()
+    current.streaming_service_url = "https://latam-west.dig.geforcenow.nvidiagrid.net/"
+    assert effective_provider_url_with(current, { _ => false }) == "https://latam-west.dig.geforcenow.nvidiagrid.net/"
+}
+
+test "provider regions only include named authenticated zones" {
+    let payload = core_app.json.literal("{\"metaData\":[{\"key\":\"gfn-regions\",\"value\":\"North, South\"},{\"key\":\"local-region\",\"value\":\"North\"},{\"key\":\"North\",\"value\":\"https://north.partner.example\"},{\"key\":\"South\",\"value\":\"https://south.partner.example\"},{\"key\":\"unlisted\",\"value\":\"https://unlisted.partner.example\"},{\"key\":\"unsafe\",\"value\":\"http://unsafe.partner.example\"}]}")
+    assert values_text(provider_region_entries(payload)) == "[{\"name\":\"North\",\"url\":\"https://north.partner.example/\"},{\"name\":\"South\",\"url\":\"https://south.partner.example/\"}]"
+}
+
+test "endpoint validation preserves https authority constraints for partner hosts" {
+    for url in ["https://prod.cloudmatchbeta.nvidiagrid.net/", "https://provider.nvidiagrid.net/", "https://region.geforcenow.nvidiagrid.net/", "https://partner.example.com/"] {
+        assert (try core_gfn.cloudmatch.trusted_cloudmatch_base(url)).is_ok()
+    }
+    for url in ["http://provider.nvidiagrid.net/", "https://user@provider.nvidiagrid.net/", "https://provider.nvidiagrid.net:8443/", "https://127.0.0.1/", "https://partner.example.com:8443/"] {
+        assert (try core_gfn.cloudmatch.trusted_cloudmatch_base(url)).is_err()
+    }
+}
+
+test "jwt user info uses claims without network" {
+    provide { base.crypto.Native } {
+        let .Some(user) = user_from_jwt(jwt_with("{\"sub\":\"42\",\"email\":\"player@example.com\",\"preferred_username\":\"Player\",\"gfn_tier\":\"ULTIMATE\"}")) else { assert false; return }
+        assert user.user_id == "42"
+        assert user.display_name == "Player"
+        assert user.membership_tier == "ULTIMATE"
+        assert (user.avatar_url ?? "").contains("gravatar.com/avatar/")
+    }
+}
+
+/// The credential store compares this text with what it saved, so the order is part of the format.
+test "a stored sign in keeps the member order of the rust struct" {
+    let text = "{\"provider\":{\"idpId\":\"i\",\"code\":\"NVIDIA\",\"displayName\":\"NVIDIA\",\"streamingServiceUrl\":\"https://a.example/\",\"priority\":-1},\"tokens\":{\"accessToken\":\"a\",\"idToken\":\"i\",\"expiresAt\":5,\"authClientId\":\"c\",\"clientTokenExpiresAt\":6},\"user\":{\"userId\":\"u\",\"displayName\":\"d\",\"email\":\"e\",\"membershipTier\":\"\"}}"
+    let .Some(session) = read_session(core_app.json.literal(text).root()) else { assert false; return }
+    assert stored_text(session) == text
+    assert !session.public().to_text().contains("accessToken")
+}

@@ -1,0 +1,146 @@
+namespace webrtc.sdp
+
+/// The mids of the first `a=group:BUNDLE`.
+pub fn Sdp.bundle_mids(s: Sdp) -> Option<Vec<webrtc.media.Mid>> {
+    for a in s.session.attrs {
+        if a is .Group { typ, mids } {
+            if typ == "BUNDLE" { return .Some(mids.clone()) }
+        }
+    }
+    .None
+}
+
+/// Checks the sections against `a=group`. Rust stops at the first section that is consistent in itself, so a
+/// parsed SDP only ever fails for having no `a=group`; that is kept.
+pub fn Sdp.assert_consistency(s: Sdp) fails { SdpError } {
+    let group = s.session.attrs.find_index { a => a is .Group { .. } }
+    let .Some(at) = group else { fail SdpError.Inconsistent("Session attribute a=group missing") }
+    if s.session.attrs[at] is .Group { mids, .. } {
+        for i in 0..std.num.min(mids.len(), s.media_lines.len()) {
+            if s.media_lines[i].check_consistent() is .None { return }
+            let mid = s.media_lines[i].mid()
+            if mid != mids[i] { fail SdpError.Inconsistent("Mid order not matching a=group ${mid} != ${mids[i]}") }
+        }
+    }
+}
+
+/// From the session, else from the first section that has one. So for the other calls here.
+pub fn Sdp.fingerprint(s: Sdp) -> Option<webrtc.crypto.Fingerprint> {
+    if s.session.fingerprint() is .Some(f) { return .Some(f.clone()) }
+    for m in s.media_lines {
+        if m.fingerprint() is .Some(f) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+pub fn Sdp.ice_creds(s: Sdp) -> Option<webrtc.IceCreds> {
+    if s.session.ice_creds() is .Some(c) { return .Some(c.clone()) }
+    for m in s.media_lines {
+        if m.ice_creds() is .Some(c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub fn Sdp.setup(s: Sdp) -> Option<Setup> {
+    if s.session.setup() is .Some(v) { return .Some(v) }
+    for m in s.media_lines {
+        if m.setup() is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Every candidate once, session first. Rust's order is that of a hash set.
+pub fn Sdp.ice_candidates(s: Sdp) -> Vec<webrtc.Candidate> {
+    let out = s.session.ice_candidates()
+    for m in s.media_lines {
+        for c in m.ice_candidates() { out.push(c.clone()) }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let seen = false
+        for j in 0..i {
+            if out[j] == out[i] { seen = true }
+        }
+        if seen { let _ = out.try_remove(i) } else { i += 1 }
+    }
+    out
+}
+
+/// The `a=sctp-init` of the first data channel section.
+pub fn Sdp.sctp_init(s: Sdp) -> Option<str> {
+    for m in s.media_lines {
+        if m.typ.is_channel() { return m.sctp_init() }
+    }
+    .None
+}
+
+pub fn Session.setup(s: Session) -> Option<Setup> {
+    for a in s.attrs { if a is .Setup(v) { return .Some(v) } }
+    .None
+}
+
+/// `.None` unless both parts are there.
+pub fn Session.ice_creds(s: Session) -> Option<webrtc.IceCreds> {
+    let ufrag: Option<str> = .None
+    let pass: Option<str> = .None
+    for a in s.attrs {
+        match a {
+            .IceUfrag(v) => { if ufrag.is_none() { ufrag = .Some(v.clone()) } }
+            .IcePwd(v) => { if pass.is_none() { pass = .Some(v.clone()) } }
+            _ => ()
+        }
+    }
+    creds(move ufrag, move pass)
+}
+
+priv fn creds(move ufrag: Option<str>, move pass: Option<str>) -> Option<webrtc.IceCreds> {
+    let .Some(u) = move ufrag else { return .None }
+    let .Some(p) = move pass else { return .None }
+    .Some(webrtc.IceCreds { ufrag: u, pass: p })
+}
+
+pub fn Session.fingerprint(s: Session) -> Option<webrtc.crypto.Fingerprint> {
+    for a in s.attrs { if a is .Fingerprint(v) { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn Session.ice_lite(s: Session) -> bool {
+    for a in s.attrs { if a is .IceLite { return true } }
+    false
+}
+
+pub fn Session.ice_candidates(s: Session) -> Vec<webrtc.Candidate> {
+    let out: Vec<webrtc.Candidate> = []
+    for a in s.attrs { if a is .Candidate(c) { out.push(c.clone()) } }
+    out
+}
+
+pub fn Session.end_of_candidates(s: Session) -> bool {
+    for a in s.attrs { if a is .EndOfCandidates { return true } }
+    false
+}
+
+/// The setup both ends settle on, or `.None` when the two do not fit.
+pub fn Setup.compare_to_remote(s: Setup, remote: Setup) -> Option<Setup> {
+    match s {
+        .ActPass => if remote is .ActPass { .None } else { .Some(remote.invert()) }
+        _ => if remote == s { .None } else { .Some(s) }
+    }
+}
+
+pub fn Setup.invert(s: Setup) -> Setup { match s { .ActPass => .ActPass, .Active => .Passive, .Passive => .Active } }
+
+impl std.Show for Setup {
+    fn show(x: Setup, mut s: str) { s.push(match x { .ActPass => "actpass", .Active => "active", .Passive => "passive" }) }
+}
+
+/// Fresh identifiers for a stream and its track.
+pub fn Msid.random(mut rng: webrtc.Rng) -> Msid {
+    Msid { stream_id: webrtc.media.random_id(mut rng, 30), track_id: webrtc.media.random_id(mut rng, 30) }
+}
+
+/// Swaps what is sent and what is received.
+pub fn Simulcast.invert(move s: Simulcast) -> Simulcast {
+    let Simulcast { send, recv, is_munged } = move s
+    Simulcast { send: move recv, recv: move send, is_munged }
+}

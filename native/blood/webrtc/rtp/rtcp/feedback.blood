@@ -1,0 +1,131 @@
+/// RTCP feedback packets: NACK, PLI and FIR (RFC 4585, RFC 5104), REMB and application feedback.
+namespace webrtc.rtp
+
+/// One missing packet, and which of the 16 after it are missing too.
+@derive(Copy, Eq)
+pub struct NackEntry { pub pid: u16, pub blp: u16 }
+
+/// Adds the full sequence numbers the entry names, taking those nearest to `near`.
+@overflow(wrap)
+pub fn NackEntry.seq_nos_into(e: NackEntry, near: SeqNo, mut out: Vec<SeqNo>) {
+    out.push(SeqNo { value: extend_u16(.Some(near.value), e.pid) })
+    for i in 0..16u16 {
+        if (e.blp >> i) & 1 == 1 { out.push(SeqNo { value: extend_u16(.Some(near.value), e.pid + i + 1) }) }
+    }
+}
+
+/// Packets of `ssrc` to send again.
+@derive(Eq)
+pub struct Nack { pub sender_ssrc: Ssrc, pub ssrc: Ssrc, pub reports: Vec<NackEntry> = [] }
+
+pub fn Nack.parse(b: [u8]) -> Option<Nack> {
+    if b.len() < 12 { return .None }
+    let reports: Vec<NackEntry> = []
+    for i in 0..std.num.min((b.len() - 8) / 4, MAX_REPORTS) { reports.push(NackEntry { pid: get_u16(b, 8 + i * 4), blp: get_u16(b, 10 + i * 4) }) }
+    .Some(Nack { sender_ssrc: get_ssrc(b, 0), ssrc: get_ssrc(b, 4), reports })
+}
+
+pub fn Nack.write(n: Nack, mut b: [u8], at: u64) {
+    put_u32(mut b, at, n.sender_ssrc.value)
+    put_u32(mut b, at + 4, n.ssrc.value)
+    for i in 0..n.reports.len() {
+        put_u16(mut b, at + 8 + i * 4, n.reports[i].pid)
+        put_u16(mut b, at + 10 + i * 4, n.reports[i].blp)
+    }
+}
+
+/// A request for a key frame of `ssrc`, because a picture was lost.
+@derive(Copy, Eq)
+pub struct Pli { pub sender_ssrc: Ssrc, pub ssrc: Ssrc }
+
+pub fn Pli.parse(b: [u8]) -> Option<Pli> {
+    if b.len() < 8 { return .None }
+    .Some(Pli { sender_ssrc: get_ssrc(b, 0), ssrc: get_ssrc(b, 4) })
+}
+
+pub fn Pli.write(p: Pli, mut b: [u8], at: u64) {
+    put_u32(mut b, at, p.sender_ssrc.value)
+    put_u32(mut b, at + 4, p.ssrc.value)
+}
+
+@derive(Copy, Eq)
+pub struct FirEntry { pub ssrc: Ssrc, pub seq_no: u8 }
+
+/// Requests for key frames, numbered so that a repeated one is not answered twice.
+@derive(Eq)
+pub struct Fir { pub sender_ssrc: Ssrc, pub reports: Vec<FirEntry> = [] }
+
+pub fn Fir.parse(b: [u8]) -> Option<Fir> {
+    if b.len() < 16 { return .None }
+    let reports: Vec<FirEntry> = []
+    for i in 0..std.num.min((b.len() - 8) / 8, MAX_REPORTS) { reports.push(FirEntry { ssrc: get_ssrc(b, 8 + i * 8), seq_no: b[12 + i * 8] }) }
+    .Some(Fir { sender_ssrc: get_ssrc(b, 0), reports })
+}
+
+pub fn Fir.write(f: Fir, mut b: [u8], at: u64) {
+    put_u32(mut b, at, f.sender_ssrc.value)
+    put_u32(mut b, at + 4, if f.reports.is_empty() { 0 } else { f.reports[0].ssrc.value })
+    for i in 0..f.reports.len() {
+        put_u32(mut b, at + 8 + i * 8, f.reports[i].ssrc.value)
+        put_u32(mut b, at + 12 + i * 8, f.reports[i].seq_no.to_u32() << 24)
+    }
+}
+
+/// The receiver's estimate of the bitrate it can take, in bits per second.
+pub struct Remb { pub sender_ssrc: Ssrc, pub ssrc: Ssrc = Ssrc { value: 0 }, pub bitrate: f32, pub ssrcs: Vec<u32> }
+
+impl std.Eq for Remb {
+    fn eq(a: Remb, b: Remb) -> bool { a.sender_ssrc == b.sender_ssrc && a.bitrate.to_u64() == b.bitrate.to_u64() && a.ssrcs == b.ssrcs }
+}
+
+/// `0x3FFFF * 2^63`, the largest value the wire form holds.
+priv const BITRATE_MAX: f32 = 2.4178424e24
+
+pub fn Remb.parse(b: [u8]) -> Option<Remb> {
+    if b.len() < 16 || get_u32(b, 4) != 0 || b[8..12] != b"REMB"[..] { return .None }
+    let count = b[12].to_u64()
+    // Rust panics on a count past the end of the packet.
+    if (b.len() - 16) / 4 < count { return .None }
+    let exp = (b[13] >> 2).to_u32() + 127 + 23
+    let mantissa = std.bytes.load_u24_be(b, 13) & 0x3FFFF
+    if mantissa != 0 {
+        while mantissa & 0x80_0000 == 0 {
+            exp -= 1
+            mantissa *= 2
+        }
+    }
+    let ssrcs: Vec<u32> = []
+    for i in 0..count { ssrcs.push(get_u32(b, 16 + i * 4)) }
+    .Some(Remb { sender_ssrc: get_ssrc(b, 0), bitrate: std.f32.from_bits((exp << 23) | (mantissa & 0x7F_FFFF)), ssrcs })
+}
+
+pub fn Remb.write(r: Remb, mut b: [u8], at: u64) {
+    let exp: u32 = 0
+    let rate = if r.bitrate < 0.0 { 0.0 } else if r.bitrate > BITRATE_MAX { BITRATE_MAX } else { r.bitrate }
+    while rate >= 262144.0 {
+        rate /= 2.0
+        exp += 1
+    }
+    put_u32(mut b, at, r.sender_ssrc.value)
+    put_u32(mut b, at + 4, 0)
+    put_u32(mut b, at + 8, 0x52454D42)
+    put_u32(mut b, at + 12, (r.ssrcs.len().to_u32() << 24) | (exp << 18) | rate.to_u32())
+    for i in 0..r.ssrcs.len() { put_u32(mut b, at + 16 + i * 4, r.ssrcs[i]) }
+}
+
+/// Feedback whose meaning only the application knows.
+@derive(Eq)
+pub struct AppSpecificFeedback { pub sender_ssrc: Ssrc, pub media_ssrc: Ssrc, pub payload: Vec<u8> }
+
+pub fn AppSpecificFeedback.parse(b: [u8]) -> Option<AppSpecificFeedback> {
+    if b.len() < 8 { return .None }
+    .Some(AppSpecificFeedback { sender_ssrc: get_ssrc(b, 0), media_ssrc: get_ssrc(b, 4), payload: b[8..].to_vec() })
+}
+
+pub fn AppSpecificFeedback.write(f: AppSpecificFeedback, mut b: [u8], at: u64) {
+    put_u32(mut b, at, f.sender_ssrc.value)
+    put_u32(mut b, at + 4, f.media_ssrc.value)
+    let n = f.payload.len()
+    for i in 0..n { b[at + 8 + i] = f.payload[i] }
+    for i in n..(n + 3) / 4 * 4 { b[at + 8 + i] = 0 }
+}

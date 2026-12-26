@@ -1,0 +1,133 @@
+/// The repeated parts of RTCP packets. A list never holds more than [[MAX_REPORTS]] entries, because
+/// the packet header counts them in 5 bits.
+namespace webrtc.rtp
+
+pub const MAX_REPORTS: u64 = 31
+
+/// Cuts a list into lists short enough for one packet each.
+pub fn split_reports<T: std.Storable>(move items: Vec<T>) -> Vec<Vec<T>> {
+    let out: Vec<Vec<T>> = []
+    let current: Vec<T> = []
+    for x in move items {
+        if current.len() == MAX_REPORTS { out.push(std.mem.take(mut current)) }
+        current.push(move x)
+    }
+    if !current.is_empty() { out.push(move current) }
+    out
+}
+
+/// Moves entries from the front of `from` while they fit in both the list and `words_left`.
+/// Answers whether any moved.
+priv fn take_reports<T: std.Storable>(mut into: Vec<T>, mut from: Vec<T>, words_left: u64, size: T -> u64) -> bool {
+    let max = std.num.min(MAX_REPORTS - into.len(), from.len())
+    let n: u64 = 0
+    let left = words_left
+    while n < max && left >= size(from[n]) {
+        left -= size(from[n])
+        n += 1
+    }
+    if n == 0 { return false }
+    let rest: Vec<T> = []
+    let i: u64 = 0
+    for x in move std.mem.take(mut from) {
+        if i < n { into.push(move x) } else { rest.push(move x) }
+        i += 1
+    }
+    from = move rest
+    true
+}
+
+/// What a receiver saw of one stream.
+@derive(Copy, Eq)
+pub struct ReceptionReport {
+    pub ssrc: Ssrc
+    pub fraction_lost: u8
+    /// 24 bits.
+    pub packets_lost: u32
+    pub max_seq: u32
+    pub jitter: u32
+    pub last_sr_time: u32
+    pub last_sr_delay: u32
+}
+
+priv const RECEPTION_REPORT_LEN: u64 = 24
+
+/// As many whole reports as `b` holds from `at` on. The header's count is not consulted.
+priv fn parse_reception_reports(b: [u8], at: u64) -> Vec<ReceptionReport> {
+    let out: Vec<ReceptionReport> = []
+    for i in 0..std.num.min((b.len() - at) / RECEPTION_REPORT_LEN, MAX_REPORTS) {
+        let p = at + i * RECEPTION_REPORT_LEN
+        out.push(ReceptionReport {
+            ssrc: get_ssrc(b, p), fraction_lost: b[p + 4], packets_lost: std.bytes.load_u24_be(b, p + 5), max_seq: get_u32(b, p + 8)
+            jitter: get_u32(b, p + 12), last_sr_time: get_u32(b, p + 16), last_sr_delay: get_u32(b, p + 20)
+        })
+    }
+    out
+}
+
+priv fn write_reception_reports(reports: [ReceptionReport], mut b: [u8], at: u64) {
+    let p = at
+    for r in reports {
+        put_u32(mut b, p, r.ssrc.value)
+        put_u32(mut b, p + 4, r.packets_lost)
+        b[p + 4] = r.fraction_lost
+        put_u32(mut b, p + 8, r.max_seq)
+        put_u32(mut b, p + 12, r.jitter)
+        put_u32(mut b, p + 16, r.last_sr_time)
+        put_u32(mut b, p + 20, r.last_sr_delay)
+        p += RECEPTION_REPORT_LEN
+    }
+}
+
+/// Statistics from a sender, who may also receive.
+@derive(Eq)
+pub struct SenderReport { pub sender_info: SenderInfo, pub reports: Vec<ReceptionReport> = [] }
+
+pub fn SenderReport.parse(b: [u8]) -> Option<SenderReport> {
+    if b.len() < 24 { return .None }
+    let sender_info = SenderInfo {
+        ssrc: get_ssrc(b, 0), ntp_time: webrtc.ntp_64_to_unix(std.bytes.load_u64_be(b, 4))
+        rtp_time: webrtc.media.MediaTime.from_secs(get_u32(b, 12).to_u64())
+        sender_packet_count: get_u32(b, 16), sender_octet_count: get_u32(b, 20)
+    }
+    .Some(SenderReport { sender_info, reports: parse_reception_reports(b, 24) })
+}
+
+pub fn SenderReport.write(r: SenderReport, mut b: [u8], at: u64) {
+    let i = r.sender_info
+    put_u32(mut b, at, i.ssrc.value)
+    put_u64(mut b, at + 4, webrtc.unix_to_ntp_64(i.ntp_time))
+    put_u32(mut b, at + 12, i.rtp_time.numer().to_u32())
+    put_u32(mut b, at + 16, i.sender_packet_count)
+    put_u32(mut b, at + 20, i.sender_octet_count)
+    write_reception_reports(r.reports, mut b, at + 24)
+}
+
+/// Statistics from someone who only receives.
+@derive(Eq)
+pub struct ReceiverReport { pub sender_ssrc: Ssrc, pub reports: Vec<ReceptionReport> = [] }
+
+pub fn ReceiverReport.parse(b: [u8]) -> Option<ReceiverReport> {
+    if b.len() < 4 { return .None }
+    .Some(ReceiverReport { sender_ssrc: get_ssrc(b, 0), reports: parse_reception_reports(b, 4) })
+}
+
+pub fn ReceiverReport.write(r: ReceiverReport, mut b: [u8], at: u64) {
+    put_u32(mut b, at, r.sender_ssrc.value)
+    write_reception_reports(r.reports, mut b, at + 4)
+}
+
+/// Streams that end.
+@derive(Eq)
+pub struct Goodbye { pub reports: Vec<Ssrc> = [] }
+
+pub fn Goodbye.parse(b: [u8], count: u64) -> Option<Goodbye> {
+    if b.len() < 4 || b.len() < count * 4 { return .None }
+    let reports: Vec<Ssrc> = []
+    for i in 0..count { reports.push(get_ssrc(b, i * 4)) }
+    .Some(Goodbye { reports })
+}
+
+pub fn Goodbye.write(g: Goodbye, mut b: [u8], at: u64) {
+    for i in 0..g.reports.len() { put_u32(mut b, at + i * 4, g.reports[i].value) }
+}

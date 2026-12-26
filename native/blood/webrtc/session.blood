@@ -1,0 +1,389 @@
+/// The media side of one connection: SRTP, streams, media sections and their feedback. Mirrors
+/// `str0m::Session` without bandwidth estimation and pacing, which OpenNOW never turns on.
+namespace webrtc
+
+priv const NACK_MIN_INTERVAL: u64 = 33 * NS_PER_MS
+priv const TWCC_INTERVAL: u64 = 50 * NS_PER_MS
+priv const MAX_PENDING_RRTRS: u64 = 300
+priv const MAX_DLRR_PER_REPORT: u64 = 50
+
+/// Packets on SSRC 0 only probe the bandwidth; they are counted in the feedback and dropped.
+priv const MID_PROBE: [u8; 16] = b"~]probe\0\0\0\0\0\0\0\0\0"
+
+linear struct SrtpPair { rx: webrtc.rtp.SrtpContext, tx: webrtc.rtp.SrtpContext }
+
+/// A peer's receiver reference time that our next sender report answers.
+@derive(Copy)
+priv struct PendingRrtr { ssrc: webrtc.rtp.Ssrc, lrr: u32, received_at: u64 }
+
+linear struct Session {
+    /// The `o=` line's session id.
+    id: u64
+    medias: Vec<webrtc.media.Media>
+    streams: webrtc.streams.Streams
+    /// The data channel section: its mid and place in the SDP.
+    app: Option<(webrtc.media.Mid, u64)>
+    hold_back_audio: u64
+    hold_back_video: u64
+    intervals: webrtc.streams.ReportIntervals
+    send_buffer_audio: u64
+    send_buffer_video: u64
+    exts: webrtc.rtp.ExtensionMap
+    codec_config: webrtc.format.CodecConfig
+    /// The clock rate and payload type of the bandwidth probes, once one arrived.
+    probe_params: Option<webrtc.format.PayloadParams>
+    /// Empty until DTLS made the keys.
+    srtp: Vec<SrtpPair>
+    last_nack: u64
+    last_twcc: u64
+    /// The next transport-wide sequence number.
+    twcc: u64
+    twcc_rx: webrtc.rtp.TwccRecvRegister
+    twcc_tx: webrtc.rtp.TwccSendRegister
+    enable_twcc_feedback: bool
+    highest: webrtc.streams.HighestSeq
+    packet_buf: Vec<u8>
+    pending_packet: Option<webrtc.rtp.RtpPacket>
+    media_bytes_rx: u64
+    media_bytes_tx: u64
+    ice_lite: bool
+    rtp_mode: bool
+    feedback_tx: std.VecDeque<webrtc.rtp.Rtcp>
+    feedback_rx: std.VecDeque<webrtc.rtp.Rtcp>
+    rtp_closing: bool
+    pending_rrtrs: std.VecDeque<PendingRrtr>
+    mtu: u64
+    /// Unix time minus monotonic time, fixed when the session began.
+    wall_offset: u64
+    rng: Rng
+}
+
+fn Session.new(move c: RtcConfig, wall_offset: u64, move rng: Rng) -> Session {
+    let id = rng.next_u64() >> 2
+    Session {
+        id, medias: [], streams: webrtc.streams.Streams.new(c.stats_interval.is_some()), app: .None
+        hold_back_audio: c.reordering_size_audio, hold_back_video: c.reordering_size_video
+        intervals: webrtc.streams.ReportIntervals { audio: c.rtcp_report_interval_audio, video: c.rtcp_report_interval_video }
+        send_buffer_audio: c.send_buffer_audio, send_buffer_video: c.send_buffer_video
+        exts: std.mem.replace(mut c.exts, webrtc.rtp.ExtensionMap.empty()), codec_config: std.mem.replace(mut c.codec_config, webrtc.format.CodecConfig.empty())
+        probe_params: .None, srtp: Vec.new_linear<SrtpPair>(), last_nack: ALREADY_HAPPENED, last_twcc: ALREADY_HAPPENED, twcc: 0
+        twcc_rx: webrtc.rtp.TwccRecvRegister.new(100), twcc_tx: webrtc.rtp.TwccSendRegister.new(1000), enable_twcc_feedback: false
+        highest: webrtc.streams.HighestSeq.new(), packet_buf: Vec.zeroed_u8(webrtc.streams.MAX_PACKET_SIZE), pending_packet: .None
+        media_bytes_rx: 0, media_bytes_tx: 0, ice_lite: c.ice_lite, rtp_mode: c.rtp_mode, feedback_tx: std.VecDeque.new(), feedback_rx: std.VecDeque.new()
+        rtp_closing: false, pending_rrtrs: std.VecDeque.new(), mtu: c.mtu, wall_offset, rng
+    }
+}
+
+fn Session.free(move s: Session) needs { Native } {
+    let Session { srtp, .. } = move s
+    srtp.drain_with(|move p| {
+        let SrtpPair { rx, tx } = move p
+        rx.free()
+        tx.free()
+    })
+}
+
+fn Session.is_connected(s: Session) -> bool { !s.srtp.is_empty() }
+
+/// `active` is true for the DTLS client, whose keys come first in `material`.
+fn Session.set_keying_material(mut s: Session, material: [u8], profile: webrtc.rtp.SrtpProfile, active: bool) needs { Native } fails { webrtc.crypto.DtlsError } {
+    if !s.srtp.is_empty() { return }
+    let rx = webrtc.rtp.SrtpContext.new(profile, material, !active)?
+    errdefer rx.free()
+    let tx = webrtc.rtp.SrtpContext.new(profile, material, active)?
+    s.srtp.push_linear(SrtpPair { rx, tx })
+}
+
+fn Session.media_index(s: Session, mid: webrtc.media.Mid) -> Option<u64> { s.medias.find_index(|m| m.mid == mid) }
+
+fn Session.has_mid(s: Session, mid: webrtc.media.Mid) -> bool {
+    if s.app is .Some((app_mid, _)) { if app_mid == mid { return true } }
+    s.media_index(mid).is_some()
+}
+
+fn Session.set_app(mut s: Session, mid: webrtc.media.Mid, index: u64) fails { RtcError } {
+    if s.app is .Some((old_mid, old_index)) {
+        if old_mid != mid { fail .RemoteSdp("App mid changed ${mid} != ${old_mid}") }
+        if old_index != index { fail .RemoteSdp("App index changed ${index} != ${old_index}") }
+    }
+    s.app = .Some((mid, index))
+}
+
+/// How many sent packets a stream of this kind keeps for retransmission.
+fn Session.send_buffer(s: Session, kind: webrtc.media.MediaKind) -> u64 { if kind.is_audio() { s.send_buffer_audio } else { s.send_buffer_video } }
+
+fn Session.handle_timeout(mut s: Session, now: u64) fails { RtcError } {
+    if s.rtp_closing { return }
+    s.split_frames()?
+    let sender_ssrc = s.streams.first_ssrc_local(mut s.rng)
+    let do_nack = if s.nack_at() is .Some(at) { now >= at } else { false }
+    for m in s.medias { s.streams.set_tx_media(m.mid, m.kind.is_audio(), m.cname) }
+    let before = s.feedback_tx.len()
+    s.streams.handle_timeout(now, now + s.wall_offset, sender_ssrc, do_nack, s.intervals, mut s.feedback_tx)
+    if do_nack { s.last_nack = now }
+    if s.feedback_tx.len() > before { s.answer_rrtrs(now, sender_ssrc) }
+    if s.twcc_at() is .Some(at) {
+        if now >= at {
+            s.last_twcc = now
+            if s.twcc_rx.build_report(s.mtu - 100) is .Some(built) {
+                let twcc = move built
+                twcc.sender_ssrc = sender_ssrc
+                twcc.ssrc = s.streams.first_ssrc_remote()
+                s.feedback_tx.push_front(.Twcc(move twcc))
+            }
+        }
+    }
+}
+
+/// Answers receiver reference times next to a sender report, so that the peer can measure its round trip.
+priv fn Session.answer_rrtrs(mut s: Session, now: u64, sender_ssrc: webrtc.rtp.Ssrc) {
+    if s.pending_rrtrs.is_empty() { return }
+    let has_report = false
+    for i in 0..s.feedback_tx.len() { if s.feedback_tx.get(i) is .Some(.SenderReport(_)) { has_report = true } }
+    if !has_report { return }
+    let items: Vec<webrtc.rtp.DlrrItem> = []
+    while items.len() < MAX_DLRR_PER_REPORT {
+        let .Some(r) = s.pending_rrtrs.pop_front() else { break }
+        items.push(webrtc.rtp.DlrrItem { ssrc: r.ssrc, last_rr_time: r.lrr, last_rr_delay: compact_ntp_delay(since(now, r.received_at)) })
+    }
+    s.feedback_tx.push_back(.ExtendedReport(webrtc.rtp.ExtendedReport { ssrc: sender_ssrc, blocks: [.Dlrr(webrtc.rtp.Dlrr { items })] }))
+}
+
+/// Splits one waiting frame of every media section into packets.
+priv fn Session.split_frames(mut s: Session) fails { RtcError } {
+    let room = s.mtu - webrtc.rtp.SRTP_OVERHEAD
+    for i in 0..s.medias.len() {
+        let .Some(frame) = s.medias[i].take_frame() else { continue }
+        let .Some(at) = s.streams.find_tx_by_midrid(webrtc.media.MidRid { mid: s.medias[i].mid, rid: frame.rid }) else { fail .NoSenderSource }
+        for packet in move s.medias[i].packetize(frame, s.codec_config.params, room - room % 16, mut s.streams.tx[at].seq_no)? { s.streams.tx[at].write_rtp(move packet) }
+    }
+}
+
+/// The payload type itself or the one its retransmissions use.
+priv fn Session.params_for(s: Session, pt: webrtc.media.Pt) -> Option<webrtc.format.PayloadParams> {
+    let .Some(i) = s.codec_config.params.find_index(|p| p.pt == pt || p.resend == .Some(pt)) else { return .None }
+    .Some(s.codec_config.params[i])
+}
+
+/// The stream that the header of a packet from an unknown SSRC names.
+@derive(Copy)
+priv struct NamedStream { media: u64, midrid: webrtc.media.MidRid, is_main: bool, pt: webrtc.media.Pt, suppress_nack: bool }
+
+priv fn Session.named_stream(s: Session, h: webrtc.rtp.RtpHeader) -> Option<NamedStream> {
+    let mid = h.ext_vals.mid?
+    let media = s.media_index(mid)?
+    let params = s.params_for(h.payload_type)?
+    let rid = h.ext_vals.rid
+    let is_main = rid.is_some()
+    if rid.is_none() { rid = h.ext_vals.rid_repair }
+    if rid is .Some(r) {
+        if !s.medias[media].rids_rx.contains(r) { return .None }
+    } else {
+        // The section expects a rid and the packet names none.
+        if s.medias[media].rids_rx.is_specific() { return .None }
+        is_main = params.pt == h.payload_type
+    }
+    .Some(NamedStream { media, midrid: webrtc.media.MidRid { mid, rid }, is_main, pt: params.pt, suppress_nack: params.resend.is_none() })
+}
+
+/// Opens a packet from an unknown SSRC, and only then ties that SSRC to a stream. Rust ties it first, so
+/// there anyone can move a stream with a packet that never opens. False means drop the packet.
+priv fn Session.adopt(mut s: Session, h: webrtc.rtp.RtpHeader, packet: [u8]) -> bool needs { Native } {
+    let named = s.named_stream(h)
+    if named.is_none() && !h.ssrc.is_probe() { return false }
+    let highest = s.highest.get(h.ssrc)
+    let seq_no = h.extend_sequence_number(highest)
+    // A repeat of a genuine packet must not move the stream back either.
+    if highest is .Some(top) { if seq_no <= top { return false } }
+    if !s.srtp[0].rx.unprotect_rtp(packet, h, seq_no.value) { return false }
+    if named is .Some(n) {
+        if s.streams.map_dynamic(h.ssrc, n.midrid, n.is_main, n.suppress_nack) { s.medias[n.media].reset_depayloader(n.pt, n.midrid.rid) }
+        return true
+    }
+    let mid = webrtc.media.Mid.from_array(MID_PROBE)
+    let spec = webrtc.format.CodecSpec { codec: .Null, clock_rate: webrtc.media.Frequency.NINETY_KHZ }
+    s.probe_params = .Some(webrtc.format.PayloadParams.new(h.payload_type, .None, spec))
+    let _ = s.streams.expect_rx(h.ssrc, .None, webrtc.media.MidRid { mid }, true)
+    true
+}
+
+fn Session.handle_rtp(mut s: Session, now: u64, packet: [u8]) needs { Native } fails { RtcError } {
+    let .Some(parsed) = webrtc.rtp.RtpHeader.parse(packet, s.exts) else { return }
+    let h = parsed
+    h.ext_vals.update_absolute_send_time(now + s.wall_offset)
+    if s.srtp.is_empty() { return }
+    let found = s.streams.lookup_rx(now, h.ssrc)
+    let is_open = found.is_none()
+    if is_open {
+        if !s.adopt(h, packet) { return }
+        found = s.streams.lookup_rx(now, h.ssrc)
+    }
+    let .Some((mid, main_ssrc)) = found else { return }
+    let .Some(at) = s.streams.find_rx(main_ssrc) else { return }
+    let known = if main_ssrc.is_probe() { s.probe_params } else { s.params_for(h.payload_type) }
+    let .Some(params) = known else { return }
+    let clock_rate = params.spec.rtp_clock_rate()
+    let is_repair = params.pt != h.payload_type
+    let seq_no = s.streams.rx[at].extend_seq(h, is_repair, s.highest.get(h.ssrc))
+    if !s.streams.rx[at].is_new_packet(is_repair, seq_no) { return }
+    if !is_open && !s.srtp[0].rx.unprotect_rtp(packet, h, seq_no.value) { return }
+
+    let from: u64 = 0
+    let to = s.srtp[0].rx.plain().len()
+    if h.has_padding {
+        let .Some(unpadded) = webrtc.rtp.RtpHeader.unpad_payload(s.srtp[0].rx.plain()) else { return }
+        to = unpadded.len()
+    }
+    if h.ext_vals.transport_cc is .Some(cc) { s.twcc_rx.update_seq(webrtc.rtp.extend_u16(s.twcc_rx.max_seq(), cc), now) }
+    s.highest.update(h.ssrc, seq_no)
+    let receipt = s.streams.rx[at].update_register(now, h, clock_rate, is_repair, seq_no)
+    if is_repair {
+        // Without the number of the packet it repeats, this was only padding.
+        let .Some(original) = webrtc.rtp.RtpHeader.read_original_sequence_number(s.srtp[0].rx.plain()[..to]) else { return }
+        from = 2
+        s.streams.rx[at].un_rtx(mut h, original, params.pt)
+        seq_no = s.streams.rx[at].extend_seq(h, false, s.highest.get(h.ssrc))
+        s.highest.update(h.ssrc, seq_no)
+        receipt = s.streams.rx[at].update_register(now, h, clock_rate, false, seq_no)
+    }
+    if main_ssrc.is_probe() { return }
+    s.media_bytes_rx += to - from
+    let rtp = s.streams.rx[at].handle_rtp(now, h, s.srtp[0].rx.plain()[from..to].to_vec(), seq_no, receipt.time)
+    if s.rtp_mode {
+        if receipt.is_new_packet { s.pending_packet = .Some(move rtp) }
+        return
+    }
+    let .Some(m) = s.media_index(mid) else { return }
+    let hold_back = if params.spec.codec.is_audio() { s.hold_back_audio } else { s.hold_back_video }
+    s.medias[m].depayload(s.streams.rx[at].midrid.rid, move rtp, hold_back, params.spec)?
+}
+
+fn Session.handle_rtcp(mut s: Session, now: u64, packet: [u8]) needs { Native } {
+    if s.srtp.is_empty() { return }
+    let .Some(plain) = s.srtp[0].rx.unprotect_rtcp(packet) else { return }
+    webrtc.rtp.Rtcp.read_packet(plain, mut s.feedback_rx)
+    let now_unix = now + s.wall_offset
+    for fb in move webrtc.rtp.RtcpFb.from_rtcp(mut s.feedback_rx) {
+        match fb {
+            .Twcc(t) => { let _ = s.twcc_tx.apply_report(t, now) }
+            .Rrtr { rrtr, ssrc } => { s.note_rrtr(PendingRrtr { ssrc, lrr: compact_ntp(rrtr.ntp_time), received_at: now }) }
+            _ => {
+                if fb.is_for_rx() {
+                    if s.streams.find_rx(fb.ssrc()) is .Some(i) { s.streams.rx[i].handle_rtcp(now, now_unix, fb) }
+                } else {
+                    if s.streams.find_tx(fb.ssrc()) is .Some(i) { s.streams.tx[i].handle_rtcp(now_unix, fb) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Session.note_rrtr(mut s: Session, r: PendingRrtr) {
+    let others: std.VecDeque<PendingRrtr> = std.VecDeque.new()
+    let replaced = false
+    while s.pending_rrtrs.pop_front() is .Some(old) {
+        if old.ssrc == r.ssrc {
+            others.push_back(r)
+            replaced = true
+        } else { others.push_back(old) }
+    }
+    if !replaced {
+        if others.len() >= MAX_PENDING_RRTRS { let _ = others.pop_front() }
+        others.push_back(r)
+    }
+    s.pending_rrtrs = move others
+}
+
+fn Session.poll_event(mut s: Session) -> Option<Event> fails { RtcError } {
+    if s.srtp.is_empty() { return .None }
+    if s.streams.poll_stream_paused() is .Some(p) {
+        if p.paused { if s.media_index(p.mid) is .Some(i) { s.medias[i].reset_depayloaders_for_rid(p.rid) } }
+        return .Some(.StreamPaused(p))
+    }
+    if s.rtp_mode { if std.mem.take(mut s.pending_packet) is .Some(p) { return .Some(.RtpPacket(move p)) } }
+    if s.streams.poll_keyframe_request() is .Some(r) { return .Some(.KeyframeRequest(r)) }
+    if s.streams.poll_sender_feedback() is .Some(f) { return .Some(.SenderFeedback(f)) }
+    for m in mut s.medias {
+        if m.need_open_event {
+            m.need_open_event = false
+            return .Some(.MediaAdded(webrtc.media.MediaAdded { mid: m.mid, kind: m.kind, direction: m.direction, simulcast: m.public_simulcast() }))
+        }
+        if m.need_changed_event {
+            m.need_changed_event = false
+            return .Some(.MediaChanged(webrtc.media.MediaChanged { mid: m.mid, direction: m.direction }))
+        }
+    }
+    if s.rtp_mode { return .None }
+    for i in 0..s.medias.len() { if s.medias[i].poll_frame(s.codec_config.params)? is .Some(d) { return .Some(.MediaData(move d)) } }
+    .None
+}
+
+/// The next encrypted RTCP or RTP packet.
+fn Session.poll_datagram(mut s: Session, now: u64) -> Option<Vec<u8>> needs { Native } fails { webrtc.crypto.DtlsError } {
+    if s.srtp.is_empty() { return .None }
+    if !s.feedback_tx.is_empty() {
+        let size = (s.mtu - webrtc.rtp.SRTCP_OVERHEAD) / 4 * 4
+        if s.packet_buf.len() < size { s.packet_buf.resize_u8(size, 0) }
+        let len = webrtc.rtp.Rtcp.write_packet(mut s.feedback_tx, mut s.packet_buf[..size])
+        if len > 0 { return .Some(s.srtp[0].tx.protect_rtcp(s.packet_buf[..len])?) }
+    }
+    if s.rtp_closing { return .None }
+    // A stream whose packet had to be dropped answers nothing; then the next one has its turn.
+    while s.streams.next_to_send() is .Some(at) {
+        let .Some(m) = s.media_index(s.streams.tx[at].midrid.mid) else { return .None }
+        let has_twcc = s.medias[m].remote_exts.id_of(.TransportSequenceNumber).is_some()
+        let twcc: Option<u16> = if has_twcc { .Some(s.twcc.to_u16()) } else { .None }
+        let .Some(r) = s.streams.tx[at].poll_packet(now, now + s.wall_offset, s.medias[m].remote_exts, twcc, s.codec_config.params, mut s.packet_buf) else { continue }
+        let out = s.srtp[0].tx.protect_rtp(s.packet_buf[..r.len], r.header, r.seq_no.value)
+        if has_twcc {
+            s.twcc_tx.register_seq(s.twcc, now)
+            s.twcc += 1
+        }
+        s.media_bytes_tx += r.payload_size
+        return .Some(move out)
+    }
+    .None
+}
+
+fn Session.clear_feedback(mut s: Session) {
+    s.feedback_rx.clear()
+    s.feedback_tx.clear()
+}
+
+/// Stops sending media and says goodbye for every outgoing SSRC.
+fn Session.close_rtp(mut s: Session) {
+    if s.rtp_closing { return }
+    s.rtp_closing = true
+    s.clear_feedback()
+    s.streams.reset_send_buffers(.None)
+    for reports in move webrtc.rtp.split_reports(s.streams.local_sender_ssrcs()) { s.feedback_tx.push_back(.Goodbye(webrtc.rtp.Goodbye { reports })) }
+}
+
+fn Session.is_rtp_closed(s: Session) -> bool { s.rtp_closing && s.feedback_tx.is_empty() }
+
+fn Session.poll_timeout(s: Session) -> Option<u64> {
+    if s.rtp_closing { return if s.feedback_tx.is_empty() { .None } else { .Some(ALREADY_HAPPENED) } }
+    if s.medias.any(|m| m.has_waiting_frame()) { return .Some(ALREADY_HAPPENED) }
+    earliest(s.streams.poll_timeout(s.intervals), earliest(s.nack_at(), s.twcc_at()))
+}
+
+priv fn Session.nack_at(s: Session) -> Option<u64> { if s.streams.any_nack_enabled() { .Some(due(s.last_nack, NACK_MIN_INTERVAL)) } else { .None } }
+
+priv fn Session.twcc_at(s: Session) -> Option<u64> {
+    if s.enable_twcc_feedback && !s.streams.rx.is_empty() && s.twcc_rx.has_unreported() { .Some(due(s.last_twcc, TWCC_INTERVAL)) } else { .None }
+}
+
+/// Changes a section's direction and forgets the packets of a direction that ends. False when nothing changed.
+fn Session.set_direction(mut s: Session, mid: webrtc.media.Mid, dir: webrtc.media.Direction) -> bool {
+    let .Some(i) = s.media_index(mid) else { return false }
+    let old = s.medias[i].direction
+    if old == dir { return false }
+    s.medias[i].set_direction(dir)
+    if old.is_sending() && !dir.is_sending() { s.streams.reset_send_buffers(.Some(mid)) }
+    if old.is_receiving() && !dir.is_receiving() { s.streams.reset_receive_buffers(mid, s.highest) }
+    true
+}
+
+fn Session.is_request_keyframe_possible(s: Session, kind: webrtc.media.KeyframeRequestKind) -> bool {
+    match kind { .Pli => s.codec_config.params.any(|p| p.fb_pli), .Fir => s.codec_config.params.any(|p| p.fb_fir) }
+}

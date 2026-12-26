@@ -1,0 +1,138 @@
+/// The parsed form of an SDP, mirroring `str0m::sdp`. Rust reaches these through `Deref` on
+/// `SdpOffer` and `SdpAnswer`; here they are the public `sdp` field.
+namespace webrtc.sdp
+
+@derive(Eq)
+pub enum SdpError { ParseError(str), Inconsistent(str) }
+
+impl std.Show for SdpError {
+    fn show(x: SdpError, mut s: str) {
+        match x {
+            .ParseError(msg) => { s.push("SDP parse: ${msg}") }
+            .Inconsistent(msg) => { s.push("SDP inconsistent: ${msg}") }
+        }
+    }
+}
+
+@derive(Eq)
+pub struct Sdp { pub session: Session, pub media_lines: Vec<MediaLine> }
+
+@derive(Eq)
+pub struct Session { pub id: u64, pub bw: Option<Bandwidth>, pub attrs: Vec<SessionAttribute> }
+
+@derive(Eq)
+pub struct Bandwidth { pub typ: str, pub val: str }
+
+@derive(Eq)
+pub enum SessionAttribute {
+    Group { typ: str, mids: Vec<webrtc.media.Mid> }
+    MsidSemantic { semantic: str, stream_ids: Vec<str> }
+    AllowMixedExts
+    IceLite
+    IceUfrag(str)
+    IcePwd(str)
+    IceOptions(str)
+    Fingerprint(webrtc.crypto.Fingerprint)
+    Setup(Setup)
+    Candidate(webrtc.Candidate)
+    EndOfCandidates
+    Unused(str)
+}
+
+@derive(Eq)
+pub struct MediaLine {
+    pub typ: MediaType
+    pub disabled: bool
+    pub proto: Proto
+    pub pts: Vec<webrtc.media.Pt>
+    pub bw: Option<Bandwidth>
+    pub attrs: Vec<MediaAttribute>
+}
+
+@derive(Eq)
+pub enum MediaType { Audio, Video, Application, Unknown(str) }
+
+@derive(Copy, Eq)
+pub enum Proto { Srtp, Sctp }
+
+@derive(Copy, Eq)
+pub enum Setup { ActPass, Active, Passive }
+
+@derive(Eq)
+pub enum MediaAttribute {
+    Rtcp(str)
+    IceUfrag(str)
+    IcePwd(str)
+    IceOptions(str)
+    Fingerprint(webrtc.crypto.Fingerprint)
+    Setup(Setup)
+    Mid(webrtc.media.Mid)
+    SctpPort(u16)
+    MaxMessageSize(u64)
+    SctpInit(str)
+    ExtMap { id: u8, ext: webrtc.rtp.Extension }
+    RecvOnly
+    SendRecv
+    SendOnly
+    Inactive
+    Msid(Msid)
+    RtcpMux
+    RtcpMuxOnly
+    RtcpRsize
+    Candidate(webrtc.Candidate)
+    EndOfCandidates
+    RtpMap { pt: webrtc.media.Pt, value: RtpMap }
+    RtcpFb { pt: webrtc.media.Pt, value: str }
+    Fmtp { pt: webrtc.media.Pt, values: Vec<FormatParam> }
+    /// `send` is the direction word: `send` when true, `recv` when false.
+    Rid { id: RestrictionId, send: bool, pt: Vec<webrtc.media.Pt>, restriction: Vec<(str, str)> }
+    Simulcast(Simulcast)
+    SsrcGroup { semantics: str, ssrcs: Vec<webrtc.rtp.Ssrc> }
+    Ssrc { ssrc: webrtc.rtp.Ssrc, attr: str, value: str }
+    Unused(str)
+}
+
+@derive(Copy, Eq)
+pub enum FormatParam {
+    MinPTime(u8)
+    Stereo(bool)
+    SpropStereo(bool)
+    UseInbandFec(bool)
+    UseDtx(bool)
+    LevelAsymmetryAllowed(bool)
+    PacketizationMode(u8)
+    ProfileLevelId(u32)
+    ProfileId(u32)
+    Profile(u8)
+    LevelIdx(u8)
+    Tier(u8)
+    H265ProfileTierLevel(webrtc.format.H265ProfileTierLevel)
+    H266ProfileTierLevel(webrtc.format.H266ProfileTierLevel)
+    SpropMaxDonDiff(u16)
+    Apt(webrtc.media.Pt)
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub struct RtpMap { pub codec: webrtc.format.Codec, pub clock_rate: webrtc.media.Frequency, pub channels: Option<u8> }
+
+@derive(Eq)
+pub struct RestrictionId { pub id: str, pub active: bool }
+
+@derive(Eq)
+pub struct Simulcast { pub send: Vec<SimulcastLayer>, pub recv: Vec<SimulcastLayer>, pub is_munged: bool = false }
+
+@derive(Eq)
+pub struct SimulcastLayer { pub restriction_id: RestrictionId, pub attributes: Option<Vec<(str, str)>> = .None }
+
+@derive(Eq)
+pub struct Msid { pub stream_id: str, pub track_id: str }
+
+@derive(Eq)
+pub struct SsrcInfo {
+    pub ssrc: webrtc.rtp.Ssrc
+    pub repairs: Option<webrtc.rtp.Ssrc> = .None
+    pub cname: Option<str> = .None
+    pub stream_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+}

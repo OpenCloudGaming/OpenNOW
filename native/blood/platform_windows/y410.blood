@@ -1,0 +1,179 @@
+namespace platform_windows
+
+/// The same shader as the Rust crate's `y410.hlsl`.
+const Y410_SHADER: str = """
+Texture2D<uint4> source_y410 : register(t0);
+cbuffer Quantization : register(b0) { float4 scale_bias; float4 yuv_coefficients; };
+float4 vertex_main(uint id : SV_VertexID) : SV_Position {
+    float2 corner = float2((id << 1) & 2, id & 2);
+    return float4(corner * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 pixel_main(float4 position : SV_Position) : SV_Target {
+    float3 encoded = float3(source_y410.Load(int3(position.xy, 0)).xyz);
+    float y = encoded.y * scale_bias.x + scale_bias.y;
+    float u = encoded.x * scale_bias.z + scale_bias.w;
+    float v = encoded.z * scale_bias.z + scale_bias.w;
+    return float4(saturate(float3(y + yuv_coefficients.x * v,
+        y + yuv_coefficients.y * u + yuv_coefficients.z * v, y + yuv_coefficients.w * u)), 1);
+}
+"""
+
+linear struct Y410Slot {
+    index: u32
+    texture: win.Com<win.ID3D11Texture2D>
+    view: win.Com<win.ID3D11RenderTargetView>
+}
+
+/// Converts packed 10-bit 4:4:4 surfaces to RGB10A2 with a shader, because D3D11 video processors do not
+/// take Y410 on every GPU. It records on a deferred context, so Qt's state on the immediate one stays.
+linear struct Y410Converter {
+    priv deferred: win.Com<win.ID3D11DeviceContext>
+    priv input: win.Com<win.ID3D11Texture2D>
+    priv input_view: win.Com<win.ID3D11ShaderResourceView>
+    priv vertex: win.Com<win.ID3D11VertexShader>
+    priv pixel: win.Com<win.ID3D11PixelShader>
+    priv quantization: win.Com<win.ID3D11Buffer>
+    priv rasterizer: win.Com<win.ID3D11RasterizerState>
+    priv slots: Vec<Y410Slot>
+    priv format: VideoFormat
+}
+
+fn Y410Converter.new(device: win.Com<win.ID3D11Device>, format: VideoFormat) -> Y410Converter
+    needs { Host } fails { win.WinError } {
+    let constants = Y410Constants.new(format) catch { Y410Error { message } => fail win.WinError { message } }
+    let input_desc = win.Texture2dDesc {
+        width: format.width, height: format.height, format: win.DXGI_FORMAT_Y410
+        usage: win.D3D11_USAGE_DEFAULT, bind_flags: win.D3D11_BIND_SHADER_RESOURCE
+    }
+    let input = win.create_texture_2d(device, input_desc, 0) catch { e => fail e.at("create Y410 shader input") }
+    errdefer win.Com.release(move input)
+    let view_desc = win.ShaderResourceViewDesc {
+        format: win.DXGI_FORMAT_R10G10B10A2_UINT, dimension: win.D3D_SRV_DIMENSION_TEXTURE2D, mip_levels: 1
+    }
+    let input_view = win.create_shader_resource_view(device, input, view_desc) catch {
+        e => fail e.at("create exact Y410 UINT view")
+    }
+    errdefer win.Com.release(move input_view)
+    let deferred = win.create_deferred_context(device, 0) catch { e => fail e.at("create Y410 deferred context") }
+    errdefer win.Com.release(move deferred)
+
+    let vertex_code = compile_shader(c"vertex_main", c"vs_5_0")?
+    defer win.Com.release(move vertex_code)
+    let vertex = win.create_vertex_shader(device, win.blob_pointer(vertex_code), win.blob_size(vertex_code), 0) catch {
+        e => fail e.at("create Y410 vertex shader")
+    }
+    errdefer win.Com.release(move vertex)
+    let pixel_code = compile_shader(c"pixel_main", c"ps_5_0")?
+    defer win.Com.release(move pixel_code)
+    let pixel = win.create_pixel_shader(device, win.blob_pointer(pixel_code), win.blob_size(pixel_code), 0) catch {
+        e => fail e.at("create Y410 pixel shader")
+    }
+    errdefer win.Com.release(move pixel)
+
+    let values: Vec<f32> = []
+    for value in constants.scale_bias { values.push(value) }
+    for value in constants.matrix { values.push(value) }
+    let bytes = values.len() * 4
+    let data = win.SubresourceData { memory: win.Memory.address_f32(mut values.view_of_mut(), 0, 0) }
+    let buffer_desc = win.BufferDesc {
+        bytes: bytes.to_u32(), usage: win.D3D11_USAGE_IMMUTABLE, bind_flags: win.D3D11_BIND_CONSTANT_BUFFER
+    }
+    let made = try win.create_buffer(device, buffer_desc, data)
+    win.keep_alive(values)
+    let quantization = match move made {
+        .Ok(buffer) => move buffer
+        .Err(e) => fail e.at("create Y410 quantization constants")
+    }
+    errdefer win.Com.release(move quantization)
+    let raster_desc = win.RasterizerDesc { fill: win.D3D11_FILL_SOLID, cull: win.D3D11_CULL_NONE, depth_clip: 1 }
+    let rasterizer = win.create_rasterizer_state(device, raster_desc) catch { e => fail e.at("create Y410 rasterizer") }
+    Y410Converter {
+        deferred, input, input_view, vertex, pixel, quantization, rasterizer
+        slots: Vec.new_linear<Y410Slot>(), format
+    }
+}
+
+fn Y410Converter.release(move c: Y410Converter) needs { Host } {
+    let Y410Converter { deferred, input, input_view, vertex, pixel, quantization, rasterizer, slots, .. } = move c
+    Vec.drain_with(move slots) { move slot =>
+        let Y410Slot { texture, view, .. } = move slot
+        win.Com.release(move view)
+        win.Com.release(move texture)
+    }
+    win.Com.release(move rasterizer)
+    win.Com.release(move quantization)
+    win.Com.release(move pixel)
+    win.Com.release(move vertex)
+    win.Com.release(move input_view)
+    win.Com.release(move input)
+    win.Com.release(move deferred)
+}
+
+/// Converts `frame` into the texture for `slot` and returns that texture's address. The converter owns
+/// the texture.
+fn Y410Converter.record(
+    mut c: Y410Converter, device: win.Com<win.ID3D11Device>, immediate: win.Com<win.ID3D11DeviceContext>,
+    slot: u32, frame: DecodedVideoFrame,
+) -> u64 needs { Host } fails { win.WinError } {
+    if slot >= MAX_FRAME_SLOTS || frame.format != c.format {
+        fail win.WinError { message: "Y410 converter frame or slot mismatch" }
+    }
+    let at = c.slot_position(device, slot)?
+    let output = c.slots.view_linear()[at]
+    let area = frame.aperture
+    let bounds = win.Box3 { left: area.x, top: area.y, right: area.x + area.width, bottom: area.y + area.height, back: 1 }
+    let viewport = win.Viewport { width: c.format.width.to_f32(), height: c.format.height.to_f32(), max_depth: 1.0 }
+    win.copy_subresource_region(c.deferred, c.input, 0, 0, 0, 0, frame.texture, frame.subresource, bounds)
+    win.ia_set_topology(c.deferred, win.D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+    win.vs_set_shader(c.deferred, c.vertex, 0, 0)
+    win.ps_set_shader(c.deferred, c.pixel, 0, 0)
+    win.ps_set_shader_resource(c.deferred, 0, 1, c.input_view)
+    win.ps_set_constant_buffer(c.deferred, 0, 1, c.quantization)
+    win.rs_set_state(c.deferred, c.rasterizer)
+    win.rs_set_viewport(c.deferred, 1, viewport)
+    win.om_set_render_target(c.deferred, 1, output.view, 0)
+    win.draw(c.deferred, 3, 0)
+    let commands = win.finish_command_list(c.deferred, false) catch { e => fail e.at("finish Y410 conversion commands") }
+    win.execute_command_list(immediate, commands, true)
+    win.Com.release(move commands)
+    win.device_removed_reason(device) catch { e => fail e.at("Y410 conversion device lost") }
+    output.texture.raw()
+}
+
+/// Where the output for `slot` is in `slots`, making it on first use.
+fn Y410Converter.slot_position(mut c: Y410Converter, device: win.Com<win.ID3D11Device>, slot: u32) -> u64
+    needs { Host } fails { win.WinError } {
+    for i in 0..c.slots.len() { if c.slots.view_linear()[i].index == slot { return i } }
+    let desc = frame_slot_description(c.format.width, c.format.height, win.DXGI_FORMAT_R10G10B10A2_UNORM)
+    let texture = win.create_texture_2d(device, desc, 0) catch { e => fail e.at("create Y410 RGB10A2 slot") }
+    errdefer win.Com.release(move texture)
+    let view = win.create_render_target_view(device, texture, 0) catch { e => fail e.at("create Y410 RGB10A2 view") }
+    c.slots.push(Y410Slot { index: slot, texture, view })
+    c.slots.len() - 1
+}
+
+fn compile_shader(entry: std.ffi.CStr, target: std.ffi.CStr) -> win.Com<win.ID3DBlob>
+    needs { Host } fails { win.WinError } {
+    let code: u64 = 0
+    let errors: u64 = 0
+    let result = win.Graphics.d3d_compile(
+        Y410_SHADER, Y410_SHADER.len(), 0, 0, 0, entry, target, 0, 0, mut code, mut errors,
+    )
+    let detail = blob_text(errors)
+    win.check(result) catch { e => fail win.WinError { message: "compile Y410 shader: ${e.text()}: $detail" } }
+    win.Com.adopt<win.ID3DBlob>(code) catch { _ => fail win.WinError { message: "no Y410 shader bytecode" } }
+}
+
+/// The text in the blob at `address`, which this releases. Empty for address 0.
+fn blob_text(address: u64) -> str needs { Host } {
+    match try win.Com.adopt<win.ID3DBlob>(address) {
+        .Ok(blob) => {
+            let size = win.blob_size(blob)
+            let bytes: Vec<u8> = Vec.filled(size, 0)
+            let _ = win.Memory.copy_out(mut bytes.view_of_mut(), win.blob_pointer(blob), size)
+            win.Com.release(move blob)
+            std.text.from_utf8_lossy(bytes.view_of())
+        }
+        .Err(_) => ""
+    }
+}

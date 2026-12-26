@@ -1,0 +1,66 @@
+/// Opus frames from the microphone, waiting for the bundle thread to send them.
+namespace transport
+
+pub const MICROPHONE_QUEUE_CAPACITY: u64 = 5
+const MAX_OPUS_BYTES: u64 = 1275
+const MAX_FRAME_AGE_NS: u64 = 100_000_000
+
+pub struct MicrophoneFrame {
+    pub payload: Vec<u8>
+    pub timestamp: u32
+    pub queued_at: u64
+}
+
+pub struct MicrophoneQueue {
+    available: bool
+    enabled: bool = false
+    closed: bool = false
+    /// Changes whenever frames sent before no longer belong with frames sent after.
+    pub generation: u64 = 0
+    frames: std.VecDeque<MicrophoneFrame> = std.VecDeque.new()
+    dropped: u64 = 0
+}
+
+pub fn MicrophoneQueue.new(available: bool) -> MicrophoneQueue { MicrophoneQueue { available } }
+
+pub fn MicrophoneQueue.dropped(q: MicrophoneQueue) -> u64 { q.dropped }
+
+priv fn MicrophoneQueue.clear(mut q: MicrophoneQueue) {
+    q.dropped += q.frames.len()
+    q.frames.clear()
+    q.generation = q.generation.wrapping_add(1)
+}
+
+pub fn MicrophoneQueue.set_enabled(mut q: MicrophoneQueue, enabled: bool) fails { NvstUdpReceiverError } {
+    q.clear()
+    if q.closed { fail .Closed }
+    if enabled && !q.available { fail .MicrophoneUnavailable }
+    q.enabled = enabled
+}
+
+pub fn MicrophoneQueue.push(mut q: MicrophoneQueue, move payload: Vec<u8>, timestamp: u32, now: u64) fails { NvstUdpReceiverError } {
+    if q.closed { fail .Closed }
+    if !q.available { fail .MicrophoneUnavailable }
+    if !q.enabled { fail .MicrophoneDisabled }
+    if payload.is_empty() || payload.len() > MAX_OPUS_BYTES { fail .InvalidMicrophoneFrame }
+    if q.frames.len() == MICROPHONE_QUEUE_CAPACITY {
+        let _ = q.frames.pop_front()
+        q.dropped += 1
+    }
+    q.frames.push_back(MicrophoneFrame { payload: move payload, timestamp, queued_at: now })
+}
+
+/// The oldest frame still worth sending.
+pub fn MicrophoneQueue.pop(mut q: MicrophoneQueue, now: u64) -> Option<MicrophoneFrame> {
+    loop {
+        let .Some(frame) = q.frames.pop_front() else { return .None }
+        if webrtc.since(now, frame.queued_at) < MAX_FRAME_AGE_NS { return .Some(move frame) }
+        q.dropped += 1
+    }
+}
+
+pub fn MicrophoneQueue.close(mut q: MicrophoneQueue) {
+    q.clear()
+    q.enabled = false
+    q.closed = true
+}

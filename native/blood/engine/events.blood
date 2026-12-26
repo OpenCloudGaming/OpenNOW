@@ -1,0 +1,44 @@
+/// The events the engine sends to the shell.
+namespace engine
+
+/// Where a session's events go. A handle is shared, not cloned, and each share is released once.
+pub linear struct EventSender {
+    priv sink: std.sync.Sink<std.json.Value>
+    priv start_id: Option<str>
+}
+
+pub fn EventSender.new(move sink: std.sync.Sink<std.json.Value>) -> EventSender {
+    EventSender { sink: move sink, start_id: .None }
+}
+
+pub fn EventSender.share(s: EventSender) -> EventSender {
+    EventSender { sink: s.sink.share(), start_id: s.start_id.clone() }
+}
+
+/// A sender that marks every status and error with `start_id`.
+pub fn EventSender.for_session(s: EventSender, start_id: str) -> EventSender {
+    EventSender { sink: s.sink.share(), start_id: .Some(start_id.clone()) }
+}
+
+pub fn EventSender.release(move s: EventSender) {
+    let EventSender { sink, .. } = move s
+    sink.release()
+}
+
+/// Whether the event was queued. It never waits: a full queue refuses the event.
+pub fn EventSender.send(s: EventSender, move value: std.json.Value) -> bool {
+    s.sink.try_send(scope_lifecycle(s.start_id, move value)).is_ok()
+}
+
+/// Waits for room, for the events the shell must not miss. `false` means nobody reads them.
+pub fn EventSender.send_terminal(s: EventSender, move value: std.json.Value) -> bool {
+    s.sink.send(scope_lifecycle(s.start_id, move value)).is_ok()
+}
+
+priv fn scope_lifecycle(start_id: Option<str>, move value: std.json.Value) -> std.json.Value {
+    let .Some(id) = start_id else { return value }
+    let kind = engine.json.str_at(value, "type") ?? ""
+    if kind != "status" && kind != "error" { return value }
+    if value.get_view("startId").is_some() { return value }
+    engine.json.with_member(move value, "startId", engine.json.text(id))
+}

@@ -1,0 +1,198 @@
+namespace core_gfn.gfn
+
+priv fn parent_app(status: str, selected: bool, favorite: bool) -> str {
+    "{\"id\":\"parent-app\",\"title\":\"Fixture game\",\"library\":{\"favorited\":$favorite},\"gfn\":{\"playabilityState\":\"PLAYABLE\"},\"variants\":[{\"id\":\"123\",\"appStore\":\"STEAM\",\"gfn\":{\"status\":\"AVAILABLE\",\"library\":{\"status\":\"$status\",\"selected\":$selected,\"playStatus\":\"PLAYABLE\"}}},{\"id\":\"456\",\"appStore\":\"EPIC\",\"gfn\":{\"status\":\"AVAILABLE\",\"library\":{\"status\":\"NOT_OWNED\",\"selected\":false,\"playStatus\":\"UNKNOWN\"}}}]}"
+}
+
+priv fn read(app: str) -> (u16, str) { (200, "{\"data\":{\"apps\":{\"items\":[$app]}}}") }
+
+priv fn accepted(root: str) -> (u16, str) { (200, "{\"data\":{\"$root\":{\"app\":{\"id\":\"parent-app\"}}}}") }
+
+/// `text` with the scope of the signed-in account.
+priv fn scoped(s: GfnService, text: str) -> core_app.json.Value {
+    let params = js(text)
+    params.set("scope", s.accounts.state.with { a => match a.session { .Some(session) => account_scope(session, a.generation), .None => core_app.json.null() } })
+    params
+}
+
+test "every mutation uses exact wire identity and fresh reconciliation" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for (method, root, desired) in [
+            ("catalog.favorites.add", "addFavoriteApp", parent_app("MANUAL", true, true)),
+            ("catalog.favorites.remove", "removeFavoriteApp", parent_app("MANUAL", true, false)),
+            ("catalog.ownership.add", "addOwnedVariant", parent_app("MANUAL", true, false)),
+            ("catalog.ownership.remove", "removeOwnedVariant", parent_app("NOT_OWNED", false, false)),
+            ("catalog.ownership.select", "selectOwnedVariant", parent_app("MANUAL", true, false)),
+        ] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let before = rig.s.catalog_revision.load(.Acquire)
+            let params = scoped(rig.s, r#"{"appId":"parent-app","variantId":"123","confirmedExistingLicense":true}"#)
+            let (requests, results) = serve(rig.server, [(200, VPC), read(parent_app("MANUAL", false, false)), accepted(root), read(desired)]) { => [settled(try rig.s.catalog_mutate(method, params, js("{}")))] }
+            assert requests.len() == 4
+            let sent = sent_json(requests[2])
+            let favorite = method.starts_with("catalog.favorites.")
+            assert sent.index("variables").to_value() == js(if favorite { r#"{"appId":"parent-app","locale":"en_US"}"# } else { r#"{"cmsId":"123","locale":"en_US"}"# })
+            assert query_of(requests[2]).contains("$root(language: $$locale,") && query_of(requests[2]).starts_with("mutation ")
+            assert results[0].index("outcome").is_str("acknowledged")
+            assert results[0].index("reconciliation").is_str("confirmed")
+            assert results[0].index("operation").is_str(method)
+            assert results[0].index("error").index("code").is_null()
+            assert results[0].index("catalogRevision").as_u64() == .Some(before + 2)
+        }
+    }
+}
+
+test "ambiguous or invalid acknowledgements are never replayed or mislabeled" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for (status, payload, code) in [
+            (401u16, "{}", "http_unauthorized"),
+            (404u16, "{}", "upstream_error"),
+            (503u16, "{}", "upstream_error"),
+            (200u16, r#"{"data":{"addFavoriteApp":{"app":{"id":"other-app"}}}}"#, "mutation_identity_mismatch"),
+            (200u16, r#"{"data":{"addFavoriteApp":null}}"#, "mutation_identity_mismatch"),
+            (200u16, r#"{"data":{"addFavoriteApp":{"app":{"id":"parent-app"}}},"errors":{}}"#, "graphql_error"),
+            (200u16, r#"{"errors":[{"message":"not public","extensions":{"code":"DENIED"},"path":["addFavoriteApp"]}]}"#, "graphql_error"),
+        ] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let params = scoped(rig.s, r#"{"appId":"parent-app"}"#)
+            let (requests, results) = serve(rig.server, [(200, VPC), read(parent_app("MANUAL", true, false)), (status, payload.clone()), read(parent_app("MANUAL", true, true))]) { => [settled(try rig.s.catalog_mutate("catalog.favorites.add", params, js("{}")))] }
+            assert requests.len() == 4
+            assert results[0].index("outcome").is_str("unconfirmed")
+            assert results[0].index("reconciliation").is_str("confirmed")
+            assert results[0].index("error").index("httpStatus").as_u64() == .Some(status.to_u64())
+            assert results[0].index("error").index("code").is_str(code)
+            assert !results[0].to_text().contains("not public")
+        }
+    }
+}
+
+test "acknowledgement without convergence or failed read remains unconfirmed" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for failed in [false, true] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let last: (u16, str) = if failed { (503, "{}") } else { read(parent_app("MANUAL", true, false)) }
+            let params = scoped(rig.s, r#"{"appId":"parent-app"}"#)
+            let (requests, results) = serve(rig.server, [(200, VPC), read(parent_app("MANUAL", true, false)), accepted("addFavoriteApp"), last]) { => [settled(try rig.s.catalog_mutate("catalog.favorites.add", params, js("{}")))] }
+            assert requests.len() == 4
+            assert results[0].index("outcome").is_str("acknowledged")
+            assert results[0].index("reconciliation").is_str("unconfirmed")
+            assert results[0].index("game").is_null() == failed
+            assert results[0].index("error").index("reconciliationCode").is_str("upstream_error") == failed
+        }
+    }
+}
+
+test "ownership requires explicit confirmation and parent variant match" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let before = rig.s.catalog_revision.load(.Acquire)
+        let unconfirmed = scoped(rig.s, r#"{"appId":"parent-app","variantId":"123"}"#)
+        let foreign = scoped(rig.s, r#"{"appId":"parent-app","variantId":"999","confirmedExistingLicense":true}"#)
+        let (requests, results) = serve(rig.server, [(200, VPC), read(parent_app("MANUAL", true, false))]) { =>
+            [settled(try rig.s.catalog_mutate("catalog.ownership.add", unconfirmed, js("{}"))), settled(try rig.s.catalog_mutate("catalog.ownership.add", foreign, js("{}")))]
+        }
+        assert requests.len() == 2
+        assert results[0].index("message").is_str("Confirm existing ownership of the selected store license first")
+        assert results[1].index("message").is_str("The selected variant does not belong to this game")
+        assert rig.s.catalog_revision.load(.Acquire) == before
+    }
+}
+
+test "favorites preserve more than twenty four and unknown coverage" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let items: Vec<str> = []
+        for i in 0..75u64 { items.push("{\"__typename\":\"GameItem\",\"app\":${parent_app("MANUAL", true, true).replace("parent-app", "parent-$i")}}") }
+        let panel = "{\"data\":{\"panels\":[{\"id\":\"favorites\",\"name\":\"FAVORITES\",\"sections\":[{\"id\":\"section\",\"seeMoreInfo\":{\"filterIds\":[\"favorites\"]},\"items\":[${std.text.join(items, ",")}]}]}]}}"
+        let (requests, results) = serve(rig.server, [(200, VPC), (200, panel)]) { => [settled(try rig.s.catalog_favorites(js("{}")))] }
+        let variables = sent_json(requests[1]).index("variables").to_value()
+        assert variables.index("panelNames").to_value().to_text() == r#"["FAVORITES"]"#
+        assert variables.get("cursor").is_none()
+        assert query_of(requests[1]).contains("seeMoreInfo")
+        assert results[0].index("games").len() == 75
+        assert results[0].index("coverage").is_str("unknown")
+        assert results[0].index("complete").as_bool() == .Some(false)
+        assert results[0].index("sections").index_at(0).index("seeMoreInfo").index("filterIds").to_value().to_text() == r#"["favorites"]"#
+    }
+}
+
+test "old account mutations are rejected before network" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let before = rig.s.catalog_revision.load(.Acquire)
+        let params = scoped(rig.s, r#"{"appId":"parent-app"}"#)
+        let _ = params.update("scope", { old => old.set("generation", core_app.json.u64(99)) })
+        let (requests, results) = serve(rig.server, []) { => [settled(try rig.s.catalog_mutate("catalog.favorites.add", params, js("{}")))] }
+        assert requests.is_empty()
+        assert failed_with(results[0], "stale_account")
+        assert rig.s.catalog_revision.load(.Acquire) == before
+    }
+}
+
+/// The code of a refused claim, or `ok` for one that is given back at once.
+priv fn admission(s: GfnService, session: AuthSession, app_id: str) -> str needs { core_app.requests.Current } {
+    match move (try s.admit_catalog_action(session, app_id)) {
+        .Ok(permit) => {
+            s.finish_catalog_action(move permit)
+            "ok"
+        }
+        .Err(e) => e.code.clone()
+    }
+}
+
+test "mutation and create admission serialize only the same account app" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let auth = auth_fixture("fixture-account")
+        let permit = rig.s.admit_catalog_action(auth, "parent-app")?
+        assert admission(rig.s, auth, "parent-app") == "catalog_mutation_busy"
+        assert admission(rig.s, auth, "different-app") == "ok"
+        rig.s.finish_catalog_action(move permit)
+        assert admission(rig.s, auth, "parent-app") == "ok"
+    }
+}
+
+/// An update of "parent-app" during which `before` runs as the service gets the update itself.
+@inline
+priv fn update_during(server: base.fixture.Server, s: GfnService, before: () -> ()) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
+    let params = scoped(s, r#"{"appId":"parent-app"}"#)
+    let (_, results) = serve_during(server, [(200, VPC), read(parent_app("MANUAL", true, false)), accepted("addFavoriteApp")], { i => if i == 2 { before() } }) { =>
+        [settled(try s.catalog_mutate("catalog.favorites.add", params, js("{}")))]
+    }
+    results[0].clone()
+}
+
+priv fn update_then_change(server: base.fixture.Server, s: GfnService) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
+    update_during(server, s, { => s.accounts.state.with { a => a.generation += 1 } })
+}
+
+test "account change during mutation cannot reconcile under the new account" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        assert failed_with(update_then_change(rig.server, rig.s), "stale_account")
+    }
+}

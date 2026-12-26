@@ -1,0 +1,31 @@
+/// Widening of the short counters on the wire, from the last full value (RFC 3711, appendix A).
+namespace webrtc.rtp
+
+@overflow(wrap)
+priv fn extend(prev: Option<u64>, value: u64, bits: u64) -> u64 {
+    let span: u64 = 1 << bits
+    let half = span / 2
+    let seq = value & (span - 1)
+    let .Some(last) = prev else { return seq }
+    let roc = last >> bits
+    let last_seq = last & (span - 1)
+    let turns = if last_seq < half {
+        if seq > half + last_seq { roc - 1 } else { roc }
+    } else if last_seq > seq + half {
+        roc + 1
+    } else {
+        roc
+    }
+    (turns << bits) + seq
+}
+
+/// The 64-bit counter nearest to `prev` whose low 7 bits are those of `seq`.
+pub fn extend_u7(prev: Option<u64>, seq: u8) -> u64 { extend(prev, seq.to_u64(), 7) }
+/// The 64-bit counter nearest to `prev` whose low 8 bits are `seq`.
+pub fn extend_u8(prev: Option<u64>, seq: u8) -> u64 { extend(prev, seq.to_u64(), 8) }
+/// The 64-bit counter nearest to `prev` whose low 15 bits are those of `seq`.
+pub fn extend_u15(prev: Option<u64>, seq: u16) -> u64 { extend(prev, seq.to_u64(), 15) }
+/// The 64-bit counter nearest to `prev` whose low 16 bits are `seq`.
+pub fn extend_u16(prev: Option<u64>, seq: u16) -> u64 { extend(prev, seq.to_u64(), 16) }
+/// The 64-bit counter nearest to `prev` whose low 32 bits are `seq`.
+pub fn extend_u32(prev: Option<u64>, seq: u32) -> u64 { extend(prev, seq.to_u64(), 32) }

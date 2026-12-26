@@ -1,0 +1,166 @@
+/// The stream's configurable shortcuts, matched against Windows virtual-key codes.
+namespace platform
+
+priv const SHIFT: u16 = 0x01
+priv const CTRL: u16 = 0x02
+priv const ALT: u16 = 0x04
+priv const META: u16 = 0x08
+
+@derive(Copy, Eq, Show)
+pub struct ShortcutChord {
+    pub virtual_key: u16
+    pub modifiers: u16
+}
+
+/// Reads a chord such as `Ctrl+Shift+Q`. It needs exactly one key, and no modifier twice.
+pub fn ShortcutChord.parse(value: str) -> Option<ShortcutChord> {
+    let modifiers: u16 = 0
+    let virtual_key: Option<u16> = .None
+    for part in value.split("+") {
+        let name = std.text.ascii_lower_str(trimmed(part).to_owned())
+        if name.is_empty() { return .None }
+        let modifier: u16 = match name {
+            "shift" => SHIFT
+            "ctrl" | "control" => CTRL
+            "alt" | "option" => ALT
+            "meta" | "command" | "cmd" | "super" | "win" => META
+            _ => 0
+        }
+        if modifier == 0 {
+            if virtual_key.is_some() { return .None }
+            virtual_key = shortcut_virtual_key(name)
+        } else {
+            if modifiers & modifier != 0 { return .None }
+            modifiers |= modifier
+        }
+    }
+    let key = virtual_key?
+    .Some(ShortcutChord { virtual_key: key, modifiers })
+}
+
+/// Rust's `str::trim`, which also strips Unicode's spaces.
+priv fn trimmed(s: view str) -> view str {
+    let from: u64 = 0
+    let to: u64 = 0
+    let seen = false
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        let c = decoded.c
+        let space = c == ' ' || (c >= '\t' && c <= '\r') || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+            || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+        if !space {
+            if !seen { from = at }
+            seen = true
+            to = at + decoded.len
+        }
+        at += decoded.len
+    }
+    s[from..to]
+}
+
+priv fn shortcut_virtual_key(name: str) -> Option<u16> {
+    if name.len() == 1 {
+        let byte = name.byte(0)
+        if byte >= 'a' && byte <= 'z' { return .Some((byte - 32).to_u16()) }
+        if byte >= '0' && byte <= '9' { return .Some(byte.to_u16()) }
+    }
+    if name.starts_with("f") && name.len() > 1 {
+        let number: u64 = 0
+        let bytes: [u8] = name
+        for byte in bytes[1..] {
+            if byte < '0' || byte > '9' || number > 24 {
+                number = 0
+                break
+            }
+            number = number * 10 + (byte - '0').to_u64()
+        }
+        if number >= 1 && number <= 24 { return .Some(0x6f + number.to_u16()) }
+    }
+    match name {
+        "enter" | "return" => .Some(0x0d)
+        "escape" | "esc" => .Some(0x1b)
+        "backspace" => .Some(0x08)
+        "tab" => .Some(0x09)
+        "space" => .Some(0x20)
+        "left" => .Some(0x25)
+        "up" => .Some(0x26)
+        "right" => .Some(0x27)
+        "down" => .Some(0x28)
+        "insert" => .Some(0x2d)
+        "delete" | "del" => .Some(0x2e)
+        "home" => .Some(0x24)
+        "end" => .Some(0x23)
+        "pageup" | "pgup" => .Some(0x21)
+        "pagedown" | "pgdown" => .Some(0x22)
+        "printscreen" | "print" => .Some(0x2a)
+        "pause" => .Some(0x13)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamShortcutAction {
+    ToggleStats
+    TogglePointerLock
+    ToggleFullscreen
+    StopStream
+    ToggleAntiAfk
+    Screenshot
+    ToggleRecording
+    SaveClip
+}
+
+pub fn StreamShortcutAction.protocol_name(a: StreamShortcutAction) -> str {
+    match a {
+        .ToggleStats => "toggle-stats"
+        .TogglePointerLock => "toggle-pointer-lock"
+        .ToggleFullscreen => "toggle-fullscreen"
+        .StopStream => "stop-stream"
+        .ToggleAntiAfk => "toggle-anti-afk"
+        .Screenshot => "screenshot"
+        .ToggleRecording => "toggle-recording"
+        .SaveClip => "save-clip"
+    }
+}
+
+/// In order: the first action whose chord matches wins.
+priv const SHORTCUTS: [(StreamShortcutAction, str, str); 8] = [
+    (.ToggleStats, "toggleStats", "Ctrl+N")
+    (.TogglePointerLock, "togglePointerLock", "F8")
+    (.ToggleFullscreen, "toggleFullscreen", "F11")
+    (.StopStream, "stopStream", "Ctrl+Shift+Q")
+    (.ToggleAntiAfk, "toggleAntiAfk", "Ctrl+Shift+K")
+    (.Screenshot, "screenshot", "Ctrl+F11")
+    (.ToggleRecording, "toggleRecording", "F12")
+    (.SaveClip, "saveClip", "Ctrl+F12")
+]
+
+@derive(Copy, Eq)
+pub struct StreamShortcutBindings { priv chords: [Option<ShortcutChord>; 8] }
+
+/// The defaults.
+pub fn StreamShortcutBindings.new() -> StreamShortcutBindings { StreamShortcutBindings.from_json(std.json.Value.Null) }
+
+/// An empty chord turns its action off. A missing or unreadable one falls back to the default.
+pub fn StreamShortcutBindings.from_json(value: std.json.Value) -> StreamShortcutBindings {
+    let chords: [Option<ShortcutChord>; 8] = [.None; 8]
+    for at in 0..SHORTCUTS.len() {
+        let written: Option<str> = .None
+        if value.get_view(SHORTCUTS[at].1) is .Some(entry) && entry is .Str(text) { written = .Some(text.clone()) }
+        let chord: Option<ShortcutChord> = .None
+        if written is .Some(text) {
+            if text.is_empty() { continue }
+            chord = ShortcutChord.parse(text)
+        }
+        chords[at] = if chord.is_some() { chord } else { ShortcutChord.parse(SHORTCUTS[at].2) }
+    }
+    StreamShortcutBindings { chords }
+}
+
+pub fn StreamShortcutBindings.action(b: StreamShortcutBindings, virtual_key: u16, modifiers: u16) -> Option<StreamShortcutAction> {
+    for at in 0..SHORTCUTS.len() {
+        if b.chords[at] is .Some(chord) && chord.virtual_key == virtual_key && chord.modifiers == modifiers { return .Some(SHORTCUTS[at].0) }
+    }
+    .None
+}

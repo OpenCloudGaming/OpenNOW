@@ -1,0 +1,78 @@
+namespace hid
+
+priv fn t_ds4(slot: u8, incarnation: u64) -> Option<SdlDeviceClaim> { SdlDeviceClaim.new(slot, incarnation, SONY_VENDOR, 0x05c4) }
+priv fn t_ds5(slot: u8, incarnation: u64) -> Option<SdlDeviceClaim> { SdlDeviceClaim.new(slot, incarnation, SONY_VENDOR, 0x0ce6) }
+priv fn t_xbox(slot: u8, incarnation: u64) -> Option<SdlDeviceClaim> { SdlDeviceClaim.new(slot, incarnation, 0x045e, 0x02ea) }
+
+test "claim rejects out of range slot and missing incarnation" {
+    assert SdlDeviceClaim.new(4, 1, SONY_VENDOR, 0x05c4).is_none()
+    assert SdlDeviceClaim.new(0, 0, SONY_VENDOR, 0x05c4).is_none()
+    assert SdlDeviceClaim.new(3, 7, SONY_VENDOR, 0x05c4).is_some()
+    assert SdlDeviceClaim.new(3, MAX_EXACT_INCARNATION, SONY_VENDOR, 0x05c4).is_some()
+    assert SdlDeviceClaim.new(3, MAX_EXACT_INCARNATION + 1, SONY_VENDOR, 0x05c4).is_none()
+    assert SdlDeviceClaim.new(3, std.u64.MAX, SONY_VENDOR, 0x05c4).is_none()
+}
+
+test "sony product classifies ds4 and ds5 only for the sony vendor" {
+    let product = fn_product(SONY_VENDOR, 0x09cc)
+    assert product == .Some((.Ds4, false))
+    assert fn_product(SONY_VENDOR, 0x0ce6) == .Some((.Ds4, true))
+    assert fn_product(SONY_VENDOR, 0x0df2) == .Some((.Ds4, true))
+    assert fn_product(SONY_VENDOR, 0x0eee) == .None
+    assert fn_product(0x045e, 0x0ce6) == .None
+}
+
+priv fn fn_product(vendor: u16, product: u16) -> Option<(SonyTarget, bool)> {
+    let .Some(claim) = SdlDeviceClaim.new(0, 1, vendor, product) else { return .None }
+    claim.sony_product()
+}
+
+test "inventory replacement is atomic and rejects malformed entries" {
+    let inventory = InventoryView.new()
+    assert inventory.replace([t_ds4(0, 11), t_xbox(1, 12), .None, t_ds4(3, 14)]) == .Replaced
+    assert inventory.incarnation(0) == .Some(11)
+    assert inventory.rich_slot_mask() == 0b1001
+
+    let raw = SdlDeviceClaim { slot: 255, incarnation: 21, vendor: SONY_VENDOR, product: 0x05c4 }
+    assert inventory.replace([.Some(raw), .None, .None, .None]) == .MalformedEntry
+    assert inventory.incarnation(0) == .Some(11)
+
+    let duplicate = SdlDeviceClaim { slot: 0, incarnation: 32, ..raw }
+    assert inventory.replace([t_ds4(0, 31), .Some(duplicate), .None, .None]) == .DuplicateSlot
+    assert inventory.incarnation(0) == .Some(11)
+    assert inventory.replace([t_ds4(0, 41), t_xbox(1, 41), .None, .None]) == .DuplicateIncarnation
+    assert inventory.incarnation(0) == .Some(11)
+
+    let zero = SdlDeviceClaim { slot: 0, incarnation: 0, ..raw }
+    assert inventory.replace([.Some(zero), .None, .None, .None]) == .MalformedEntry
+    assert inventory.replace([.None, .None, .None, .None, .None]) == .MalformedEntry
+    assert inventory.incarnation(0) == .Some(11)
+    assert inventory.incarnation(3) == .Some(14)
+}
+
+test "inventory entries may arrive in any order" {
+    let inventory = InventoryView.new()
+    assert inventory.replace([.None, t_ds4(1, 5), .None, .None]) == .Replaced
+    assert inventory.incarnation(1) == .Some(5)
+    assert inventory.replace([t_ds4(3, 6), .None, .None, .None]) == .Replaced
+    assert inventory.incarnation(3) == .Some(6)
+    assert inventory.incarnation(1) == .None
+}
+
+test "snapshot validation rejects bad slot and missing incarnation" {
+    assert (try SonySnapshot.neutral(4, 1, 0).validate()) is .Err(SonySnapshotError.SlotOutOfRange(4))
+    assert (try SonySnapshot.neutral(2, 0, 0).validate()) is .Err(SonySnapshotError.MissingIncarnation)
+    assert (try SonySnapshot.neutral(2, 9, 10).validate()).is_ok()
+    assert (try SonySnapshot.neutral(2, MAX_EXACT_INCARNATION, 10).validate()).is_ok()
+    assert (try SonySnapshot.neutral(2, MAX_EXACT_INCARNATION + 1, 10).validate()) is .Err(SonySnapshotError.IncarnationOutOfRange(9_007_199_254_740_992))
+    assert (try SonySnapshot.neutral(2, std.u64.MAX, 10).validate()) is .Err(SonySnapshotError.IncarnationOutOfRange(std.u64.MAX))
+}
+
+test "neutral snapshot centers axes and releases contacts" {
+    let snapshot = SonySnapshot.neutral(1, 3, 42)
+    assert snapshot.buttons == 0
+    assert snapshot.left_stick_x == 0
+    assert snapshot.observed_at_us == 42
+    assert !snapshot.contacts[0].active && !snapshot.contacts[1].active
+    assert snapshot.is_neutral()
+}

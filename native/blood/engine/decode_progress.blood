@@ -1,0 +1,141 @@
+/// Port of `decode_progress.rs`: notices a decoder that takes video in and gives none back.
+namespace engine
+
+@derive(Copy, Eq)
+pub struct DecodeProgressPolicy {
+    pub stall: std.time.Duration
+    pub keyframe_grace: std.time.Duration
+    pub recovery_grace: std.time.Duration
+}
+
+@derive(Copy, Eq, Show)
+pub enum DecodeProgressStage { Tracking, KeyframePending, RecoveryRequired }
+
+@derive(Copy, Eq, Show)
+pub enum DecodeProgressEvent {
+    KeyframeRequested { idle_for: std.time.Duration, in_flight: u64 }
+    RecoveryNeeded { idle_for: std.time.Duration, in_flight: u64 }
+}
+
+/// The part of the platform's `DecodeTimingsReport` that shows progress.
+@derive(Copy, Eq)
+pub struct DecodeProgressSample {
+    pub epoch: u64
+    pub epoch_started_at: Option<std.time.Instant>
+    pub in_flight: u64
+    pub oldest_in_flight_at: Option<std.time.Instant>
+    pub last_output_at: Option<std.time.Instant>
+}
+
+pub struct DecodeProgressWatchdog {
+    priv stage: DecodeProgressStage
+    priv stage_started_at: Option<std.time.Instant>
+    priv decoder_epoch: Option<u64>
+    priv unsubmitted_since: Option<std.time.Instant>
+}
+
+pub fn DecodeProgressWatchdog.new() -> DecodeProgressWatchdog {
+    DecodeProgressWatchdog { stage: .Tracking, stage_started_at: .None, decoder_epoch: .None, unsubmitted_since: .None }
+}
+
+pub fn DecodeProgressWatchdog.stage(w: DecodeProgressWatchdog) -> DecodeProgressStage { w.stage }
+
+pub fn DecodeProgressWatchdog.poll(
+    mut w: DecodeProgressWatchdog,
+    timings: DecodeProgressSample,
+    upstream_stalled: bool,
+    last_assembled_at: Option<std.time.Instant>,
+    now: std.time.Instant,
+    policy: DecodeProgressPolicy,
+) -> Option<DecodeProgressEvent> {
+    if w.decoder_epoch != .Some(timings.epoch) {
+        w.decoder_epoch = .Some(timings.epoch)
+        w.reset()
+    }
+    if w.stage == .RecoveryRequired {
+        if !is_after(timings.last_output_at, w.stage_started_at) { return .None }
+        w.reset()
+    }
+    if upstream_stalled {
+        w.reset()
+        return .None
+    }
+    let reference = now
+    if timings.in_flight == 0 {
+        if !awaits_submission(timings, last_assembled_at, now, policy) {
+            w.reset()
+            return .None
+        }
+        let first = w.unsubmitted_since ?? now
+        w.unsubmitted_since = .Some(first)
+        if timings.last_output_at is .Some(output) && output >= first {
+            w.reset()
+            return .None
+        }
+        reference = first
+    } else {
+        w.unsubmitted_since = .None
+        let .Some(at) = progress_reference(timings) else { return .None }
+        reference = at
+    }
+    let idle_for = engine.time.since(reference, now)
+    if idle_for < policy.stall {
+        w.clear_episode()
+        return .None
+    }
+    match w.stage {
+        .Tracking => {
+            w.stage = .KeyframePending
+            w.stage_started_at = .Some(now)
+            .Some(.KeyframeRequested { idle_for, in_flight: timings.in_flight })
+        }
+        .KeyframePending => {
+            if engine.time.since(w.stage_started_at ?? now, now) < policy.keyframe_grace { return .None }
+            w.stage = .RecoveryRequired
+            w.stage_started_at = .Some(now)
+            .Some(.RecoveryNeeded { idle_for, in_flight: timings.in_flight })
+        }
+        .RecoveryRequired => .None
+    }
+}
+
+priv fn DecodeProgressWatchdog.clear_episode(mut w: DecodeProgressWatchdog) {
+    w.stage = .Tracking
+    w.stage_started_at = .None
+}
+
+priv fn DecodeProgressWatchdog.reset(mut w: DecodeProgressWatchdog) {
+    w.clear_episode()
+    w.unsubmitted_since = .None
+}
+
+priv fn is_after(at: Option<std.time.Instant>, floor: Option<std.time.Instant>) -> bool {
+    let .Some(a) = at else { return false }
+    let .Some(b) = floor else { return false }
+    a > b
+}
+
+/// Whether video arrived recently that the decoder has neither been given nor shown.
+priv fn awaits_submission(
+    timings: DecodeProgressSample, last_assembled_at: Option<std.time.Instant>, now: std.time.Instant,
+    policy: DecodeProgressPolicy,
+) -> bool {
+    let .Some(assembled) = last_assembled_at else { return false }
+    if engine.time.since(assembled, now) >= policy.stall { return false }
+    let .Some(output) = timings.last_output_at else { return true }
+    assembled > output
+}
+
+/// When the decoder last showed progress: its last output in this epoch or the oldest frame it holds,
+/// whichever is later.
+pub fn progress_reference(timings: DecodeProgressSample) -> Option<std.time.Instant> {
+    let floor = timings.epoch_started_at ?? std.time.Instant { ns: 0 }
+    let output = timings.last_output_at ?? std.time.Instant { ns: 0 }
+    let has_output = timings.last_output_at.is_some() && output >= floor
+    let .Some(oldest) = timings.oldest_in_flight_at else {
+        return if has_output { .Some(output) } else { .None }
+    }
+    .Some(later(oldest, if has_output { output } else { floor }))
+}
+
+priv fn later(a: std.time.Instant, b: std.time.Instant) -> std.time.Instant { if a > b { a } else { b } }

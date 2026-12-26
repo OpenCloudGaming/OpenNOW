@@ -1,0 +1,209 @@
+/// The Windows video session inside Qt's process: one thread feeds the decoder, one publishes its pictures.
+namespace platform
+
+priv struct D3d11Label { mid: str = "", presentation_time_ns: u64 = 0, sequence: u64 = 0 }
+
+/// The session's hold on its decoder.
+linear struct WindowsMedia {
+    core: D3d11Core
+    /// Wakes the publishing thread.
+    wake: std.sync.Sink<()>
+}
+
+fn WindowsMedia.share(m: WindowsMedia) -> WindowsMedia { WindowsMedia { core: m.core.share(), wake: m.wake.share() } }
+
+fn WindowsMedia.release(move m: WindowsMedia) needs { GraphicsHost } {
+    let WindowsMedia { core, wake } = move m
+    core.release()
+    std.sync.Sink.release(move wake)
+}
+
+/// Each thread's way to tell Qt about pictures.
+linear struct D3d11Notifier {
+    pipeline: MediaPipeline
+    core: D3d11Core
+    frames: GraphicsFramePublisher
+    label: Shared<std.sync.Mutex<D3d11Label>>
+}
+
+fn D3d11Notifier.share(n: D3d11Notifier) -> D3d11Notifier { D3d11Notifier { pipeline: n.pipeline.share(), core: n.core.share(), frames: n.frames.share(), label: n.label.share() } }
+
+fn D3d11Notifier.release(move n: D3d11Notifier) needs { MediaHost } {
+    let D3d11Notifier { pipeline, core, frames, label } = move n
+    pipeline.release()
+    core.release()
+    frames.release()
+    Shared.release_mutex(move label)
+}
+
+/// Asks Qt to draw. Before there is a decoder nothing is `decoded`, and the draw is what starts one.
+fn D3d11Notifier.publish(n: D3d11Notifier, decoded: bool) needs { MediaHost } {
+    let .Some(lease) = n.frames.context() else {
+        protocol.log.log_throttled("d3d11-publish-no-context", "WARN", "d3d11-publish", "frame ready but Qt graphics context is absent")
+        return
+    }
+    let p = n.pipeline
+    let (mid, presentation_time_ns, sequence) = n.label.with_mutex { mut label =>
+        label.sequence += 1
+        (label.mid.clone(), label.presentation_time_ns, label.sequence)
+    }
+    let frame = WindowsFrame {
+        core: n.core.share(), video: p.video.share(), feedback: p.feedback.share(), mid, selected: .None
+        info: GraphicsFrameInfo { width: p.stream.width, height: p.stream.height, sequence, presentation_time_ns }
+    }
+    let published = if decoded { try n.frames.publish(lease, .Windows(move frame)) } else { try n.frames.publish_pending(lease, .Windows(move frame)) }
+    if sequence == 1 || published.is_err() {
+        let outcome = match published { .Ok(done) => "$done", .Err(e) => e.message() }
+        protocol.log.log_throttled("d3d11-publish-result", "INFO", "d3d11-publish", "sequence=$sequence result=$outcome")
+    }
+}
+
+priv fn D3d11Notifier.publish_initial(n: D3d11Notifier, mid: str, timestamp_100ns: i64) needs { MediaHost } {
+    n.label.with_mutex { mut label =>
+        label.mid = mid.clone()
+        label.presentation_time_ns = std.num.max(timestamp_100ns, 0).to_u64().saturating_mul(100)
+    }
+    n.publish(false)
+}
+
+fn D3d11Notifier.run_video(n: D3d11Notifier) needs { MediaHost } {
+    let p = n.pipeline
+    protocol.log.log_line("INFO", "d3d11-submit", "worker started width=${p.stream.width} height=${p.stream.height} fps=${p.stream.fps}; awaiting compressed video")
+    let clock = AdaptiveSampleClock.new(p.stream.fps)
+    let deferred = false
+    while p.video.pop_packet() is .Some(packet) {
+        if p.is_paused() { continue }
+        n.submit(move packet, mut clock, mut deferred)
+    }
+}
+
+fn MediaCodec.windows_codec(c: MediaCodec) -> Option<(platform_windows.VideoCodec, str)> {
+    match c { .H264 => .Some((.H264, "h264")), .H265 => .Some((.H265, "h265")), .Av1 => .Some((.Av1, "av1")), _ => .None }
+}
+
+/// Hands one access unit over. `deferred` says that a keyframe request waits until the decoder has taken the
+/// keyframe its queue still holds.
+fn D3d11Notifier.submit(n: D3d11Notifier, move packet: VideoPacket, mut clock: AdaptiveSampleClock, mut deferred: bool) needs { MediaHost } {
+    let p = n.pipeline
+    let VideoPacket { frame, generation, reset_decoder } = move packet
+    let accepted = frame.accepted()
+    let EncodedFrame { mid, codec, data, timestamp, clock_rate_hz, keyframe, .. } = move frame
+    let timestamp_100ns = media_timestamp_100ns(timestamp, clock_rate_hz)
+    let duration_100ns = clock.observe(timestamp_100ns)
+    let .Some((kind, name)) = codec.windows_codec() else { return }
+    let encoded = platform_windows.EncodedVideoFrame { codec: kind, data: move data, timestamp_100ns, duration_100ns, key_frame: keyframe, reset_decoder }
+    // Checked under the lock that publishes a loss, so no frame from before one slips through.
+    let .Some(result) = p.video.submit_if_current(generation, move encoded, { move unit => try n.core.push(move unit) }) else { return }
+    let admitted = match result {
+        .Ok(admitted) => admitted,
+        .Err(e) => {
+            p.report(.DecoderError { codec: name, message: e.message() })
+            invalidate_windows_video(p.video, p.feedback, mid, "embedded D3D11 submission failed")
+            return
+        }
+    }
+    if admitted.dropped != 0 { p.report(.QueueDropped { media: "d3d11-video", count: admitted.dropped }) }
+    if !admitted.queued {
+        if admitted.preserved_keyframe {
+            if !deferred { protocol.log.log_async("WARN", "video-reference", "embedded D3D11 compressed queue retained its keyframe under backpressure; keyframe request deferred until the decoder dequeues it") }
+            deferred = true
+            return
+        }
+        let reason = if std.mem.replace(mut deferred, false) { "embedded D3D11 decoder dequeued its retained keyframe after a dropped delta" } else { "embedded D3D11 compressed-video queue overflow" }
+        // One request per gap: more would bring keyframes faster than the decoder takes them.
+        if p.claim_keyframe_request() { invalidate_windows_video(p.video, p.feedback, mid, reason) }
+        return
+    }
+    if keyframe {
+        deferred = false
+        p.allow_keyframe_request()
+    }
+    p.report(accepted)
+    if admitted.needs_graphics { n.publish_initial(mid, timestamp_100ns) }
+}
+
+/// The thread that turns the decoder's signals into frames for Qt.
+linear struct D3d11Publisher {
+    notifier: D3d11Notifier
+    ready: std.sync.Channel<()>
+}
+
+fn D3d11Publisher.release(move m: D3d11Publisher) needs { MediaHost } {
+    let D3d11Publisher { notifier, ready } = move m
+    notifier.release()
+    ready.release()
+}
+
+/// The channel may never close: a decoder stuck in its driver keeps its end.
+fn D3d11Publisher.run(m: D3d11Publisher) needs { MediaHost } {
+    while (try m.ready.recv()) is .Ok(_) {
+        if m.notifier.pipeline.is_stopped() { return }
+        m.notifier.publish(true)
+    }
+}
+
+/// Starts the session's threads. The decoder itself starts when Qt first draws.
+fn MediaSession.start_embedded_windows(
+    output: OutputBuffers, feedback: std.sync.Sink<MediaFeedback>, commands: std.sync.Sink<HostCommand>, replay_bytes: Shared<std.sync.Atomic<u64>>
+    stream: MediaStreamConfig, frames: GraphicsFramePublisher,
+) -> MediaSession needs { MediaHost } fails { MediaError } {
+    let opus = OpusLibrary.open()?
+    let decoder = OpusDecoder.open(opus, 2)?
+    let ready = std.sync.Channel.new<()>(1)
+    let core = D3d11Core.new(stream, ready.sink())
+    let media = WindowsMedia { core: core.share(), wake: ready.sink() }
+    let pipeline = MediaPipeline.new(output.share(), feedback.share(), commands.share(), replay_bytes.share(), stream.clone(), .Windows(move media))
+    let notifier = D3d11Notifier { pipeline: pipeline.share(), core: move core, frames: frames.share(), label: Shared.new_mutex(D3d11Label {}) }
+    let session = MediaSession { pipeline: move pipeline, frames: frames.share(), workers: Vec.new_linear<std.sys.Thread<()>>() }
+    let failed = session.start_windows_worker("opennow-embedded-d3d11-publish", .Publish(D3d11Publisher { notifier: notifier.share(), ready: move ready }))
+    if failed.is_none() { failed = session.start_windows_worker("opennow-embedded-d3d11-submit", .Submit(notifier.share())) }
+    if failed.is_none() { failed = session.start_opus("opennow-embedded-opus-decode", opus, move decoder) } else { decoder.release() }
+    notifier.release()
+    if failed is .Some(message) {
+        session.stop()
+        fail MediaError { message }
+    }
+    session
+}
+
+linear enum WindowsWork {
+    Publish(D3d11Publisher)
+    Submit(D3d11Notifier)
+}
+
+priv fn WindowsWork.release(move w: WindowsWork) needs { MediaHost } {
+    match move w {
+        .Publish(publisher) => publisher.release(),
+        .Submit(notifier) => notifier.release(),
+    }
+}
+
+priv fn WindowsWork.run(move w: WindowsWork) needs { MediaHost } {
+    match move w {
+        .Publish(publisher) => {
+            publisher.run()
+            publisher.release()
+        }
+        .Submit(notifier) => {
+            notifier.run_video()
+            notifier.release()
+        }
+    }
+}
+
+/// Answers why the thread could not start.
+fn MediaSession.start_windows_worker(mut s: MediaSession, name: str, move work: WindowsWork) -> Option<str> needs { MediaHost } {
+    let options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    let spawned = std.sys.Thread.spawn<WindowsWork, ()>(move work, options) { move w => w.run() }
+    match move spawned {
+        .Ok(worker) => {
+            s.workers.push_linear(move worker)
+            .None
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            .Some("failed to start $name: $error")
+        }
+    }
+}

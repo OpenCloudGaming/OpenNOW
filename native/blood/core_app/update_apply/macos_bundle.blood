@@ -1,0 +1,73 @@
+namespace core_app.update_apply
+
+priv const MACOS_TOOL_MS: u64 = 120_000
+
+/// Runs a macOS tool whose output says nothing useful.
+priv fn run_macos_tool(path: str, args: Vec<str>) needs { std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    let program = Program { path: path.clone(), args: args.clone(), directory: "", environment: .None }
+    let child = start(program, .SameGroup, .Null) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    errdefer std.sys.IoChild.abort(move child)
+    let started = std.sys.Clock.now()
+    loop {
+        let status = child.try_wait() catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+        if status is .Some(exit) {
+            if !(exit is .Code { code: 0 }) { fail core_app.Failure.new("macOS package operation failed") }
+            let_go(move child)
+            return
+        }
+        if elapsed_ms(started) >= MACOS_TOOL_MS { fail core_app.Failure.new("macOS package operation exceeded its deadline") }
+        pause(100)
+        continue
+    }
+}
+
+/// Copies the application out of a disk image, which must hold exactly one.
+priv fn extract_dmg(package: str, destination: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .MacOs) { fail core_app.Failure.new("DMG updates require macOS") }
+    let hdiutil = "/usr/bin/hdiutil"
+    let mount = with_extension(destination, "mount")
+    create_dir(mount)?
+    let copied = try {
+        run_macos_tool(hdiutil, ["attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount.clone(), package.clone()])?
+        copy_mounted_application(mount, destination)?
+    }
+    let detached = try run_macos_tool(hdiutil, ["detach", mount.clone()])
+    if detached is .Err(_) { detached = try run_macos_tool(hdiutil, ["detach", "-force", mount.clone()]) }
+    if detached is .Ok(_) { let _ = try std.sys.Fs.remove(mount) }
+    if copied is .Err(e) { fail e.clone() }
+    if detached is .Err(e) { fail e.clone() }
+}
+
+priv fn copy_mounted_application(mount: str, destination: str) needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    let listing = std.sys.Fs.list(mount) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    let applications: Vec<str> = []
+    for entry in listing {
+        if extension(entry.name) == "app" && is_directory(join(mount, entry.name)) { applications.push(entry.name.clone()) }
+    }
+    if applications.len() != 1 || applications[0] != "OpenNOW.app" {
+        fail core_app.Failure.new("DMG must contain exactly one OpenNOW.app bundle")
+    }
+    create_dir(destination)?
+    let budget = CopyBudget.new()
+    copy_tree(join(mount, "OpenNOW.app"), join(destination, "OpenNOW.app"), mut budget, .Bundle)?
+}
+
+/// Refuses a bundle whose signature is broken or was made by someone other than the installed one's signer.
+priv fn verify_bundle(bundle: str, installed: str) needs { std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    if !(std.os.target() is .MacOs) { fail core_app.Failure.new("macOS bundle verification requires macOS") }
+    run_macos_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.clone()])?
+    let old = signing_identity(installed)?
+    if old.is_empty() || old != signing_identity(bundle)? {
+        fail core_app.Failure.new("Updated app bundle signing identity does not match the installation")
+    }
+}
+
+priv fn signing_identity(path: str) -> str needs { std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    let output = command_output("/usr/bin/codesign", ["-dv", "--verbose=4", path.clone()], MACOS_TOOL_MS)?
+    if !output.success { fail core_app.Failure.new("Cannot read application signing identity") }
+    let out: Vec<str> = []
+    for line in std.text.lines(std.text.from_utf8_lossy(output.stderr)) {
+        if line.starts_with("TeamIdentifier=") || line.starts_with("Identifier=") { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}

@@ -1,0 +1,109 @@
+/// SETUP of the video stream: which address forms to try, and when to try again.
+namespace engine.rtsp
+
+/// A seat whose video streamer is still starting answers SETUP with 200 but no Transport peer. Asking
+/// again at this pace adds nine seconds at worst, inside the 20-second startup budget.
+const SETUP_PEER_RETRY_ROUNDS: u64 = 3
+const SETUP_PEER_RETRY_DELAY: std.time.Duration = std.time.seconds(3)
+
+pub struct VideoSetup {
+    pub response: RtspResponse
+    pub peer: VideoPeer
+    pub bundle_fallback: bool
+}
+
+priv enum Sweep {
+    Peer(VideoSetup)
+    /// The seat accepted SETUP without naming a peer.
+    Peerless { error: NvstRtspError, response: RtspResponse }
+    Failed(NvstRtspError)
+}
+
+pub fn RtspClient.setup_video(mut c: RtspClient, control: str, target: str, headers: Vec<(str, str)>, client_port: u16, bundle_peer: Option<VideoPeer>) -> VideoSetup needs { Online } fails { NvstRtspError } {
+    c.setup_video_with_retry(control, target, headers, client_port, SETUP_PEER_RETRY_ROUNDS, SETUP_PEER_RETRY_DELAY, bundle_peer)?
+}
+
+/// Rejections alone (400, 404, 459 and up) mean this server knows none of the forms, so they fail at once.
+fn RtspClient.setup_video_with_retry(
+    mut c: RtspClient, control: str, target: str, headers: Vec<(str, str)>, client_port: u16, max_retries: u64,
+    delay: std.time.Duration, bundle_peer: Option<VideoPeer>,
+) -> VideoSetup needs { Online } fails { NvstRtspError } {
+    let candidates = video_setup_candidates(control, target)
+    let deadline = engine.time.after(engine.time.now(), REQUEST_TIMEOUT)
+    let round: u64 = 0
+    let peerless_seen = false
+    loop {
+        let error = match c.sweep(candidates, headers, client_port, deadline) {
+            .Peer(setup) => return setup
+            .Failed(e) => e
+            .Peerless { error, response } => {
+                peerless_seen = true
+                if bundle_peer is .Some(peer) {
+                    protocol.log.log_line("WARN", "rtsps", "video-peer-fallback source=cloudmatch-bundle")
+                    return VideoSetup { response, peer: peer.clone(), bundle_fallback: true }
+                }
+                error
+            }
+        }
+        if error.code != "missing-video-peer" {
+            if error.code != "nvst-rtsp-failed" || !peerless_seen { fail error }
+            error.code = "missing-video-peer"
+        }
+        if round >= max_retries { fail error }
+        round += 1
+        let left = remaining(deadline)
+        if left.ns == 0 { fail error }
+        let pause = shorter(delay, left)
+        protocol.log.log_line("INFO", "rtsps", "video-setup-retry round=$round/$max_retries sleep_ms=${pause.ns / 1000000}")
+        let retry_at = engine.time.after(engine.time.now(), pause)
+        while engine.time.now() < retry_at {
+            c.check_startup()?
+            std.sys.Clock.sleep(shorter(remaining(retry_at), std.time.millis(25)))
+        }
+    }
+}
+
+/// Tries each address form, first with an empty Transport and then with our port.
+///
+/// It stops at the first 200, peer or not. Live alliance seats accept the first SETUP but reject
+/// ANNOUNCE once more forms were tried, and every working session names its peer in its first 200.
+priv fn RtspClient.sweep(mut c: RtspClient, candidates: Vec<str>, headers: Vec<(str, str)>, client_port: u16, deadline: std.time.Instant) -> Sweep needs { Online } {
+    let last_status: u16 = 0
+    let ports = "unicast;X-GS-ClientPort=$client_port-${client_port.saturating_add(1)}"
+    for (form, transport) in [("empty", ""), ("client-udp", ports)] {
+        let sent = headers.clone()
+        sent.push(("Transport", transport.clone()))
+        for i in 0..candidates.len() {
+            let left = remaining(deadline)
+            if left.ns == 0 { return .Failed(NvstRtspError.new("nvst-rtsp-timeout", "RTSPS video SETUP timed out")) }
+            let response = match try c.request_with_timeout("SETUP", candidates[i], sent, "", left) {
+                .Ok(r) => r
+                .Err(e) => return .Failed(e)
+            }
+            let offered = response.header("transport")
+            let peer = usable_peer(offered)
+            protocol.log.log_line("INFO", "rtsps", "video-setup candidate=${i + 1}/${candidates.len()} transport_form=$form status=${response.status} transport_present=${offered.is_some()} video_peer_valid=${peer.is_some()} ping_version_present=${response.header("x-nv-ping").is_some()} ping_payload_present=${response.header("x-nv-ping-payload").is_some()}")
+            last_status = response.status
+            match response.status {
+                200 => {
+                    if peer is .Some(found) { return .Peer(VideoSetup { response, peer: found.clone(), bundle_fallback: false }) }
+                    let shown = offered ?? ""
+                    if !engine.text.trim(shown).is_empty() {
+                        protocol.log.log_line("WARN", "rtsps", "video-setup-transport candidate=${i + 1} ${summarize_transport(shown)}")
+                    }
+                    let error = NvstRtspError.new("missing-video-peer", "SETUP stopped after a peerless 200 without a usable NVST video peer (last status $last_status)")
+                    return .Peerless { error, response }
+                }
+                400 | 404 | 459 | 460 | 461 => {}
+                _ => return .Failed(NvstRtspError.new("nvst-rtsp-failed", "SETUP failed with status ${response.status}"))
+            }
+        }
+    }
+    .Failed(NvstRtspError.new("nvst-rtsp-failed", "SETUP did not return a usable NVST video peer after ${candidates.len()} URI forms and 2 Transport forms (last status $last_status)"))
+}
+
+priv fn usable_peer(transport: Option<str>) -> Option<VideoPeer> {
+    let .Some(text) = transport else { return .None }
+    let .Some(peer) = parse_video_peer(text) else { return .None }
+    if is_ip(peer.ip) { .Some(peer) } else { .None }
+}

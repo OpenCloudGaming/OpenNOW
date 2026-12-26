@@ -11,6 +11,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = Path("build/opennow-qt-release")
+BLOOD_TARGET = BUILD / "blood-target"
+BLOOD_LINKS = BUILD / "blood-links"
 RUST_TARGETS = {"rust-target", "streamer-rust-target", "peer-probe-rust-target", "update-helper-rust-target"}
 
 
@@ -33,11 +35,17 @@ def fingerprint(path):
 
 def pack(archive, version):
     files = []
+    links = {}
     for directory, directories, names in os.walk(ROOT / BUILD):
-        directories[:] = [name for name in directories if name not in RUST_TARGETS | {"CMakeFiles", "Testing"}]
+        directories[:] = [name for name in directories if name not in RUST_TARGETS | {"blood", "CMakeFiles", "Testing"}]
+        if Path(directory) == ROOT / BLOOD_LINKS:
+            # Installed as they are. They lead nowhere until the package holds their targets.
+            links.update({str(BLOOD_LINKS / name): os.readlink(Path(directory) / name) for name in names})
+            continue
         files.extend(Path(directory) / name for name in names if not name.endswith((".o", ".a")))
-    rust = ROOT / BUILD / "streamer-rust-target/aarch64-unknown-linux-gnu/release"
-    files.extend([rust / "libopennow_streamer_ffi.so", rust / "opennow-streamer"])
+    if not (ROOT / BLOOD_TARGET).is_dir():
+        rust = ROOT / BUILD / "streamer-rust-target/aarch64-unknown-linux-gnu/release"
+        files.extend([rust / "libopennow_streamer_ffi.so", rust / "opennow-streamer"])
     sdl = Path(os.environ["RUNNER_TEMP"]) / "SDL-install"
     files.extend(path for path in sdl.rglob("*") if path.is_file())
     entries = {}
@@ -50,7 +58,7 @@ def pack(archive, version):
             "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
             "version": version, "workspace": str(ROOT), "runner_temp": os.environ["RUNNER_TEMP"],
             "qt_root": os.environ["QT_ROOT_DIR"], "sdk": os.environ["OPENNOW_ARM64_SDK_ID"],
-            "tests": inventory(), "files": entries,
+            "tests": inventory(), "files": entries, "links": links,
         }
         content = json.dumps(manifest, indent=2).encode()
         info = tarfile.TarInfo("handoff.json")
@@ -81,6 +89,9 @@ def restore(archive, version):
                     or member.name not in manifest["files"]
                     or not (path.is_relative_to(BUILD) or path.is_relative_to("runtime/SDL-install"))):
                 raise ValueError(f"Unsafe handoff entry: {member.name}")
+        for name, target in manifest["links"].items():
+            if Path(name) != BLOOD_LINKS / Path(name).name or not target.endswith(f"/{Path(name).name}") or Path(target).is_absolute():
+                raise ValueError(f"Unsafe handoff link: {name} -> {target}")
         for destination in (ROOT / BUILD, Path(os.environ["RUNNER_TEMP"]) / "SDL-install"):
             if destination.exists() or destination.is_symlink():
                 raise ValueError(f"Restore requires a fresh destination: {destination}")
@@ -97,6 +108,9 @@ def restore(archive, version):
             destination.chmod(manifest["files"][member.name]["mode"])
             if fingerprint(destination) != manifest["files"][member.name]["sha256"]:
                 raise ValueError(f"Cross-build file checksum mismatch: {member.name}")
+        for name, target in manifest["links"].items():
+            (ROOT / name).parent.mkdir(parents=True, exist_ok=True)
+            (ROOT / name).symlink_to(target)
         if inventory() != manifest["tests"] or not manifest["tests"]:
             raise ValueError("Native ARM test inventory differs from the cross-build")
         print(f"Verified {len(manifest['files'])} files and {len(manifest['tests'])} native ARM tests")

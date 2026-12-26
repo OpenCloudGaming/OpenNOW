@@ -1,0 +1,144 @@
+namespace core_gfn.cloudmatch
+
+/// Each line of the fixture file is `{"f": function, "a": arguments, "r": what the Rust function
+/// answered}`. `CLOUDMATCH_PARITY` names another file, for a larger run.
+test "every recorded answer matches the Rust function's" {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
+        let path = std.sys.Env.var("CLOUDMATCH_PARITY") ?? "core_gfn/cloudmatch/testdata/parity.jsonl"
+        let bad: u64 = 0
+        let seen: u64 = 0
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
+            if line.is_empty() { continue }
+            let case = core_app.json.parse_str(line)?
+            let got = answer(case.index("f").str_or(""), case.index("a").to_value())
+            let want = case.index("r").str_or("")
+            seen += 1
+            if got != want {
+                bad += 1
+                if bad <= 40 { std.sys.Stdio.eprintln("${case.index("f").str_or("")} ${case.index("a").to_value().to_text()}\n  rust  $want\n  blood $got") }
+            }
+        }
+        std.sys.Stdio.eprintln("$seen cases, $bad different")
+        assert seen > 0 && bad == 0
+    }
+}
+
+priv fn failure_text(e: core_gfn.gfn.ServiceError) -> str { "E ${e.code} ${e.message}" }
+
+priv fn url_or_none(url: Option<std.url.Url>) -> str { match url { .Some(found) => found.text.clone(), .None => "none" } }
+
+priv fn text_or_error(r: Result<str, core_gfn.gfn.ServiceError>) -> str { match r { .Ok(text) => text.clone(), .Err(e) => failure_text(e) } }
+
+priv fn json_or_error(r: Result<core_app.json.Value, core_gfn.gfn.ServiceError>) -> str { match r { .Ok(v) => v.to_text(), .Err(e) => failure_text(e) } }
+
+/// The body with its random and zone-dependent members fixed.
+priv fn scrub(move body: core_app.json.Value) -> str {
+    let _ = body.update("sessionRequestData") { request =>
+        if request.get("clientTimezoneOffset").is_some() { request.set("clientTimezoneOffset", core_app.json.i64(0)) }
+        let metadata: Vec<core_app.json.Value> = []
+        for entry in items_of(request, "metaData") {
+            if entry.index("key").is_str("SubSessionId") {
+                assert entry.index("value").str_or("").len() == 36
+                metadata.push(pair("SubSessionId", "uuid"))
+            } else { metadata.push(entry.clone()) }
+        }
+        request.set("metaData", core_app.json.array(move metadata))
+    }
+    body.to_text()
+}
+
+priv fn auth_of(v: core_app.json.Value) -> core_gfn.gfn.AuthSession {
+    let provider = v.index("provider")
+    core_gfn.gfn.AuthSession {
+        provider: core_gfn.gfn.LoginProvider {
+            idp_id: provider.index("idpId").str_or("")
+            code: provider.index("code").str_or("")
+            display_name: provider.index("displayName").str_or("")
+            streaming_service_url: provider.index("streamingServiceUrl").str_or("")
+            priority: 0
+        }
+        tokens: core_gfn.gfn.AuthTokens {
+            access_token: v.index("tokens").index("accessToken").str_or("")
+            refresh_token: .None
+            id_token: .None
+            id_token_expires_at: .None
+            expires_at: 0
+            auth_client_id: "test"
+            client_token: .None
+            client_token_expires_at: .None
+            client_token_lifetime_ms: .None
+        }
+        user: core_gfn.gfn.AuthUser { user_id: v.index("user").index("userId").str_or(""), display_name: "Test", email: .None, avatar_url: .None, membership_tier: "" }
+    }
+}
+
+priv fn answer(f: str, a: core_app.json.Value) -> str needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
+    let first = a.index_at(0).to_value()
+    let second = a.index_at(1).to_value()
+    let text = first.str_or("")
+    let auth = auth_of(a.index_at(std.num.max(a.len(), 1) - 1).to_value())
+    if f == "allocation_settings" { return allocation_settings(first, auth).to_text() }
+    if f == "catalog_hdr_settings" { return catalog_hdr_settings(first, second, a.index_at(2).to_value()).to_text() }
+    if f == "launch_app_id" { return text_or_error(try launch_app_id(first)) }
+    if f == "create_body" { return scrub(build_create_body(text, second, a.index_at(2).to_value(), a.index_at(3).str_or(""))) }
+    if f == "resume_body" { return scrub(build_resume_body(text, second, a.index_at(2).to_value(), a.index_at(3).str_or(""))) }
+    if f == "headers" {
+        return match move (try cloudmatch_headers(text, second.str_or(""))) {
+            .Err(e) => failure_text(e)
+            .Ok(headers) => {
+                let body = a.index_at(2).to_value()
+                apply_session_client_identity(auth, mut body, mut headers)
+                let out = ""
+                for header in headers { out.push("${header.0}: ${header.1}\n") }
+                "$out${body.to_text()}"
+            }
+        }
+    }
+    if f == "trusted_base" { return match try trusted_cloudmatch_base(text) { .Ok(url) => url.text.clone(), .Err(e) => failure_text(e) } }
+    if f == "learned_base" { return url_or_none(trusted_learned_server_base(text)) }
+    if f == "host_from_resource" { return match host_from_resource(text) { .Some(host) => "Some(\"$host\")", .None => "None" } }
+    if f == "regional_bases" {
+        let out = ""
+        for base in regional_bases(first) { out.push("${base.text}\n") }
+        return out
+    }
+    if f == "signaling_endpoint" { return url_or_none(webrtc_signaling_endpoint(first)) }
+    if f == "select_webrtc" {
+        select_webrtc_endpoint(mut first)
+        return "${has_webrtc_endpoint(first)} ${first.to_text()}"
+    }
+    if f == "session_info" {
+        let .Ok(base) = try std.url.parse(second.str_or("")) else { return "bad base" }
+        return json_or_error(try session_info(first, base, a.index_at(2).str_or(""), a.index_at(3).str_or(""), a.index_at(4).str_or("")))
+    }
+    if f == "remote_info" {
+        let .Ok(base) = try std.url.parse(second.str_or("")) else { return "bad base" }
+        return match remote_session_info(first, base) { .Some(info) => info.to_text(), .None => "none" }
+    }
+    if f == "preserve" {
+        preserve_session_profile(mut first, second)
+        return first.to_text()
+    }
+    if f == "mark_resume" {
+        mark_resume_progress(mut first)
+        return first.to_text()
+    }
+    if f == "error_code" {
+        let number = match number_of(first) { .Some(n) => "$n", .None => "none" }
+        return "${gfn_error_code(a.index_at(0)) ?? 0} $number"
+    }
+    if f == "conflict" { return "${is_session_conflict(first)} ${is_session_not_paused(first)}" }
+    if f == "validate" { return json_or_error(try validate_cloudmatch_response("Ctx", (first.as_u64() ?? 0).to_u16(), .Ok(move second), a.index_at(2).is_true())) }
+    if f == "http_error" { return failure_text(cloudmatch_http_error("Ctx", (first.as_u64() ?? 0).to_u16(), .None)) }
+    if f == "first_string" { return core_app.json.opt_string(first_string(a.index_at(0))).to_text() }
+    if f == "resolution" {
+        let (width, height) = parse_resolution(text)
+        return "($width, $height)"
+    }
+    if f == "session_id" { return "${valid_session_id(text)}" }
+    if f == "record" {
+        let .Some(record) = record_from(first) else { return "none" }
+        return "${record_valid(record)} ${url_or_none(record_base(record, auth))} ${record_text(record)}"
+    }
+    "unknown function"
+}

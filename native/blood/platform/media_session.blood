@@ -1,0 +1,226 @@
+/// One streaming session: the queues between the network and the decoder, and the threads that empty them.
+namespace platform
+
+priv const AUDIO_QUEUE_CAPACITY: u64 = 10
+
+/// A quarter of a second of video, which a recovery burst can fill.
+priv fn video_queue_capacity(fps: u32) -> u64 { std.num.clamp((std.num.max(fps, 1).to_u64() + 3) / 4, 2, 60) }
+
+pub bundle MediaHost = { GraphicsHost, SoundHost }
+
+/// What the network, decoder and control threads of a session share. Release every share.
+linear struct MediaPipeline {
+    video: VideoQueue
+    audio: BoundedQueue<EncodedFrame>
+    output: OutputBuffers
+    feedback: std.sync.Sink<MediaFeedback>
+    commands: std.sync.Sink<HostCommand>
+    recording_tap: RecordingTap
+    replay_tap: ReplayTap
+    paused: Shared<std.sync.Atomic<bool>>
+    stopped: Shared<std.sync.Atomic<bool>>
+    keyframe_requested: Shared<std.sync.Atomic<bool>>
+    stream: MediaStreamConfig
+    native: NativeMedia
+}
+
+/// The decoder of the system this build is for.
+linear enum NativeMedia {
+    Linux(LinuxMedia)
+    Mac(MacMedia)
+    Windows(WindowsMedia)
+    /// The Windows decoder of the streamer's own window. Frames are dropped until the next keyframe while it is set.
+    WindowsWindow { desynced: Shared<std.sync.Atomic<bool>> }
+    /// Nothing decodes, in tests of what is built on a session.
+    Absent
+}
+
+priv fn NativeMedia.share(n: NativeMedia) -> NativeMedia { match n { .Linux(media) => .Linux(media.share()), .Mac(media) => .Mac(media.share()), .Windows(media) => .Windows(media.share()), .WindowsWindow { desynced } => .WindowsWindow { desynced: desynced.share() }, .Absent => .Absent } }
+
+priv fn NativeMedia.release(move n: NativeMedia) needs { MediaHost } { match move n { .Linux(media) => media.release(), .Mac(media) => media.release(), .Windows(media) => media.release(), .WindowsWindow { desynced } => Shared.release_atomic(move desynced), .Absent => () } }
+
+fn MediaPipeline.new(
+    move output: OutputBuffers, move feedback: std.sync.Sink<MediaFeedback>, move commands: std.sync.Sink<HostCommand>
+    move replay_bytes: Shared<std.sync.Atomic<u64>>, move stream: MediaStreamConfig, move native: NativeMedia,
+) -> MediaPipeline {
+    MediaPipeline {
+        video: VideoQueue.new(video_queue_capacity(stream.fps)), audio: BoundedQueue.new<EncodedFrame>(AUDIO_QUEUE_CAPACITY)
+        output: move output, feedback: move feedback, commands: move commands
+        recording_tap: RecordingTap.new(), replay_tap: ReplayTap.new(move replay_bytes)
+        paused: Shared.new_atomic<bool>(false), stopped: Shared.new_atomic<bool>(false), keyframe_requested: Shared.new_atomic<bool>(false)
+        stream, native: move native
+    }
+}
+
+fn MediaPipeline.share(p: MediaPipeline) -> MediaPipeline {
+    MediaPipeline {
+        video: p.video.share(), audio: p.audio.share(), output: p.output.share(), feedback: p.feedback.share(), commands: p.commands.share()
+        recording_tap: p.recording_tap.share(), replay_tap: p.replay_tap.share(), paused: p.paused.share(), stopped: p.stopped.share()
+        keyframe_requested: p.keyframe_requested.share(), stream: p.stream.clone(), native: p.native.share()
+    }
+}
+
+fn MediaPipeline.release(move p: MediaPipeline) needs { MediaHost } {
+    let MediaPipeline { video, audio, output, feedback, commands, recording_tap, replay_tap, paused, stopped, keyframe_requested, native, .. } = move p
+    video.release()
+    audio.release()
+    output.release()
+    std.sync.Sink.release(move feedback)
+    std.sync.Sink.release(move commands)
+    recording_tap.release()
+    replay_tap.release()
+    Shared.release_atomic(move paused)
+    Shared.release_atomic(move stopped)
+    Shared.release_atomic(move keyframe_requested)
+    native.release()
+}
+
+fn MediaPipeline.report(p: MediaPipeline, move feedback: MediaFeedback) { let _ = p.feedback.try_send(move feedback) }
+
+fn MediaPipeline.is_paused(p: MediaPipeline) -> bool { p.paused.with { flag => flag.load(.Acquire) } }
+
+fn MediaPipeline.is_stopped(p: MediaPipeline) -> bool { p.stopped.with { flag => flag.load(.Acquire) } }
+
+/// Marks a keyframe as asked for. False when one already was.
+fn MediaPipeline.claim_keyframe_request(p: MediaPipeline) -> bool { !p.keyframe_requested.with { flag => flag.swap(true, .AcqRel) } }
+
+fn MediaPipeline.allow_keyframe_request(p: MediaPipeline) { p.keyframe_requested.with { flag => flag.store(false, .Release) } }
+
+/// Ends the queues, so the threads that wait on them finish. False when they had already ended.
+fn MediaPipeline.close(p: MediaPipeline) -> bool {
+    let first = !p.stopped.with { flag => flag.swap(true, .AcqRel) }
+    p.video.close()
+    p.audio.close()
+    first
+}
+
+/// The report for a frame the decoder took, made before the decoder takes its bytes.
+fn EncodedFrame.accepted(f: EncodedFrame) -> MediaFeedback needs { std.sys.Clock } {
+    .VideoFrameAccepted {
+        frame_index: f.frame_index, timestamp: f.timestamp, clock_rate_hz: f.clock_rate_hz, accepted_at: std.time.Instant { ns: std.sys.Clock.now() }
+        bytes: std.num.min(f.data.len(), 0xffff_ffff).to_u32(), keyframe: f.keyframe
+    }
+}
+
+/// Where the transport puts compressed frames.
+pub linear struct MediaSink { priv pipeline: MediaPipeline }
+
+pub fn MediaSink.share(s: MediaSink) -> MediaSink { MediaSink { pipeline: s.pipeline.share() } }
+
+pub fn MediaSink.release(move s: MediaSink) needs { MediaHost } {
+    let MediaSink { pipeline } = move s
+    pipeline.release()
+}
+
+pub fn MediaSink.push(s: MediaSink, move frame: EncodedFrame) -> PushOutcome needs { MediaHost } {
+    let p = s.pipeline
+    if p.is_stopped() { return .Closed }
+    if p.is_paused() { return .Paused }
+    if frame.codec is .Unsupported(_) { return .Unsupported }
+    p.recording_tap.publish(frame)
+    p.replay_tap.publish(frame)
+    if frame.is_audio() { p.push_audio(move frame) } else { p.push_video(move frame) }
+}
+
+priv fn MediaPipeline.push_video(p: MediaPipeline, move frame: EncodedFrame) -> PushOutcome needs { MediaHost } {
+    let mid = frame.mid.clone()
+    let pushed = p.video.push(move frame) ?? return .Closed
+    if pushed.request_keyframe {
+        protocol.log.log_async("WARN", "video-reference", "compressed chain invalidated; waiting for a fresh keyframe")
+        p.report(.RequestKeyframe { mid, reason: "compressed video discontinuity or queue overflow" })
+    }
+    if pushed.dropped == 0 { return .Queued }
+    p.report(.QueueDropped { media: "video", count: pushed.dropped })
+    .DroppedOldest
+}
+
+priv fn MediaPipeline.push_audio(p: MediaPipeline, move frame: EncodedFrame) -> PushOutcome {
+    match p.audio.push(move frame) {
+        .Queued => .Queued,
+        .DroppedOldest => {
+            p.report(.QueueDropped { media: "audio", count: 1 })
+            .DroppedOldest
+        }
+        .Closed => .Closed,
+    }
+}
+
+/// Recording, replay and stopping, from any thread.
+pub linear struct MediaControl { priv pipeline: MediaPipeline }
+
+pub fn MediaControl.share(c: MediaControl) -> MediaControl { MediaControl { pipeline: c.pipeline.share() } }
+
+pub fn MediaControl.release(move c: MediaControl) needs { MediaHost } {
+    let MediaControl { pipeline } = move c
+    pipeline.release()
+}
+
+pub fn MediaControl.start_replay(c: MediaControl, config: protocol.ReplayBufferConfig) needs { MediaHost } { c.pipeline.replay_tap.start(config) }
+
+pub fn MediaControl.stop_replay(c: MediaControl) { c.pipeline.replay_tap.stop() }
+
+pub fn MediaControl.replay_snapshot(c: MediaControl) -> (MediaStreamConfig, ReplaySnapshot) needs { MediaHost } fails { ReplayRefusal } {
+    (c.pipeline.stream.clone(), c.pipeline.replay_tap.snapshot()?)
+}
+
+pub fn MediaControl.subscribe_recording(c: MediaControl) -> (MediaStreamConfig, RecordingReceiver) fails { RecordingError } {
+    (c.pipeline.stream.clone(), c.pipeline.recording_tap.subscribe()?)
+}
+
+pub fn MediaControl.unsubscribe_recording(c: MediaControl) { c.pipeline.recording_tap.close(.Complete) }
+
+pub fn MediaControl.cut_recording(c: MediaControl, reason: protocol.RecordingCutReason) { c.pipeline.recording_tap.close(.Cut { reason }) }
+
+pub fn MediaControl.update_cursor(c: MediaControl, move start_id: str, move bytes: Vec<u8>) {
+    // As in Rust, the macOS stream view inside Qt keeps its own cursor.
+    if c.pipeline.native is .Mac(media) && !media.in_window { return }
+    let _ = ask_host(c.pipeline.commands, .Cursor(CursorUpdate { start_id: move start_id, bytes: move bytes }))
+}
+
+pub fn MediaControl.stop(c: MediaControl) needs { MediaHost } { c.pipeline.stop() }
+
+priv fn MediaPipeline.stop(p: MediaPipeline) needs { MediaHost } {
+    if !p.close() { return }
+    match p.native { .Linux(media) => media.wake(), .Mac(media) => { let _ = media.ask(.Stop) }, .Windows(media) => { let _ = media.wake.try_send(()) }, .WindowsWindow { .. } | .Absent => () }
+    p.recording_tap.close(.Cut { reason: .Interrupted })
+    p.replay_tap.stop()
+    p.output.stop_microphone()
+    p.output.clear()
+    let _ = ask_host(p.commands, .Stop)
+}
+
+pub linear struct MediaSession {
+    priv pipeline: MediaPipeline
+    priv frames: GraphicsFramePublisher
+    priv workers: Vec<std.sys.Thread<()>>
+}
+
+pub fn MediaSession.sink(s: MediaSession) -> MediaSink { MediaSink { pipeline: s.pipeline.share() } }
+
+pub fn MediaSession.control(s: MediaSession) -> MediaControl { MediaControl { pipeline: s.pipeline.share() } }
+
+pub fn MediaSession.captured_input(s: MediaSession) -> CapturedInputQueue { s.pipeline.output.captured_input.share() }
+
+pub fn MediaSession.set_paused(s: MediaSession, paused: bool) needs { MediaHost } {
+    let p = s.pipeline
+    p.paused.with { flag => flag.store(paused, .Release) }
+    p.video.clear()
+    p.audio.clear()
+    p.output.clear()
+    s.frames.clear()
+    if !paused { p.allow_keyframe_request() }
+    match p.native { .Linux(media) => media.set_paused(paused), .Mac(media) => media.set_paused(paused), .Windows(media) => media.core.reset(), .WindowsWindow { desynced } => if !paused { desynced.with { flag => flag.store(true, .Release) } }, .Absent => () }
+    let _ = ask_host(p.commands, .Pause { paused })
+}
+
+/// Stops the session and waits for its threads.
+pub fn MediaSession.stop(move s: MediaSession) needs { MediaHost } {
+    let MediaSession { pipeline, frames, workers } = move s
+    pipeline.stop()
+    workers.drain_with { move worker => std.sys.Thread.join(move worker) }
+    pipeline.output.clear()
+    // After every publisher has ended, so no late frame reaches the next session.
+    frames.clear()
+    frames.release()
+    pipeline.release()
+}

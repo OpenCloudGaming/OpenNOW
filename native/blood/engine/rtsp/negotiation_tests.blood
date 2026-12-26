@@ -1,0 +1,212 @@
+/// Tests for ANNOUNCE and its negotiation with DESCRIBE.
+namespace engine.rtsp
+
+const DESCRIBE_H26X_QP: str = "v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:39\r\na=x-nv-vqos[0].drc.qpMaxResThresholdAdj:6\r\na=x-nv-vqos[0].dfc.qpMaxResThresholdAdj:6\r\na=x-nv-vqos[0].grc.qpMaxResThresholdAdj:4\r\nm=video 5004 RTP/AVP\r\n"
+const DESCRIBE_WITH_FEATURES: str = "v=0\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:1\r\na=x-nv-general.maxQosMessagesSize:1071\r\nm=video 5004 RTP/AVP\r\n;;v=0\r\no=NvStreamer 1 14 IN IPv4 host\r\nk=HMAC:00\r\na=x-nv-general.customMessageOnCC:1 \r\na=x-nv-video[0].vbvMultiplier:109 \r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:64 \r\na=x-nv-general.dtlsFingerprint:AA:BB\r\nt=0 0\r\nm=video 0 RTP/AVP\r\n||v=0\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:2\r\n"
+const SHORT_ANNOUNCE: str = "v=0\r\na=x-nv-video[0].maxFPS:120\r\nt=0 0\r\nm=video 5004\r\n"
+
+priv fn stream() -> AnnounceStream {
+    AnnounceStream { width: 2560, height: 1440, fps: 120, bitrate_kbps: 75000, codec: "AV1", dynamic_streaming_mode: 0, bit_depth: 10, is_444: false, hdr: false }
+}
+
+priv fn params() -> AnnounceParams {
+    AnnounceParams {
+        key: std.text.repeat("01", 32), key_id: 7, port: 49006, address: "192.0.2.10", ufrag: "abcd", password: "abcdefghijklmnopqrstuv"
+        fingerprint: "AA:BB", video_port: 5004, video_packet_size: 1280, rtcp_on_sctp: true, microphone_available: true
+        qos_timings_v5: false, unified_socket: false
+    }
+}
+
+priv fn read(sdp: str, name: str) -> str { sdp_attribute(sdp, name) ?? "absent" }
+
+priv fn negotiate(announce: str, describe: str) -> str fails { NvstRtspError } {
+    let handoff = engine.json.Object.new()
+    let notes = Notes.new()
+    negotiated_announce(announce, describe, mut handoff, mut notes)?
+}
+
+test "feature attributes come only from the signed features section" {
+    let features = describe_feature_attributes(DESCRIBE_WITH_FEATURES)
+    assert attribute_list(features) == "general.customMessageOnCC=1,video[0].vbvMultiplier=109,video[0].videoSplitEncodeStripsPerFrame=64,general.dtlsFingerprint=AA:BB"
+    assert describe_feature_attributes("v=0\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:64\r\n").len() == 0
+    assert describe_feature_attributes("v=0\r\n||;;a=x-nv-video[0].videoSplitEncodeStripsPerFrame:64\r\n").len() == 0
+}
+
+test "only the split encode feature is returned, with the session attributes" {
+    let notes = Notes.new()
+    assert forward_server_features(SHORT_ANNOUNCE, DESCRIBE_WITH_FEATURES, mut notes) == "v=0\r\na=x-nv-video[0].maxFPS:120\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:64\r\nt=0 0\r\nm=video 5004\r\n"
+    let own = "v=0\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:0\r\nt=0 0\r\n"
+    assert forward_server_features(own, DESCRIBE_WITH_FEATURES, mut notes) == "v=0\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:64\r\nt=0 0\r\n"
+    assert forward_server_features(SHORT_ANNOUNCE, "", mut notes) == SHORT_ANNOUNCE
+    assert forward_server_features(SHORT_ANNOUNCE, "v=0\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:64\r\n", mut notes) == SHORT_ANNOUNCE
+}
+
+test "only a last signed unsigned integer is returned" {
+    let feature = "video[0].videoSplitEncodeStripsPerFrame"
+    let cases: Vec<(str, str, str)> = [("1", "64", "64"), ("64", "auto", "absent"), ("64", "-1", "absent"), ("auto", "64", "64")]
+    for c in cases {
+        let notes = Notes.new()
+        let announce = forward_server_features(SHORT_ANNOUNCE, "v=0\r\n;;v=0\r\na=x-nv-$feature:${c.0}\r\na=x-nv-$feature:${c.1}\r\n", mut notes)
+        assert read(announce, feature) == c.2
+    }
+}
+
+test "HDR capture preferences require an automatic offer and a matching stream" {
+    let offer = "a=x-nv-video[0].contextType:0\r\na=x-nv-video[0].surfaceFormat:0\r\na=x-nv-video[0].dx9EnableNv12:0\r\na=x-nv-video[0].dx9EnableHdr:0\r\n"
+    let hdr = SHORT_ANNOUNCE.replace("t=0 0", "a=x-nv-video[0].clientViewportWd:3840\r\na=x-nv-video[0].clientViewportHt:2160\r\na=x-nv-video[0].dynamicRangeMode:1\r\na=x-nv-video[0].bitDepth:10\r\na=x-nv-video[0].chromaFormat:0\r\na=x-nv-vqos[0].bitStreamFormat:1\r\nt=0 0")
+    let flags = "a=x-nv-video[0].dx9EnableNv12:1\r\na=x-nv-video[0].dx9EnableHdr:1\r\n"
+    let notes = Notes.new()
+    let formats: Vec<str> = [hdr.clone(), hdr.replace("Format:1", "Format:2")]
+    for sdp in formats {
+        let expected = sdp.replace("t=0 0", "${flags}t=0 0")
+        assert hdr_capture_surface(sdp, offer, mut notes) == expected
+        assert hdr_capture_surface(expected, offer, mut notes) == expected
+    }
+    let others: Vec<str> = [
+        hdr.replace("Mode:1", "Mode:0"), hdr.replace("120", "60"), hdr.replace("Format:0", "Format:1"),
+        hdr.replace("t=0 0", "a=x-nv-video[0].dx9EnableHdr:0\r\nt=0 0"),
+    ]
+    for other in others { assert hdr_capture_surface(other, offer, mut notes) == other }
+    let offers: Vec<str> = [
+        offer.replace("contextType:0", "contextType:1"), offer.replace("dx9EnableHdr", "unknown"),
+        "$offer;;a=x-nv-video[0].dx9EnableNv12:0\r\n",
+    ]
+    for other in offers { assert hdr_capture_surface(hdr, other, mut notes) == hdr }
+}
+
+priv fn qp_announce(format: u32, width: u32, height: u32) -> str {
+    "v=0\r\na=x-nv-video[0].clientViewportWd:$width\r\na=x-nv-video[0].clientViewportHt:$height\r\na=x-nv-vqos[0].bitStreamFormat:$format\r\na=x-nv-vqos[0].drc.enable:0\r\na=x-nv-vqos[0].drc.upperQpThreshold:39\r\nt=0 0\r\nm=video 5004\r\n"
+}
+
+test "AV1 moves quality controls to the AV1 QP scale" {
+    let sizes: Vec<(u32, u32, str)> = [
+        (3840, 2160, "200"), (3440, 1440, "200"), (3440, 1439, "180"), (2560, 1600, "180"), (3840, 1600, "200"),
+        (3200, 1800, "200"), (65536, 65536, "200"),
+    ]
+    for size in sizes {
+        let notes = Notes.new()
+        let announce = av1_qp_settings(qp_announce(2, size.0, size.1), DESCRIBE_H26X_QP, mut notes)
+        let expected: Vec<(str, str)> = [
+            ("drc.minQpHeadroom", "20"), ("drc.lowerQpThreshold", "100"), ("drc.upperQpThreshold", "200"),
+            ("drc.minAdaptiveQpThreshold", size.2.clone()), ("drc.qpMaxResThresholdAdj", "30"), ("drc.qpCodecThresholdAdj", "0"),
+            ("dfc.qpMaxUpperLimit", "200"), ("dfc.qpMinUpperLimit", size.2.clone()), ("dfc.qpLowerLimit", "100"),
+            ("dfc.qpMaxResThresholdAdj", "30"), ("dfc.qpCodecThresholdAdj", "0"), ("dfc.minQpHeadroom", "20"),
+            ("grc.minQpHeadroom", "20"), ("grc.lowerQpThreshold", "100"), ("grc.upperQpThreshold", "200"),
+            ("grc.minAdaptiveQpThreshold", size.2.clone()), ("grc.qpMaxResThresholdAdj", "20"), ("grc.qpCodecThresholdAdj", "0"),
+            ("drc.enable", "0"),
+        ]
+        for item in expected { assert read(announce, "vqos[0].${item.0}") == item.1 }
+        assert announce.find("a=x-nv-vqos[0].drc.minQpHeadroom")? < announce.find("t=0 0")?
+    }
+}
+
+test "AV1 QP settings leave other codecs and AV1 scale servers alone" {
+    let notes = Notes.new()
+    for format in 0u32..2 {
+        let announce = qp_announce(format, 3840, 2160)
+        assert av1_qp_settings(announce, DESCRIBE_H26X_QP, mut notes) == announce
+    }
+    let av1 = qp_announce(2, 3840, 2160)
+    assert av1_qp_settings(av1, "v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:50\r\n", mut notes) == av1
+    assert av1_qp_settings(av1, "v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:200\r\n", mut notes) == av1
+    let boundary = av1_qp_settings("v=0\r\na=x-nv-vqos[0].bitStreamFormat:2\r\n", "v=0\r\na=x-nv-vqos[0].drc.upperQpThreshold:49\r\n", mut notes)
+    assert read(boundary, "vqos[0].drc.upperQpThreshold") == "200"
+}
+
+test "AV1 QP settings scale only server offered resolution adjustments" {
+    let cases: Vec<(str, str)> = [
+        ("a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:60", "44"), ("a=x-nv-vqos[0].drc.qpMaxResThresholdAdj:256", "absent"), ("", "absent"),
+    ]
+    for c in cases {
+        let notes = Notes.new()
+        let announce = av1_qp_settings(qp_announce(2, 3840, 2160), "v=0\r\n${c.0}\r\n", mut notes)
+        assert read(announce, "vqos[0].drc.qpMaxResThresholdAdj") == c.1
+        assert read(announce, "vqos[0].grc.qpMaxResThresholdAdj") == "absent"
+        assert read(announce, "vqos[0].drc.upperQpThreshold") == "200"
+    }
+}
+
+test "the announce suppresses only equal values and retains the unified fallback" {
+    let announce = "a=x-nv-general.enableUnifiedSocket:1\r\na=x-nv-ri.timestampsEnabled:1\r\na=x-nv-runtime.videoSrtp:1\r\n"
+    let describe = "a=x-nv-general.enableUnifiedSocket:0\r\na=x-nv-ri.timestampsEnabled:01\r\n;;a=x-nv-runtime.videoSrtp:1\r\n||a=x-nv-general.enableUnifiedSocket:1\r\n"
+    assert omit_server_announce_attributes(announce, describe) == "a=x-nv-general.enableUnifiedSocket:1\r\n"
+    let notes = Notes.new()
+    assert offered_bool("a=x-nv-general.enableUnifiedSocket:2\r\n", "general.enableUnifiedSocket", mut notes) is .None
+    assert notes.lines[0].message == "ignored-server-offer name=general.enableUnifiedSocket value=2"
+}
+
+test "negotiation preserves server limits and the initial rate" {
+    let announce = build_announce(stream(), params())
+    let offer = "a=x-nv-video[0].initialBitrateKbps:12135\r\na=x-nv-video[0].initialPeakBitrateKbps:12135\r\na=x-nv-vqos[0].fec.repairMinPercent:5\r\na=x-nv-vqos[0].fec.repairMaxPercent:40\r\na=x-nv-vqos[0].bllFec.enable:1\r\na=x-nv-packetPacing.minNumPacketsPerGroup:0\r\na=x-nv-packetPacing.maxDelayUs:1000\r\n"
+    let effective = negotiate(announce, offer)?
+    let expected: Vec<(str, str)> = [
+        ("video[0].initialBitrateKbps", "12135"), ("video[0].initialPeakBitrateKbps", "12135"), ("vqos[0].fec.repairMinPercent", "5"),
+        ("vqos[0].fec.repairMaxPercent", "40"), ("vqos[0].bllFec.enable", "1"), ("packetPacing.minNumPacketsPerGroup", "0"),
+        ("packetPacing.maxDelayUs", "1000"),
+    ]
+    for item in expected {
+        assert read(effective, item.0) == item.1
+        assert read(omit_server_announce_attributes(effective, offer), item.0) == "absent"
+    }
+    assert read(effective, "vqos[0].bw.maximumBitrateKbps") == "75000"
+    let defaults = negotiate(announce, "")?
+    assert read(defaults, "video[0].initialBitrateKbps") == "75000"
+    let unsupported: Vec<str> = [
+        "a=x-nv-vqos[0].fec.repairMinPercent:101",
+        "a=x-nv-vqos[0].fec.repairMinPercent:40\r\na=x-nv-vqos[0].fec.repairMaxPercent:5",
+        "a=x-nv-packetPacing.version:4",
+        "a=x-nv-video[0].framePacing.mode:0",
+        "a=x-nv-video[0].framePacing.feedbackMode:2",
+        "a=x-nv-general.disablePlay:2",
+        "a=x-nv-video[0].initialBitrateKbps:0",
+        "a=x-nv-vqos[0].fec.enable:yes",
+    ]
+    for refused in unsupported { assert negotiate(announce, refused)? == defaults }
+}
+
+test "the estimator handoff retains only explicit server settings" {
+    let handoff = engine.json.Object.new()
+    let notes = Notes.new()
+    let announce = build_announce(stream(), params())
+    let _ = negotiated_announce(announce, "a=x-nv-video[0].framePacing.jitterHistory.n:8\r\na=x-nv-video[0].framePacing.renderHistory.maxTimeUs:10000\r\n", mut handoff, mut notes)?
+    let .Some(estimator) = handoff.get_view("presentationEstimator") else { fail NotFound {} }
+    assert estimator.encode() == "{\"jitterN\":8,\"renderMaxTimeUs\":10000}"
+    let _ = negotiated_announce(announce, "", mut handoff, mut notes)?
+    assert handoff.finish().encode() == "{\"framePacingFeedbackMode\":1,\"presentationEstimator\":{}}"
+}
+
+test "the announce matches the official bundle baseline" {
+    let sdp = build_announce(stream(), params())
+    let present: Vec<str> = [
+        "a=x-nv-video[0].maxFPS:120\r\n", "a=x-nv-video[0].bitDepth:10\r\n", "a=x-nv-video[0].chromaFormat:0\r\n",
+        "a=x-nv-video[0].maxCodecProfile:3\r\n", "a=x-nv-video[0].maxCodecLevel:51\r\n", "a=x-nv-video[0].encoderCscMode:2\r\n",
+        "a=x-nv-vqos[0].bitStreamFormat:2\r\n", "a=x-nv-general.clientBundlePort:49006\r\n", "a=x-nv-packetPacing.maxDelayUs:4000\r\n",
+        "a=x-nv-general.rtcMicOnNativeBundle:1\r\n", "a=x-nv-mic.micSsrcConfig.senderSsrc:1\r\n", "\r\nt=0 0\r\nm=video 5004\r\n",
+    ]
+    for line in present { assert sdp.contains(line) }
+    let missing: Vec<str> = ["videoSplitEncodeStripsPerFrame", "grc.enable", "clientSupportHevc", "dynamicRangeMode"]
+    for name in missing { assert !sdp.contains(name) }
+    let hdr = build_announce(AnnounceStream { hdr: true, ..stream() }, AnnounceParams { microphone_available: false, qos_timings_v5: true, ..params() })
+    assert hdr.contains("a=x-nv-video[0].dynamicRangeMode:1\r\n") && !hdr.contains("rtcMicOnNativeBundle")
+    assert hdr.contains("framePacing.mode:2\r\n") && hdr.contains("framePacing.feedbackMode:0\r\n")
+}
+
+priv fn bitrate(settings: str) -> u64 fails { std.json.Bad } { advertised_bitrate_kbps(std.json.Value.parse(settings)?) }
+
+test "the advertised bitrate keeps the configured ceiling and floor" {
+    assert bitrate("{\"maxBitrateMbps\":200}")? == 200000
+    assert bitrate("{\"maxBitrateMbps\":0.22}")? == 220
+    assert bitrate("{\"maxBitrateMbps\":900}")? == 200000
+    assert bitrate("{\"maxBitrateMbps\":\"9\"}")? == 75000
+    let low = build_announce(AnnounceStream { bitrate_kbps: 220, ..stream() }, params())
+    assert read(low, "vqos[0].bw.minimumBitrateKbps") == "220"
+}
+
+test "stream choices prefer the accepted profile over settings" {
+    let settings = std.json.Value.parse("{\"codec\":\"h264\",\"resolution\":\"2560x1440\",\"fps\":60,\"saveBandwidth\":true}")?
+    let profile = std.json.Value.parse("{\"codec\":\"av1\",\"fps\":600,\"resolution\":\"3840X2160\",\"dynamicStreamingMode\":7}")?
+    assert negotiated_codec(.Some(profile), settings) == "AV1" && negotiated_codec(.None, settings) == "H264"
+    assert negotiated_fps(.Some(profile), settings) == 360 && negotiated_fps(.None, settings) == 60
+    assert resolution(.Some(profile), settings).0 == 3840 && resolution(.None, settings).1 == 1440
+    assert negotiated_dynamic_streaming_mode(.Some(profile), settings) == 1
+}

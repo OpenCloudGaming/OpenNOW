@@ -1,0 +1,107 @@
+/// What a CloudMatch answer means: accepted, refused, or a conflict with a running session.
+namespace core_gfn.cloudmatch
+
+/// NVIDIA's unified code for "session limit reached".
+const SESSION_LIMIT_CODE: u32 = 0x4AF1201E
+
+priv fn request_status(payload: core_app.json.Value) -> core_app.json.Ref from { payload } { payload.index("requestStatus") }
+
+priv fn status_description(payload: core_app.json.Value) -> str { request_status(payload).index("statusDescription").str_or("") }
+
+priv fn is_session_not_paused(payload: core_app.json.Value) -> bool {
+    wire_is(request_status(payload).index("statusCode"), 34) || status_description(payload).contains("SESSION_NOT_PAUSED")
+}
+
+priv fn is_session_conflict(payload: core_app.json.Value) -> bool {
+    wire_is(request_status(payload).index("statusCode"), 11)
+        || std.text.ascii_upper_str(status_description(payload)).contains("SESSION_LIMIT")
+        || gfn_error_code(request_status(payload).index("unifiedErrorCode")) == .Some(SESSION_LIMIT_CODE)
+        || gfn_error_code(payload.index("session").index("errorCode")) == .Some(SESSION_LIMIT_CODE)
+}
+
+/// A unified error code sent as an unsigned or signed number, or as decimal or hex text.
+priv fn gfn_error_code(value: core_app.json.Ref) -> Option<u32> {
+    let code: Option<u32> = match value.as_str() {
+        .Some(text) => error_code_text(core_services.text.trim(text))
+        .None => match value.as_i64() { .Some(number) => error_code_number(number), .None => .None }
+    }
+    if code == .Some(0) { .None } else { code }
+}
+
+/// The 32 bits of a number that fits `u32` or `i32`.
+priv fn error_code_number(number: i64) -> Option<u32> {
+    if number < -2147483648 || number > 4294967295 { .None } else { .Some(number.to_u32()) }
+}
+
+priv fn error_code_text(text: str) -> Option<u32> {
+    if text.starts_with("0x") || text.starts_with("0X") { return unsigned_u32(text[2..], 16) }
+    if text.starts_with("-") {
+        return match parse_i64(text) { .Some(number) => error_code_number(number), .None => .None }
+    }
+    let bytes: [u8] = text
+    for c in bytes { if !std.text.is_ascii_digit(c) { return unsigned_u32(text, 16) } }
+    unsigned_u32(text, 10)
+}
+
+/// `u32::from_str_radix`: digits after an optional `+`.
+priv fn unsigned_u32(text: str, radix: u64) -> Option<u32> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text }
+    if digits.is_empty() { return .None }
+    let total: u64 = 0
+    let bytes: [u8] = digits
+    for c in bytes {
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+            else { 99 }
+        if d >= radix { return .None }
+        total = total * radix + d
+        if total > 0xFFFFFFFF { return .None }
+    }
+    .Some(total.to_u32())
+}
+
+priv fn with_gfn_error_code(message: str, payload: core_app.json.Value) -> str {
+    let code = gfn_error_code(request_status(payload).index("unifiedErrorCode"))
+    if code.is_none() { code = gfn_error_code(payload.index("session").index("errorCode")) }
+    let .Some(number) = code else { return message.clone() }
+    let hex: str = ""
+    for i in 0..8u32 {
+        let digit = ((number >> (28 - i * 4)) & 15).to_u64()
+        hex.push("0123456789ABCDEF"[digit..digit + 1])
+    }
+    "$message (Error code: 0x$hex)"
+}
+
+priv fn cloudmatch_http_error(context: str, status: u16, payload: Option<view core_app.json.Value>) -> core_gfn.gfn.ServiceError {
+    let code = if status == 401 { "http_unauthorized" } else if status == 403 { "authentication_required" } else { "upstream_error" }
+    let message = "$context (${status_text(status)})"
+    let .Some(body) = payload else { return error(code, message) }
+    if request_status(body).index("statusDescription").as_str() is .Some(detail) { message = "$message: $detail" }
+    error(code, with_gfn_error_code(message, body))
+}
+
+/// The accepted payload, or the error for a refusal. `payload` is the body or why it is not JSON.
+priv fn validate_cloudmatch_response(context: str, status: u16, move payload: Result<core_app.json.Value, str>, allow_not_paused: bool) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    match move payload {
+        .Ok(body) => {
+            if allow_not_paused && status != 401 && status != 403 && is_session_not_paused(body) { return body }
+            if status < 200 || status > 299 { fail cloudmatch_http_error(context, status, .Some(body)) }
+            if !wire_is(request_status(body).index("statusCode"), 1) {
+                let description = request_status(body).index("statusDescription").str_or("CloudMatch rejected the request")
+                fail error("session_error", with_gfn_error_code(description, body))
+            }
+            body
+        }
+        .Err(cause) => {
+            if status < 200 || status > 299 { fail cloudmatch_http_error(context, status, .None) }
+            fail network("CloudMatch returned invalid JSON", cause)
+        }
+    }
+}
+
+/// HTTP statuses after which one more CloudMatch read can succeed. Session polling and discovery
+/// retry the same set.
+priv fn is_transient_status(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+}

@@ -1,0 +1,203 @@
+/// Decoded frames as textures in Qt's own command buffer: the part of the frame producer `platform`
+/// uses. The publisher thread makes a `LinuxGpuFrame`; Qt's render thread records it.
+namespace platform_linux
+
+/// Longest the publisher waits for the decoder to finish a frame.
+pub const DECODE_WAIT_TIMEOUT_NS: u64 = 1_000_000_000
+
+linear struct SharedProducerState {
+    render: Option<VulkanRenderDevice>
+    producer: Option<LinuxFrameProducer>
+}
+
+/// The entry points the publisher thread waits with, kept so that frames do not load them again.
+/// Qt's render thread never uses this.
+priv struct DecodeSync { instance: u64, device: vk.Device }
+
+/// What was made on Qt's device. Qt keeps a share and retires it before destroying the device.
+pub linear struct LinuxGpuRenderResources {
+    priv id: u64
+    priv state: Shared<Mutex<SharedProducerState>>
+}
+
+/// Whether both came from the same producer.
+pub fn LinuxGpuRenderResources.same(a: LinuxGpuRenderResources, b: LinuxGpuRenderResources) -> bool { a.id == b.id }
+
+pub fn LinuxGpuRenderResources.share(r: LinuxGpuRenderResources) -> LinuxGpuRenderResources {
+    LinuxGpuRenderResources { id: r.id, state: r.state.share() }
+}
+
+/// Destroys the resources. Call it on the render thread after submitting every command buffer that uses
+/// them. When the queue cannot be drained they are leaked, because the GPU may still be reading them.
+pub fn LinuxGpuRenderResources.retire(r: LinuxGpuRenderResources) needs { Host } fails { Error } {
+    let retired = r.state.with_mutex { mut state =>
+        state.render = .None
+        let current = std.mem.take(mut state.producer)
+        if move current is .Some(producer) { try producer.retire() } else { Result<(), Error>.Ok(()) }
+    }
+    retired?
+}
+
+priv fn LinuxFrameProducer.retire(move p: LinuxFrameProducer) needs { Host } fails { Error } {
+    let drained = try p.gpu.device.queue_wait_idle(p.render.queue)
+    if drained is .Err(failure) {
+        if failure.code != vk.ERROR_DEVICE_LOST {
+            let code = failure.code
+            // Nothing takes the box again, so the producer is never destroyed.
+            if std.hot.try_box_new(move p) is .Err(refused) { refused.release() }
+            fail RenderGpu.failure("retire Qt Vulkan resources", code)
+        }
+    }
+    p.release()
+}
+
+pub fn LinuxGpuRenderResources.release(move r: LinuxGpuRenderResources) needs { Host } {
+    let LinuxGpuRenderResources { state, .. } = move r
+    Shared.release_mutex_with(move state) { move last =>
+        let SharedProducerState { producer, .. } = move last
+        if move producer is .Some(p) { p.release() }
+    }
+}
+
+/// Turns decoded frames into ones Qt can record. Shares belong to one session.
+pub linear struct LinuxGpuFrameProducer {
+    priv resources: LinuxGpuRenderResources
+    priv decode_sync: Shared<Mutex<Option<DecodeSync>>>
+    priv sequence: Shared<Atomic<u64>>
+    priv slot_count: u32
+}
+
+/// `slot_count` is the most frames Qt has in flight.
+pub fn LinuxGpuFrameProducer.new(slot_count: u32) -> LinuxGpuFrameProducer fails { Error } {
+    LinuxFrameProducer.validate_slot_count(slot_count)?
+    LinuxGpuFrameProducer {
+        resources: LinuxGpuRenderResources {
+            id: std.sync.next_unique_id()
+            state: Shared.new_mutex(SharedProducerState { render: .None, producer: .None })
+        }
+        decode_sync: Shared.new_mutex(Option<DecodeSync>.None)
+        sequence: Shared.new_atomic<u64>(0)
+        slot_count
+    }
+}
+
+pub fn LinuxGpuFrameProducer.share(p: LinuxGpuFrameProducer) -> LinuxGpuFrameProducer {
+    LinuxGpuFrameProducer {
+        resources: p.resources.share()
+        decode_sync: p.decode_sync.share()
+        sequence: p.sequence.share()
+        slot_count: p.slot_count
+    }
+}
+
+pub fn LinuxGpuFrameProducer.release(move p: LinuxGpuFrameProducer) needs { Host } {
+    let LinuxGpuFrameProducer { resources, decode_sync, sequence, .. } = move p
+    resources.release()
+    Shared.release_mutex(move decode_sync)
+    Shared.release_atomic(move sequence)
+}
+
+/// Waits for the decoder to finish `frame`. Call it on the publisher thread; it holds no lock Qt's render
+/// thread needs.
+pub fn LinuxGpuFrameProducer.frame(p: LinuxGpuFrameProducer, move frame: DecodedVideoFrame) -> LinuxGpuFrame needs { Host } fails { Error } {
+    let ready = try p.wait_for_decoder(frame)
+    if move ready is .Err(e) {
+        frame.release()
+        fail e
+    }
+    LinuxGpuFrame {
+        width: frame.format.width
+        height: frame.format.height
+        timestamp_us: frame.timestamp_us
+        source: Shared.new_mutex(move frame)
+        producer: p.share()
+        sequence: p.sequence.with { s => s.fetch_add(1, .Relaxed) } + 1
+    }
+}
+
+priv fn LinuxGpuFrameProducer.wait_for_decoder(p: LinuxGpuFrameProducer, frame: DecodedVideoFrame) needs { Host } fails { Error } {
+    frame.validate()?
+    if frame.dmabuf is .Some(dmabuf) {
+        if dmabuf.is_sand() { dmabuf.wait_ready(DECODE_WAIT_TIMEOUT_NS)? }
+    }
+    if frame.vulkan is .Some(vulkan) {
+        if vulkan.completed_gpu_copy { return }
+        let waited = p.decode_sync.with_mutex { mut sync => try DecodeSync.wait(mut sync, vulkan) }
+        waited?
+    }
+}
+
+priv fn DecodeSync.wait(mut sync: Option<DecodeSync>, frame: VulkanVideoFrame) needs { Host } fails { Error } {
+    let known = if sync is .Some(s) { s.instance == frame.instance && s.device.handle == frame.device } else { false }
+    if !known {
+        let entry = match vk.Entry.load() {
+            .Ok(loaded) => loaded,
+            .Err(reason) => fail Error.backend(.Vulkan, reason.clone()),
+        }
+        sync = .Some(DecodeSync { instance: frame.instance, device: entry.instance(frame.instance).device(frame.device) })
+    }
+    let .Some(current) = sync else { return }
+    let code = frame.timeline_waits()?.wait(current.device, DECODE_WAIT_TIMEOUT_NS)
+    if code != vk.SUCCESS { fail RenderGpu.failure("publisher wait for Vulkan decoder frame", code) }
+}
+
+/// A finished decoded frame waiting for Qt to draw it.
+pub linear struct LinuxGpuFrame {
+    priv source: Shared<Mutex<DecodedVideoFrame>>
+    priv producer: LinuxGpuFrameProducer
+    priv sequence: u64
+    priv width: u32
+    priv height: u32
+    priv timestamp_us: u64
+}
+
+pub fn LinuxGpuFrame.width(f: LinuxGpuFrame) -> u32 { f.width }
+pub fn LinuxGpuFrame.height(f: LinuxGpuFrame) -> u32 { f.height }
+/// Counts up from 1 within one producer.
+pub fn LinuxGpuFrame.sequence(f: LinuxGpuFrame) -> u64 { f.sequence }
+
+pub fn LinuxGpuFrame.presentation_time_ns(f: LinuxGpuFrame) -> u64 {
+    if f.timestamp_us > std.u64.MAX / 1000 { std.u64.MAX } else { f.timestamp_us * 1000 }
+}
+
+/// A share of what Qt must retire before it destroys its device.
+pub fn LinuxGpuFrame.render_resources(f: LinuxGpuFrame) -> LinuxGpuRenderResources { f.producer.resources.share() }
+
+pub fn LinuxGpuFrame.release(move f: LinuxGpuFrame) needs { Host } {
+    let LinuxGpuFrame { source, producer, .. } = move f
+    DecodedVideoFrame.release_shared(move source)
+    producer.release()
+}
+
+/// Records the conversion before Qt begins the render pass that draws it. `command_buffer` must be
+/// recording outside a render pass, on Qt's render thread, and be submitted to `device.queue`.
+/// `frame_slot` is Qt's current in-flight slot. Qt must have retired the resources of a previous device.
+pub fn LinuxGpuFrame.record(
+    f: LinuxGpuFrame, device: VulkanRenderDevice, command_buffer: u64, frame_slot: u32,
+) -> RecordedGpuFrame needs { Host } fails { Error } {
+    let slot_count = f.producer.slot_count
+    let recorded = f.producer.resources.state.with_mutex { mut state =>
+        try state.record(f.source, slot_count, device, command_buffer, frame_slot)
+    }
+    recorded?
+}
+
+fn SharedProducerState.record(
+    mut state: SharedProducerState, source: Shared<Mutex<DecodedVideoFrame>>, slot_count: u32, device: VulkanRenderDevice, command: u64, slot: u32,
+) -> RecordedGpuFrame needs { Host } fails { Error } {
+    if state.render != .Some(device) {
+        if state.producer is .Some(_) { fail Error.invalid("previous Qt device must be retired before recording on a new device") }
+        state.render = .None
+    }
+    let current = std.mem.take(mut state.producer)
+    let producer = match move current {
+        .Some(existing) => move existing,
+        .None => LinuxFrameProducer.new_with_slots(device, slot_count)?,
+    }
+    state.render = .Some(device)
+    let recorded = try producer.record_frame(source, command, slot)
+    if recorded is .Err(.DeviceLost { .. }) { producer.device_lost = true }
+    let stale = std.mem.replace(mut state.producer, .Some(move producer))
+    if move stale is .Some(other) { other.release() }
+    recorded?
+}

@@ -1,0 +1,19 @@
+namespace core_app.version
+
+test "application version is semver" {
+    assert (try semver.Version.parse(APPLICATION_VERSION)).is_ok()
+}
+
+test "update channel follows build identity" {
+    assert update_channel("1.0.0-nightly.123.2") == "nightly"
+    for version in ["1.0.0", "1.0.0-beta.1", "1.0.0+nightly", "invalid"] {
+        assert update_channel(version) == "stable"
+    }
+}
+
+test "nightly version preserves run and attempt" {
+    let version = semver.Version.parse("1.0.0-nightly.123456.2")?
+    assert version.major == 1 && version.minor == 0 && version.patch == 0
+    assert "${version.pre}" == "nightly.123456.2"
+    assert version.to_str() == "1.0.0-nightly.123456.2"
+}

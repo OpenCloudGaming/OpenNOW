@@ -1,0 +1,160 @@
+namespace core_services.push
+
+/// A file in the data directory that replaces the bundled configuration.
+pub const FILE_NAME: str = "push.json"
+const MAXIMUM_FILE_BYTES: u64 = 64 * 1024
+
+/// The Firebase project that messages come through.
+@derive(Eq)
+pub struct Identity {
+    pub project_id: str
+    pub api_key: str
+    pub sender_id: str
+    pub app_id: str
+    pub firebase_app_id: str
+    pub vapid_key: str
+}
+
+@derive(Eq)
+pub struct Endpoints {
+    pub checkin: str = "https://android.clients.google.com/checkin"
+    pub c2dm: str = "https://android.clients.google.com/c2dm/register3"
+    pub fis: str = "https://firebaseinstallations.googleapis.com/v1"
+    pub fcm_registration: str = "https://fcmregistrations.googleapis.com/v1"
+    pub fcm_send: str = "https://fcm.googleapis.com/fcm/send"
+    pub messages_host: str = "mtalk.google.com"
+    pub messages_port: u16 = 5228
+    /// NVIDIA's service that sends the messages.
+    pub pns: str
+    pub pns_client_id: str
+}
+
+/// How long the worker waits for things, in milliseconds.
+@derive(Copy, Eq)
+pub struct Timing {
+    pub request_ms: u64 = 10_000
+    pub connect_ms: u64 = 20_000
+    pub login_ms: u64 = 20_000
+    pub heartbeat_ms: u64 = 600_000
+    pub minimum_heartbeat_ms: u64 = 30_000
+    pub maximum_heartbeat_ms: u64 = 1_680_000
+    pub heartbeat_answer_ms: u64 = 60_000
+    /// How long changes of one kind are collected into one event.
+    pub collect_ms: u64 = 2_000
+    pub first_retry_ms: u64 = 2_000
+    pub last_retry_ms: u64 = 60_000
+}
+
+@derive(Eq)
+pub struct Config {
+    pub endpoints: Endpoints
+    pub identity: Identity
+    /// The only login provider whose accounts use this configuration.
+    pub provider_id: str
+    pub device_id: str
+    pub timing: Timing = Timing {}
+}
+
+/// The configuration for an account of `provider_id`: the file's, or without a file the bundled one.
+/// A file that cannot be used switches push off instead of falling back.
+pub fn load_config(data_dir: str, provider_id: str, device_id: str) -> Option<Config> needs { std.sys.Fs } {
+    let path = core_services.files.join(data_dir, FILE_NAME)
+    match try std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) {
+        .Err(e) => return if e.kind is .NotFound { .Some(bundled_config(provider_id, device_id)) } else { .None }
+        .Ok(_) => {}
+    }
+    // Opening a pipe would wait for a writer.
+    if !core_services.files.is_file(path) { return .None }
+    let bytes = read_at_most(path, MAXIMUM_FILE_BYTES)?
+    let raw = core_app.json.parse(bytes) catch { core_app.json.Error { .. } => return .None }
+    if !raw.is_array() { return config_from(raw.root(), provider_id, device_id) }
+    for i in 0..raw.len() {
+        if raw.index_at(i).index("providerIdpId").is_str(provider_id) { return config_from(raw.index_at(i), provider_id, device_id) }
+    }
+    .None
+}
+
+/// `None` when the file is longer.
+priv fn read_at_most(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+    let .Some(fd) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while out.len() <= limit {
+        let count: Option<u64> = try std.sys.Fs.read_at(fd, out.len(), limit + 1 - out.len(), mut out)
+        if count? == 0 { return .Some(std.bytes.Bytes.into_vec(move out)) }
+    }
+    .None
+}
+
+priv fn config_from(raw: core_app.json.Ref, provider_id: str, device_id: str) -> Option<Config> {
+    let enabled = raw.index("enabled")
+    if enabled.get().is_some() && !enabled.is_true() { return .None }
+    if field(raw, "providerIdpId")? != provider_id { return .None }
+    let server = field(raw, "pnsServer")?
+    let pns = pns_base(server, field(raw, "pnsVersion") ?? "v1")
+    if !is_usable_base(server) || !is_usable_base(pns) { return .None }
+    .Some(Config {
+        endpoints: Endpoints { pns, pns_client_id: field(raw, "pnsClientId")? }
+        identity: Identity {
+            project_id: field(raw, "projectId")?
+            api_key: field(raw, "apiKey")?
+            sender_id: field(raw, "senderId")?
+            app_id: field(raw, "appId")?
+            firebase_app_id: field(raw, "firebaseAppId")?
+            vapid_key: field(raw, "vapidKey") ?? ""
+        }
+        provider_id: provider_id.clone()
+        device_id: device_id.clone()
+    })
+}
+
+/// A text field that is not blank.
+priv fn field(raw: core_app.json.Ref, name: str) -> Option<str> {
+    let text = raw.index(name).str_or("")
+    let trimmed = core_services.text.trim(text).to_owned()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn pns_base(server: str, version: str) -> str { "${without_last_slashes(server)}/${without_slashes(version)}" }
+
+priv fn without_last_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[..end]
+}
+
+priv fn without_slashes(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == '/' { start += 1 }
+    without_last_slashes(text[start..])
+}
+
+/// An `https` address that carries neither credentials nor parameters.
+priv fn is_usable_base(base: str) -> bool {
+    let url = std.url.parse(base) catch { std.Malformed { .. } => return false }
+    url.scheme == "https" && !url.host.is_empty() && url.username().is_empty() && url.password().is_empty() && url.query.is_none() && url.fragment.is_none()
+}
+
+/// Names the account and configuration that a registration was made for.
+priv fn fingerprint_of(c: Config, account: str) -> str needs { base.crypto.Native } {
+    let i = c.identity
+    base.crypto.sha256_hex("opennow-push-registration\0$account\0${c.device_id}\0${i.project_id}\0${i.api_key}\0${i.sender_id}\0${i.app_id}\0${i.firebase_app_id}\0${i.vapid_key}\0${c.endpoints.pns}\0${c.endpoints.pns_client_id}")
+}
+
+/// GeForce NOW's own values, which its web client carries openly.
+pub fn bundled_config(provider_id: str, device_id: str) -> Config {
+    Config {
+        endpoints: Endpoints { pns: "https://pns.geforcenow.com/v1", pns_client_id: "ec7e38d4-03af-4b58-b131-cfb0495903ab" }
+        identity: Identity {
+            project_id: "nv-pushnotificationss-20220823"
+            api_key: "AIzaSyCyGIQv16BXoVfMOSXesGclbZnC6krMBmU"
+            sender_id: "950535643107"
+            app_id: "nv-pushnotificationss-20220823"
+            firebase_app_id: "1:950535643107:web:a2e08529da36c9456e0ad6"
+            vapid_key: "BKXL_5beeXnhyvgZV-1BzEB6DH-bYL9gsql510ilbB8gYBxJavlpdHPF6VtjyrmowsskhD3qn72uvIMhiffB6UY"
+        }
+        provider_id: provider_id.clone()
+        device_id: device_id.clone()
+    }
+}

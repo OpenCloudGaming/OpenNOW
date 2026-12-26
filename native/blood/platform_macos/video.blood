@@ -1,0 +1,459 @@
+/// VideoToolbox decode into retained, IOSurface-backed pixel buffers.
+namespace platform_macos
+
+pub const PIXEL_FORMAT_420V: u32 = 0x34323076
+pub const PIXEL_FORMAT_420F: u32 = 0x34323066
+pub const PIXEL_FORMAT_X420: u32 = 0x78343230
+pub const PIXEL_FORMAT_XF20: u32 = 0x78663230
+pub const PIXEL_FORMAT_X444: u32 = 0x78343434
+pub const PIXEL_FORMAT_XF44: u32 = 0x78663434
+const CODEC_AV1: u32 = 0x61763031
+priv const CF_NUMBER_SINT32: i64 = 3
+priv const CF_STRING_UTF8: u32 = 0x0800_0100
+priv const DECODE_ASYNCHRONOUSLY: u32 = 1
+
+/// One decoded picture. `image` is a retained `CVPixelBuffer` nobody writes to again; whoever
+/// holds the frame last calls `DecodedFrame.release`.
+pub struct DecodedFrame {
+    pub image: Ref
+    pub width: u32
+    pub height: u32
+    pub color_space: VideoColorSpace
+    pub transfer: VideoTransfer
+    pub minimum_frame_duration_seconds: f64
+    pub timestamp_100ns: i64
+}
+
+pub fn DecodedFrame.release(move f: DecodedFrame) needs { Cf } { Cf.release(f.image) }
+
+/// Where decoded frames go. Each holder has its own share.
+pub linear enum DecodedFrameOutput {
+    PresentationQueue { queue: BoundedQueue<DecodedFrame> }
+    EmbeddedMailbox { mailbox: LatestMailbox<DecodedFrame>, frame_ready: Option<std.sync.Sink<()>> }
+}
+
+pub fn DecodedFrameOutput.share(o: DecodedFrameOutput) -> DecodedFrameOutput {
+    match o {
+        .PresentationQueue(queue) => .PresentationQueue(queue.share())
+        .EmbeddedMailbox { mailbox, frame_ready } => .EmbeddedMailbox {
+            mailbox: mailbox.share()
+            frame_ready: if frame_ready is .Some(sink) { .Some(sink.share()) } else { .None }
+        }
+    }
+}
+
+pub fn DecodedFrameOutput.release(move o: DecodedFrameOutput) needs { Cf } {
+    match move o {
+        .PresentationQueue(queue) => {
+            let left = BoundedQueue.release(move queue)
+            while left.pop_front() is .Some(frame) { DecodedFrame.release(move frame) }
+        }
+        .EmbeddedMailbox { mailbox, frame_ready } => {
+            if LatestMailbox.release(move mailbox) is .Some(frame) { DecodedFrame.release(move frame) }
+            match move frame_ready {
+                .Some(sink) => std.sync.Sink.release(move sink)
+                .None => ()
+            }
+        }
+    }
+}
+
+/// True when an older frame, or this one after close, was dropped.
+priv fn DecodedFrameOutput.publish(o: DecodedFrameOutput, move frame: DecodedFrame) -> bool needs { Cf } {
+    match o {
+        .PresentationQueue(queue) => match move queue.push_drop_oldest(move frame) {
+            .Pushed => false
+            .Replaced(stale) => {
+                DecodedFrame.release(move stale)
+                true
+            }
+            .Closed(refused) => {
+                DecodedFrame.release(move refused)
+                true
+            }
+        }
+        .EmbeddedMailbox { mailbox, frame_ready } => {
+            let stale = mailbox.replace(move frame)
+            if frame_ready is .Some(sink) { let _ = sink.try_send(()) }
+            match move stale {
+                .Some(old) => {
+                    DecodedFrame.release(move old)
+                    true
+                }
+                .None => false
+            }
+        }
+    }
+}
+
+/// Drops every frame nobody has taken yet and returns how many.
+pub fn DecodedFrameOutput.clear(o: DecodedFrameOutput) -> u64 needs { Cf } {
+    match o {
+        .PresentationQueue(queue) => {
+            let stale = queue.clear()
+            let dropped = stale.len()
+            while stale.pop_front() is .Some(frame) { DecodedFrame.release(move frame) }
+            dropped
+        }
+        .EmbeddedMailbox { mailbox, .. } => match move mailbox.take() {
+            .Some(frame) => {
+                DecodedFrame.release(move frame)
+                1
+            }
+            .None => 0
+        }
+    }
+}
+
+/// Admission to VideoToolbox. Work beyond the limit is refused, never queued.
+pub struct InFlight {
+    priv count: Atomic<u64>
+    priv maximum: u64
+}
+
+pub fn InFlight.new(maximum: u64) -> InFlight { InFlight { count: Atomic.new(0), maximum } }
+
+pub fn InFlight.try_acquire(f: InFlight) -> bool {
+    let count = f.count.load(.Acquire)
+    while count < f.maximum {
+        let (seen, swapped) = f.count.compare_exchange(count, count + 1, .AcqRel, .Acquire)
+        if swapped { return true }
+        count = seen
+    }
+    false
+}
+
+pub fn InFlight.release(f: InFlight) { let _ = f.count.fetch_sub(1, .AcqRel) }
+
+/// What the decode callback may touch. It lives in a shared box until VideoToolbox has returned
+/// from its last callback.
+priv linear struct CallbackContext {
+    output: DecodedFrameOutput
+    telemetry: Telemetry
+    in_flight: Shared<InFlight>
+    color_space: VideoColorSpace
+    bit_depth: VideoBitDepth
+    chroma: VideoChroma
+    transfer: VideoTransfer
+}
+
+/// Serialized by its owner: VideoToolbox sessions have no thread affinity, but submit,
+/// reconfigure and release must not overlap.
+pub linear struct VideoDecoder {
+    priv session: Ref
+    priv description: Ref
+    priv context: u64
+    priv telemetry: Telemetry
+    priv in_flight: Shared<InFlight>
+}
+
+shareable extern service DecoderSymbols {
+    @c_symbol("opennow_blood_macos_decoded")
+    fn decoded() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, i32, u32, Option<Ref>, move CmTime, move CmTime) -> ()>;
+}
+
+@target(os: "macos")
+@c_fn("opennow_blood_macos_decoded")
+pub fn decoded_callback(refcon: Option<std.ffi.Ptr<u8>>, _source: Option<std.ffi.Ptr<u8>>, status: i32, _flags: u32, image: Option<Ref>, move presentation: CmTime, move duration: CmTime) {
+    let .Some(context) = refcon else { return }
+    provide { Cf, Media } { decoded(context.raw(), status, image, presentation, duration) }
+}
+
+priv fn decoded(handle: u64, status: i32, image: Option<Ref>, presentation: CmTime, duration: CmTime) needs { Cf, Media } {
+    let _ = with_context<CallbackContext, ()>(handle) { context =>
+        accept(context, status, image, presentation, duration)
+        context.in_flight.with { f => f.release() }
+    }
+}
+
+priv fn accept(context: CallbackContext, status: i32, image: Option<Ref>, presentation: CmTime, duration: CmTime) needs { Cf, Media } {
+    let failure: Option<i32> = if status == 0 { .None } else { .Some(status) }
+    if status != 0 || image.is_none() {
+        context.telemetry.counters.with { c => count(c.video_decode_errors, 1) }
+        context.telemetry.failures.video_decode_failed(failure)
+        return
+    }
+    let .Some(buffer) = image else { return }
+    let pixel_format = Media.pixel_format(buffer)
+    if !preserves_format(context.bit_depth, context.chroma, pixel_format) {
+        context.telemetry.counters.with { c => count(c.video_decode_errors, 1) }
+        context.telemetry.failures.report_fatal(.VideoToolbox, "VideoToolbox did not preserve negotiated depth/chroma: pixel format ${hex8(pixel_format)}")
+        return
+    }
+    let _ = Cf.retain(buffer)
+    let frame = DecodedFrame {
+        image: buffer
+        width: clamp_u32(Media.plane_width(buffer, 0), 0)
+        height: clamp_u32(Media.plane_height(buffer, 0), 0)
+        color_space: context.color_space
+        transfer: context.transfer
+        minimum_frame_duration_seconds: frame_duration_seconds(duration)
+        timestamp_100ns: time_to_100ns(presentation)
+    }
+    context.telemetry.counters.with { c => count(c.video_decoded, 1) }
+    context.telemetry.failures.video_decode_succeeded()
+    if context.output.publish(move frame) {
+        context.telemetry.counters.with { c =>
+            count(c.video_frames_dropped, 1)
+            count(c.video_decoded_queue_dropped, 1)
+        }
+    }
+}
+
+pub fn preserves_format(bit_depth: VideoBitDepth, chroma: VideoChroma, pixel_format: u32) -> bool {
+    match (bit_depth, chroma) {
+        (.Ten, .Yuv444) => pixel_format == PIXEL_FORMAT_X444 || pixel_format == PIXEL_FORMAT_XF44
+        (.Ten, .Yuv420) => pixel_format == PIXEL_FORMAT_X420 || pixel_format == PIXEL_FORMAT_XF20
+        (.Eight, .Yuv420) => true
+        (.Eight, .Yuv444) => false
+    }
+}
+
+priv fn hex8(value: u32) -> str {
+    let digits = "0123456789abcdef"
+    let text = "0x"
+    for shift in [28u32, 24, 20, 16, 12, 8, 4, 0] {
+        let digit = ((value >> shift) & 15).to_u64()
+        text.push(digits[digit..digit + 1])
+    }
+    text
+}
+
+pub fn frame_duration_seconds(duration: CmTime) -> f64 {
+    if duration.value <= 0 || duration.timescale <= 0 { return 1.0 / 60.0 }
+    let seconds = duration.value.to_f64() / duration.timescale.to_f64()
+    std.f64.min(std.f64.max(seconds, 1.0 / 360.0), 1.0 / 24.0)
+}
+
+pub fn time_to_100ns(time: CmTime) -> i64 {
+    if time.timescale <= 0 { return 0 }
+    let scale = time.timescale.to_i64()
+    let whole = time.value / scale
+    let part = time.value % scale * 10_000_000 / scale
+    if time.value >= 0 {
+        if whole > (std.i64.MAX - part) / 10_000_000 { return std.i64.MAX }
+    } else if whole < (std.i64.MIN - part) / 10_000_000 {
+        return std.i64.MIN
+    }
+    whole * 10_000_000 + part
+}
+
+/// The depth to ask VideoToolbox for, or why this format cannot be decoded and shown.
+pub fn checked_bit_depth(format: VideoFormat, bitstream_depth: Option<i32>, for_presenter: bool) -> VideoBitDepth fails { BackendError } {
+    let demanding = format.chroma() == .Yuv444 || format.transfer() == .Pq
+    if for_presenter && demanding { fail .Metal("HDR and 4:4:4 require embedded Metal presentation") }
+    let bit_depth = format.destination_bit_depth(bitstream_depth) catch { error => fail .Format(error) }
+    if demanding && bit_depth != .Ten { fail .Metal("4:4:4 and HDR require ten-bit output") }
+    if format.transfer() == .Pq && format.color_space() != .Bt2020 { fail .Metal("PQ output requires negotiated BT.2020 color") }
+    bit_depth
+}
+
+/// Takes its shares of `output` and `telemetry` even when it fails.
+pub fn VideoDecoder.new(format: VideoFormat, move output: DecodedFrameOutput, move telemetry: Telemetry, maximum_in_flight: u64) -> VideoDecoder needs { Cf, Media, Toolbox, DecoderSymbols, std.sys.Stdio } fails { BackendError } {
+    match try described_format(format, output is .PresentationQueue(_)) {
+        .Ok(described) => VideoDecoder.open(format, described.0, described.1, move output, move telemetry, maximum_in_flight)?
+        .Err(error) => {
+            DecodedFrameOutput.release(move output)
+            Telemetry.release(move telemetry)
+            fail error
+        }
+    }
+}
+
+priv fn described_format(format: VideoFormat, for_presenter: bool) -> (Ref, VideoBitDepth) needs { Cf, Media } fails { BackendError } {
+    let description = create_format_description(format)?
+    let bit_depth = checked_bit_depth(format, bits_per_component(description), for_presenter) catch {
+        error => {
+            Cf.release(description)
+            fail error
+        }
+    }
+    (description, bit_depth)
+}
+
+priv fn VideoDecoder.open(format: VideoFormat, description: Ref, bit_depth: VideoBitDepth, move output: DecodedFrameOutput, move telemetry: Telemetry, maximum_in_flight: u64) -> VideoDecoder needs { Cf, Media, Toolbox, DecoderSymbols, std.sys.Stdio } fails { BackendError } {
+    let in_flight = Shared.new(InFlight.new(maximum_in_flight))
+    let context = std.hot.try_box_new_shared<CallbackContext>(CallbackContext {
+        output: move output
+        telemetry: telemetry.share()
+        in_flight: in_flight.share()
+        color_space: format.color_space()
+        bit_depth
+        chroma: format.chroma()
+        transfer: format.transfer()
+    })
+    match move context {
+        .Ok(handle) => {
+            let session = create_session(description, bit_depth, format.chroma(), handle) catch {
+                error => {
+                    release_context(handle)
+                    Cf.release(description)
+                    Shared.release(move in_flight)
+                    Telemetry.release(move telemetry)
+                    fail error
+                }
+            }
+            VideoDecoder { session, description, context: handle, telemetry: move telemetry, in_flight: move in_flight }
+        }
+        .Err(refused) => {
+            CallbackContext.release(move refused)
+            Cf.release(description)
+            Shared.release(move in_flight)
+            Telemetry.release(move telemetry)
+            fail .Metal("failed to allocate the VideoToolbox callback context")
+        }
+    }
+}
+
+priv fn CallbackContext.release(move c: CallbackContext) needs { Cf } {
+    let CallbackContext { output, telemetry, in_flight, color_space: _, bit_depth: _, chroma: _, transfer: _ } = move c
+    DecodedFrameOutput.release(move output)
+    Telemetry.release(move telemetry)
+    Shared.release(move in_flight)
+}
+
+priv fn release_context(handle: u64) needs { Cf } {
+    match move std.hot.try_box_into_inner<CallbackContext>(handle) {
+        .Some(context) => CallbackContext.release(move context)
+        .None => ()
+    }
+}
+
+priv fn create_session(description: Ref, bit_depth: VideoBitDepth, chroma: VideoChroma, context: u64) -> Ref needs { Cf, Media, Toolbox, DecoderSymbols, std.sys.Stdio } fails { BackendError } {
+    let pixel_format: [i32; 1] = [match (bit_depth, chroma) {
+        (.Ten, .Yuv444) => PIXEL_FORMAT_X444.to_i32()
+        (.Ten, .Yuv420) => PIXEL_FORMAT_X420.to_i32()
+        (.Eight, _) => PIXEL_FORMAT_420V.to_i32()
+    }]
+    let .Some(number) = Cf.number(.None, CF_NUMBER_SINT32, pixel_format) else { fail .Metal("failed to create CV pixel format number") }
+    defer Cf.release(number)
+    let empty = make_dictionary([], [])?
+    defer Cf.release(empty)
+    let yes = constant(Cf.true_value())
+    let destination = make_dictionary([constant(Media.pixel_format_key()), constant(Media.metal_key()), constant(Media.surface_key())], [number, yes, empty])?
+    defer Cf.release(destination)
+    let decoder = make_dictionary([constant(Toolbox.require_hardware_key())], [yes])?
+    defer Cf.release(decoder)
+    let record = DecompressionCallbackRecord { callback: DecoderSymbols.decoded(), refcon: context }
+    let opened: Option<Ref> = .None
+    let status = Toolbox.create(.None, description, .Some(decoder), .Some(destination), record, mut opened)
+    let session = created("VTDecompressionSessionCreate", status, opened)?
+    let hinted = Toolbox.set_property(session, constant(Toolbox.real_time_key()), yes)
+    if hinted != 0 { std.sys.Stdio.eprintln("VideoToolbox declined the real-time decode hint: OSStatus $hinted") }
+    session
+}
+
+/// False when the in-flight limit is reached. The access unit is copied before this returns.
+pub fn VideoDecoder.submit(d: VideoDecoder, access_unit: [u8], timing: FrameTiming) -> bool needs { Media, Toolbox, Cf } fails { BackendError } {
+    let admitted = d.in_flight.with { f => f.try_acquire() }
+    if !admitted { return false }
+    submit_admitted(d, access_unit, timing) catch {
+        error => {
+            let status: Option<i32> = if error is .AppleApi { status, .. } { .Some(status) } else { .None }
+            d.in_flight.with { f => f.release() }
+            d.telemetry.counters.with { c => count(c.video_decode_errors, 1) }
+            d.telemetry.failures.video_decode_failed(status)
+            fail error
+        }
+    }
+    true
+}
+
+priv fn submit_admitted(d: VideoDecoder, access_unit: [u8], timing: FrameTiming) needs { Media, Toolbox, Cf } fails { BackendError } {
+    let length = access_unit.len()
+    let allocated: Option<Ref> = .None
+    let block_status = Media.block_buffer(.None, .None, length, .None, .None, 0, length, 0, mut allocated)
+    let block = created("CMBlockBufferCreateWithMemoryBlock", block_status, allocated)?
+    defer Cf.release(block)
+    check_status("CMBlockBufferReplaceDataBytes", Media.replace_bytes(access_unit, block, 0, length))?
+    let sample_timing = CmSampleTiming {
+        duration: CmTime { value: timing.duration_value, timescale: timing.timescale, flags: 1, epoch: 0 }
+        presentation: CmTime { value: timing.presentation_value, timescale: timing.timescale, flags: 1, epoch: 0 }
+        decode: CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 }
+    }
+    let sampled: Option<Ref> = .None
+    let sample_status = Media.sample_ready(.None, block, d.description, 1, 1, sample_timing, 1, [length], mut sampled)
+    let sample = created("CMSampleBufferCreateReady", sample_status, sampled)?
+    defer Cf.release(sample)
+    check_status("VTDecompressionSessionDecodeFrame", Toolbox.decode(d.session, sample, DECODE_ASYNCHRONOUSLY, .None, .None))?
+}
+
+/// Blocks until every submitted frame has been through the callback.
+pub fn VideoDecoder.wait(d: VideoDecoder) -> i32 needs { Toolbox } { Toolbox.wait(d.session) }
+
+/// Waits for the callbacks to finish, so the callback context can be freed safely.
+pub fn VideoDecoder.release(move d: VideoDecoder) needs { Cf, Toolbox } {
+    let VideoDecoder { session, description, context, telemetry, in_flight } = move d
+    let _ = Toolbox.wait(session)
+    Toolbox.invalidate(session)
+    Cf.release(session)
+    Cf.release(description)
+    release_context(context)
+    Telemetry.release(move telemetry)
+    Shared.release(move in_flight)
+}
+
+priv fn bits_per_component(description: Ref) -> Option<i32> needs { Cf, Media } {
+    let .Some(value) = Media.extension(description, constant(Media.bits_per_component_key())) else { return .None }
+    if Cf.type_of(value) != Cf.number_type() { return .None }
+    let depth: i32 = 0
+    if Cf.number_value(value, CF_NUMBER_SINT32, mut depth) == 0 { return .None }
+    .Some(depth)
+}
+
+priv fn keep_alive<T>(_value: T) {}
+
+priv fn create_format_description(format: VideoFormat) -> Ref needs { Cf, Media } fails { BackendError } {
+    match format {
+        .H264(h264) => {
+            let sps = h264.parameter_sets.sequence()
+            let pps = h264.parameter_sets.picture()
+            let sets: [std.ffi.Ptr<u8>; 2] = [Media.address(sps, sps, 0), Media.address(pps, pps, 0)]
+            let described: Option<Ref> = .None
+            let status = Media.h264_description(.None, 2, sets, [sps.len(), pps.len()], 4, mut described)
+            keep_alive(sps)
+            keep_alive(pps)
+            created("CMVideoFormatDescriptionCreateFromH264ParameterSets", status, described)?
+        }
+        .H265(h265) => {
+            let vps = h265.parameter_sets.video()
+            let sps = h265.parameter_sets.sequence()
+            let pps = h265.parameter_sets.picture()
+            let sets: [std.ffi.Ptr<u8>; 3] = [Media.address(vps, vps, 0), Media.address(sps, sps, 0), Media.address(pps, pps, 0)]
+            let described: Option<Ref> = .None
+            let status = Media.h265_description(.None, 3, sets, [vps.len(), sps.len(), pps.len()], 4, .None, mut described)
+            keep_alive(vps)
+            keep_alive(sps)
+            keep_alive(pps)
+            created("CMVideoFormatDescriptionCreateFromHEVCParameterSets", status, described)?
+        }
+        .Av1(av1) => {
+            let name = make_string("av1C")?
+            defer Cf.release(name)
+            let record = av1.codec_configuration()
+            let .Some(data) = Cf.data(.None, record, record.len().to_i64()) else { fail .Metal("failed to create the AV1 codec configuration data") }
+            defer Cf.release(data)
+            let atoms = make_dictionary([name], [data])?
+            defer Cf.release(atoms)
+            let extensions = make_dictionary([constant(Media.atoms_key())], [atoms])?
+            defer Cf.release(extensions)
+            let described: Option<Ref> = .None
+            let status = Media.video_description(.None, CODEC_AV1, av1.width(), av1.height(), .Some(extensions), mut described)
+            created("CMVideoFormatDescriptionCreate(AV1)", status, described)?
+        }
+    }
+}
+
+pub fn make_dictionary(keys: [Ref], values: [Ref]) -> Ref needs { Cf } fails { BackendError } {
+    let .Some(dictionary) = Cf.dictionary(.None, keys, values, keys.len().to_i64(), Cf.key_callbacks(), Cf.value_callbacks()) else {
+        fail .Metal("failed to create CoreFoundation dictionary")
+    }
+    dictionary
+}
+
+pub fn make_string(text: str) -> Ref needs { Cf } fails { BackendError } {
+    let .Some(string) = Cf.string(.None, std.bytes.of_str(text), text.len().to_i64(), CF_STRING_UTF8, 0) else {
+        fail .Metal("failed to create CoreFoundation string")
+    }
+    string
+}

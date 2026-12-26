@@ -1,0 +1,277 @@
+/// The Raspberry Pi decoder's SAND128 buffers: 128-byte-wide columns no Vulkan image layout matches.
+/// They are imported as plain buffers and copied column by column into NV12 images.
+namespace platform_linux
+
+pub const DRM_FORMAT_P030: u32 = 0x30333050
+/// Broadcom's SAND128 modifier with a zero column height.
+pub const SAND128: u64 = 0x0700000000000004
+/// Where a modifier carries the column height.
+priv const SAND_HEIGHT_MASK: u64 = 0x00ffffffffffff00
+priv const SAND_COLUMN: u64 = 128
+
+priv fn is_sand128(modifier: u64) -> bool { modifier & ~SAND_HEIGHT_MASK == SAND128 }
+
+pub fn sand_column_height(modifier: u64) -> u64 { (modifier & SAND_HEIGHT_MASK) >> 8 }
+
+pub fn DmaBufFrame.is_sand(f: DmaBufFrame) -> bool {
+    f.objects.view_of().any({ object => is_sand128(object.format_modifier) })
+        || f.layers.view_of().any({ layer => layer.format == DRM_FORMAT_P030 })
+}
+
+priv fn invalid_sand(message: str) -> Error { Error.invalid("SAND128 DMA-BUF: $message") }
+
+/// `a * b + c`, or `.None` when it does not fit.
+priv fn sand_offset(a: u64, b: u64, c: u64) -> Option<u64> {
+    if b != 0 && a > std.u64.MAX / b { return .None }
+    if a * b > std.u64.MAX - c { return .None }
+    .Some(a * b + c)
+}
+
+/// The buffer-to-image copies for one plane, one per column.
+pub struct SandPlane { pub object: u64, pub regions: Vec<vk.BufferImageCopy> }
+
+/// What to copy from each object. `buffer_sizes` ends at the last visible byte, which leaves the
+/// decoder's padding for drivers that read ahead.
+pub struct SandLayout { pub planes: Vec<SandPlane>, pub buffer_sizes: Vec<u64> }
+
+pub fn SandLayout.new(frame: DmaBufFrame, format: StreamFormat) -> SandLayout fails { Error } {
+    frame.validate()?
+    format.validate()?
+    if frame.layers.view_of().any({ layer => layer.format == DRM_FORMAT_P030 }) {
+        fail invalid_sand("10-bit P030 is unsupported; only 8-bit NV12 is supported")
+    }
+    if format.pixel_format != .Nv12 || format.color_transfer != .Sdr || format.color_primaries != .Bt709 {
+        fail invalid_sand("only 8-bit SDR NV12 is supported")
+    }
+    if frame.layers.len() != 1 { fail invalid_sand("expected one NV12 layer") }
+    if frame.layers[0].planes.len() != 2 { fail invalid_sand("expected exactly two planes") }
+    if frame.layers[0].format != DRM_FORMAT_NV12 { fail invalid_sand("expected NV12 fourcc") }
+    let luma = frame.layers[0].planes[0]
+    let chroma = frame.layers[0].planes[1]
+    let y_modifier = frame.objects[luma.object_index].format_modifier
+    let uv_modifier = frame.objects[chroma.object_index].format_modifier
+    if !is_sand128(y_modifier) || !is_sand128(uv_modifier) {
+        fail invalid_sand("unsupported Broadcom modifier; expected SAND128")
+    }
+    let y_height = sand_column_height(y_modifier)
+    let uv_height = sand_column_height(uv_modifier)
+    let shared_object = luma.object_index == chroma.object_index
+    if y_height == 0 && uv_height == 0 {
+        if frame.objects.len() != 2 || shared_object { fail invalid_sand("zero-height modifier requires split Y/UV objects") }
+    } else if y_height == 0 || y_height != uv_height || frame.objects.len() != 1 || !shared_object {
+        fail invalid_sand("height-bearing modifier requires one shared object")
+    }
+    let layout = SandLayout { planes: [], buffer_sizes: Vec.filled<u64>(frame.objects.len(), 0) }
+    let (y_start, y_end) = layout.add_plane(frame, format, luma, 0, if y_height == 0 { luma.pitch } else { y_height })?
+    let (uv_start, uv_end) = layout.add_plane(frame, format, chroma, 1, if y_height == 0 { chroma.pitch } else { y_height })?
+    if shared_object && y_start < uv_end && uv_start < y_end { fail invalid_sand("Y and UV overlap within a column") }
+    layout
+}
+
+/// Adds the copies for plane `index` and returns the byte range it takes within a column.
+priv fn SandLayout.add_plane(
+    mut l: SandLayout, frame: DmaBufFrame, format: StreamFormat, plane: DmaBufPlane, index: u32, column_height: u64,
+) -> (u64, u64) fails { Error } {
+    let rows = (format.height >> index).to_u64()
+    let .Some(stride) = sand_offset(column_height, SAND_COLUMN, 0) else { fail invalid_sand("column stride overflow") }
+    let .Some(end) = sand_offset(rows, SAND_COLUMN, plane.offset) else { fail invalid_sand("plane size overflow") }
+    if column_height < rows || plane.offset % SAND_COLUMN != 0 || end > stride {
+        fail invalid_sand("plane offset or rows exceed column height or alignment")
+    }
+    let regions: Vec<vk.BufferImageCopy> = []
+    let columns = (format.width + 127) / 128
+    regions.reserve(columns.to_u64())
+    for column in 0..columns {
+        let .Some(offset) = sand_offset(column.to_u64(), stride, plane.offset) else { fail invalid_sand("column offset overflow") }
+        let bytes = std.num.min(format.width - column * 128, 128)
+        let .Some(last_row) = sand_offset(rows - 1, SAND_COLUMN, offset) else { fail invalid_sand("copy range overflow") }
+        let .Some(copy_end) = sand_offset(1, last_row, bytes.to_u64()) else { fail invalid_sand("copy range overflow") }
+        if copy_end > frame.objects[plane.object_index].size { fail invalid_sand("column copy exceeds DMA-BUF object size") }
+        l.buffer_sizes[plane.object_index] = std.num.max(l.buffer_sizes[plane.object_index], copy_end)
+        regions.push(vk.BufferImageCopy {
+            buffer_offset: offset
+            buffer_row_length: 128u32 >> index
+            image_subresource: GPU_COLOR_LAYER
+            image_offset: vk.Offset3D { x: ((column * 128) >> index).to_i32() }
+            image_extent: vk.Extent3D { width: bytes >> index, height: rows.to_u32(), depth: 1 }
+        })
+    }
+    l.planes.push(SandPlane { object: plane.object_index, regions })
+    (plane.offset, end)
+}
+
+/// Waits up to `timeout_ns` in all for the decoder to finish writing every object.
+pub fn DmaBufFrame.wait_ready(f: DmaBufFrame, timeout_ns: u64) needs { Host } fails { Error } {
+    let started = std.sys.Clock.now()
+    for object in f.objects {
+        while true {
+            let fds: [sys.PollFd; 1] = [sys.PollFd { fd: object.fd, events: sys.POLLIN }]
+            let left = timeout_ns - std.num.min(std.sys.Clock.now() - started, timeout_ns)
+            let result = sys.C.poll(mut fds, 1, std.num.min(left / 1_000_000, 2_147_483_647).to_i32())
+            if result < 0 {
+                let code = sys.errno()
+                let interrupted = code == sys.EINTR && std.sys.Clock.now() - started < timeout_ns
+                if interrupted { continue }
+                fail Error.backend(.Vulkan, "SAND DMA-BUF fence poll failed: ${sys.errno_text(code)}")
+            }
+            if result == 0 { fail .FrameNotReady }
+            let events = fds[0].revents
+            if events & sys.POLLIN == 0 || events & (sys.POLLERR | sys.POLLHUP | sys.POLLNVAL) != 0 {
+                fail Error.unavailable(.Vulkan, "SAND DMA-BUF producer write fence poll returned an invalid descriptor state")
+            }
+            break
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SandBuffer { pub buffer: u64, pub memory: u64 }
+
+/// A frame's objects as Vulkan buffers.
+pub struct SandImport { pub buffers: Vec<SandBuffer>, pub layout: SandLayout }
+
+pub fn RenderGpu.destroy_sand_buffers(g: RenderGpu, buffers: [SandBuffer]) needs { Host } {
+    for b in buffers {
+        g.device.destroy_buffer(b.buffer)
+        g.device.free_memory(b.memory)
+    }
+}
+
+pub fn RenderGpu.import_sand(g: RenderGpu, frame: DmaBufFrame, format: StreamFormat) -> SandImport needs { Host } fails { Error } {
+    let layout = SandLayout.new(frame, format)?
+    frame.wait_ready(0)?
+    let support = g.instance.get_physical_device_external_buffer_properties(g.physical, vk.PhysicalDeviceExternalBufferInfo {
+        usage: vk.BUFFER_USAGE_TRANSFER_SRC_BIT
+        handle_type: vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+    })
+    if support.external_memory_properties.external_memory_features & vk.EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT == 0 {
+        fail Error.unavailable(.Vulkan, "Vulkan device cannot import SAND DMA-BUF as TRANSFER_SRC buffers")
+    }
+    let buffers: Vec<SandBuffer> = []
+    errdefer g.destroy_sand_buffers(buffers)
+    for i in 0..frame.objects.len() {
+        buffers.push(g.import_sand_buffer(frame.objects[i], layout.buffer_sizes[i])?)
+    }
+    SandImport { buffers, layout }
+}
+
+priv fn RenderGpu.import_sand_buffer(g: RenderGpu, object: DmaBufObject, size: u64) -> SandBuffer needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let external = vk.ExternalMemoryBufferCreateInfo { handle_types: vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT }
+    let buffer = g.device.create_buffer(vk.BufferCreateInfo {
+        p_next: external.put(mut s)
+        size
+        usage: vk.BUFFER_USAGE_TRANSFER_SRC_BIT
+        sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create SAND DMA-BUF buffer", code) }
+    errdefer g.device.destroy_buffer(buffer)
+    let requirements = g.device.get_buffer_memory_requirements(buffer)
+    let bytes = object.sand_allocation_size(requirements.size)?
+    let importable = g.device.get_memory_fd_properties_khr(vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, object.fd) catch {
+        vk.Failure { code } => fail RenderGpu.failure("query SAND DMA-BUF memory properties", code)
+    }
+    let memory_type = g.memory_type(requirements.memory_type_bits & importable.memory_type_bits, 0)?
+    let dedicated = vk.MemoryDedicatedAllocateInfo { buffer }
+    let memory = g.import_memory(object.fd, dedicated, bytes, memory_type, "duplicate SAND DMA-BUF failed", "import SAND DMA-BUF memory")?
+    errdefer g.device.free_memory(memory)
+    g.device.bind_buffer_memory(buffer, memory, 0) catch {
+        vk.Failure { code } => fail RenderGpu.failure("bind SAND DMA-BUF buffer", code)
+    }
+    SandBuffer { buffer, memory }
+}
+
+/// The size of the memory behind `fd`, which must cover both the descriptor and what Vulkan asks for.
+pub fn DmaBufObject.sand_allocation_size(o: DmaBufObject, required: u64) -> u64 needs { Host } fails { Error } {
+    let end = sys.C.lseek(o.fd, 0, sys.SEEK_END)
+    if end < 0 { fail Error.backend(.Vulkan, "query SAND DMA-BUF allocation size failed: ${sys.errno_text(sys.errno())}") }
+    if sys.C.lseek(o.fd, 0, sys.SEEK_SET) < 0 {
+        fail Error.backend(.Vulkan, "reset SAND DMA-BUF offset failed: ${sys.errno_text(sys.errno())}")
+    }
+    let bytes = end.to_u64()
+    if bytes == 0 || bytes < o.size || bytes < required {
+        fail invalid_sand("DMA-BUF allocation is too small: allocation_bytes=$bytes descriptor_bytes=${o.size} required_bytes=$required")
+    }
+    bytes
+}
+
+/// The NV12 images a slot copies SAND columns into.
+@derive(Copy)
+pub struct SandImages { pub luma: GpuImage, pub chroma: GpuImage, pub initialized: bool = false }
+
+pub fn RenderGpu.create_sand_images(g: RenderGpu, width: u32, height: u32) -> SandImages needs { Host } fails { Error } {
+    let luma = g.create_sand_image(width, height, vk.FORMAT_R8_UNORM, "R8_UNORM")?
+    errdefer g.destroy_image(luma)
+    let chroma = g.create_sand_image(width / 2, height / 2, vk.FORMAT_R8G8_UNORM, "R8G8_UNORM")?
+    SandImages { luma, chroma }
+}
+
+priv fn RenderGpu.create_sand_image(g: RenderGpu, width: u32, height: u32, format: i32, name: str) -> GpuImage needs { Host } fails { Error } {
+    let required = vk.FORMAT_FEATURE_TRANSFER_DST_BIT | vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+    let properties = g.instance.get_physical_device_format_properties(g.physical, format)
+    if properties.optimal_tiling_features & required != required {
+        fail Error.unavailable(.Vulkan, "SAND conversion requires $name transfer destination and linear sampling support")
+    }
+    g.create_image(width, height, format, vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT)?
+}
+
+pub fn RenderGpu.destroy_sand_images(g: RenderGpu, images: SandImages) needs { Host } {
+    g.destroy_image(images.luma)
+    g.destroy_image(images.chroma)
+}
+
+/// Takes the buffers from the decoder, copies them, and hands them back.
+pub fn RenderGpu.record_sand(g: RenderGpu, command: u64, family: u32, mut images: SandImages, import: SandImport) needs { Host } {
+    let acquire = [vk.BufferMemoryBarrier {
+        src_queue_family_index: vk.QUEUE_FAMILY_FOREIGN_EXT
+        dst_queue_family_index: family
+        dst_access_mask: vk.ACCESS_TRANSFER_READ_BIT
+        buffer: b.buffer
+        size: vk.WHOLE_SIZE
+    } for b in import.buffers]
+    g.device.cmd_pipeline_barrier(command, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, [], acquire, [])
+    g.record_sand_pixels(command, mut images, import)
+    let release = [vk.BufferMemoryBarrier {
+        src_queue_family_index: family
+        dst_queue_family_index: vk.QUEUE_FAMILY_FOREIGN_EXT
+        src_access_mask: vk.ACCESS_TRANSFER_READ_BIT
+        buffer: b.buffer
+        size: vk.WHOLE_SIZE
+    } for b in import.buffers]
+    g.device.cmd_pipeline_barrier(command, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, [], release, [])
+}
+
+pub fn RenderGpu.record_sand_pixels(g: RenderGpu, command: u64, mut images: SandImages, import: SandImport) needs { Host } {
+    let to_transfer = vk.ImageMemoryBarrier {
+        old_layout: if images.initialized { vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } else { vk.IMAGE_LAYOUT_UNDEFINED }
+        new_layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        src_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        src_access_mask: if images.initialized { vk.ACCESS_SHADER_READ_BIT } else { 0 }
+        dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT
+        subresource_range: GPU_COLOR_RANGE
+    }
+    g.image_barriers(command, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, [
+        vk.ImageMemoryBarrier { image: images.luma.image, ..to_transfer },
+        vk.ImageMemoryBarrier { image: images.chroma.image, ..to_transfer },
+    ])
+    let targets = [images.luma.image, images.chroma.image]
+    for i in 0..2u64 {
+        let source = import.buffers[import.layout.planes[i].object].buffer
+        g.device.cmd_copy_buffer_to_image(command, source, targets[i], vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, import.layout.planes[i].regions)
+    }
+    let to_sample = vk.ImageMemoryBarrier {
+        old_layout: vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        new_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        src_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT
+        dst_access_mask: vk.ACCESS_SHADER_READ_BIT
+        subresource_range: GPU_COLOR_RANGE
+    }
+    g.image_barriers(command, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, [
+        vk.ImageMemoryBarrier { image: images.luma.image, ..to_sample },
+        vk.ImageMemoryBarrier { image: images.chroma.image, ..to_sample },
+    ])
+    images.initialized = true
+}

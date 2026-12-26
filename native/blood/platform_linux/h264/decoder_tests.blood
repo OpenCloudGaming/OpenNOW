@@ -1,0 +1,297 @@
+/// The decoding process fed with small streams written here, without an accelerator.
+namespace platform_linux.h264
+
+/// Writes the bits of one NAL unit.
+priv struct BitWriter { bits: Vec<bool> = [] }
+
+priv fn BitWriter.u(mut w: BitWriter, count: u32, value: u32) {
+    for i in 0..count { w.bits.push(value >> (count - 1 - i) & 1 == 1) }
+}
+
+priv fn BitWriter.flag(mut w: BitWriter, value: bool) { w.bits.push(value) }
+
+priv fn BitWriter.ue(mut w: BitWriter, value: u32) {
+    let length: u32 = 32 - (value + 1).leading_zeros()
+    w.u(length - 1, 0)
+    w.u(length, value + 1)
+}
+
+/// Adds the stop bit, the start code and emulation prevention.
+priv fn BitWriter.finish(mut w: BitWriter, header: u8) -> Vec<u8> {
+    w.flag(true)
+    while w.bits.len() % 8 != 0 { w.flag(false) }
+    let out: Vec<u8> = [0, 0, 0, 1, header]
+    let zeros: u64 = 0
+    for start in 0..w.bits.len() / 8 {
+        let byte: u8 = 0
+        for i in 0..8 { byte = byte << 1 | (if w.bits[start * 8 + i] { 1 } else { 0 }) }
+        if zeros >= 2 && byte <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(byte)
+        zeros = if byte == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+/// A progressive stream with 15 reference frames. `reorder` adds that restriction to it.
+priv fn parameter_sets(width_mbs: u32, reorder: Option<u32>) -> Vec<u8> {
+    let sps = BitWriter {}
+    sps.u(8, 0)
+    sps.u(8, 0)
+    sps.u(8, 10)
+    sps.ue(0)
+    sps.ue(0)
+    sps.ue(0)
+    sps.ue(0)
+    sps.ue(15)
+    sps.flag(false)
+    sps.ue(width_mbs - 1)
+    sps.ue(3)
+    sps.flag(true)
+    sps.flag(false)
+    sps.flag(false)
+    sps.flag(reorder is .Some(_))
+    if reorder is .Some(frames) {
+        // No option but the bitstream restriction.
+        sps.u(8, 0)
+        sps.flag(true)
+        sps.flag(true)
+        for value in [2u32, 1, 16, 16, frames, 15] { sps.ue(value) }
+    }
+    let pps = BitWriter {}
+    pps.ue(0)
+    pps.ue(0)
+    pps.u(2, 0)
+    for _ in 0..3 { pps.ue(0) }
+    pps.u(3, 0)
+    for _ in 0..3 { pps.ue(0) }
+    pps.u(3, 0)
+    let out = sps.finish(0x67)
+    out.append_copy(pps.finish(0x68))
+    out
+}
+
+priv enum Marking {
+    Window
+    DropPriorPictures
+    Unmark(u32)
+    Restart
+}
+
+/// One slice that covers a picture. A `.B` slice is not a reference.
+priv fn slice(type_: SliceType, frame_num: u32, lsb: u32, idr: bool, marking: Marking) -> Vec<u8> {
+    let w = BitWriter {}
+    w.ue(0)
+    w.ue(type_.number().to_u32())
+    w.ue(0)
+    w.u(4, frame_num)
+    if idr { w.ue(if marking is .DropPriorPictures { 1 } else { 0 }) }
+    w.u(4, lsb)
+    if type_ == .B { w.flag(false) }
+    if type_ != .I { w.flag(false) }
+    if type_ != .I { w.flag(false) }
+    if type_ == .B { w.flag(false) }
+    if idr {
+        w.flag(marking is .DropPriorPictures)
+        w.flag(false)
+    } else if type_ != .B {
+        match marking {
+            .Unmark(difference) => {
+                w.flag(true)
+                w.ue(1)
+                w.ue(difference)
+                w.ue(0)
+            },
+            .Restart => {
+                w.flag(true)
+                w.ue(5)
+                w.ue(0)
+            },
+            _ => w.flag(false),
+        }
+    }
+    w.ue(0)
+    w.finish(if idr { 0x65 } else if type_ == .B { 0x01 } else { 0x21 })
+}
+
+priv fn simple(frame_num: u32, lsb: u32, idr: bool) -> Vec<u8> {
+    slice(if idr { .I } else { .P }, frame_num, lsb, idr, .Window)
+}
+
+/// A decoder and what a hardware backend would have seen of it, pictures named by their timestamps.
+priv struct Rig {
+    decoder: Decoder = Decoder.new()
+    timestamps: Vec<u64> = []
+    submitted: Vec<u64> = []
+    references: Vec<Vec<u64>> = []
+    sequences: u64 = 0
+}
+
+priv fn Rig.last_references(r: Rig) -> Vec<u64> { r.references[r.references.len() - 1].clone() }
+
+priv fn Rig.run(mut r: Rig, commands: Vec<Command>) {
+    for command in commands {
+        match command {
+            .NewSequence { .. } => { r.sequences += 1 },
+            .NewPicture { picture, timestamp } | .NewFieldPicture { picture, timestamp, .. } => {
+                assert picture == r.timestamps.len() + 1
+                r.timestamps.push(timestamp)
+            },
+            .StartPicture { references, .. } => {
+                let seen: Vec<u64> = []
+                for p in references {
+                    if p.picture is .Some(id) {
+                        assert r.decoder.holds(id)
+                        seen.push(r.timestamps[id - 1])
+                    }
+                }
+                r.references.push(seen)
+            },
+            .Slice { .. } => {},
+            .Submit { picture } => r.submitted.push(r.timestamps[picture - 1]),
+        }
+    }
+}
+
+priv fn Rig.events(mut r: Rig) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    while r.decoder.next_event() is .Some(event) {
+        if event is .FrameReady(picture) { ready.push(r.timestamps[picture - 1]) }
+    }
+    ready
+}
+
+priv fn Rig.feed(mut r: Rig, timestamp: u64, bytes: Vec<u8>) -> Vec<u64> fails { DecodeError } {
+    let ready: Vec<u64> = []
+    let at: u64 = 0
+    let retries: u64 = 0
+    while at < bytes.len() {
+        let commands: Vec<Command> = []
+        let result = try { r.decoder.decode(timestamp, bytes.view_of()[at..], mut commands)? }
+        r.run(commands)
+        match result {
+            .Ok(taken) => {
+                assert taken > 0
+                at += taken
+            },
+            .Err(.CheckEvents) => {
+                retries += 1
+                assert retries < 8
+            },
+            .Err(e) => fail e.clone(),
+        }
+        ready.append_copy(r.events())
+    }
+    ready
+}
+
+priv fn Rig.flush(mut r: Rig) -> Vec<u64> fails { DecodeError } {
+    let commands: Vec<Command> = []
+    r.decoder.flush(mut commands)?
+    r.run(commands)
+    r.events()
+}
+
+test "zero reorder outputs every submitted picture and retains references" {
+    let rig = Rig {}
+    assert rig.feed(0, parameter_sets(4, .Some(0)))?.is_empty()
+    assert rig.feed(100, simple(0, 0, true))?.is_empty()
+    for i in 1..41 {
+        let n: u32 = i.to_u32()
+        assert rig.feed(100 + i, simple(n % 16, n * 2 % 16, false))? == [99 + i]
+        assert rig.submitted.len() == i
+        assert rig.last_references().len() == std.num.min(i, 15)
+    }
+}
+
+test "adaptive marking reclaims shown pictures before storing the next" {
+    let rig = Rig {}
+    let _ = rig.feed(0, parameter_sets(4, .Some(0)))?
+    let _ = rig.feed(100, simple(0, 0, true))?
+    for i in 1..41 {
+        let n: u32 = i.to_u32()
+        let bytes = slice(.P, n % 16, n * 2 % 16, false, if i >= 15 { .Unmark(14) } else { .Window })
+        assert rig.feed(100 + i, bytes)? == [99 + i]
+        assert rig.last_references().len() == std.num.min(i, 15)
+    }
+}
+
+test "reordered pictures keep the stream's limit across key frames and flushes" {
+    let rig = Rig {}
+    assert rig.feed(0, parameter_sets(4, .Some(2)))?.is_empty()
+    for base in [0u64, 100] {
+        let expected: [Vec<u64>; 5] = [[], [], [], [base], [base + 2]]
+        let pictures = [
+            simple(0, 0, true), simple(1, 6, false), slice(.B, 2, 2, false, .Window),
+            slice(.B, 2, 4, false, .Window), simple(2, 8, false),
+        ]
+        let orders: [u64; 5] = [0, 6, 2, 4, 8]
+        for i in 0..5 { assert rig.feed(base + orders[i], pictures[i])? == expected[i] }
+        assert rig.flush()? == [base + 4, base + 6, base + 8]
+    }
+}
+
+test "a discarding key frame and operation 5 keep the limit and forget old references" {
+    let rig = Rig {}
+    let _ = rig.feed(0, parameter_sets(4, .Some(2)))?
+    let _ = rig.feed(10, simple(0, 0, true))?
+    let _ = rig.feed(12, simple(1, 2, false))?
+    assert rig.feed(20, slice(.I, 0, 0, true, .DropPriorPictures))?.is_empty()
+    assert rig.last_references().is_empty()
+    assert rig.feed(22, simple(1, 2, false))?.is_empty()
+    assert rig.feed(24, slice(.P, 2, 4, false, .Restart))?.is_empty()
+    assert rig.feed(26, simple(1, 2, false))? == [20, 22]
+    assert rig.last_references() == [24]
+    assert rig.feed(28, simple(2, 4, false))?.is_empty()
+    assert rig.feed(30, simple(3, 6, false))? == [24]
+}
+
+test "a format change shows the old pictures and applies the new limit" {
+    let rig = Rig {}
+    let _ = rig.feed(0, parameter_sets(4, .Some(2)))?
+    let _ = rig.feed(0, simple(0, 0, true))?
+    let _ = rig.feed(6, simple(1, 6, false))?
+    let _ = rig.feed(2, simple(2, 2, false))?
+    assert rig.feed(0, parameter_sets(8, .Some(0)))? == [0, 2, 6]
+    assert rig.feed(100, simple(0, 0, true))?.is_empty()
+    assert rig.sequences == 2
+    assert rig.feed(102, simple(1, 2, false))? == [100]
+    assert rig.last_references() == [100]
+}
+
+test "an absent or impossible reorder limit does not mean zero delay" {
+    let limits: [Option<u32>; 2] = [.None, .Some(16)]
+    for limit in limits {
+        let rig = Rig {}
+        let _ = rig.feed(0, parameter_sets(4, limit))?
+        for i in 0..5 {
+            let n: u32 = i.to_u32()
+            assert rig.feed(i, simple(n, n * 2, i == 0))?.is_empty()
+        }
+    }
+}
+
+test "a gap in frame_num loses the reference" {
+    let rig = Rig {}
+    let _ = rig.feed(0, parameter_sets(4, .Some(0)))?
+    let _ = rig.feed(100, simple(0, 0, true))?
+    let lost = try { rig.feed(101, simple(5, 10, false))? }
+    assert lost is .Err(.ReferenceLost("Invalid frame_num: 5. Assuming unintentional loss of pictures"))
+}
+
+/// Every stream cros-codecs tests its decoder with shows as many pictures as it has checksums.
+test "the cros-codecs streams show every picture" {
+    provide { std.sys.Host } {
+        for name in ["64x64-I", "64x64-I-P", "64x64-I-P-B-P", "64x64-I-P-B-P-high", "test-25fps", "test-25fps-interlaced"] {
+            let path = "../opennow-streamer/vendor/cros-codecs-extended/src/codec/h264/test_data/$name.h264"
+            let rig = Rig {}
+            let shown = rig.feed(0, std.sys.Fs.read(path)?)?.len()
+            shown += rig.flush()?.len()
+            let expected: u64 = 0
+            for line in std.sys.Fs.read_text("$path.crc")?.split("\n") { if !line.is_empty() { expected += 1 } }
+            assert shown == expected
+        }
+    }
+}

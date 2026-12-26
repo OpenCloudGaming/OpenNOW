@@ -1,0 +1,457 @@
+/// The settings file: its defaults, migrations, limits and crash-safe writes.
+namespace core_app.settings
+
+const NATIVE_TRANSPORT: str = "nvst"
+const CONSOLE_POLICY_VERSION: str = "qtConsoleModePolicyVersion"
+const STEAM_DECK_IDENTITY_POLICY: str = "steamDeckIdentityDefaultApplied"
+const DMI_DIRECTORY: str = "/sys/devices/virtual/dmi/id"
+const WINDOWS_GPU_DEVICE_ID: str = "windowsGpuDeviceId"
+const MAXIMUM_WINDOWS_GPU_DEVICE_ID_BYTES: u64 = 1024
+const MAXIMUM_BOOTSTRAP_SETTINGS_BYTES: u64 = 1024 * 1024
+const MAXIMUM_SHORTCUT_BYTES: u64 = 80
+const SHORTCUT_KEYS: [str; 10] = [
+    "shortcutToggleStats"
+    "shortcutTogglePointerLock"
+    "shortcutToggleFullscreen"
+    "shortcutStopStream"
+    "shortcutToggleAntiAfk"
+    "shortcutToggleMicrophone"
+    "shortcutScreenshot"
+    "shortcutToggleRecording"
+    "shortcutSaveClip"
+    "shortcutToggleFrameGeneration"
+]
+const RESERVED_SHORTCUTS: [str; 2] = ["Ctrl+G", "Shift+F3"]
+const HDR_NOTICE_SHOWN: str = "hdrNoticeShownGameIds"
+const MAXIMUM_HDR_NOTICE_SHOWN: u64 = 200
+
+@derive(Copy, Eq)
+priv enum LoadPolicy {
+    ReadWrite
+    ReadOnly
+}
+
+pub struct SettingsStore {
+    priv path: str
+    priv values: core_app.json.Object
+    /// Fields owned by an older or newer build. They are written back untouched, so trying this
+    /// client and rolling back never destroys settings it does not know, and they are never
+    /// exposed over the shell protocol.
+    priv passthrough: core_app.json.Object
+}
+
+pub fn SettingsStore.load(data_dir: str) -> SettingsStore needs { std.sys.Fs } fails { core_app.Failure } {
+    load_with_policy(data_dir, .ReadWrite)?
+}
+
+/// The one setting the shell needs before the core may write anything.
+pub fn windows_gpu_device_id_read_only(data_dir: str) -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    load_with_policy(data_dir, .ReadOnly)?.values.index(WINDOWS_GPU_DEVICE_ID).str_or("")
+}
+
+priv fn load_with_policy(data_dir: str, policy: LoadPolicy) -> SettingsStore needs { std.sys.Fs } fails { core_app.Failure } {
+    let path = core_app.files.join(data_dir, "settings.json")
+    let writable = policy == .ReadWrite
+    if writable { tighten_settings_files(path)? }
+    let defaults = defaults()
+    let store = SettingsStore { path: path.clone(), values: defaults.clone(), passthrough: core_app.json.Object.new() }
+    let migrate_onboarding = false
+    let recovered_backup = false
+    let backup: str = "$path.bak"
+    if core_app.files.exists(path) || core_app.files.exists(backup) {
+        let persisted = read_persisted_settings(path, policy)
+        if persisted.is_none() {
+            persisted = read_persisted_settings(backup, policy)
+            recovered_backup = persisted.is_some()
+        }
+        match move persisted {
+            .Some(saved) => {
+                migrate_onboarding = writable && !saved.contains_key("onboardingCompleted")
+                store.adopt(saved, defaults, policy)?
+            }
+            .None => if writable {
+                match try std.sys.Fs.rename(path, "$path.corrupt") { .Ok(_) | .Err(_) => () }
+            }
+        }
+    }
+    if !writable {
+        normalize_values(mut store.values)
+        return store
+    }
+    store.migrate_native_fullscreen_shortcut()
+    // Old builds enabled automatic switching by default, so an existing true value is not
+    // reliable evidence of opt-in. Reset that policy once; later explicit opt-ins survive.
+    let one = core_app.json.u64(1)
+    let migrate_console_policy = !(store.passthrough.get(CONSOLE_POLICY_VERSION) == .Some(one))
+    if migrate_console_policy {
+        store.values.put("switchToConsoleOnPad", core_app.json.bool(false))
+        store.passthrough.put(CONSOLE_POLICY_VERSION, move one)
+    }
+    let steam_deck_identity_applied = apply_steam_deck_identity_default(mut store, on_steam_deck())
+    let codec = store.values.index("codec").to_value()
+    let fallback = store.values.index("fallbackCodec").to_value()
+    normalize_values(mut store.values)
+    // Profiles saved before the settings page greyed out unsupported combinations are repaired
+    // toward Auto above; write the repaired values back so the fix sticks.
+    let codec_color_healed = !(store.values.get("codec") == .Some(codec)) || !(store.values.get("fallbackCodec") == .Some(fallback))
+    let migrated = migrate_console_policy || migrate_onboarding || codec_color_healed || steam_deck_identity_applied
+    if recovered_backup || (migrated && core_app.files.exists(path)) {
+        try { save(store)? } catch { SaveError { message } => fail core_app.Failure { message } }
+    }
+    store
+}
+
+/// Merges a saved file over the defaults, migrating what older builds wrote.
+priv fn SettingsStore.adopt(mut store: SettingsStore, saved: core_app.json.Object, defaults: core_app.json.Object, policy: LoadPolicy) -> () fails { core_app.Failure } {
+    let writable = policy == .ReadWrite
+    if !saved.contains_key("webrtcCompatibilityMode") && saved.index("allianceWebrtcCompatibility").is_true() {
+        store.values.put("webrtcCompatibilityMode", core_app.json.string("on"))
+    }
+    if !saved.contains_key("startAsLastUsedAccount") && saved.index("consoleProfilePickerOnLaunch").as_bool() is .Some(false) {
+        store.values.put("startAsLastUsedAccount", core_app.json.bool(true))
+    }
+    if writable && !saved.contains_key("onboardingCompleted") {
+        store.values.put("onboardingCompleted", core_app.json.bool(true))
+    }
+    for i in 0..saved.len() {
+        let key: str = saved.key_at(i).to_owned()
+        let value: core_app.json.Value = saved.value_at(i).to_owned()
+        if defaults.contains_key(key) {
+            if key == "gameCollections" {
+                match try normalize_game_collections(value) {
+                    .Ok(collections) => store.values.put(key, collections.clone())
+                    .Err(e) => {
+                        if writable { fail e.clone() }
+                        store.values.put(key, defaults.index(key).to_value())
+                    }
+                }
+                continue
+            }
+            if writable && key == "mouseAcceleration" && value.as_bool() is .Some(enabled) {
+                store.values.put(key, core_app.json.u64(if enabled { 100 } else { 1 }))
+                continue
+            }
+            store.values.put(key, move value)
+        } else if key != "nativeHdrSupported" && key != "nativeHdrDisplay" && key != "telemetryInstallId" {
+            if writable && key == "sessionTimeRemainingDisplay" && (value.is_str("stats") || value.is_str("both")) {
+                store.values.put("showSessionTimeRemainingInStatsOverlay", core_app.json.bool(true))
+            }
+            store.passthrough.put(key, move value)
+        }
+    }
+}
+
+/// Every setting the shell knows, as an object.
+pub fn SettingsStore.all(store: SettingsStore) -> core_app.json.Value { store.values.clone().into_value() }
+
+/// One setting without copying the rest; null when unknown.
+pub fn SettingsStore.index(store: SettingsStore, key: str) -> core_app.json.Ref from { store } { store.values.index(key) }
+
+/// Applies one setting, saves, and returns the value that took effect.
+pub fn SettingsStore.set(mut store: SettingsStore, key: str, move value: core_app.json.Value) -> core_app.json.Value needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    if key == "providerRegions" || key == "regionProviderIdpId" {
+        fail core_app.Failure.new("Provider region metadata is managed with the selected region")
+    }
+    if !defaults().contains_key(key) { fail core_app.Failure.new("Unknown setting: $key") }
+    if (key == "codec" || key == "fallbackCodec") && value.as_str() is .Some(codec) {
+        // Only recognized explicit codecs are refused; unknown spellings fall through to
+        // `normalize`, which clamps them to Auto.
+        let name = std.text.ascii_lower_str(core_app.text.trimmed(codec))
+        if name == "h264" || name == "avc" || name == "h265" || name == "hevc" || name == "av1" {
+            let color = store.values.index("colorQuality").str_or("8bit_420")
+            if !core_gfn.streamer.codec_supports_color_quality(name, color) {
+                fail core_app.Failure.new("$codec cannot request $color. Select Auto or H.265 for advanced color.")
+            }
+        }
+    }
+    if key == "gameLanguage" || key == "keyboardLayout" { core_app.language.validate_setting(key, value)? }
+    if key == "audioOutputDevice" { validate_bounded_string(value, key, 1024)? }
+    if key == WINDOWS_GPU_DEVICE_ID { validate_bounded_string(value, key, MAXIMUM_WINDOWS_GPU_DEVICE_ID_BYTES)? }
+    if key == "gameCollections" { value = normalize_game_collections(value)? }
+    if key == "sessionProxyUrl" {
+        let .Some(text) = value.as_str() else { fail core_app.Failure.new("sessionProxyUrl must be a string") }
+        let raw: str = core_app.text.trimmed(text)
+        value = if raw.is_empty() {
+            core_app.json.string("")
+        } else {
+            core_app.json.string(core_app.proxy.normalize_proxy_url(raw)?.normalized_url)
+        }
+    }
+    if key == "sessionProxyEnabled" && value.is_true() {
+        let _ = core_app.proxy.normalize_proxy_url(store.values.index("sessionProxyUrl").str_or(""))?
+    }
+    let previous = store.values.clone()
+    if key == "allianceWebrtcCompatibility" {
+        store.values.put("webrtcCompatibilityMode", core_app.json.string(if value.is_true() { "on" } else { "off" }))
+    }
+    store.values.put(key, move value)
+    normalize_values(mut store.values)
+    if key == "microphoneMode" && store.values.index(key).is_str("voice-activity") {
+        store.values.put("microphoneDeviceId", core_app.json.string(""))
+    }
+    if key == "themePack" {
+        let light = store.values.index(key).is_str("bone") || store.values.index(key).is_str("cobalt")
+        store.values.put("appTheme", core_app.json.string(if light { "light" } else { "dark" }))
+        store.values.put("themeAccentOverride", core_app.json.bool(false))
+    } else if key == "appAccentColor" {
+        store.values.put("themeAccentOverride", core_app.json.bool(true))
+    }
+    if key == "launchInConsoleMode" && store.values.index(key).as_bool() is .Some(false) {
+        store.values.put("switchToConsoleOnPad", core_app.json.bool(false))
+    }
+    store.save_or_restore(move previous, "Could not save settings")?
+    store.values.index(key).to_value()
+}
+
+/// Returns every setting to its default, keeping the finished onboarding.
+pub fn SettingsStore.reset(mut store: SettingsStore) -> core_app.json.Value needs { std.sys.Fs } fails { core_app.Failure } {
+    let onboarding = store.values.index("onboardingCompleted").to_value()
+    let previous = std.mem.replace(mut store.values, defaults())
+    store.values.put("onboardingCompleted", move onboarding)
+    normalize_values(mut store.values)
+    store.save_or_restore(move previous, "Could not reset settings")?
+    store.all()
+}
+
+/// Applies several shortcuts at once, refusing the whole set when one is reserved or two collide.
+pub fn SettingsStore.set_shortcuts(mut store: SettingsStore, bindings: core_app.json.Ref) -> core_app.json.Object needs { std.sys.Fs } fails { core_app.Failure } {
+    let .Some(requested) = bindings.as_object() else { fail empty_bindings() }
+    if requested.is_empty() { fail empty_bindings() }
+    let applied = core_app.json.Object.new()
+    for i in 0..requested.len() {
+        let key: str = requested.key_at(i).to_owned()
+        if !is_shortcut_key(key) { fail core_app.Failure.new("Unknown shortcut setting: $key") }
+        let .Some(text) = requested.value_at(i).as_str() else { fail core_app.Failure.new("$key must be a string") }
+        let chord: str = core_app.text.trimmed(text)
+        if chord.len() > MAXIMUM_SHORTCUT_BYTES { fail core_app.Failure.new("$key is too long") }
+        for reserved in RESERVED_SHORTCUTS {
+            if canonical_shortcut(reserved) == canonical_shortcut(chord) { fail core_app.Failure.new("$chord is reserved") }
+        }
+        applied.put(key, core_app.json.string(chord))
+    }
+    for i in 0..applied.len() {
+        let changed: str = applied.key_at(i).to_owned()
+        let chord = store.chord_of(applied, changed)
+        if chord.is_empty() { continue }
+        for owner in SHORTCUT_KEYS {
+            if owner != changed && store.chord_of(applied, owner) == chord {
+                fail core_app.Failure.new("${applied.index(changed).str_or("")} is assigned to both $changed and $owner")
+            }
+        }
+    }
+    let previous = store.values.clone()
+    store.values.extend(applied)
+    normalize_values(mut store.values)
+    store.save_or_restore(move previous, "Could not save settings")?
+    let result = core_app.json.Object.new()
+    for key in applied.keys_view() { result.put(key, store.values.index(key).to_value()) }
+    result
+}
+
+priv fn empty_bindings() -> core_app.Failure { core_app.Failure.new("Shortcut bindings must be a non-empty object") }
+
+priv fn is_shortcut_key(key: str) -> bool {
+    for known in SHORTCUT_KEYS { if known == key { return true } }
+    false
+}
+
+/// The canonical chord `key` will have once `applied` is stored.
+priv fn SettingsStore.chord_of(store: SettingsStore, applied: core_app.json.Object, key: str) -> str {
+    let chosen = if applied.contains_key(key) { applied.index(key).str_or("") } else { store.values.index(key).str_or("") }
+    canonical_shortcut(chosen)
+}
+
+/// Selects a region and remembers it for the sign-in provider it belongs to.
+pub fn SettingsStore.set_provider_region(mut store: SettingsStore, provider: str, value: core_app.json.Value) -> core_app.json.Value needs { std.sys.Fs } fails { core_app.Failure } {
+    validate_bounded_string(value, "region", 256)?
+    if provider.is_empty() || provider.len() > 256 { fail core_app.Failure.new("Invalid region provider") }
+    let regions = object_or_empty(store.values.index("providerRegions"))
+    if !regions.contains_key(provider) && regions.len() >= 32 { fail core_app.Failure.new("Too many saved region providers") }
+    let previous = store.values.clone()
+    regions.put(provider, value.clone())
+    store.values.put("providerRegions", regions.into_value())
+    store.values.put("regionProviderIdpId", core_app.json.string(provider))
+    store.values.put("region", value.clone())
+    store.save_or_restore(move previous, "Could not save region")?
+    value.clone()
+}
+
+priv fn object_or_empty(at: core_app.json.Ref) -> core_app.json.Object {
+    match at.as_object() { .Some(o) => o.to_owned(), .None => core_app.json.Object.new() }
+}
+
+/// Saves, or puts `previous` back and fails with `context` before the cause.
+priv fn SettingsStore.save_or_restore(mut store: SettingsStore, move previous: core_app.json.Object, context: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    match try save(store) {
+        .Ok(_) => ()
+        .Err(e) => {
+            store.values = move previous
+            fail core_app.Failure.new("$context: ${e.message}")
+        }
+    }
+}
+
+priv fn SettingsStore.migrate_native_fullscreen_shortcut(mut store: SettingsStore) {
+    if !store.values.index("shortcutToggleFullscreen").is_str("F10") { return }
+    if !store.values.index("shortcutScreenshot").is_str("F11") { return }
+    store.values.put("shortcutToggleFullscreen", core_app.json.string("F11"))
+    store.values.put("shortcutScreenshot", core_app.json.string("Ctrl+F11"))
+    if store.values.index("statsOverlayPosition").is_str("bottom-left") {
+        store.values.put("statsOverlayPosition", core_app.json.string("top-right"))
+    }
+}
+
+priv fn apply_steam_deck_identity_default(mut store: SettingsStore, on_steam_deck: bool) -> bool {
+    if !on_steam_deck || store.passthrough.contains_key(STEAM_DECK_IDENTITY_POLICY) { return false }
+    store.values.put("identifyAsSteamDeck", core_app.json.bool(true))
+    store.passthrough.put(STEAM_DECK_IDENTITY_POLICY, core_app.json.bool(true))
+    true
+}
+
+priv struct SaveError {
+    message: str
+}
+
+/// Writes a new file beside the old one and swaps it in, keeping the last readable version as
+/// `settings.json.bak`.
+priv fn save(store: SettingsStore) -> () needs { std.sys.Fs } fails { SaveError } {
+    try { store.write_files()? } catch {
+        std.sys.IoError { path: failed, kind } => fail SaveError { message: core_app.io_text(std.sys.IoError { path: failed, kind }) }
+        core_app.Failure { message } => fail SaveError { message }
+    }
+}
+
+priv fn SettingsStore.write_files(store: SettingsStore) -> () needs { std.sys.Fs } fails { std.sys.IoError, core_app.Failure } {
+    let parent = core_app.files.parent(store.path) ?? "."
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    tighten_settings_files(store.path)?
+    let temporary: str = "${store.path}.tmp"
+    let persisted = store.passthrough.clone()
+    persisted.extend(store.values)
+    write_private_settings(temporary, persisted.into_value().to_vec_pretty())?
+    match try read_settings_data(store.path, .ReadWrite) {
+        .Ok(previous) => if parse_object(previous.view_of()).is_some() {
+            write_private_settings("${store.path}.bak", previous.view_of())?
+        }
+        .Err(_) => ()
+    }
+    std.sys.Fs.rename(temporary, store.path)?
+}
+
+/// Opens a settings file without following links or waiting on a pipe, and refuses anything but a
+/// regular file with a single name.
+priv fn open_settings_file(path: str, write: bool) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, core_app.Failure } {
+    let how: std.sys.OpenHow = if write { .ReadWriteCreateNoFollow } else { .ReadNonBlockNoFollow }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600)?
+    let refusal: Option<str> = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => if st.kind == .Symlink { .Some("Settings path is a reparse point") }
+            else if st.kind != .File { .Some("Settings path is not a regular file") }
+            else if !std.os.windows() && st.nlink != 1 { .Some("Settings file has other hard links") }
+            else { .None }
+        .Err(e) => .Some(core_app.io_text(e))
+    }
+    if refusal is .Some(message) {
+        std.sys.Fs.close_quiet(move fd)
+        fail core_app.Failure.new(message)
+    }
+    fd
+}
+
+priv fn tighten_settings_permissions(fd: std.os.Fd) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.os.windows() { std.sys.set_file_mode(fd, 0o600)? }
+}
+
+priv fn tighten_settings_files(path: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    for suffix in ["", ".tmp", ".bak", ".corrupt"] {
+        let destination: str = "$path$suffix"
+        if is_directory(destination) { continue }
+        let fd = open_settings_file(destination, false) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { path: failed, kind } => fail core_app.Failure.new(core_app.io_text(std.sys.io(kind, failed)))
+            _ => ?
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        tighten_settings_permissions(fd) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) { .Ok(st) => st.kind == .Dir, .Err(_) => false }
+}
+
+priv fn write_private_settings(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError, core_app.Failure } {
+    let fd = open_settings_file(path, true)?
+    defer std.sys.Fs.close_quiet(move fd)
+    tighten_settings_permissions(fd)?
+    std.sys.Fs.truncate(fd, 0)?
+    std.sys.Fs.write_all(fd, data)?
+    core_app.files.sync_all(fd)?
+}
+
+pub fn on_steam_deck() -> bool needs { std.sys.Fs } { is_steam_deck(DMI_DIRECTORY) }
+
+priv fn is_steam_deck(dmi_directory: str) -> bool needs { std.sys.Fs } {
+    let vendor = std.sys.Fs.read_text(core_app.files.join(dmi_directory, "board_vendor")) ?? ""
+    let product = std.sys.Fs.read_text(core_app.files.join(dmi_directory, "product_name")) ?? ""
+    let name = core_app.text.trim(product)
+    core_app.text.trim(vendor) == "Valve" && (name == "Jupiter" || name == "Galileo")
+}
+
+priv fn parse_object(data: [u8]) -> Option<core_app.json.Object> {
+    match move (try core_app.json.parse(data)) { .Ok(value) => value.into_object(), .Err(_) => .None }
+}
+
+priv fn read_persisted_settings(path: str, policy: LoadPolicy) -> Option<core_app.json.Object> needs { std.sys.Fs } {
+    match try read_settings_data(path, policy) { .Ok(data) => parse_object(data.view_of()), .Err(_) => .None }
+}
+
+priv fn read_settings_data(path: str, policy: LoadPolicy) -> std.bytes.Bytes needs { std.sys.Fs } fails { core_app.Failure } {
+    let limit = if policy == .ReadOnly { MAXIMUM_BOOTSTRAP_SETTINGS_BYTES } else { std.u64.MAX }
+    let data = try {
+        let fd = open_settings_file(path, false)?
+        defer std.sys.Fs.close_quiet(move fd)
+        core_app.files.read_to_limit(fd, limit)?
+    } catch {
+        std.sys.IoError { path: failed, kind } => fail core_app.Failure { message: core_app.io_text(std.sys.IoError { path: failed, kind }) }
+        _ => ?
+    }
+    match move data {
+        .Some(bytes) => bytes
+        .None => fail core_app.Failure.new("Settings file exceeds the read limit")
+    }
+}
+
+priv fn validate_bounded_string(value: core_app.json.Value, key: str, maximum_bytes: u64) -> () fails { core_app.Failure } {
+    let .Some(text) = value.as_str() else { fail core_app.Failure.new("$key must be a string") }
+    if text.len() > maximum_bytes || text.contains("\0") {
+        fail core_app.Failure.new("$key must be at most $maximum_bytes bytes without NUL characters")
+    }
+}
+
+/// The directory the core keeps its files in: `given`, or the platform's, or an older build's
+/// when only that one exists.
+pub fn resolve_data_dir(given: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if given is .Some(dir) { return dir.clone() }
+    let primary = default_data_dir()
+    select_existing_data_dir(primary, legacy_data_dirs(primary))
+}
+
+priv fn select_existing_data_dir(primary: str, legacy: Vec<str>) -> str needs { std.sys.Fs } {
+    if core_app.files.exists(primary) { return primary.clone() }
+    for candidate in legacy { if core_app.files.exists(candidate) { return candidate.clone() } }
+    primary.clone()
+}
+
+priv fn default_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("OPENNOW_DATA_DIR") is .Some(path) { return path.clone() }
+    if std.os.windows() && std.sys.Env.var("APPDATA") is .Some(path) { return core_app.files.join(path, "OpenNOW") }
+    let home = std.sys.Env.var("HOME")
+    if std.os.macos() && home is .Some(path) { return core_app.files.join(path, "Library/Application Support/OpenNOW") }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(path) { return core_app.files.join(path, "OpenNOW") }
+    core_app.files.join(home ?? ".", ".config/OpenNOW")
+}
+
+priv fn legacy_data_dirs(primary: str) -> Vec<str> {
+    if !std.os.linux() { return [] }
+    match core_app.files.parent(primary) { .Some(dir) => [core_app.files.join(dir, "opennow")], .None => [] }
+}

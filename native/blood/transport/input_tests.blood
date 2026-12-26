@@ -1,0 +1,643 @@
+/// Tests from `nvst_input.rs`.
+namespace transport
+
+const GREETING: [u8; 6] = [0x0e, 0x02, 0x02, 0x00, 0x03, 0x00]
+
+/// An event of `length` zero bytes behind its type.
+fn input_event(input_type: u32, length: u64) -> Vec<u8> {
+    let packet: Vec<u8> = Vec.filled(length, 0)
+    packet.put_u32_le(0, input_type)
+    packet
+}
+
+/// The messages for `text` pasted at `timestamp_us`.
+fn pasted(text: [u8], timestamp_us: u64) -> Vec<NvstEncodedInput> fails { protocol.text_input.TextInputError } {
+    let slot = protocol.text_input.TextInputSlot.new()
+    defer slot.release()
+    let paste = slot.submit(text)?
+    let messages = unicode_text_messages(paste, timestamp_us)
+    paste.release()
+    messages
+}
+
+test "unicode text uses verified type 23 bytes and timestamp envelope" {
+    let messages = pasted(std.bytes.of_str("é世🦫"), 0x0102030405060708)?
+    assert messages.len() == 1
+    assert messages[0].route == .ControlReliable
+    assert messages[0].bytes == hex("060230000000002c0e0000000000000d17000000c3a9e4b896f09fa6ab0000000000000000000000000000000807060504030201")
+}
+
+/// The text a message carries, after checking its framing.
+priv fn text_body(message: NvstEncodedInput, timestamp_us: u64) -> Vec<u8> {
+    let bytes = message.bytes
+    assert message.route == .ControlReliable
+    assert std.bytes.load_u16_le(bytes, 0) == COMMAND_REMOTE_INPUT
+    assert std.bytes.load_u16_le(bytes, 2).to_u64() == bytes.len() - 4
+    let at: u64 = 4
+    let wrapped = std.bytes.load_u32_le(bytes, 8) == INPUT_TIMESTAMPED
+    if wrapped {
+        assert std.bytes.load_u64_le(bytes, bytes.len() - 8) == timestamp_us
+        at = 12
+    }
+    assert std.bytes.load_u32_le(bytes, at + 4) == INPUT_TEXT
+    let length = std.bytes.load_u32_be(bytes, at).to_u64() - 4
+    assert length <= 1016
+    assert wrapped == (length < 1000)
+    bytes.view_of()[at + 8..at + 8 + length].to_vec()
+}
+
+test "unicode text chunk boundaries preserve every utf8 byte" {
+    for length in [1u64, 991, 992, 999, 1000, 1015, 1016, 1017, protocol.text_input.MAX_TEXT_BYTES] {
+        let source: Vec<u8> = Vec.filled(length, 'a')
+        let rebuilt: Vec<u8> = []
+        for message in pasted(source, 7)? { rebuilt.push_bytes(text_body(message, 7)) }
+        assert rebuilt == source
+    }
+    for prefix in 1013u64..1017 {
+        for suffix in ["é", "世", "🦫"] {
+            let source: Vec<u8> = Vec.filled(prefix, 'x')
+            source.push_str(suffix)
+            source.push_str("tail")
+            let messages = pasted(source, 0)?
+            assert messages.len() == 2
+            let first = text_body(messages[0], 0)
+            assert source[first.len()] & 0xc0 != 0x80
+            first.push_bytes(text_body(messages[1], 0))
+            assert first == source
+        }
+    }
+}
+
+test "text admission is normal traffic bounded by the shared budget" {
+    assert TEXT_BATCH_GUARD <= TRANSPORT_AGGREGATE_CAPACITY
+    assert TEXT_BATCH_GUARD > NORMAL_BUDGET
+    assert admit_write(TEXT_BATCH_GUARD, 0, .Normal) == .EmptyWrite
+    assert admit_write(0, TEXT_BATCH_GUARD, .Normal) == .OverBudget
+}
+
+test "channel profile matches official sids labels and reliability" {
+    let labels = [
+        "control_channel_reliable", "custom_message_on_sctp_private_reliable", "custom_message_on_sctp_private_partially_reliable",
+        "control_channel_partially_reliable", "control_channel_unreliable", "input_channel_partially_reliable", "cursor_channel", "rtcp_on_sctp_private",
+    ]
+    let ordered = [true, true, true, false, false, false, true, true]
+    let reliability: Vec<webrtc.channel.Reliability> = [
+        .Reliable, .Reliable, .MaxRetransmits { retransmits: 2 }, .MaxPacketLifetime { lifetime: 300 },
+        .MaxRetransmits { retransmits: 0 }, .MaxPacketLifetime { lifetime: 300 }, .Reliable, .Reliable,
+    ]
+    for at in 0..CHANNELS {
+        let config = nvst_channel_config(at)
+        assert config.label == labels[at]
+        assert config.ordered == ordered[at]
+        assert config.reliability == reliability[at]
+        assert config.negotiated is .None
+        assert config.protocol == ""
+    }
+}
+
+test "pointer movement goes on the unordered partly reliable channel" {
+    let codec = NvstInputCodec {}
+    let encoded = codec.encode(input_event(INPUT_MOUSE_RELATIVE, 22), 0)?
+    assert encoded[0].route == .ControlPartial
+}
+
+priv fn id(value: u64) -> webrtc.channel.ChannelId { webrtc.channel.ChannelId { value } }
+
+priv fn test_channels(bundle_video: bool) -> NvstInputChannels {
+    NvstInputChannels {
+        control_reliable: id(0), custom_reliable: id(1), custom_partial: id(2), control_partial: id(3), control_unreliable: id(4), input_partial: id(5)
+        cursor: if bundle_video { .Some(id(6)) } else { .None }
+        rtcp: if bundle_video { .Some(id(7)) } else { .None }
+    }
+}
+
+test "optional channels follow video route without dropping bundle feedback" {
+    provide { webrtc.Native } {
+        for (bundle_video, expected) in [(false, 6u64), (true, 8)] {
+            let rtc = webrtc.RtcConfig.new().build(ORIGIN)?
+            defer rtc.free()
+            let channels = NvstInputChannels.create(mut rtc, bundle_video)
+            let ids = channels.all()
+            assert ids.len() == expected
+            assert channels.cursor.is_some() == bundle_video
+            assert channels.rtcp.is_some() == bundle_video
+            for id in ids {
+                assert channels.contains(id) == (channels.rtcp != .Some(id))
+                assert channels.label(id) != "unknown"
+            }
+            if channels.cursor is .Some(cursor) { assert channels.label(cursor) == "cursor_channel" }
+            if channels.rtcp is .Some(rtcp) { assert channels.label(rtcp) == "rtcp_on_sctp_private" }
+            assert !channels.send_rtcp(mut rtc, [0x80, 0xc9])
+        }
+    }
+}
+
+test "optional channel closure preserves input until control shutdown" {
+    for bundle_video in [false, true] {
+        let channels = test_channels(bundle_video)
+        let state = NvstInputChannelState {}
+        let _ = state.channel_opened(channels, channels.control_reliable)
+        let _ = state.channel_data(channels, channels.control_reliable, GREETING)
+        assert state.is_ready()
+        if channels.cursor is .Some(id) { assert !state.channel_closed(channels, id) }
+        if channels.rtcp is .Some(id) { assert !state.channel_closed(channels, id) }
+        assert state.is_ready()
+        assert state.channel_closed(channels, channels.control_reliable)
+        assert !state.is_ready()
+        assert !state.channel_closed(channels, channels.control_reliable)
+    }
+}
+
+test "parses full control handshake and requires only control plus version" {
+    assert input_protocol_version(GREETING) == .Some(3)
+    assert input_protocol_version([0x0e, 0x02, 0x03, 0x00]) == .Some(3)
+    assert input_protocol_version([0x0e, 0x03]) == .Some(0x030e)
+    assert input_protocol_version([0x0e, 0x02]) == .Some(2)
+    assert input_protocol_version([1]) is .None
+    assert input_protocol_version([0x01, 0x01, 0x00, 0x00, 0x0e, 0x02, 0x02, 0x00, 0x03, 0x00]) == .Some(3)
+
+    let channels = test_channels(false)
+    let state = NvstInputChannelState {}
+    assert state.channel_opened(channels, channels.control_reliable) is .None
+    assert !state.is_ready()
+    assert state.channel_data(channels, channels.input_partial, GREETING) is .None
+    assert !state.is_ready()
+    assert state.channel_data(channels, channels.control_reliable, GREETING) == .Some(3)
+    assert state.is_ready()
+}
+
+priv fn normalized_cursors(bytes: [u8]) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    for message in move server_cursor_messages(bytes) { if move message.normalized is .Some(update) { found.push(move update) } }
+    found
+}
+
+test "extracts system cursor notifications from server control" {
+    let visible = hex("0f010900010000000c80168001")
+    assert normalized_cursors(visible) == [hex("000100000000000c801680")]
+    assert normalized_cursors(hex("0f010900010000000c801680010f0109000c0000000000000000")) == [hex("000100000000000c801680"), hex("000c000000000000000000")]
+    assert normalized_cursors(hex("0f010800010000000c801680")) == [hex("000100000000000c801680")]
+    assert normalized_cursors(hex("0f01040000000000")) == [hex("00000000000000")]
+    assert normalized_cursors(hex("0f010400010000")).is_empty()
+    assert normalized_cursors(hex("0a0102007b7d")).is_empty()
+}
+
+test "control keepalive and activation are byte exact" {
+    assert control_keepalive(0) == hex("0002040000000000")
+    assert mouse_cursor_capture(false) == hex("0803010000")
+    assert mouse_cursor_capture(true) == hex("0803010001")
+    assert remote_cursor_tracking(false) == hex("0d03010000")
+    assert remote_cursor_tracking(true) == hex("0d03010001")
+    assert CONTROL_KEEPALIVE_INTERVAL_NS == 3_000_000_000
+    assert activation_chain(20_102_193) == [
+        hex("0b020c00000000000100000000000000"),
+        hex("0d02300023000000000132bc31220c0000001a000000000014000000000000000000000000000000550000000000000000000000"),
+        hex("0803010001"),
+        hex("0d03010001"),
+        hex("20030c00000000001300000000000000"),
+        hex("21030c00000000000000000000000000"),
+        hex("0b020c00000000000100000001000000"),
+        hex("06022800000000240e000000000000060d0000000100000000000000000000000000000031bc320100000000"),
+    ]
+}
+
+test "haptic motor values are not scanned as cursor commands" {
+    let cursors = server_cursor_messages(hex("0b010c000200080000000f010400fa000f01040001000000"))
+    assert cursors.len() == 1
+    assert cursors[0].start == 16
+    assert cursors[0].cursor_id == .Some(1)
+}
+
+test "unrelated control payloads cannot toggle cursor lock" {
+    for code in [0x010au16, 0x0111, 0x0200, 0xffff] {
+        let bytes = control_command(COMMAND_SYSTEM_CURSOR, [0, 0, 0, 0])
+        bytes.push_bytes(control_command(code, hex("0f010400010000000f01040000000000100108000000000000000000")))
+        let visible_at = bytes.len()
+        bytes.push_bytes(control_command(COMMAND_SYSTEM_CURSOR, [12, 0, 0, 0]))
+        let cursors = server_cursor_messages(bytes)
+        assert cursors.len() == 2
+        assert cursors[0].start == 0
+        assert cursors[0].normalized == .Some(hex("00000000000000"))
+        assert cursors[1].start == visible_at
+        assert cursors[1].normalized == .Some(hex("000c0000000000"))
+    }
+}
+
+test "truncated control payloads cannot invent cursor notifications" {
+    for code in [0x010au16, COMMAND_SYSTEM_CURSOR, COMMAND_BITMAP_CURSOR] {
+        let bytes = control_command(COMMAND_SYSTEM_CURSOR, [0, 0, 0, 0])
+        bytes.push_u16_le(code)
+        bytes.push_u16_le(100)
+        bytes.push_bytes(hex("0f01040001000000100108000000000000000000"))
+        let cursors = server_cursor_messages(bytes)
+        assert cursors.len() == 1
+        assert cursors[0].start == 0
+        assert cursors[0].normalized == .Some(hex("00000000000000"))
+    }
+}
+
+test "short cursor payloads do not consume following commands" {
+    for (code, minimum) in [(COMMAND_SYSTEM_CURSOR, 4u64), (COMMAND_BITMAP_CURSOR, 8)] {
+        for length in 0..minimum {
+            let bytes = control_command(code, Vec.filled<u8>(length, 0x0f))
+            let visible_at = bytes.len()
+            bytes.push_bytes(control_command(COMMAND_SYSTEM_CURSOR, [1, 0, 0, 0]))
+            let cursors = server_cursor_messages(bytes)
+            assert cursors.len() == 1
+            assert cursors[0].start == visible_at
+            assert cursors[0].normalized == .Some(hex("00010000000000"))
+        }
+    }
+}
+
+/// A protocol-v3 packet holding `event` behind `marker`.
+priv fn wrapped(timestamp_us: u64, marker: [u8], event: [u8]) -> Vec<u8> {
+    let packet: Vec<u8> = [0x23]
+    packet.push_u64_be(timestamp_us)
+    packet.push_bytes(marker)
+    packet.push_bytes(event)
+    packet
+}
+
+test "keyboard and mouse translate to byte exact control commands" {
+    let codec = NvstInputCodec {}
+    let key = input_event(INPUT_KEY_DOWN, 18)
+    key.put_u16_be(4, 0x41)
+    key.put_u16_be(6, 1)
+    key.put_u64_be(10, 0x015b_15b1)
+    let keys = codec.encode(wrapped(99, [0x22], key), 0)?
+    assert keys.len() == 1
+    assert keys[0].route == .ControlReliable
+    assert keys[0].bytes == hex("060230000000002c0e000000000000120300000000410001000000000000000000000000b1155b0100000000b1155b0100000000")
+
+    let mouse = input_event(INPUT_MOUSE_RELATIVE, 22)
+    mouse.put_u16_be(4, 24)
+    mouse.put_u16_be(6, 24)
+    mouse.put_u64_be(14, 0x0186_1330)
+    let moves = codec.encode(wrapped(100, [0x21, 0, 22], mouse), 0)?
+    assert moves[0].route == .ControlPartial
+    assert moves[0].bytes == hex("06022800000000240e0000000000000a07000000001800180000000000000000000000003013860100000000")
+}
+
+test "standard gamepad translates to input partial and registers once" {
+    let codec = NvstInputCodec {}
+    let gamepad = input_event(INPUT_GAMEPAD, 38)
+    gamepad.put_u16_le(4, 26)
+    gamepad.put_u16_le(8, 0x0101)
+    gamepad.put_u16_le(10, 20)
+    gamepad.put_u16_le(12, 0x1000)
+    gamepad[26] = 0x55
+    gamepad.put_u64_le(30, 0x015b_171a)
+    let packet = wrapped(101, [0x26, 0, 0, 1, 0x21, 0, 38], gamepad)
+    let first = codec.encode(packet, 0)?
+    assert first.len() == 2
+    assert first[0].route == .ControlReliable
+    assert first[1].route == .InputPartial
+    assert first[1].bytes == hex("0d0236002300000000015b171a260000012100260c0000001a000000010114000010000000000000000000000000550000001a175b0100000000")
+    let second = codec.encode(packet, 0)?
+    assert second.len() == 1
+    assert second[0].route == .InputPartial
+    assert second[0].bytes[16] == 2
+}
+
+priv fn gamepad_event(id: u16, timestamp: u64) -> Vec<u8> {
+    let gamepad = input_event(INPUT_GAMEPAD, 38)
+    gamepad.put_u16_le(6, id)
+    gamepad.put_u16_le(8, if timestamp == 1 { 0x0101u16 } else { 0x0303u16 })
+    gamepad.put_u64_le(30, timestamp)
+    gamepad
+}
+
+test "gamepads keep independent descriptor identity and sequences" {
+    let codec = NvstInputCodec {}
+    let first = codec.encode(gamepad_event(0, 1), 0)?
+    let second = codec.encode(gamepad_event(1, 2), 0)?
+    let again = codec.encode(gamepad_event(0, 3), 0)?
+    assert first.len() == 2
+    assert second.len() == 2
+    assert again.len() == 1
+    assert std.bytes.load_u16_le(first[0].bytes, 22) == 0x0101
+    assert std.bytes.load_u16_le(second[0].bytes, 22) == 0x0303
+    assert first[1].bytes[26] == 0
+    assert second[1].bytes[26] == 1
+    assert first[1].bytes[14] == 0
+    assert second[1].bytes[14] == 1
+    assert first[1].bytes[16] == 1
+    assert second[1].bytes[16] == 1
+    assert again[0].bytes[16] == 2
+    let refused = try codec.encode(gamepad_event(4, 4), 0)
+    assert refused == .Err(.Malformed("gamepad id is outside the supported range"))
+}
+
+fn gamepad_fixture(id: u16, bitmap: u16) -> Vec<u8> {
+    let packet = hex("0c0000001a00000001011400015111e7c7cfa05bd08a31750000550000000807060504030201")
+    packet.put_u16_le(6, id)
+    packet.put_u16_le(8, bitmap)
+    packet
+}
+
+test "gamepad envelope preserves every event field for all four slots" {
+    let codec = NvstInputCodec {}
+    for id in 0u16..4 {
+        let packet = gamepad_fixture(id, 0x0f0f)
+        assert packet.len() == 38
+        let messages = codec.encode(packet, 0)?
+        assert messages.len() == if id == 0 { 2u64 } else { 1u64 }
+        if id == 0 { assert std.bytes.load_u16_le(messages[0].bytes, 22) == 0x0f0f }
+        let state = messages[messages.len() - 1]
+        assert state.route == .InputPartial
+        let expected = hex("0d02360023010203040506070826000001210026")
+        expected[14] = id.to_u8()
+        expected.push_bytes(packet)
+        assert state.bytes == expected
+        let events = native_events(state.bytes.view_of()[4..], 0)?
+        assert events.len() == 1
+        assert state.bytes.view_of()[4 + events[0].start..4 + events[0].end].eq(packet)
+    }
+}
+
+test "gamepad sequences use all sixteen bits and wrap independently" {
+    let codec = NvstInputCodec {}
+    let packet = gamepad_fixture(2, 0x0f0f)
+    let _ = codec.encode(packet, 0)?
+    for (previous, next) in [(255u16, 256u16), (65535, 0), (0, 1)] {
+        codec.gamepad_sequences[2] = previous
+        let messages = codec.encode(packet, 0)?
+        assert messages.len() == 1
+        assert std.bytes.load_u16_be(messages[0].bytes, 15) == next
+        assert codec.gamepad_sequences == [0, 0, next, 0]
+    }
+}
+
+test "gamepad disconnect releases before topology change and reconnect registers" {
+    let codec = NvstInputCodec {}
+    let _ = codec.encode(gamepad_fixture(0, 0x0303), 0)?
+    let _ = codec.encode(gamepad_fixture(1, 0x0303), 0)?
+    let removed = codec.encode(gamepad_fixture(1, 0x0101), 0)?
+    assert removed.len() == 2
+    assert removed[0].route == .ControlReliable
+    assert removed[1].route == .ControlReliable
+    let release = removed[0].bytes.view_of()
+    assert release[..4].eq(hex("0d023000"))
+    assert release[13] == 0x22
+    assert release[20..24].eq(hex("01000303"))
+    assert release[26..38].eq(hex("000000000000000000000000"))
+    assert std.bytes.load_u16_le(removed[1].bytes, 22) == 0x0101
+    assert codec.gamepad_sequences == [1, 0, 0, 0]
+    assert codec.encode(gamepad_fixture(1, 0x0101), 0)?.is_empty()
+
+    let reconnected = codec.encode(gamepad_fixture(1, 0x0303), 0)?
+    assert reconnected.len() == 2
+    assert std.bytes.load_u16_le(reconnected[0].bytes, 22) == 0x0303
+    assert std.bytes.load_u16_be(reconnected[1].bytes, 15) == 1
+
+    let empty = codec.encode(gamepad_fixture(0, 0), 0)?
+    assert empty.len() == 3
+    for message in empty { assert message.route == .ControlReliable }
+    assert std.bytes.load_u16_le(empty[2].bytes, 22) == 0
+    assert codec.gamepad_sequences == [0, 0, 0, 0]
+}
+
+test "gamepad registration is replayed after send rollback or session restart" {
+    let codec = NvstInputCodec {}
+    let packet = gamepad_fixture(0, 0x0101)
+    let checkpoint = codec
+    let attempted = codec.encode(packet, 0)?
+    codec = checkpoint
+    let retried = codec.encode(packet, 0)?
+    assert retried.len() == 2
+    assert retried == attempted
+    assert codec.encode(packet, 0)?.len() == 1
+    let restarted = NvstInputCodec {}
+    assert restarted.encode(packet, 0)? == attempted
+}
+
+test "transport control inputs do not disable native input" {
+    let codec = NvstInputCodec {}
+    assert codec.encode(input_event(INPUT_HEARTBEAT, 4), 0)?.is_empty()
+
+    let haptics = codec.encode(wrapped(11, [0x22], hex("0d0000000001")), 0)?
+    assert haptics.len() == 1
+    assert haptics[0].route == .ControlReliable
+    assert haptics[0].bytes == hex("06022800000000240e000000000000060d000000010000000000000000000000000000000b00000000000000")
+
+    let locks = codec.encode(wrapped(12, [0x22], hex("1300000003")), 0)?
+    assert locks.len() == 1
+    assert locks[0].route == .ControlReliable
+    assert std.bytes.load_u32_le(locks[0].bytes, 16) == INPUT_LOCK_KEYS_SYNC
+    assert locks[0].bytes[20] == 3
+}
+
+test "haptics disable uses remote input envelope and preserves timestamp" {
+    let codec = NvstInputCodec {}
+    let disabled = hex("0d0000000000")
+    let encoded = codec.encode(disabled, 12)?
+    assert encoded.len() == 1
+    assert encoded[0].route == .ControlReliable
+    assert encoded[0].bytes == hex("06022800000000240e000000000000060d000000000000000000000000000000000000000c00000000000000")
+    let packet = wrapped(12, [0x22], disabled)
+    assert codec.encode(packet, 999)? == encoded
+    assert (try codec.encode(disabled.view_of()[..5], 12)).is_err()
+    assert (try codec.encode(packet.view_of()[..packet.len() - 1], 999)).is_err()
+}
+
+test "mouse settings use the bifrost ri25 frame on reliable control" {
+    let codec = NvstInputCodec {}
+    let settings = hex("19000000000000000000000a0000000000000001")
+    let encoded = codec.encode(settings, 99)?
+    assert encoded.len() == 1
+    assert encoded[0].route == .ControlReliable
+    assert !encoded[0].meaningful
+    assert encoded[0].bytes == hex("060230000000002c0e0000000000000c19000000000000000000000a000000000000000000000000000000000100000000000000")
+
+    let accelerated = codec.encode(hex("19000000000000010000000e0000000000000102"), 0)?
+    let bytes = accelerated[0].bytes.view_of()
+    assert bytes.len() == 52
+    assert bytes[20..28].eq(hex("000000010000000e"))
+    assert std.bytes.load_u64_le(bytes, 44) == 0x0102
+    assert (try codec.encode(settings.view_of()[..19], 0)).is_err()
+}
+
+test "unsupported packets fail closed" {
+    let codec = NvstInputCodec {}
+    assert (try codec.encode(input_event(99, 4), 0)) == .Err(.UnsupportedType(99))
+    assert (try codec.encode(hex("2217000000c3a9"), 0)) == .Err(.UnsupportedText)
+}
+
+test "typed text presses and releases a key per character" {
+    let codec = NvstInputCodec {}
+    let encoded = codec.encode(hex("22170000000041617e0d2f"), 5)?
+    let strokes: Vec<(u32, u16, u16)> = []
+    for message in encoded { strokes.push((std.bytes.load_u32_le(message.bytes, 16), std.bytes.load_u16_be(message.bytes, 20), std.bytes.load_u16_be(message.bytes, 22))) }
+    let expected: Vec<(u32, u16, u16)> = []
+    for (key, shift) in [(0x41u16, 1u16), (0x41, 0), (0xc0, 1), (0x0d, 0), (0xbf, 0)] {
+        expected.push((INPUT_KEY_DOWN, key, shift))
+        expected.push((INPUT_KEY_UP, key, shift))
+    }
+    assert strokes == expected
+}
+
+test "gamepad waits for its channel and missing open is bounded" {
+    provide { webrtc.Native } {
+        let rtc = webrtc.RtcConfig.new().build(ORIGIN)?
+        defer rtc.free()
+        let channels = NvstInputChannels.create(mut rtc, false)
+        let state = NvstInputChannelState {}
+        let _ = state.channel_opened(channels, channels.control_reliable)
+        let _ = state.channel_data(channels, channels.control_reliable, [0x0e, 0x02, 0x02, 0x00])
+        assert state.is_ready()
+        let message = NvstEncodedInput { route: .InputPartial, bytes: [1], meaningful: true }
+        assert state.send_encoded(channels, mut rtc, message) == .Deferred
+        assert !state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS - NS_PER_MS)
+        assert state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS)
+        let _ = state.channel_opened(channels, channels.input_partial)
+        assert !state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS)
+        assert state.channel_closed(channels, channels.input_partial)
+        assert state.send_encoded(channels, mut rtc, message) == .Closed
+    }
+}
+
+test "required channel closure cannot leave or restore ready state" {
+    let channels = test_channels(false)
+    for id in [channels.control_reliable, channels.input_partial] {
+        let state = NvstInputChannelState {}
+        let _ = state.channel_opened(channels, channels.control_reliable)
+        let _ = state.channel_data(channels, channels.control_reliable, [0x0e, 0x02, 0x02, 0x00])
+        assert state.is_ready()
+        assert state.channel_closed(channels, id)
+        assert !state.is_ready()
+        assert !state.activation_sent
+        assert state.channel_opened(channels, id) is .None
+        assert state.channel_data(channels, channels.control_reliable, [0x0e, 0x02, 0x02, 0x00]) is .None
+        assert !state.is_ready()
+    }
+}
+
+test "closure and timeout state are predictable" {
+    let channels = test_channels(false)
+    let state = NvstInputChannelState {}
+    let _ = state.channel_opened(channels, channels.control_reliable)
+    assert !state.handshake_timed_out(.Some(ORIGIN), ms(4_999))
+    assert state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS)
+    let _ = state.channel_data(channels, channels.control_reliable, GREETING)
+    let _ = state.channel_opened(channels, channels.input_partial)
+    assert !state.handshake_timed_out(.Some(ORIGIN), ORIGIN + INPUT_HANDSHAKE_TIMEOUT_NS)
+    state.activation_sent = true
+    assert state.channel_data(channels, channels.control_reliable, GREETING) is .None
+    assert state.activation_sent
+    assert state.channel_closed(channels, channels.input_partial)
+    assert !state.is_ready()
+    assert !state.channel_closed(channels, channels.control_reliable)
+    assert !state.is_ready()
+    assert !state.channel_closed(channels, channels.input_partial)
+    assert !state.is_ready()
+}
+
+test "sony device change attaches and removes with the proved envelope" {
+    assert sony_device_change_command(.Attach, 6) == .Some(hex("0602160000000012120000000601000000010000000000000000"))
+    assert sony_device_change_command(.Removal, 9) == .Some(hex("0602160000000012120000000903000000010000000000000000"))
+}
+
+test "sony commands reject ids outside the reserved domain" {
+    let report: [u8; 64] = [0; 64]
+    for low_id in [0u8, 1, 5, 10, 255] {
+        assert sony_device_change_command(.Attach, low_id) is .None
+        assert sony_report_command(low_id, report) is .None
+    }
+    for low_id in [6u8, 7, 8, 9] {
+        assert sony_device_change_command(.Attach, low_id).is_some()
+        assert sony_report_command(low_id, report).is_some()
+    }
+}
+
+test "sony report command matches the single report wire shape" {
+    let report: [u8; 64] = [0; 64]
+    report[0] = 1
+    report[35] = 1
+    let expected = hex("0d0248002211000000070400")
+    expected.push_bytes(report)
+    assert sony_report_command(7, report) == .Some(move expected)
+}
+
+test "sony output parser takes only complete reports with a reserved id" {
+    let command = control_command(COMMAND_REMOTE_INPUT, hex("11000000080400050100004080"))
+    assert sony_outputs(command) == [SonyOutput { low_id: 8, start: 11, end: 17 }]
+    assert command.view_of()[11..17].eq(hex("050100004080"))
+    for payload in ["110000000804000501000040", "12000000080400050100004080", "110000000a0400050100004080", "11000000050400050100004080"] {
+        assert sony_outputs(control_command(COMMAND_REMOTE_INPUT, hex(payload))).is_empty()
+    }
+}
+
+priv fn generic_report(operation: u8, error: bool, move bytes: Vec<u8>) -> hid.GenericOutbound {
+    .Report { device_id: 10, interface: 2, operation, error, bytes: move bytes, slot: 0, incarnation: 1, release: false }
+}
+
+test "generic attach detach and report match exact wire golden bytes" {
+    let device = hid.GenericDevice { slot: 0, incarnation: 1, vendor: 0x044f, product: 0x0402, revision: 0x0100, interfaces: [] }
+    assert generic_hid_command(.Attach { request_id: 10, device: move device }) == .Some(hex("0602160000000012120000000a010000000f044f040201000000"))
+    assert generic_hid_command(.Detach(42)) == .Some(hex("0602160000000012120000002a030000000f0000000000000000"))
+    assert generic_hid_command(generic_report(0, false, hex("01aabb"))) == .Some(hex("0d020b0022110000000a020001aabb"))
+    assert generic_hid_command(generic_report(3, true, [])) == .Some(hex("0d02080022110000000a0103"))
+    assert generic_hid_command(generic_report(2, false, hex("010203"))) == .Some(hex("0d020b0022110000000a0002010203"))
+}
+
+test "generic outbound bounds do not rewrite reports" {
+    for operation in 0u8..5 {
+        let .Some(command) = generic_hid_command(generic_report(operation, false, Vec.filled<u8>(256, 0xa5))) else { assert false; return }
+        assert command.view_of()[12..].eq(Vec.filled<u8>(256, 0xa5))
+        assert generic_hid_command(generic_report(operation, false, Vec.filled<u8>(257, 0))) is .None
+    }
+    assert generic_hid_command(generic_report(5, false, [1])) is .None
+    assert generic_hid_command(generic_report(0, false, [])) is .None
+    assert generic_hid_command(generic_report(0, true, [1])) is .None
+    assert generic_hid_command(generic_report(3, false, [])) is .None
+    assert generic_hid_command(generic_report(1, false, [])) is .None
+    assert generic_hid_command(generic_report(1, true, [])).is_some()
+    for id in [9u8, 255] { assert generic_hid_command(.Detach(id)) is .None }
+}
+
+test "generic response parser uses eleven byte payload and big endian opaque word" {
+    let packet = hex("06020b001a0000000a01123456782a")
+    assert generic_hid_messages(packet) == [GenericHidMessage.Response { request_id: 10, control: 1, opaque: 0x12345678, device_id: 42 }]
+    let payload = packet.view_of()[4..]
+    for length in 0u64..11 { assert generic_hid_messages(control_command(COMMAND_REMOTE_INPUT, payload[..length])).is_empty() }
+    let oversized = payload.to_vec()
+    oversized.push(0)
+    assert generic_hid_messages(control_command(COMMAND_REMOTE_INPUT, oversized)).is_empty()
+}
+
+priv fn generic_accepted(payload: [u8]) -> bool { generic_hid_messages(control_command(COMMAND_REMOTE_INPUT, payload)).len() == 1 }
+
+test "generic output parser validates operation get and command boundaries" {
+    let output = hex("110000000a020001aabb")
+    let command = control_command(COMMAND_REMOTE_INPUT, output)
+    assert generic_hid_messages(command) == [GenericHidMessage.Output { device_id: 10, interface: 2, operation: 0, start: 11, end: 14 }]
+    for operation in 2u8..4 {
+        let get = hex("110000000a0202010001")
+        get[6] = operation
+        assert generic_accepted(get)
+        get.push(0)
+        assert !generic_accepted(get)
+        get.truncate(10)
+        get.put_u16_le(8, 0)
+        assert !generic_accepted(get)
+        get.put_u16_le(8, 257)
+        assert !generic_accepted(get)
+    }
+    for length in 0u64..7 { assert !generic_accepted(output.view_of()[..length]) }
+    assert generic_accepted(output.view_of()[..7])
+    let wrong_operation = output.clone()
+    wrong_operation[6] = 5
+    assert !generic_accepted(wrong_operation)
+    let oversized = output.clone()
+    while oversized.len() < 264 { oversized.push(0) }
+    assert !generic_accepted(oversized)
+    let sony_id = output.clone()
+    sony_id[4] = 6
+    assert !generic_accepted(sony_id)
+    let packets = control_command(0xffff, output)
+    packets.push_bytes(command)
+    packets.push_bytes(hex("0602ffff110000000a020001"))
+    assert generic_hid_messages(packets).len() == 1
+    assert sony_outputs(packets).is_empty()
+}

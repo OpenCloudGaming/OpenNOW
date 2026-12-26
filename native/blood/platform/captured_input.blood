@@ -1,0 +1,220 @@
+/// What the player did, on its way from the shell's threads to the transport.
+namespace platform
+
+const CAPTURED_INPUT_CAPACITY: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum CapturedInput {
+    /// Take the text with [[CapturedInputQueue.take_text]].
+    Text { paste: u64 }
+    Key { virtual_key: u16, modifiers: u16, pressed: bool }
+    MouseMove { delta_x: i16, delta_y: i16 }
+    MouseAbsolute { x: u16, y: u16, width: u16, height: u16 }
+    MouseButton { button: u8, pressed: bool }
+    MouseWheel { delta_x: i16, delta_y: i16 }
+    Gamepad {
+        controller_id: u8
+        bitmap: u16
+        buttons: u16
+        left_trigger: u8
+        right_trigger: u8
+        left_stick_x: i16
+        left_stick_y: i16
+        right_stick_x: i16
+        right_stick_y: i16
+    }
+    Guide
+    Screenshot
+    RecordingToggle
+    Shortcut(StreamShortcutAction)
+}
+
+/// A connected controller with nothing pressed.
+fn CapturedInput.neutral(controller_id: u8, bitmap: u16) -> CapturedInput {
+    .Gamepad {
+        controller_id, bitmap, buttons: 0, left_trigger: 0, right_trigger: 0, left_stick_x: 0, left_stick_y: 0, right_stick_x: 0, right_stick_y: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MouseSettings {
+    pub acceleration: bool
+    pub speed: u32
+}
+
+pub const UNACCELERATED_MOUSE: MouseSettings = MouseSettings { acceleration: false, speed: 10 }
+
+@derive(Copy, Eq, Show)
+pub struct CapturedInputSample {
+    pub input: CapturedInput
+    pub captured_at: std.time.Instant
+}
+
+priv linear struct CapturedState {
+    pending: std.VecDeque<CapturedInputSample>
+    /// How many of `pending` are mouse moves.
+    moves: u64 = 0
+    overflowed: bool = false
+    text_ready: bool = false
+    text_generation: u64 = 0
+    /// The slot takes one paste at a time, so at most one is ever queued.
+    text: Option<protocol.text_input.UnicodeText> = .None
+    paste: u64 = 0
+    mouse: Option<MouseSettings> = .None
+}
+
+/// A handle: each thread takes its own [[CapturedInputQueue.share]] and releases it.
+pub linear struct CapturedInputQueue {
+    state: Shared<std.sync.Mutex<CapturedState>>
+    slot: protocol.text_input.TextInputSlot
+}
+
+pub fn CapturedInputQueue.new() -> CapturedInputQueue {
+    CapturedInputQueue {
+        state: Shared.new_mutex(CapturedState { pending: std.VecDeque.new<CapturedInputSample>() }), slot: protocol.text_input.TextInputSlot.new()
+    }
+}
+
+pub fn CapturedInputQueue.share(q: CapturedInputQueue) -> CapturedInputQueue { CapturedInputQueue { state: q.state.share(), slot: q.slot.share() } }
+
+pub fn CapturedInputQueue.release(move q: CapturedInputQueue) {
+    let CapturedInputQueue { state, slot } = move q
+    Shared.release_mutex_with(move state) { move last =>
+        let CapturedState { text, .. } = move last
+        release_text(move text)
+    }
+    protocol.text_input.TextInputSlot.release(move slot)
+}
+
+priv fn release_text(move text: Option<protocol.text_input.UnicodeText>) {
+    match move text { .Some(paste) => protocol.text_input.UnicodeText.release(move paste), .None => () }
+}
+
+/// Removes every queued sample `drop` picks, and keeps the order of the rest.
+priv fn CapturedState.remove(mut s: CapturedState, drop: |CapturedInput| -> bool) {
+    for _ in 0..s.pending.len() {
+        if s.take_front() is .Some(sample) { if !drop(sample.input) { s.put(sample) } }
+    }
+}
+
+priv fn CapturedState.drop_text(mut s: CapturedState) {
+    s.remove { input => input is .Text { .. } }
+    release_text(std.mem.replace(mut s.text, .None))
+}
+
+pub fn CapturedInputQueue.set_mouse_settings(q: CapturedInputQueue, settings: MouseSettings) {
+    q.state.with_mutex { mut state => state.mouse = .Some(settings) }
+}
+
+pub fn CapturedInputQueue.mouse_settings(q: CapturedInputQueue) -> Option<MouseSettings> { q.state.with_mutex { state => state.mouse } }
+
+/// Whether session `generation` can take a paste. A session older than the newest one is ignored.
+pub fn CapturedInputQueue.set_text_ready(q: CapturedInputQueue, generation: u64, ready: bool) {
+    q.state.with_mutex { mut state =>
+        let previous = state.text_generation
+        if generation.wrapping_sub(previous) <= std.u64.MAX / 2 {
+            state.text_generation = generation
+            state.text_ready = ready
+            if !ready || generation != previous {
+                q.slot.cancel()
+                state.drop_text()
+            }
+        }
+    }
+}
+
+fn CapturedInputQueue.submit_text(q: CapturedInputQueue, bytes: [u8], now: std.time.Instant) fails { protocol.text_input.TextInputError } {
+    q.state.with_mutex { mut state =>
+        if !state.text_ready { fail protocol.text_input.TextInputError.Unavailable }
+        if state.pending.len() >= CAPTURED_INPUT_CAPACITY { fail protocol.text_input.TextInputError.Busy }
+        let text = q.slot.submit(bytes)?
+        release_text(std.mem.replace(mut state.text, .Some(move text)))
+        state.paste = state.paste.wrapping_add(1)
+        state.put(CapturedInputSample { input: .Text { paste: state.paste }, captured_at: now })
+    }
+}
+
+fn CapturedInputQueue.discard_text(q: CapturedInputQueue) {
+    q.slot.cancel()
+    q.state.with_mutex { mut state => state.drop_text() }
+}
+
+/// The text of a `Text` input, or `None` when it was cancelled since. Release it once it is sent.
+pub fn CapturedInputQueue.take_text(q: CapturedInputQueue, paste: u64) -> Option<protocol.text_input.UnicodeText> {
+    q.state.with_mutex { mut state =>
+        if state.paste == paste { std.mem.replace(mut state.text, .None) } else { Option<protocol.text_input.UnicodeText>.None }
+    }
+}
+
+pub fn CapturedInputQueue.push(q: CapturedInputQueue, input: CapturedInput, now: std.time.Instant) {
+    q.push_sample(CapturedInputSample { input, captured_at: now })
+}
+
+/// When the queue is full the oldest mouse move makes room. Without one the input is lost, which
+/// [[CapturedInputQueue.take_overflowed]] reports.
+pub fn CapturedInputQueue.push_sample(q: CapturedInputQueue, sample: CapturedInputSample) {
+    q.state.with_mutex { mut state => state.admit(sample) }
+}
+
+priv fn CapturedState.admit(mut s: CapturedState, sample: CapturedInputSample) {
+    if sample.input is .MouseAbsolute { .. } {
+        if s.pending.back() is .Some(last) && last.input is .MouseAbsolute { .. } {
+            let _ = s.pending.pop_back()
+            s.moves -= 1
+        }
+    }
+    if s.pending.len() >= CAPTURED_INPUT_CAPACITY && !s.drop_oldest_move() {
+        s.overflowed = true
+        return
+    }
+    s.put(sample)
+}
+
+priv fn CapturedInput.is_move(i: CapturedInput) -> bool { i is .MouseMove { .. } | .MouseAbsolute { .. } }
+
+priv fn CapturedState.put(mut s: CapturedState, sample: CapturedInputSample) {
+    if sample.input.is_move() { s.moves += 1 }
+    s.pending.push_back(sample)
+}
+
+priv fn CapturedState.take_front(mut s: CapturedState) -> Option<CapturedInputSample> {
+    let taken = s.pending.pop_front()
+    if taken is .Some(sample) && sample.input.is_move() { s.moves -= 1 }
+    taken
+}
+
+/// Runs for every input while the queue is full, so it touches only what lies in front of the oldest move.
+priv fn CapturedState.drop_oldest_move(mut s: CapturedState) -> bool {
+    if s.moves == 0 { return false }
+    let kept: Vec<CapturedInputSample> = []
+    while s.take_front() is .Some(sample) {
+        if sample.input.is_move() { break }
+        kept.push(sample)
+    }
+    for back in 1..=kept.len() { s.pending.push_front(kept[kept.len() - back]) }
+    true
+}
+
+/// Lets go of everything the controller holds, also when the queue is full.
+fn CapturedInputQueue.release_gamepad(q: CapturedInputQueue, controller_id: u8, bitmap: u16, now: std.time.Instant) {
+    assert controller_id < 4
+    q.state.with_mutex { mut state =>
+        state.remove { input => if input is .Gamepad { controller_id: id, .. } { id == controller_id } else { false } }
+        state.put(CapturedInputSample { input: CapturedInput.neutral(controller_id, bitmap), captured_at: now })
+    }
+}
+
+pub fn CapturedInputQueue.take_sample(q: CapturedInputQueue) -> Option<CapturedInputSample> { q.state.with_mutex { mut state => state.take_front() } }
+
+pub fn CapturedInputQueue.take(q: CapturedInputQueue) -> Option<CapturedInput> { .Some(q.take_sample()?.input) }
+
+pub fn CapturedInputQueue.take_overflowed(q: CapturedInputQueue) -> bool { q.state.with_mutex { mut state => std.mem.replace(mut state.overflowed, false) } }
+
+pub fn CapturedInputQueue.clear(q: CapturedInputQueue) {
+    q.state.with_mutex { mut state =>
+        state.pending.clear()
+        state.moves = 0
+        release_text(std.mem.replace(mut state.text, .None))
+        state.overflowed = false
+    }
+}

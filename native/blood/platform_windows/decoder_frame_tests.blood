@@ -1,0 +1,41 @@
+/// Decodes and converts real frames with the software decoder, on whatever D3D11 device the machine has.
+namespace platform_windows
+
+test "the software decoder writes an H.264 frame to a D3D11 texture" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert passes_or_skips(.SoftwareDecode)
+    } }
+}
+
+test "the producer decodes on its own thread and converts to RGB" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        // The fifth worker is refused until one ends.
+        for _ in 0..4 { acquire_decoder_worker()? }
+        assert (try acquire_decoder_worker()) is .Err(_)
+        for _ in 0..4 { win.State.release_worker() }
+        assert passes_or_skips(.FrameProducer)
+    } }
+}
+
+test "the Y410 shader compiles" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let vertex = compile_shader(c"vertex_main", c"vs_5_0")?
+        win.Com.release(move vertex)
+        let pixel = compile_shader(c"pixel_main", c"ps_5_0")?
+        win.Com.release(move pixel)
+        assert failure_text(try compile_shader(c"missing", c"ps_5_0")).contains("missing")
+    } }
+}
+
+fn failure_text(move result: Result<win.Com<win.ID3DBlob>, win.WinError>) -> str needs { Host } {
+    match move result {
+        .Ok(blob) => {
+            win.Com.release(move blob)
+            ""
+        }
+        .Err(e) => e.message.clone()
+    }
+}

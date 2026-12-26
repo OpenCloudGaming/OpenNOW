@@ -1,0 +1,66 @@
+namespace core_gfn.queue_servers
+
+const MAX_BODY: u64 = 256 * 1024
+const READ_SIZE: u64 = 8192
+
+/// A client for `url` that connects to the addresses its host has now, without redirects, proxies or kept
+/// connections.
+priv fn queue_client(url: str) -> base.http.Client needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    let parsed = core_app.network.parse_url(url) catch { std.Malformed { .. } => fail queue_error("Queue endpoint is invalid") }
+    if parsed.host.is_empty() { fail queue_error("Queue endpoint has no host") }
+    let .Some(port) = core_app.network.port_or_known_default(parsed) else { fail queue_error("Queue endpoint has no port") }
+    let addresses = core_app.network.resolve_bounded(parsed.host, port) ?? []
+    if addresses.is_empty() { fail queue_error("Queue endpoint could not be resolved") }
+    core_app.requests.check()?
+    let options = base.http.Options {
+        connect_timeout: .Some(std.time.seconds(5))
+        timeout: .Some(std.time.seconds(5))
+        idle_timeout: std.time.seconds(0)
+        redirects: 0
+        proxy: .Direct
+        headers: [base.http.Header { name: "user-agent", value: "opennow-core" }]
+        addresses: [(parsed.host.clone(), addresses)]
+    }
+    // A fork cannot read the environment, and only the proxy settings would come from it.
+    provide { std.sys.Env.Empty } {
+        base.http.Client.new(options) catch { base.http.Error { .. } => fail queue_error("Could not create the queue HTTP client") }
+    }
+}
+
+/// Downloads one JSON document of at most 256 KiB.
+priv fn fetch(url: str) -> core_app.json.Value needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    let client = queue_client(url)?
+    defer base.http.Client.release(move client)
+    let request = base.http.Request.get(url)
+    request.header("accept", "application/json")
+    let response = match move try client.send_until(request, { => core_app.requests.Current.cancelled() }) {
+        .Ok(response) => response
+        .Err(_) => {
+            core_app.requests.check()?
+            fail queue_error("Queue data request failed")
+        }
+    }
+    let read = try read_body(mut response)
+    base.http.Response.release(move response)
+    let body = read?
+    core_app.json.parse(body) catch { _ => fail queue_error("Queue data is not valid JSON") }
+}
+
+priv fn read_body(mut response: base.http.Response) -> Vec<u8> needs { base.net.Online, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    if !response.is_success() { fail queue_error("Queue data returned HTTP ${response.status}") }
+    if (response.content_length() ?? 0) > MAX_BODY { fail queue_error("Queue data response is too large") }
+    let body = std.bytes.Bytes.new()
+    loop {
+        core_app.requests.check()?
+        let read = try response.read(mut body, READ_SIZE, { => core_app.requests.Current.cancelled() })
+        core_app.requests.check()?
+        match read {
+            .Ok(0) => return std.bytes.Bytes.into_vec(move body)
+            .Ok(_) => {}
+            .Err(_) => fail queue_error("Could not read queue data")
+        }
+        if body.len() > MAX_BODY { fail queue_error("Queue data response is too large") }
+    }
+}

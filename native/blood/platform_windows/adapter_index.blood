@@ -1,0 +1,165 @@
+namespace platform_windows
+
+@derive(std.Json)
+priv struct CachedAdapter {
+    luid: u64
+    name: str
+    h264: bool
+    h265: bool
+    h265_main10: bool
+    av1: bool
+    reason: Option<str>
+}
+
+const PROFILE_SIZES: [(u32, u32); 2] = [(1920, 1080), (1280, 720)]
+
+fn index_adapter_decode() -> Vec<AdapterDecodeIndex> needs { Host } {
+    win.State.lock(win.ADAPTER_SLOT)
+    defer win.State.unlock(win.ADAPTER_SLOT)
+    let stored = win.load_state(win.ADAPTER_SLOT)
+    if !stored.is_empty() {
+        let known: Vec<CachedAdapter> = std.json.decode<Vec<CachedAdapter>>(stored) ?? []
+        let adapters: Vec<AdapterDecodeIndex> = []
+        for a in move known {
+            adapters.push(AdapterDecodeIndex {
+                luid: a.luid, name: a.name.clone(), h264: a.h264, h265: a.h265, h265_main10: a.h265_main10
+                av1: a.av1, reason: a.reason.clone()
+            })
+        }
+        return adapters
+    }
+    let adapters = probe_adapter_decode()
+    let known: Vec<CachedAdapter> = []
+    for a in adapters {
+        known.push(CachedAdapter {
+            luid: a.luid, name: a.name.clone(), h264: a.h264, h265: a.h265, h265_main10: a.h265_main10
+            av1: a.av1, reason: a.reason.clone()
+        })
+    }
+    win.store_state(win.ADAPTER_SLOT, std.json.encode(known))
+    adapters
+}
+
+fn probe_adapter_decode() -> Vec<AdapterDecodeIndex> needs { Host } {
+    let indexed: Vec<AdapterDecodeIndex> = []
+    try { index_adapters(mut indexed)? } catch {
+        win.WinError { message } => {
+            video_log("Windows graphics adapter decode index failed: $message")
+            return []
+        }
+    }
+    indexed
+}
+
+fn index_adapters(mut indexed: Vec<AdapterDecodeIndex>) needs { Host } fails { win.WinError } {
+    let factory = win.dxgi_factory() catch { e => fail e.at("CreateDXGIFactory1") }
+    defer win.Com.release(move factory)
+    for index in 0u32..64 {
+        let (what, found) = next_adapter(factory, index)
+        let adapter = match move found {
+            .Ok(a) => a
+            .Err(e) => {
+                if e.code == win.DXGI_ERROR_NOT_FOUND { break }
+                fail e.at(what)
+            }
+        }
+        defer win.Com.release(move adapter)
+        let desc = win.adapter_desc1(adapter) catch {
+            e => {
+                video_log("Windows adapter $index description failed: ${e.text()}")
+                continue
+            }
+        }
+        if desc.flags & (win.DXGI_ADAPTER_FLAG_SOFTWARE | win.DXGI_ADAPTER_FLAG_REMOTE) != 0 { continue }
+        let luid = win.luid_value(desc.luid_low, desc.luid_high)
+        if luid == 0 || indexed.any({ a => a.luid == luid }) { continue }
+        let entry = AdapterDecodeIndex.named(luid, win.text_of(desc.description[..]))
+        try { query_decode_profiles(adapter, mut entry)?; entry.finish() } catch {
+            win.WinError { message } => { entry.reason = .Some(bounded_reason(message)) }
+        }
+        video_log("Windows adapter decode index name=${entry.name} h264=${entry.h264} h265=${entry.h265} h265_main10=${entry.h265_main10} av1=${entry.av1} reason=${entry.reason.clone() ?? ""}")
+        indexed.push(move entry)
+    }
+}
+
+/// The adapter at `index`, fastest first where Windows can order them, and the call that looked for it.
+fn next_adapter(factory: win.Com<win.IDXGIFactory1>, index: u32)
+    -> (str, Result<win.Com<win.IDXGIAdapter1>, win.ComError>) needs { Host } {
+    match try win.Com.query<win.IDXGIFactory1, win.IDXGIFactory6>(factory, win.IID_IDXGIFACTORY6) {
+        .Ok(preferred) => {
+            let found = try win.enum_adapter_by_preference(preferred, index, win.DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+            win.Com.release(move preferred)
+            ("EnumAdapterByGpuPreference", move found)
+        }
+        .Err(_) => ("EnumAdapters1", try win.enum_adapters1(factory, index))
+    }
+}
+
+fn query_decode_profiles(adapter: win.Com<win.IDXGIAdapter1>, mut index: AdapterDecodeIndex)
+    needs { Host } fails { win.WinError } {
+    let (device, context) = win.create_video_device(adapter.raw()) catch { e => fail e.at("D3D11CreateDevice") }
+    defer win.Com.release(move device)
+    defer win.Com.release(move context)
+    let video = win.Com.query<win.ID3D11Device, win.ID3D11VideoDevice>(device, win.IID_ID3D11VIDEODEVICE) catch { e => fail e.at("D3D11 video device") }
+    defer win.Com.release(move video)
+    for i in 0..std.num.min(win.decoder_profile_count(video), 64) {
+        let profile = win.decoder_profile(video, i) catch {
+            e => {
+                video_log("Windows decoder profile $i failed: ${e.text()}")
+                continue
+            }
+        }
+        let kind = classify_profile(profile)
+        if kind == .Other { continue }
+        let format = if kind == .H265Main10 { win.DXGI_FORMAT_P010 } else { win.DXGI_FORMAT_NV12 }
+        let supported = profile_supported(video, profile, format)
+            || (kind == .Av1 && profile_supported(video, profile, win.DXGI_FORMAT_P010))
+        index.apply_profile(kind, supported)
+    }
+}
+
+fn classify_profile(profile: win.Guid) -> DecodeProfile {
+    if profile == win.D3D11_DECODER_PROFILE_H264_VLD_NOFGT || profile == win.D3D11_DECODER_PROFILE_H264_VLD_FGT { return .H264 }
+    if profile == win.D3D11_DECODER_PROFILE_HEVC_VLD_MAIN { return .H265Main }
+    if profile == win.D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10 { return .H265Main10 }
+    if profile == win.D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0 { return .Av1 }
+    .Other
+}
+
+fn profile_supported(video: win.Com<win.ID3D11VideoDevice>, profile: win.Guid, format: u32) -> bool needs { Host } {
+    if !(win.check_decoder_format(video, profile, format) ?? false) { return false }
+    for (width, height) in PROFILE_SIZES {
+        let desc = win.VideoDecoderDesc { profile, width, height, format }
+        if (win.decoder_config_count(video, desc) ?? 0) > 0 { return true }
+    }
+    false
+}
+
+fn bounded_reason(value: str) -> str {
+    let cleaned = ""
+    let taken: u64 = 0
+    for c in value.chars() {
+        if taken == 180 { break }
+        taken += 1
+        if is_control(c) { cleaned.push(" ") } else { cleaned.push_char(c) }
+    }
+    cleaned
+}
+
+/// Every GPU's name, vendor, device and driver version. The one Direct3D uses by default comes first.
+fn gpu_names() -> Vec<str> needs { Host } fails { win.WinError } {
+    let factory = win.dxgi_factory() catch { e => fail e.at("CreateDXGIFactory1") }
+    defer win.Com.release(move factory)
+    let names: Vec<str> = []
+    for index in 0u32..16 {
+        let adapter = match move try win.enum_adapters1(factory, index) { .Ok(a) => move a, .Err(_) => { break } }
+        defer win.Com.release(move adapter)
+        let desc = win.adapter_desc1(adapter) catch { e => fail e.at("GetDesc1") }
+        let driver = match try win.driver_version(adapter, win.IID_IDXGIDEVICE) {
+            .Ok(v) => "${(v >> 48) & 0xFFFF}.${(v >> 32) & 0xFFFF}.${(v >> 16) & 0xFFFF}.${v & 0xFFFF}"
+            .Err(_) => "unknown"
+        }
+        names.push("${sanitize_adapter_name(win.text_of(desc.description[..]))} (${hex4(desc.vendor)}:${hex4(desc.device)}), driver $driver")
+    }
+    names
+}

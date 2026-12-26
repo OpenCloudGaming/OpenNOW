@@ -1,0 +1,356 @@
+/// The video worker: decodes queued frames and recovers from lost references, a decoder that fails and
+/// a queue that falls behind.
+namespace platform_linux
+
+/// Encoded frames still queued after a decode. A decoder just under the frame rate drains a backlog
+/// this deep so slowly that the picture stays late for seconds, so after `STALE_BACKLOG_NS` the frames
+/// are dropped and decoding restarts from a keyframe.
+const BACKLOG_FRAMES: u64 = 12
+const STALE_BACKLOG_NS: u64 = 250_000_000
+
+/// The worker must end; the reason is already reported.
+priv struct Stop {}
+
+/// Attempts to reopen after a lost reference since the last decoded picture.
+struct ReferenceRecovery { attempts_without_output: u8 = 0 }
+
+fn ReferenceRecovery.try_recover(mut r: ReferenceRecovery) -> bool {
+    if r.attempts_without_output >= 3 { return false }
+    r.attempts_without_output += 1
+    true
+}
+
+fn ReferenceRecovery.decoded_output(mut r: ReferenceRecovery) { r.attempts_without_output = 0 }
+
+priv linear struct VideoWorker {
+    config: SessionConfig
+    vulkan_device: Option<SharedVulkanDevice>
+    link: VideoLink
+    backend: DecoderBackend
+    /// `.None` only while it is being replaced, or once the worker is ending.
+    decoder: Option<VideoDecoder>
+    format: StreamFormat
+    generation: u64
+    /// A fresh hardware decoder must never get an inter-frame first. An AV1 stream can deliver its
+    /// sequence header apart from the keyframe; feeding it the delta frame that follows caused a needless
+    /// fallback and a long visible hitch.
+    need_keyframe: bool
+    recovery: ReferenceRecovery
+    backlog_since: Option<u64>
+    close_error: Option<Error>
+}
+
+/// Runs until the command queue closes or decoding cannot go on. Returns the error the decoder failed
+/// to close with, if any.
+fn run_video_worker(move start: VideoStart) -> Option<Error> needs { Host } {
+    let VideoStart { config, vulkan_device, link, started } = move start
+    let opened = match try open_preferred_decoder(config, vulkan_device, config.stream_format) {
+        .Ok(opened) => opened,
+        .Err(e) => {
+            let _ = started.try_send(.Some(e))
+            started.release()
+            link.transition(.Failed)
+            link.release()
+            if move vulkan_device is .Some(device) { device.release() }
+            return .None
+        },
+    }
+    let (backend, decoder) = move opened
+    publish_video_readiness(link.state, link.events, backend, started)
+    started.release()
+    let w = VideoWorker {
+        format: config.stream_format
+        config, vulkan_device: move vulkan_device, link: move link, backend, decoder: .Some(move decoder)
+        generation: 0, need_keyframe: true, recovery: ReferenceRecovery {}, backlog_since: .None, close_error: .None
+    }
+    w.link.emit(.NeedKeyframe)
+    if (try w.run()) is .Ok(_) {
+        w.drain("shutdown")
+        w.finish_close()
+    }
+    w.set_decoder(.None)
+    let VideoWorker { vulkan_device, link, decoder, close_error, .. } = move w
+    if move decoder is .Some(left) { left.release() }
+    if move vulkan_device is .Some(device) { device.release() }
+    link.release()
+    close_error
+}
+
+/// Tells the caller the session is up, after its state says so.
+fn publish_video_readiness(state: Shared<Mutex<LifecycleState>>, events: BoundedQueue<BackendEvent>, backend: DecoderBackend, started: std.sync.Sink<Option<Error>>) {
+    emit(events, .DecoderSelected { backend })
+    transition_state(state, .Running, events)
+    let _ = started.try_send(.None)
+}
+
+priv fn VideoWorker.run(mut w: VideoWorker) needs { Host } fails { Stop } {
+    loop {
+        // Every recovery ends in a wait for a keyframe, and a backlog counts from that keyframe.
+        if w.need_keyframe { w.backlog_since = .None }
+        let polling = decoder_needs_poll(w.backend, w.config.codec)
+        match w.link.commands.wait_pop(if polling { 5_000_000 } else { 100_000_000 }) {
+            .Closed => return,
+            .TimedOut => { if polling { w.poll()? } },
+            .Item(.Reconfigure { format, generation }) => {
+                if generation >= w.generation { w.reconfigure(format, generation)? }
+            },
+            .Item(.Decode { frame, generation, reset }) => {
+                if w.accepts(frame.keyframe, generation, reset)? { w.submit(move frame)? }
+            },
+        }
+    }
+}
+
+/// Whether to decode a frame of `generation`, after restarting the decoder when a new one begins.
+priv fn VideoWorker.accepts(mut w: VideoWorker, keyframe: bool, generation: u64, reset: bool) -> bool needs { Host } fails { Stop } {
+    if generation < w.generation { return false }
+    let fresh = w.backend == .MediaCodec && w.need_keyframe
+    if (reset || generation > w.generation) && !fresh {
+        w.link.clear_decoded()
+        w.link.timings.clear()
+        // Reopening a hardware decoder takes long enough (V4L2 stream off and on, buffer allocation) for
+        // the encoded queue to overflow again, so one overflow became seconds of recoveries. A decoder
+        // that can drop its state in place does that instead.
+        if !w.reset_in_place() { w.reopen(w.format, "encoded queue discontinuity")? }
+        w.need_keyframe = true
+    }
+    w.generation = generation
+    !w.need_keyframe || keyframe
+}
+
+priv fn VideoWorker.reconfigure(mut w: VideoWorker, format: StreamFormat, generation: u64) needs { Host } fails { Stop } {
+    w.link.transition(.Reconfiguring)
+    w.drain("reconfigure")
+    w.link.clear_decoded()
+    w.link.timings.clear()
+    w.reopen(format, "stream format changed")?
+    w.format = format
+    w.generation = generation
+    w.need_keyframe = true
+    w.link.emit(.FormatChanged { format })
+    w.link.emit(.NeedKeyframe)
+    w.link.transition(.Running)
+}
+
+priv fn VideoWorker.poll(mut w: VideoWorker) needs { Host } fails { Stop } {
+    let none: Option<Shared<EncodedVideoFrame>> = .None
+    let polled = try w.decode(none)
+    if move none is .Some(unit) { unit.release() }
+    polled?
+}
+
+/// Shares the frame, so that it is there for the next decoder when this one traps.
+priv fn VideoWorker.submit(mut w: VideoWorker, move frame: EncodedVideoFrame) needs { Host } fails { Stop } {
+    w.link.timings.record_submission(frame.timestamp_us)
+    let shared: Option<Shared<EncodedVideoFrame>> = .Some(Shared.new(move frame))
+    let decoded = try w.decode(shared)
+    if move shared is .Some(unit) { unit.release() }
+    decoded?
+}
+
+/// Decodes one frame, or with `.None` collects late output, and publishes what comes back.
+priv fn VideoWorker.decode(mut w: VideoWorker, frame: Option<Shared<EncodedVideoFrame>>) needs { Host } fails { Stop } {
+    let started = std.sys.Clock.now()
+    match w.call_decoder(frame) {
+        .Ok(frames) => {
+            // Only a submitted frame ends the wait for a keyframe. Polled output can predate a backlog
+            // that was dropped, and says nothing about the deltas that follow.
+            if frame is .Some(_) { w.need_keyframe = false }
+            if frames.len_linear() > 0 { w.recovery.decoded_output() }
+            w.publish(move frames, started)
+            if frame is .Some(_) { w.watch_backlog() }
+        },
+        .Err(e) => if e is .ReferenceLost { .. } { w.recover_reference(e)? } else { w.fall_back(e, frame)? },
+    }
+}
+
+priv fn VideoWorker.publish(mut w: VideoWorker, move frames: Vec<DecodedVideoFrame>, call_started: u64) needs { Host } {
+    let elapsed = std.sys.Clock.now() - call_started
+    if w.take_format_change() is .Some(format) {
+        w.format = format
+        w.link.emit(.FormatChanged { format })
+    }
+    let produced = frames.len_linear() > 0
+    w.link.publish(move frames)
+    w.link.timings.record_call(elapsed, produced)
+}
+
+/// Drops a backlog that has not drained for `STALE_BACKLOG_NS`, as an overflowing queue would.
+priv fn VideoWorker.watch_backlog(mut w: VideoWorker) needs { Host } {
+    if w.link.commands.len() < BACKLOG_FRAMES {
+        w.backlog_since = .None
+        return
+    }
+    let now = std.sys.Clock.now()
+    let since = w.backlog_since ?? now
+    w.backlog_since = .Some(since)
+    if now - since < STALE_BACKLOG_NS { return }
+    w.backlog_since = .None
+    let backlog = drop_stale_backlog(w.link.commands, w.generation)
+    w.link.emit(.QueueOverflow { media: "video", count: backlog.dropped })
+    if !backlog.recovery_queued {
+        w.need_keyframe = true
+        w.link.emit(.NeedKeyframe)
+    }
+}
+
+@derive(Copy)
+struct StaleBacklog {
+    dropped: u64
+    /// A newer generation's keyframe is queued, so its recovery is on the way and no other keyframe has
+    /// to be requested.
+    recovery_queued: bool
+}
+
+/// Drops the frames of the generation being decoded. An overflow may have queued a newer generation
+/// behind them, and that one is the recovery itself.
+fn drop_stale_backlog(commands: BoundedQueue<VideoCommand>, generation: u64) -> StaleBacklog {
+    let recovery_queued = std.sync.Atomic.new(false)
+    let dropped = commands.remove_where({ queued =>
+        if queued is .Decode { frame, generation: theirs, .. } {
+            if theirs > generation && frame.keyframe { recovery_queued.store(true, .Relaxed) }
+            theirs <= generation
+        } else { false }
+    }, { move _ => () })
+    StaleBacklog { dropped, recovery_queued: std.sync.Atomic.into_inner(move recovery_queued) }
+}
+
+/// Reopens the same decoder and waits for a keyframe, at most three times without a picture.
+priv fn VideoWorker.recover_reference(mut w: VideoWorker, error: Error) needs { Host } fails { Stop } {
+    w.link.clear_decoded()
+    if !w.recovery.try_recover() {
+        w.finish_close()
+        fail w.fatal(error)
+    }
+    w.close_decoder()?
+    match try open_decoder(w.config, w.vulkan_device, w.format, w.backend) {
+        .Ok(decoder) => w.set_decoder(.Some(move decoder)),
+        .Err(e) => fail w.fatal(e),
+    }
+    w.link.timings.clear()
+    w.need_keyframe = true
+    w.link.emit(.NeedKeyframe)
+}
+
+/// Moves to the next decoder in the configured order and gives it `frame` when that is a keyframe.
+priv fn VideoWorker.fall_back(mut w: VideoWorker, error: Error, frame: Option<Shared<EncodedVideoFrame>>) needs { Host } fails { Stop } {
+    match try open_fallback_decoder(w.config, w.vulkan_device, w.format, w.backend) {
+        .Ok(opened) => {
+            let (backend, decoder) = move opened
+            w.link.emit(.DecoderChanged { from: w.backend, to: backend, reason: error.message() })
+            w.backend = backend
+            // The old decoder is slow to free, so the picture goes first.
+            let previous = std.mem.replace(mut w.decoder, .Some(move decoder))
+            let begun = try w.begin_fallback(frame)
+            if move previous is .Some(old) { old.release() }
+            begun?
+        },
+        .Err(_) => {
+            w.finish_close()
+            fail w.fatal(error)
+        },
+    }
+}
+
+priv fn VideoWorker.begin_fallback(mut w: VideoWorker, frame: Option<Shared<EncodedVideoFrame>>) needs { Host } fails { Stop } {
+    w.link.timings.clear()
+    if frame is .Some(unit) {
+        let (keyframe, timestamp_us) = unit.with({ f => (f.keyframe, f.timestamp_us) })
+        if keyframe {
+            w.link.timings.record_submission(timestamp_us)
+            let started = std.sys.Clock.now()
+            match w.call_decoder(frame) {
+                .Ok(frames) => w.publish(move frames, started),
+                .Err(e) => fail w.fatal(e),
+            }
+            w.need_keyframe = false
+            return
+        }
+    }
+    w.need_keyframe = true
+    w.link.emit(.NeedKeyframe)
+}
+
+/// Replaces the decoder with the first in the configured order that opens for `format`. A MediaCodec
+/// peer serves one decoder at a time, so that one closes first.
+priv fn VideoWorker.reopen(mut w: VideoWorker, format: StreamFormat, reason: str) needs { Host } fails { Stop } {
+    if w.backend == .MediaCodec { w.close_decoder()? }
+    match try open_preferred_decoder(w.config, w.vulkan_device, format) {
+        .Ok(opened) => {
+            let (backend, decoder) = move opened
+            if backend != w.backend { w.link.emit(.DecoderChanged { from: w.backend, to: backend, reason: reason.clone() }) }
+            w.backend = backend
+            w.set_decoder(.Some(move decoder))
+        },
+        .Err(e) => fail w.fatal(e),
+    }
+}
+
+priv fn VideoWorker.set_decoder(mut w: VideoWorker, move next: Option<VideoDecoder>) needs { Host } {
+    if std.mem.replace(mut w.decoder, move next) is .Some(previous) { previous.guarded_release(w.fault()) }
+}
+
+priv fn VideoWorker.fault(w: VideoWorker) -> Option<DecoderFault> { DecoderFault.for_backend(w.config.fault, w.backend) }
+
+priv fn VideoWorker.call_decoder(mut w: VideoWorker, frame: Option<Shared<EncodedVideoFrame>>) -> Result<Vec<DecodedVideoFrame>, Error> needs { Host } {
+    let .Some(decoder) = std.mem.take(mut w.decoder) else { return .Err(Error.NotRunning) }
+    let (kept, result) = decoder.guarded_decode(frame, w.fault())
+    w.set_decoder(move kept)
+    result
+}
+
+priv fn VideoWorker.reset_in_place(mut w: VideoWorker) -> bool needs { Host } {
+    let .Some(decoder) = std.mem.take(mut w.decoder) else { return false }
+    let (kept, reset) = decoder.guarded_reset(w.fault())
+    w.set_decoder(move kept)
+    reset
+}
+
+priv fn VideoWorker.take_format_change(mut w: VideoWorker) -> Option<StreamFormat> needs { Host } {
+    let .Some(decoder) = std.mem.take(mut w.decoder) else { return .None }
+    let (kept, format) = decoder.take_format_change()
+    w.set_decoder(.Some(move kept))
+    format
+}
+
+/// Publishes what the decoder still holds before it goes away.
+priv fn VideoWorker.drain(mut w: VideoWorker, phase: str) needs { Host } {
+    let .Some(decoder) = std.mem.take(mut w.decoder) else { return }
+    let (kept, result) = decoder.guarded_flush(w.fault())
+    w.set_decoder(move kept)
+    finish_decoder_drain(move result, w.link, phase)
+}
+
+/// An incomplete drain is only logged: the decoder is being replaced or the session is ending.
+fn finish_decoder_drain(move result: Result<Vec<DecodedVideoFrame>, Error>, link: VideoLink, phase: str) needs { Host } {
+    match move result {
+        .Ok(frames) => link.publish(move frames),
+        .Err(e) => sys.log("Linux decoder $phase drain incomplete: ${e.message()}"),
+    }
+}
+
+/// Closes the decoder. A failure ends the session and is what `stop` fails with.
+priv fn VideoWorker.close_decoder(mut w: VideoWorker) needs { Host } fails { Stop } {
+    let .Some(decoder) = std.mem.take(mut w.decoder) else { return }
+    if (try decoder.guarded_close(w.fault())) is .Err(e) {
+        let stop = w.fatal(Error.backend(.Session, e.message()))
+        w.close_error = .Some(e)
+        fail stop
+    }
+}
+
+/// Tells the MediaCodec peer that the worker is ending. The others have nobody to tell, and freeing a hardware
+/// decoder takes up to 100 ms, so that waits until the session has reported why it ends.
+priv fn VideoWorker.finish_close(mut w: VideoWorker) needs { Host } {
+    if w.backend == .MediaCodec { let _ = try w.close_decoder() }
+}
+
+/// Reports the error that ends the session.
+priv fn VideoWorker.fatal(w: VideoWorker, error: Error) -> Stop {
+    w.link.emit(match error {
+        .DeviceLost { subsystem, reason } => BackendEvent.DeviceLost { subsystem, reason: reason.clone() },
+        _ => BackendEvent.Error { message: error.message() },
+    })
+    w.link.transition(.Failed)
+    Stop {}
+}

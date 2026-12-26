@@ -1,0 +1,79 @@
+/// Rust `str` case mapping, which `std.text` maps one character to one.
+namespace core_gfn.text
+
+/// `str::to_lowercase`.
+///
+/// Two characters need more than `std.text.lower`: `İ` becomes two, and `Σ` depends on its
+/// neighbours.
+pub fn to_lowercase(s: str) -> str {
+    if !s.contains("Σ") && !s.contains("İ") { return std.text.lower(s) }
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let next = at + std.text.decode_char(s, at).len
+        let c: view str = s[at..next]
+        if c == "Σ" { out.push(if ends_word(s, at, next) { "ς" } else { "σ" }) }
+        else if c == "İ" { out.push("i\u{307}") }
+        else { out.push(std.text.lower(c)) }
+        at = next
+    }
+    out
+}
+
+priv fn ends_word(s: str, from: u64, to: u64) -> bool {
+    let before = from
+    let after_cased = false
+    while before > 0 {
+        before = std.text.char_start_before(s, before)
+        let c = std.text.scalar_at(s, before)
+        if in_ranges(CASE_IGNORABLE, c) { continue }
+        after_cased = in_ranges(CASED, c)
+        break
+    }
+    if !after_cased { return false }
+    let after = to
+    while after < s.len() {
+        let c = std.text.scalar_at(s, after)
+        if !in_ranges(CASE_IGNORABLE, c) { return !in_ranges(CASED, c) }
+        after += std.text.decode_char(s, after).len
+    }
+    true
+}
+
+/// `ranges` holds sorted inclusive first, last pairs.
+priv fn in_ranges(ranges: [u32], c: u32) -> bool {
+    let low: u64 = 0
+    let high = ranges.len() / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if ranges[middle * 2 + 1] < c { low = middle + 1 } else { high = middle }
+    }
+    low < ranges.len() / 2 && ranges[low * 2] <= c
+}
+
+/// `str::to_uppercase`.
+pub fn to_uppercase(s: str) -> str {
+    if s.is_ascii() { return std.text.upper(s) }
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        let next = at + decoded.len
+        match expanding(decoded.c) {
+            .Some(i) => for c in EXPANDED[i * 3..i * 3 + 3] { if c != 0 { out.push(std.text.from_scalar(c)) } }
+            .None => out.push(std.text.upper(s[at..next]))
+        }
+        at = next
+    }
+    out
+}
+
+priv fn expanding(c: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = EXPANDING.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if EXPANDING[middle] < c { low = middle + 1 } else { high = middle }
+    }
+    if low < EXPANDING.len() && EXPANDING[low] == c { .Some(low) } else { .None }
+}

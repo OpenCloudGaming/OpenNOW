@@ -1,0 +1,44 @@
+/// What the event loop needs from the running session: the transport, the decoder and the recorder.
+namespace engine.session
+
+/// Why the transport did not take an input.
+@derive(Eq, Show)
+pub enum InputRefused {
+    /// The input channel is not open yet. The same input can be sent again.
+    NotReady
+    Failed { message: str }
+}
+
+@derive(Eq, Show)
+pub struct RecoveryRefused { pub message: str }
+
+/// Who acted on the pointer lock shortcut.
+@derive(Eq, Show)
+pub enum PointerLock {
+    /// Video is embedded in the shell, so the shell owns the pointer.
+    Shell
+    Toggled
+    Failed { message: str }
+}
+
+pub service SessionLink {
+    fn take_rumble() -> transport.PendingRumble;
+    fn ping_ms() -> Option<f64>;
+    fn network_metrics() -> Option<transport.NetworkMetrics>;
+    fn socket_receive_bytes() -> Option<u64>;
+    /// Sorts the last samples of every stage, so it is not for each turn of the loop.
+    fn frame_stage_timings() -> Option<transport.FrameStageTimings>;
+    fn last_assembled_at() -> Option<std.time.Instant>;
+    fn decode_progress_policy() -> engine.DecodeProgressPolicy;
+    fn request_keyframe();
+    fn cut_recording(reason: protocol.RecordingCutReason);
+    fn acknowledge_video_frame(frame_index: u32, bytes: u32);
+    fn invalidate_presentation();
+    fn observe_video_admission(generation: u64, frame: u32, timestamp: u64, clock_rate_hz: u32, at: std.time.Instant);
+    fn send_input(packet: [u8]) fails { InputRefused };
+    fn send_text(text: protocol.text_input.UnicodeText, timestamp_us: u64) fails { InputRefused };
+    fn apply_cursor(start_id: str, message: [u8]);
+    fn toggle_pointer_lock() -> PointerLock;
+    fn recover() fails { RecoveryRefused };
+    fn stop();
+}

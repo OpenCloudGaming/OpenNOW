@@ -1,0 +1,140 @@
+/// Session allocation, attach, polling and discovery against NVIDIA CloudMatch.
+/// See README.md for where it differs from cloudmatch.rs.
+namespace core_gfn.cloudmatch
+
+const DEFAULT_STREAMING_BASE: str = "https://prod.cloudmatchbeta.nvidiagrid.net/"
+
+priv fn error(code: str, message: str) -> core_gfn.gfn.ServiceError { core_gfn.gfn.ServiceError.new(code, message) }
+
+priv fn invalid(message: str) -> core_gfn.gfn.ServiceError { error("invalid_params", message) }
+
+priv fn upstream(message: str) -> core_gfn.gfn.ServiceError { error("upstream_error", message) }
+
+priv fn network(context: str, cause: str) -> core_gfn.gfn.ServiceError { error("network_error", "$context: $cause") }
+
+priv fn unresolved_allocation() -> core_gfn.gfn.ServiceError {
+    error("session_allocation_unresolved", "The cloud allocation outcome is unknown. Rediscover sessions with the original account before starting another game.")
+}
+
+priv fn allocation_in_progress() -> core_gfn.gfn.ServiceError {
+    error("session_update_busy", "A fresh allocation is already in progress. Wait for it to finish before starting another game.")
+}
+
+priv fn cancelled_allocation() -> core_gfn.gfn.ServiceError {
+    error("cancelled", "Fresh allocation cancelled and cleaned up")
+}
+
+priv fn is_auth_failure(e: core_gfn.gfn.ServiceError) -> bool {
+    e.code == "authentication_required" || e.code == "http_unauthorized"
+}
+
+/// `str::parse::<i64>`.
+priv fn parse_i64(text: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// An integer, or a string holding one.
+priv fn value_i64(value: core_app.json.Ref) -> Option<i64> {
+    match value.get() { .Some(found) => number_of(found), .None => .None }
+}
+
+priv fn number_of(value: core_app.json.Value) -> Option<i64> {
+    if value.as_i64() is .Some(number) { return .Some(number) }
+    match value.as_str() { .Some(text) => parse_i64(text), .None => .None }
+}
+
+/// Whether `value_i64` answers `wanted`.
+priv fn wire_is(value: core_app.json.Ref, wanted: i64) -> bool { value_i64(value) == .Some(wanted) }
+
+/// Whether this is the JSON integer `wanted`: Rust's `value == 7`.
+priv fn number_is(value: core_app.json.Ref, wanted: i64) -> bool { value.as_i64() == .Some(wanted) }
+
+priv fn is_blank(text: str) -> bool { core_services.text.trim(text).is_empty() }
+
+/// Text, an integer, or the first item of an array of them; `None` when that is blank.
+priv fn first_string(value: core_app.json.Ref) -> Option<str> {
+    let found: Option<str> = match value.as_str() {
+        .Some(text) => .Some(text.to_owned())
+        .None => match value.as_i64() {
+            .Some(number) => .Some("$number")
+            .None => if value.as_array().is_some() { first_string(value.index_at(0)) } else { .None }
+        }
+    }
+    match found { .Some(text) => if is_blank(text) { .None } else { .Some(text) }, .None => .None }
+}
+
+priv fn opt_i64(value: Option<i64>) -> core_app.json.Value {
+    match value { .Some(number) => core_app.json.i64(number), .None => .Null }
+}
+
+/// `value["key"].clone()`.
+priv fn copy(value: core_app.json.Ref, key: str) -> core_app.json.Value { value.index(key).to_value() }
+
+/// `value["key"][field] = item`, creating `key` as an object when it is absent or null.
+priv fn set_member(mut value: core_app.json.Value, key: str, field: str, move item: core_app.json.Value) {
+    let member = value.remove(key) ?? .Null
+    member.set(field, move item)
+    value.set(key, move member)
+}
+
+priv fn setting_string(settings: core_app.json.Value, key: str, fallback: str) -> str {
+    let text = settings.index(key).str_or("")
+    if text.is_empty() { fallback.clone() } else { text }
+}
+
+priv fn setting_bool(settings: core_app.json.Value, key: str, fallback: bool) -> bool {
+    settings.index(key).as_bool() ?? fallback
+}
+
+priv fn parse_resolution(value: str) -> (i64, i64) {
+    let at = value.find("x") ?? value.len()
+    if at < value.len() && parse_i64(value[..at]) is .Some(width) {
+        if parse_i64(value[at + 1..]) is .Some(height) {
+            if width > 0 && height > 0 { return (width, height) }
+        }
+    }
+    (1920, 1080)
+}
+
+/// Zero delegates the final choice to CloudMatch, matching the official native client.
+priv fn codec_wire(value: str) -> i64 {
+    if value.eq_ignore_ascii_case("h264") { return 1 }
+    if value.eq_ignore_ascii_case("h265") || value.eq_ignore_ascii_case("hevc") { return 2 }
+    if value.eq_ignore_ascii_case("av1") { return 3 }
+    0
+}
+
+priv fn color_quality_wire(value: str) -> (i64, i64) {
+    if value == "10bit_420" { return (1, 0) }
+    if value == "8bit_444" { return (0, 1) }
+    if value == "10bit_444" { return (1, 1) }
+    (0, 0)
+}
+
+priv fn session_token(auth: core_gfn.gfn.AuthSession) -> view str {
+    match auth.tokens.id_token { .Some(token) => token, .None => auth.tokens.access_token }
+}
+
+priv fn session_phase(status: i64) -> str {
+    match status {
+        1 => "preparing"
+        2 => "ready"
+        3 => "streaming"
+        4 | 5 => "paused"
+        6 => "resuming"
+        7 => "finished"
+        _ => if status > 3 { "failed" } else { "requesting" }
+    }
+}
+
+priv fn valid_session_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 { return false }
+    let bytes: [u8] = id
+    for c in bytes {
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}

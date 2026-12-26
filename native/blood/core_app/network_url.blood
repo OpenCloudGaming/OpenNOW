@@ -1,0 +1,107 @@
+namespace core_app.network
+
+/// `Url::parse` of Rust's `url` crate. `std.url.parse` keeps a malformed `xn--` label that Rust
+/// refuses, which this fixes. Rust also refuses hosts that break the right-to-left and joiner rules of
+/// IDNA; Blood has no tables for those, so they pass here and fail at the lookup instead.
+pub fn parse_url(text: str) -> std.url.Url fails { std.Malformed } {
+    let url = std.url.parse(text)?
+    let named = url.scheme == "https" || url.scheme == "http" || url.scheme == "wss" || url.scheme == "ws" || url.scheme == "ftp" || url.scheme == "file"
+    if named && url.host.contains("xn--") {
+        let _ = std.url.domain_to_ascii_with(url.host, std.url.IdnaOptions { verify_dns_length: false, use_std3_ascii_rules: false, check_hyphens: false })?
+    }
+    url
+}
+
+/// `url.query_pairs_mut().append_pair(key, value)` of Rust's `url` crate.
+pub fn append_pair(mut url: std.url.Url, key: str, value: str) {
+    let head = url.text.len()
+    if url.fragment is .Some(fragment) { head -= fragment.len() + 1 }
+    let query = ""
+    if url.query is .Some(old) {
+        head -= old.len() + 1
+        query.push(old)
+    }
+    if !query.is_empty() { query.push("&") }
+    encode_form(mut query, key)
+    query.push("=")
+    encode_form(mut query, value)
+    let text = url.text[..head].clone()
+    text.push("?")
+    text.push(query)
+    if url.fragment is .Some(fragment) {
+        text.push("#")
+        text.push(fragment)
+    }
+    url.text = move text
+    url.query = .Some(move query)
+}
+
+/// `form_urlencoded::byte_serialize`: letters, digits and `*-._` stay, a space is `+`.
+priv fn encode_form(mut out: str, text: str) {
+    let bytes: [u8] = text
+    for c in bytes {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '*' || c == '-' || c == '.' || c == '_'
+        if plain { out.push(std.text.from_scalar(c.to_u32())) }
+        else if c == ' ' { out.push("+") }
+        else {
+            out.push("%")
+            out.push(std.text.upper(std.text.to_hex([c])))
+        }
+    }
+}
+
+/// `url.query_pairs()`: every pair decoded, invalid UTF-8 replaced, empty fields skipped.
+pub fn query_pairs(url: std.url.Url) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(query) = url.query else { return out }
+    for field in query.split("&") {
+        if field.is_empty() { continue }
+        let at = field.find("=") ?? field.len()
+        let value = if at < field.len() { decode_form(field[at + 1..]) } else { "" }
+        out.push((decode_form(field[..at]), move value))
+    }
+    out
+}
+
+/// The first value of `key` among [[query_pairs]].
+pub fn query_value(url: std.url.Url, key: str) -> Option<str> {
+    for pair in query_pairs(url) { if pair.0 == key { return .Some(pair.1.clone()) } }
+    .None
+}
+
+priv fn decode_form(text: str) -> str { std.text.from_utf8_lossy(percent_decode(std.text.replace(text, "+", " "))) }
+
+/// `percent_encoding::percent_decode_str`: a `%` without two hex digits after it stays.
+pub fn percent_decode(text: str) -> std.bytes.Bytes {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '%' && i + 2 < bytes.len() && hex_value(bytes[i + 1]) is .Some(high) {
+            if hex_value(bytes[i + 2]) is .Some(low) {
+                out.push_byte(high * 16 + low)
+                i += 2
+            } else { out.push_byte(c) }
+        } else { out.push_byte(c) }
+        i += 1
+    }
+    out
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// `url.port_or_known_default()`.
+pub fn port_or_known_default(url: std.url.Url) -> Option<u16> {
+    if url.port is .Some(port) { return .Some(port) }
+    if url.scheme == "http" || url.scheme == "ws" { return .Some(80) }
+    if url.scheme == "https" || url.scheme == "wss" { return .Some(443) }
+    if url.scheme == "ftp" { return .Some(21) }
+    .None
+}

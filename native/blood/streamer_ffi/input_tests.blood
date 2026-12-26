@@ -1,0 +1,249 @@
+namespace streamer_ffi
+
+priv fn Rig.next_input(r: Rig) -> Option<platform.CapturedInput> {
+    let queue = r.streamer.input.queue()
+    let input = queue.take()
+    queue.release()
+    input
+}
+
+test "typed input reaches the queue as it was given" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        assert c_submit_key(h, 0x57, 2, true) == 0 && r.next_input().is_none()
+        let raw_input = r.put<u8>(7)
+        assert c_set_capture_active(h, true, false, 0, raw_input) == 0 && at<u8>(raw_input) == 0
+        assert c_submit_key(h, 0x57, 2, true) == 0
+        assert c_submit_mouse_relative(h, -12, 34) == 0
+        assert c_submit_mouse_absolute(h, 20, 30, 640, 360) == 0
+        assert c_submit_mouse_button(h, 5, true) == 0
+        assert c_submit_mouse_wheel(h, 0, -120) == 0
+        assert c_submit_gamepad(h, 2, 0x0404, 0x1001, 4, 5, -6, 7, -8, 9) == 0
+        assert c_submit_local_action(h, 1) == 0
+        assert r.next_input() == .Some(.Key { virtual_key: 0x57, modifiers: 2, pressed: true })
+        assert r.next_input() == .Some(.MouseMove { delta_x: -12, delta_y: 34 })
+        assert r.next_input() == .Some(.MouseAbsolute { x: 20, y: 30, width: 640, height: 360 })
+        assert r.next_input() == .Some(.MouseButton { button: 5, pressed: true })
+        assert r.next_input() == .Some(.MouseWheel { delta_x: 0, delta_y: -120 })
+        assert r.next_input() == .Some(.Gamepad {
+            controller_id: 2, bitmap: 0x0404, buttons: 0x1001, left_trigger: 4, right_trigger: 5, left_stick_x: -6, left_stick_y: 7, right_stick_x: -8, right_stick_y: 9
+        })
+        assert r.next_input() == .Some(.Guide) && r.next_input().is_none()
+    } }
+}
+
+test "typed input outside its limits is refused" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        assert c_submit_mouse_absolute(h, 0, 0, 0, 1) == 2 && c_submit_mouse_absolute(h, 0, 0, 1, 0) == 2
+        assert c_submit_mouse_button(h, 0, true) == 2 && c_submit_mouse_button(h, 6, true) == 2
+        assert c_submit_gamepad(h, 4, 0, 0, 0, 0, 0, 0, 0, 0) == 2
+        assert c_submit_local_action(h, 0) == 2 && c_submit_local_action(h, std.u32.MAX) == 2
+        assert c_submit_key(0, 0, 0, false) == 1 && c_set_capture_active(h, true, true, 0, 0) == 1
+    } }
+}
+
+test "a paste is checked, copied and held one at a time" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let letter = r.put_all(b"a")
+        assert c_submit_text(0, letter, 1) == 1 && c_submit_text(h, 0, 1) == 1
+        assert c_submit_text(h, 0, std.u64.MAX) == 3
+        assert c_submit_text(h, letter, 0) == 2
+        for bad in [[0x61u8, 0, 0x62], [0xffu8, 0xff, 0xff], [0xc0u8, 0x80, 0x61], [0xedu8, 0xa0, 0x80]] { assert c_submit_text(h, r.put_all(bad), 3) == 2 }
+        let long = r.put_all(Vec<u8>.filled(65_537, 0x61))
+        assert c_submit_text(h, long, 65_537) == 3
+        assert c_submit_text(h, letter, 1) == 5
+        let raw_input = r.put<u8>(0)
+        assert c_set_capture_active(h, true, false, 0, raw_input) == 0 && c_submit_text(h, letter, 1) == 5
+        let queue = r.streamer.input.queue()
+        defer queue.release()
+        queue.set_text_ready(1, true)
+        let greeting = "café 世界 🦫\r\n"
+        let bytes = r.put_all(std.bytes.of_str(greeting))
+        assert c_submit_text(h, bytes, greeting.len()) == 0
+        for i in 0..greeting.len() { std.ffi.MutPtr.from_raw<u8>(bytes).write_at(i, 0x78) }
+        assert c_submit_text(h, letter, 1) == 4
+        let .Some(.Text { paste }) = queue.take() else { assert false }
+        match move queue.take_text(paste) {
+            .Some(text) => {
+                assert text.with_text({ kept => kept == greeting }) && c_submit_text(h, letter, 1) == 4
+                text.release()
+            }
+            .None => assert false
+        }
+        assert c_submit_text(h, long, 65_536) == 0
+        assert c_set_capture_active(h, false, false, 0, raw_input) == 0 && queue.take().is_none()
+    } }
+}
+
+priv fn claim(slot: u8, incarnation: u64) -> SdlDeviceClaim { SdlDeviceClaim { slot, reserved: [0; 7], incarnation, vendor: 0x054c, product: 0x05c4 } }
+
+test "controller claims are replaced together or not at all" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        assert c_replace_sdl_device_claims(h, r.put_all([claim(0, 11), claim(1, 12)]), 2) == 0
+        assert c_replace_sdl_device_claims(h, r.put_all([claim(0, 21), claim(0, 22)]), 2) == 14
+        assert c_replace_sdl_device_claims(h, r.put(claim(4, 31)), 1) == 14 && c_replace_sdl_device_claims(h, r.put(claim(0, 0)), 1) == 14
+        assert c_replace_sdl_device_claims(h, 0, 1) == 1 && c_replace_sdl_device_claims(0, 0, 0) == 1
+        assert c_replace_sdl_device_claims(h, r.put(claim(0, 11)), 5) == 2
+        assert r.streamer.hid.inventory().incarnation(0) == .Some(11) && r.streamer.hid.inventory().incarnation(1) == .Some(12)
+        assert c_replace_sdl_device_claims(h, 0, 0) == 0
+        assert r.streamer.hid.inventory().incarnation(0).is_none() && r.streamer.hid.inventory().incarnation(1).is_none()
+    } }
+}
+
+priv fn sony(slot: u8, incarnation: u64) -> SonySnapshot {
+    SonySnapshot {
+        version: 1, struct_size: std.mem.size_of<SonySnapshot>(), slot, touchpad_click: 0, reserved: [0; 2], incarnation, buttons: 0, left_trigger: 0, right_trigger: 0
+        left_stick_x: 0, left_stick_y: 0, right_stick_x: 0, right_stick_y: 0, contact_active: [0; 2], reserved2: [0; 2], contact_x: [0.0; 2], contact_y: [0.0; 2]
+        reserved3: 0, observed_at_us: 1000
+    }
+}
+
+test "a controller snapshot needs a claimed source, a session and its admission" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let pads = r.streamer.hid.share()
+        defer pads.release()
+        let good = r.put(sony(0, 41))
+        assert c_submit_sony_snapshot(h, 0) == 1 && c_submit_sony_snapshot(h, good) == 5
+        assert c_replace_sdl_device_claims(h, r.put(claim(0, 41)), 1) == 0
+        pads.set_active(true)
+        assert c_submit_sony_snapshot(h, good) == 5
+        let _ = pads.open_endpoint()
+        assert pads.bind_session(1).is_some() && c_submit_sony_snapshot(h, good) == 5
+        let _ = pads.set_session_admission(1, pads.inventory_snapshot().1)
+        assert c_submit_sony_snapshot(h, good) == 0
+        assert c_submit_sony_snapshot(h, r.put(sony(0, 42))) == 5
+        for bad in [
+            SonySnapshot { version: 2, ..sony(0, 41) }, SonySnapshot { struct_size: 8, ..sony(0, 41) }, SonySnapshot { reserved: [1; 2], ..sony(0, 41) }
+            SonySnapshot { reserved2: [0, 1], ..sony(0, 41) }, SonySnapshot { reserved3: 1, ..sony(0, 41) }, SonySnapshot { touchpad_click: 2, ..sony(0, 41) }
+            SonySnapshot { contact_active: [0, 2], ..sony(0, 41) }, SonySnapshot { contact_x: [std.f32.NAN, 0.0], ..sony(0, 41) }
+            SonySnapshot { contact_y: [0.0, std.f32.INFINITY], ..sony(0, 41) }
+        ] { assert c_submit_sony_snapshot(h, r.put(bad)) == 2 }
+        let pressed = r.put(SonySnapshot { buttons: 0x1000, ..sony(0, 41) })
+        let accepted = 0u64
+        while c_submit_sony_snapshot(h, pressed) == 0 {
+            accepted += 1
+            assert accepted <= 64
+        }
+        assert accepted > 0 && pads.pending_states() == 0 && c_submit_sony_snapshot(h, pressed) == 4
+        pads.set_active(false)
+        assert c_submit_sony_snapshot(h, pressed) == 13 && pads.pending_states() == 0
+        assert c_submit_sony_snapshot(h, good) == 13 && pads.pending_states() == 0
+    } }
+}
+
+test "without the richer protocol a snapshot becomes ordinary gamepad input" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let pads = r.streamer.hid.share()
+        defer pads.release()
+        assert c_set_capture_active(h, true, false, 0, r.put<u8>(0)) == 0
+        assert c_replace_sdl_device_claims(h, r.put(claim(1, 41)), 1) == 0
+        let _ = pads.open_endpoint()
+        assert pads.bind_session(1).is_some()
+        let _ = pads.set_session_admission(0, pads.inventory_snapshot().1)
+        assert pads.source_mode(1) == .Some(.OrdinaryFallback)
+        let leaning = SonySnapshot { buttons: 0x1000, left_trigger: 7, left_stick_y: 12_000, right_stick_y: -12_000, ..sony(1, 41) }
+        assert c_submit_sony_snapshot(h, r.put(SonySnapshot { incarnation: 99, ..leaning })) == 5 && r.next_input().is_none()
+        assert c_submit_sony_snapshot(h, r.put(leaning)) == 0
+        assert r.next_input() == .Some(.Gamepad {
+            controller_id: 1, bitmap: 0x0202, buttons: 0x1000, left_trigger: 7, right_trigger: 0, left_stick_x: 0, left_stick_y: -12_000, right_stick_x: 0, right_stick_y: 12_000
+        })
+        assert c_submit_sony_snapshot(h, r.put(SonySnapshot { left_stick_y: -32768, ..leaning })) == 0
+        let .Some(.Gamepad { left_stick_y, .. }) = r.next_input() else { assert false }
+        assert left_stick_y == 32767 && pads.pending_states() == 0
+        let _ = pads.set_session_admission(2, pads.inventory_snapshot().1)
+        assert pads.source_mode(1) == .Some(.Rich)
+        assert c_submit_sony_snapshot(h, r.put(leaning)) == 0 && pads.pending_states() == 1 && r.next_input().is_none()
+    } }
+}
+
+test "changed controllers and ended sessions need a new admission" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let pads = r.streamer.hid.share()
+        defer pads.release()
+        assert c_set_capture_active(h, true, false, 0, r.put<u8>(0)) == 0
+        assert c_replace_sdl_device_claims(h, r.put(claim(1, 41)), 1) == 0
+        let endpoint = pads.open_endpoint()
+        assert pads.bind_session(7).is_some()
+        let _ = pads.set_session_admission(2, pads.inventory_snapshot().1)
+        let pressed = r.put(SonySnapshot { buttons: 0x1000, ..sony(1, 41) })
+        assert c_submit_sony_snapshot(h, pressed) == 0 && pads.pending_states() == 1
+        assert c_replace_sdl_device_claims(h, r.put(claim(1, 99)), 1) == 0
+        assert pads.source_mode(1).is_none() && c_submit_sony_snapshot(h, pressed) == 5 && r.next_input().is_none()
+        assert !pads.set_session_admission(2, pads.inventory_snapshot().1 - 1) && pads.source_mode(1).is_none()
+        assert pads.set_session_admission(2, pads.inventory_snapshot().1)
+        let renewed = r.put(SonySnapshot { buttons: 0x1000, ..sony(1, 99) })
+        assert c_submit_sony_snapshot(h, renewed) == 0
+        pads.unbind_session(7)
+        assert pads.session_generation().is_none() && pads.pending_states() == 0 && pads.drain(8).is_empty()
+        assert c_submit_sony_snapshot(h, renewed) == 5 && pads.source_mode(1).is_none()
+        pads.close_endpoint(endpoint)
+        assert pads.bind_session(8).is_none() && c_submit_sony_snapshot(h, renewed) == 5
+        let _ = pads.open_endpoint()
+        assert pads.bind_session(8).is_some() && pads.session_generation() == .Some(8) && pads.source_mode(1).is_none()
+    } }
+}
+
+test "a session that ends cannot overtake input it had admitted" {
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let pads = r.streamer.hid.share()
+        defer pads.release()
+        assert c_replace_sdl_device_claims(r.handle, r.put(claim(1, 41)), 1) == 0
+        pads.set_active(true)
+        let _ = pads.open_endpoint()
+        for round in 1..200u64 {
+            assert pads.bind_session(round).is_some()
+            let _ = pads.set_session_admission(0, pads.inventory_snapshot().1)
+            let ended = Shared.new_atomic<bool>(false)
+            let unbinder = match move std.sys.Thread.spawn((pads.share(), ended.share(), round), { move job =>
+                let (runtime, flag, generation) = move job
+                runtime.unbind_session(generation)
+                flag.with { f => f.store(true, .Release) }
+                runtime.release()
+                Shared.release_atomic(move flag)
+            }) {
+                .Ok(thread) => move thread
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    let (runtime, flag, _) = move arg
+                    runtime.release()
+                    Shared.release_atomic(move flag)
+                    assert false
+                }
+            }
+            let given = 0u64
+            let pad = hid.SonySnapshot.neutral(1, 41, round * 1_000)
+            pad.buttons = 0x1000
+            let admission = pads.submit_snapshot_with(pad, { _, bitmap =>
+                // The unbinding waits for this admission, however long it takes.
+                std.sys.Clock.sleep(std.time.nanos(50_000))
+                assert bitmap == 0x0202 && !ended.with { f => f.load(.Acquire) }
+                given += 1
+            })
+            std.sys.Thread.join(move unbinder)
+            assert (admission == .Admitted && given == 1) || (admission == .Unbound && given == 0)
+            Shared.release_atomic(move ended)
+        }
+    } }
+}

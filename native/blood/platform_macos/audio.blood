@@ -1,0 +1,321 @@
+/// Opus packets to CoreAudio: a bounded packet queue, one decode thread, a PCM ring and the
+/// output unit whose real-time callback drains it.
+namespace platform_macos
+
+priv const MAX_OPUS_FRAME_SAMPLES: i32 = 5_760
+priv const PROPERTY_STREAM_FORMAT: u32 = 8
+priv const PROPERTY_RENDER_CALLBACK: u32 = 23
+priv const PROPERTY_CURRENT_DEVICE: u32 = 2000
+priv const PROPERTY_ENABLE_IO: u32 = 2003
+priv const SCOPE_GLOBAL: u32 = 0
+priv const SCOPE_INPUT: u32 = 1
+priv const SCOPE_OUTPUT: u32 = 2
+priv const TYPE_OUTPUT: u32 = 0x61756f75
+priv const SUBTYPE_DEFAULT_OUTPUT: u32 = 0x64656620
+priv const SUBTYPE_HAL_OUTPUT: u32 = 0x6168616c
+priv const MANUFACTURER_APPLE: u32 = 0x6170706c
+priv const FORMAT_LINEAR_PCM: u32 = 0x6c70636d
+priv const FLAGS_PACKED_FLOAT: u32 = 9
+priv const OUTPUT_IS_SILENCE: u32 = 16
+priv const BAD_PARAMETER: i32 = -50
+
+@derive(Copy)
+@repr(C)
+pub struct AudioComponentDescription { kind: u32, subtype: u32, manufacturer: u32, flags: u32 = 0, flags_mask: u32 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct AudioStreamDescription {
+    sample_rate: f64
+    format: u32
+    flags: u32
+    bytes_per_packet: u32
+    frames_per_packet: u32
+    bytes_per_frame: u32
+    channels: u32
+    bits_per_channel: u32
+    reserved: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct AudioRenderCallback {
+    callback: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, mut u32, Option<std.ffi.Ptr<u8>>, u32, u32, Option<std.ffi.Ptr<AudioBuffers>>) -> i32>
+    refcon: u64
+}
+
+/// An `AudioBufferList` holding one interleaved buffer.
+@derive(Copy)
+@repr(C)
+pub struct AudioBuffers { count: u32 = 0, channels: u32 = 0, bytes: u32 = 0, data: u64 = 0 }
+
+pub shareable extern service AudioUnits {
+    fn find(after: Option<Ref>, description: AudioComponentDescription) -> Option<Ref> = "AudioComponentFindNext";
+    fn open(component: Ref, mut unit: Option<Ref>) -> i32 = "AudioComponentInstanceNew";
+    fn dispose(unit: Ref) -> i32 = "AudioComponentInstanceDispose";
+    fn set_word(unit: Ref, property: u32, scope: u32, element: u32, @ptr value: [u32], bytes: u32) -> i32 = "AudioUnitSetProperty";
+    fn set_format(unit: Ref, property: u32, scope: u32, element: u32, value: AudioStreamDescription, bytes: u32) -> i32 = "AudioUnitSetProperty";
+    fn set_callback(unit: Ref, property: u32, scope: u32, element: u32, value: AudioRenderCallback, bytes: u32) -> i32 = "AudioUnitSetProperty";
+    fn initialize(unit: Ref) -> i32 = "AudioUnitInitialize";
+    fn uninitialize(unit: Ref) -> i32 = "AudioUnitUninitialize";
+    fn start(unit: Ref) -> i32 = "AudioOutputUnitStart";
+    fn stop(unit: Ref) -> i32 = "AudioOutputUnitStop";
+    @c_symbol("opennow_blood_macos_render_audio")
+    fn render() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, mut u32, Option<std.ffi.Ptr<u8>>, u32, u32, Option<std.ffi.Ptr<AudioBuffers>>) -> i32>;
+}
+
+pub shareable extern service Pcm {
+    fn read_buffers(mut out: AudioBuffers, from: std.ffi.Ptr<AudioBuffers>, bytes: u64) = "memcpy";
+    fn write(to: u64, @ptr samples: [f32], bytes: u64) = "memcpy";
+    fn silence(to: u64, value: i32, bytes: u64) = "memset";
+}
+
+pub shareable extern service OpusSys {
+    fn create(sample_rate: i32, channels: i32, mut error: i32) -> Option<Ref> = "opus_decoder_create";
+    fn decode(decoder: Ref, @ptr packet: [u8], length: i32, @ptr mut pcm: [f32], frame_size: i32, fec: i32) -> i32 = "opus_decode_float";
+    fn destroy(decoder: Ref) = "opus_decoder_destroy";
+    fn explain(error: i32) -> Option<str> = "opus_strerror";
+}
+
+/// The text the Rust backend showed for a failed Opus call.
+fn opus_error(call: str, code: i32) -> str needs { OpusSys } { "$call: ${OpusSys.explain(code) ?? "unknown error"}" }
+
+/// How many interleaved samples the ring between decoder and output holds.
+fn pcm_capacity(format: AudioFormat, milliseconds: u32) -> u64 fails { FormatError } {
+    let samples = format.sample_rate.to_u64() * format.channels.to_u64() * milliseconds.to_u64() / 1_000
+    if samples == 0 { fail .QueueTooLarge }
+    samples
+}
+
+pub linear struct AudioPipeline {
+    priv packets: BoundedQueue<Vec<u8>>
+    priv ring: Shared<PcmRing>
+    priv output: AudioOutput
+    priv worker: std.sys.Thread<()>
+}
+
+/// Everything the decode thread owns. It releases all of it when the packet queue closes.
+priv linear struct DecodeJob {
+    decoder: Ref
+    channels: u64
+    packets: BoundedQueue<Vec<u8>>
+    ring: Shared<PcmRing>
+    telemetry: Telemetry
+}
+
+pub bundle AudioHost = { AudioUnits, AudioObjects, Cf, ColorKeys, OpusSys, std.sys.Threads }
+
+pub fn AudioPipeline.start(format: AudioFormat, device: Option<str>, muted: Shared<Atomic<bool>>, packet_capacity: u64, pcm_milliseconds: u32, telemetry: Telemetry) -> AudioPipeline needs { AudioHost } fails { BackendError } {
+    format.validate() catch { error => fail .Format(error) }
+    let capacity = pcm_capacity(format, pcm_milliseconds) catch { error => fail .Format(error) }
+    if packet_capacity == 0 { fail .Format(.QueueTooLarge) }
+    let channels = format.channels.to_u64()
+    let code: i32 = 0
+    let created = OpusSys.create(format.sample_rate.to_i32(), format.channels.to_i32(), mut code)
+    if code != 0 { fail .Opus(opus_error("opus_decoder_create", code)) }
+    let .Some(decoder) = created else { fail .Opus("opus_decoder_create: no decoder") }
+
+    let ring = Shared.new(PcmRing.new(capacity))
+    let packets: BoundedQueue<Vec<u8>> = BoundedQueue.new(packet_capacity)
+    let job = DecodeJob { decoder, channels, packets: packets.share(), ring: ring.share(), telemetry: telemetry.share() }
+    let worker = match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-opus-decode") }, { move job => decode_packets(move job) }) {
+        .Ok(thread) => thread
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+            DecodeJob.release(move arg)
+            let _ = BoundedQueue.release(move packets)
+            Shared.release(move ring)
+            fail .Thread("Opus decoder")
+        }
+    }
+    let output = AudioOutput.start(format, device, muted, ring, telemetry) catch {
+        error => {
+            packets.close()
+            std.sys.Thread.join(move worker)
+            let _ = BoundedQueue.release(move packets)
+            Shared.release(move ring)
+            fail error
+        }
+    }
+    AudioPipeline { packets: move packets, ring: move ring, output: move output, worker: move worker }
+}
+
+pub fn AudioPipeline.submit(p: AudioPipeline, move packet: Vec<u8>) -> PushResult<Vec<u8>> { p.packets.push_drop_oldest(move packet) }
+
+/// Pausing stops the output before the queues are emptied, and resuming starts it after, so no old
+/// sound plays.
+pub fn AudioPipeline.set_paused(mut p: AudioPipeline, paused: bool) needs { AudioUnits } fails { BackendError } {
+    if paused { p.output.set_paused(true)? }
+    let _ = p.packets.clear()
+    p.ring.with { r => r.clear() }
+    if !paused { p.output.set_paused(false)? }
+}
+
+pub fn AudioPipeline.stop(move p: AudioPipeline) needs { AudioUnits } {
+    let AudioPipeline { packets, ring, output, worker } = move p
+    AudioOutput.release(move output)
+    let _ = packets.close_and_discard()
+    std.sys.Thread.join(move worker)
+    let _ = BoundedQueue.release(move packets)
+    Shared.release(move ring)
+}
+
+fn DecodeJob.release(move j: DecodeJob) needs { OpusSys } {
+    let DecodeJob { decoder, channels: _, packets, ring, telemetry } = move j
+    OpusSys.destroy(decoder)
+    let _ = BoundedQueue.release(move packets)
+    Shared.release(move ring)
+    Telemetry.release(move telemetry)
+}
+
+fn decode_packets(move job: DecodeJob) needs { OpusSys } {
+    let pcm: Vec<f32> = Vec.filled(MAX_OPUS_FRAME_SAMPLES.to_u64() * job.channels, 0.0)
+    while job.packets.pop_wait() is .Some(packet) {
+        if !job.decode(packet, mut pcm) { break }
+    }
+    DecodeJob.release(move job)
+}
+
+/// False once decoding has failed so often in a row that the stream's audio is lost.
+priv fn DecodeJob.decode(j: DecodeJob, packet: Vec<u8>, mut pcm: Vec<f32>) -> bool needs { OpusSys } {
+    let decoded = OpusSys.decode(j.decoder, packet, packet.len().to_i32(), mut pcm, MAX_OPUS_FRAME_SAMPLES, 0)
+    if decoded < 0 {
+        j.telemetry.counters.with { c => count(c.opus_decode_errors, 1) }
+        return !j.telemetry.failures.audio_failed(opus_error("opus_decode_float", decoded))
+    }
+    j.telemetry.failures.audio_succeeded()
+    let samples = decoded.to_u64() * j.channels
+    let written = j.ring.with { r => r.push(pcm[0..samples]) }
+    if written != samples { j.telemetry.counters.with { c => count(c.pcm_samples_dropped, samples - written) } }
+    true
+}
+
+/// What CoreAudio's real-time thread may touch: atomics only.
+priv linear struct RenderContext {
+    muted: Shared<Atomic<bool>>
+    ring: Shared<PcmRing>
+    telemetry: Telemetry
+    channels: u64
+}
+
+fn RenderContext.release(move c: RenderContext) {
+    let RenderContext { muted, ring, telemetry, channels: _ } = move c
+    Shared.release_atomic(move muted)
+    Shared.release(move ring)
+    Telemetry.release(move telemetry)
+}
+
+/// The output unit. Its control calls have no thread affinity but must not overlap.
+pub linear struct AudioOutput {
+    priv unit: Ref
+    priv context: u64
+    priv initialized: bool
+    priv started: bool
+}
+
+priv fn AudioOutput.start(format: AudioFormat, device: Option<str>, muted: Shared<Atomic<bool>>, ring: Shared<PcmRing>, telemetry: Telemetry) -> AudioOutput needs { AudioUnits, AudioObjects, Cf, ColorKeys } fails { BackendError } {
+    let chosen: Option<u32> = if device is .Some(id) { .Some(resolve_output_device(id)?) } else { .None }
+    let description = AudioComponentDescription { kind: TYPE_OUTPUT, subtype: if chosen.is_some() { SUBTYPE_HAL_OUTPUT } else { SUBTYPE_DEFAULT_OUTPUT }, manufacturer: MANUFACTURER_APPLE }
+    let .Some(component) = AudioUnits.find(.None, description) else { fail .AppleApi { api: "AudioComponentFindNext", status: -1 } }
+    let opened: Option<Ref> = .None
+    let status = AudioUnits.open(component, mut opened)
+    let unit = created("AudioComponentInstanceNew", status, opened)?
+    let context = match move std.hot.try_box_new_shared<RenderContext>(RenderContext { muted: muted.share(), ring: ring.share(), telemetry: telemetry.share(), channels: format.channels.to_u64() }) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            RenderContext.release(move refused)
+            let _ = AudioUnits.dispose(unit)
+            fail .AppleApi { api: "AudioComponentInstanceNew", status: -1 }
+        }
+    }
+    let output = AudioOutput { unit, context, initialized: false, started: false }
+    let configured: Result<(), BackendError> = try output.configure(format, chosen)
+    if configured is .Err(error) {
+        AudioOutput.release(move output)
+        fail error
+    }
+    output
+}
+
+priv fn AudioOutput.configure(mut o: AudioOutput, format: AudioFormat, device: Option<u32>) needs { AudioUnits } fails { BackendError } {
+    if device is .Some(id) {
+        check_status("AudioUnitSetProperty(EnableIO)", AudioUnits.set_word(o.unit, PROPERTY_ENABLE_IO, SCOPE_INPUT, 1, [0], 4))?
+        check_status("AudioUnitSetProperty(EnableIO)", AudioUnits.set_word(o.unit, PROPERTY_ENABLE_IO, SCOPE_OUTPUT, 0, [1], 4))?
+        check_status("AudioUnitSetProperty(CurrentDevice)", AudioUnits.set_word(o.unit, PROPERTY_CURRENT_DEVICE, SCOPE_GLOBAL, 0, [id], 4))?
+    }
+    let bytes_per_frame = format.channels.to_u32() * 4
+    let stream = AudioStreamDescription {
+        sample_rate: format.sample_rate.to_f64()
+        format: FORMAT_LINEAR_PCM
+        flags: FLAGS_PACKED_FLOAT
+        bytes_per_packet: bytes_per_frame
+        frames_per_packet: 1
+        bytes_per_frame
+        channels: format.channels.to_u32()
+        bits_per_channel: 32
+    }
+    check_status("AudioUnitSetProperty(StreamFormat)", AudioUnits.set_format(o.unit, PROPERTY_STREAM_FORMAT, SCOPE_INPUT, 0, stream, 40))?
+    let callback = AudioRenderCallback { callback: AudioUnits.render(), refcon: o.context }
+    check_status("AudioUnitSetProperty(SetRenderCallback)", AudioUnits.set_callback(o.unit, PROPERTY_RENDER_CALLBACK, SCOPE_INPUT, 0, callback, 16))?
+    check_status("AudioUnitInitialize", AudioUnits.initialize(o.unit))?
+    o.initialized = true
+    check_status("AudioOutputUnitStart", AudioUnits.start(o.unit))?
+    o.started = true
+}
+
+priv fn AudioOutput.set_paused(mut o: AudioOutput, paused: bool) needs { AudioUnits } fails { BackendError } {
+    if paused && o.started {
+        check_status("AudioOutputUnitStop", AudioUnits.stop(o.unit))?
+        o.started = false
+    } else if !paused && !o.started {
+        check_status("AudioOutputUnitStart", AudioUnits.start(o.unit))?
+        o.started = true
+    }
+}
+
+priv fn AudioOutput.release(move o: AudioOutput) needs { AudioUnits } {
+    let AudioOutput { unit, context, initialized, started } = move o
+    if started { let _ = AudioUnits.stop(unit) }
+    if initialized { let _ = AudioUnits.uninitialize(unit) }
+    let _ = AudioUnits.dispose(unit)
+    match move std.hot.try_box_into_inner<RenderContext>(context) {
+        .Some(left) => RenderContext.release(move left)
+        .None => ()
+    }
+}
+
+@target(os: "macos")
+@c_fn("opennow_blood_macos_render_audio")
+pub fn render_audio(refcon: Option<std.ffi.Ptr<u8>>, mut flags: u32, _time: Option<std.ffi.Ptr<u8>>, _bus: u32, frames: u32, buffers: Option<std.ffi.Ptr<AudioBuffers>>) -> i32 {
+    let .Some(context) = refcon else { return BAD_PARAMETER }
+    let .Some(list) = buffers else { return BAD_PARAMETER }
+    provide { Pcm } {
+        let buffer = AudioBuffers {}
+        Pcm.read_buffers(mut buffer, list, 24)
+        if buffer.count == 0 || buffer.data == 0 { return BAD_PARAMETER }
+        let read = with_context<RenderContext, u64>(context.raw()) { c => fill_buffer(c, buffer, frames) } ?? 0
+        if read == 0 { flags = flags | OUTPUT_IS_SILENCE }
+    }
+    0
+}
+
+/// Copies what the ring holds into CoreAudio's buffer, silence after it, and returns the samples
+/// read. Muted sound is still consumed, so unmuting continues at the live position.
+fn fill_buffer(c: RenderContext, buffer: AudioBuffers, frames: u32) -> u64 needs { Pcm } {
+    let requested = frames.to_u64() * c.channels
+    let room = std.num.min(requested, (buffer.bytes / 4).to_u64())
+    let block: [f32; 512] = [0.0; 512]
+    let read: u64 = 0
+    while read < room {
+        let wanted = std.num.min(room - read, 512)
+        let got = c.ring.with { r => r.pop_into(mut block[0..wanted]) }
+        Pcm.write(buffer.data + read * 4, block, got * 4)
+        read += got
+        if got < wanted { break }
+    }
+    let muted = c.muted.with { value => value.load(.Acquire) }
+    let kept = if muted { 0 } else { read }
+    Pcm.silence(buffer.data + kept * 4, 0, (room - kept) * 4)
+    if read < requested { c.telemetry.counters.with { counters => count(counters.pcm_underrun_frames, (requested - read) / c.channels) } }
+    read
+}

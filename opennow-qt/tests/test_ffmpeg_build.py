@@ -252,7 +252,7 @@ set(CARGO_EXECUTABLE cargo)
 set(CMAKE_CURRENT_SOURCE_DIR "{QT_SOURCE.as_posix()}")
 include("{QT_SOURCE.as_posix()}/cmake/NativeRuntime.cmake")
 ''')
-                result = subprocess.run(["cmake", "-S", directory, "-B", str(path / "build")],
+                result = subprocess.run(["cmake", "-S", directory, "-B", str(path / "build"), "-DOPENNOW_BLOOD_BACKEND=OFF"],
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 packages = (path / "build/packages.txt").read_text()

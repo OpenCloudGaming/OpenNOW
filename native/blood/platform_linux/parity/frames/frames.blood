@@ -1,0 +1,19 @@
+/// Prints the answers of the Blood frame producer to the script on standard input. See `run.sh`.
+namespace platform_linux.parity.frames
+
+pub fn run() -> u8 needs { std.sys.Stdio, platform_linux.Host } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    let answers = platform_linux.run_frame_script(input.to_str() ?? "") catch {
+        platform_linux.vk.Failure { code } => {
+            std.sys.Stdio.eprintln("Vulkan call failed: ${platform_linux.vk.result_name(code)}")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln(e.message())
+            return 1
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(answers)
+    if (try std.sys.Stdio.write_out(out)).is_ok() { 0 } else { 2 }
+}

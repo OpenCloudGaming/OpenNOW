@@ -1,0 +1,121 @@
+/// The protocol over a real core. `parity/core/cli_tests.sh` also runs the Rust program tests on the built program.
+namespace core_app.rpc
+
+/// What `main` provides.
+priv bundle Program = {
+    std.sys.Host,
+    base.net.WithHost,
+    std.tasks.PoolTasks,
+    std.os.Libc,
+    std.sys.ProcSys,
+    core_app.update_apply.Sys,
+    core_app.dbus.Sockets,
+    core_app.keyring.Credentials,
+    core_app.keyring.Keychain, core_services.media.Sys, core_services.discord.Sys,
+}
+
+const LIMIT_NS: u64 = 10_000_000_000
+
+priv struct Bench {
+    dir: str
+    core: Shared<Core>
+    messages: std.sync.Channel<core_app.json.Value>
+    output: Output
+    workers: Workers
+}
+
+priv fn Bench.open() -> Bench needs { Machine, std.sys.Env } fails { std.sys.IoError, core_app.Failure } {
+    let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+    let core = Shared.new(Core.open(dir)?)
+    let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+    let output = Output.to(messages)
+    Bench { dir, core: move core, messages: move messages, output: move output, workers: Workers.new() }
+}
+
+priv fn Bench.close(move b: Bench) needs { Machine } {
+    let Bench { dir, core, messages, output, workers } = move b
+    workers.join()
+    output.release()
+    messages.release()
+    Shared.release_with(move core) { move last => last.release() }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+/// Sends one line. The error ends the program.
+priv fn Bench.line(mut b: Bench, text: str) -> Option<str> needs { Machine } {
+    match try accept(b.core, b.output, mut b.workers, text) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+}
+
+priv fn Bench.next(b: Bench) -> core_app.json.Value {
+    match move b.messages.recv_timeout(LIMIT_NS) { .Ok(message) => message, .Err(_) => .Null }
+}
+
+test "a message the core cannot place ends the program" {
+    provide { Program } {
+        let bench = Bench.open()?
+        assert bench.line("not json") is .Some("malformed JSON protocol message")
+        assert bench.line("") is .Some("malformed JSON protocol message")
+        for text in ["[]", "{}", r#"{"type":"other","id":"9"}"#] { assert bench.line(text) is .Some("unknown protocol message") }
+        for text in [r#"{"type":"cancel","id":"77"}"#, r#"{"type":"ack","id":"77"}"#, r#"{"type":"cancel"}"#] { assert bench.line(text).is_none() }
+        assert bench.messages.len() == 0
+        assert bench.line(r#"{"type":"request","id":1,"method":"app.status"}"#).is_none()
+        assert bench.next() == core_app.json.literal(r#"{"type":"response","id":"","ok":false,"error":{"code":"invalid_request","message":"Request requires string id and method"}}"#)
+        bench.close()
+    }
+}
+
+test "only shells of the same protocol version are let in" {
+    provide { Program } {
+        let bench = Bench.open()?
+        for version in ["3", "4", "5", "7", "6.5", "null"] {
+            assert bench.line("{\"type\":\"request\",\"id\":\"hello $version\",\"method\":\"core.hello\",\"params\":{\"protocolVersion\":$version}}").is_none()
+            let refused = bench.next()
+            assert !refused.index("ok").is_true() && refused.get("result").is_none()
+            assert refused.index("error").index("code").is_str("incompatible_protocol")
+        }
+        assert bench.line(r#"{"type":"request","id":"hello","method":"core.hello","params":{"protocolVersion":6}}"#).is_none()
+        let hello = bench.next()
+        assert hello.index("ok").is_true() && hello.index("result").index("protocolVersion").as_u64() is .Some(6)
+        assert hello.index("result").index("capabilities").len() == CAPABILITIES.len()
+        bench.close()
+    }
+}
+
+test "a settings change reaches the shell once, before its answer, and each request is logged" {
+    provide { Program } {
+        let bench = Bench.open()?
+        assert bench.line(r#"{"type":"request","id":"1","method":"settings.set","params":{"key":"launchInConsoleMode","value":false}}"#).is_none()
+        let event = bench.next()
+        let response = bench.next()
+        assert event.index("name").is_str("settings.changed") && response.index("id").is_str("1")
+        assert response.index("result").to_value() == event.index("payload").to_value()
+        assert bench.line(r#"{"type":"request","id":"2","method":"no.such.method"}"#).is_none()
+        assert bench.next().index("error").index("message").is_str("Unknown core method: no.such.method")
+        assert bench.messages.len() == 0
+        let log = bench.core.with { c => c.diagnostics.snapshot().to_text() }
+        assert log.contains("settings.set") && log.contains("outcome=method_not_found")
+        bench.close()
+    }
+}
+
+test "the methods of the retired reports service are unknown" {
+    provide { Program } {
+        let bench = Bench.open()?
+        for method in ["analytics.track", "feedback.submit", "bug_report.submit", "bug_report.incident"] {
+            assert bench.line("{\"type\":\"request\",\"id\":\"$method\",\"method\":\"$method\"}").is_none()
+            assert bench.next().index("error").index("code").is_str("method_not_found")
+        }
+        bench.close()
+    }
+}
+
+test "a launch is logged with its title and app id, also when it fails" {
+    provide { Program } {
+        let bench = Bench.open()?
+        assert bench.line(r#"{"type":"request","id":"1","method":"session.create","params":{"title":"Example Game","appId":"42"}}"#).is_none()
+        assert !bench.next().index("ok").is_true()
+        let log = bench.core.with { c => c.diagnostics.snapshot().to_text() }
+        assert log.contains("game_launch") && log.contains("title=Example Game appId=42")
+        bench.close()
+    }
+}

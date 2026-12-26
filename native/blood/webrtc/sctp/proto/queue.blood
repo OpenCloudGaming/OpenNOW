@@ -1,0 +1,198 @@
+/// The three queues of DATA chunks: waiting to be sent, sent but not acknowledged, and received TSNs.
+namespace webrtc.sctp.proto
+
+/// Chunks that have no TSN yet. Unordered messages go first, but a message is never interleaved.
+pub struct PendingQueue {
+    priv unordered: std.VecDeque<DataChunk>
+    priv ordered: std.VecDeque<DataChunk>
+    /// Set while a split message is partly taken.
+    priv selected: bool
+    priv unordered_is_selected: bool
+}
+
+pub fn PendingQueue.new() -> PendingQueue {
+    PendingQueue { unordered: std.VecDeque.new(), ordered: std.VecDeque.new(), selected: false, unordered_is_selected: false }
+}
+
+pub fn PendingQueue.push(mut q: PendingQueue, move c: DataChunk) {
+    if c.unordered { q.unordered.push_back(move c) } else { q.ordered.push_back(move c) }
+}
+
+priv fn takes_unordered(q: PendingQueue) -> bool {
+    if q.selected { q.unordered_is_selected } else { !q.unordered.is_empty() }
+}
+
+/// The payload length of the chunk that [[PendingQueue.pop]] takes next.
+pub fn PendingQueue.next_len(q: PendingQueue) -> Option<u64> {
+    let front = if takes_unordered(q) { q.unordered.front() } else { q.ordered.front() }
+    match front { .Some(c) => .Some(c.user_data.len()), .None => .None }
+}
+
+pub fn PendingQueue.pop(mut q: PendingQueue) -> Option<DataChunk> {
+    let unordered = takes_unordered(q)
+    let popped = if unordered { q.unordered.pop_front() } else { q.ordered.pop_front() }
+    if popped is .Some(c) {
+        q.selected = !c.ending_fragment
+        q.unordered_is_selected = unordered
+    }
+    popped
+}
+
+/// Drops what is left of the message that is partly taken. Returns its payload bytes.
+pub fn PendingQueue.drop_rest(mut q: PendingQueue) -> u64 {
+    let dropped: u64 = 0
+    while q.selected {
+        match move q.pop() {
+            .Some(c) => { dropped += c.user_data.len() }
+            .None => { q.selected = false }
+        }
+    }
+    dropped
+}
+
+pub fn PendingQueue.len(q: PendingQueue) -> u64 { q.unordered.len() + q.ordered.len() }
+
+pub fn PendingQueue.is_empty(q: PendingQueue) -> bool { q.unordered.is_empty() && q.ordered.is_empty() }
+
+pub fn PendingQueue.contains_stream(q: PendingQueue, id: u16) -> bool {
+    holds_stream(q.unordered, id) || holds_stream(q.ordered, id)
+}
+
+priv fn holds_stream(q: std.VecDeque<DataChunk>, id: u16) -> bool {
+    for i in 0..q.len() {
+        if q.get(i) is .Some(c) { if c.stream_identifier == id { return true } }
+    }
+    false
+}
+
+/// Sent chunks. Their TSNs follow each other without a gap, so a TSN is a position.
+pub struct InflightQueue {
+    pub items: Vec<DataChunk>
+    priv head: u64
+    priv first_tsn: u32
+    priv n_bytes: u64
+}
+
+pub fn InflightQueue.new() -> InflightQueue { InflightQueue { items: [], head: 0, first_tsn: 0, n_bytes: 0 } }
+
+/// `c.tsn` must follow the TSN pushed before it.
+pub fn InflightQueue.push(mut q: InflightQueue, move c: DataChunk) {
+    if q.is_empty() { q.first_tsn = c.tsn }
+    q.n_bytes += c.user_data.len()
+    q.items.push(move c)
+}
+
+/// The position of `tsn` in `items`, until the next push or pop.
+pub fn InflightQueue.find(q: InflightQueue, tsn: u32) -> Option<u64> {
+    let offset = tsn.wrapping_sub(q.first_tsn).to_u64()
+    if offset < q.len() { .Some(q.head + offset) } else { .None }
+}
+
+/// Removes the oldest chunk if it has this TSN.
+pub fn InflightQueue.pop(mut q: InflightQueue, tsn: u32) -> Option<DataChunk> {
+    if q.is_empty() || tsn != q.first_tsn { return .None }
+    let c = std.mem.replace(mut q.items[q.head], DataChunk {})
+    q.n_bytes -= c.user_data.len()
+    q.head += 1
+    q.first_tsn = q.first_tsn.wrapping_add(1)
+    if q.head == q.items.len() {
+        q.items.clear()
+        q.head = 0
+    } else if q.head >= 64 && q.head * 2 >= q.items.len() {
+        q.items.drop_front(q.head)
+        q.head = 0
+    }
+    .Some(move c)
+}
+
+/// Marks the chunk at `i` as received and frees its payload. Returns how many bytes that was.
+pub fn InflightQueue.mark_as_acked(mut q: InflightQueue, i: u64) -> u64 {
+    q.items[i].acked = true
+    q.items[i].retransmit = false
+    let n = q.items[i].user_data.len()
+    q.n_bytes -= n
+    q.items[i].user_data = []
+    n
+}
+
+pub fn InflightQueue.mark_all_to_retransmit(mut q: InflightQueue) {
+    for i in q.head..q.items.len() {
+        if !q.items[i].acked && !q.items[i].abandoned() { q.items[i].retransmit = true }
+    }
+}
+
+pub fn InflightQueue.n_bytes(q: InflightQueue) -> u64 { q.n_bytes }
+
+pub fn InflightQueue.len(q: InflightQueue) -> u64 { q.items.len() - q.head }
+
+pub fn InflightQueue.is_empty(q: InflightQueue) -> bool { q.items.len() == q.head }
+
+/// TSNs received above the cumulative one, in serial order.
+pub struct ReceivedTsns { priv sorted: Vec<u32> }
+
+pub fn ReceivedTsns.new() -> ReceivedTsns { ReceivedTsns { sorted: [] } }
+
+/// Where `tsn` is or belongs.
+priv fn position(sorted: Vec<u32>, tsn: u32) -> u64 {
+    let low: u64 = 0
+    let high = sorted.len()
+    if high > 0 && sna32lt(sorted[high - 1], tsn) { return high }
+    while low < high {
+        let mid = low + (high - low) / 2
+        if sna32lt(sorted[mid], tsn) { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+pub fn ReceivedTsns.can_push(q: ReceivedTsns, tsn: u32, cumulative_tsn: u32) -> bool {
+    if sna32lte(tsn, cumulative_tsn) { return false }
+    let i = position(q.sorted, tsn)
+    i == q.sorted.len() || q.sorted[i] != tsn
+}
+
+/// Records a TSN that passed [[ReceivedTsns.can_push]].
+pub fn ReceivedTsns.push(mut q: ReceivedTsns, tsn: u32) {
+    let i = position(q.sorted, tsn)
+    q.sorted.insert(i, tsn) ?? ()
+}
+
+/// Removes the oldest TSN if it is this one.
+pub fn ReceivedTsns.pop(mut q: ReceivedTsns, tsn: u32) -> bool {
+    if q.sorted.is_empty() || q.sorted[0] != tsn { return false }
+    q.sorted.drop_front(1)
+    true
+}
+
+/// Forgets everything up to and including `tsn`.
+pub fn ReceivedTsns.forget_through(mut q: ReceivedTsns, tsn: u32) {
+    let n: u64 = 0
+    while n < q.sorted.len() && sna32lte(q.sorted[n], tsn) { n += 1 }
+    q.sorted.drop_front(n)
+}
+
+pub fn ReceivedTsns.last(q: ReceivedTsns) -> Option<u32> {
+    if q.sorted.is_empty() { .None } else { .Some(q.sorted[q.sorted.len() - 1]) }
+}
+
+pub fn ReceivedTsns.is_empty(q: ReceivedTsns) -> bool { q.sorted.is_empty() }
+
+/// The received ranges as offsets from `cumulative_tsn`. Rust subtracts without wrapping here, and
+/// reports a block 0-0 while the TSNs cross 2^32, which makes its own sender close the association.
+pub fn ReceivedTsns.gap_ack_blocks(q: ReceivedTsns, cumulative_tsn: u32) -> Vec<GapAckBlock> {
+    let blocks: Vec<GapAckBlock> = []
+    if q.sorted.is_empty() { return blocks }
+    let start: u16 = 0
+    let end: u16 = 0
+    for i in 0..q.sorted.len() {
+        let offset = q.sorted[i].wrapping_sub(cumulative_tsn).to_u16()
+        if i > 0 && end.wrapping_add(1) == offset {
+            end = offset
+            continue
+        }
+        if i > 0 { blocks.push(GapAckBlock { start, end }) }
+        start = offset
+        end = offset
+    }
+    blocks.push(GapAckBlock { start, end })
+    blocks
+}

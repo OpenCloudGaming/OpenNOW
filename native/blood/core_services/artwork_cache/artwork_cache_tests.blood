@@ -1,0 +1,225 @@
+namespace core_services.artwork_cache
+
+bundle Real = {
+    base.net.Live,
+    base.tls.Issuer,
+    std.sys.Env.Empty,
+    std.sys.SystemFs,
+    std.sys.SystemStdio,
+    std.tasks.PoolTasks,
+}
+
+priv fn test_limits(max_bytes: u64, max_object_bytes: u64) -> Limits {
+    Limits { max_bytes, max_entries: 16, max_object_bytes, queue_capacity: 4, allow_private_network: true }
+}
+
+priv fn gif(size: u64) -> str { "GIF89a${std.text.repeat("x", size - 6)}" }
+
+priv fn picture(size: u64) -> str { base.fixture.response(200, "content-type: image/gif\r\nconnection: close\r\n", gif(size)) }
+
+priv fn request(url: str, revision: str = "") -> core_app.json.Value {
+    let asked = core_app.json.Object.new().with("sourceUrl", core_app.json.string(url))
+    if !revision.is_empty() { asked.put("rejectedRevision", core_app.json.string(revision)) }
+    asked.into_value()
+}
+
+/// Runs a download loop that keeps its events in `events`.
+priv fn work_into(cache: ArtworkCache, events: std.sync.Channel<core_app.json.Value>) needs { base.net.Online, std.sys.Fs, std.sys.Stdio } {
+    cache.work({ event => let _ = events.try_send(event.clone()) })
+}
+
+priv fn resolved(cache: ArtworkCache, params: core_app.json.Value) -> core_app.json.Value
+    needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match try cache.resolve(params, .Null) { .Ok(answer) => answer.clone(), .Err(e) => core_app.json.string(e.message) }
+}
+
+/// The payload of the next event.
+priv fn next_event(events: std.sync.Channel<core_app.json.Value>) -> core_app.json.Value {
+    match events.recv_timeout(5_000_000_000) { .Ok(event) => event.index("payload").to_value(), .Err(_) => .Null }
+}
+
+test "only public HTTP URLs without credentials are accepted" {
+    for refused in ["", "file:///tmp/image.jpg", "data:image/png;base64,AAAA", "https://user:secret@example.com/image.jpg", "../image.jpg",
+        "http://127.0.0.1/image.jpg", "http://[::1]/image.jpg", "http://[::ffff:127.0.0.1]/image.jpg", "http://[::ffff:10.0.0.1]/image.jpg",
+        "http://[2001:db8::1]/image.jpg", "http://[fe80::1]/x", "http://[fd00::1]/x", "http://169.254.169.254/latest/meta-data",
+        "http://2130706433/x", "https://artwork.local/image.jpg", "https://localhost./x", "http://100.64.0.1/", "http://192.168.1.1/"] {
+        assert (try validate_source_url(refused, false)).is_err()
+    }
+    let source = "https://img.nvidiagrid.net/../../escape.jpg;f=webp;w=900"
+    assert validate_source_url(" $source ", false)? == source
+    assert validate_source_url("http://8.8.8.8/x", false)? == "http://8.8.8.8/x"
+    assert validate_source_url("http://[2606:4700::1111]/x", false)? == "http://[2606:4700::1111]/x"
+}
+
+test "images are recognised by their first bytes" {
+    assert sniff_extension([0xFF, 0xD8, 0xFF, 0]) == .Some("jpg")
+    assert sniff_extension("RIFF....WEBP") == .Some("webp") && sniff_extension("....ftypavis") == .Some("avif")
+    assert sniff_extension("<html>").is_none() && sniff_extension("RIFF").is_none()
+}
+
+test "failures wait longer each time, up to half an hour" {
+    assert retry_delay(1) == 30_000_000_000 && retry_delay(2) == 60_000_000_000
+    assert retry_delay(6) == 960_000_000_000 && retry_delay(7) == FAILURE_RETRY_MAX_NS && retry_delay(99) == FAILURE_RETRY_MAX_NS
+}
+
+test "a miss is pending, then ready from disk after a restart" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        std.r#test.with_temp_dir("opennow-artwork") { dir =>
+            let asked = request("${s.url()}/a/../image.gif?width=900")
+            let events: std.sync.Channel<core_app.json.Value> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move events)
+            let cache = with_limits(dir, test_limits(1024, 512))
+            let (answers, event, seen) = scope {
+                let server = fork { s.answer(1) { _ => picture(128) } }
+                let answers = [resolved(cache, asked), resolved(cache, asked)]
+                let worker = fork { work_into(cache, events) }
+                let event = next_event(events)
+                cache.close()
+                std.tasks.Task.join_ok(move worker)
+                (answers, event, std.tasks.Task.join_ok(move server))
+            }
+            ArtworkCache.release(move cache)
+            let pending = "{\"sourceUrl\":\"${asked.index("sourceUrl").str_or("")}\",\"status\":\"pending\",\"version\":1}"
+            assert answers[0].to_text() == pending && answers[1].to_text() == pending
+            assert event.index("cached").is_true() && event.index("artworkUrl").str_or("").starts_with("file:///")
+            assert seen.len() == 1 && events.len() == 0
+            let reopened = with_limits(dir, test_limits(1024, 512))
+            let hit = resolved(reopened, asked)
+            ArtworkCache.release(move reopened)
+            assert hit.index("status").is_str("ready") && hit.index("cached").is_true()
+            let files = std.sys.Fs.list("$dir/artwork-cache/v1/objects")?
+            assert files.len() == 1 && files[0].name.ends_with(".gif") && files[0].name.len() == 68
+        }?
+    }
+}
+
+test "a rejected file is downloaded again and its replacement survives a late rejection" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        std.r#test.with_temp_dir("opennow-artwork") { dir =>
+            let url = "${s.url()}/x"
+            let objects = "$dir/artwork-cache/v1/objects"
+            std.sys.Fs.make_dir_all(objects)?
+            core_services.files.write("$objects/${base.crypto.sha256_hex(url)}.gif", gif(64))?
+            let events: std.sync.Channel<core_app.json.Value> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move events)
+            let cache = with_limits(dir, test_limits(1024, 512))
+            defer ArtworkCache.release(move cache)
+            let hit = cache.resolve(request(url), .Null)?
+            assert hit.index("status").is_str("ready")
+            let rejected = request(url, hit.index("revision").str_or(""))
+            assert cache.resolve(rejected, .Null)?.index("status").is_str("pending")
+            let repaired = scope {
+                let server = fork { s.answer(1) { _ => picture(128) } }
+                let worker = fork { work_into(cache, events) }
+                let repaired = next_event(events)
+                cache.close()
+                std.tasks.Task.join_ok(move worker)
+                let _ = std.tasks.Task.join_ok(move server)
+                repaired
+            }
+            assert repaired.index("cached").is_true() && repaired.index("revision").str_or("").ends_with("-128")
+            assert cache.resolve(rejected, .Null)?.index("revision").str_or("") == repaired.index("revision").str_or("")
+        }?
+    }
+}
+
+/// Why the cache does not keep `answer`.
+priv fn refused_reason(answer: str) -> str needs { Real } fails { std.sys.IoError, core_app.Failure } {
+    let s = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move s)
+    let reason = ""
+    std.r#test.with_temp_dir("opennow-artwork") { dir =>
+        let url = "${s.url()}/x"
+        let events: std.sync.Channel<core_app.json.Value> = std.sync.Channel.new(16)
+        defer std.sync.Channel.release(move events)
+        let cache = with_limits(dir, test_limits(1024, 64))
+        defer ArtworkCache.release(move cache)
+        let _ = cache.resolve(request(url), .Null)?
+        let event = scope {
+            let server = fork { s.answer(1) { _ => answer.clone() } }
+            let worker = fork { work_into(cache, events) }
+            let event = next_event(events)
+            cache.close()
+            std.tasks.Task.join_ok(move worker)
+            let _ = std.tasks.Task.join_ok(move server)
+            event
+        }
+        assert event.index("cached").as_bool() == .Some(false) && event.index("artworkUrl").is_str(url)
+        reason = event.index("fallbackReason").str_or("")
+        assert cache.resolve(request(url), .Null)?.index("fallbackReason").is_str("retry-later")
+        assert std.sys.Fs.list("$dir/artwork-cache/v1/objects")?.is_empty()
+    }?
+    reason
+}
+
+test "a bad answer leaves no file and falls back to the source" {
+    provide { Real } {
+        assert refused_reason(picture(256))? == "too-large"
+        assert refused_reason("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n${gif(256)}")? == "too-large"
+        assert refused_reason(base.fixture.response(200, "connection: close\r\n", ""))? == "empty-response"
+        assert refused_reason(base.fixture.response(200, "content-type: text/html\r\nconnection: close\r\n", gif(20)))? == "unsupported-content"
+        assert refused_reason(base.fixture.response(200, "connection: close\r\n", "not a picture"))? == "unsupported-content"
+        assert refused_reason(base.fixture.response(404, "connection: close\r\n", ""))? == "http-not-found"
+        assert refused_reason(base.fixture.response(302, "location: ftp://example.com/\r\nconnection: close\r\n", ""))? == "network-error"
+    }
+}
+
+test "opening removes strangers and the least recently used files" {
+    provide { Real } {
+        std.r#test.with_temp_dir("opennow-artwork") { dir =>
+            let root = "$dir/v1"
+            let objects = "$root/objects"
+            std.sys.Fs.make_dir_all(objects)?
+            let (old, new, large) = (std.text.repeat("a", 64), std.text.repeat("b", 64), std.text.repeat("c", 64))
+            core_services.files.write("$objects/$old.gif", gif(80))?
+            core_services.files.write("$objects/$new.jpg", gif(80))?
+            core_services.files.write("$objects/$large.gif", gif(101))?
+            core_services.files.write("$objects/.$old-00.part", "x")?
+            core_services.files.write("$root/index.json", "{\"version\":1,\"entries\":{\"$new\":{\"extension\":\"jpg\",\"sizeBytes\":80,\"lastAccessMs\":99999999999999}}}")?
+            let store = open_store(root, test_limits(120, 100))
+            defer release_store(move store)
+            assert lookup(store, new, .None).is_some() && lookup(store, old, .None).is_none()
+            assert std.sys.Fs.list(objects)?.len() == 1
+            assert load_index("$root/index.json").len() == 1
+        }?
+    }
+}
+
+test "a download makes room by removing the least recently used file" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        std.r#test.with_temp_dir("opennow-artwork") { dir =>
+            let (used, unused, fresh) = ("${s.url()}/used", "${s.url()}/unused", "${s.url()}/fresh")
+            let objects = "$dir/artwork-cache/v1/objects"
+            std.sys.Fs.make_dir_all(objects)?
+            for url in [used.clone(), unused] {
+                let path = "$objects/${base.crypto.sha256_hex(url)}.gif"
+                core_services.files.write(path, gif(80))?
+                std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+            }
+            let events: std.sync.Channel<core_app.json.Value> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move events)
+            let cache = with_limits(dir, test_limits(200, 100))
+            defer ArtworkCache.release(move cache)
+            assert cache.resolve(request(used), .Null)?.index("status").is_str("ready")
+            assert cache.resolve(request(fresh), .Null)?.index("status").is_str("pending")
+            let kept = scope {
+                let server = fork { s.answer(1) { _ => picture(80) } }
+                let worker = fork { work_into(cache, events) }
+                let kept = next_event(events)
+                cache.close()
+                std.tasks.Task.join_ok(move worker)
+                let _ = std.tasks.Task.join_ok(move server)
+                kept
+            }
+            assert kept.index("cached").is_true()
+            assert std.sys.Fs.list(objects)?.len() == 2
+            for url in [used, fresh] { assert core_services.files.is_file("$objects/${base.crypto.sha256_hex(url)}.gif") }
+        }?
+    }
+}

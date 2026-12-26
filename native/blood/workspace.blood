@@ -1,0 +1,23 @@
+/// The Blood port of OpenNOW's native backend. See README.md.
+Workspace {
+    toolchain: "0.0.23"
+    members: [
+        "base"
+        "core_app"
+        "core_gfn"
+        "core_services"
+        "webrtc"
+        "protocol"
+        "hid"
+        "transport"
+        "platform_linux"
+        "platform_windows"
+        "platform_windows/pc_check"
+        "platform_macos"
+        "platform"
+        "engine"
+        "streamer_ffi"
+        "streamer"
+        "awdl_helper"
+    ]
+}

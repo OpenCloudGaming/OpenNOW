@@ -1,0 +1,52 @@
+/// Turns frames into outgoing RTP packets, mirroring `str0m::packet::Payloader`.
+namespace webrtc.packet
+
+/// A frame waiting to be sent.
+pub struct ToPayload {
+    pub pt: webrtc.media.Pt
+    pub rid: Option<webrtc.media.Rid>
+    pub wallclock: u64
+    pub rtp_time: webrtc.media.MediaTime
+    pub start_of_talk_spurt: bool
+    pub data: Vec<u8>
+    pub ext_vals: webrtc.rtp.ExtensionValues
+}
+
+/// The packetizer of one payload type and rid.
+pub struct Payloader { priv pack: CodecPacketizer, priv clock_rate: webrtc.media.Frequency }
+
+pub fn Payloader.new(spec: webrtc.format.CodecSpec) -> Payloader fails { PacketError } {
+    let clock_rate = spec.rtp_clock_rate()
+    if spec.codec is .H265 {
+        let h = H265Packetizer {}
+        h.with_donl((spec.format.sprop_max_don_diff ?? 0) > 0)
+        return Payloader { pack: .H265(move h), clock_rate }
+    }
+    Payloader { pack: CodecPacketizer.new(spec.codec)?, clock_rate }
+}
+
+/// The packets of one frame in sending order, each taking the next number from `seq_no`. Hand every one
+/// to the stream's `write_rtp`.
+pub fn Payloader.push_sample(mut p: Payloader, sample: ToPayload, mtu: u64, is_audio: bool, mut seq_no: webrtc.rtp.SeqNo) -> Vec<webrtc.rtp.RtpWrite> {
+    let chunks = p.pack.packetize(mtu, sample.data)
+    let count = chunks.len()
+    let time = sample.rtp_time.rebase(p.clock_rate).numer().to_u32()
+    let out = Vec.with_capacity<webrtc.rtp.RtpWrite>(count)
+    for data in move chunks {
+        let first = out.is_empty()
+        let last = out.len() + 1 == count
+        let ext_vals = sample.ext_vals
+        if !first { ext_vals.abs_capture_time = .None }
+        if !last {
+            ext_vals.video_orientation = .None
+            ext_vals.video_content_type = .None
+            ext_vals.video_timing = .None
+        }
+        let write = webrtc.rtp.RtpWrite.new(sample.pt, seq_no.inc(), time, sample.wallclock, move data)
+        write.marker = p.pack.is_marker(last) || (is_audio && sample.start_of_talk_spurt)
+        write.ext_vals = ext_vals
+        write.nackable = !is_audio
+        out.push(move write)
+    }
+    out
+}

@@ -1,0 +1,66 @@
+/// The opennow-core executable: JSON protocol, settings, credentials, network, updates and helper programs.
+Package {
+    name: "core_app"
+    entry: "core_app.parity.core.main"
+    deps: [
+        Dep { name: "base", allow_ffi: true }
+        Dep { name: "core_gfn", allow_ffi: true }
+        Dep { name: "core_services", allow_ffi: true }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "AssignProcessToJobObject"
+            "CFRelease"
+            "CloseHandle"
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW"
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+            "CreateDirectoryW"
+            "CreateFileW"
+            "CreateJobObjectW"
+            "CredDeleteW"
+            "CredFree"
+            "CredReadW"
+            "CredWriteW"
+            "GetExitCodeProcess"
+            "GetLastError"
+            "GetNamedSecurityInfoW"
+            "GetProcessTimes"
+            "GetVolumeInformationByHandleW"
+            "IsProcessInJob"
+            "LocalFree"
+            "MsiEnumRelatedProductsW"
+            "MsiGetProductInfoW"
+            "NtQueryInformationProcess"
+            "OpenProcess"
+            "QueryFullProcessImageNameW"
+            "QueryInformationJobObject"
+            "Reg*"
+            "SecKeychain*"
+            "SetNamedSecurityInfoW"
+            "TerminateJobObject"
+            "__error"
+            "chmod"
+            "chown"
+            "connect"
+            "copyfile"
+            "getxattr"
+            "kill"
+            "memcpy"
+            "memmove"
+            "memset"
+            "proc_listpids"
+            "proc_pidinfo"
+            "proc_pidpath"
+            "removexattr"
+            "setxattr"
+            "socket"
+            "symlink"
+            "umask"
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "Security"] }
+        windows: Link { libs: ["advapi32", "msi", "ntdll"] }
+    }
+}

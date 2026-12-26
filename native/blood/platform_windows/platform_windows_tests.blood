@@ -1,0 +1,89 @@
+namespace platform_windows
+
+fn hardware_probe() -> CapabilityProbe {
+    CapabilityProbe {
+        available: true, h264_hardware_decode: true, h265_hardware_decode: true, av1_hardware_decode: true
+        d3d11_presentation: true, wasapi_render: true
+    }
+}
+
+test "an adapter LUID models zero as no selection" {
+    assert WindowsAdapterLuid.new(0) == .None
+    let .Some(luid) = WindowsAdapterLuid.new(0xffff_fffe_1122_3344) else { assert false; return }
+    assert luid.get() == 0xffff_fffe_1122_3344
+}
+
+test "the bundled backend requires WASAPI" {
+    let probe = hardware_probe()
+    probe.h265_software_decode = true
+    probe.wasapi_render = false
+    assert !probe.bundled_backend_available()
+    probe.wasapi_render = true
+    assert probe.bundled_backend_available()
+    assert probe.software_backend_available()
+}
+
+test "HDR needs explicit codec and presentation support" {
+    let probe = hardware_probe()
+    assert !probe.supports_hdr(.H265)
+    assert !probe.supports_hdr(.Av1)
+    probe.h265_hdr = true
+    assert probe.supports_hdr(.H265)
+    assert !probe.supports_hdr(.Av1)
+    probe.av1_hdr = true
+    assert probe.supports_hdr(.Av1)
+    assert !probe.supports_hdr(.H264)
+    probe.h265_hardware_decode = false
+    assert !probe.supports_hdr(.H265)
+    probe.d3d11_presentation = false
+    assert !probe.supports_hdr(.Av1)
+}
+
+test "format support never infers depth or chroma from the codec" {
+    let probe = hardware_probe()
+    let codecs: [VideoCodec; 3] = [.H264, .H265, .Av1]
+    let deeper: [VideoPixelFormat; 3] = [.P010, .Ayuv, .Y410]
+    for codec in codecs {
+        assert probe.supports_format(codec, .Nv12, false)
+        for pixel_format in deeper {
+            assert !probe.supports_format(codec, pixel_format, false)
+            assert !probe.supports_format(codec, pixel_format, true)
+        }
+    }
+    probe.h265_10bit = true
+    assert probe.supports_format(.H265, .P010, false)
+    assert !probe.supports_format(.H265, .P010, true)
+    assert !probe.supports_format(.Av1, .P010, false)
+    assert !probe.supports_format(.H265, .Y410, false)
+    probe.h265_444 = true
+    assert probe.supports_format(.H265, .Ayuv, false)
+    assert !probe.supports_format(.H265, .Y410, false)
+    probe.h265_10bit_444 = true
+    probe.h265_hdr = true
+    assert probe.supports_format(.H265, .Y410, false)
+    assert !probe.supports_format(.H265, .Y410, true)
+    assert !probe.supports_format(.Av1, .Y410, false)
+    probe.h265_hdr_444 = true
+    assert probe.supports_format(.H265, .Y410, true)
+    assert !probe.supports_format(.Av1, .Y410, true)
+    probe.d3d11_presentation = false
+    assert !probe.supports_format(.H265, .Y410, false)
+    assert !probe.supports_format(.H265, .Y410, true)
+}
+
+test "lifecycle states survive their raw values" {
+    for raw in 0u8..7 { assert LifecycleState.from_raw(raw).to_raw() == raw }
+}
+
+test "errors read like the Rust backend's" {
+    let lost = BackendError.DeviceLost { subsystem: .VideoPresentation, message: "gone" }
+    assert lost.message() == "VideoPresentation device was lost: gone"
+    assert BackendError.NotRunning { state: .Failed }.message() == "backend is not running (Failed)"
+}
+
+test "enum values in messages read like Rust's" {
+    let format = sdr_stream(.H264)
+    assert "${WindowsGraphicsApi.D3d11} ${WindowsDecoderMode.Software} ${LifecycleState.Failed}" == "D3d11 Software Failed"
+    assert "${format.pixel_format} ${format.chroma_format} ${format.chroma_siting} ${format.transfer_function} ${format.color_primaries} ${format.color_matrix}"
+        == "Nv12 Cs420 Left Sdr Bt709 Bt709"
+}

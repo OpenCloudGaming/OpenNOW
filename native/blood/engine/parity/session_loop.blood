@@ -1,0 +1,392 @@
+/// Runs the session loop's handlers, the input packets and the context checks on given cases.
+namespace engine.parity.session_loop
+
+/// One JSON list, read by position.
+priv struct Row { items: std.json.Value }
+
+priv fn Row.at(r: Row, i: u64) -> std.json.Value { match r.items.at_view(i) { .Some(v) => v.to_owned(), .None => .Null } }
+
+priv fn Row.row(r: Row, i: u64) -> Row { Row { items: r.at(i) } }
+
+priv fn Row.text(r: Row, i: u64) -> str { r.at(i).as_str() ?? "" }
+
+priv fn Row.number(r: Row, i: u64) -> u64 { r.at(i).as_u64() ?? 0 }
+
+priv fn Row.maybe(r: Row, i: u64) -> Option<u32> { match r.at(i).as_u64() { .Some(n) => .Some(n.to_u32()), .None => .None } }
+
+priv fn Row.signed(r: Row, i: u64) -> i16 { (r.at(i).as_i64() ?? 0).to_i16() }
+
+priv fn Row.float(r: Row, i: u64) -> f64 { r.at(i).as_f64() ?? 0.0 }
+
+priv fn Row.flag(r: Row, i: u64) -> bool { r.at(i).as_bool() ?? false }
+
+priv fn Row.len(r: Row) -> u64 { if r.items is .List { items } { items.len() } else { 0 } }
+
+priv struct Seen {
+    asked: [u64; 4] = [0; 4]
+    cuts: Vec<std.json.Value> = []
+    acknowledged: Vec<std.json.Value> = []
+    cursors: Vec<std.json.Value> = []
+    recover_error: Option<str>
+}
+
+priv linear struct Notebook { seen: Shared<std.sync.Mutex<Seen>> }
+
+priv fn Notebook.share(n: Notebook) -> Notebook { Notebook { seen: n.seen.share() } }
+
+priv fn Notebook.release(move n: Notebook) {
+    let Notebook { seen } = move n
+    Shared.release_mutex(move seen)
+}
+
+priv fn Notebook.with<R>(n: Notebook, body: |mut Seen| -> R) -> R { Shared.with_mutex(n.seen, body) }
+
+priv fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv layer Recorder(move book: Notebook): engine.session.SessionLink {
+    defer Notebook.release(move book)
+
+    fn take_rumble() -> transport.PendingRumble { transport.PendingRumble {} }
+    fn ping_ms() -> Option<f64> { .None }
+    fn network_metrics() -> Option<transport.NetworkMetrics> { .None }
+    fn socket_receive_bytes() -> Option<u64> { .None }
+    fn frame_stage_timings() -> Option<transport.FrameStageTimings> { .None }
+    fn last_assembled_at() -> Option<std.time.Instant> { .None }
+    fn decode_progress_policy() -> engine.DecodeProgressPolicy {
+        engine.DecodeProgressPolicy { stall: std.time.seconds(8), keyframe_grace: std.time.seconds(8), recovery_grace: std.time.seconds(8) }
+    }
+    fn request_keyframe() { book.with({ mut s => s.asked[0] += 1 }) }
+    fn cut_recording(reason: protocol.RecordingCutReason) {
+        let name = match reason { .Discontinuity => "discontinuity", .QueueOverflow => "queue-overflow", .Interrupted => "interrupted" }
+        book.with({ mut s => s.cuts.push(engine.json.text(name)) })
+    }
+    fn acknowledge_video_frame(frame_index: u32, bytes: u32) {
+        book.with({ mut s => s.acknowledged.push(list([count(frame_index.to_u64()), count(bytes.to_u64())])) })
+    }
+    fn invalidate_presentation() { book.with({ mut s => s.asked[3] += 1 }) }
+    fn observe_video_admission(generation: u64, frame: u32, timestamp: u64, clock_rate_hz: u32, at: std.time.Instant) {}
+    fn send_input(packet: [u8]) fails { engine.session.InputRefused } {}
+    fn send_text(text: protocol.text_input.UnicodeText, timestamp_us: u64) fails { engine.session.InputRefused } {}
+    fn apply_cursor(start_id: str, message: [u8]) {
+        let bytes: Vec<std.json.Value> = []
+        for b in message { bytes.push(count(b.to_u64())) }
+        let entry = list([engine.json.text(start_id), list(move bytes)])
+        book.with({ mut s => s.cursors.push(entry.clone()) })
+    }
+    fn toggle_pointer_lock() -> engine.session.PointerLock { .Toggled }
+    fn recover() fails { engine.session.RecoveryRefused } {
+        let refused = book.with({ mut s =>
+            s.asked[1] += 1
+            s.recover_error.clone()
+        })
+        if refused is .Some(message) { fail engine.session.RecoveryRefused { message } }
+    }
+    fn stop() { book.with({ mut s => s.asked[2] += 1 }) }
+}
+
+priv fn dropped(r: Row) -> transport.NvstDropReason fails { std.Malformed } {
+    let (a, b) = (r.number(1), r.number(2))
+    match r.text(0) {
+        "UnexpectedSource" => .UnexpectedSource { expected: std.sys.SocketAddr.parse(r.text(1))?, actual: std.sys.SocketAddr.parse(r.text(2))? }
+        "Paused" => .Paused
+        "Stopped" => .Stopped
+        "RecoveryRequired" => .RecoveryRequired
+        "MalformedRtp" => .MalformedRtp { error: match r.text(1) {
+            "TooShort" => .TooShort
+            "InvalidVersion" => .InvalidVersion
+            "InvalidCsrcLength" => .InvalidCsrcLength
+            "InvalidExtensionLength" => .InvalidExtensionLength
+            "MissingAuthenticationTag" => .MissingAuthenticationTag
+            "InvalidPadding" => .InvalidPadding
+            _ => .MissingNvVideoHeader
+        } }
+        "AuthenticationFailed" => .AuthenticationFailed
+        "ReplayRejected" => .ReplayRejected
+        "UnexpectedPayloadType" => .UnexpectedPayloadType { expected: a.to_u8(), actual: b.to_u8() }
+        "UnexpectedSsrc" => .UnexpectedSsrc { expected: a.to_u32(), actual: b.to_u32() }
+        "StaleRtpPacket" => .StaleRtpPacket { index: a }
+        "DuplicateRtpPacket" => .DuplicateRtpPacket { index: a }
+        "Unsupported" => .Unsupported { feature: .FecRepair }
+        "AwaitingStartOfFrame" => .AwaitingStartOfFrame
+        "FrameDiscontinuity" => .FrameDiscontinuity
+        "MalformedFrameHeader" => .MalformedFrameHeader
+        "MissingAnnexBStartCode" => .MissingAnnexBStartCode
+        "InvalidLastPacketPayloadLength" => .InvalidLastPacketPayloadLength { reported: a, frame_header_size: b, available: r.number(3) }
+        "AccessUnitTooLarge" => .AccessUnitTooLarge { limit: a }
+        "MalformedRedAudio" => .MalformedRedAudio
+        "MediaConsumerBackpressured" => .MediaConsumerBackpressured
+        "MediaConsumerClosed" => .MediaConsumerClosed
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn cause(r: Row) -> transport.NvstStopCause {
+    match r.text(0) {
+        "requested" => .Requested
+        "controller" => .ControllerClosed
+        "gate" => .UpstreamGateClosed
+        "media" => .MediaConsumerClosed
+        "input" => .InputDeliveryFailed
+        "hid" => .HidOutputBlocked
+        "random" => .RandomnessUnavailable
+        "socket" => .Socket { operation: r.text(1), kind: r.text(3), os_code: match r.at(2).as_i64() { .Some(n) => .Some(n.to_i32()), .None => .None } }
+        _ => .WebRtc { operation: r.text(1), error: r.text(2) }
+    }
+}
+
+priv fn received(r: Row) -> transport.NvstReceiveEvent fails { std.Malformed } {
+    match r.text(0) {
+        "ready" => .TransportReady { stage: r.text(1) }
+        "input" => .InputReady { version: r.number(1).to_u16() }
+        "no-input" => .InputUnavailable { reason: r.text(1) }
+        "user" => .UserInput
+        "text" => .TextRejected { reason: r.text(1) }
+        "timer" => .SessionTimer { timer: transport.NvstSessionTimer { timer_type: r.number(1).to_u8(), seconds_left: r.number(2).to_u32(), active: r.flag(3) } }
+        "ended" => .ServerTermination { termination: transport.NvstServerTermination {
+            wire_code: r.number(1).to_u32(), shutdown_reason: match r.maybe(2) { .Some(n) => .Some(n.to_u16()), .None => .None }
+            reason: r.number(3).to_u32(), session_alive: r.flag(4), extended_code: r.number(5).to_u32()
+        } }
+        "microphone" => .MicrophoneError { message: r.text(1) }
+        "cursor" => {
+            let message: Vec<u8> = []
+            let given = r.row(1)
+            for i in 0..given.len() { message.push(given.number(i).to_u8()) }
+            .Cursor { message }
+        }
+        "capture" => .CursorCapture { captured: r.flag(1) }
+        "dropped" => .Dropped { reason: dropped(r.row(1))? }
+        "gap" => .RecoveryNeeded { recovery: .PacketGap { missing: transport.PacketRange { first: r.number(1), last: r.number(2) } } }
+        "timeout" => .RecoveryNeeded { recovery: .Timeout { idle_for: r.number(1) } }
+        "progress" => .RecoveryNeeded { recovery: .FrameProgress { idle_for: r.number(1), last_assembled_frame_index: r.maybe(2) } }
+        "stall" => .FrameProgressStall { idle_for: r.number(1), last_assembled_frame_index: r.maybe(2), recovery_required: r.flag(3) }
+        "resumed" => .FrameProgressResumed
+        "running" => .Lifecycle { state: .Running }
+        "paused" => .Lifecycle { state: .Paused }
+        "lost" => .Lifecycle { state: .RecoveryRequired }
+        "stopped" => .Lifecycle { state: .Stopped { cause: cause(r.row(1)) } }
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn color(name: str) -> platform.MediaColorQuality {
+    match name { "8bit_420" => .EightBit420, "8bit_444" => .EightBit444, "10bit_420" => .TenBit420, _ => .TenBit444 }
+}
+
+priv fn stage(r: Row) -> Option<platform.DecodeStageTimings> {
+    if r.len() == 0 { return .None }
+    .Some(platform.DecodeStageTimings { p50_us: r.number(0), p95_us: r.number(1), max_us: r.number(2) })
+}
+
+priv fn timings(r: Row) -> platform.DecodeTimingsReport {
+    platform.DecodeTimingsReport {
+        call: stage(r.row(0)), residence: stage(r.row(1)), call_window_samples: r.number(2), residence_window_samples: r.number(3)
+        submissions_total: r.number(4), outputs_total: r.number(5), output_calls_total: r.number(6), last_submission_at: .None, last_output_at: .None
+        in_flight: r.number(7), oldest_in_flight_at: .None, epoch: r.number(8), epoch_started_at: .None, unmatched_outputs: r.number(9), unmatched_submissions: r.number(10)
+    }
+}
+
+priv fn reported(r: Row) -> platform.MediaFeedback needs { std.sys.Clock } fails { std.Malformed } {
+    match r.text(0) {
+        "accepted" => .VideoFrameAccepted { frame_index: r.maybe(1), timestamp: 0, clock_rate_hz: 90_000, accepted_at: engine.time.now(), bytes: r.number(2).to_u32(), keyframe: r.flag(3) }
+        "playback" => .PlaybackStarted { backend: r.text(1) }
+        "fallback" => .BackendFallback { from: r.text(1), to: r.text(2), reason: r.text(3) }
+        "color" => .ColorFormatChanged { requested: color(r.text(1)), actual: color(r.text(2)) }
+        "keyframe" => .RequestKeyframe { mid: "video", reason: r.text(1) }
+        "decoder" => .DecoderError { codec: r.text(1), message: r.text(2) }
+        "audio" => .AudioDecoderError { message: r.text(1), consecutive: r.number(2).to_u32() }
+        "no-audio" => .AudioUnavailable { backend: r.text(1), reason: r.text(2), rejected: r.number(3) }
+        "output" => .OutputError { message: r.text(1) }
+        "device" => .DeviceLost { subsystem: r.text(1), recovered: r.flag(2), message: r.at(3).as_str() }
+        "timings" => .DecodeTimings(timings(r.row(1)))
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+priv const CONTEXT: str = r#"{"session":{"sessionId":"seat","serverIp":"host"},"settings":{},"shortcuts":{}}"#
+
+priv fn session(c: Row) -> std.json.Value needs { std.sys.Clock, protocol.log.LogSink } fails { std.json.Bad, std.Malformed } {
+    let steps: Vec<Row> = []
+    let given = c.row(3)
+    for i in 0..given.len() { steps.push(given.row(i)) }
+    let context = protocol.SessionContext.parse(CONTEXT)?
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    defer events.release()
+    let plain = engine.EventSender.new(events.sink())
+    let output = match c.at(1).as_str() { .Some(id) => plain.for_session(id), .None => plain.share() }
+    plain.release()
+    let lifecycle = engine.session.SharedLifecycle.new(engine.session.Lifecycle { state: .Connected, context: .Some(move context), generation: 7 })
+    let scope = engine.session.SessionScope.new(move output, move lifecycle, 7)
+    defer scope.release()
+    let book = Notebook { seen: Shared.new_mutex(Seen { recover_error: c.at(2).as_str() }) }
+    defer book.release()
+    let ended: Vec<std.json.Value> = []
+    provide { Recorder(book.share()) } {
+        let st = engine.session.FeedbackState.new("loop", true, engine.time.now())
+        for step in steps {
+            match step.text(0) {
+                "event" => ended.push(engine.json.boolean(st.forward(scope, received(step.row(1))?)))
+                "replace" => scope.lifecycle.with({ mut l => l.generation += 1 })
+                _ => st.receive(scope, reported(step.row(1))?)
+            }
+        }
+    }
+    let sent: Vec<std.json.Value> = []
+    while events.try_recv() is .Ok(value) { sent.push(move value) }
+    let out = engine.json.Object.new()
+    out.set("events", list(move sent))
+    out.set("ended", list(move ended))
+    out.set_bool("connected", scope.lifecycle.with({ mut l => l.state == .Connected }))
+    let seen = book.with({ mut s => std.mem.replace(mut s, Seen { recover_error: .None }) })
+    out.set("asked", list([count(seen.asked[0]), count(seen.asked[1]), count(seen.asked[2]), count(seen.asked[3])]))
+    out.set("cuts", list(seen.cuts.clone()))
+    out.set("acknowledged", list(seen.acknowledged.clone()))
+    out.set("cursors", list(seen.cursors.clone()))
+    out.finish()
+}
+
+priv fn input(r: Row) -> platform.CapturedInput {
+    let (a, b) = (r.number(1).to_u16(), r.number(2).to_u16())
+    match r.text(0) {
+        "key" => .Key { virtual_key: a, modifiers: b, pressed: r.flag(3) }
+        "move" => .MouseMove { delta_x: r.signed(1), delta_y: r.signed(2) }
+        "absolute" => .MouseAbsolute { x: a, y: b, width: r.number(3).to_u16(), height: r.number(4).to_u16() }
+        "button" => .MouseButton { button: r.number(1).to_u8(), pressed: r.flag(2) }
+        "wheel" => .MouseWheel { delta_x: r.signed(1), delta_y: r.signed(2) }
+        _ => .Gamepad {
+            controller_id: r.number(1).to_u8(), bitmap: b, buttons: r.number(3).to_u16(), left_trigger: r.number(4).to_u8(), right_trigger: r.number(5).to_u8()
+            left_stick_x: r.signed(6), left_stick_y: r.signed(7), right_stick_x: r.signed(8), right_stick_y: r.signed(9)
+        }
+    }
+}
+
+priv fn hex(bytes: [u8]) -> std.json.Value {
+    let out = ""
+    for b in bytes { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+    engine.json.text(out)
+}
+
+priv fn head(bytes: [u8], length: u64) -> std.json.Value { hex(bytes[..length]) }
+
+priv fn summary(r: Row) -> Option<transport.StageSummary> {
+    if r.len() == 0 { return .None }
+    .Some(transport.StageSummary { p50_ms: r.float(0), p95_ms: r.float(1), max_ms: r.float(2) })
+}
+
+priv fn frame_stages(r: Row) -> std.json.Value {
+    engine.session.frame_stage_timings(.Some(transport.FrameStageTimings {
+        delivery_to_admission: summary(r.row(0)), admission_to_control_queue: summary(r.row(1)), assembled_to_control_queue: summary(r.row(2))
+        delivery_window_samples: r.number(3), ack_window_samples: r.number(4), assembled_frames_total: r.number(5), admitted_frames_total: r.number(6)
+        queued_ack_frames_total: r.number(7), undelivered_frames_total: r.number(8), pending_deliveries: r.number(9), unmatched_deliveries: r.number(10), unmatched_admissions: r.number(11)
+    }))
+}
+
+priv fn context(move value: std.json.Value) -> std.json.Value {
+    let parsed = match try engine.parse_context(.Some(move value), "start") {
+        .Ok(c) => c
+        .Err(e) => {
+            // The words of a JSON error are the library's own.
+            let message = engine.json.str_at(e.reply, "message") ?? ""
+            return if message.starts_with(INVALID) { engine.json.with_member(e.reply.clone(), "message", engine.json.text(INVALID)) } else { e.reply.clone() }
+        }
+    }
+    if (try engine.validate_context(parsed, "start")) is .Err(e) { return e.reply.clone() }
+    let s = engine.media_stream_config(parsed)
+    list([
+        engine.json.text(s.codec.label()), engine.json.text(s.color_quality.protocol_name()), engine.json.boolean(s.hdr), count(s.width.to_u64()), count(s.height.to_u64())
+        count(s.fps.to_u64()), count(s.bitrate_bps.to_u64()), engine.json.boolean(s.cloud_gsync)
+    ])
+}
+
+priv const INVALID: str = "Invalid session context: "
+
+priv const NOT_BASE64: str = "nvst-send payload is not valid base64: "
+
+/// The commands of one engine, which has a media runtime without a decoder or none at all.
+priv fn commands(c: Row) -> std.json.Value needs { engine.Host, std.sys.Env } fails { std.json.Bad } {
+    let events = std.sync.Channel.unbounded<std.json.Value>()
+    defer events.release()
+    let sent: Vec<std.json.Value> = []
+    if c.flag(1) {
+        let (host, runtime) = platform.create_test_runtime()
+        let e = engine.Engine.with_media_runtime(engine.EventSender.new(events.sink()), runtime.share())
+        let result = try replies(mut e, c)
+        e.release()
+        runtime.shutdown()
+        host.join()
+        runtime.release()
+        sent = result?
+    } else {
+        let e = engine.Engine.new(engine.EventSender.new(events.sink()))
+        let result = try replies(mut e, c)
+        e.release()
+        sent = result?
+    }
+    while events.try_recv() is .Ok(value) { sent.push(move value) }
+    list(move sent)
+}
+
+priv fn replies(mut e: engine.Engine, c: Row) -> Vec<std.json.Value> needs { engine.Host, std.sys.Env } fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    if c.flag(2) { e.lifecycle.with { mut current => current.state = .Connected } }
+    let given = c.row(3)
+    for i in 0..given.len() {
+        match try protocol.Command.parse(std.bytes.of_str(given.text(i))) {
+            .Err(_) => out.push(engine.json.text("unreadable"))
+            .Ok(command) => {
+                let handled = e.handle(command)
+                for reply in handled.replies { out.push(plain(reply.clone())) }
+                out.push(engine.json.boolean(handled.running))
+            }
+        }
+    }
+    out
+}
+
+/// Leaves out the process id, and the words of a parser's error, which are the library's own.
+priv fn plain(move reply: std.json.Value) -> std.json.Value {
+    let message = engine.json.str_at(reply, "message") ?? ""
+    for start in [INVALID, NOT_BASE64] { if message.starts_with(start) { return engine.json.with_member(move reply, "message", engine.json.text(start)) } }
+    let .Some(capabilities) = reply.get_view("capabilities") else { return reply }
+    // Rust is built without FFmpeg here, so only the rest of the greeting can match.
+    let rest = engine.json.with_member(capabilities.to_owned(), "videoBackends", .Null)
+    engine.json.with_member(engine.json.with_member(move reply, "capabilities", engine.json.with_member(move rest, "graphicsAdapters", .Null)), "processId", count(0))
+}
+
+priv fn answer(c: Row) -> std.json.Value needs { engine.Host, std.sys.Env } fails { std.json.Bad, std.Malformed } {
+    match c.text(0) {
+        "commands" => commands(c)?
+        "session" => session(c)?
+        "context" => context(c.at(1))
+        "packet" => hex(engine.session.captured_input_packet(input(c.row(1)), c.number(2), engine.session.InputTuning {}))
+        "tune" => {
+            let (x, y) = engine.session.tune_relative_mouse(c.signed(1), c.signed(2), engine.session.InputTuning { sensitivity: c.float(3), acceleration_percent: c.float(4) })
+            list([std.json.Value.from_i64(x.to_i64()), std.json.Value.from_i64(y.to_i64())])
+        }
+        "speed" => {
+            let settings = platform.MouseSettings { speed: c.number(1).to_u32(), acceleration: c.flag(2) }
+            // The time after these bytes comes from the clock.
+            head(engine.session.mouse_settings_packet(settings, 0), 12)
+        }
+        "stages" => frame_stages(c.row(1))
+        "timings" => engine.session.decode_timings(timings(c.row(1)))
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+fn run() needs { engine.Host, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(1_000_000_000)?
+    let all: str = input.to_str()?
+    let out = std.bytes.Bytes.new()
+    for line in std.text.lines(all) {
+        let case = Row { items: std.json.Value.parse(line)? }
+        out.push_str(answer(case)?.encode())
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: move out }
+}

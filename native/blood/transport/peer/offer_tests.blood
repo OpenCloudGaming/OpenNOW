@@ -1,0 +1,168 @@
+/// From `webrtc/tests.rs`: reading offers and candidates, and refusing what we cannot take.
+namespace transport.peer
+
+priv fn refused(sdp: str, extra: str, codec: NegotiatedVideoCodec) -> TransportError needs { Live } fails { std.json.Bad } {
+    let events = std.sync.Channel.new<TransportEvent>(8)
+    let media = std.sync.Channel.new<transport.EncodedMediaFrame>(8)
+    defer std.sync.Channel.release(move events)
+    defer std.sync.Channel.release(move media)
+    match move try negotiate(sdp, local_session(extra)?, codec, 300, events.sink(), media.sink()) {
+        .Ok(started) => {
+            let (session, _, _) = started.into_parts()
+            session.stop()
+            assert false
+            .Closed
+        }
+        .Err(e) => {
+            assert events.len() == 0 && media.len() == 0
+            e.clone()
+        }
+    }
+}
+
+test "refuses unresolved hostname without dns" {
+    assert (try resolve_host("not-a-real-host.invalid")) is .Err(.Endpoint(_))
+    assert resolve_host("192-0-2-10.example.com")?.text() == "192.0.2.10"
+    for name in ["", "1-2-3", "1-2-3-4-5.x", "1-2-3-256.x", "a-2-3-4.x"] { assert (try resolve_host(name)).is_err() }
+    assert resolve_host("::1")?.text() == "::1"
+}
+
+priv fn endpoint() -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 42]), 4444) }
+
+priv fn read_candidate(line: str, at: Option<std.sys.SocketAddr>) -> str needs { protocol.log.LogSink } fails { TransportError } {
+    if parse_candidate(line, at)? is .Some(c) { c.to_sdp_string() } else { "none" }
+}
+
+test "candidate normalization preserves relay addresses and uses usage 15" {
+    provide { std.os.Libc, protocol.log.LogSink } {
+        assert read_candidate("candidate:1 1 udp 2130706431 127.0.0.1 9 typ host", .Some(endpoint()))?.contains("192.0.2.42 4444 typ host")
+        assert read_candidate("candidate:2 1 udp 16777215 192.0.2.50 5000 typ relay raddr 192.0.2.51 rport 5001", .Some(endpoint()))?.contains("192.0.2.50 5000 typ relay")
+    }
+    let session = local_session(r#","mediaConnectionInfo":{"ip":"192.0.2.42","port":4444,"usage":15}"#)?
+    session.server_ip = "unresolved.invalid"
+    assert media_endpoint(session)? == .Some(endpoint())
+}
+
+test "candidates keep public endpoints and ignore tcp in mixed offers" {
+    provide { std.os.Libc, protocol.log.LogSink } {
+        let public = "candidate:1 1 udp 2130706431 203.0.113.8 5555 typ host"
+        assert read_candidate(public, .Some(endpoint()))?.contains("203.0.113.8 5555 typ host")
+        let tcp = "candidate:2 1 tcp 2130706431 203.0.113.8 9 typ host tcptype active"
+        assert read_candidate(tcp, .Some(endpoint()))? == "none"
+        let normalized = normalize_offer("a=$tcp\r\na=$public\r\n", .Some(endpoint()))?
+        assert !normalized.contains(" tcp ")
+        assert normalized.contains("203.0.113.8 5555 typ host")
+        assert (try normalize_offer("a=candidate:2 1 udp 16777215 192.0.2.50 5000 typ relay\r\n", .None)) is .Err(.RelayUnsupported)
+    }
+}
+
+test "end of candidates is a nonfatal noop" {
+    provide { std.os.Libc, protocol.log.LogSink } {
+        for value in ["", "  ", "end-of-candidates", "a=end-of-candidates\r\n"] { assert read_candidate(value, .None)? == "none" }
+    }
+}
+
+test "local candidate targets negotiated mid instead of assuming zero" {
+    let sdp = "a=group:BUNDLE audio-main video-main\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:video-main\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:audio-main\r\n"
+    assert candidate_target(sdp)? == CandidateTarget { mid: "audio-main", index: 1 }
+    let rejected = "m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=mid:rejected\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:active\r\n"
+    assert candidate_target(rejected)? == CandidateTarget { mid: "active", index: 1 }
+}
+
+test "media section limit remains bounded" {
+    provide { std.os.Libc, protocol.log.LogSink } {
+        let offer = ""
+        for _ in 0..MAX_MEDIA_SECTIONS { offer.push("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n") }
+        assert (try normalize_offer(offer, .None)) is .Ok(_)
+        offer.push("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n")
+        assert (try normalize_offer(offer, .None)) == .Err(.Offer("too many SDP media sections"))
+    }
+}
+
+test "historical usage 14 media endpoint remains authoritative" {
+    let session = local_session(r#","mediaConnectionInfo":{"ip":"192.0.2.42","port":4444,"usage":14}"#)?
+    session.server_ip = "unresolved.invalid"
+    assert media_endpoint(session)? == .Some(endpoint())
+}
+
+test "relay only policy is explicitly unsupported" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        assert refused("", r#","iceTransportPolicy":"relay""#, .H264)? == .RelayUnsupported
+    }
+}
+
+/// An offer from a peer that is never answered.
+priv fn offer_of(move config: webrtc.RtcConfig, media: Vec<(webrtc.media.MediaKind, webrtc.media.Direction)>) -> str needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError } {
+    let rtc = config.build(std.perf.now_ns())?
+    defer rtc.free()
+    let _ = rtc.add_local_candidate(webrtc.Candidate.host(std.sys.SocketAddr.localhost(49_153), .Udp)?)
+    let changes = webrtc.change.SdpChange.new()
+    for (kind, direction) in media { let _ = rtc.add_media(mut changes, kind, direction, .None, .None) }
+    let _ = rtc.add_channel(mut changes, webrtc.channel.ChannelConfig { label: "data" })
+    let applied = rtc.apply(move changes)
+    assert applied.is_some()
+    if applied is .Some((offer, _)) { offer.to_sdp_string() } else { "" }
+}
+
+test "extra incoming tracks are rejected by role not section count" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        for (kind, expected) in [(webrtc.media.MediaKind.Video, "multiple incoming video"), (webrtc.media.MediaKind.Audio, "multiple incoming audio")] {
+            let offer = offer_of(webrtc.RtcConfig.new().clear_codecs().enable_h264(true).enable_opus(true), [(.Video, .SendOnly), (.Audio, .SendOnly), (kind, .SendOnly)])?
+            assert "${refused(offer, "", .H264)?}".contains(expected)
+        }
+    }
+}
+
+test "incompatible video codec or hevc profile is rejected before media" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        let cases: [(NegotiatedVideoCodec, NegotiatedVideoCodec); 4] = [(.H264, .H265Main10), (.H265Main, .H265Main10), (.H265Main10, .H265Main), (.H265Main10, .H264)]
+        for (offered, requested) in cases {
+            let config = webrtc.RtcConfig.new().clear_codecs().enable_opus(true)
+            if offered == .H264 {
+                config = config.enable_h264(true)
+            } else {
+                config.codec_config.add_h265(webrtc.media.Pt.new(96), .Some(webrtc.media.Pt.new(97)), if offered == .H265Main10 { 2 } else { 1 }, 0, 153)
+            }
+            let error = refused(offer_of(move config, [(.Video, .SendOnly)])?, "", requested)?
+            assert error is .Offer(_)
+            assert "$error".contains("did not negotiate $requested")
+        }
+    }
+}
+
+test "bidirectional playback offer is answered receive only" {
+    provide { webrtc.Native, transport.Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, protocol.log.LogSink } {
+        for (offered_role, answer_role) in [("actpass", "active"), ("active", "passive"), ("passive", "active")] {
+            let remote = webrtc.RtcConfig.new().clear_codecs().enable_h264(true).enable_opus(true).build(std.perf.now_ns())?
+            defer remote.free()
+            let _ = remote.add_local_candidate(webrtc.Candidate.host(std.sys.SocketAddr.localhost(49_153), .Udp)?)
+            let changes = webrtc.change.SdpChange.new()
+            let video = remote.add_media(mut changes, .Video, .SendRecv, .None, .None)
+            let audio = remote.add_media(mut changes, .Audio, .SendRecv, .None, .None)
+            let _ = remote.add_channel(mut changes, webrtc.channel.ChannelConfig { label: "data" })
+            let applied = remote.apply(move changes)
+            assert applied.is_some()
+            let .Some((offer, pending)) = move applied else { continue }
+            let events = std.sync.Channel.new<TransportEvent>(8)
+            let media = std.sync.Channel.new<transport.EncodedMediaFrame>(8)
+            defer std.sync.Channel.release(move events)
+            defer std.sync.Channel.release(move media)
+            let sdp = offer.to_sdp_string().replace("a=setup:actpass", "a=setup:$offered_role")
+            let (session, answer, _) = negotiate(sdp, local_session("")?, .H264, 300, events.sink(), media.sink())?.into_parts()
+            defer session.stop()
+            let roles: u64 = 0
+            for line in std.text.lines(answer) {
+                if !line.starts_with("a=setup:") { continue }
+                roles += 1
+                assert line == "a=setup:$answer_role"
+            }
+            assert roles > 0
+            remote.accept_answer(move pending, webrtc.change.SdpAnswer.from_sdp_string(answer)?)?
+            for mid in [video, audio] {
+                let info = remote.media(mid)
+                assert info is .Some(_)
+                if info is .Some(m) { assert m.direction == .SendOnly }
+            }
+        }
+    }
+}

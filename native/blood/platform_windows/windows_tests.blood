@@ -1,0 +1,61 @@
+/// Tests that call Windows. Elsewhere they return at once.
+namespace platform_windows
+
+const DRIVER_WARP: u32 = 5
+
+test "Windows errors read like the Rust crate's" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert win.ComError { code: -2147024809 }.text() == "The parameter is incorrect. (0x80070057)"
+        assert win.ComError { code: 0x2000_1234 }.text() == "0x20001234"
+    } }
+}
+
+test "a texture survives a round trip through the generated bindings" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let (device, context) = win.create_device(0, DRIVER_WARP, win.D3D11_CREATE_DEVICE_BGRA_SUPPORT)?
+        defer win.Com.release(move device)
+        defer win.Com.release(move context)
+        let desc = win.Texture2dDesc { width: 4, height: 4, format: win.DXGI_FORMAT_R8G8B8A8_UNORM, usage: 3, cpu_access: 0x20000 }
+        let texture = win.create_texture_2d(device, desc, 0)?
+        defer win.Com.release(move texture)
+        assert win.texture_desc(texture) == desc
+        let owner = win.context_device(context)?
+        let owner_identity = try owner.identity()
+        win.Com.release(move owner)
+        assert owner_identity? == device.identity()?
+        let mapped = win.map_resource(context, texture, 0, 1, 0)?
+        assert mapped.data != 0 && mapped.row_pitch >= 16
+        win.unmap_resource(context, texture, 0)
+        let refused = false
+        match try win.Com.query<win.ID3D11Device, win.IMFSample>(device, win.IID_IMFSAMPLE) {
+            .Ok(sample) => win.Com.release(move sample)
+            .Err(_) => { refused = true }
+        }
+        assert refused
+    } }
+}
+
+test "Media Foundation lists an H.264 decoder" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let media = win.MediaFoundation.load()?
+        media.start()?
+        defer media.stop()
+        let flags = win.MFT_ENUM_FLAG_SYNCMFT | win.MFT_ENUM_FLAG_ASYNCMFT | win.MFT_ENUM_FLAG_SORTANDFILTER
+        let decoders = media.video_decoders(flags, win.MF_VIDEO_FORMAT_H264, 0)?
+        let count = decoders.len()
+        Vec.drain_with(move decoders) { move d => win.Com.release(move d) }
+        assert count > 0
+    } }
+}
+
+test "adapter capabilities are probed once and stay the same" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let first = graphics_adapter_capabilities(.None)
+        assert graphics_adapter_capabilities(.None) == first
+        for adapter in first { assert !adapter.active && !adapter.name.is_empty() }
+    } }
+}

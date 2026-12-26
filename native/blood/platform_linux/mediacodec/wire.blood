@@ -1,0 +1,244 @@
+/// The socket protocol of the Android MediaCodec bridge: one framed request, one framed response.
+/// Every number is big-endian.
+namespace platform_linux.mediacodec
+
+const MAGIC: u32 = 0x4444_4d43
+const VERSION: u32 = 1
+const PROBE: u32 = 1
+const OPEN: u32 = 2
+const SUBMIT: u32 = 3
+const POLL: u32 = 4
+const DRAIN: u32 = 5
+const CLOSE: u32 = 6
+const CAPABILITY: u32 = 101
+const OPENED: u32 = 102
+const RESULT: u32 = 103
+const CLOSED: u32 = 104
+const ERROR: u32 = 199
+
+/// The largest identity a bridge may send: three numbers and a 256-byte name.
+const IDENTITY_LIMIT: u64 = 268
+/// The largest remote error: a code and 1024 bytes of text.
+const ERROR_LIMIT: u64 = 1028
+const DEADLINE_EXPIRED: str = "absolute socket deadline expired"
+
+priv const AF_UNIX: i32 = 1
+priv const SOCK_STREAM: i32 = 1
+priv const SOL_SOCKET: i32 = 1
+priv const SO_ERROR: i32 = 4
+priv const MSG_NOSIGNAL: i32 = 0x4000
+priv const EINTR: i32 = 4
+priv const EAGAIN: i32 = 11
+priv const EINPROGRESS: i32 = 115
+/// `struct sockaddr_un`: a 16-bit family, then 108 bytes of path.
+priv const ADDRESS_BYTES: u64 = 110
+priv const PATH_CAPACITY: u64 = 108
+
+@target(os: "linux")
+pub shareable extern service Sockets {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr address: [u8], bytes: u32) -> i32 = "connect";
+    fn getsockopt(fd: i32, level: i32, name: i32, mut value: i32, mut bytes: u32) -> i32 = "getsockopt";
+    fn send(fd: i32, @ptr buffer: [u8], bytes: u64, flags: i32) -> i64 = "send";
+    fn recv(fd: i32, @ptr mut buffer: [u8], bytes: u64, flags: i32) -> i64 = "recv";
+}
+
+fn protocol(reason: str) -> platform_linux.Error { .Backend { subsystem: .MediaCodec, reason: "protocol: $reason" } }
+
+fn reference_lost(move reason: str) -> platform_linux.Error { .ReferenceLost { subsystem: .MediaCodec, reason } }
+
+priv fn deadline_expired() -> platform_linux.Error { .Io { subsystem: .MediaCodec, source: DEADLINE_EXPIRED } }
+
+/// A connection to the bridge. An exchange that ends in anything but an answer or a lost reference
+/// closes it, because the stream may be in the middle of a message.
+linear struct Wire { priv fd: Option<i32> }
+
+fn Wire.is_open(w: Wire) -> bool { w.fd is .Some(_) }
+fn Wire.descriptor(w: Wire) -> Option<i32> { w.fd }
+
+fn Wire.disconnect(mut w: Wire) needs { platform_linux.sys.C } {
+    if std.mem.take(mut w.fd) is .Some(fd) { let _ = platform_linux.sys.C.close(fd) }
+}
+
+fn Wire.release(move w: Wire) needs { platform_linux.sys.C } {
+    w.disconnect()
+    let Wire { .. } = move w
+}
+
+fn Wire.connect(path: str, deadline: u64) -> Wire needs { platform_linux.Host } fails { platform_linux.Error } {
+    let bytes = std.bytes.of_str(path)
+    if bytes.is_empty() || bytes.len() >= PATH_CAPACITY || bytes.contains(0) { fail protocol("invalid Unix socket path") }
+    let address: Vec<u8> = Vec.filled<u8>(ADDRESS_BYTES, 0)
+    address[0] = AF_UNIX.to_u8()
+    for i in 0..bytes.len() { address[2 + i] = bytes[i] }
+    let kind = SOCK_STREAM | platform_linux.sys.O_CLOEXEC | platform_linux.sys.O_NONBLOCK
+    let fd = Sockets.socket(AF_UNIX, kind, 0)
+    if fd < 0 { fail platform_linux.Error.last_os(.MediaCodec) }
+    let wire = Wire { fd: .Some(fd) }
+    if (try finish_connecting(fd, address, deadline)) is .Err(e) {
+        wire.release()
+        fail e
+    }
+    wire
+}
+
+priv fn finish_connecting(fd: i32, address: Vec<u8>, deadline: u64) needs { platform_linux.Host } fails { platform_linux.Error } {
+    if Sockets.connect(fd, address, ADDRESS_BYTES.to_u32()) >= 0 { return }
+    let code = platform_linux.sys.errno()
+    if code != EINPROGRESS { fail platform_linux.Error.io(.MediaCodec, code) }
+    wait_fd(fd, platform_linux.sys.POLLOUT, deadline)?
+    let outcome: i32 = 0
+    let size: u32 = 4
+    if Sockets.getsockopt(fd, SOL_SOCKET, SO_ERROR, mut outcome, mut size) < 0 { fail platform_linux.Error.last_os(.MediaCodec) }
+    if outcome != 0 { fail platform_linux.Error.io(.MediaCodec, outcome) }
+}
+
+/// Sends `request` and returns the payload of a `response` of at most `limit` bytes. All of it has to
+/// finish by `deadline`, however slowly bytes trickle in.
+fn Wire.exchange(mut w: Wire, request: u32, payload: [u8], response: u32, limit: u64, deadline: u64) -> Vec<u8> needs { platform_linux.Host } fails { platform_linux.Error } {
+    let result = try w.exchange_once(request, payload, response, limit, deadline)
+    if result is .Err(e) { w.disconnect_unless_lost(e) }
+    result?
+}
+
+/// Keeps the connection after a lost reference, so the codec can still be closed in order.
+fn Wire.disconnect_unless_lost(mut w: Wire, e: platform_linux.Error) needs { platform_linux.sys.C } {
+    if !(e is .ReferenceLost { .. }) { w.disconnect() }
+}
+
+priv fn Wire.exchange_once(w: Wire, request: u32, payload: [u8], response: u32, limit: u64, deadline: u64) -> Vec<u8> needs { platform_linux.Host } fails { platform_linux.Error } {
+    let .Some(fd) = w.fd else { fail .QueueClosed }
+    write_all(fd, frame_header(request, payload.len()), deadline)?
+    write_all(fd, payload, deadline)?
+    let header = read_all(fd, 16, deadline)?
+    let fields = std.bytes.Reader.new(header)
+    if next_u32(mut fields)? != MAGIC || next_u32(mut fields)? != VERSION { fail protocol("invalid magic or version") }
+    let kind = next_u32(mut fields)?
+    let size = next_u32(mut fields)?.to_u64()
+    if (kind != response && kind != ERROR) || size > (if kind == ERROR { ERROR_LIMIT } else { limit }) {
+        fail protocol("unexpected response kind or oversized payload")
+    }
+    let answer = read_all(fd, size, deadline)?
+    if kind == ERROR { fail remote_error(answer) }
+    answer
+}
+
+fn frame_header(kind: u32, payload_bytes: u64) -> Vec<u8> {
+    let header: Vec<u8> = Vec.with_capacity<u8>(16)
+    header.push_u32_be(MAGIC)
+    header.push_u32_be(VERSION)
+    header.push_u32_be(kind)
+    header.push_u32_be(payload_bytes.to_u32())
+    header
+}
+
+/// What the bridge's error message means, or the protocol error in how it was sent.
+priv fn remote_error(payload: [u8]) -> platform_linux.Error {
+    let fields = std.bytes.Reader.new(payload)
+    let .Some(code) = fields.u32_be() else { return protocol("truncated payload") }
+    if fields.is_empty() { return protocol("empty remote error") }
+    let reason = match try std.bytes.to_str(payload[fields.pos()..]) {
+        .Ok(reason) => reason,
+        .Err(_) => return protocol("invalid error UTF-8"),
+    }
+    match code {
+        1 => .Unavailable { subsystem: .MediaCodec, reason },
+        2 => reference_lost(reason),
+        3 => protocol(reason),
+        4 => .Backend { subsystem: .MediaCodec, reason },
+        _ => protocol("unknown remote error code"),
+    }
+}
+
+priv fn wait_fd(fd: i32, events: i16, deadline: u64) needs { platform_linux.Host } fails { platform_linux.Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now > deadline { fail deadline_expired() }
+        let millis = std.num.min((deadline - now) / 1_000_000 + 1, 2_147_483_647).to_i32()
+        let fds: [platform_linux.sys.PollFd; 1] = [platform_linux.sys.PollFd { fd, events }]
+        let ready = platform_linux.sys.C.poll(mut fds, 1, millis)
+        if ready > 0 {
+            if std.sys.Clock.now() >= deadline { fail deadline_expired() }
+            if fds[0].revents & platform_linux.sys.POLLNVAL != 0 { fail protocol("invalid socket") }
+            return
+        }
+        if ready < 0 {
+            let code = platform_linux.sys.errno()
+            if code != EINTR { fail platform_linux.Error.io(.MediaCodec, code) }
+        }
+    }
+}
+
+/// Whether to wait and call again.
+priv fn is_transient(code: i32) -> bool { code == EAGAIN || code == EINTR }
+
+priv fn write_all(fd: i32, bytes: [u8], deadline: u64) needs { platform_linux.Host } fails { platform_linux.Error } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        wait_fd(fd, platform_linux.sys.POLLOUT, deadline)?
+        // A closed peer must be an error, not the `SIGPIPE` that `write` would raise in Qt's process.
+        let count = Sockets.send(fd, bytes[sent..], bytes.len() - sent, MSG_NOSIGNAL)
+        if count == 0 { fail protocol("socket write returned zero") }
+        if count < 0 {
+            let code = platform_linux.sys.errno()
+            if !is_transient(code) { fail platform_linux.Error.io(.MediaCodec, code) }
+        } else { sent += count.to_u64() }
+    }
+}
+
+priv fn read_all(fd: i32, size: u64, deadline: u64) -> Vec<u8> needs { platform_linux.Host } fails { platform_linux.Error } {
+    let bytes: Vec<u8> = Vec.filled<u8>(size, 0)
+    let received: u64 = 0
+    while received < size {
+        wait_fd(fd, platform_linux.sys.POLLIN, deadline)?
+        let count = Sockets.recv(fd, mut bytes.slice_mut(received, size), size - received, 0)
+        if count == 0 { fail protocol("socket EOF inside response") }
+        if count < 0 {
+            let code = platform_linux.sys.errno()
+            if !is_transient(code) { fail platform_linux.Error.io(.MediaCodec, code) }
+        } else { received += count.to_u64() }
+    }
+    bytes
+}
+
+fn next_u32(mut r: std.bytes.Reader) -> u32 fails { platform_linux.Error } {
+    let .Some(value) = r.u32_be() else { fail protocol("truncated payload") }
+    value
+}
+
+fn next_u64(mut r: std.bytes.Reader) -> u64 fails { platform_linux.Error } {
+    let .Some(value) = r.u64_be() else { fail protocol("truncated payload") }
+    value
+}
+
+fn next_bytes(mut r: std.bytes.Reader, count: u64) -> Vec<u8> fails { platform_linux.Error } {
+    let .Some(value) = r.take(count) else { fail protocol("truncated payload") }
+    value.to_vec()
+}
+
+fn finish(r: std.bytes.Reader) fails { platform_linux.Error } {
+    if !r.is_empty() { fail protocol("trailing payload bytes") }
+}
+
+/// The codec's name, from a bridge that vouches for a hardware codec and nothing else.
+fn codec_name(payload: [u8]) -> str fails { platform_linux.Error } {
+    let fields = std.bytes.Reader.new(payload)
+    let hardware = next_u32(mut fields)?
+    let software = next_u32(mut fields)?
+    let length = next_u32(mut fields)?.to_u64()
+    if hardware != 1 || software != 0 || length < 1 || length > 256 {
+        fail .Unavailable { subsystem: .MediaCodec, reason: "bridge did not identify a hardware-only codec" }
+    }
+    let name = match try std.bytes.to_str(next_bytes(mut fields, length)?) {
+        .Ok(name) => name,
+        .Err(_) => fail protocol("invalid codec name UTF-8"),
+    }
+    let blank = true
+    for c in name.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { fail protocol("invalid codec name") }
+        if !std.text.is_whitespace(c) { blank = false }
+    }
+    if blank { fail protocol("invalid codec name") }
+    finish(fields)?
+    name
+}

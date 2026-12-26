@@ -1,0 +1,40 @@
+/// ICE candidates and credentials, mirroring the parts of the `is` crate that `str0m` re-exports.
+namespace webrtc
+
+@derive(Eq)
+pub struct IceCreds { pub ufrag: str, pub pass: str }
+
+@derive(Copy, Eq, Show)
+pub enum IceConnectionState { New, Checking, Connected, Completed, Disconnected }
+
+pub fn IceConnectionState.is_connected(s: IceConnectionState) -> bool { s is .Connected | .Completed }
+
+@derive(Copy, Eq, Hash)
+pub enum CandidateKind { Host, PeerReflexive, ServerReflexive, Relayed }
+
+/// An ICE candidate, local or remote.
+@derive(Eq)
+pub struct Candidate {
+    pub foundation: Option<str>
+    pub component_id: u16
+    pub proto: webrtc.net.Protocol
+    pub prio: Option<u32>
+    pub addr: std.sys.SocketAddr
+    pub base: Option<std.sys.SocketAddr>
+    pub kind: CandidateKind
+    pub tcptype: Option<webrtc.net.TcpType>
+    pub raddr: Option<std.sys.SocketAddr>
+    pub ufrag: Option<str>
+    pub local: std.sys.SocketAddr
+    pub local_preference: Option<u32>
+    pub discarded: bool
+}
+
+@derive(Eq)
+pub enum IceError { BadCandidate(str) }
+
+impl std.Show for IceError {
+    fn show(x: IceError, mut s: str) {
+        match x { .BadCandidate(msg) => { s.push("ICE bad candidate: ${msg}") } }
+    }
+}

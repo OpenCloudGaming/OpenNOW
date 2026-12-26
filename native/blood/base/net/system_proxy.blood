@@ -1,0 +1,150 @@
+/// The proxy set in the Windows or macOS network settings.
+namespace base.net
+
+/// As the user typed it. An empty field is unset, and `bypass` has the form of NO_PROXY.
+@derive(Eq, Show)
+pub struct ProxySettings { pub http: str = "", pub https: str = "", pub bypass: str = "" }
+
+@derive(Copy) @repr(transparent) pub struct CfRef { priv raw: u64 }
+
+pub shareable extern service SystemSettings {
+    @target(os = "linux", os = "macos") fn reread_zone() = "tzset";
+    @target(os = "windows") fn read_registry(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: Option<std.ffi.Ptr<u32>>, @ptr mut data: [u8], mut size: u32) -> i32 = "RegGetValueW";
+    @target(os = "macos") fn copy_proxies(store: Option<CfRef>) -> Option<CfRef> = "SCDynamicStoreCopyProxies";
+    @target(os = "macos") fn value_of(dictionary: CfRef, key: CfRef) -> Option<CfRef> = "CFDictionaryGetValue";
+    @target(os = "macos") fn make_string(allocator: Option<CfRef>, @ptr bytes: [u8], length: i64, encoding: u32, external: u8) -> Option<CfRef> = "CFStringCreateWithBytes";
+    @target(os = "macos") fn copy_text(text: CfRef, @ptr mut out: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    @target(os = "macos") fn copy_number(number: CfRef, kind: i64, mut out: i32) -> u8 = "CFNumberGetValue";
+    @target(os = "macos") fn type_of(value: CfRef) -> u64 = "CFGetTypeID";
+    @target(os = "macos") fn string_type() -> u64 = "CFStringGetTypeID";
+    @target(os = "macos") fn number_type() -> u64 = "CFNumberGetTypeID";
+    @target(os = "macos") fn free(value: CfRef) = "CFRelease";
+}
+
+pub fn system_proxy() -> ProxySettings needs { SystemSettings } {
+    match std.os.target() {
+        .Windows => windows_proxy()
+        .MacOs => macos_proxy()
+        _ => ProxySettings {}
+    }
+}
+
+const CURRENT_USER: u64 = 0xffff_ffff_8000_0001
+const ONLY_NUMBER: u32 = 0x10
+/// Text, with any `%VARIABLE%` left as it is.
+const ONLY_TEXT: u32 = 0x1000_0006
+const UTF8: u32 = 0x0800_0100
+
+priv fn windows_proxy() -> ProxySettings needs { SystemSettings } {
+    let enabled = false
+    for b in registry_value("ProxyEnable", ONLY_NUMBER) { if b != 0 { enabled = true } }
+    if !enabled { return ProxySettings {} }
+    let server = registry_text("ProxyServer")
+    ProxySettings { http: server.clone(), https: server, bypass: bypass_from_override(registry_text("ProxyOverride")) }
+}
+
+priv fn registry_text(name: str) -> str needs { SystemSettings } {
+    let bytes = registry_value(name, ONLY_TEXT)
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let unit = bytes[i].to_u16() | (bytes[i + 1].to_u16() << 8)
+        if unit == 0 { break }
+        units.push(unit)
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn registry_value(name: str, flags: u32) -> Vec<u8> needs { SystemSettings } {
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+    let data = Vec.filled<u8>(65536, 0)
+    let size: u32 = 65536
+    if SystemSettings.read_registry(CURRENT_USER, key, wide(name), flags, .None, mut data, mut size) != 0 { return [] }
+    data.truncate(size.to_u64())
+    data
+}
+
+/// ASCII only.
+priv fn wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for b in std.bytes.of_str(text) { out.push(b.to_u16()) }
+    out.push(0)
+    out
+}
+
+/// Turns Windows' list (`10.*; *.example.com; <local>`) into what NO_PROXY accepts, as hyper-util does.
+priv fn bypass_from_override(text: str) -> str {
+    let out: Vec<str> = []
+    for part in text.split(";") {
+        let entry = std.text.trim(part)
+        out.push(network_of(entry) ?? entry)
+    }
+    std.text.replace(std.text.join(out, ","), "*.", "")
+}
+
+/// `10.1.*` or `10.1.*.*` as `10.1.0.0/16`.
+priv fn network_of(entry: str) -> Option<str> {
+    let parts = entry.split(".")
+    let known: u64 = 0
+    while known < parts.len() && parts[known] != "*" { known += 1 }
+    if known == parts.len() || known == 0 || known > 3 { return .None }
+    for p in parts[known..] { if p != "*" { return .None } }
+    let octets: Vec<str> = []
+    for i in 0..4u64 {
+        if i >= known { octets.push("0"); continue }
+        let parsed: Option<u64> = try std.num.parse_u64(parts[i])
+        let n = parsed ?? 256
+        if n > 255 { return .None }
+        octets.push("$n")
+    }
+    .Some("${std.text.join(octets, ".")}/${known * 8}")
+}
+
+priv fn macos_proxy() -> ProxySettings needs { SystemSettings } {
+    let .Some(all) = SystemSettings.copy_proxies(.None) else { return ProxySettings {} }
+    defer SystemSettings.free(all)
+    ProxySettings { http: macos_server(all, "HTTP"), https: macos_server(all, "HTTPS") }
+}
+
+priv fn macos_server(all: CfRef, kind: str) -> str needs { SystemSettings } {
+    if macos_number(all, "${kind}Enable") != .Some(1) { return "" }
+    let host = macos_text(all, "${kind}Proxy")
+    if host.is_empty() { return "" }
+    match macos_number(all, "${kind}Port") { .Some(port) => "$host:$port", .None => host }
+}
+
+priv fn macos_value(all: CfRef, name: str) -> Option<CfRef> needs { SystemSettings } {
+    let .Some(key) = SystemSettings.make_string(.None, name, name.len().to_i64(), UTF8, 0) else { return .None }
+    defer SystemSettings.free(key)
+    SystemSettings.value_of(all, key)
+}
+
+priv fn macos_number(all: CfRef, name: str) -> Option<i32> needs { SystemSettings } {
+    let value = macos_value(all, name)?
+    let out: i32 = 0
+    let as_i32: i64 = 3
+    if SystemSettings.type_of(value) != SystemSettings.number_type() || SystemSettings.copy_number(value, as_i32, mut out) == 0 { return .None }
+    .Some(out)
+}
+
+priv fn macos_text(all: CfRef, name: str) -> str needs { SystemSettings } {
+    let .Some(value) = macos_value(all, name) else { return "" }
+    let out = Vec.filled<u8>(4096, 0)
+    if SystemSettings.type_of(value) != SystemSettings.string_type() || SystemSettings.copy_text(value, mut out, 4096, UTF8) == 0 { return "" }
+    let end: u64 = 0
+    while end < out.len() && out[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(out[..end])
+}
+
+test "Windows bypass lists become NO_PROXY lists" {
+    assert bypass_from_override("127.*; 10.*.*.*; 192.168.*;192.168.1.*; *.example.com;<local>") == "127.0.0.0/8,10.0.0.0/8,192.168.0.0/16,192.168.1.0/24,example.com,<local>"
+    assert bypass_from_override("*;1.*.3.4;300.*;1.2.3.4;1.2.3.4.*;") == "*,1.3.4,300.*,1.2.3.4,1.2.3.4.*,"
+}
+
+test "the settings of this machine can be read" {
+    provide { SystemSettings } {
+        let found = system_proxy()
+        for text in [found.http, found.https, found.bypass] { assert !text.contains("\0") }
+    }
+}

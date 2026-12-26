@@ -1,0 +1,324 @@
+namespace webrtc.ice
+
+priv const START: u64 = 1_000 * webrtc.NS_PER_SEC
+
+priv fn sock(s: str) -> std.sys.SocketAddr { std.sys.SocketAddr.parse(s) ?? std.sys.SocketAddr.unspecified(0) }
+priv fn ipv4_1() -> std.sys.SocketAddr { sock("1.2.3.4:5000") }
+priv fn ipv4_2() -> std.sys.SocketAddr { sock("2.3.4.5:5000") }
+priv fn ipv4_3() -> std.sys.SocketAddr { sock("3.4.5.6:5000") }
+priv fn ipv4_4() -> std.sys.SocketAddr { sock("4.5.6.7:5000") }
+
+priv fn local_creds() -> webrtc.IceCreds { webrtc.IceCreds { ufrag: "localufrag", pass: "local password of 22 c" } }
+priv fn remote_creds() -> webrtc.IceCreds { webrtc.IceCreds { ufrag: "remoteufrag", pass: "remote password 22 cha" } }
+priv fn test_agent() -> IceAgent { IceAgent.new(local_creds(), webrtc.Rng.new(7)) }
+
+priv fn host_on(addr: std.sys.SocketAddr, proto: webrtc.net.Protocol) -> webrtc.Candidate { candidate(.Host, addr, addr, addr, proto) }
+priv fn prflx_on(addr: std.sys.SocketAddr, base: std.sys.SocketAddr, proto: webrtc.net.Protocol) -> webrtc.Candidate {
+    candidate(.PeerReflexive, addr, base, base, proto)
+}
+
+priv fn pair_indexes(a: IceAgent) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in a.candidate_pairs { out.push((p.local_idx, p.remote_idx)) }
+    out
+}
+
+priv fn signed(m: StunMessage, password: str) -> Vec<u8> needs { webrtc.Native } {
+    let out: Vec<u8> = Vec.filled(webrtc.net.DATAGRAM_MTU_TARGET, 0)
+    let len = m.to_bytes(.Some(password), mut out) ?? 0
+    assert len > 0
+    out.truncate(len)
+    out
+}
+
+priv fn request_from_remote(controlling: bool, prio: u32) -> Vec<u8> needs { webrtc.Native } {
+    let username = "${local_creds().ufrag}:${remote_creds().ufrag}"
+    signed(StunMessage.binding_request(username, TransId { bytes: b"remote chose" }, controlling, 0, prio, false), local_creds().pass)
+}
+
+priv fn deliver(mut a: IceAgent, now: u64, bytes: [u8], source: std.sys.SocketAddr, destination: std.sys.SocketAddr) -> bool needs { webrtc.Native } fails { StunError } {
+    let message = StunMessage.parse(bytes)?
+    a.handle_packet(now, StunPacket { proto: .Udp, source, destination, message: move message })
+}
+
+priv fn saw_disconnect(mut a: IceAgent) -> bool {
+    let seen = false
+    while a.poll_event() is .Some(e) { if e == .IceConnectionStateChange(.Disconnected) { seen = true } }
+    seen
+}
+
+/// An agent that has sent its first check, and that check's id.
+priv fn checking(controlling: bool) -> (IceAgent, TransId) needs { webrtc.Native } fails { StunError } {
+    let a = test_agent()
+    a.set_controlling(controlling)
+    a.set_remote_credentials(remote_creds())
+    a.add_local_candidate(host_on(ipv4_1(), .Udp))
+    let remote = host_on(ipv4_3(), .Udp)
+    remote.set_ufrag(remote_creds().ufrag)
+    a.add_remote_candidate(remote)
+    a.handle_timeout(START)
+    let .Some(sent) = a.poll_transmit() else { fail .Parse("no check was sent") }
+    let id = StunMessage.parse(sent.contents)?.trans_id
+    (move a, id)
+}
+
+test "local preference host" {
+    let a = test_agent()
+    for s in ["1.2.3.4:5000", "[1001::]:5000", "[1002::]:5000", "2.3.4.5:5000"] { assert a.add_local_candidate(host_on(sock(s), .Udp)).is_some() }
+    let prefs: Vec<u32> = []
+    for c in a.local_candidates { prefs.push(c.local_preference_or_default()) }
+    assert prefs == [65534, 65535, 65533, 65532]
+}
+
+test "discard adding redundant" {
+    let a = test_agent()
+    assert a.add_local_candidate(host_on(ipv4_1(), .Udp)).is_some()
+    assert a.add_local_candidate(prflx_on(ipv4_1(), ipv4_1(), .Udp)).is_none()
+}
+
+test "does not invalidate a candidate with the same ip but another kind" {
+    let host = host_on(ipv4_1(), .Udp)
+    let srflx = webrtc.Candidate.server_reflexive(ipv4_1(), ipv4_1(), .Udp)?
+    let local = test_agent()
+    assert local.add_local_candidate(host.clone()).is_some()
+    assert !local.invalidate_candidate(srflx)
+    assert local.invalidate_candidate(host)
+    let remote = test_agent()
+    remote.add_remote_candidate(host.clone())
+    assert !remote.invalidate_candidate(srflx)
+    assert remote.invalidate_candidate(host)
+}
+
+test "discard adding redundant by address and protocol" {
+    let a = test_agent()
+    assert a.add_local_candidate(host_on(ipv4_1(), .Udp)).is_some()
+    assert a.add_local_candidate(host_on(ipv4_1(), .Tcp)).is_some()
+    assert a.add_local_candidate(host_on(ipv4_1(), .SslTcp)).is_some()
+    assert a.add_local_candidate(host_on(ipv4_1(), .Udp)).is_none()
+    assert a.add_local_candidate(host_on(ipv4_1(), .SslTcp)).is_none()
+    assert a.add_local_candidate(host_on(ipv4_2(), .Udp)).is_some()
+    assert a.add_local_candidate(host_on(ipv4_2(), .SslTcp)).is_some()
+}
+
+test "discard already added redundant" {
+    let a = test_agent()
+    assert a.add_local_candidate(prflx_on(ipv4_1(), ipv4_1(), .Udp)).is_some()
+    assert a.add_local_candidate(host_on(ipv4_1(), .Udp)).is_some()
+    assert a.local_candidates.len() == 2
+    assert a.local_candidates[0].discarded
+    assert !a.local_candidates[1].discarded
+}
+
+test "form pairs" {
+    let a = test_agent()
+    a.add_local_candidate(host_on(ipv4_1(), .Udp))
+    a.add_local_candidate(prflx_on(ipv4_4(), ipv4_2(), .Udp))
+    a.add_local_candidate(host_on(ipv4_1(), .Tcp))
+    a.add_remote_candidate(prflx_on(ipv4_4(), ipv4_3(), .Udp))
+    a.add_remote_candidate(host_on(ipv4_3(), .Udp))
+    a.add_remote_candidate(host_on(ipv4_3(), .Tcp))
+    assert pair_indexes(a) == [(0, 1), (0, 0), (1, 1), (1, 0), (2, 2)]
+}
+
+test "form pairs skip redundant" {
+    let a = test_agent()
+    a.add_remote_candidate(host_on(ipv4_3(), .Udp))
+    a.add_remote_candidate(host_on(ipv4_3(), .Tcp))
+    a.add_local_candidate(host_on(ipv4_1(), .Udp))
+    assert pair_indexes(a) == [(0, 0)]
+    a.add_local_candidate(prflx_on(ipv4_2(), ipv4_1(), .Udp))
+    assert pair_indexes(a) == [(0, 0)]
+    a.add_local_candidate(prflx_on(ipv4_2(), ipv4_1(), .Tcp))
+    assert pair_indexes(a) == [(0, 0), (2, 1)]
+}
+
+test "form pairs replace redundant" {
+    let a = test_agent()
+    a.add_remote_candidate(host_on(ipv4_3(), .Udp))
+    a.add_local_candidate(prflx_on(ipv4_2(), ipv4_1(), .Udp))
+    assert pair_indexes(a) == [(0, 0)]
+    a.add_local_candidate(host_on(ipv4_1(), .Udp))
+    assert pair_indexes(a) == [(1, 0)]
+}
+
+test "form pairs replace remote redundant" {
+    let a = test_agent()
+    a.set_ice_lite(true)
+    a.add_remote_candidate(peer_reflexive(.Udp, ipv4_3(), ipv4_3(), 123, .Some(DISCOVERED_FOUNDATION), ""))
+    a.add_local_candidate(host_on(ipv4_1(), .Udp))
+    assert pair_indexes(a) == [(0, 0)]
+    a.candidate_pairs[0].nominate(true)
+    a.candidate_pairs[0].increase_remote_binding_requests(START)
+    a.add_remote_candidate(host_on(ipv4_3(), .Udp))
+    assert pair_indexes(a) == [(0, 0)]
+    assert a.candidate_pairs[0].is_nominated()
+    assert a.candidate_pairs[0].remote_binding_requests == 1
+    assert a.candidate_pairs[0].remote_binding_request_time == .Some(START)
+}
+
+test "form pairs skip invalidated" {
+    let host = host_on(ipv4_3(), .Udp)
+    let prflx = prflx_on(ipv4_2(), ipv4_1(), .Udp)
+    let a = test_agent()
+    a.add_local_candidate(prflx.clone())
+    assert a.invalidate_candidate(prflx)
+    a.add_remote_candidate(host.clone())
+    assert a.candidate_pairs.is_empty()
+    let b = test_agent()
+    b.add_remote_candidate(host.clone())
+    assert b.invalidate_candidate(host)
+    b.add_local_candidate(prflx.clone())
+    assert b.candidate_pairs.is_empty()
+}
+
+test "poll time must timing advance" {
+    provide { webrtc.Native } {
+        let a = test_agent()
+        a.add_local_candidate(host_on(ipv4_1(), .Udp))
+        a.add_remote_candidate(host_on(ipv4_3(), .Udp))
+        assert a.poll_timeout() == .None
+        a.handle_timeout(START)
+        assert a.poll_timeout() == .Some(START + 50 * webrtc.NS_PER_MS)
+    }
+}
+
+test "no disconnect before remote candidates" {
+    provide { webrtc.Native } {
+        let a = test_agent()
+        a.handle_timeout(START)
+        assert !saw_disconnect(mut a)
+        a.handle_timeout(START + 200 * webrtc.NS_PER_MS)
+        assert !saw_disconnect(mut a)
+    }
+}
+
+test "no disconnect missing local candidates" {
+    provide { webrtc.Native } {
+        let a = test_agent()
+        a.set_remote_credentials(remote_creds())
+        a.add_remote_candidate(host_on(sock("1.1.1.1:1000"), .Udp))
+        a.handle_timeout(START)
+        a.handle_timeout(START + 100 * webrtc.NS_PER_MS)
+        assert !saw_disconnect(mut a)
+    }
+}
+
+test "does not accept response with unknown transaction id" {
+    provide { webrtc.Native } {
+        let (a, id) = checking(false)?
+        let valid = signed(StunMessage.binding_reply(id, ipv4_4()), remote_creds().pass)
+        let fake = signed(StunMessage.binding_reply(TransId { bytes: b"never chosen" }, ipv4_4()), remote_creds().pass)
+        assert !a.accepts_message(StunMessage.parse(fake)?)
+        assert a.accepts_message(StunMessage.parse(valid)?)
+    }
+}
+
+test "ignore binding indication" {
+    provide { webrtc.Native } {
+        let bytes: [u8; 28] = [
+            0x00, 0x11, 0x00, 0x08, 0x21, 0x12, 0xa4, 0x42, 0xfb, 0x98, 0x59, 0xe6, 0x7d, 0xa4,
+            0xbc, 0x99, 0x1c, 0x0c, 0xab, 0x8f, 0x80, 0x28, 0x00, 0x04, 0xed, 0x80, 0xc2, 0x97,
+        ]
+        assert !test_agent().accepts_message(StunMessage.parse(bytes)?)
+    }
+}
+
+test "queues stun binding before remote creds" {
+    provide { webrtc.Native } {
+        let a = test_agent()
+        a.add_local_candidate(host_on(ipv4_1(), .Udp))
+        let remote = host_on(ipv4_3(), .Udp)
+        remote.set_ufrag(remote_creds().ufrag)
+        let prio = remote.priority()
+        a.add_remote_candidate(remote)
+        assert deliver(mut a, START, request_from_remote(true, prio), ipv4_3(), ipv4_1())?
+        a.handle_timeout(START)
+        assert a.poll_transmit().is_none()
+        a.set_remote_credentials(remote_creds())
+        a.handle_timeout(START)
+        let .Some(reply) = a.poll_transmit() else { fail StunError.Parse("no reply") }
+        assert is_binding_success(StunMessage.parse(reply.contents)?)
+    }
+}
+
+test "ignores stale 487 after role swap" {
+    provide { webrtc.Native } {
+        let (a, id) = checking(true)?
+        a.set_controlling(false)
+        let reply = signed(StunMessage.binding_role_conflict_reply(id), remote_creds().pass)
+        assert deliver(mut a, START, reply, ipv4_3(), ipv4_1())?
+        assert !a.controlling()
+    }
+}
+
+test "a current 487 swaps the role" {
+    provide { webrtc.Native } {
+        let (a, id) = checking(true)?
+        let reply = signed(StunMessage.binding_role_conflict_reply(id), remote_creds().pass)
+        assert deliver(mut a, START, reply, ipv4_3(), ipv4_1())?
+        assert !a.controlling()
+    }
+}
+
+test "discards packet from unknown candidate" {
+    provide { webrtc.Native } {
+        let a = test_agent()
+        a.set_remote_credentials(remote_creds())
+        deliver(mut a, START, request_from_remote(false, 0), ipv4_1(), ipv4_2())?
+        assert a.poll_transmit().is_none()
+    }
+}
+
+test "discarded candidates are not returned" {
+    let one = host_on(ipv4_1(), .Udp)
+    let two = host_on(ipv4_2(), .Udp)
+    let a = test_agent()
+    a.add_local_candidate(one.clone())
+    a.add_local_candidate(two.clone())
+    assert a.invalidate_candidate(one)
+    assert a.local_candidates() == [a.local_candidate(1).to_owned()]
+    let b = test_agent()
+    b.add_remote_candidate(one.clone())
+    b.add_remote_candidate(two.clone())
+    assert b.invalidate_candidate(one)
+    assert b.remote_candidates() == [two]
+}
+
+test "set mtu updates mtu" {
+    let a = test_agent()
+    assert a.mtu == webrtc.net.DATAGRAM_MTU_TARGET
+    assert a.mtu_warn == webrtc.net.DATAGRAM_MTU_WARN
+    a.set_mtu(900, 1280)
+    assert a.mtu == 900
+    assert a.mtu_warn == 1280
+}
+
+test "an error response that starts with its signature is refused" {
+    provide { webrtc.Native } {
+        let (a, id) = checking(true)?
+        let bytes: Vec<u8> = [0x01, 0x11, 0x00, 0x18, 0x21, 0x12, 0xa4, 0x42]
+        for b in id.bytes { bytes.push(b) }
+        for b in [0x00u8, 0x08, 0x00, 0x14] { bytes.push(b) }
+        for _ in 0..20 { bytes.push(0) }
+        assert !deliver(mut a, START, bytes, ipv4_3(), ipv4_1())?
+        assert a.controlling()
+    }
+}
+
+test "a ufrag too long for a username loses the check" {
+    provide { webrtc.Native } {
+        let a = test_agent()
+        a.set_remote_credentials(webrtc.IceCreds { ufrag: "x".repeat(200), pass: "p" })
+        a.add_local_candidate(host_on(ipv4_1(), .Udp))
+        a.add_remote_candidate(host_on(ipv4_3(), .Udp))
+        let now = START
+        a.handle_timeout(now)
+        for _ in 0..200 {
+            if a.state() is .Disconnected { break }
+            now = a.poll_timeout() ?? now
+            a.handle_timeout(now)
+            assert a.poll_transmit().is_none()
+        }
+        assert a.state() == .Disconnected
+    }
+}

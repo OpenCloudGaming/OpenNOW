@@ -1,0 +1,62 @@
+/// The updater's methods.
+namespace core_app.rpc
+
+const SEEN_HIGHLIGHTS: str = "lastSeenReleaseHighlightsVersion"
+const MAXIMUM_VERSION_BYTES: u64 = 128
+
+fn Core.answer_updater(c: Core, request: Request) -> Answer needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let params = request.params
+    match request.method {
+        "updater.state.get" => Answer.of(c.updater.state())
+        "updater.startup.ack" => {
+            let acknowledged = core_app.update_apply.acknowledge_startup_from_env(core_app.version.APPLICATION_VERSION) catch {
+                core_app.Failure { message } => fail refusal("update_startup_ack_failed", message)
+            }
+            Answer.of(core_app.json.Object.new().with("acknowledged", core_app.json.bool(acknowledged)).into_value())
+        }
+        "updater.check" => Answer.of(c.updater.check(params) catch {
+            core_app.Failure { message } => fail refusal("update_check_failed", message)
+        })
+        "updater.download" => Answer.of(c.updater.download({ state => { let _ = request.output.event("updater.changed", state.clone()) } }) catch {
+            core_app.Failure { message } => fail refusal("update_download_failed", message)
+        })
+        "updater.install" => {
+            if !update_session_idle(c.gfn.active_session()?, c.streamer.status()) {
+                fail refusal("update_session_active", "End the active session before installing an update")
+            }
+            Answer.of(c.updater.install(params) catch { core_app.Failure { message } => fail refusal("update_install_failed", message) })
+        }
+        "updater.highlights.get" => {
+            let highlights = c.updater.highlights()
+            let seen: str = c.settings_now().index(SEEN_HIGHLIGHTS).str_or("")
+            if announces_release(highlights, c.updater.state(), seen) { Answer.announced(move highlights, "updater.highlights.show") } else { Answer.of(move highlights) }
+        }
+        "updater.highlights.ack" => Answer.of(c.acknowledge_highlights(params)?)
+        _ => fail unknown(request.method)
+    }
+}
+
+/// Whether the notes belong to an update that is on offer and that the person has not seen yet. Older
+/// notes stay readable without being announced.
+fn announces_release(highlights: core_app.json.Value, state: core_app.json.Value, seen: str) -> bool {
+    let offered: str = state.index("availableVersion").str_or("")
+    !offered.is_empty() && offered != seen && highlights.index("version").is_str(offered)
+}
+
+priv fn Core.acknowledge_highlights(c: Core, params: core_app.json.Value) -> core_app.json.Value needs { Work } fails { core_gfn.gfn.ServiceError } {
+    let highlights = c.updater.highlights()
+    let shown: str = highlights.index("version").str_or(core_app.version.APPLICATION_VERSION)
+    let version: str = params.index("version").str_or(shown)
+    while version.starts_with("v") { version = version[1..].clone() }
+    if version.is_empty() || version.len() > MAXIMUM_VERSION_BYTES { fail refusal("invalid_version", "Release version is invalid") }
+    let saved = c.settings.with { mut store => (try store.set(SEEN_HIGHLIGHTS, core_app.json.string(version))) }
+    if saved is .Err(e) { fail refusal("settings_write_failed", e.message) }
+    core_app.json.Object.new().with("acknowledged", core_app.json.bool(true)).with("version", core_app.json.string(version)).into_value()
+}
+
+/// Tells the shell how an update request ended, before its answer.
+fn Core.publish_update_state(c: Core, method: str, result: Result<Answer, core_gfn.gfn.ServiceError>, output: Output) needs { Work } {
+    if method != "updater.check" && method != "updater.download" && method != "updater.install" { return }
+    if result is .Err(e) { c.updater.request_failed(e.message) }
+    let _ = output.event("updater.changed", c.updater.state())
+}

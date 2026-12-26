@@ -1,0 +1,26 @@
+namespace platform_windows
+
+/// Every service the Windows backend needs. Open it at a root:
+/// `provide { std.Unsafe } { provide { platform_windows.Host } { .. } }`.
+pub bundle Host = {
+    std.sys.Clock.Live,
+    std.sys.Threads.Live,
+    protocol.log.LogSink,
+    platform_windows.win.Memory,
+    platform_windows.win.Methods,
+    platform_windows.win.Unknown,
+    platform_windows.win.Kernel,
+    platform_windows.win.Ole,
+    platform_windows.win.Graphics,
+    platform_windows.win.MediaCalls,
+    platform_windows.win.State,
+    platform_windows.win.User,
+    platform_windows.win.Procedures,
+    platform_windows.DecoderEntry,
+}
+
+/// Rust's `video_log!`: the log file and standard error.
+fn video_log(message: str) needs { protocol.log.LogSink } {
+    protocol.log.log_line("INFO", "windows-video", message)
+    protocol.log.LogSink.stderr(message)
+}

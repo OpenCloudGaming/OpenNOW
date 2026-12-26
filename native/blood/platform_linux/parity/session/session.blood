@@ -1,0 +1,187 @@
+/// Runs the commands on standard input through a `LinuxSession` and prints what came back,
+/// as `src/main.rs` does with the Rust session. `run.py` holds the two together.
+namespace platform_linux.parity.session
+
+/// In the order of `--decoder` in `run.py`.
+priv const PREFERENCES: [platform_linux.DecoderPreference; 8] = [
+    .SoftwareOnly, .Automatic, .HardwareOnly, .VulkanOnly, .CudaOnly, .VaApiOnly, .V4l2Only, .MediaCodecOnly,
+]
+
+priv struct Input { bytes: Vec<u8>, at: u64 = 0 }
+
+priv fn Input.take(mut i: Input, size: u64) -> Vec<u8> {
+    i.at += size
+    i.bytes.view_of()[(i.at - size)..i.at].to_vec()
+}
+
+priv fn Input.number(mut i: Input, size: u64) -> u64 {
+    let value: u64 = 0
+    let bytes = i.take(size)
+    for k in 0..size { value = value << 8 | bytes[size - 1 - k].to_u64() }
+    value
+}
+
+priv fn Input.format(mut i: Input) -> platform_linux.StreamFormat fails { platform_linux.Error } {
+    let width = i.number(4).to_u32()
+    platform_linux.StreamFormat.video_default(width, i.number(4).to_u32())?
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) }
+
+priv fn name<T: Show>(value: T) -> str { platform_linux.debug_name(value) }
+
+priv fn describe(f: platform_linux.StreamFormat) -> str {
+    "${f.width}x${f.height} ${name(f.pixel_format)} ${name(f.color_range)} ${name(f.color_matrix)} ${name(f.color_transfer)} ${name(f.color_primaries)} ${name(f.chroma_location)}"
+}
+
+priv fn hash(bytes: [u8]) -> u64 {
+    let sum: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { sum = std.u64.wrapping_mul(sum ^ byte.to_u64(), 0x100_0000_01b3) }
+    sum
+}
+
+priv fn planes(all: Vec<platform_linux.FramePlane>) -> str {
+    let parts: Vec<str> = ["${p.stride}x${p.rows}:${platform_linux.sys.hex(hash(p.data), 16)}" for p in all]
+    std.text.join(parts, " ")
+}
+
+priv fn picture(move frame: platform_linux.DecodedVideoFrame) needs { platform_linux.Host, std.sys.Stdio } {
+    say("picture ${frame.timestamp_us} ${describe(frame.format)} ${planes(frame.planes)}")
+    if frame.dmabuf is .Some(shared) {
+        let layers: Vec<str> = []
+        for l in shared.layers {
+            let parts: Vec<str> = ["${p.object_index}+${p.offset}/${p.pitch}" for p in l.planes]
+            layers.push("${platform_linux.sys.hex(l.format.to_u64(), 1)}:${std.text.join(parts, ",")}")
+        }
+        let modifiers: Vec<str> = [platform_linux.sys.hex(o.format_modifier, 1) for o in shared.objects]
+        say("dmabuf ${std.text.join(modifiers, ",")} ${std.text.join(layers, " ")}")
+    }
+    if frame.is_vulkan() {
+        match try frame.download_nv12() {
+            .Ok(copied) => say("vulkan ${planes(copied)}"),
+            .Err(e) => say("vulkan ${e.message()}"),
+        }
+    }
+    frame.release()
+}
+
+priv fn event(e: platform_linux.BackendEvent) needs { std.sys.Stdio } {
+    match e {
+        .StateChanged { state } => say("event state ${name(state)}"),
+        .DecoderSelected { backend } => say("event selected ${name(backend)}"),
+        .DecoderChanged { from, to, reason } => say("event changed ${name(from)} ${name(to)} $reason"),
+        .FormatChanged { format } => say("event format ${describe(format)}"),
+        .NeedKeyframe => say("event keyframe"),
+        .QueueOverflow { media, count } => say("event overflow $media $count"),
+        .DeviceLost { subsystem, reason } => say("event lost ${name(subsystem)} $reason"),
+        .Error { message } => say("event error $message"),
+        _ => say("event other"),
+    }
+}
+
+/// Waits until the worker has been quiet for long enough to have finished the last command.
+priv fn settle(session: platform_linux.LinuxSession, mut pictures: Vec<platform_linux.DecodedVideoFrame>) needs { platform_linux.Host } {
+    let seen = session.decode_timings().submissions_total
+    let quiet = std.sys.Clock.now()
+    let enough = (try std.text.parse_u64(platform_linux.sys.env(c"SETTLE_MS") ?? "12")).ok() ?? 12
+    enough *= 1_000_000
+    while std.sys.Clock.now() - quiet < enough {
+        if session.recv_frame_timeout(std.time.millis(2)) is .Some(frame) {
+            pictures.push_linear(move frame)
+            quiet = std.sys.Clock.now()
+        }
+        let now = session.decode_timings().submissions_total
+        if now != seen {
+            seen = now
+            quiet = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn Input.submit(mut i: Input, session: platform_linux.LinuxSession) -> platform_linux.PushOutcome needs { platform_linux.Host } fails { platform_linux.Error } {
+    let keyframe = i.number(1) != 0
+    let timestamp = i.number(8)
+    let size = i.number(4)
+    session.submit_video(platform_linux.EncodedVideoFrame.new(i.take(size), timestamp, keyframe)?)?
+}
+
+priv fn command(mut input: Input, session: platform_linux.LinuxSession) -> str needs { platform_linux.Host } fails { platform_linux.Error } {
+    match input.number(1) {
+        0 => name(input.submit(session)?),
+        3 => {
+            for _ in 0..input.number(1) { let _ = input.submit(session)? }
+            "done"
+        },
+        1 => {
+            session.set_paused(input.number(1) != 0)?
+            "done"
+        },
+        _ => {
+            session.reconfigure(input.format()?)?
+            "done"
+        },
+    }
+}
+
+priv fn play(mut input: Input, fault: Option<platform_linux.DecoderFault>) needs { platform_linux.Host, std.sys.Stdio } {
+    let codec = [platform_linux.VideoCodec.H264, .H265, .Av1][input.number(1)]
+    // The high bit asks for a session that shows its pictures in the app.
+    let choice = input.number(1)
+    let preference = PREFERENCES[choice & 127]
+    let format = match try input.format() {
+        .Ok(format) => format,
+        .Err(e) => { say("format ${e.message()}"); return },
+    }
+    let config = platform_linux.SessionConfig.new(format)
+    config.codec = codec
+    config.decoder_preference = preference
+    config.embedded_presentation = choice & 128 != 0
+    config.decoded_queue_depth = 16
+    config.audio = .None
+    config.fault = fault
+    if fault is .Some(f) { if f.point is .Reset { config.encoded_queue_depth = 1 } }
+    let session = match try platform_linux.LinuxSession.start(move config, .None, .None) {
+        .Ok(session) => session,
+        .Err(e) => { say("start ${e.message()}"); return },
+    }
+    while input.at < input.bytes.len() {
+        let answer = match try command(mut input, session) { .Ok(text) => text, .Err(e) => e.message() }
+        say("command $answer")
+        let pictures = Vec.new_linear<platform_linux.DecodedVideoFrame>()
+        settle(session, mut pictures)
+        pictures.drain_with { move frame => picture(move frame) }
+        while session.try_recv_event() is .Some(e) { event(e) }
+    }
+    let state = session.state()
+    let t = session.decode_timings()
+    say("timings ${t.submissions_total} ${t.outputs_total} ${t.output_calls_total} ${t.in_flight} ${t.epoch} ${t.unmatched_outputs} ${t.unmatched_submissions} ${t.duplicate_timestamps}")
+    let stopped = match try session.stop() { .Ok(_) => "done", .Err(e) => e.message() }
+    say("stop ${name(state)} $stopped")
+}
+
+pub fn run() -> u8 needs { platform_linux.Host, std.sys.Stdio } {
+    let all = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    let input = Input { bytes: all.into_vec() }
+    play(mut input, .None)
+    0
+}
+
+/// Plays `script` with a crash staged in `backend`, or none when there is no such backend, for
+/// `parity/crash`. A crash in `Decode` comes at `timestamp_us`. At `Hang` the decoder never returns from there instead.
+pub fn crash(script: [u8], backend: str, point: str, timestamp_us: u64) needs { platform_linux.Host, std.sys.Stdio } {
+    let at: platform_linux.DecoderPoint = match point {
+        "Open" => .Open,
+        "Decode" | "Hang" => .Decode { timestamp_us },
+        "Poll" => .Poll,
+        "Flush" => .Flush,
+        "Reset" => .Reset,
+        _ => .Close,
+    }
+    let backends: Vec<platform_linux.DecoderBackend> = [.Vulkan, .Cuda, .VaApi, .V4l2]
+    let fault: Option<platform_linux.DecoderFault> = match backends.find({ b => name(b) == backend }) {
+        .Some(chosen) => .Some(platform_linux.DecoderFault { backend: chosen, point: at, hangs: point == "Hang" }),
+        .None => .None,
+    }
+    let input = Input { bytes: script.to_vec() }
+    play(mut input, fault)
+}

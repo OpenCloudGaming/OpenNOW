@@ -1,0 +1,37 @@
+/// How long a session start may still take, and whether someone stopped it.
+namespace engine.rtsp
+
+/// What the RTSPS client needs from the system.
+pub bundle Online = { base.net.Online, protocol.log.LogSink }
+
+pub linear struct StartupBudget {
+    token: engine.StartupToken
+    deadline: std.time.Instant
+}
+
+pub fn StartupBudget.new(move token: engine.StartupToken, limit: std.time.Duration) -> StartupBudget needs { std.sys.Clock } {
+    StartupBudget { token: move token, deadline: engine.time.after(engine.time.now(), limit) }
+}
+
+pub fn StartupBudget.share(b: StartupBudget) -> StartupBudget {
+    StartupBudget { token: b.token.share(), deadline: b.deadline }
+}
+
+pub fn StartupBudget.release(move b: StartupBudget) {
+    let StartupBudget { token, .. } = move b
+    token.release()
+}
+
+pub fn StartupBudget.is_cancelled(b: StartupBudget) -> bool { b.token.is_cancelled() }
+
+pub fn StartupBudget.check(b: StartupBudget) needs { std.sys.Clock } fails { NvstRtspError } {
+    if b.is_cancelled() { fail NvstRtspError.new("nvst-start-aborted", "NVST startup was cancelled") }
+    if engine.time.now() >= b.deadline { fail NvstRtspError.new("nvst-startup-timeout", "NVST startup deadline expired") }
+}
+
+/// What is left until `at`, and zero once it has passed.
+fn remaining(at: std.time.Instant) -> std.time.Duration needs { std.sys.Clock } { engine.time.since(engine.time.now(), at) }
+
+fn shorter(a: std.time.Duration, b: std.time.Duration) -> std.time.Duration { if a < b { a } else { b } }
+
+fn earlier(a: std.time.Instant, b: std.time.Instant) -> std.time.Instant { if a < b { a } else { b } }

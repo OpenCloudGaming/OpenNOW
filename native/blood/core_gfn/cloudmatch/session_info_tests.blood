@@ -1,0 +1,51 @@
+namespace core_gfn.cloudmatch
+
+test "parses pending and ready session responses" {
+    let pending = info(r#"{"sessionId":"one","status":1,"queuePosition":42,"sessionControlInfo":{"ip":"np-ams-01.cloudmatchbeta.nvidiagrid.net"}}"#)?
+    assert at(pending, "/phase") == "\"preparing\""
+    assert at(pending, "/queuePosition") == "42"
+    assert at(pending, "/streamingBaseUrl") == "\"https://np-ams-01.cloudmatchbeta.nvidiagrid.net\""
+    let ready = info(r#"{"sessionId":"one","status":2,"connectionInfo":[{"usage":14,"appLevelProtocol":6,"ip":"80.1.2.3","port":443,"resourcePath":"/nvst/"}]}"#)?
+    assert at(ready, "/signalingUrl") == "\"wss://80.1.2.3:443\""
+    assert at(ready, "/serverIp") == "\"80.1.2.3\""
+}
+
+test "rejects untrusted session endpoints" {
+    for refused in ["http://prod.cloudmatchbeta.nvidiagrid.net", "https://partner.example.com:8443", "https://user@partner.example.com", "https://127.0.0.1", "https://seat.local"] {
+        assert (try trusted_cloudmatch_base(refused)).is_err()
+    }
+    assert trusted_cloudmatch_base("https://partner.example.com/v2/serverInfo?q=1")?.text == "https://partner.example.com/"
+    for address in ["10.0.0.1", "127.0.0.1", "169.254.1.1", "100.64.0.1", "224.0.0.1", "255.255.255.255", "::1", "fc00::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1"] {
+        assert trusted_learned_server_base(address).is_none()
+    }
+    assert trusted_learned_server_base("203.0.113.20").is_some()
+    assert trusted_learned_server_base("2001:db8::20").is_some()
+}
+
+test "partner control host and status take precedence over early signaling" {
+    let zone = trusted_cloudmatch_base("https://zone.partner.example")?
+    let template = r#"{"session":{"sessionId":"seat","status":@,"sessionControlInfo":{"ip":"@","port":@},"connectionInfo":[
+        {"usage":15,"appLevelProtocol":6,"ip":"media.partner.example","port":322},
+        {"usage":14,"appLevelProtocol":6,"ip":"signaling.partner.example","port":322,"resourcePath":"rtsps://other.partner.example:48322"}]}}"#
+    let early = session_info(filled(template, ["1", "control.partner.example", "443"]), zone, "zone.partner.example", "123", "device")?
+    assert at(early, "/streamingBaseUrl") == "\"https://control.partner.example\""
+    assert at(early, "/phase") == "\"preparing\""
+    assert at(early, "/rtspsEndpoints") == "[\"rtsps://signaling.partner.example:322\"]"
+    let ready = session_info(filled(template, ["2", "forwarded.partner.example", "443"]), zone, "zone.partner.example", "123", "device")?
+    assert at(ready, "/streamingBaseUrl") == "\"https://forwarded.partner.example\""
+    assert at(ready, "/phase") == "\"ready\""
+    let other_port = session_info(filled(template, ["2", "forwarded.partner.example", "8443"]), zone, "zone.partner.example", "123", "device")?
+    assert at(other_port, "/streamingBaseUrl") == "\"https://zone.partner.example\""
+}
+
+test "signaling entries keep CloudMatch order and ignore irrelevant ports" {
+    let found = info(r#"{"sessionId":"seat","status":2,"connectionInfo":[
+        {"usage":14,"appLevelProtocol":5,"ip":"not-native.example","port":322},
+        {"usage":15,"appLevelProtocol":6,"ip":"media.example","port":322},
+        {"usage":14,"appLevelProtocol":1,"ip":"first.example","port":322},
+        {"usage":16,"ip":"second.example","port":48322,"resourcePath":"rtsps://wrong.example:322"},
+        {"usage":16,"ip":"bad.example","port":0},
+        {"usage":16,"resourcePath":"rtsps://third.example:443","port":443}]}"#)?
+    assert at(found, "/rtspsEndpoints") == r#"["rtsps://first.example:322","rtsps://second.example:48322","rtsps://third.example:443"]"#
+    assert at(found, "/signalingUrl") == "\"wss://first.example:322\""
+}

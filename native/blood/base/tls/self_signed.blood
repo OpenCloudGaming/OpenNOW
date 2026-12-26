@@ -1,0 +1,72 @@
+namespace base.tls
+
+@repr(transparent) @derive(Copy) priv struct Name { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct Time { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct Serial { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct Extension { priv raw: u64 }
+
+const PKEY_ED25519: i32 = 1087
+const NID_SUBJECT_ALT_NAME: i32 = 85
+
+/// libcrypto calls that only making a certificate needs.
+pub shareable extern service Issuer {
+    fn key_from_seed(id: i32, engine: Option<Unused>, seed: [u8]) -> Option<Key> = "EVP_PKEY_new_raw_private_key";
+    fn cert_new() -> Cert = "X509_new";
+    fn set_version(cert: Cert, version: std.ffi.CLong) -> i32 = "X509_set_version";
+    fn serial(cert: Cert) -> Serial = "X509_get_serialNumber";
+    fn set_serial(serial: Serial, value: std.ffi.CLong) -> i32 = "ASN1_INTEGER_set";
+    fn not_before(cert: Cert) -> Time = "X509_getm_notBefore";
+    fn not_after(cert: Cert) -> Time = "X509_getm_notAfter";
+    fn adjust(time: Time, seconds: std.ffi.CLong) -> Time = "X509_gmtime_adj";
+    fn set_key(cert: Cert, key: Key) -> i32 = "X509_set_pubkey";
+    fn subject(cert: Cert) -> Name = "X509_get_subject_name";
+    fn set_issuer(cert: Cert, name: Name) -> i32 = "X509_set_issuer_name";
+    fn add_entry(name: Name, field: std.ffi.CStr, kind: i32, text: std.ffi.CStr, len: i32, at: i32, set: i32) -> i32 = "X509_NAME_add_entry_by_txt";
+    fn extension(conf: Option<Unused>, ctx: Option<Unused>, nid: i32, value: std.ffi.CStr) -> Option<Extension> = "X509V3_EXT_conf_nid";
+    fn add_extension(cert: Cert, extension: Extension, at: i32) -> i32 = "X509_add_ext";
+    fn free_extension(extension: Extension) = "X509_EXTENSION_free";
+    fn sign(cert: Cert, key: Key, md: Option<Unused>) -> i32 = "X509_sign";
+    fn write_cert(bio: Bio, cert: Cert) -> i32 = "PEM_write_bio_X509";
+    fn write_key(bio: Bio, key: Key, cipher: Option<Unused>, password: Option<Unused>, len: i32, callback: Option<Unused>, user: Option<Unused>) -> i32 = "PEM_write_bio_PrivateKey";
+}
+
+/// A certificate that signs itself, and its key, both in PEM.
+pub struct SelfSigned { pub cert: str, pub key: str }
+
+/// Makes a throwaway certificate for local test servers. `names` is OpenSSL's subject alternative name
+/// syntax, such as `DNS:localhost,IP:127.0.0.1`.
+pub fn self_signed(names: str) -> SelfSigned needs { Native, Issuer, base.crypto.Native } fails { Error } {
+    let .Some(key) = Issuer.key_from_seed(PKEY_ED25519, .None, base.crypto.random_bytes(32)) else { fail last_error("no key") }
+    defer Native.key_free(key)
+    let cert = Issuer.cert_new()
+    defer Native.cert_free(cert)
+    assert Issuer.set_version(cert, std.ffi.CLong.from_i64(2)) == 1
+    assert Issuer.set_serial(Issuer.serial(cert), std.ffi.CLong.from_i64(1)) == 1
+    let _ = Issuer.adjust(Issuer.not_before(cert), std.ffi.CLong.from_i64(-3600))
+    let _ = Issuer.adjust(Issuer.not_after(cert), std.ffi.CLong.from_i64(86400))
+    assert Issuer.set_key(cert, key) == 1
+    let subject = Issuer.subject(cert)
+    assert Issuer.add_entry(subject, c"CN", 0x1001, c"OpenNOW test", -1, -1, 0) == 1
+    assert Issuer.set_issuer(cert, subject) == 1
+    provide { std.mem.Arena } {
+        let text = try { std.ffi.CStr.from_str(names)? } catch { _ => fail Error { reason: "invalid names" } }
+        let .Some(extension) = Issuer.extension(.None, .None, NID_SUBJECT_ALT_NAME, text) else { fail last_error("invalid names") }
+        defer Issuer.free_extension(extension)
+        assert Issuer.add_extension(cert, extension, -1) == 1
+    }
+    assert Issuer.sign(cert, key, .None) > 0
+    let bio = Native.bio_new(Native.bio_mem())
+    defer drop_bio(bio)
+    assert Issuer.write_cert(bio, cert) == 1
+    let cert_pem = take_text(bio)
+    assert Issuer.write_key(bio, key, .None, .None, 0, .None, .None) == 1
+    SelfSigned { cert: cert_pem, key: take_text(bio) }
+}
+
+priv fn take_text(bio: Bio) -> str needs { Native } {
+    let n = Native.bio_pending(bio)
+    let out = Vec.filled<u8>(n.to_u64(), 0)
+    let got = std.ffi.CSize.from_u64(0)
+    assert Native.bio_read(bio, mut out, n, mut got) == 1
+    std.bytes.to_str(out) ?? ""
+}

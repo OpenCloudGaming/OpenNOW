@@ -1,0 +1,104 @@
+/// The `http` crate's URI rules, which the Rust client applied to every endpoint it was given.
+namespace engine.uri
+
+/// `path` has no query and is empty where `http::Uri` reads `/`.
+@derive(Eq, Show)
+pub struct Uri {
+    pub scheme: Option<str>
+    pub authority: Option<str>
+    pub path: str
+}
+
+priv const MAX_SCHEME_BYTES: u64 = 64
+priv const MAX_URI_BYTES: u64 = 65_534
+priv const MAX_AUTHORITY_COLONS: u64 = 8
+
+priv fn is_uri_char(c: u8) -> bool {
+    if std.text.is_ascii_alnum(c) { return true }
+    std.text.contains("!#$&'()*+,-./:;=?@[]_~", std.text.from_scalar(c.to_u32()))
+}
+
+/// The length of the authority at the front of `s`, or nothing when it is not one.
+priv fn authority_len(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let colons: u64 = 0
+    let opened = false
+    let closed = false
+    let percent = false
+    let end: u64 = s.len()
+    let at_sign: Option<u64> = .None
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c == '/' || c == '?' || c == '#' { end = i; break }
+        if c == '%' { percent = true; continue }
+        if c >= 128 || !is_uri_char(c) { return .None }
+        if c == ':' {
+            if colons >= MAX_AUTHORITY_COLONS { return .None }
+            colons += 1
+        } else if c == '[' {
+            if percent || opened { return .None }
+            opened = true
+        } else if c == ']' {
+            if !opened || closed { return .None }
+            closed = true
+            colons = 0
+            percent = false
+        } else if c == '@' {
+            at_sign = .Some(i)
+            colons = 0
+            percent = false
+        }
+    }
+    if opened != closed || colons > 1 || percent { return .None }
+    if end > 0 && at_sign == Option<u64>.Some(end - 1) { return .None }
+    .Some(end)
+}
+
+/// Whether the text after the authority is a path, query and fragment the parser accepts.
+priv fn valid_path(s: str) -> bool {
+    let query = false
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c == '#' { return true }
+        if c == '?' { query = true; continue }
+        if c >= 128 { continue }
+        if c <= ' ' || c == 127 || c == '<' || c == '>' { return false }
+        if query && c == '"' { return false }
+        if !query && (c == '`') { return false }
+    }
+    true
+}
+
+/// The length of the scheme in front of `://`, or nothing when there is none.
+priv fn scheme_len(s: str) -> Option<u64> {
+    if s.len() <= 3 { return .None }
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c == ':' { return if engine.text.cut(s, i, s.len()).starts_with("://") { .Some(i) } else { .None } }
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return .None }
+    }
+    .None
+}
+
+/// `s.parse::<http::Uri>().ok()`.
+pub fn parse(s: str) -> Option<Uri> {
+    if s.len() == 0 || s.len() > MAX_URI_BYTES { return .None }
+    if s == "*" { return .Some(Uri { scheme: .None, authority: .None, path: "*" }) }
+    if s.starts_with("/") {
+        if !valid_path(s) { return .None }
+        return .Some(Uri { scheme: .None, authority: .None, path: path_of(s) })
+    }
+    let .Some(at) = scheme_len(s) else {
+        if authority_len(s) != .Some(s.len()) { return .None }
+        return .Some(Uri { scheme: .None, authority: .Some(s.clone()), path: "" })
+    }
+    let rest = engine.text.cut(s, at + 3, s.len())
+    let .Some(end) = authority_len(rest) else { return .None }
+    let tail = engine.text.cut(rest, end, rest.len())
+    if at > MAX_SCHEME_BYTES || end == 0 || !valid_path(tail) { return .None }
+    .Some(Uri {
+        scheme: .Some(engine.text.cut(s, 0, at)), authority: .Some(engine.text.cut(rest, 0, end)), path: path_of(tail)
+    })
+}
+
+priv fn path_of(s: str) -> str { engine.text.before(engine.text.before(s, "#"), "?") }

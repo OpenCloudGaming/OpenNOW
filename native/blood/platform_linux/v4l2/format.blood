@@ -1,0 +1,247 @@
+/// The picture layout a V4L2 driver agreed to, and copying pictures out of its buffers.
+namespace platform_linux
+
+/// Four-character codes, as numbers so that `match` accepts them.
+const V4L2_H264: u32 = 0x3436_3248
+const V4L2_NV12: u32 = 0x3231_564e
+const V4L2_NV12M: u32 = 0x3231_4d4e
+const V4L2_YUV420: u32 = 0x3231_5559
+const V4L2_YUV420M: u32 = 0x3231_4d59
+
+@derive(Copy, Eq)
+struct V4l2PlaneGeometry { stride: u64, size: u64 }
+
+@derive(Eq)
+struct V4l2Format {
+    width: u32
+    height: u32
+    visible_left: u32
+    visible_top: u32
+    visible_width: u32
+    visible_height: u32
+    fourcc: u32
+    planes: Vec<V4l2PlaneGeometry>
+    color_matrix: Option<ColorMatrix>
+    color_range: Option<ColorRange>
+}
+
+/// Asks for `fourcc` at `width` by `height`. `size_image` is the buffer size of a compressed queue;
+/// without it the current format is changed, not replaced.
+fn V4l2Format.set(fd: i32, kind: u32, fourcc: u32, width: u32, height: u32, size_image: Option<u32>) -> V4l2Format needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = s.reserve(v4l2.FORMAT_BYTES)
+    let pixel = address + v4l2.FORMAT_PIXEL
+    sys.store_u32(address, kind)
+    if size_image is .None { v4l2_ioctl(fd, v4l2.VIDIOC_G_FMT, address)? }
+    if v4l2.is_multiplanar(kind) {
+        let wanted = v4l2.PixFormatMplane.load(pixel)
+        wanted.width = width
+        wanted.height = height
+        wanted.pixelformat = fourcc
+        wanted.field = v4l2.V4L2_FIELD_NONE
+        wanted.num_planes = match fourcc { V4L2_NV12M => 2, V4L2_YUV420M => 3, _ => 1 }
+        if size_image is .Some(bytes) {
+            wanted.colorspace = v4l2.V4L2_COLORSPACE_REC709
+            wanted.plane_fmt[0].sizeimage = bytes
+        }
+        wanted.store(pixel)
+    } else {
+        let wanted = v4l2.PixFormat.load(pixel)
+        wanted.width = width
+        wanted.height = height
+        wanted.pixelformat = fourcc
+        wanted.field = v4l2.V4L2_FIELD_NONE
+        if size_image is .Some(bytes) {
+            wanted.colorspace = v4l2.V4L2_COLORSPACE_REC709
+            wanted.sizeimage = bytes
+        }
+        wanted.store(pixel)
+    }
+    v4l2_ioctl(fd, v4l2.VIDIOC_S_FMT, address)?
+    V4l2Format.read(address)?
+}
+
+fn V4l2Format.get(fd: i32, kind: u32) -> V4l2Format needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = s.reserve(v4l2.FORMAT_BYTES)
+    sys.store_u32(address, kind)
+    v4l2_ioctl(fd, v4l2.VIDIOC_G_FMT, address)?
+    V4l2Format.read(address)?
+}
+
+/// Reads the `v4l2_format` at `address`.
+fn V4l2Format.read(address: u64) -> V4l2Format needs { Host } fails { Error } {
+    let pixel = address + v4l2.FORMAT_PIXEL
+    if v4l2.is_multiplanar(sys.load_u32(address)) {
+        let raw = v4l2.PixFormatMplane.load(pixel)
+        let count = raw.num_planes.to_u64()
+        if count == 0 || count > v4l2.VIDEO_MAX_PLANES { fail Error.invalid("V4L2 returned invalid plane count $count") }
+        let planes: Vec<V4l2PlaneGeometry> = []
+        for index in 0..count {
+            let subsampled = raw.pixelformat == V4L2_YUV420M && (index == 1 || index == 2)
+            let row = if subsampled { raw.width / 2 } else { raw.width }
+            let plane = raw.plane_fmt[index]
+            planes.push(V4l2PlaneGeometry {
+                stride: std.num.max(plane.bytesperline, row).to_u64()
+                size: plane.sizeimage.to_u64()
+            })
+        }
+        V4l2Format.new(raw.width, raw.height, raw.pixelformat, planes, raw.colorspace, raw.ycbcr_enc.to_u32(), raw.quantization.to_u32())?
+    } else {
+        let raw = v4l2.PixFormat.load(pixel)
+        let planes: Vec<V4l2PlaneGeometry> = [V4l2PlaneGeometry {
+            stride: std.num.max(raw.bytesperline, raw.width).to_u64()
+            size: raw.sizeimage.to_u64()
+        }]
+        V4l2Format.new(raw.width, raw.height, raw.pixelformat, planes, raw.colorspace, raw.ycbcr_enc, raw.quantization)?
+    }
+}
+
+priv fn V4l2Format.new(width: u32, height: u32, fourcc: u32, move planes: Vec<V4l2PlaneGeometry>, colorspace: u32, ycbcr_enc: u32, quantization: u32) -> V4l2Format fails { Error } {
+    V4l2Format {
+        width, height, fourcc, planes
+        visible_left: 0
+        visible_top: 0
+        visible_width: width
+        visible_height: height
+        color_matrix: v4l2_color_matrix(colorspace, ycbcr_enc)?
+        color_range: v4l2_color_range(colorspace, quantization)?
+    }
+}
+
+/// The driver's matrix, or `.None` when it leaves the choice to the stream. A default encoding
+/// follows the colorspace, as `V4L2_MAP_YCBCR_ENC_DEFAULT` does.
+priv fn v4l2_color_matrix(colorspace: u32, ycbcr_enc: u32) -> Option<ColorMatrix> fails { Error } {
+    let encoding = if ycbcr_enc != v4l2.V4L2_YCBCR_ENC_DEFAULT { ycbcr_enc } else {
+        match colorspace {
+            v4l2.V4L2_COLORSPACE_DEFAULT => v4l2.V4L2_YCBCR_ENC_DEFAULT,
+            v4l2.V4L2_COLORSPACE_REC709 | v4l2.V4L2_COLORSPACE_DCI_P3 => v4l2.V4L2_YCBCR_ENC_709,
+            v4l2.V4L2_COLORSPACE_BT2020 => v4l2.V4L2_YCBCR_ENC_BT2020,
+            v4l2.V4L2_COLORSPACE_SMPTE240M => v4l2.V4L2_YCBCR_ENC_SMPTE240M,
+            _ => v4l2.V4L2_YCBCR_ENC_601,
+        }
+    }
+    match encoding {
+        v4l2.V4L2_YCBCR_ENC_DEFAULT => .None,
+        v4l2.V4L2_YCBCR_ENC_601 | v4l2.V4L2_YCBCR_ENC_SYCC => .Some(.Bt601),
+        v4l2.V4L2_YCBCR_ENC_709 => .Some(.Bt709),
+        v4l2.V4L2_YCBCR_ENC_BT2020 => .Some(.Bt2020),
+        _ => fail Error.invalid("unsupported V4L2 YCbCr encoding $encoding"),
+    }
+}
+
+priv fn v4l2_color_range(colorspace: u32, quantization: u32) -> Option<ColorRange> fails { Error } {
+    match quantization {
+        v4l2.V4L2_QUANTIZATION_DEFAULT => match colorspace {
+            v4l2.V4L2_COLORSPACE_DEFAULT => .None,
+            v4l2.V4L2_COLORSPACE_JPEG => .Some(.Full),
+            _ => .Some(.Limited),
+        },
+        v4l2.V4L2_QUANTIZATION_FULL_RANGE => .Some(.Full),
+        v4l2.V4L2_QUANTIZATION_LIM_RANGE => .Some(.Limited),
+        _ => fail Error.invalid("unsupported V4L2 quantization $quantization"),
+    }
+}
+
+/// Narrows the visible picture to the driver's compose rectangle, when it reports a usable one.
+fn V4l2Format.apply_visible_selection(mut f: V4l2Format, fd: i32, kind: u32) needs { Host } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = v4l2.Selection { kind, target: v4l2.V4L2_SEL_TGT_COMPOSE }.put(mut s)
+    if v4l2.Device.ioctl(fd, v4l2.VIDIOC_G_SELECTION, address) != 0 { return }
+    let found = v4l2.Selection.load(address)
+    if found.left < 0 || found.top < 0 || found.width == 0 || found.height == 0 { return }
+    let left = found.left.to_u32()
+    let top = found.top.to_u32()
+    if left >= f.width || top >= f.height { return }
+    f.visible_left = left
+    f.visible_top = top
+    f.visible_width = std.num.min(found.width, f.width - left)
+    f.visible_height = std.num.min(found.height, f.height - top)
+}
+
+/// Bytes of a plane that hold picture data.
+@derive(Copy)
+struct V4l2Region { address: u64, length: u64 }
+
+/// The payload of one capture plane, checked against the mapping and the negotiated size.
+priv fn V4l2Format.plane_region(f: V4l2Format, buffer: V4l2Buffer, dequeued: V4l2Dequeued, index: u64) -> V4l2Region fails { Error } {
+    if index >= buffer.planes.len() { fail Error.invalid("capture plane $index is missing") }
+    let mapping = buffer.planes[index]
+    let payload = dequeued.payloads.get_cloned(index) ?? V4l2Payload { used: 0, offset: 0 }
+    if payload.offset > payload.used || payload.used > mapping.length {
+        fail Error.invalid("capture plane $index has invalid payload bounds")
+    }
+    if index >= f.planes.len() { fail Error.invalid("capture plane $index has no geometry") }
+    let length = payload.used - payload.offset
+    let size = f.planes[index].size
+    V4l2Region {
+        address: mapping.address + payload.offset
+        length: if size == 0 { length } else { std.num.min(length, size) }
+    }
+}
+
+/// Copies the visible picture out of a dequeued buffer. `format` is the stream's format after
+/// negotiation, so its size is the visible size.
+fn V4l2Format.copy_frame(f: V4l2Format, buffer: V4l2Buffer, dequeued: V4l2Dequeued, format: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
+    if !(format.pixel_format is .Nv12 | .I420) { fail Error.invalid("V4L2 returned an unsupported frame layout") }
+    let packed = buffer.planes.len() == 1
+    let width = format.width.to_u64()
+    let height = format.height.to_u64()
+    let left = f.visible_left.to_u64()
+    let top = f.visible_top.to_u64()
+    let luma = f.plane_region(buffer, dequeued, 0)?
+    let stride = f.planes[0].stride
+    let luma_bytes = stride * f.height.to_u64()
+    let planes: Vec<FramePlane> = [luma.copy_rows(top * stride + left, stride, width, height)?]
+    if format.pixel_format is .Nv12 {
+        let source = if packed { luma } else { f.plane_region(buffer, dequeued, 1)? }
+        let base = if packed { luma_bytes } else { 0 }
+        let pitch = if packed { stride } else { f.planes[1].stride }
+        planes.push(source.copy_rows(base + top / 2 * pitch + left / 2 * 2, pitch, width, height / 2)?)
+    } else {
+        for index in 1u64..=2 {
+            let source = if packed { luma } else { f.plane_region(buffer, dequeued, index)? }
+            let pitch = if packed { stride / 2 } else { f.planes[index].stride }
+            let base = if packed { luma_bytes + (index - 1) * (pitch * f.height.to_u64() / 2) } else { 0 }
+            planes.push(source.copy_rows(base + top / 2 * pitch + left / 2, pitch, width / 2, height / 2)?)
+        }
+    }
+    let frame = DecodedVideoFrame {
+        format: StreamFormat { chroma_location: .Left, ..format }
+        planes
+        dmabuf: .None
+        vulkan: .None
+        timestamp_us: dequeued.timestamp_us
+    }
+    if (try frame.validate()) is .Err(e) {
+        frame.release()
+        fail e
+    }
+    frame
+}
+
+/// Copies `rows` rows of `row_bytes` that start `offset` into the region, without the padding.
+fn V4l2Region.copy_rows(r: V4l2Region, offset: u64, stride: u64, row_bytes: u64, rows: u64) -> FramePlane needs { sys.C } fails { Error } {
+    if stride < row_bytes { fail Error.invalid("capture plane stride is smaller than the visible row") }
+    let required = try {
+        stride.checked_mul(std.num.max(rows, 1) - 1)?.checked_add(offset)?.checked_add(row_bytes)?
+    } catch {
+        std.Overflow => fail Error.invalid("capture plane size overflow"),
+    }
+    if r.length < required {
+        fail Error.invalid("capture plane has ${r.length} bytes but geometry requires $required")
+    }
+    let data: Vec<u8> = Vec.filled<u8>(row_bytes * rows, 0)
+    if stride == row_bytes {
+        let _ = sys.C.copy_out(mut data.view_of_mut(), r.address + offset, row_bytes * rows)
+    } else {
+        for row in 0..rows {
+            let to = row * row_bytes
+            let _ = sys.C.copy_out(mut data.slice_mut(to, to + row_bytes), r.address + offset + row * stride, row_bytes)
+        }
+    }
+    FramePlane { data, stride: row_bytes, rows }
+}

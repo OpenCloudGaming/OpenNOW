@@ -1,0 +1,64 @@
+/// Port of opennow-streamer-platform.
+Package {
+    name: "platform"
+    entry: "platform.parity.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "platform_linux", allow_ffi: true }
+        Dep { name: "platform_macos", allow_ffi: true }
+        Dep { name: "platform_windows", allow_ffi: true }
+        Dep { name: "protocol", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+            "CFRetain"
+            "CreateWindowExW"
+            "DefWindowProcW"
+            "DestroyWindow"
+            "DispatchMessageW"
+            "GetCurrentThread"
+            "GetCurrentThreadId"
+            "GetForegroundWindow"
+            "GetLastError"
+            "GetMessageW"
+            "GetModuleHandleW"
+            "GetProcAddress"
+            "GetRawInputData"
+            "GetWindowLongPtrW"
+            "LoadLibraryExW"
+            "MoveFileExW"
+            "PostMessageW"
+            "PostQuitMessage"
+            "RegisterClassW"
+            "RegisterRawInputDevices"
+            "SendInput"
+            "SetFocus"
+            "SetForegroundWindow"
+            "SetLastError"
+            "SetParent"
+            "SetThreadPriority"
+            "SetWindowLongPtrW"
+            "SetWindowPos"
+            "ShowWindow"
+            "SystemParametersInfoW"
+            "TranslateMessage"
+            "dlerror"
+            "dlopen"
+            "dlsym"
+            "eventfd"
+            "memcpy"
+            "opennow_graphics_test_signal"
+            "opennow_raw_input_procedure"
+            "opennow_sdl_capture"
+            "opennow_sdl_play"
+            "opennow_x11_ignore_error"
+            "opennow_x11_scan_raw"
+            "pthread_self"
+            "renameat2"
+            "renamex_np"
+            "strlen"
+        ]
+        windows: Link { libs: ["user32"] }
+    }
+}

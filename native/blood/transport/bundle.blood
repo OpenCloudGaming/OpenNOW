@@ -1,0 +1,128 @@
+/// The control and audio connection: its sockets and identity before the session, its settings after.
+namespace transport
+
+/// What the server is told about our end of the connection.
+pub struct NvstBundleIdentity {
+    pub ice_username_fragment: str
+    pub ice_password: str
+    pub dtls_fingerprint: str
+}
+
+/// Both sockets and the connection, made before the session is announced and kept until it starts.
+pub linear struct ReservedNvstBundle { socket: UdpSocket, rtc: webrtc.Rtc, mjolnir_socket: UdpSocket }
+
+pub fn ReservedNvstBundle.reserve() -> ReservedNvstBundle needs { webrtc.Native, std.os.Libc, protocol.log.LogSink } fails { NvstUdpReceiverError } {
+    let pair = reserve_nvst_socket_pair() catch { e => fail .Bind("$e") }
+    let created = try create_nvst_bundle_rtc()
+    match move created {
+        .Ok(rtc) => {
+            let NvstSocketPair { bundle, video } = move pair
+            ReservedNvstBundle { socket: move bundle, rtc: move rtc, mjolnir_socket: move video }
+        }
+        .Err(error) => {
+            pair.release()
+            fail error
+        }
+    }
+}
+
+pub fn ReservedNvstBundle.release(move b: ReservedNvstBundle) needs { webrtc.Native, std.os.Libc } {
+    let (socket, rtc, mjolnir_socket) = b.into_parts()
+    socket.release()
+    rtc.free()
+    mjolnir_socket.release()
+}
+
+pub fn ReservedNvstBundle.local_port(b: ReservedNvstBundle) -> u16 needs { std.os.Libc } fails { UdpError } { b.socket.local_port()? }
+pub fn ReservedNvstBundle.mjolnir_local_port(b: ReservedNvstBundle) -> u16 needs { std.os.Libc } fails { UdpError } { b.mjolnir_socket.local_port()? }
+
+/// The sockets listen on every address, so this is the one the default route uses.
+pub fn ReservedNvstBundle.advertised_local_address(_b: ReservedNvstBundle) -> Option<str> needs { Native, std.os.Libc } {
+    if advertised_nvst_ipv4() is .Some(ip) { .Some(ip.text()) } else { .None }
+}
+
+/// The address the system would use to reach `peer`, which a split-tunnel VPN can send another way than
+/// the default route.
+pub fn ReservedNvstBundle.advertised_local_address_for(_b: ReservedNvstBundle, peer: std.sys.SocketAddr) -> str needs { Native, std.os.Libc } fails { UdpError } {
+    let address = routed_address(peer)?
+    if !(address is .V4(v4) && v4.octets() != [0u8, 0u8, 0u8, 0u8]) {
+        fail UdpError { kind: "AddrNotAvailable", message: "no local IPv4 route to the NVST media peer" }
+    }
+    address.text()
+}
+
+pub fn ReservedNvstBundle.identity(b: ReservedNvstBundle) -> NvstBundleIdentity { nvst_local_bundle_identity(b.rtc) }
+
+pub fn ReservedNvstBundle.send_to(b: ReservedNvstBundle, payload: [u8], to: std.sys.SocketAddr) needs { std.os.Libc } fails { UdpError } { b.socket.send_to(payload, to)? }
+
+/// Another handle to the bundle socket, for pings that go out after the session has taken it.
+pub fn ReservedNvstBundle.share_socket(b: ReservedNvstBundle) -> UdpSocket { b.socket.share() }
+
+/// The bundle socket, its connection and the video socket.
+pub fn ReservedNvstBundle.into_parts(move b: ReservedNvstBundle) -> (UdpSocket, webrtc.Rtc, UdpSocket) {
+    let ReservedNvstBundle { socket, rtc, mjolnir_socket } = move b
+    (move socket, move rtc, move mjolnir_socket)
+}
+
+/// Four and 22 characters, the lengths the server checks for.
+priv fn generate_gfn_local_ice_credentials() -> webrtc.IceCreds needs { base.crypto.Native } fails { NvstUdpReceiverError } {
+    let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"
+    let random: [u8; 26] = [0; 26]
+    if base.crypto.Native.rand_bytes(mut random, 26) != 1 { fail .WebrtcBundle("the system random generator failed") }
+    let text = ""
+    for i in 0..26 { text.push_byte(alphabet[random[i] & 0x3f] & 127) }
+    webrtc.IceCreds { ufrag: text[..4].clone(), pass: text[4..].clone() }
+}
+
+fn create_nvst_bundle_rtc() -> webrtc.Rtc needs { webrtc.Native } fails { NvstUdpReceiverError } {
+    let credentials = generate_gfn_local_ice_credentials()?
+    let config = webrtc.RtcConfig.new()
+        .set_rtp_mode(true)
+        .set_stats_interval(.Some(webrtc.NS_PER_SEC))
+        .set_send_buffer_audio(MICROPHONE_QUEUE_CAPACITY)
+        .set_local_ice_credentials(move credentials)
+    config.codec_config.add_config(webrtc.media.Pt.new(RED_PAYLOAD_TYPE), .None, .Opus, webrtc.media.Frequency.FORTY_EIGHT_KHZ, .Some(2), webrtc.format.FormatParams {})
+    config.build(std.perf.now_ns()) catch { e => fail .WebrtcBundle("$e") }
+}
+
+fn nvst_local_bundle_identity(rtc: webrtc.Rtc) -> NvstBundleIdentity {
+    let credentials = rtc.local_ice_credentials()
+    let shown = "${rtc.local_dtls_fingerprint()}"
+    NvstBundleIdentity {
+        ice_username_fragment: credentials.ufrag
+        ice_password: credentials.pass
+        dtls_fingerprint: shown[(shown.find(" ") ?? 0) + 1..].clone()
+    }
+}
+
+fn parse_nvst_fingerprint(value: str) -> webrtc.crypto.Fingerprint fails { NvstUdpReceiverError } {
+    let trimmed = std.text.trim_view(value)
+    webrtc.crypto.Fingerprint.parse(if trimmed.contains(" ") { "$trimmed" } else { "sha-256 $trimmed" }) catch { e => fail .WebrtcBundle("$e") }
+}
+
+/// Points `rtc` at the server and starts its handshake.
+fn prepare_nvst_webrtc_bundle(mut rtc: webrtc.Rtc, bound: std.sys.SocketAddr, config: NvstVideoConfig) needs { webrtc.Native, Native, std.os.Libc, protocol.log.LogSink } fails { NvstUdpReceiverError } {
+    let .Some(fingerprint) = config.remote_dtls_fingerprint else { fail .WebrtcBundle("missing remote DTLS fingerprint") }
+    let remote_fingerprint = parse_nvst_fingerprint(fingerprint)?
+    let .Some(credentials) = config.stun_credentials else { fail .WebrtcBundle("DTLS bundle requires local and remote ICE credentials") }
+    let peer = config.bundle_peer()
+    let physical_local = routed_host_addr(peer, bound)
+    let local = webrtc.Candidate.host(logical_ice_addr(physical_local, 1), .Udp) catch { e => fail .WebrtcBundle("$e") }
+    let remote = webrtc.Candidate.host(logical_ice_addr(peer, 2), .Udp) catch { e => fail .WebrtcBundle("$e") }
+    let _ = rtc.add_local_candidate(move local)
+    rtc.add_remote_candidate(move remote)
+    rtc.set_ice_controlling(true)
+    rtc.set_local_ice_credentials(webrtc.IceCreds { ufrag: credentials.local_username_fragment.clone(), pass: credentials.local_password.clone() })
+    rtc.set_remote_ice_credentials(webrtc.IceCreds { ufrag: credentials.remote_username_fragment.clone(), pass: credentials.remote_password.clone() })
+    rtc.set_remote_fingerprint(move remote_fingerprint)
+    if config.audio_track is .Some(audio) { rtc.declare_media(webrtc.media.Mid.from_str(audio.mid), .Audio) }
+    if config.microphone_available {
+        rtc.declare_media(microphone_mid(), .Audio)
+        rtc.declare_stream_tx(MICROPHONE_SSRC, .None, microphone_mid(), .None)
+    }
+    rtc.start_dtls(true) catch { e => fail .WebrtcBundle("$e") }
+    protocol.log.LogSink.stderr("NVST control/audio bundle armed (local=$physical_local, peer=$peer, remoteFingerprintBytes=${fingerprint.len()})")
+}
+
+const MICROPHONE_SSRC: webrtc.rtp.Ssrc = webrtc.rtp.Ssrc { value: 1 }
+fn microphone_mid() -> webrtc.media.Mid { webrtc.media.Mid.from_str("2") }

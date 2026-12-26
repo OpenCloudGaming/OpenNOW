@@ -1,0 +1,389 @@
+/// NVIDIA's network test: its signed UDP messages, the session it allocates, and the search for the
+/// largest datagram a path carries.
+namespace core_app.network_test
+
+pub const MESSAGE_TYPE_MTU_PROBE: u32 = 7
+pub const MESSAGE_TYPE_MTU_RESPONSE: u32 = 8
+pub const MAC_LEN: u64 = 32
+
+/// A reply of at least this many bytes starts with a length prefix; a shorter one is bare.
+pub const REPLY_PREFIX_THRESHOLD: u64 = 484
+
+const MAX_MESSAGE_BYTES: u64 = 65536
+const MAX_FIELDS: u64 = 64
+const MAX_STRING_BYTES: u64 = 16384
+const MAX_SESSION_KEY_BYTES: u64 = 4096
+const MAX_SESSION_ID_BYTES: u64 = 256
+
+@derive(Eq, Show)
+pub enum WireValue {
+    Varint(u64)
+    Fixed64(u64)
+    Fixed32(u32)
+    Bytes(Vec<u8>)
+}
+
+pub const TYPE_FIELD: u32 = 1
+pub const SESSION_ID_FIELD: u32 = 2
+pub const MAC_FIELD: u32 = 10
+pub const SEQUENCE_FIELD: u32 = 12
+pub const PAYLOAD_SIZE_FIELD: u32 = 13
+pub const KNOWN_FIELD_MAX: u32 = 18
+
+/// A field whose number the format does not name, or whose wire type is not the expected one.
+@derive(Eq, Show)
+pub struct UnknownField {
+    pub number: u32
+    pub value: WireValue
+}
+
+/// One protobuf message. Known fields encode in ascending order, then unknown ones as received.
+@derive(Eq, Show)
+pub struct NetworkTestMessage {
+    priv known: Vec<Option<WireValue>>
+    priv unknown: Vec<UnknownField>
+}
+
+pub fn NetworkTestMessage.new() -> NetworkTestMessage {
+    NetworkTestMessage { known: Vec.filled<Option<WireValue>>(KNOWN_FIELD_MAX.to_u64() + 1, .None), unknown: [] }
+}
+
+pub fn NetworkTestMessage.mtu_probe(payload_size: u32, session_id: [u8], sequence: u32) -> NetworkTestMessage {
+    let message = NetworkTestMessage.new()
+    message.set_message_type(MESSAGE_TYPE_MTU_PROBE)
+    message.set_session_id(session_id.to_vec())
+    message.set_sequence(sequence)
+    message.set_payload_size(payload_size)
+    message
+}
+
+priv fn varint_field(m: NetworkTestMessage, number: u32) -> Option<u64> {
+    if m.known[number.to_u64()] is .Some(.Varint(raw)) { .Some(raw) } else { .None }
+}
+
+priv fn u32_field(m: NetworkTestMessage, number: u32) -> Option<u32> {
+    let .Some(raw) = varint_field(m, number) else { return .None }
+    if raw > std.u32.MAX.to_u64() { .None } else { .Some(raw.to_u32()) }
+}
+
+priv fn bytes_field(m: NetworkTestMessage, number: u32) -> [u8] from { m } {
+    match m.known[number.to_u64()] { .Some(.Bytes(raw)) => raw, _ => [] }
+}
+
+/// The low 32 bits of the type field; 0 when it is absent.
+pub fn NetworkTestMessage.message_type(m: NetworkTestMessage) -> u32 {
+    (varint_field(m, TYPE_FIELD) ?? 0).to_u32()
+}
+
+pub fn NetworkTestMessage.set_message_type(mut m: NetworkTestMessage, value: u32) {
+    m.known[TYPE_FIELD.to_u64()] = .Some(.Varint(value.to_u64()))
+}
+
+pub fn NetworkTestMessage.payload_size(m: NetworkTestMessage) -> Option<u32> { u32_field(m, PAYLOAD_SIZE_FIELD) }
+
+pub fn NetworkTestMessage.set_payload_size(mut m: NetworkTestMessage, value: u32) {
+    m.known[PAYLOAD_SIZE_FIELD.to_u64()] = .Some(.Varint(value.to_u64()))
+}
+
+pub fn NetworkTestMessage.session_id(m: NetworkTestMessage) -> [u8] from { m } { bytes_field(m, SESSION_ID_FIELD) }
+
+pub fn NetworkTestMessage.set_session_id(mut m: NetworkTestMessage, move value: Vec<u8>) {
+    m.known[SESSION_ID_FIELD.to_u64()] = .Some(.Bytes(move value))
+}
+
+pub fn NetworkTestMessage.sequence(m: NetworkTestMessage) -> Option<u32> { u32_field(m, SEQUENCE_FIELD) }
+
+pub fn NetworkTestMessage.set_sequence(mut m: NetworkTestMessage, value: u32) {
+    m.known[SEQUENCE_FIELD.to_u64()] = .Some(.Varint(value.to_u64()))
+}
+
+pub fn NetworkTestMessage.mac(m: NetworkTestMessage) -> [u8] from { m } { bytes_field(m, MAC_FIELD) }
+
+pub fn NetworkTestMessage.set_mac(mut m: NetworkTestMessage, move value: Vec<u8>) {
+    m.known[MAC_FIELD.to_u64()] = .Some(.Bytes(move value))
+}
+
+pub fn NetworkTestMessage.unknown(m: NetworkTestMessage) -> [UnknownField] from { m } { m.unknown.view_of() }
+
+pub fn NetworkTestMessage.push_unknown(mut m: NetworkTestMessage, number: u32, move value: WireValue) {
+    m.unknown.push(UnknownField { number, value: move value })
+}
+
+pub fn NetworkTestMessage.encode(m: NetworkTestMessage) -> Vec<u8> { encode_body(m, true) }
+
+/// The length-prefixed form a server sends, padded with `0x5a` to `datagram_bytes`.
+pub fn NetworkTestMessage.encode_response(m: NetworkTestMessage, datagram_bytes: u64) -> Vec<u8> {
+    let body = m.encode()
+    let out = std.bytes.Bytes.with_capacity(std.num.max<u64>(datagram_bytes, body.len() + 4))
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    while out.len() < datagram_bytes { out.push_byte(0x5a) }
+    out.into_vec()
+}
+
+priv fn encode_body(m: NetworkTestMessage, include_mac: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for number in 1..=KNOWN_FIELD_MAX {
+        if number == MAC_FIELD && !include_mac { continue }
+        if m.known[number.to_u64()] is .Some(value) { write_field(mut out, number, value) }
+    }
+    for field in m.unknown { write_field(mut out, field.number, field.value) }
+    out.into_vec()
+}
+
+/// The HMAC-SHA256 of the message without its own `mac` field.
+pub fn NetworkTestMessage.authenticated(m: NetworkTestMessage, key: [u8]) -> Vec<u8> needs { base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    compute_mac(key, encode_body(m, false))?
+}
+
+pub fn NetworkTestMessage.seal(mut m: NetworkTestMessage, key: [u8]) -> () needs { base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    let mac = m.authenticated(key)?
+    m.set_mac(move mac)
+}
+
+pub fn NetworkTestMessage.verify(m: NetworkTestMessage, key: [u8]) -> bool needs { base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    if m.mac().len() != MAC_LEN { return false }
+    let expected = m.authenticated(key)?
+    base.crypto.constant_time_eq(expected, m.mac())
+}
+
+pub fn NetworkTestMessage.decode_reply(datagram: [u8]) -> NetworkTestMessage fails { core_gfn.gfn.ServiceError } {
+    if datagram.len() >= REPLY_PREFIX_THRESHOLD {
+        NetworkTestMessage.decode_response(datagram)?
+    } else {
+        NetworkTestMessage.decode(datagram)?
+    }
+}
+
+pub fn NetworkTestMessage.decode_response(datagram: [u8]) -> NetworkTestMessage fails { core_gfn.gfn.ServiceError } {
+    if datagram.len() > MAX_MESSAGE_BYTES { fail invalid("network test message is too large") }
+    let end = 4 + little_endian(take(datagram, 0, 4)?)
+    if end > datagram.len() { fail invalid("network test message is truncated") }
+    NetworkTestMessage.decode(datagram[4..end])?
+}
+
+pub fn NetworkTestMessage.decode(body: [u8]) -> NetworkTestMessage fails { core_gfn.gfn.ServiceError } {
+    if body.len() > MAX_MESSAGE_BYTES { fail invalid("network test message is too large") }
+    let at: u64 = 0
+    let message = NetworkTestMessage.new()
+    let fields: u64 = 0
+    while at < body.len() {
+        fields += 1
+        if fields > MAX_FIELDS { fail invalid("network test message has too many fields") }
+        let tag = read_varint(body, mut at)?
+        if tag >> 3 > std.u32.MAX.to_u64() { fail invalid("network test field number") }
+        let number = (tag >> 3).to_u32()
+        if number == 0 { fail invalid("network test field number is zero") }
+        let value = decode_value(body, mut at, tag & 7)?
+        if known_wire_type(number) == .Some(tag & 7) {
+            message.known[number.to_u64()] = .Some(move value)
+        } else {
+            message.push_unknown(number, move value)
+        }
+    }
+    message
+}
+
+priv fn known_wire_type(number: u32) -> Option<u64> {
+    match number {
+        1 | 6 | 8 | 9 | 12 | 13 | 14 | 16 | 17 | 18 => .Some(0)
+        2 | 3 | 5 | 7 | 10 => .Some(2)
+        11 | 15 => .Some(5)
+        _ => .None
+    }
+}
+
+priv fn decode_value(body: [u8], mut at: u64, wire: u64) -> WireValue fails { core_gfn.gfn.ServiceError } {
+    match wire {
+        0 => .Varint(read_varint(body, mut at)?)
+        1 => {
+            let raw = little_endian(take(body, at, 8)?)
+            at += 8
+            .Fixed64(raw)
+        }
+        2 => {
+            let len = read_varint(body, mut at)?
+            if len > MAX_STRING_BYTES { fail invalid("network test field is too large") }
+            let raw = take(body, at, len)?.to_vec()
+            at += len
+            .Bytes(move raw)
+        }
+        5 => {
+            let raw = little_endian(take(body, at, 4)?)
+            at += 4
+            .Fixed32(raw.to_u32())
+        }
+        _ => fail invalid("network test field type is unsupported")
+    }
+}
+
+priv fn write_field(mut out: std.bytes.Bytes, number: u32, value: WireValue) {
+    let tag = number.to_u64() << 3
+    match value {
+        .Varint(raw) => {
+            write_varint(mut out, tag)
+            write_varint(mut out, raw)
+        }
+        .Fixed64(raw) => {
+            write_varint(mut out, tag | 1)
+            out.push_u64_le(raw)
+        }
+        .Bytes(raw) => {
+            write_varint(mut out, tag | 2)
+            write_varint(mut out, raw.len())
+            out.push_bytes(raw)
+        }
+        .Fixed32(raw) => {
+            write_varint(mut out, tag | 5)
+            out.push_u32_le(raw)
+        }
+    }
+}
+
+priv fn write_varint(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        out.push_byte(rest.to_u8() | 0x80)
+        rest >>= 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Reads at most ten bytes; bits past the 64th are dropped.
+priv fn read_varint(input: [u8], mut at: u64) -> u64 fails { core_gfn.gfn.ServiceError } {
+    let value: u64 = 0
+    for i in 0..10u64 {
+        if at + i >= input.len() { break }
+        let byte = input[at + i]
+        value |= (byte & 0x7f).to_u64() << (i * 7)
+        if byte & 0x80 == 0 {
+            at += i + 1
+            return value
+        }
+    }
+    fail invalid("network test varint is malformed")
+}
+
+priv fn take(input: [u8], at: u64, len: u64) -> [u8] from { input } fails { core_gfn.gfn.ServiceError } {
+    if at + len > input.len() { fail invalid("network test message is truncated") }
+    input[at..at + len]
+}
+
+priv fn little_endian(raw: [u8]) -> u64 {
+    let value: u64 = 0
+    for i in 0..raw.len() { value |= raw[i].to_u64() << (i * 8) }
+    value
+}
+
+priv fn compute_mac(key: [u8], body: [u8]) -> Vec<u8> needs { base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    if key.is_empty() || key.len() > MAX_SESSION_KEY_BYTES { fail invalid("network test key length is invalid") }
+    base.crypto.hmac(.Sha256, key, body)
+}
+
+priv fn invalid(message: str) -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("network-test-invalid", message)
+}
+
+@derive(Copy, Eq, Show)
+pub struct NetworkTestThresholds {
+    pub bandwidth_recommended_mbps: f64
+    pub bandwidth_limit_mbps: f64
+    pub latency_recommended_ms: f64
+    pub latency_limit_ms: f64
+    pub packet_loss_recommended_pct: f64
+    pub packet_loss_limit_pct: f64
+}
+
+@derive(Eq)
+pub struct NetworkTestSession {
+    pub session_id: str
+    pub server_id: str
+    pub address: std.sys.IpAddr
+    pub port: u16
+    pub secure: bool
+    pub hmac_key: Option<Vec<u8>>
+    pub thresholds: NetworkTestThresholds
+}
+
+/// Prints everything but the key.
+impl std.Show for NetworkTestSession {
+    fn show(x: Self, mut out: str) {
+        let key = if x.hmac_key.is_some() { "[redacted]" } else { "none" }
+        out.push("NetworkTestSession { session_id: ${x.session_id}, server_id: ${x.server_id}, address: ${x.address}, port: ${x.port}, secure: ${x.secure}, hmac_key: $key, thresholds: ${x.thresholds} }")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeOutcome {
+    pub measured_datagram_bytes: Option<u32>
+    pub probes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayProfile {
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+}
+
+pub fn allocation_body(platform: str, profile: DisplayProfile) -> core_app.json.Value {
+    let shape = core_app.json.Object.new()
+        .with("widthInPixels", core_app.json.u64(profile.width.to_u64()))
+        .with("heightInPixels", core_app.json.u64(profile.height.to_u64()))
+        .with("framesPerSecond", core_app.json.u64(profile.fps.to_u64()))
+    let data = core_app.json.Object.new()
+        .with("clientPlatformName", core_app.json.string(platform))
+        .with("netTestProfile", shape.into_value())
+    core_app.json.Object.new().with("netTestRequestData", data.into_value()).into_value()
+}
+
+pub fn parse_allocation(response: core_app.json.Value) -> NetworkTestSession fails { core_gfn.gfn.ServiceError } {
+    let .Some(session) = response.get("netTestSession") else { fail invalid("network test response has no session") }
+    let session_id = session.index("sessionId").str_or("")
+    if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES { fail invalid("network test session has no id") }
+    let connection = session.index("connectionInfo").index_at(0)
+    if connection.get().is_none() { fail invalid("network test session has no connection info") }
+    let .Ok(address) = try std.sys.IpAddr.parse(connection.index("ip").str_or("")) else {
+        fail invalid("network test session has no literal address")
+    }
+    let port = connection.index("port").as_u64() ?? 0
+    if port == 0 || port > std.u16.MAX.to_u64() { fail invalid("network test session has no port") }
+    let hmac_key: Option<Vec<u8>> = match session.get("hmacKey") {
+        .Some(value) => if value.is_null() { .None } else { .Some(parse_session_key(value)?) }
+        .None => .None
+    }
+    let .Some(thresholds) = session.get("netTestThresholds") else { fail invalid("network test session has no thresholds") }
+    NetworkTestSession {
+        session_id: move session_id
+        server_id: session.index("serverId").str_or("")
+        address
+        port: port.to_u16()
+        secure: connection.index("appLevelProtocol").as_u64() == .Some(5)
+        hmac_key: move hmac_key
+        thresholds: NetworkTestThresholds {
+            bandwidth_recommended_mbps: thresholds.index("recommendedBandwidthMBPS").as_f64() ?? 0.0
+            bandwidth_limit_mbps: thresholds.index("requiredBandwidthMBPS").as_f64() ?? 0.0
+            latency_recommended_ms: thresholds.index("recommendedLatencyMS").as_f64() ?? 0.0
+            latency_limit_ms: thresholds.index("requiredLatencyMS").as_f64() ?? 0.0
+            packet_loss_recommended_pct: thresholds.index("recommendedPacketLossPct").as_f64() ?? 0.0
+            packet_loss_limit_pct: thresholds.index("requiredPacketLossPct").as_f64() ?? 0.0
+        }
+    }
+}
+
+priv fn parse_session_key(value: core_app.json.Value) -> Vec<u8> fails { core_gfn.gfn.ServiceError } {
+    let raw = value.str_or("")
+    if raw.is_empty() { fail invalid("network test session key is not a string") }
+    if raw.len() > MAX_SESSION_KEY_BYTES { fail invalid("network test session key is too large") }
+    let bytes = std.bytes.of_str(raw)
+    if bytes.contains(0) { fail invalid("network test session key is not usable") }
+    bytes
+}
+
+/// The network test endpoint under a streaming zone: https, or http on loopback.
+pub fn nettest_url(zone: std.url.Url) -> std.url.Url fails { core_gfn.gfn.ServiceError } {
+    if zone.host.is_empty() { fail invalid("network test zone has no host") }
+    let loopback = zone.host == "127.0.0.1" || zone.host == "::1" || zone.host == "localhost"
+    if zone.scheme != "https" && !(loopback && zone.scheme == "http") { fail invalid("network test zone must use https") }
+    zone.resolve("v2/nettestsession") catch { std.Malformed { .. } => fail invalid("invalid network test session URL") }
+}

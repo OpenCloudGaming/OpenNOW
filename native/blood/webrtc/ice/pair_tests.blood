@@ -1,0 +1,46 @@
+namespace webrtc.ice
+
+priv const MS: u64 = webrtc.NS_PER_MS
+
+test "ice timeout after established" {
+    let timing = StunTiming {}
+    let rng = webrtc.Rng.new(1)
+    let pair = CandidatePair.new(1, 0, 0, 0)
+    let now = START
+    for _ in 0..20 {
+        let id = pair.new_attempt(now, timing, false, mut rng)
+        now += 500 * MS
+        pair.record_binding_response(now, id)
+    }
+    let offline_at = now
+    while pair.is_still_possible(now, timing) {
+        pair.new_attempt(now, timing, false, mut rng)
+        now = pair.next_binding_attempt(now, timing)
+    }
+    assert now - offline_at == timing.timeout()
+}
+
+test "last successful rtt returns most recent" {
+    let timing = StunTiming {}
+    let rng = webrtc.Rng.new(1)
+    let pair = CandidatePair.new(1, 0, 0, 0)
+    assert pair.last_successful_rtt() == .None
+    assert pair.responses_received == 0
+    assert pair.total_round_trip_time == 0
+
+    let id1 = pair.new_attempt(START, timing, false, mut rng)
+    pair.record_binding_response(START + 50 * MS, id1)
+    assert pair.last_successful_rtt() == .Some(50 * MS)
+    assert pair.responses_received == 1
+    assert pair.total_round_trip_time == 50 * MS
+
+    pair.new_attempt(START + 100 * MS, timing, false, mut rng)
+    assert pair.last_successful_rtt() == .Some(50 * MS)
+    assert pair.responses_received == 1
+
+    let id3 = pair.new_attempt(START + 200 * MS, timing, false, mut rng)
+    pair.record_binding_response(START + 220 * MS, id3)
+    assert pair.last_successful_rtt() == .Some(20 * MS)
+    assert pair.responses_received == 2
+    assert pair.total_round_trip_time == 70 * MS
+}

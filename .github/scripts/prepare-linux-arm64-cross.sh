@@ -10,7 +10,7 @@ for directory in bin sbin lib; do
 done
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu clang libclang-dev \
+  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu clang libclang-dev lld \
   libdbus-1-dev libsecret-1-dev libgl1-mesa-dev libegl1-mesa-dev \
   libwayland-bin wayland-protocols xvfb ninja-build nasm pkg-config
 printf '%s\n' \

@@ -72,7 +72,7 @@ jobs:
       - name: Install Flatpak tools and SDK
         run: |
           sudo bash .github/scripts/update-ubuntu-apt.sh
-          sudo apt-get install -y flatpak flatpak-builder
+          sudo apt-get install -y flatpak flatpak-builder gnome-keyring libsecret-tools
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           kde=$(jq -er '."runtime-version"' opennow-qt/packaging/flatpak/io.github.opencloudgaming.OpenNOW.json)
           runtimes=(
@@ -111,6 +111,11 @@ jobs:
           flatpak install --user --noninteractive -y "$FLATPAK_BUNDLE"
           test "$(flatpak info --user --show-ref io.github.opencloudgaming.OpenNOW)" = "app/io.github.opencloudgaming.OpenNOW/$FLATPAK_ARCH/master"
           python3 opennow-qt/packaging/verify_flatpak.py
+      - name: Save a made-up sign-in in a real keyring from the installed Flatpak
+        run: |
+          HOME=$(mktemp -d) dbus-run-session -- bash -euo pipefail -c '
+            echo -n test | gnome-keyring-daemon --unlock --components=secrets
+            python3 opennow-qt/packaging/verify_flatpak_keyring.py'
       - uses: actions/upload-artifact@v4
         with:
           name: opennow-qt-${{ steps.identity.outputs.version }}-linux-${{ steps.identity.outputs.package_arch }}-flatpak-unsigned

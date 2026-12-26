@@ -1,0 +1,326 @@
+/// Builds the ANNOUNCE body, matching the official bundle client's baseline.
+namespace engine.rtsp
+
+pub const MAX_STREAM_BITRATE_MBPS: u64 = 200
+pub const MAX_STREAM_FPS: u64 = 360
+
+/// What the session and the settings ask of the stream.
+@derive(Eq, Show)
+pub struct AnnounceStream {
+    pub width: u64
+    pub height: u64
+    pub fps: u64
+    pub bitrate_kbps: u64
+    pub codec: str
+    pub dynamic_streaming_mode: u8
+    pub bit_depth: u8
+    pub is_444: bool
+    pub hdr: bool
+}
+
+/// The local transport ANNOUNCE describes. There is no `Show`: it holds the media key.
+pub struct AnnounceParams {
+    pub key: str
+    pub key_id: u32
+    pub port: u16
+    pub address: str
+    pub ufrag: str
+    pub password: str
+    pub fingerprint: str
+    pub video_port: u16
+    pub video_packet_size: u64
+    pub rtcp_on_sctp: bool
+    pub microphone_available: bool
+    pub qos_timings_v5: bool
+    pub unified_socket: bool
+}
+
+priv fn member(profile: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> {
+    match profile { .Some(value) => value.get_view(key), .None => .None }
+}
+
+/// `maxBitrateMbps` in kbps, from 220 kbps up to the 200 Mbps ceiling.
+pub fn advertised_bitrate_kbps(settings: std.json.Value) -> u64 {
+    let mbps: f64 = 75.0
+    if settings.get_view("maxBitrateMbps") is .Some(value) {
+        if value.as_f64() is .Some(number) { if std.f64.is_finite(number) { mbps = number } }
+    }
+    if mbps < 0.22 { mbps = 0.22 }
+    if mbps > MAX_STREAM_BITRATE_MBPS.to_f64() { mbps = MAX_STREAM_BITRATE_MBPS.to_f64() }
+    std.f64.round(mbps * 1000.0).to_u64()
+}
+
+/// The accepted profile's text for `key`, else the setting's.
+priv fn accepted_text(profile: Option<view std.json.Value>, settings: std.json.Value, key: str) -> Option<str> {
+    if member(profile, key) is .Some(value) { if value.as_str() is .Some(s) { return .Some(s.clone()) } }
+    engine.json.str_at(settings, key)
+}
+
+pub fn resolution(profile: Option<view std.json.Value>, settings: std.json.Value) -> (u64, u64) {
+    let value = accepted_text(profile, settings, "resolution") ?? "1920x1080"
+    let .Some((w, h)) = engine.text.split_once_either(value, 'x', 'X') else { return (1920, 1080) }
+    let .Some(width) = engine.text.parse_u64(w) else { return (1920, 1080) }
+    let .Some(height) = engine.text.parse_u64(h) else { return (1920, 1080) }
+    (width, height)
+}
+
+pub fn negotiated_fps(profile: Option<view std.json.Value>, settings: std.json.Value) -> u64 {
+    let fps: Option<u64> = .None
+    if member(profile, "fps") is .Some(value) { fps = value.as_u64() }
+    if fps is .None { fps = engine.json.u64_at(settings, "fps") }
+    std.num.clamp(fps ?? 60, 30, MAX_STREAM_FPS)
+}
+
+pub fn negotiated_codec(profile: Option<view std.json.Value>, settings: std.json.Value) -> str {
+    std.text.ascii_upper_str(accepted_text(profile, settings, "codec") ?? "H264")
+}
+
+/// The dynamic quality policy. The official client never sends it to CloudMatch, so a negotiated
+/// value can only be a server override; otherwise the live `saveBandwidth` setting decides.
+pub fn negotiated_dynamic_streaming_mode(profile: Option<view std.json.Value>, settings: std.json.Value) -> u8 {
+    if member(profile, "dynamicStreamingMode") is .Some(value) {
+        if value.as_u64() is .Some(policy) { if policy <= 3 { return policy.to_u8() } }
+    }
+    if settings.get_view("saveBandwidth") is .Some(value) { if value.as_bool() ?? false { return 1 } }
+    0
+}
+
+/// NVST color encoding, matching the official wire format: depth is literal (8 or 10) and chroma
+/// is the 4:4:4 flag. `chroma_format_idc` values are not the wire enum: seats end a 10-bit session
+/// that carries them with 0x800e8605. `dynamicRangeMode` is sent only for HDR.
+fn announce_color_lines(stream: AnnounceStream) -> Vec<str> {
+    let lines: Vec<str> = [
+        "a=x-nv-video[0].bitDepth:${stream.bit_depth}",
+        "a=x-nv-video[0].chromaFormat:${flag(stream.is_444)}",
+    ]
+    if stream.hdr { lines.push("a=x-nv-video[0].dynamicRangeMode:1") }
+    lines
+}
+
+priv fn flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+pub fn build_announce(stream: AnnounceStream, params: AnnounceParams) -> str {
+    let minimum_bitrate = std.num.min(stream.bitrate_kbps, 1000)
+    let format: u8 = if std.text.eq_ignore_ascii_case(stream.codec, "AV1") { 2 }
+        else if std.text.eq_ignore_ascii_case(stream.codec, "H265") || std.text.eq_ignore_ascii_case(stream.codec, "HEVC") { 1 }
+        else { 0 }
+    let pacing_delay: u64 = if stream.fps >= 100 { 4000 } else { 2000 }
+    let lines: Vec<str> = [
+        "v=0",
+        "o=unknown 0 14 IN IPv4 127.0.0.1",
+        "s=NVIDIA Streaming Client",
+        "a=x-nv-video[0].clientViewportWd:${stream.width}",
+        "a=x-nv-video[0].clientViewportHt:${stream.height}",
+        "a=x-nv-video[0].maxCodecProfile:3",
+        "a=x-nv-video[0].maxCodecLevel:51",
+        "a=x-nv-video[0].maxH264Profile:3",
+        "a=x-nv-video[0].maxH264Level:51",
+        "a=x-nv-video[0].updateSplitEncodeStateDynamically:1",
+        "a=x-nv-video[0].packetSize:${params.video_packet_size}",
+        "a=x-nv-video[0].enableRtpNack:1",
+        "a=x-nv-video[0].rtpNackQueueLength:2048",
+        "a=x-nv-video[0].rtpNackQueueMaxPackets:1024",
+        "a=x-nv-video[0].rtpNackMaxPacketCount:64",
+        "a=x-nv-video[0].framePacing.mode:${flag(params.qos_timings_v5) + 1}",
+        "a=x-nv-video[0].framePacing.feedbackMode:${flag(!params.qos_timings_v5)}",
+        "a=x-nv-video[0].maxNumReferenceFrames:0",
+        "a=x-nv-video[0].refPicInvalidation:1",
+        "a=x-nv-general.clientSupportsIntraRefresh:1",
+        "a=x-nv-video[0].prefilterParams.prefilterMode:0",
+        "a=x-nv-video[0].prefilterParams.prefilterModel:4",
+        "a=x-nv-video[0].prefilterParams.denoiseLevel:0",
+        "a=x-nv-video[0].prefilterParams.sharpnessLevel:0",
+        "a=x-nv-video[0].encoderCscMode:2",
+        "a=x-nv-video[0].encoderHdrCscMode:4",
+        "a=x-nv-video[0].mapRtpTimestampsToFrames:0",
+        "a=x-nv-video[0].maxFPS:${stream.fps}",
+        "a=x-nv-video[0].initialBitrateKbps:${stream.bitrate_kbps}",
+        "a=x-nv-video[0].initialPeakBitrateKbps:${stream.bitrate_kbps}",
+        "a=x-nv-vqos[0].bitStreamFormat:$format",
+        "a=x-nv-vqos[0].fec.enable:1",
+        "a=x-nv-vqos[0].fec.rateDropWindow:10",
+        "a=x-nv-vqos[0].fec.minRequiredFecPackets:2",
+        "a=x-nv-vqos[0].fec.repairPercent:20",
+        "a=x-nv-vqos[0].fec.repairMinPercent:20",
+        "a=x-nv-vqos[0].fec.repairMaxPercent:35",
+        "a=x-nv-vqos[0].bllFec.enable:0",
+        "a=x-nv-vqos[0].drc.enable:0",
+        "a=x-nv-vqos[0].dfc.adjustResAndFps:${flag(stream.dynamic_streaming_mode != 0)}",
+        "a=x-nv-vqos[0].calculateAvgVideoStreamingBitrate:1",
+        "a=x-nv-vqos[0].bw.maximumBitrateKbps:${stream.bitrate_kbps}",
+        "a=x-nv-vqos[0].bw.minimumBitrateKbps:$minimum_bitrate",
+        "a=x-nv-vqos[0].drc.bitrateIirFilterFactor:128",
+        "a=x-nv-vqos[0].resControl.bitrateIirFilterFactor:128",
+        "a=x-nv-vqos[0].dynamicStreamingMode:${stream.dynamic_streaming_mode}",
+        "a=x-nv-packetPacing.version:3",
+        "a=x-nv-packetPacing.mode:1",
+        "a=x-nv-packetPacing.numGroups:5",
+        "a=x-nv-packetPacing.maxDelayUs:$pacing_delay",
+        "a=x-nv-packetPacing.minNumPacketsFrame:10",
+        "a=x-nv-packetPacing.minNumPacketsPerGroup:15",
+        "a=x-nv-packetPacing.enableAccurateSleep:1",
+        "a=x-nv-packetPacing.enableSmoothTransition:1",
+        "a=x-nv-packetPacing.allowFpsBasedToggle:1",
+        "a=x-nv-ri.partialReliableThresholdMs:300",
+        "a=x-nv-ri.timestampsEnabled:1",
+        "a=x-nv-ri.useMultipleGamepads:1",
+        "a=x-nv-ri.usePartiallyReliableUdpChannel:0",
+        "a=x-nv-ri.enablePartiallyReliableTransferGamepad:255",
+        "a=x-nv-ri.enablePartiallyReliableTransferHid:-1",
+        "a=x-nv-bwe.useOwdCongestionControl:1",
+        "a=x-nv-general.rtspWebSocketPerConnection:1",
+        "a=x-nv-general.pingIntervalBeforeConnectionMs:20",
+        "a=x-nv-general.pingIntervalAfterConnectionMs:100",
+        "a=x-nv-runtime.audioSrtp:0",
+        "a=x-nv-runtime.micSrtp:0",
+        "a=x-nv-runtime.mouseCursorCapture:3",
+        "a=x-nv-runtime.mimicRemoteCursor:0",
+        "a=x-nv-runtime.videoSrtp:1",
+        "a=x-nv-runtime.encryptionKey:${params.key}",
+        "a=x-nv-runtime.encryptionKeyId:${params.key_id}",
+        "a=x-nv-general.clientPorts.video:0",
+        "a=x-nv-general.clientPorts.audio:0",
+        "a=x-nv-general.clientPorts.mic:0",
+        "a=x-nv-general.clientPorts.control:0",
+        "a=x-nv-general.clientPorts.bundle:0",
+        "a=x-nv-general.clientPorts.session:0",
+        "a=x-nv-general.clientPorts.localAddress:${params.address}",
+        "a=x-nv-general.clientPorts.useReserved:1",
+        "a=x-nv-general.clientPorts.fallbackDynamic:1",
+        "a=x-nv-general.clientBundlePort:${params.port}",
+        "a=x-nv-general.nativeRtcOnBundlePort:1",
+        "a=x-nv-general.rtcVideoOnNativeBundle:0",
+        "a=x-nv-general.rtcAudioOnNativeBundle:1",
+        "a=x-nv-general.rtcDataChannelOnNativeBundle:1",
+        "a=x-nv-general.enableUnifiedSocket:${flag(params.unified_socket)}",
+        "a=x-nv-general.rtcpOnSctp:${flag(params.rtcp_on_sctp)}",
+        "a=x-nv-general.iceUserNameFragmentV2:${params.ufrag}",
+        "a=x-nv-general.icePasswordV2:${params.password}",
+        "a=x-nv-general.dtlsFingerprintV2:${params.fingerprint}",
+        "a=ice-options:trickle",
+        "a=ice-ufrag:${params.ufrag}",
+        "a=ice-pwd:${params.password}",
+        "a=fingerprint:sha-256 ${params.fingerprint}",
+        "a=setup:actpass",
+        "a=candidate:1 1 udp 2122260223 ${params.address} ${params.port} typ host",
+    ]
+    if params.microphone_available {
+        lines.push("a=x-nv-general.rtcMicOnNativeBundle:1")
+        lines.push("a=x-nv-mic.micSsrcConfig.senderSsrc:1")
+    }
+    for line in announce_color_lines(stream) { lines.push(line.clone()) }
+    lines.push("t=0 0")
+    lines.push("m=video ${params.video_port}")
+    lines.push("c=IN IP4 0.0.0.0")
+    lines.push("i=DeviceString, DeviceName")
+    lines.push("")
+    std.text.join(lines, "\r\n")
+}
+
+/// Attributes left out of ANNOUNCE when DESCRIBE already offers the same value.
+priv const SERVER_NEGOTIATED: [str; 53] = [
+    "video[0].updateSplitEncodeStateDynamically",
+    "video[0].enableRtpNack",
+    "video[0].rtpNackQueueLength",
+    "video[0].rtpNackQueueMaxPackets",
+    "video[0].rtpNackMaxPacketCount",
+    "video[0].framePacing.mode",
+    "video[0].framePacing.feedbackMode",
+    "video[0].initialBitrateKbps",
+    "video[0].initialPeakBitrateKbps",
+    "video[0].mapRtpTimestampsToFrames",
+    "vqos[0].fec.enable",
+    "vqos[0].fec.rateDropWindow",
+    "vqos[0].fec.minRequiredFecPackets",
+    "vqos[0].fec.repairPercent",
+    "vqos[0].fec.repairMinPercent",
+    "vqos[0].fec.repairMaxPercent",
+    "vqos[0].bllFec.enable",
+    "vqos[0].drc.enable",
+    "vqos[0].dfc.adjustResAndFps",
+    "vqos[0].calculateAvgVideoStreamingBitrate",
+    "vqos[0].bw.minimumBitrateKbps",
+    "vqos[0].drc.bitrateIirFilterFactor",
+    "vqos[0].resControl.bitrateIirFilterFactor",
+    "packetPacing.version",
+    "packetPacing.mode",
+    "packetPacing.numGroups",
+    "packetPacing.maxDelayUs",
+    "packetPacing.minNumPacketsFrame",
+    "packetPacing.minNumPacketsPerGroup",
+    "packetPacing.enableAccurateSleep",
+    "packetPacing.enableSmoothTransition",
+    "packetPacing.allowFpsBasedToggle",
+    "ri.partialReliableThresholdMs",
+    "ri.timestampsEnabled",
+    "ri.useMultipleGamepads",
+    "ri.usePartiallyReliableUdpChannel",
+    "ri.enablePartiallyReliableTransferGamepad",
+    "ri.enablePartiallyReliableTransferHid",
+    "bwe.useOwdCongestionControl",
+    "general.rtspWebSocketPerConnection",
+    "general.pingIntervalBeforeConnectionMs",
+    "general.pingIntervalAfterConnectionMs",
+    "runtime.audioSrtp",
+    "runtime.micSrtp",
+    "runtime.videoSrtp",
+    "general.nativeRtcOnBundlePort",
+    "general.rtcVideoOnNativeBundle",
+    "general.rtcAudioOnNativeBundle",
+    "general.rtcDataChannelOnNativeBundle",
+    "general.enableUnifiedSocket",
+    "general.rtcpOnSctp",
+    "video[0].refPicInvalidation",
+    "general.clientSupportsIntraRefresh",
+]
+
+priv fn is_server_negotiated(name: str) -> bool {
+    for known in SERVER_NEGOTIATED { if known == name { return true } }
+    false
+}
+
+/// Whether two attribute values are the same text or the same integer.
+priv fn same_value(server: str, client: str) -> bool {
+    if server == client { return true }
+    let .Some(a) = engine.text.parse_i64(server) else { return false }
+    let .Some(b) = engine.text.parse_i64(client) else { return false }
+    a == b
+}
+
+/// The server's value for each attribute in `SERVER_NEGOTIATED`, by lower-case name.
+priv fn server_values(describe: str) -> Vec<(str, str)> {
+    let known: Vec<str> = []
+    for name in SERVER_NEGOTIATED { known.push(std.text.ascii_lower_str(name)) }
+    let out: Vec<(str, str)> = []
+    for line in downstream_lines(describe) {
+        let .Some(attribute) = engine.text.strip_prefix(line, "a=") else { continue }
+        let .Some((full, raw)) = engine.text.split_once(attribute, ":") else { continue }
+        let value = engine.text.trim(raw)
+        let name = std.text.ascii_lower_str(engine.text.strip_prefix(full, "x-nv-") ?? full.clone())
+        if value == "" || !known.contains(name) { continue }
+        let seen = out.find_index { entry => entry.0 == name }
+        if seen is .Some(i) { out[i] = (name, value) } else { out.push((name, value)) }
+    }
+    out
+}
+
+/// Drops the lines whose value only repeats the server's offer.
+pub fn omit_server_announce_attributes(announce: str, describe: str) -> str {
+    let server = server_values(describe)
+    let filtered: str = ""
+    for line in engine.text.split_inclusive(announce, "\r\n") {
+        if engine.text.strip_prefix(line, "a=x-nv-") is .Some(attribute) {
+            if engine.text.split_once(attribute, ":") is .Some(pair) {
+                if is_server_negotiated(pair.0) {
+                    let name = std.text.ascii_lower_str(pair.0)
+                    let index = server.find_index { entry => entry.0 == name }
+                    if index is .Some(i) {
+                        if same_value(server[i].1, engine.text.trim(pair.1)) { continue }
+                    }
+                }
+            }
+        }
+        filtered.push(line)
+    }
+    filtered
+}

@@ -1,0 +1,179 @@
+namespace webrtc.format
+
+priv const NINETY: webrtc.media.Frequency = webrtc.media.Frequency.NINETY_KHZ
+
+priv fn pt(value: u8) -> webrtc.media.Pt { webrtc.media.Pt.new(value) }
+
+/// The codec of a payload type RFC 3551 assigns, for the four str0m knows.
+pub fn CodecSpec.from_static_pt(pt: webrtc.media.Pt) -> Option<CodecSpec> {
+    match pt.value {
+        0 => .Some(CodecSpec { codec: .PCMU, clock_rate: webrtc.media.Frequency.EIGHT_KHZ })
+        8 => .Some(CodecSpec { codec: .PCMA, clock_rate: webrtc.media.Frequency.EIGHT_KHZ })
+        9 => .Some(CodecSpec { codec: .G722, clock_rate: webrtc.media.Frequency.SIXTEEN_KHZ })
+        13 => .Some(CodecSpec { codec: .CN, clock_rate: webrtc.media.Frequency.EIGHT_KHZ })
+        _ => .None
+    }
+}
+
+/// An empty list. [[CodecConfig.new_with_defaults]] has every codec str0m turns on.
+pub fn CodecConfig.empty() -> CodecConfig { CodecConfig { params: [] } }
+
+/// Opus, VP8, H264, H265, VP9 and AV1, in that order.
+pub fn CodecConfig.new_with_defaults() -> CodecConfig {
+    let c = CodecConfig.empty()
+    c.enable_opus(true)
+    c.enable_vp8(true)
+    c.enable_h264(true)
+    c.enable_h265(true)
+    c.enable_vp9(true)
+    c.enable_av1(true)
+    c
+}
+
+pub fn CodecConfig.clear(mut c: CodecConfig) { c.params.clear() }
+
+pub fn CodecConfig.add_config(mut c: CodecConfig, pt: webrtc.media.Pt, resend: Option<webrtc.media.Pt>, codec: Codec, clock_rate: webrtc.media.Frequency, channels: Option<u8>, format: FormatParams) {
+    c.params.push(PayloadParams.new(pt, resend, CodecSpec { codec, clock_rate, channels, format }))
+}
+
+pub fn CodecConfig.add_h264(mut c: CodecConfig, pt: webrtc.media.Pt, resend: Option<webrtc.media.Pt>, packetization_mode: bool, profile_level_id: u32) {
+    let format = FormatParams {
+        level_asymmetry_allowed: .Some(true)
+        packetization_mode: .Some(if packetization_mode { 1 } else { 0 })
+        profile_level_id: .Some(profile_level_id)
+    }
+    c.add_config(pt, resend, .H264, NINETY, .None, format)
+}
+
+/// Numbers that name no H.265 profile, tier or level mean Main, Main tier, level 3.1.
+pub fn CodecConfig.add_h265(mut c: CodecConfig, pt: webrtc.media.Pt, resend: Option<webrtc.media.Pt>, profile_id: u8, tier_flag: u8, level_id: u8) {
+    let ptl = H265ProfileTierLevel.new(profile_id, tier_flag, level_id) ?? H265ProfileTierLevel.FALLBACK
+    c.add_config(pt, resend, .H265, NINETY, .None, FormatParams { h265_profile_tier_level: .Some(ptl) })
+}
+
+/// Numbers that name no H.266 profile, tier or level mean Main 10, Main tier, level 3.1.
+pub fn CodecConfig.add_h266(mut c: CodecConfig, pt: webrtc.media.Pt, resend: Option<webrtc.media.Pt>, profile_id: u8, tier_flag: u8, level_id: u8) {
+    let ptl = H266ProfileTierLevel.new(profile_id, tier_flag, level_id) ?? H266ProfileTierLevel.FALLBACK
+    c.add_config(pt, resend, .H266, NINETY, .None, FormatParams { h266_profile_tier_level: .Some(ptl) })
+}
+
+priv fn drop_codec(mut c: CodecConfig, codec: Codec) { c.params.retain { p => p.spec.codec != codec } }
+
+priv fn set_static(mut c: CodecConfig, enabled: bool, codec: Codec, value: u8) {
+    drop_codec(mut c, codec)
+    if !enabled { return }
+    if CodecSpec.from_static_pt(pt(value)) is .Some(spec) { c.params.push(PayloadParams.new(pt(value), .None, spec)) }
+}
+
+pub fn CodecConfig.enable_pcmu(mut c: CodecConfig, enabled: bool) { set_static(mut c, enabled, .PCMU, 0) }
+pub fn CodecConfig.enable_pcma(mut c: CodecConfig, enabled: bool) { set_static(mut c, enabled, .PCMA, 8) }
+pub fn CodecConfig.enable_g722(mut c: CodecConfig, enabled: bool) { set_static(mut c, enabled, .G722, 9) }
+pub fn CodecConfig.enable_comfort_noise(mut c: CodecConfig, enabled: bool) { set_static(mut c, enabled, .CN, 13) }
+
+pub fn CodecConfig.enable_opus(mut c: CodecConfig, enabled: bool) {
+    drop_codec(mut c, .Opus)
+    if !enabled { return }
+    c.add_config(pt(111), .None, .Opus, webrtc.media.Frequency.FORTY_EIGHT_KHZ, .Some(2), FormatParams { min_p_time: .Some(10), use_inband_fec: .Some(true) })
+}
+
+pub fn CodecConfig.enable_vp8(mut c: CodecConfig, enabled: bool) {
+    drop_codec(mut c, .Vp8)
+    if enabled { c.add_config(pt(96), .Some(pt(97)), .Vp8, NINETY, .None, FormatParams {}) }
+}
+
+/// Payload type, retransmission type, packetization mode 1, and profile-level-id.
+priv const H264_CONFIGS: [(u8, u8, bool, u32); 7] = [
+    (127, 121, true, 0x42001f), (125, 107, false, 0x42001f), (108, 109, true, 0x42e01f), (124, 120, false, 0x42e01f),
+    (123, 119, true, 0x4d001f), (35, 36, false, 0x4d001f), (114, 115, true, 0x64001f),
+]
+
+pub fn CodecConfig.enable_h264(mut c: CodecConfig, enabled: bool) {
+    drop_codec(mut c, .H264)
+    if !enabled { return }
+    for (main, rtx, mode, profile) in H264_CONFIGS { c.add_h264(pt(main), .Some(pt(rtx)), mode, profile) }
+}
+
+/// Main profile, Main tier, level 6.0.
+pub fn CodecConfig.enable_h265(mut c: CodecConfig, enabled: bool) {
+    drop_codec(mut c, .H265)
+    if enabled { c.add_h265(pt(102), .Some(pt(103)), 1, 0, 180) }
+}
+
+/// Main 10 profile, Main tier, level 6.0.
+pub fn CodecConfig.enable_h266(mut c: CodecConfig, enabled: bool) {
+    drop_codec(mut c, .H266)
+    if enabled { c.add_h266(pt(104), .Some(pt(105)), 1, 0, 96) }
+}
+
+pub fn CodecConfig.enable_vp9(mut c: CodecConfig, enabled: bool) {
+    drop_codec(mut c, .Vp9)
+    if !enabled { return }
+    c.add_config(pt(98), .Some(pt(99)), .Vp9, NINETY, .None, FormatParams { profile_id: .Some(0) })
+    c.add_config(pt(100), .Some(pt(101)), .Vp9, NINETY, .None, FormatParams { profile_id: .Some(2) })
+}
+
+pub fn CodecConfig.enable_av1(mut c: CodecConfig, enabled: bool) {
+    drop_codec(mut c, .Av1)
+    if enabled { c.add_config(pt(45), .Some(pt(46)), .Av1, NINETY, .None, FormatParams {}) }
+}
+
+/// Our description of the format `params` names; the last one when several fit equally.
+pub fn CodecConfig.match_params(c: CodecConfig, params: PayloadParams) -> Option<PayloadParams> { best_match(params, c.params) }
+
+/// The payload type to send with: the remote's when it receives, else ours.
+pub fn CodecConfig.sdp_match_remote(c: CodecConfig, remote: PayloadParams, remote_dir: webrtc.media.Direction) -> Option<webrtc.media.Pt> {
+    let .Some(ours) = c.match_params(remote) else { return .None }
+    .Some(if remote_dir.sdp_is_receiving() { remote.pt } else { ours.pt })
+}
+
+pub fn CodecConfig.all_for_kind(c: CodecConfig, kind: webrtc.media.MediaKind) -> Vec<PayloadParams> {
+    let out: Vec<PayloadParams> = []
+    for p in c.params {
+        if if kind.is_video() { p.spec.codec.is_video() } else { p.spec.codec.is_audio() } { out.push(p) }
+    }
+    out
+}
+
+pub fn CodecConfig.has_pt(c: CodecConfig, pt: webrtc.media.Pt) -> bool {
+    for p in c.params { if p.pt == pt { return true } }
+    false
+}
+
+/// Settles payload types with the peer: theirs replace ours, and ours move out of the way. Rust panics where
+/// this fails, which a peer can cause by giving two codecs one payload type; the config is unchanged then.
+pub fn CodecConfig.update_params(mut c: CodecConfig, remote: [PayloadParams], remote_dir: webrtc.media.Direction) fails { webrtc.sdp.SdpError } {
+    let params = c.params.clone()
+    let claims = Claims { taken: [false; 128], open: [false; 256] }
+    for p in params {
+        if p.locked {
+            claim(mut claims, p.pt)?
+            if p.resend is .Some(rtx) { claim(mut claims, rtx)? }
+        } else {
+            claims.open[p.pt.value] = true
+            if p.resend is .Some(rtx) { claims.open[rtx.value] = true }
+        }
+    }
+    let controlling = !remote_dir.sdp_is_receiving()
+    for i in 0..params.len() {
+        let p = params[i]
+        update_param(mut p, remote, controlling, mut claims)?
+        params[i] = p
+    }
+    for i in 0..params.len() {
+        let p = params[i]
+        if p.locked { continue }
+        if claims.taken[p.pt.value] {
+            p.pt = take_free(mut claims)?
+            claim(mut claims, p.pt)?
+        }
+        if p.resend is .Some(rtx) {
+            if claims.taken[rtx.value] {
+                let free = take_free(mut claims)?
+                p.resend = .Some(free)
+                claim(mut claims, free)?
+            }
+        }
+        params[i] = p
+    }
+    c.params = move params
+}

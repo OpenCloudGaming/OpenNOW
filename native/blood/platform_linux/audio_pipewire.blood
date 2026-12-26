@@ -1,0 +1,188 @@
+/// Playback through a `pw-cat` child that reads raw PCM from a pipe.
+namespace platform_linux
+
+priv const PIPEWIRE_RESTART_INTERVAL_NS: u64 = 5_000_000_000
+priv const PIPEWIRE_LEAD_MS: u64 = 40
+/// pw-cat drains its pipe only in real time, so audio queued past the lead is permanent latency.
+/// Past this, the sink drops new audio until the pipe is back at the lead.
+priv const PIPEWIRE_MAX_QUEUED_MS: u64 = 2 * PIPEWIRE_LEAD_MS
+priv const PIPEWIRE_NODE_LATENCY: str = "10ms"
+priv const PIPEWIRE_STALLED: str = "pw-cat input did not drain within 250 ms"
+priv const SAMPLE_BYTES: u64 = 4
+
+linear struct PipeWireSink {
+    command: sys.Command
+    child: Option<sys.Child>
+    last_restart: Option<u64>
+    muted: Shared<std.sync.Atomic<bool>>
+    /// Zeroed bytes to write instead of PCM while muted. It limits how much one write takes.
+    silence: Vec<u8>
+    /// Silence written before the PCM when the pipe runs low.
+    lead: Vec<f32>
+    /// The most samples the pipe may hold before new ones are dropped.
+    max_queued: u64
+    /// Since when samples are being dropped.
+    trimming_since: Option<u64>
+    channels: u64
+}
+
+fn PipeWireSink.open(config: AudioConfig, muted: Shared<std.sync.Atomic<bool>>) -> PipeWireSink needs { Host } fails { Error } {
+    let target = config.output_name("pipewire:")
+    if target is .Some(_) { require_device(config.output_device, pipewire_devices()?)? }
+    if !pipewire_socket_exists() {
+        fail Error.unavailable(.PipeWire, "the PipeWire socket was not found under XDG_RUNTIME_DIR")
+    }
+    let .Some(program) = sys.find_in_path("pw-cat") else {
+        fail Error.unavailable(.PipeWire, "pw-cat was not found in PATH")
+    }
+    let help = command_output(sys.Command { program: program.clone(), args: ["--help"] }, 250)?
+    let args: Vec<str> = []
+    if std.text.from_utf8_lossy(help).contains("--raw") { args.push("--raw") }
+    if target is .Some(name) {
+        args.append_move(["--target", name.clone(), "--properties", "{\"node.dont-fallback\":true,\"node.dont-reconnect\":true}"])
+    }
+    args.append_move([
+        "--playback", "--format", "f32", "--rate", "${config.sample_rate}", "--channels", "${config.channels}",
+        "--latency", PIPEWIRE_NODE_LATENCY, "-",
+    ])
+    let command = sys.Command { program, args }
+    let child = spawn_playback(command)?
+    let samples_per_second = config.sample_rate.to_u64() * config.channels.to_u64()
+    PipeWireSink {
+        command
+        child: .Some(move child)
+        last_restart: .None
+        muted: muted.share()
+        silence: Vec.filled<u8>(samples_per_second * OPUS_MAX_FRAME_MS / 1000 * SAMPLE_BYTES, 0)
+        lead: Vec.filled<f32>(samples_per_second * PIPEWIRE_LEAD_MS / 1000, 0.0)
+        max_queued: samples_per_second * PIPEWIRE_MAX_QUEUED_MS / 1000
+        trimming_since: .None
+        channels: config.channels.to_u64()
+    }
+}
+
+priv fn pipewire_socket_exists() -> bool needs { Host } {
+    let .Some(runtime) = sys.env_bytes(c"XDG_RUNTIME_DIR") else { return false }
+    sys.path_exists(sys.join_path(runtime, "pipewire-0"))
+}
+
+/// Starts `command` with a pipe that never blocks, and checks it is still there 30 ms later.
+fn spawn_playback(command: sys.Command) -> sys.Child needs { Host } fails { Error } {
+    let child = match command.spawn(.Input) {
+        .Ok(started) => started,
+        .Err(code) => fail Error.io(.PipeWire, code),
+    }
+    errdefer child.release()
+    if !sys.set_nonblocking(child.pipe) { fail Error.last_os(.PipeWire) }
+    std.sys.Clock.sleep(std.time.millis(30))
+    match child.try_wait() {
+        .Ok(.Some(status)) => fail Error.unavailable(.PipeWire, "pw-cat exited during startup with $status"),
+        .Ok(.None) => {},
+        .Err(code) => fail Error.io(.PipeWire, code),
+    }
+    child
+}
+
+/// How many samples of lead to write before the next PCM: only when the queue has dropped low
+/// enough that it needs priming.
+fn lead_samples_to_prime(lead_len: u64, queued_samples: u64, channels: u64) -> u64 {
+    if queued_samples >= lead_len / 4 { return 0 }
+    let missing = lead_len - queued_samples
+    std.num.min((missing + channels - 1) / channels * channels, lead_len)
+}
+
+fn PipeWireSink.write(mut p: PipeWireSink, pcm: [f32], cancelled: () -> bool) -> AudioWriteStatus needs { Host } fails { Error } {
+    let .Some(child) = std.mem.take(mut p.child) else { fail .DeviceLost { subsystem: .PipeWire, reason: "pw-cat is not running" } }
+    let written = try p.write_to(mut child, pcm, cancelled)
+    p.replace_child(.Some(move child))
+    written?
+}
+
+priv fn PipeWireSink.write_to(mut p: PipeWireSink, mut child: sys.Child, pcm: [f32], cancelled: () -> bool) -> AudioWriteStatus needs { Host } fails { Error } {
+    match child.try_wait() {
+        .Ok(.Some(status)) => fail .DeviceLost { subsystem: .PipeWire, reason: "pw-cat exited with $status" },
+        .Ok(.None) => {},
+        .Err(code) => fail Error.io(.PipeWire, code),
+    }
+    let queued_samples = match sys.queued_bytes(child.pipe) {
+        .Ok(bytes) => bytes / SAMPLE_BYTES,
+        .Err(code) => fail Error.io(.PipeWire, code),
+    }
+    let prime = lead_samples_to_prime(p.lead.len(), queued_samples, p.channels)
+    if prime > 0 {
+        write_pipewire_pcm({ bytes => pipe_write(child.pipe, bytes) }, p.lead.view_of()[0..prime], p.silence, { => is_muted(p.muted) }, cancelled)?
+    } else if queued_samples > p.max_queued || (p.trimming_since is .Some(_) && queued_samples > p.lead.len()) {
+        let now = std.sys.Clock.now()
+        let since = p.trimming_since ?? now
+        p.trimming_since = .Some(since)
+        if now - since >= AUDIO_WRITE_TIMEOUT_NS { fail .OutputStalled { subsystem: .PipeWire, reason: PIPEWIRE_STALLED } }
+        return .Trimmed
+    }
+    p.trimming_since = .None
+    write_pipewire_pcm({ bytes => pipe_write(child.pipe, bytes) }, pcm, p.silence, { => is_muted(p.muted) }, cancelled)?
+    .Accepted
+}
+
+/// Replaces the child with a new one running the same command, at most once in five seconds.
+fn PipeWireSink.restart(mut p: PipeWireSink) needs { Host } fails { Error } {
+    p.replace_child(.None)
+    let now = std.sys.Clock.now()
+    if p.last_restart is .Some(last) {
+        if now - last < PIPEWIRE_RESTART_INTERVAL_NS {
+            fail Error.unavailable(.PipeWire, "pw-cat failed again within the 5 second recovery interval")
+        }
+    }
+    p.last_restart = .Some(now)
+    p.replace_child(.Some(spawn_playback(p.command)?))
+    p.trimming_since = .None
+}
+
+priv fn PipeWireSink.replace_child(mut p: PipeWireSink, move child: Option<sys.Child>) needs { Host } {
+    let previous = std.mem.replace(mut p.child, move child)
+    if move previous is .Some(old) { old.release() }
+}
+
+fn PipeWireSink.release(move p: PipeWireSink) needs { Host } {
+    let PipeWireSink { child, muted, .. } = move p
+    if move child is .Some(running) { running.release() }
+    muted.release_atomic()
+}
+
+/// What one write to the pipe did.
+enum PipeWrite { Wrote { bytes: u64 }, Interrupted, WouldBlock, Failed { reason: str } }
+
+priv fn pipe_write(fd: i32, bytes: [u8]) -> PipeWrite needs { Host } {
+    let written = sys.write_pipe(fd, bytes)
+    if written >= 0 { return .Wrote { bytes: written.to_u64() } }
+    match sys.errno() {
+        sys.EINTR => .Interrupted,
+        sys.EAGAIN => .WouldBlock,
+        code => .Failed { reason: sys.errno_text(code) },
+    }
+}
+
+/// Writes all of `pcm` with `write`, or `silence` in its place while `muted`. Muting takes effect
+/// only between samples.
+fn write_pipewire_pcm(write: [u8] -> PipeWrite, pcm: [f32], silence: [u8], muted: () -> bool, cancelled: () -> bool) needs { Host } fails { Error } {
+    let bytes = sys.f32_bytes(pcm)
+    let offset: u64 = 0
+    let sample_muted = false
+    let deadline = std.sys.Clock.now() + AUDIO_WRITE_TIMEOUT_NS
+    while offset < bytes.len() {
+        if cancelled() { fail .QueueClosed }
+        if std.sys.Clock.now() >= deadline { fail .OutputStalled { subsystem: .PipeWire, reason: PIPEWIRE_STALLED } }
+        let partial_sample_bytes = offset % SAMPLE_BYTES
+        let end = offset + SAMPLE_BYTES - partial_sample_bytes
+        if partial_sample_bytes == 0 {
+            sample_muted = muted()
+            end = std.num.min(bytes.len(), offset + silence.len())
+        }
+        match write(if sample_muted { silence[0..end - offset] } else { bytes.view_of()[offset..end] }) {
+            .Wrote { bytes: 0 } => fail .DeviceLost { subsystem: .PipeWire, reason: "pw-cat closed its input" },
+            .Wrote { bytes: written } => offset += written,
+            .Interrupted => {},
+            .WouldBlock => std.sys.Clock.sleep(std.time.millis(2)),
+            .Failed { reason } => fail .DeviceLost { subsystem: .PipeWire, reason: reason.clone() },
+        }
+    }
+}

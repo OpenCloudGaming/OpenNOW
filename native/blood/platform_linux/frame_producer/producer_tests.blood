@@ -1,0 +1,324 @@
+namespace platform_linux
+
+priv fn test_render(image: bool, buffer: bool) -> VulkanRenderDevice {
+    VulkanRenderDevice {
+        instance: 1, physical_device: 2, device: 3, queue: 4, queue_family: 0
+        dmabuf_import_enabled: image, dmabuf_buffer_import_enabled: buffer
+    }
+}
+
+priv fn test_format(pixel_format: PixelFormat, width: u32, height: u32) -> StreamFormat fails { Error } {
+    let format = StreamFormat.video_default(width, height)?
+    format.pixel_format = pixel_format
+    format
+}
+
+test "slot counts stay between one and eight" {
+    provide { std.Unsafe } { provide { Host } {
+        for count in [1u32, 8] { LinuxGpuFrameProducer.new(count)?.release() }
+        for count in [0u32, 9] {
+            match try LinuxGpuFrameProducer.new(count) {
+                .Ok(p) => {
+                    p.release()
+                    assert false
+                },
+                .Err(e) => assert e is .InvalidFormat { .. },
+            }
+        }
+    } }
+}
+
+test "render resources are the same only within one producer" {
+    provide { std.Unsafe } { provide { Host } {
+        let first = LinuxGpuFrameProducer.new(3)?
+        defer first.release()
+        let again = first.share()
+        defer again.release()
+        let other = LinuxGpuFrameProducer.new(3)?
+        defer other.release()
+        assert first.resources.same(again.resources)
+        assert !first.resources.same(other.resources)
+    } }
+}
+
+test "NV12 rows are copied without their padding" {
+    provide { std.Unsafe } { provide { Host } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let to = s.reserve(16)
+        copy_plane_rows(FramePlane { data: [1, 2, 3, 4, 5, 6], stride: 3, rows: 2 }, to, 3, 2)
+        assert sys.load_bytes(to, 6) == [1, 2, 3, 4, 5, 6]
+        copy_plane_rows(FramePlane { data: [1, 2, 9, 3, 4, 9], stride: 3, rows: 2 }, to, 2, 2)
+        assert sys.load_bytes(to, 4) == [1, 2, 3, 4]
+    } }
+}
+
+test "the output format keeps the source precision" {
+    assert GpuTextureFormat.for_pixel_format(.Nv12)? == .Rgba8
+    assert GpuTextureFormat.for_pixel_format(.P010)? == .Rgb10A2
+    assert GpuTextureFormat.Rgba8.vulkan_format() == vk.FORMAT_R8G8B8A8_UNORM
+    assert GpuTextureFormat.Rgb10A2.vulkan_format() == vk.FORMAT_A2B10G10R10_UNORM_PACK32
+    assert GpuTextureFormat.Rgba16Float.vulkan_format() == vk.FORMAT_R16G16B16A16_SFLOAT
+    match try GpuTextureFormat.for_pixel_format(.I420) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message() == "invalid media format: unsupported embedded conversion source format I420",
+    }
+}
+
+test "output requires attachment and filtered sampling support" {
+    let bits = [vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT, vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT]
+    let required = bits[0] | bits[1] | bits[2]
+    for format in [GpuTextureFormat.Rgba8, .Rgb10A2, .Rgba16Float] {
+        format.validate_features(required)?
+        for missing in bits {
+            match try format.validate_features(required & ~missing) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.message().contains("embedded ${debug_name(format)} output ("),
+            }
+        }
+    }
+    assert format_feature_names(4097 | 16384) == "SAMPLED_IMAGE | SAMPLED_IMAGE_FILTER_LINEAR | TRANSFER_SRC"
+    assert format_feature_names(0) == ""
+}
+
+test "a slot is reused only for the same extent and precision" {
+    for texture_format in [GpuTextureFormat.Rgba8, .Rgb10A2, .Rgba16Float] {
+        let r = SlotResources {
+            width: 1920, height: 1080, texture_format, framebuffer: 0
+            output: GpuImage { image: 0, memory: 0, view: 0 }
+        }
+        assert r.reusable(1920, 1080, texture_format)
+        assert !r.reusable(1280, 1080, texture_format)
+        assert !r.reusable(1920, 720, texture_format)
+        assert !r.reusable(1920, 1080, if texture_format == .Rgba8 { .Rgb10A2 } else { .Rgba8 })
+    }
+}
+
+test "an unfinished frame is not a render failure and a lost device is not hidden" {
+    TimelineWaits.readiness(vk.SUCCESS)?
+    assert (try TimelineWaits.readiness(vk.TIMEOUT)) is .Err(.FrameNotReady)
+    assert (try TimelineWaits.readiness(vk.ERROR_DEVICE_LOST)) is .Err(.DeviceLost { .. })
+}
+
+test "HDR precision follows the color metadata" {
+    for pixel_format in [PixelFormat.P010, .P410] {
+        let format = test_format(pixel_format, 1920, 1080)?
+        assert GpuTextureFormat.for_stream_format(format)? == .Rgb10A2
+        format.color_transfer = .Pq
+        assert (try LinuxTextureColorSpace.from_format(format)) is .Err(_)
+        format.color_primaries = .Bt2020
+        for (transfer, space) in [(ColorTransfer.Pq, LinuxTextureColorSpace.Pq2020), (.Hlg, .Hlg2020)] {
+            format.color_transfer = transfer
+            assert LinuxTextureColorSpace.from_format(format)? == space
+            assert GpuTextureFormat.for_stream_format(format)? == .Rgba16Float
+        }
+        format.pixel_format = .Nv12
+        assert (try GpuTextureFormat.for_stream_format(format)) is .Err(_)
+        format.pixel_format = pixel_format
+        format.color_transfer = .Sdr
+        assert (try LinuxTextureColorSpace.from_format(format)) is .Err(_)
+    }
+}
+
+priv fn test_image(image: u64, format: i32, size: u32) -> VulkanImage {
+    VulkanImage {
+        image, format, width: size, height: size
+        layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        access: vk.ACCESS_2_SHADER_SAMPLED_READ_BIT
+        semaphore: 12, semaphore_value: 1, queue_family: vk.QUEUE_FAMILY_IGNORED
+    }
+}
+
+/// A finished 4x4 frame on `test_render`'s device.
+priv fn test_direct_frame(pixel_format: PixelFormat) -> VulkanVideoFrame {
+    let ten = pixel_format.is_ten_bit()
+    VulkanVideoFrame {
+        instance: 1, physical_device: 2, device: 3, queue_families: [0]
+        image_usage: vk.IMAGE_USAGE_SAMPLED_BIT, image_flags: 0
+        images: [
+            test_image(10, if ten { vk.FORMAT_R16_UNORM } else { vk.FORMAT_R8_UNORM }, 4),
+            test_image(11, if ten { vk.FORMAT_R16G16_UNORM } else { vk.FORMAT_R8G8_UNORM }, if pixel_format.is_444() { 4 } else { 2 }),
+        ]
+        queue_lock: QueueLock {}, completed_gpu_copy: true, owner: .Nothing
+    }
+}
+
+test "direct conversion accepts only matching planes" {
+    provide { std.Unsafe } { provide { Host } {
+        let render = test_render(false, false)
+        for pixel_format in [PixelFormat.Nv12, .P010, .Nv24, .P410] {
+            let format = test_format(pixel_format, 4, 4)?
+            let frame = test_direct_frame(pixel_format)
+            defer frame.release()
+            let good = frame.images[1]
+            assert (try frame.validate_direct(format, render)) is .Ok(_)
+            let wide = VulkanImage { width: if good.width == 4 { 2 } else { 4 }, ..good }
+            let tall = VulkanImage { height: if good.height == 4 { 2 } else { 4 }, ..good }
+            for bad in [wide, tall, VulkanImage { format: vk.FORMAT_R8G8B8A8_UNORM, ..good }, VulkanImage { image: 10, ..good }] {
+                frame.images[1] = bad
+                assert (try frame.validate_direct(format, render)) is .Err(_)
+            }
+        }
+    } }
+}
+
+test "one multi-planar image needs a mutable format and the matching depth" {
+    provide { std.Unsafe } { provide { Host } {
+        let render = test_render(false, false)
+        for (pixel_format, right, wrong) in [
+            (PixelFormat.Nv12, vk.FORMAT_G8_B8R8_2PLANE_420_UNORM, vk.FORMAT_G8_B8R8_2PLANE_444_UNORM),
+            (.P010, vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, vk.FORMAT_G8_B8R8_2PLANE_420_UNORM),
+            (.Nv24, vk.FORMAT_G8_B8R8_2PLANE_444_UNORM, vk.FORMAT_G8_B8R8_2PLANE_420_UNORM),
+            (.P410, vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
+        ] {
+            let format = test_format(pixel_format, 4, 4)?
+            let frame = test_direct_frame(pixel_format)
+            defer frame.release()
+            frame.images = [test_image(10, right, 4)]
+            assert (try frame.validate_direct(format, render)) is .Err(_)
+            frame.image_flags = vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT
+            assert (try frame.validate_direct(format, render)) is .Ok(_)
+            frame.images = [test_image(10, wrong, 4)]
+            assert (try frame.validate_direct(format, render)) is .Err(_)
+        }
+    } }
+}
+
+test "direct conversion rejects foreign devices, DPB images and exclusive families" {
+    provide { std.Unsafe } { provide { Host } {
+        let render = test_render(false, false)
+        let format = test_format(.Nv12, 4, 4)?
+        let frame = test_direct_frame(.Nv12)
+        defer frame.release()
+        for foreign in [
+            VulkanRenderDevice { instance: 9, ..render }, VulkanRenderDevice { physical_device: 9, ..render },
+            VulkanRenderDevice { device: 9, ..render }, VulkanRenderDevice { queue_family: 9, ..render },
+        ] { assert (try frame.validate_direct(format, foreign)) is .Err(_) }
+        frame.image_usage = vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
+        assert (try frame.validate_direct(format, render)) is .Err(_)
+        frame.image_usage = vk.IMAGE_USAGE_SAMPLED_BIT
+        frame.images[0].queue_family = 1
+        assert (try frame.validate_direct(format, render)) is .Err(_)
+        frame.images[0].queue_family = vk.QUEUE_FAMILY_IGNORED
+        frame.images[0].layout = vk.IMAGE_LAYOUT_UNDEFINED
+        assert (try frame.validate_direct(format, render)) is .Err(_)
+    } }
+}
+
+test "a finished copy still needs its timeline semaphore" {
+    provide { std.Unsafe } { provide { Host } {
+        let frame = test_direct_frame(.Nv12)
+        defer frame.release()
+        assert frame.timeline_waits()? == TimelineWaits { semaphores: [12], values: [1] }
+        for i in 0..2u64 {
+            frame.images[i].semaphore = 0
+            frame.images[i].semaphore_value = 0
+        }
+        assert frame.completed_gpu_copy
+        assert (try frame.timeline_waits()) is .Err(_)
+        assert (try frame.validate_direct(test_format(.Nv12, 4, 4)?, test_render(false, false))) is .Err(_)
+    } }
+}
+
+test "timeline waits keep the latest value per semaphore, in order" {
+    provide { std.Unsafe } { provide { Host } {
+        let frame = test_direct_frame(.Nv12)
+        defer frame.release()
+        frame.images[0].semaphore = 22
+        frame.images[0].semaphore_value = 9
+        frame.images[1].semaphore = 22
+        frame.images[1].semaphore_value = 7
+        assert frame.timeline_waits()? == TimelineWaits { semaphores: [22], values: [9] }
+        frame.images[1].semaphore = 5
+        assert frame.timeline_waits()? == TimelineWaits { semaphores: [5, 22], values: [7, 9] }
+    } }
+}
+
+priv fn test_plane(offset: u64) -> DmaBufPlane { DmaBufPlane { object_index: 0, offset, pitch: 64 } }
+
+/// A frame over descriptor 0, which is never read.
+priv fn test_dmabuf(move layers: Vec<DmaBufLayer>, timestamp_us: u64) -> DecodedVideoFrame fails { Error } {
+    DecodedVideoFrame {
+        format: test_format(.Nv12, 64, 64)?
+        planes: [], vulkan: .None, timestamp_us
+        dmabuf: .Some(DmaBufFrame { objects: [DmaBufObject { fd: 0, size: 8192, format_modifier: 0 }], layers: move layers, owner: .Nothing })
+    }
+}
+
+priv fn test_packed(format: u32) -> Vec<DmaBufLayer> {
+    [DmaBufLayer { format, planes: [test_plane(0), test_plane(4096)] }]
+}
+
+test "DMA-BUF frames without the import contract are always refused" {
+    provide { std.Unsafe } { provide { Host } {
+        let nv12 = test_dmabuf(test_packed(DRM_FORMAT_NV12), 1)?
+        defer nv12.release()
+        let sand = test_dmabuf(test_packed(DRM_FORMAT_P030), 1)?
+        defer sand.release()
+        assert (try nv12.dmabuf_import_route(test_render(false, true))) is .Err(.ImportUnsupported { .. })
+        assert nv12.dmabuf_import_route(test_render(true, false))? == .Image
+        assert (try sand.dmabuf_import_route(test_render(true, false))) is .Err(.ImportUnsupported { .. })
+        assert sand.dmabuf_import_route(test_render(false, true))? == .Sand
+        let cpu = DecodedVideoFrame { format: test_format(.Nv12, 64, 64)?, planes: [], dmabuf: .None, vulkan: .None, timestamp_us: 1 }
+        defer cpu.release()
+        for on in [false, true] { assert cpu.dmabuf_import_route(test_render(on, on))? == .Nothing }
+    } }
+}
+
+test "the DMA-BUF layout requires matching storage in one object" {
+    provide { std.Unsafe } { provide { Host } {
+        let luma = test_plane(0)
+        let chroma = test_plane(2048)
+        for (pixel_format, other, packed, first, second) in [
+            (PixelFormat.Nv12, PixelFormat.P010, DRM_FORMAT_NV12, DRM_FORMAT_R8, DRM_FORMAT_GR88),
+            (.P010, .Nv12, DRM_FORMAT_P010, DRM_FORMAT_R16, DRM_FORMAT_GR1616),
+        ] {
+            let frame = DmaBufFrame { objects: [], layers: [DmaBufLayer { format: packed, planes: [luma, chroma] }], owner: .Nothing }
+            defer frame.release()
+            assert frame.yuv_planes(pixel_format)? == (luma, chroma)
+            for wrong in [other, .Nv24, .P410] { assert (try frame.yuv_planes(wrong)) is .Err(_) }
+            frame.layers = [DmaBufLayer { format: first, planes: [luma] }, DmaBufLayer { format: second, planes: [chroma] }]
+            assert frame.yuv_planes(pixel_format)? == (luma, chroma)
+            frame.layers[1].planes[0].object_index = 1
+            assert (try frame.yuv_planes(pixel_format)) is .Err(_)
+        }
+    } }
+}
+
+test "a device that fails to open is not remembered" {
+    provide { std.Unsafe } { provide { Host } {
+        let null_device = VulkanRenderDevice { instance: 0, physical_device: 0, device: 0, queue: 0, ..test_render(false, false) }
+        let source = Shared.new_mutex(DecodedVideoFrame {
+            format: test_format(.Nv12, 2, 2)?, planes: [], dmabuf: .None, vulkan: .None, timestamp_us: 0
+        })
+        let state = SharedProducerState { render: .Some(null_device), producer: .None }
+        let replacement = VulkanRenderDevice { queue_family: 1, ..null_device }
+        for device in [replacement, null_device] {
+            assert (try state.record(source, 3, device, 0, 0)) is .Err(.InvalidFormat { .. })
+            assert state.render == .None
+            assert state.producer is .None
+        }
+        let SharedProducerState { producer, .. } = move state
+        if move producer is .Some(p) { p.release() }
+        DecodedVideoFrame.release_shared(move source)
+    } }
+}
+
+test "conversion constants match the shader's layout" {
+    provide { std.Unsafe } { provide { Host } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let format = test_format(.Nv12, 1920, 1080)?
+        format.color_matrix = .Bt2020
+        format.color_range = .Full
+        format.chroma_location = .TopLeft
+        let at = format.put_conversion_constants(10, .Some(1088), mut s)
+        let scale: f32 = 1080.0 / 1088.0
+        let x: f32 = 0.5 / 1920.0
+        let y: f32 = 0.5 / 1088.0
+        let one: f32 = 1.0
+        let last_row: f32 = 539.5 / 544.0
+        assert CONVERSION_CONSTANTS_BYTES == 32
+        assert sys.load_u32_all(at, 8) == [one.to_bits(), scale.to_bits(), x.to_bits(), y.to_bits(), 2, 1, 10, last_row.to_bits()]
+    } }
+}

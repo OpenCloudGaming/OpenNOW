@@ -1,0 +1,371 @@
+/// Game artwork kept on disk: a lookup answers at once, and a miss is downloaded in the background.
+namespace core_services.artwork_cache
+
+const CACHE_VERSION: u64 = 1
+const MAX_SOURCE_URL_BYTES: u64 = 4096
+const MAX_BYTES: u64 = 512 * 1024 * 1024
+const MAX_OBJECT_BYTES: u64 = 8 * 1024 * 1024
+const MAX_REDIRECTS: u64 = 5
+const FAILURE_RETRY_BASE_NS: u64 = 30_000_000_000
+const FAILURE_RETRY_MAX_NS: u64 = 30 * 60_000_000_000
+/// How many [[ArtworkCache.work]] loops to run.
+pub const WORKERS: u64 = 3
+
+@derive(Copy)
+priv struct Limits {
+    max_bytes: u64 = MAX_BYTES
+    max_entries: u64 = 4096
+    max_object_bytes: u64 = MAX_OBJECT_BYTES
+    queue_capacity: u64 = 256
+    allow_private_network: bool = false
+}
+
+priv struct FailureState {
+    attempts: u64
+    retry_at: u64
+}
+
+priv linear struct DownloadJob {
+    key: str
+    source_url: str
+    client: base.http.Client
+}
+
+@derive(Copy, Eq)
+priv enum Schedule { Pending, Saturated, RetryLater, Unavailable }
+
+pub struct ArtworkCache {
+    /// `.None` when it could not be made, which leaves only what is already on disk.
+    priv client: Option<base.http.Client>
+    priv store: Store
+    priv limits: Limits
+    /// The keys waiting or being downloaded.
+    priv queued: Mutex<std.Set<str>>
+    priv failures: Mutex<std.Map<str, FailureState>>
+    priv jobs: std.sync.Channel<DownloadJob>
+    priv stopping: std.sync.Atomic<bool>
+}
+
+pub fn ArtworkCache.new(data_dir: str) -> ArtworkCache
+    needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } { with_limits(data_dir, Limits {}) }
+
+priv fn with_limits(data_dir: str, limits: Limits) -> ArtworkCache
+    needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let client: Option<base.http.Client> = match try base.http.Client.new(base.http.Options {
+        connect_timeout: .Some(std.time.seconds(5))
+        timeout: .Some(std.time.seconds(12))
+        idle_timeout: std.time.seconds(30)
+    }) {
+        .Ok(made) => .Some(move made)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("artwork cache: HTTP client initialization failed: ${e.message()}")
+            .None
+        }
+    }
+    let root = core_services.files.join(core_services.files.join(data_dir, "artwork-cache"), "v1")
+    ArtworkCache {
+        client: move client
+        store: open_store(root, limits)
+        limits
+        queued: Mutex.new(std.Set.new())
+        failures: Mutex.new(std.Map.new())
+        jobs: std.sync.Channel.new(limits.queue_capacity)
+        stopping: std.sync.Atomic.new(false)
+    }
+}
+
+/// Ends the [[ArtworkCache.work]] loops, dropping what they had not finished, and saves the index.
+pub fn ArtworkCache.close(a: ArtworkCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    a.stopping.store(true, .Release)
+    a.jobs.close()
+    flush(a.store)
+}
+
+/// Frees the cache once every [[ArtworkCache.work]] loop has returned.
+pub fn ArtworkCache.release(move a: ArtworkCache) needs { base.net.Online } {
+    let ArtworkCache { client, store, limits: _, queued, failures, jobs, stopping: _ } = move a
+    match move client { .Some(c) => base.http.Client.release(move c), .None => {} }
+    release_store(move store)
+    let _ = Mutex.into_inner(move queued)
+    let _ = Mutex.into_inner(move failures)
+    std.sync.Channel.close_drain(move jobs) { move job =>
+        let DownloadJob { client, .. } = move job
+        base.http.Client.release(move client)
+    }
+}
+
+/// Where the artwork at `params.sourceUrl` is: `ready` on disk, `pending` until an `artwork.ready`
+/// event, or `fallback` to the source itself.
+pub fn ArtworkCache.resolve(a: ArtworkCache, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value
+    needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { core_app.Failure } {
+    let given = params.index("sourceUrl")
+    let raw = if given.is_string() { given.str_or("") } else { params.index("url").str_or("") }
+    let source_url = validate_source_url(raw, a.limits.allow_private_network)?
+    let key = base.crypto.sha256_hex(source_url)
+    let rejected = params.index("rejectedRevision")
+    if lookup(a.store, key, if rejected.is_string() { .Some(rejected.str_or("")) } else { .None }) is .Some(cached) {
+        return described(source_url, cached).with("status", core_app.json.string("ready")).into_value()
+    }
+    let .Some(base_client) = a.client else { return fallback(source_url, "cache-unavailable") }
+    let client = core_app.proxy.client_for_settings(base_client, settings)?
+    match schedule(a, DownloadJob { key: move key, source_url: source_url.clone(), client: move client }) {
+        .Pending => core_app.json.Object.new()
+            .with("version", core_app.json.u64(CACHE_VERSION))
+            .with("status", core_app.json.string("pending"))
+            .with("sourceUrl", core_app.json.string(source_url))
+            .into_value()
+        .Saturated => fallback(source_url, "queue-full")
+        .RetryLater => fallback(source_url, "retry-later")
+        .Unavailable => fallback(source_url, "cache-unavailable")
+    }
+}
+
+priv fn described(source_url: str, cached: CachedObject) -> core_app.json.Object {
+    core_app.json.Object.new()
+        .with("version", core_app.json.u64(CACHE_VERSION))
+        .with("sourceUrl", core_app.json.string(source_url))
+        .with("artworkUrl", core_app.json.string(cached.file_url))
+        .with("filePath", core_app.json.string(cached.file_path))
+        .with("revision", core_app.json.string(cached.revision))
+        .with("cached", core_app.json.bool(true))
+}
+
+priv fn remote(source_url: str, reason: str) -> core_app.json.Object {
+    core_app.json.Object.new()
+        .with("version", core_app.json.u64(CACHE_VERSION))
+        .with("sourceUrl", core_app.json.string(source_url))
+        .with("artworkUrl", core_app.json.string(source_url))
+        .with("cached", core_app.json.bool(false))
+        .with("fallbackReason", core_app.json.string(reason))
+}
+
+priv fn fallback(source_url: str, reason: str) -> core_app.json.Value {
+    remote(source_url, reason).with("status", core_app.json.string("fallback")).into_value()
+}
+
+priv fn schedule(a: ArtworkCache, move job: DownloadJob) -> Schedule needs { base.net.Online } {
+    let now = std.sys.Clock.now()
+    let refusal: Option<Schedule> = if !a.store.enabled { .Some(.Unavailable) }
+        else if a.failures.with({ mut failures => (failures.get_cloned(job.key) ?? FailureState { attempts: 0, retry_at: 0 }).retry_at > now }) { .Some(.RetryLater) }
+        else if !a.queued.with({ mut queued => queued.insert(job.key.clone()) }) { .Some(.Pending) }
+        else { .None }
+    if refusal is .Some(answer) {
+        release_job(move job)
+        return answer
+    }
+    match a.jobs.try_send(move job) {
+        .Ok(_) => .Pending
+        .Err(refused) => {
+            let (answer, unsent) = match move refused { .Full(item) => (Schedule.Saturated, move item), .Closed(item) => (Schedule.Unavailable, move item) }
+            a.queued.with { mut queued => let _ = queued.remove(unsent.key) }
+            release_job(move unsent)
+            answer
+        }
+    }
+}
+
+priv fn release_job(move job: DownloadJob) needs { base.net.Online } {
+    let DownloadJob { client, .. } = move job
+    base.http.Client.release(move client)
+}
+
+/// Downloads what [[ArtworkCache.resolve]] queued, passing one `artwork.ready` event for each to
+/// `publish`, until [[ArtworkCache.close]]. Run [[WORKERS]] of these, each in a `fork`.
+pub fn ArtworkCache.work(a: ArtworkCache, publish: (core_app.json.Value) -> ()) needs { base.net.Online, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let .Ok(job) = try a.jobs.recv() else { return }
+        if a.stopping.load(.Acquire) {
+            release_job(move job)
+            continue
+        }
+        let result = try download(a, job)
+        let payload = match result {
+            .Ok(cached) => {
+                a.failures.with { mut failures => let _ = failures.remove(job.key) }
+                described(job.source_url, cached)
+            }
+            .Err(e) => {
+                record_failure(a, job.key)
+                std.sys.Stdio.eprintln("artwork: source=${source_name(job.source_url)} outcome=${e.reason}")
+                remote(job.source_url, e.reason)
+            }
+        }
+        a.queued.with { mut queued => let _ = queued.remove(job.key) }
+        release_job(move job)
+        if a.stopping.load(.Acquire) { continue }
+        publish(core_app.json.Object.new()
+            .with("type", core_app.json.string("event"))
+            .with("name", core_app.json.string("artwork.ready"))
+            .with("payload", payload.into_value())
+            .into_value())
+    }
+}
+
+priv fn source_name(source_url: str) -> str {
+    let parsed: Option<std.url.Url> = try std.url.parse(source_url)
+    let .Some(url) = parsed else { return "other" }
+    match url.host { "img.nvidiagrid.net" => "nvidia", "cdn.cloudflare.steamstatic.com" => "steam", _ => "other" }
+}
+
+/// Doubles the wait after each failure in a row, from thirty seconds to thirty minutes.
+priv fn record_failure(a: ArtworkCache, key: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    a.failures.with { mut failures =>
+        let attempts = (failures.get_cloned(key) ?? FailureState { attempts: 0, retry_at: 0 }).attempts + 1
+        failures.insert(key.clone(), FailureState { attempts, retry_at: now + retry_delay(attempts) })
+    }
+}
+
+priv fn retry_delay(attempts: u64) -> u64 {
+    std.num.min(FAILURE_RETRY_BASE_NS << std.num.min(attempts - 1, 6), FAILURE_RETRY_MAX_NS)
+}
+
+/// Why a download was given up, as the shell and the log name it.
+priv struct Refused { reason: str }
+
+priv fn download(a: ArtworkCache, job: DownloadJob) -> CachedObject needs { base.net.Online, std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    let request = base.http.Request.get(job.source_url)
+    request.header("accept", "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1")
+    let private = a.limits.allow_private_network
+    let sent = try job.client.send_checked(request, { url, hops => redirect_refusal(url, hops, private) }, || a.stopping.load(.Acquire))
+    let response = match move sent { .Ok(r) => move r, .Err(_) => fail Refused { reason: "network-error" } }
+    let temporary = temporary_path(a.store, job.key)
+    let received = try receive(a, mut response, temporary)
+    base.http.Response.release(move response)
+    match move received {
+        .Ok(got) => {
+            if keep(a.store, job.key, got.extension, temporary, got.size) is .Some(cached) { return cached.clone() }
+            let _ = try core_app.files.remove_file(temporary)
+            fail Refused { reason: "storage-error" }
+        }
+        .Err(e) => {
+            let _ = try core_app.files.remove_file(temporary)
+            fail e
+        }
+    }
+}
+
+priv struct Received {
+    extension: str
+    size: u64
+}
+
+/// Checks the response and writes its body to `temporary`.
+priv fn receive(a: ArtworkCache, mut response: base.http.Response, temporary: str) -> Received
+    needs { base.net.Online, std.sys.Fs } fails { Refused } {
+    if !response.is_success() { fail Refused { reason: http_reason(response.status) } }
+    let final_url = std.url.parse(response.url) catch { _ => fail Refused { reason: "unsafe-redirect" } }
+    if url_problem(final_url, a.limits.allow_private_network).is_some() { fail Refused { reason: "unsafe-redirect" } }
+    if (response.content_length() ?? 0) > a.limits.max_object_bytes { fail Refused { reason: "too-large" } }
+    if response.header("content-type") is .Some(named) {
+        let content_type = std.text.ascii_lower_str(named)
+        if !content_type.starts_with("image/") && !content_type.starts_with("application/octet-stream") { fail Refused { reason: "unsupported-content" } }
+    }
+    let fd = std.sys.Fs.open(temporary, .CreateNew) catch { _ => fail Refused { reason: "storage-error" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.with_capacity(32 * 1024)
+    let start: Vec<u8> = []
+    let size: u64 = 0
+    loop {
+        buffer.clear()
+        let count = response.read(mut buffer, 32 * 1024, || a.stopping.load(.Acquire)) catch { _ => fail Refused { reason: "network-error" } }
+        if count == 0 { break }
+        size += count
+        if size > a.limits.max_object_bytes { fail Refused { reason: "too-large" } }
+        for b in buffer.view_of() {
+            if start.len() == 16 { break }
+            start.push(b)
+        }
+        std.sys.Fs.write_all(fd, buffer.view_of()) catch { _ => fail Refused { reason: "storage-error" } }
+    }
+    if size == 0 { fail Refused { reason: "empty-response" } }
+    core_app.files.sync_all(fd) catch { _ => fail Refused { reason: "storage-error" } }
+    Received { extension: sniff_extension(start) ?? fail Refused { reason: "unsupported-content" }, size }
+}
+
+priv fn http_reason(status: u16) -> str {
+    match status {
+        403 => "http-forbidden"
+        404 => "http-not-found"
+        429 => "http-rate-limited"
+        _ => if status >= 500 && status < 600 { "http-upstream-error" } else { "http-error" }
+    }
+}
+
+priv fn redirect_refusal(url: std.url.Url, hops: u64, allow_private_network: bool) -> Option<str> {
+    if hops >= MAX_REDIRECTS { return .Some("too many artwork redirects") }
+    if url_problem(url, allow_private_network).is_some() { .Some("unsafe artwork redirect") } else { .None }
+}
+
+/// The trimmed URL, if artwork may be fetched from it.
+priv fn validate_source_url(raw: str, allow_private_network: bool) -> str fails { core_app.Failure } {
+    let source_url = core_services.text.trim(raw).to_owned()
+    if source_url.is_empty() || source_url.len() > MAX_SOURCE_URL_BYTES {
+        fail core_app.Failure.new("Artwork sourceUrl must be a non-empty HTTP(S) URL")
+    }
+    let url = std.url.parse(source_url) catch { _ => fail core_app.Failure.new("Artwork sourceUrl must be a valid HTTP(S) URL") }
+    if url_problem(url, allow_private_network) is .Some(problem) { fail core_app.Failure.new(problem) }
+    source_url
+}
+
+/// Why artwork must not be fetched from `url`, if so.
+priv fn url_problem(url: std.url.Url, allow_private_network: bool) -> Option<str> {
+    if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() || !url.userinfo.is_empty() {
+        return .Some("Artwork URLs must use HTTP(S) without embedded credentials")
+    }
+    if !allow_private_network && !is_public_host(url.host) { return .Some("Artwork URLs must not target a local or private network") }
+    .None
+}
+
+priv fn is_public_host(host: str) -> bool {
+    if host.starts_with("[") {
+        let parsed: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])
+        return if parsed is .Some(address) { is_public_ipv6(address.octets()) } else { false }
+    }
+    let parsed: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(host)
+    if parsed is .Some(address) { return is_public_ipv4(address.octets()) }
+    let domain = host.clone()
+    while domain.ends_with(".") { domain = domain[..domain.len() - 1].clone() }
+    domain != "localhost" && !domain.ends_with(".localhost") && !domain.ends_with(".local")
+}
+
+priv fn is_public_ipv4(ip: [u8; 4]) -> bool {
+    match ip[0] {
+        0 | 10 | 127 => false
+        100 => ip[1] < 64 || ip[1] > 127
+        169 => ip[1] != 254
+        172 => ip[1] < 16 || ip[1] > 31
+        192 => ip[1] != 168 && !(ip[1] == 0 && ip[2] == 2)
+        198 => ip[1] != 18 && ip[1] != 19 && !(ip[1] == 51 && ip[2] == 100)
+        203 => !(ip[1] == 0 && ip[2] == 113)
+        255 => !(ip[1] == 255 && ip[2] == 255 && ip[3] == 255)
+        first => first < 224 || first > 239
+    }
+}
+
+priv fn is_public_ipv6(ip: [u8; 16]) -> bool {
+    let zeros: u64 = 0
+    while zeros < 16 && ip[zeros] == 0 { zeros += 1 }
+    if zeros == 10 && ip[10] == 0xFF && ip[11] == 0xFF { return is_public_ipv4([ip[12], ip[13], ip[14], ip[15]]) }
+    let unspecified_or_loopback = zeros == 16 || (zeros == 15 && ip[15] == 1)
+    let unique_local = (ip[0] & 0xFE) == 0xFC
+    let link_local = ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80
+    let documentation = ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0D && ip[3] == 0xB8
+    !(unspecified_or_loopback || ip[0] == 0xFF || unique_local || link_local || documentation)
+}
+
+/// The kind of image that starts with these bytes.
+priv fn sniff_extension(start: [u8]) -> Option<str> {
+    if holds(start, 0, [0xFF, 0xD8, 0xFF]) { return .Some("jpg") }
+    if holds(start, 0, [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]) { return .Some("png") }
+    if holds(start, 0, "RIFF") && holds(start, 8, "WEBP") { return .Some("webp") }
+    if holds(start, 0, "GIF87a") || holds(start, 0, "GIF89a") { return .Some("gif") }
+    if holds(start, 4, "ftyp") && (holds(start, 8, "avif") || holds(start, 8, "avis")) { return .Some("avif") }
+    .None
+}
+
+priv fn holds(data: [u8], at: u64, wanted: [u8]) -> bool {
+    if data.len() < at + wanted.len() { return false }
+    for i in 0..wanted.len() { if data[at + i] != wanted[i] { return false } }
+    true
+}

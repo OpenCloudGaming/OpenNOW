@@ -1,0 +1,15 @@
+/// Opus (RFC 7587) and G.711 (RFC 3551): the payload is the codec data.
+namespace webrtc.packet
+
+/// `payload` cut into pieces of at most `mtu` bytes; none when either is empty.
+pub fn packetize_audio(mtu: u64, payload: [u8]) -> Vec<Vec<u8>> {
+    if payload.is_empty() || mtu == 0 { return [] }
+    let out = Vec.with_capacity<Vec<u8>>((payload.len() - 1) / mtu + 1)
+    let at: u64 = 0
+    while at < payload.len() {
+        let end = at + std.num.min(mtu, payload.len() - at)
+        out.push(payload[at..end].to_vec())
+        at = end
+    }
+    out
+}

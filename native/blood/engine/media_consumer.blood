@@ -1,0 +1,123 @@
+/// Hands the frames the transport assembled to the decoder, on its own thread.
+namespace engine
+
+/// Rust's `ENCODED_MEDIA_QUEUE_CAPACITY`.
+priv const QUEUE_CAPACITY: u64 = 32
+priv const REPORT_INTERVAL_NS: u64 = 10_000_000_000
+priv const RECEIVE_POLL_NS: u64 = 250_000_000
+
+/// The thread ends once every sink of its queue is gone, or its media session has ended.
+linear struct MediaConsumer { frames: std.sync.Sink<transport.EncodedMediaFrame>, worker: std.sys.Thread<()> }
+
+priv linear struct ConsumerJob {
+    output: EventSender
+    frames: std.sync.Channel<transport.EncodedMediaFrame>
+    sink: platform.MediaSink
+    presentation: transport.PresentationTimingState
+    generation: u64
+}
+
+priv fn ConsumerJob.release(move j: ConsumerJob) needs { platform.MediaHost } {
+    let ConsumerJob { output, frames, sink, presentation, .. } = move j
+    output.release()
+    std.sync.Channel.release(move frames)
+    sink.release()
+    presentation.release()
+}
+
+/// Fails with the system's reason for refusing a thread.
+fn MediaConsumer.start(output: EventSender, media: platform.MediaSession, presentation: transport.PresentationTimingState, generation: u64) -> Result<MediaConsumer, str> needs { Host } {
+    let frames = std.sync.Channel.new<transport.EncodedMediaFrame>(QUEUE_CAPACITY)
+    let into = frames.sink()
+    let job = ConsumerJob { output: output.share(), frames: move frames, sink: media.sink(), presentation: presentation.share(), generation }
+    let spawned = std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-media-consumer") }, { move j =>
+        j.run()
+        j.release()
+    })
+    match move spawned {
+        .Ok(worker) => .Ok(MediaConsumer { frames: move into, worker: move worker })
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            std.sync.Sink.release(move into)
+            .Err("$error")
+        }
+    }
+}
+
+/// Waits for the thread. End its senders or its media session first.
+fn MediaConsumer.join(move c: MediaConsumer) {
+    let MediaConsumer { frames, worker } = move c
+    std.sync.Sink.release(move frames)
+    std.sys.Thread.join(move worker)
+}
+
+priv struct Tally { video: u64 = 0, audio: u64 = 0, keyframes: u64 = 0, dropped: u64 = 0, paused: u64 = 0 }
+
+priv fn Tally.text(t: Tally) -> str { "video=${t.video} audio=${t.audio} keyframes=${t.keyframes} dropped=${t.dropped} paused=${t.paused}" }
+
+priv fn millis_since(origin: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(origin) / 1_000_000 }
+
+priv fn media_codec(frame: transport.EncodedMediaFrame) -> platform.MediaCodec {
+    match std.text.ascii_lower_str(frame.codec) {
+        "h264" => .H264
+        "h265" | "hevc" => .H265
+        "av1" => .Av1
+        "opus" => .Opus { channels: std.num.clamp(frame.channels ?? 2, 1, 2) }
+        _ => .Unsupported(frame.codec.clone())
+    }
+}
+
+priv fn ConsumerJob.run(j: ConsumerJob) needs { platform.MediaHost, std.sys.Clock, protocol.log.LogSink } {
+    let tally = Tally {}
+    let origin = std.sys.Clock.now()
+    let last_report = origin
+    protocol.log.log_line("INFO", "media-ingress", "consumer started; awaiting assembled media")
+    loop {
+        if std.sys.Clock.now().saturating_sub(last_report) >= REPORT_INTERVAL_NS {
+            protocol.log.log_async("INFO", "media-ingress", "elapsed_ms=${millis_since(origin)} ${tally.text()}")
+            last_report = std.sys.Clock.now()
+        }
+        match j.frames.recv_timeout(RECEIVE_POLL_NS) {
+            .Ok(frame) => if !j.deliver(frame, origin, mut tally) { break }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break
+        }
+    }
+    protocol.log.log_line("INFO", "media-ingress", "consumer stopped elapsed_ms=${millis_since(origin)} ${tally.text()}")
+}
+
+/// `false` once the media session takes no more.
+priv fn ConsumerJob.deliver(j: ConsumerJob, frame: transport.EncodedMediaFrame, origin: u64, mut tally: Tally) -> bool needs { platform.MediaHost, std.sys.Clock, protocol.log.LogSink } {
+    let codec = media_codec(frame)
+    if codec is .Opus { .. } { tally.audio += 1 } else { tally.video += 1 }
+    if frame.keyframe { tally.keyframes += 1 }
+    if tally.video == 1 && !(codec is .Opus { .. }) {
+        protocol.log.log_line("INFO", "media-ingress", "first assembled video bytes=${frame.payload.len()} keyframe=${frame.keyframe} contiguous=${frame.contiguous} elapsed_ms=${millis_since(origin)}")
+    }
+    let is_video = codec is .H264 | .H265 | .Av1
+    if is_video {
+        // Before the push, so that the decoder's first report finds the frame's source.
+        if !frame.contiguous { j.presentation.invalidate_generation(j.generation) }
+        j.presentation.register_source(j.generation, frame.frame_index, frame.rtp_timestamp, frame.clock_rate_hz, frame.sender_timing, std.sys.Clock.now())
+    }
+    let outcome = j.sink.push(platform.EncodedFrame {
+        mid: frame.mid.clone(), codec, data: frame.payload.clone(), frame_index: frame.frame_index, timestamp: frame.rtp_timestamp
+        clock_rate_hz: frame.clock_rate_hz, keyframe: frame.keyframe, contiguous: frame.contiguous, ssrc: frame.ssrc
+    })
+    if is_video && outcome is .Closed | .DroppedOldest | .Paused { j.presentation.invalidate_generation(j.generation) }
+    match outcome {
+        .Queued => {}
+        .Closed => return false
+        .DroppedOldest => tally.dropped += 1
+        .Paused => tally.paused += 1
+        .Unsupported => {
+            tally.dropped += 1
+            let out = engine.json.Object.new()
+            out.set_str("level", "warn")
+            out.set_str("message", "Dropping a frame for a codec not built into native streamer v2")
+            let _ = j.output.send(protocol.event("log", out.finish()))
+        }
+    }
+    true
+}

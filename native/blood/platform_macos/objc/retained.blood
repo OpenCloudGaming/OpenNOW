@@ -1,0 +1,233 @@
+/// Compile-time leak-proof +1 Objective-C ownership (`Id<T>` + `linear struct Retained<T>`).
+///
+/// `Id<T>` is a `linear struct` (`CopyKind.MoveOnly`, no `Clone`) lent strictly by view inside
+/// scoped borrows (`with_id`, `with_sendable_id`, `with_any`) with a `from { f }` ceiling so
+/// borrowed pointers can never be copied, moved out of the closure parameter, or survive `release`.
+namespace objc;
+
+@repr(transparent) priv linear struct ArcRaw { priv raw: u64 }
+/// Linear non-copyable borrowed Objective-C pointer; cannot escape a scoped `with_id` closure.
+@repr(transparent) pub linear struct Id<T> { priv raw: u64 }
+/// Linear `+1` Objective-C owner (pinned to current thread).
+@repr(transparent) pub linear struct Retained<T> { priv raw: u64 }
+
+/// Namespace-private seal token preventing external namespaces from spoofing `ObjcArc`.
+@derive(Copy)
+priv struct ObjcArcSeal {}
+
+pub extern service ArcRuntime {
+    fn retain_raw(obj: ArcRaw) -> Option<ArcRaw> = "objc_retain";
+    fn release_raw(obj: ArcRaw) = "objc_release";
+}
+
+/// Sealed ARC runtime service. External namespaces cannot substitute a leaking layer.
+pub service ObjcArc {
+    priv fn _arc_seal() -> ObjcArcSeal;
+    fn retain_ptr(move obj: ArcRaw) -> Option<ArcRaw>;
+    fn release_ptr(move obj: ArcRaw);
+    fn copy_ptr(move obj: ArcRaw) -> Option<ArcRaw>;
+}
+
+pub layer DarwinArc: ObjcArc needs { ArcRuntime, TryRuntime, Runtime } {
+    fn _arc_seal() -> ObjcArcSeal { ObjcArcSeal {} }
+    fn retain_ptr(move obj: ArcRaw) -> Option<ArcRaw> {
+        let out = ArcRuntime.retain_raw(obj)
+        let ArcRaw { raw } = obj
+        let _ = raw
+        out
+    }
+    fn release_ptr(move obj: ArcRaw) {
+        let ArcRaw { raw } = obj
+        TryRuntime.release(ObjPtr { raw })
+    }
+    fn copy_ptr(move obj: ArcRaw) -> Option<ArcRaw> {
+        let ArcRaw { raw } = obj
+        match immutable_copy(raw) {
+            .Some(copied) => .Some(ArcRaw { raw: copied.raw })
+            .None => .None
+        }
+    }
+}
+
+/// Test-private no-op ARC provider (never exported to external callers).
+priv layer NoopArc: ObjcArc {
+    fn _arc_seal() -> ObjcArcSeal { ObjcArcSeal {} }
+    fn retain_ptr(move obj: ArcRaw) -> Option<ArcRaw> { .Some(obj) }
+    fn release_ptr(move obj: ArcRaw) { let ArcRaw { raw } = obj; let _ = raw }
+    fn copy_ptr(move obj: ArcRaw) -> Option<ArcRaw> { .Some(obj) }
+}
+
+priv fn retain_raw_checked<T>(raw: u64) -> Retained<T> needs { ObjcArc } {
+    objc_check(raw != 0u64)
+    match ObjcArc.retain_ptr(move ArcRaw { raw }) {
+        .Some(kept) => {
+            let ArcRaw { raw: out } = kept
+            objc_check(out != 0u64)
+            Retained<T> { raw: out }
+        }
+        .None => {
+            objc_check(false)
+            Retained<T> { raw: 0u64 }
+        }
+    }
+}
+
+priv fn end_id<T>(move id: Id<T>) { let Id { raw } = id; let _ = raw }
+
+/// Discharge a linear autoreleased `Id<T>` returned directly from an `@objc` call.
+/// Cannot be called on a view-borrowed `Id<T>` inside `with_id` (requires `move`).
+pub fn end_autoreleased<T>(move id: Id<T>) needs { AutoreleasePool } { end_id<T>(move id) }
+
+/// Scoped immutable borrow of `r` as a linear `Id<T>`. Because `Id<T>` is `linear` and lent by
+/// view, `f` cannot copy, move, capture-store, or return `id`, closing UAF past `release` at compile time.
+@inline
+pub fn with_id<T, R: ?Discard>(r: Retained<T>, f: |Id<T>| -> R from { f }) -> R {
+    let id = Id<T> { raw: r.raw }
+    defer end_id<T>(move id)
+    f(id)
+}
+
+/// Scoped upcast of a borrowed `Id<T>` to `Id<AnyObj>` without leaking an untied pointer.
+@inline
+pub fn with_any<T, R: ?Discard>(id: Id<T>, f: |Id<AnyObj>| -> R from { f }) -> R {
+    let any = Id<AnyObj> { raw: id.raw }
+    defer end_id<AnyObj>(move any)
+    f(any)
+}
+
+/// Promote a live borrowed `Id<T>` to an independent `+1` `Retained<T>` via `objc_retain`.
+pub fn retain<T>(id: Id<T>) -> Retained<T> needs { ObjcArc } {
+    retain_raw_checked<T>(id.raw)
+}
+
+/// Consume and release a `+1` `Retained<T>` via `ObjcArc.release_ptr` (under `DarwinArc`,
+/// `TryRuntime.release` / `blood_objc_try_release`, guarding `objc_release` against throwing `-dealloc`).
+pub fn release<T>(move r: Retained<T>) needs { ObjcArc } {
+    let Retained { raw } = r
+    ObjcArc.release_ptr(move ArcRaw { raw })
+}
+
+pub fn retain_clone<T>(r: Retained<T>) -> Retained<T> needs { ObjcArc } {
+    retain_raw_checked<T>(r.raw)
+}
+
+pub fn into_any<T>(move r: Retained<T>) -> Retained<AnyObj> {
+    let Retained { raw } = r
+    Retained<AnyObj> { raw }
+}
+
+pub fn Id.same<T>(a: Id<T>, b: Id<T>) -> bool { a.raw == b.raw }
+pub fn Retained.same<T>(a: Retained<T>, b: Retained<T>) -> bool { a.raw == b.raw }
+
+priv fn mock_retained<T>() -> Retained<T> needs { ObjcArc } {
+    retain_raw_checked<T>(1u64)
+}
+
+/// Namespace-private seal token preventing external files from naming the return type of
+/// `Sendable._sendable_seal` or `ImmutableCopySendable._copy_sendable_seal` to construct a
+/// `SendableRetained<T>` for a non-sendable Objective-C type.
+@derive(Copy)
+priv struct SendableSeal {}
+
+/// Sealed marker trait for Objective-C object types that are intrinsically safe for
+/// cross-thread transfer without defensive `-copy`. Mutable-subclassable Foundation types
+/// (`NsString`, `NsData`) intentionally do NOT implement `Sendable`; convert them via
+/// [`copy_into_sendable`] (`ImmutableCopySendable`), which invokes `-[obj copy]`.
+/// AppKit UI classes (`NsWindow`, `NsView`) implement neither trait.
+pub trait Sendable {
+    priv fn _sendable_seal(x: Self) -> SendableSeal;
+}
+
+/// Sealed marker trait for Foundation value classes (`NsString`, `NsData`) whose Objective-C
+/// type allows mutable subclasses (`NSMutableString`, `NSMutableData`) and therefore requires
+/// an immutable `-copy` snapshot before entering `SendableRetained<T>`.
+pub trait ImmutableCopySendable {
+    priv fn _copy_sendable_seal(x: Self) -> SendableSeal;
+}
+
+/// Thread-safe `+1` Objective-C owner (`linear`, structurally `Portable` via its `u64` handle).
+/// Constructible only for `Sendable` types (`into_sendable`) or via defensive `-copy` on
+/// `ImmutableCopySendable` types (`copy_into_sendable`). `Id<T>` and `Retained<T>` remain
+/// `Pinned` so main-thread AppKit objects can never cross threads.
+@repr(transparent) pub linear struct SendableRetained<T> { priv raw: u64 }
+
+pub fn into_sendable<T: Sendable>(move r: Retained<T>) -> SendableRetained<T> {
+    let Retained { raw } = r
+    SendableRetained<T> { raw }
+}
+
+/// Snapshot `r` via `-[obj copy]` (O(1) retain for already-immutable instances, fresh immutable
+/// copy for `NSMutableString`/`NSMutableData`) and release `r` unconditionally before returning.
+/// Returns `None` if `copy` returns `nil`, is unsupported, or raises an exception.
+pub fn copy_into_sendable<T: ImmutableCopySendable>(move r: Retained<T>) -> Option<SendableRetained<T>> needs { ObjcArc } {
+    let Retained { raw } = r
+    defer ObjcArc.release_ptr(move ArcRaw { raw })
+    let copied = ObjcArc.copy_ptr(move ArcRaw { raw })
+    match copied {
+        .Some(kept) => {
+            let ArcRaw { raw: out } = kept
+            if out == 0u64 { .None } else { .Some(SendableRetained<T> { raw: out }) }
+        }
+        .None => .None
+    }
+}
+
+pub fn from_sendable<T>(move s: SendableRetained<T>) -> Retained<T> {
+    let SendableRetained { raw } = s
+    Retained<T> { raw }
+}
+
+/// Scoped immutable borrow of `s` as a linear `Id<T>` that cannot escape past `sendable_release`.
+@inline
+pub fn with_sendable_id<T, R: ?Discard>(s: SendableRetained<T>, f: |Id<T>| -> R from { f }) -> R {
+    let id = Id<T> { raw: s.raw }
+    defer end_id<T>(move id)
+    f(id)
+}
+
+pub fn SendableRetained.same<T>(a: SendableRetained<T>, b: SendableRetained<T>) -> bool { a.raw == b.raw }
+
+/// Retain-clone an already-verified `SendableRetained<T>` (including immutable-copied `NsString`/`NsData`).
+pub fn sendable_retain_clone<T>(s: SendableRetained<T>) -> SendableRetained<T> needs { ObjcArc } {
+    let Retained { raw } = retain_raw_checked<T>(s.raw)
+    SendableRetained<T> { raw }
+}
+
+pub fn sendable_release<T>(move s: SendableRetained<T>) needs { ObjcArc } {
+    release<T>(from_sendable<T>(move s))
+}
+
+priv fn mock_sendable<T: Sendable>() -> SendableRetained<T> needs { ObjcArc } {
+    into_sendable<T>(mock_retained<T>())
+}
+
+/// Standard phantom markers for thread-safe Apple objects (`Sendable`), copy-on-send Foundation
+/// value classes (`ImmutableCopySendable`), and main-thread AppKit objects.
+/// Note: `MtlTexture` is safe to share across threads for Metal command encoding; callers using
+/// `MTLStorageModeShared` CPU mappings must synchronize host reads/writes externally.
+@derive(Copy)
+pub struct MtlDevice {}
+@derive(Copy)
+pub struct MtlCommandQueue {}
+@derive(Copy)
+pub struct MtlTexture {}
+@derive(Copy)
+pub struct NsString {}
+@derive(Copy)
+pub struct NsData {}
+@derive(Copy)
+pub struct NsUrl {}
+@derive(Copy)
+pub struct DispatchQueue {}
+@derive(Copy)
+pub struct NsWindow {}
+@derive(Copy)
+pub struct NsView {}
+
+impl Sendable for MtlDevice { fn _sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
+impl Sendable for MtlCommandQueue { fn _sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
+impl Sendable for MtlTexture { fn _sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
+impl Sendable for NsUrl { fn _sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
+impl Sendable for DispatchQueue { fn _sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
+impl ImmutableCopySendable for NsString { fn _copy_sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }
+impl ImmutableCopySendable for NsData { fn _copy_sendable_seal(x: Self) -> SendableSeal { SendableSeal {} } }

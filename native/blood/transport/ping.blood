@@ -1,0 +1,62 @@
+/// Matches STUN answers to the requests we sent.
+namespace transport
+
+priv const MAX_PENDING_STREAM_PINGS: u64 = 64
+
+@derive(Copy)
+struct SentPing { transaction: [u8; 12], at: u64 }
+
+/// Round trips of the keepalive pings.
+struct StreamPingTracker { pending: Vec<SentPing> = [] }
+
+fn StreamPingTracker.sent(mut t: StreamPingTracker, transaction: [u8; 12], now: u64) {
+    while t.pending.len() > 0 && (t.pending.len() == MAX_PENDING_STREAM_PINGS || webrtc.since(now, t.pending[0].at) >= STREAM_PING_TIMEOUT_NS) {
+        let _ = t.pending.try_remove(0)
+    }
+    t.pending.push(SentPing { transaction, at: now })
+}
+
+/// The round trip, when `packet` is the first authentic answer to a request that has not expired.
+fn StreamPingTracker.receive(mut t: StreamPingTracker, packet: [u8], source: std.sys.SocketAddr, credentials: NvstStunCredentials, now: u64) -> Option<u64> needs { base.crypto.Native } {
+    if packet.len() < STUN_HEADER_LEN || std.bytes.load_u16_be(packet, 0) != STUN_BINDING_SUCCESS_RESPONSE { return .None }
+    let id = transaction_of(packet)
+    for at in 0..t.pending.len() {
+        if t.pending[at].transaction != id { continue }
+        if !(handle_stun_datagram(packet, source, credentials) is .Handled { response: .None }) { return .None }
+        let sent = t.pending[at].at
+        let _ = t.pending.try_remove(at)
+        if now < sent || now - sent >= STREAM_PING_TIMEOUT_NS { return .None }
+        return .Some(now - sent)
+    }
+    .None
+}
+
+@derive(Copy)
+struct IceRequest { transaction: [u8; 12], answered: bool }
+
+/// Hides repeated answers to one ICE request, which the ICE agent would count as new round trips.
+struct IceResponseTracker { requests: Vec<IceRequest> = [] }
+
+fn IceResponseTracker.sent(mut t: IceResponseTracker, packet: [u8]) {
+    if !looks_like_stun(packet) || std.bytes.load_u16_be(packet, 0) != STUN_BINDING_REQUEST { return }
+    let transaction = transaction_of(packet)
+    for request in t.requests { if request.transaction == transaction { return } }
+    if t.requests.len() == MAX_PENDING_STREAM_PINGS { let _ = t.requests.try_remove(0) }
+    t.requests.push(IceRequest { transaction, answered: false })
+}
+
+/// Whether the ICE agent should see `packet`. Only an authentic second answer is held back.
+fn IceResponseTracker.accept(mut t: IceResponseTracker, packet: [u8], remote_password: str) -> bool needs { base.crypto.Native } {
+    if !looks_like_stun(packet) || std.bytes.load_u16_be(packet, 0) != STUN_BINDING_SUCCESS_RESPONSE { return true }
+    if STUN_HEADER_LEN + std.bytes.load_u16_be(packet, 2).to_u64() != packet.len() { return true }
+    let id = transaction_of(packet)
+    for at in 0..t.requests.len() {
+        if t.requests[at].transaction != id { continue }
+        if !valid_stun_message_integrity(packet, remote_password) { return true }
+        if find_stun_attribute(packet, STUN_ATTR_FINGERPRINT) is .Some(_) && !valid_stun_fingerprint(packet) { return true }
+        let first = !t.requests[at].answered
+        t.requests[at].answered = true
+        return first
+    }
+    true
+}

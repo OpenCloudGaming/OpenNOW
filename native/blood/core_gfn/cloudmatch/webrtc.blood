@@ -1,0 +1,178 @@
+/// Which of a session's connections a WebRTC client signals and sends media to.
+namespace core_gfn.cloudmatch
+
+priv fn reported_webrtc_session(session: core_app.json.Value) -> bool {
+    let request = session.index("sessionRequestData")
+    if request.index("secureRTSPSupported").is_true() { return false }
+    let .Some(metadata) = request.index("metaData").as_array() else { return false }
+    metadata.any({ entry => entry.index("key").is_str("GSStreamerType") && entry.index("value").is_str("WebRTC") })
+}
+
+priv fn reported_native_session(session: core_app.json.Value) -> bool {
+    let request = session.index("sessionRequestData")
+    request.index("secureRTSPSupported").is_true() || wire_is(request.index("streamerVersion"), 14)
+}
+
+/// The array under `key`; empty when there is none.
+priv fn items(value: core_app.json.Ref, key: str) -> Vec<core_app.json.Value> {
+    match value.index(key).as_array() { .Some(found) => found.to_owned(), .None => [] }
+}
+
+priv fn items_of(value: core_app.json.Value, key: str) -> Vec<core_app.json.Value> {
+    match value.index(key).as_array() { .Some(found) => found.to_owned(), .None => [] }
+}
+
+/// The URL itself, once it is a plain `wss` endpoint.
+priv fn webrtc_endpoint(text: str) -> Option<std.url.Url> {
+    let .Some(url) = (try std.url.parse(text)).ok() else { return .None }
+    if url.scheme != "wss" || url.host.is_empty() || !url.userinfo.is_empty() || url.fragment.is_some() { return .None }
+    .Some(url)
+}
+
+pub fn has_webrtc_endpoint(session: core_app.json.Value) -> bool {
+    let signaling = session.index("signalingUrl")
+    let .Some(connections) = session.index("connectionInfo").as_array() else { return false }
+    connections.any({ connection => match webrtc_signaling_endpoint(connection) { .Some(url) => signaling.is_str(url.text), .None => false } })
+}
+
+priv fn uses_rtsp(resource: str) -> bool { resource.starts_with("rtsp://") || resource.starts_with("rtsps://") }
+
+/// Application protocols 1 and 6 mark an NVST descriptor.
+priv fn native_protocol(connection: core_app.json.Value) -> bool {
+    let protocol = value_i64(connection.index("appLevelProtocol"))
+    protocol == .Some(1) || protocol == .Some(6)
+}
+
+priv fn usage_is(connection: core_app.json.Value, usage: i64) -> bool { wire_is(connection.index("usage"), usage) }
+
+/// A usage-14 connection that is not an NVST one in disguise.
+priv fn browser_connection(connection: core_app.json.Value) -> bool {
+    usage_is(connection, 14) && !native_protocol(connection) && !uses_rtsp(connection.index("resourcePath").str_or(""))
+}
+
+priv fn webrtc_signaling_endpoint(connection: core_app.json.Value) -> Option<std.url.Url> {
+    if !usage_is(connection, 14) && !usage_is(connection, 16) { return .None }
+    let resource = connection.index("resourcePath").str_or("")
+    if resource.is_empty() { resource = "/nvst/" }
+    if uses_rtsp(resource) {
+        let after = (resource.find("://") ?? 0) + 3
+        let .Some(url) = (try std.url.parse("wss://${resource[after..]}")).ok() else { return .None }
+        if !url.userinfo.is_empty() || url.fragment.is_some() { return .None }
+        return webrtc_endpoint("wss://${url.host}/nvst/")
+    }
+    if resource.starts_with("wss://") { return webrtc_endpoint(resource) }
+    if resource.starts_with("https://") { return webrtc_endpoint("wss://${resource[8..]}") }
+    if resource.contains("://") || !resource.starts_with("/") { return .None }
+    let .Some(host) = authority_host(connection.index("ip").str_or("")) else { return .None }
+    let port = ""
+    if !usage_is(connection, 16) && !native_protocol(connection) {
+        if value_i64(connection.index("port")) is .Some(number) {
+            if number < 1 || number > 65535 { return .None }
+            port = ":$number"
+        }
+    }
+    webrtc_endpoint("wss://$host$port${path_text(resource)}")
+}
+
+/// The host part `Url::set_ip_host` or `Url::set_host` would store; an unspecified address and
+/// text no host can hold are refused.
+priv fn authority_host(host: str) -> Option<str> {
+    if host.is_empty() { return .None }
+    match parse_ip(host) {
+        .Some(.V4(address)) => return if address.bits() == 0 { .None } else { .Some(host.clone()) }
+        .Some(.V6(address)) => return if address.text() == "::" { .None } else { .Some("[$host]") }
+        .None => {}
+    }
+    let end = host.len()
+    if !host.starts_with("[") || !host.ends_with("]") { end = host.find(":") ?? host.len() }
+    let bytes: [u8] = host[..end]
+    for c in bytes {
+        if c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' || c == '\t' || c == '\n' || c == '\r' { return .None }
+    }
+    if bytes.len() == 0 { .None } else { .Some(host[..end].clone()) }
+}
+
+/// `Url::set_path` encodes what a URL parser would read as a query, a fragment or trailing space.
+priv fn path_text(path: str) -> str {
+    let out = ""
+    for c in path.chars() {
+        if c == '\t' || c == '\n' || c == '\r' { continue }
+        if c == '?' || c == '#' || c <= 0x20 {
+            out.push("%")
+            out.push(std.text.ascii_upper_str(std.text.to_hex([c.to_u8()])))
+        } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn media_connection_info(connection: core_app.json.Value) -> Option<core_app.json.Value> {
+    let resource = connection.index("resourcePath").as_str()
+    let ip = first_string(connection.index("ip"))
+    if ip.is_none() && resource is .Some(path) { ip = host_from_resource(path) }
+    let port = value_i64(connection.index("port"))
+    if port.is_none() && resource is .Some(path) {
+        port = match try std.url.parse(path) {
+            .Ok(url) => match url.port { .Some(number) => .Some(number.to_i64()), .None => .None }
+            .Err(_) => .None
+        }
+    }
+    let .Some(address) = ip else { return .None }
+    let .Some(number) = port else { return .None }
+    if number < 1 || number > 65535 { return .None }
+    .Some(core_app.json.Object.new()
+        .with("ip", core_app.json.string(address))
+        .with("port", core_app.json.i64(number))
+        .with("usage", copy_of(connection, "usage"))
+        .into_value())
+}
+
+/// The first signaling URL, with its connection's address: explicit browser endpoints first, then
+/// any usage 14, then usage 16.
+priv fn signaling_choice(connections: Vec<core_app.json.Value>) -> Option<(std.url.Url, Option<str>)> {
+    for round in 0..3u64 {
+        for connection in connections {
+            let resource = connection.index("resourcePath").str_or("")
+            let wanted = if round == 0 {
+                resource.starts_with("wss://") || resource.starts_with("https://") || browser_connection(connection)
+            } else { usage_is(connection, if round == 1 { 14 } else { 16 }) }
+            if !wanted { continue }
+            if webrtc_signaling_endpoint(connection) is .Some(url) { return .Some((url, first_string(connection.index("ip")))) }
+        }
+    }
+    .None
+}
+
+/// Usage 2, then 17, then the browser connection with the highest port.
+priv fn media_choice(connections: Vec<core_app.json.Value>) -> core_app.json.Value {
+    for usage in [2i64, 17] {
+        for connection in connections {
+            if !usage_is(connection, usage) { continue }
+            if media_connection_info(connection) is .Some(media) { return media }
+        }
+    }
+    let best: core_app.json.Value = .Null
+    for connection in connections {
+        if !browser_connection(connection) { continue }
+        if media_connection_info(connection) is .Some(media) {
+            if (media.index("port").as_i64() ?? 0) >= (best.index("port").as_i64() ?? 0) { best = media }
+        }
+    }
+    best
+}
+
+/// Points a WebRTC session's signaling and media fields at its browser endpoints.
+priv fn select_webrtc_endpoint(mut session: core_app.json.Value) {
+    if !session.index("transportMode").is_str("webrtc") { return }
+    let connections = items_of(session, "connectionInfo")
+    session.set("mediaConnectionInfo", media_choice(connections))
+    let .Some((endpoint, address)) = signaling_choice(connections) else {
+        session.set("signalingUrl", .Null)
+        return
+    }
+    let bare: str = endpoint.host.clone()
+    if bare.starts_with("[") && bare.ends_with("]") { bare = bare[1..bare.len() - 1].clone() }
+    let port = endpoint.port ?? 443
+    session.set("signalingUrl", core_app.json.string(endpoint.text))
+    session.set("serverIp", core_app.json.string(address ?? bare))
+    session.set("signalingServer", core_app.json.string("${endpoint.host}:$port"))
+}

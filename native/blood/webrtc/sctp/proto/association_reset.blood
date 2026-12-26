@@ -1,0 +1,506 @@
+/// Stream reset (RFC 6525). An id carries one generation of a stream after another, so data and
+/// skips that belong to a later generation are kept back until the application has read the earlier one.
+namespace webrtc.sctp.proto
+
+/// Our request to reset streams, kept until the peer answers. An empty list on the wire means all
+/// streams, so `streams` holds the ids it really covered.
+pub struct ResetRequest { pub wire: OutgoingReset, pub streams: Vec<u16> }
+
+@derive(Copy, Eq)
+priv enum ForwardKind { Ordered { last_ssn: u16, new_cumulative_tsn: u32 }, Unordered { new_cumulative_tsn: u32 } }
+
+/// A skip for a generation that is not readable yet. `boundary` is the last TSN of that generation,
+/// or none for the newest.
+@derive(Copy, Eq)
+pub struct DeferredForward { boundary: Option<u32>, kind: ForwardKind }
+
+pub struct ResetState {
+    pub next_rsn: u32
+    pub requests: Vec<ResetRequest>
+    /// The one request that was sent and not answered.
+    pub active: Option<u32>
+    /// Streams the application closed, waiting for their turn.
+    pub queued_streams: Vec<u16>
+    /// The peer's request, while data before its last TSN is missing. A second one is refused.
+    priv peer_request: Option<OutgoingReset>
+    /// Data after the end of a generation that is still in use.
+    pub deferred_data: Vec<DataChunk>
+    priv completed_peer_rsn: Option<u32>
+    pub peer_last_rsn: u32
+    /// Streams whose `Finished` still owes a final event.
+    priv pending_completions: StreamCounts
+    priv failed: StreamCounts
+    /// The last TSN of each generation the application has not finished reading, oldest first.
+    priv retiring: ByStream<Vec<u32>>
+    pub ready_finishes: StreamCounts
+    pub delivered_finishes: StreamCounts
+    pub deferred_forwards: ByStream<Vec<DeferredForward>>
+}
+
+pub fn ResetState.new(next_rsn: u32) -> ResetState {
+    ResetState {
+        next_rsn, requests: [], active: .None, queued_streams: [], peer_request: .None, deferred_data: []
+        completed_peer_rsn: .None, peer_last_rsn: 0, pending_completions: StreamCounts.new(), failed: StreamCounts.new()
+        retiring: ByStream.new(), ready_finishes: StreamCounts.new(), delivered_finishes: StreamCounts.new()
+        deferred_forwards: ByStream.new()
+    }
+}
+
+pub fn ResetState.clear(mut r: ResetState) {
+    r.requests.clear()
+    r.active = .None
+    r.queued_streams.clear()
+    r.peer_request = .None
+    r.deferred_data.clear()
+    r.pending_completions.clear()
+    r.failed.clear()
+    r.retiring.clear()
+    r.ready_finishes.clear()
+    r.delivered_finishes.clear()
+    r.deferred_forwards.clear()
+}
+
+pub fn ResetState.is_retiring(r: ResetState, id: u16) -> bool { r.retiring.contains(id) }
+
+/// Whether a request of ours for this stream is waiting or unanswered.
+pub fn ResetState.in_progress(r: ResetState, id: u16) -> bool {
+    if r.queued_streams.contains(id) { return true }
+    for q in r.requests { if q.wire.affects(id) { return true } }
+    false
+}
+
+/// Whether the stream id must not be written to or opened again yet.
+pub fn ResetState.blocks(r: ResetState, id: u16) -> bool {
+    r.pending_completions.contains(id) || r.failed.contains(id) || r.is_retiring(id) || r.in_progress(id)
+}
+
+pub fn ResetState.find_request(r: ResetState, rsn: u32) -> Option<u64> {
+    r.requests.find_index { q => q.wire.request_sequence_number == rsn }
+}
+
+pub fn ResetState.take_rsn(mut r: ResetState) -> u32 {
+    let rsn = r.next_rsn
+    r.next_rsn = rsn.wrapping_add(1)
+    rsn
+}
+
+priv fn pending_boundary(a: Association, id: u16) -> Option<u32> {
+    if a.reset.peer_request is .Some(q) { if q.affects(id) { return .Some(q.sender_last_tsn) } }
+    .None
+}
+
+priv fn current_boundary(a: Association, id: u16) -> Option<u32> {
+    if a.reset.retiring.find(id) is .Some(i) { return .Some(a.reset.retiring.items[i][0]) }
+    .None
+}
+
+/// Whether data with this TSN belongs to a later generation than the one in use.
+pub fn Association.is_above_reset(a: Association, id: u16, tsn: u32) -> bool {
+    if a.reset.is_retiring(id) { return true }
+    if pending_boundary(a, id) is .Some(last) { return sna32gt(tsn, last) }
+    false
+}
+
+/// Ends the active request, if it is this one.
+priv fn finish_request(mut a: Association, rsn: u32, performed: bool) {
+    if a.reset.active != .Some(rsn) { return }
+    a.reset.active = .None
+    a.will_retransmit_reconfig = false
+    a.timers.stop(.Reconfig)
+    let .Some(i) = a.reset.find_request(rsn) else { return }
+    let .Some(q) = a.reset.requests.try_remove(i) else { return }
+    for id in q.streams { if performed { complete(mut a, id) } else { reset_failed(mut a, id) } }
+}
+
+priv fn reset_failed(mut a: Association, id: u16) {
+    let _ = a.reset.pending_completions.take_one(id)
+    if !a.reset.failed.contains(id) { a.reset.failed.add(id) }
+    a.events.push(.ResetFailed(id))
+}
+
+priv fn complete(mut a: Association, id: u16) {
+    let notify = a.reset.pending_completions.take_one(id)
+    a.reset.failed.remove_all(id)
+    if !a.reset.blocks(id) {
+        if a.streams.find(id) is .Some(i) {
+            if notify && !a.streams.items[i].readable {
+                let _ = a.streams.remove(id)
+            } else {
+                a.streams.items[i].sequence_number = 0
+            }
+        }
+    }
+    if notify { a.events.push(.ResetComplete(id)) }
+}
+
+priv fn respond(mut a: Association, rsn: u32, result: ReconfigResult) {
+    a.send_control(.Reconfig(ReconfigChunk { param_a: .ReconfigResponse(ReconfigResponse { response_sequence_number: rsn, result }) }))
+}
+
+pub fn Association.handle_reconfig_param(mut a: Association, p: Param) fails { ProtoError } {
+    match p {
+        .OutgoingReset(q) => {
+            finish_request(mut a, q.response_sequence_number, true)
+            let rsn = q.request_sequence_number
+            let known = match a.reset.peer_request { .Some(old) => old.request_sequence_number == rsn, .None => false }
+            if !known {
+                if a.reset.completed_peer_rsn is .Some(done) {
+                    if sna32lte(rsn, done) {
+                        respond(mut a, rsn, .SuccessPerformed)
+                        return
+                    }
+                }
+                if a.reset.peer_request.is_some() {
+                    respond(mut a, rsn, .ErrorRequestAlreadyInProgress)
+                    return
+                }
+                if rsn != a.reset.peer_last_rsn.wrapping_add(1) {
+                    respond(mut a, rsn, .ErrorBadSequenceNumber)
+                    return
+                }
+                a.reset.peer_last_rsn = rsn
+                a.reset.peer_request = .Some(q.clone())
+            }
+            evaluate_peer_reset(mut a, true)?
+        }
+        .ReconfigResponse(r) => {
+            if a.reset.active != .Some(r.response_sequence_number) { return }
+            if r.result == .InProgress {
+                a.will_retransmit_reconfig = false
+                a.timers.pause(.Reconfig)
+                return
+            }
+            finish_request(mut a, r.response_sequence_number, r.result == .SuccessNop || r.result == .SuccessPerformed)
+        }
+        _ => { fail .ParameterType }
+    }
+}
+
+/// Tries the peer's waiting request again after the cumulative TSN has moved.
+pub fn Association.reevaluate_peer_reset(mut a: Association) fails { ProtoError } { evaluate_peer_reset(mut a, false)? }
+
+/// Performs the peer's request once everything before its last TSN is here, and resets our side of
+/// the same streams, as RFC 8831 section 6.7 asks for data channels.
+priv fn evaluate_peer_reset(mut a: Association, from_wire: bool) fails { ProtoError } {
+    let .Some(waiting) = a.reset.peer_request else { return }
+    let rsn = waiting.request_sequence_number
+    if !sna32lte(waiting.sender_last_tsn, a.peer_last_tsn) {
+        if from_wire { respond(mut a, rsn, .InProgress) }
+        return
+    }
+    let .Some(q) = std.mem.replace(mut a.reset.peer_request, .None) else { return }
+    let reset_all = q.stream_identifiers.is_empty()
+    let ids = if reset_all { a.streams.ids.clone() } else { q.stream_identifiers.clone() }
+    ids.sort_unstable()
+    ids.dedup()
+    ids.retain { id => a.streams.contains(id) }
+    for id in ids { retire_stream(mut a, id, q.sender_last_tsn) }
+    if !ids.is_empty() {
+        let ours = a.reset.take_rsn()
+        let wire = OutgoingReset {
+            request_sequence_number: ours
+            response_sequence_number: rsn
+            sender_last_tsn: a.my_next_tsn.wrapping_sub(1)
+            stream_identifiers: if reset_all { [] } else { ids.clone() }
+        }
+        a.reset.requests.push(ResetRequest { wire, streams: ids })
+        a.control.push_back(.Reset(ours))
+    }
+    release_deferred(mut a)?
+    respond(mut a, rsn, .SuccessPerformed)
+    a.reset.completed_peer_rsn = .Some(rsn)
+}
+
+priv fn queue_finished(mut a: Association, id: u16, ready: bool) {
+    a.events.push(.Finished(id))
+    a.reset.pending_completions.add(id)
+    if ready { a.reset.ready_finishes.add(id) }
+}
+
+/// Ends a generation at `last_tsn`, but keeps what the application has not read.
+priv fn retire_stream(mut a: Association, id: u16, last_tsn: u32) {
+    let already = a.reset.retiring.find(id)
+    let unread = false
+    if a.streams.find(id) is .Some(i) { unread = a.streams.items[i].readable && a.streams.items[i].reassembly.n_bytes != 0 }
+    if already.is_none() && !unread {
+        let _ = a.reset.deferred_forwards.remove(id)
+        let _ = a.streams.remove(id)
+        queue_finished(mut a, id, true)
+        return
+    }
+    if a.reset.deferred_forwards.find(id) is .Some(i) {
+        for f in mut a.reset.deferred_forwards.items[i] { if f.boundary.is_none() { f.boundary = .Some(last_tsn) } }
+    }
+    match already {
+        .Some(i) => { a.reset.retiring.items[i].push(last_tsn) }
+        .None => { let _ = a.reset.retiring.add(id, [last_tsn]) }
+    }
+    queue_finished(mut a, id, false)
+}
+
+/// Called when the application has read all of a stream: drops a finished generation and brings in
+/// the data of the next.
+pub fn Association.finish_retiring_stream(mut a: Association, id: u16) fails { ProtoError } {
+    if !a.reset.is_retiring(id) { return }
+    let readable = true
+    let writable = true
+    if a.streams.find(id) is .Some(i) {
+        readable = a.streams.items[i].readable
+        writable = a.streams.items[i].writable
+    }
+    let _ = a.streams.remove(id)
+    loop {
+        let .Some(i) = a.reset.retiring.find(id) else { return }
+        let done = a.reset.retiring.items[i][0]
+        a.reset.retiring.items[i].drop_front(1)
+        discard_forwards_through(mut a, id, done)
+        a.reset.ready_finishes.add(id)
+        if a.reset.retiring.items[i].is_empty() {
+            let _ = a.reset.retiring.remove(id)
+            release_deferred(mut a)?
+            restrict_stream(mut a, id, readable, writable)
+            return
+        }
+        let next = a.reset.retiring.items[i][0]
+        release_generation(mut a, id, done, next)?
+        restrict_stream(mut a, id, readable, writable)
+        if a.streams.find(id) is .Some(s) { if a.streams.items[s].reassembly.n_bytes != 0 { return } }
+        let _ = a.streams.remove(id)
+        discard_forwards_through(mut a, id, next)
+    }
+}
+
+priv fn restrict_stream(mut a: Association, id: u16, readable: bool, writable: bool) {
+    if a.streams.find(id) is .Some(i) {
+        a.streams.items[i].readable = a.streams.items[i].readable && readable
+        a.streams.items[i].writable = a.streams.items[i].writable && writable
+    }
+}
+
+/// The application stopped reading, so nothing kept for this stream is needed.
+pub fn Association.discard_retiring_stream(mut a: Association, id: u16) {
+    let .Some(boundaries) = a.reset.retiring.remove(id) else { return }
+    for _b in boundaries { a.reset.ready_finishes.add(id) }
+    a.reset.deferred_data.retain { c => c.stream_identifier != id }
+    let _ = a.reset.deferred_forwards.remove(id)
+    a.events.retain { e => e != .Readable(id) }
+    if a.streams.find(id) is .Some(i) { a.streams.items[i].reassembly = ReassemblyQueue.new(a.max_receive_message_size) }
+    if !a.reset.blocks(id) { let _ = a.streams.remove(id) }
+}
+
+priv fn discard_forwards_through(mut a: Association, id: u16, boundary: u32) {
+    let .Some(i) = a.reset.deferred_forwards.find(id) else { return }
+    a.reset.deferred_forwards.items[i].retain { f => f.boundary != .Some(boundary) }
+    if a.reset.deferred_forwards.items[i].is_empty() { let _ = a.reset.deferred_forwards.remove(id) }
+}
+
+/// The last TSNs of all generations of a stream that have ended, oldest first.
+priv fn generation_ends(a: Association, id: u16) -> Vec<u32> {
+    let ends: Vec<u32> = []
+    if a.reset.retiring.find(id) is .Some(i) { ends = a.reset.retiring.items[i].clone() }
+    if pending_boundary(a, id) is .Some(last) { if ends.is_empty() || ends[ends.len() - 1] != last { ends.push(last) } }
+    ends
+}
+
+@derive(Copy, Eq)
+priv struct Generation { after: u32, end: Option<u32> }
+
+/// The generation `tsn` is in. `ends` must not be empty.
+priv fn generation_of(ends: Vec<u32>, tsn: u32) -> Generation {
+    let after = ends[0]
+    for i in 1..ends.len() {
+        if sna32lte(tsn, ends[i]) { return Generation { after, end: .Some(ends[i]) } }
+        after = ends[i]
+    }
+    Generation { after, end: .None }
+}
+
+/// The kept chunks of one generation without their payload, in serial order.
+priv fn outlines(a: Association, id: u16, ends: Vec<u32>, g: Generation) -> Vec<DataChunk> {
+    let found: Vec<DataChunk> = []
+    for c in a.reset.deferred_data {
+        if c.stream_identifier == id && generation_of(ends, c.tsn).end == g.end { found.push(c.outline()) }
+    }
+    found.sort_by_key { c => c.tsn.wrapping_sub(g.after) }
+    found
+}
+
+/// Checks that a chunk to keep back would not make its message too large.
+pub fn Association.validate_deferred(a: Association, c: DataChunk) fails { ProtoError } {
+    let ends = generation_ends(a, c.stream_identifier)
+    if ends.is_empty() { return }
+    let g = generation_of(ends, c.tsn)
+    let q = ReassemblyQueue.new(a.max_receive_message_size)
+    for kept in move outlines(a, c.stream_identifier, ends, g) { let _ = q.push(kept)? }
+    let _ = q.push(c.outline())?
+}
+
+/// Applies a skip to a stream, or keeps it for the generation it belongs to.
+pub fn Association.forward_ordered(mut a: Association, id: u16, last_ssn: u16, new_cumulative_tsn: u32) {
+    if defers_forwards(a, id) {
+        let boundary = pending_boundary(a, id)
+        let i = forwards_of(mut a, id)
+        let kind = ForwardKind.Ordered { last_ssn, new_cumulative_tsn }
+        let merged = for f in mut a.reset.deferred_forwards.items[i] {
+            if f.boundary != boundary { continue }
+            if f.kind is .Ordered { last_ssn: old_ssn, new_cumulative_tsn: old_tsn } {
+                if old_ssn != last_ssn && !(boundary.is_some() && sna16lt(old_ssn, last_ssn)) { continue }
+                kind = .Ordered {
+                    last_ssn: if sna16lt(old_ssn, last_ssn) { last_ssn } else { old_ssn }
+                    new_cumulative_tsn: if sna32lt(old_tsn, new_cumulative_tsn) { new_cumulative_tsn } else { old_tsn }
+                }
+                f.kind = kind
+                break true
+            }
+        } else { false }
+        if !merged { a.reset.deferred_forwards.items[i].push(DeferredForward { boundary, kind }) }
+        prune_deferred(mut a, id, boundary, kind)
+        return
+    }
+    let .Some(i) = a.streams.find(id) else { return }
+    let was_readable = a.streams.items[i].reassembly.is_readable()
+    a.streams.items[i].reassembly.forward_ordered(last_ssn)
+    if !was_readable && a.streams.items[i].reassembly.is_readable() { a.events.push(.Readable(id)) }
+}
+
+pub fn Association.forward_unordered(mut a: Association, id: u16, new_cumulative_tsn: u32) {
+    if defers_forwards(a, id) {
+        let boundary = pending_boundary(a, id)
+        let i = forwards_of(mut a, id)
+        let kind = ForwardKind.Unordered { new_cumulative_tsn }
+        let merged = for f in mut a.reset.deferred_forwards.items[i] {
+            if f.boundary != boundary { continue }
+            if f.kind is .Unordered(old_tsn) {
+                if sna32lt(old_tsn, new_cumulative_tsn) { f.kind = kind } else { kind = f.kind }
+                break true
+            }
+        } else { false }
+        if !merged { a.reset.deferred_forwards.items[i].push(DeferredForward { boundary, kind }) }
+        prune_deferred(mut a, id, boundary, kind)
+        return
+    }
+    if a.streams.find(id) is .Some(i) { a.streams.items[i].reassembly.forward_unordered(new_cumulative_tsn) }
+}
+
+/// Whether a skip that arrives now is for a later generation than the one in use.
+priv fn defers_forwards(a: Association, id: u16) -> bool {
+    let current = current_boundary(a, id)
+    current.is_some() && current != pending_boundary(a, id)
+}
+
+priv fn forwards_of(mut a: Association, id: u16) -> u64 {
+    match a.reset.deferred_forwards.find(id) { .Some(i) => i, .None => a.reset.deferred_forwards.add(id, []) }
+}
+
+/// Applies the kept skips of the generation in use, as far as the data that arrived allows.
+pub fn Association.apply_deferred_forwards(mut a: Association, id: u16) {
+    let .Some(s) = a.streams.find(id) else { return }
+    let .Some(i) = a.reset.deferred_forwards.find(id) else { return }
+    let boundary = current_boundary(a, id)
+    let kept: Vec<DeferredForward> = []
+    let ready: Vec<ForwardKind> = []
+    for f in a.reset.deferred_forwards.items[i] {
+        if f.boundary != boundary {
+            kept.push(f)
+            continue
+        }
+        match f.kind {
+            .Ordered { last_ssn, new_cumulative_tsn } => {
+                match a.streams.items[s].reassembly.applicable_forward_ordered(last_ssn, new_cumulative_tsn, a.peer_last_tsn) {
+                    .Some(reached) => {
+                        ready.push(.Ordered { last_ssn: reached, new_cumulative_tsn })
+                        if reached != last_ssn { kept.push(f) }
+                    }
+                    .None => { kept.push(f) }
+                }
+            }
+            .Unordered(_) => { ready.push(f.kind) }
+        }
+    }
+    if ready.is_empty() { return }
+    if kept.is_empty() { let _ = a.reset.deferred_forwards.remove(id) } else { a.reset.deferred_forwards.items[i] = kept }
+    let was_readable = a.streams.items[s].reassembly.is_readable()
+    for k in ready { apply_forward(mut a.streams.items[s].reassembly, k) }
+    if !was_readable && a.streams.items[s].reassembly.is_readable() { a.events.push(.Readable(id)) }
+}
+
+priv fn apply_forward(mut q: ReassemblyQueue, k: ForwardKind) {
+    match k {
+        .Ordered { last_ssn, new_cumulative_tsn } => { q.forward_ordered_bounded(last_ssn, new_cumulative_tsn) }
+        .Unordered(new_cumulative_tsn) => { q.forward_unordered(new_cumulative_tsn) }
+    }
+}
+
+/// Frees kept fragments of messages that a skip has given up on. Whole messages stay.
+priv fn prune_deferred(mut a: Association, id: u16, boundary: Option<u32>, kind: ForwardKind) {
+    let ends = generation_ends(a, id)
+    if ends.is_empty() || a.reset.deferred_data.is_empty() { return }
+    let after = ends[ends.len() - 1]
+    if boundary is .Some(end) { for i in 1..ends.len() { if ends[i] == end { after = ends[i - 1] } } }
+    let q = ReassemblyQueue.new(a.max_receive_message_size)
+    for c in move outlines(a, id, ends, Generation { after, end: boundary }) {
+        if (try q.push(c)).is_err() { return }
+    }
+    apply_forward(mut q, kind)
+    let retained: Vec<u32> = []
+    for f in q.ordered { for c in f.chunks { retained.push(c.tsn) } }
+    for f in q.unordered { for c in f.chunks { retained.push(c.tsn) } }
+    for c in q.unordered_chunks { retained.push(c.tsn) }
+    retained.sort_unstable()
+    a.reset.deferred_data.retain { c =>
+        c.stream_identifier != id || generation_of(ends, c.tsn).end != boundary || (try retained.binary_search(c.tsn)).is_ok()
+    }
+}
+
+/// Moves the kept chunks that `take` picks to their streams.
+priv fn take_deferred(mut a: Association, take: (DataChunk) -> bool) -> Vec<DataChunk> {
+    let ready: Vec<DataChunk> = []
+    let i: u64 = 0
+    while i < a.reset.deferred_data.len() {
+        if !take(a.reset.deferred_data[i]) {
+            i += 1
+            continue
+        }
+        if a.reset.deferred_data.try_remove(i) is .Some(c) { ready.push(move c) }
+    }
+    ready
+}
+
+/// Delivers a chunk whose turn has come because the cumulative TSN reached it.
+pub fn Association.release_deferred_chunk(mut a: Association, tsn: u32) fails { ProtoError } {
+    let .Some(i) = a.reset.deferred_data.find_index({ c => c.tsn == tsn }) else { return }
+    if a.is_above_reset(a.reset.deferred_data[i].stream_identifier, tsn) { return }
+    match move a.reset.deferred_data.try_remove(i) {
+        .Some(c) => { a.deliver(move c)? }
+        .None => {}
+    }
+}
+
+/// Delivers the kept data of the generation that ends at `end`.
+priv fn release_generation(mut a: Association, id: u16, after: u32, end: u32) fails { ProtoError } {
+    let ready = take_deferred(mut a) { c => c.stream_identifier == id && sna32gt(c.tsn, after) && sna32lte(c.tsn, end) }
+    ready.sort_by_key { c => c.tsn.wrapping_sub(after) }
+    for c in move ready { a.deliver(c)? }
+    a.apply_deferred_forwards(id)
+}
+
+/// Delivers everything that no longer waits for an earlier generation.
+priv fn release_deferred(mut a: Association) fails { ProtoError } {
+    if a.reset.deferred_data.is_empty() { return }
+    let waiting: Vec<bool> = []
+    for c in a.reset.deferred_data { waiting.push(a.is_above_reset(c.stream_identifier, c.tsn)) }
+    let kept: Vec<DataChunk> = []
+    let ids: Vec<u16> = []
+    let at: u64 = 0
+    for c in move std.mem.replace(mut a.reset.deferred_data, []) {
+        at += 1
+        if waiting[at - 1] {
+            kept.push(c)
+            continue
+        }
+        if !ids.contains(c.stream_identifier) { ids.push(c.stream_identifier) }
+        a.deliver(c)?
+    }
+    a.reset.deferred_data = kept
+    for id in ids { a.apply_deferred_forwards(id) }
+}

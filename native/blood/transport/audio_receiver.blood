@@ -1,0 +1,145 @@
+/// Turns the bundle's audio packets into Opus frames, filling losses from RED copies.
+namespace transport
+
+const RED_PAYLOAD_TYPE: u8 = 63
+const OPUS_PAYLOAD_TYPE: u8 = 111
+const MAX_REDUNDANT_AUDIO_BLOCKS: u64 = 8
+const MAX_OPUS_PACKET_BYTES: u64 = 1_275
+
+fn matches_audio_track(track: NvstAudioTrack, payload_type: u8, ssrc: u32) -> bool {
+    let known = payload_type == track.payload_type || (track.payload_type == OPUS_PAYLOAD_TYPE && payload_type == RED_PAYLOAD_TYPE)
+    known && if track.ssrc is .Some(expected) { expected == ssrc } else { true }
+}
+
+/// Which audio sources the WebRTC session may decrypt. An unknown source is let in for one packet and
+/// stays only if that packet authenticates, so forged ones cannot fill the table or push out a real one.
+struct NvstAudioStreams {
+    /// Oldest first, at most two.
+    authenticated: Vec<u32> = []
+    provisional: Option<u32> = .None
+}
+
+fn NvstAudioStreams.admit(mut s: NvstAudioStreams, mut rtc: webrtc.Rtc, track: NvstAudioTrack, datagram: [u8]) -> bool {
+    let .Some(ssrc) = peek_rtp_ssrc(datagram) else { return false }
+    if ssrc == 0 || !matches_audio_track(track, datagram[1] & 0x7f, ssrc) { return false }
+    s.finish_poll(mut rtc)
+    if !s.authenticated.contains(ssrc) {
+        rtc.expect_stream_rx(webrtc.rtp.Ssrc.new(ssrc), .None, webrtc.media.Mid.from_str(track.mid), .None)
+        s.provisional = .Some(ssrc)
+    }
+    true
+}
+
+fn NvstAudioStreams.authenticate(mut s: NvstAudioStreams, mut rtc: webrtc.Rtc, ssrc: u32) {
+    if s.provisional != .Some(ssrc) { return }
+    s.provisional = .None
+    if s.authenticated.len() == 2 {
+        if s.authenticated.try_remove(0) is .Some(retired) { let _ = rtc.remove_stream_rx(webrtc.rtp.Ssrc.new(retired)) }
+    }
+    s.authenticated.push(ssrc)
+}
+
+fn NvstAudioStreams.finish_poll(mut s: NvstAudioStreams, mut rtc: webrtc.Rtc) {
+    if s.provisional is .Some(rejected) { let _ = rtc.remove_stream_rx(webrtc.rtp.Ssrc.new(rejected)) }
+    s.provisional = .None
+}
+
+@derive(Copy)
+struct AudioSequence { ssrc: u32, number: u16 }
+
+struct NvstAudioReceiver {
+    last: Option<AudioSequence> = .None
+    discontinuity_pending: bool = false
+}
+
+/// Appends the packet's frame to `out`, after any lost ones its RED copies restore.
+fn NvstAudioReceiver.depacketize(mut r: NvstAudioReceiver, track: NvstAudioTrack, move packet: AudioPacket, mut out: Vec<EncodedMediaFrame>) fails { NvstDropReason } {
+    let source_changed = false
+    let missing: u64 = 0
+    if r.last is .Some(last) {
+        if last.ssrc == packet.ssrc {
+            let step = packet.sequence_number.wrapping_sub(last.number)
+            if step == 0 || step >= 0x8000 { return }
+            missing = step.to_u64() - 1
+        } else {
+            source_changed = true
+        }
+    }
+    let first = out.len()
+    let recovered: u64 = 0
+    let ssrc = packet.ssrc
+    let number = packet.sequence_number
+    if packet.payload_type == RED_PAYLOAD_TYPE {
+        let .Some(red) = parse_red_opus(packet.payload) else { fail .MalformedRedAudio }
+        recovered = std.num.min(missing, red.redundant.len())
+        for at in red.redundant.len() - recovered..red.redundant.len() {
+            let block = red.redundant[at]
+            out.push(audio_frame(track, packet, packet.timestamp.wrapping_sub(block.timestamp_offset.to_u32()), packet.payload[block.start..block.end].to_vec()))
+        }
+        out.push(audio_frame(track, packet, packet.timestamp, packet.payload[red.primary..].to_vec()))
+    } else {
+        let payload = std.mem.replace(mut packet.payload, [])
+        out.push(audio_frame(track, packet, packet.timestamp, move payload))
+    }
+    out[first].contiguous = !source_changed && missing == recovered
+    r.last = .Some(AudioSequence { ssrc, number })
+}
+
+priv fn audio_frame(track: NvstAudioTrack, packet: AudioPacket, timestamp: u32, move payload: Vec<u8>) -> EncodedMediaFrame {
+    EncodedMediaFrame {
+        mid: track.mid.clone()
+        codec: "opus"
+        payload: move payload
+        frame_index: .None
+        sender_timing: .None
+        rtp_timestamp: timestamp.to_u64()
+        clock_rate_hz: track.clock_rate_hz
+        channels: .Some(track.channels)
+        received_at_us: packet.received_at_us
+        keyframe: false
+        contiguous: true
+        ssrc: .Some(packet.ssrc)
+    }
+}
+
+/// A frame the decoder had no room for is a gap, which the next delivered frame has to report.
+fn NvstAudioReceiver.deliver(mut r: NvstAudioReceiver, consumer: std.sync.Sink<EncodedMediaFrame>, move frame: EncodedMediaFrame) fails { TransportError } {
+    if r.discontinuity_pending { frame.contiguous = false }
+    r.discontinuity_pending = true
+    deliver_media_frame(consumer, move frame)?
+    r.discontinuity_pending = false
+}
+
+/// One older packet inside a RED payload, as a range of it.
+@derive(Copy, Eq)
+struct RedOpusBlock { timestamp_offset: u16, start: u64, end: u64 }
+
+/// `primary` is where the newest packet starts; it runs to the end.
+@derive(Eq)
+struct RedOpusPayload { redundant: Vec<RedOpusBlock>, primary: u64 }
+
+fn parse_red_opus(payload: [u8]) -> Option<RedOpusPayload> {
+    let at: u64 = 0
+    let blocks: Vec<RedOpusBlock> = []
+    // Each block's length for now; the ranges follow once the last header is found.
+    loop {
+        if at >= payload.len() || payload[at] & 0x7f != OPUS_PAYLOAD_TYPE { return .None }
+        if payload[at] & 0x80 == 0 { break }
+        if blocks.len() == MAX_REDUNDANT_AUDIO_BLOCKS || payload.len() - at < 4 { return .None }
+        let timestamp_offset = payload[at + 1].to_u16() << 6 | payload[at + 2].to_u16() >> 2
+        let length = (payload[at + 2] & 3).to_u64() << 8 | payload[at + 3].to_u64()
+        blocks.push(RedOpusBlock { timestamp_offset, start: 0, end: length })
+        at += 4
+    }
+    at += 1
+    for i in 0..blocks.len() {
+        let length = blocks[i].end
+        if length == 0 || length > MAX_OPUS_PACKET_BYTES || payload.len() - at < length { return .None }
+        blocks[i].start = at
+        blocks[i].end = at + length
+        at += length
+    }
+    let left = payload.len() - at
+    if left == 0 || left > MAX_OPUS_PACKET_BYTES { return .None }
+    .Some(RedOpusPayload { redundant: move blocks, primary: at })
+}

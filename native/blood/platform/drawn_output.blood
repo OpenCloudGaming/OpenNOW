@@ -1,0 +1,259 @@
+/// Shows and plays a session in the streamer's own window: through SDL's renderer, or through Vulkan on Linux.
+namespace platform
+
+/// Enough for a burst after a hitch.
+priv const WAITING_PICTURES: u64 = 6
+
+linear struct QueuedPicture {
+    frame: platform_linux.DecodedVideoFrame
+    arrived_at: std.time.Instant
+}
+
+priv fn QueuedPicture.release(move q: QueuedPicture) needs { MediaHost } {
+    let QueuedPicture { frame, .. } = move q
+    release_picture(move frame)
+}
+
+fn release_picture(move frame: platform_linux.DecodedVideoFrame) needs { MediaHost } { if std.os.target() is .Linux { frame.release() } else { foreign(move frame) } }
+
+/// Decoded pictures on their way to the window. Release every share.
+linear struct WindowPictures {
+    software: PictureSlot
+    /// What a Linux decoder made.
+    linux: platform_linux.BoundedQueue<QueuedPicture>
+}
+
+fn WindowPictures.new() -> WindowPictures { WindowPictures { software: PictureSlot.new(), linux: platform_linux.BoundedQueue.new<QueuedPicture>(WAITING_PICTURES) } }
+
+fn WindowPictures.share(p: WindowPictures) -> WindowPictures { WindowPictures { software: p.software.share(), linux: p.linux.share() } }
+
+fn WindowPictures.release(move p: WindowPictures) needs { MediaHost } {
+    let WindowPictures { software, linux } = move p
+    software.release()
+    linux.release() { move old => old.release() }
+}
+
+fn WindowPictures.clear(p: WindowPictures) needs { MediaHost } {
+    let _ = p.software.take()
+    p.linux.clear() { move old => old.release() }
+}
+
+/// True when the oldest picture made way for it.
+fn WindowPictures.push_linux(p: WindowPictures, move frame: platform_linux.DecodedVideoFrame) -> bool needs { MediaHost } {
+    let queued = QueuedPicture { frame: move frame, arrived_at: std.time.Instant { ns: std.sys.Clock.now() } }
+    p.linux.push_latest(move queued) { move old => old.release() } is .DroppedOldest
+}
+
+fn WindowPictures.take_linux(p: WindowPictures, choice: PacingDecision) -> Option<QueuedPicture> needs { MediaHost } {
+    if p.linux.len() <= choice.target_queue_depth { return .None }
+    if !choice.latest { return p.linux.try_pop() }
+    match move (p.linux.try_pop_latest() { move old => old.release() }) {
+        .Some((newest, _)) => .Some(move newest)
+        .None => .None
+    }
+}
+
+linear struct VulkanPainter {
+    /// At most one, made for the first picture after the window appears.
+    presenter: Vec<platform_linux.VulkanPresenter>
+    size: Extent
+    stream: Extent
+    fps: u32
+    pacer: LinuxFramePacer
+}
+
+priv fn VulkanPainter.forget(mut v: VulkanPainter) needs { MediaHost } {
+    std.mem.replace(mut v.presenter, Vec.new_linear<platform_linux.VulkanPresenter>()).drain_with { move old => if std.os.target() is .Linux { old.release() } else { foreign(move old) } }
+}
+
+priv fn VulkanPainter.release(move v: VulkanPainter) needs { MediaHost } {
+    v.forget()
+    let VulkanPainter { presenter, .. } = move v
+    presenter.drain_with { move none => foreign(move none) }
+}
+
+priv fn VulkanPainter.log_pacing(v: VulkanPainter, what: str, refresh: Option<u32>) needs { MediaHost } {
+    let display = match refresh { .Some(hz) => "${hz}Hz", .None => "unknown" }
+    protocol.log.diagnostic("INFO", "linux-present", "Linux presentation $what: stream=${v.fps}fps display=$display output=${std.text.fmt_f64_fixed_ties_even(v.pacer.presentation_hz(), 1)}Hz mode=${v.pacer.mode_name()}")
+}
+
+priv fn VulkanPainter.resize(mut v: VulkanPainter, size: Extent) needs { MediaHost } fails { MediaError } {
+    if v.size == size { return }
+    v.size = size
+    if std.os.target() is .Linux && !v.presenter.is_empty_linear() { v.presenter[0].reconfigure(size.width, size.height) catch { e => fail MediaError { message: e.message() } } }
+}
+
+/// Shows the picture that is due. False when none is, or when the display is not ready for one.
+priv fn VulkanPainter.show(mut v: VulkanPainter, w: StreamWindow, pictures: WindowPictures) -> bool needs { WindowHost } fails { MediaError } {
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    if !v.pacer.is_due(now) { return false }
+    let .Some(queued) = pictures.take_linux(v.pacer.decision(now)) else { return false }
+    let QueuedPicture { frame, arrived_at } = move queued
+    v.pacer.observe_frame(arrived_at, frame.timestamp_us())
+    let shown = try v.present(w, frame)
+    release_picture(move frame)
+    if !shown? { return false }
+    v.pacer.mark_presented(std.time.Instant { ns: std.sys.Clock.now() })
+    true
+}
+
+priv fn VulkanPainter.present(mut v: VulkanPainter, w: StreamWindow, frame: platform_linux.DecodedVideoFrame) -> bool needs { WindowHost } fails { MediaError } {
+    if !(std.os.target() is .Linux) { return false }
+    let format = frame.format()
+    v.stream = Extent { width: std.num.max(format.width, 1), height: std.num.max(format.height, 1) }
+    // A decoder that recovered may be on a new device, and pictures stay on theirs.
+    if frame.is_vulkan() && !v.presenter.is_empty_linear() && !v.presenter[0].matches_vulkan_video_device(frame) { v.forget() }
+    if v.presenter.is_empty_linear() { v.presenter.push_linear(open_presenter(w, v.size, frame)?) }
+    v.presenter[0].present(frame) catch { e => fail MediaError { message: e.message() } }
+}
+
+priv fn open_presenter(w: StreamWindow, size: Extent, frame: platform_linux.DecodedVideoFrame) -> platform_linux.VulkanPresenter needs { WindowHost } fails { MediaError } {
+    let target: platform_linux.NativeSurface = match w.native() {
+        .X11 { display, window } => .X11 { display, window, screen: 0 }
+        .Wayland { display, surface } => .Wayland { display, surface }
+        _ => fail MediaError { message: "SDL returned mismatched or unsupported Linux handles for Vulkan presentation" }
+    }
+    let opened = if frame.is_vulkan() { try platform_linux.VulkanPresenter.new_for_vulkan_video(target, size.width, size.height, frame) } else {
+        try platform_linux.VulkanPresenter.new(target, size.width, size.height)
+    }
+    match move opened { .Ok(presenter) => presenter, .Err(e) => fail MediaError { message: e.message() } }
+}
+
+linear struct DrawnOutput {
+    surface: StreamSurface
+    sound: SdlPlayback
+    pictures: WindowPictures
+    /// One of these two draws.
+    renderer: Vec<WindowRenderer>
+    vulkan: Vec<VulkanPainter>
+    paused: bool = false
+}
+
+fn DrawnOutput.open(output: OutputBuffers, settings: WindowSettings, stream: MediaStreamConfig, device: str, pictures: WindowPictures, with_vulkan: bool) -> DrawnOutput needs { StreamHost } fails { MediaError } {
+    if !with_vulkan && platform_linux.HARDWARE_ONLY { fail MediaError { message: HARDWARE_ONLY_ERROR.clone() } }
+    let sdl = SdlVideo.start(settings, .Ours)?
+    if with_vulkan && vulkan_refusal(sdl.driver_name(), settings.external) is .Some(message) {
+        sdl.stop()
+        fail MediaError { message }
+    }
+    let flags = if with_vulkan { WINDOW_VULKAN | WINDOW_HIGH_DPI } else if settings.external && std.os.target() is .Linux { WINDOW_HIGH_DPI } else { 0 }
+    let what = if with_vulkan { "native Vulkan window" } else { "native video window" }
+    let surface = match move (try StreamSurface.open(sdl, settings, .Ours, flags, stream.shortcuts, output.captured_input)) {
+        .Ok(surface) => surface
+        .Err(e) => fail MediaError { message: "$what creation failed: ${e.message}" }
+    }
+    let renderer = Vec.new_linear<WindowRenderer>()
+    let vulkan = Vec.new_linear<VulkanPainter>()
+    let problem: Option<str> = .None
+    if with_vulkan {
+        let refresh = surface.window.refresh_rate()
+        let painter = VulkanPainter {
+            presenter: Vec.new_linear<platform_linux.VulkanPresenter>(), size: Extent { width: 2, height: 2 }, fps: std.num.max(stream.fps, 1)
+            stream: Extent { width: std.num.max(stream.width, 1), height: std.num.max(stream.height, 1) }
+            pacer: LinuxFramePacer.new(stream.fps, refresh, stream.cloud_gsync)
+        }
+        painter.log_pacing("pacing", refresh)
+        vulkan.push_linear(move painter)
+    } else { match move (try WindowRenderer.open(surface.window)) { .Ok(ready) => renderer.push_linear(move ready), .Err(e) => { problem = .Some(e.message) } } }
+    if problem.is_none() {
+        match move (try SdlPlayback.start(output, device)) {
+            .Ok(sound) => return DrawnOutput { surface: move surface, sound: move sound, pictures: pictures.share(), renderer: move renderer, vulkan: move vulkan }
+            .Err(e) => { problem = .Some(e.message) }
+        }
+    }
+    release_painters(move renderer, move vulkan, sdl)
+    surface.release()
+    fail MediaError { message: problem ?? "native video renderer creation failed" }
+}
+
+/// Why Vulkan cannot draw on SDL's video driver.
+fn vulkan_refusal(driver: str, external: bool) -> Option<str> {
+    if driver != "x11" && driver != "wayland" { return .Some("Linux Vulkan presentation requires X11 or Wayland, but SDL selected $driver") }
+    if driver == "wayland" && !external { return .Some("Wayland presentation must use a compositor-managed top-level window") }
+    .None
+}
+
+priv fn release_painters(move renderer: Vec<WindowRenderer>, move vulkan: Vec<VulkanPainter>, sdl: SdlVideo) needs { StreamHost } {
+    renderer.drain_with { move old => old.release(sdl) }
+    vulkan.drain_with { move old => old.release() }
+}
+
+/// Lets go of what the player holds, then of the window.
+fn DrawnOutput.release(move o: DrawnOutput) needs { StreamHost } {
+    o.surface.hide()
+    o.surface.window.forward_input(o.sound.output)
+    let DrawnOutput { surface, sound, pictures, renderer, vulkan, .. } = move o
+    // What draws on the window goes before it.
+    release_painters(move renderer, move vulkan, surface.window.sdl)
+    surface.release()
+    sound.release()
+    pictures.clear()
+    pictures.release()
+}
+
+fn DrawnOutput.uses_vulkan(o: DrawnOutput) -> bool { !o.vulkan.is_empty_linear() }
+
+/// The size of the picture, which cursor and mouse positions are relative to.
+priv fn DrawnOutput.stream_size(o: DrawnOutput) -> Extent needs { StreamHost } {
+    if o.uses_vulkan() { return o.vulkan[0].stream }
+    o.renderer[0].shown ?? o.surface.window.size()
+}
+
+fn DrawnOutput.place(mut o: DrawnOutput, surface: protocol.RenderSurface) needs { StreamHost } fails { MediaError } {
+    let shown = o.surface.place(surface)?
+    if !o.uses_vulkan() { return }
+    let .Some(rect) = shown else { return o.vulkan[0].forget() }
+    let refresh = o.surface.window.refresh_rate()
+    let fps = o.vulkan[0].fps
+    if o.vulkan[0].pacer.reconfigure(fps, refresh) {
+        o.vulkan[0].log_pacing("pacing changed", refresh)
+        o.pictures.clear()
+    }
+    let size = if o.surface.window.settings.external { o.surface.window.drawable_size() } else { Extent { width: rect.width, height: rect.height } }
+    o.vulkan[0].resize(size.at_least_two())?
+}
+
+priv fn Extent.at_least_two(e: Extent) -> Extent { Extent { width: std.num.max(e.width, 2), height: std.num.max(e.height, 2) } }
+
+fn DrawnOutput.set_paused(mut o: DrawnOutput, paused: bool) needs { StreamHost } {
+    o.paused = paused
+    o.surface.set_paused(paused)
+    o.sound.set_paused(paused)
+    if o.uses_vulkan() { o.vulkan[0].pacer.reset() }
+}
+
+/// Handles the window's events and shows the picture that is due. Answers how, when it showed one.
+fn DrawnOutput.pump(mut o: DrawnOutput) -> Option<str> needs { StreamHost } fails { MediaError } {
+    let stream = o.stream_size()
+    o.surface.pump(stream, o.sound.output)
+    if o.paused || !o.surface.visible {
+        o.pictures.clear()
+        if !o.surface.visible && o.uses_vulkan() { o.vulkan[0].forget() }
+        return .None
+    }
+    if o.uses_vulkan() {
+        if o.surface.window.settings.external {
+            let size = o.surface.window.drawable_size()
+            o.vulkan[0].resize(size.at_least_two())?
+        }
+        return if o.vulkan[0].show(o.surface.window, o.pictures)? { .Some("Linux decoder/Vulkan") } else { .None }
+    }
+    let sdl = o.surface.window.sdl
+    if o.pictures.take_linux(PacingDecision { latest: false, target_queue_depth: 0 }) is .Some(queued) {
+        let QueuedPicture { frame, .. } = move queued
+        let shown = try o.renderer[0].show_linux(sdl, frame)
+        release_picture(move frame)
+        shown?
+        return .Some("Linux decoder/SDL NV12")
+    }
+    let .Some(picture) = o.pictures.software.take() else { return .None }
+    o.renderer[0].show(sdl, picture)?
+    .Some("OpenH264/SDL")
+}
+
+fn DrawnOutput.update_cursor(mut o: DrawnOutput, message: [u8]) needs { StreamHost } {
+    let stream = o.stream_size()
+    o.surface.update_cursor(message, stream)
+}
+
+fn DrawnOutput.toggle_pointer_lock(mut o: DrawnOutput) needs { StreamHost } { o.surface.toggle_pointer_lock() }

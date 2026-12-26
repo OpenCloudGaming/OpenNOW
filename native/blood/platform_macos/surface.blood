@@ -1,0 +1,271 @@
+/// Where the standalone window shows video: a passive overlay panel, a borrowed view, or a child
+/// view of a borrowed window.
+namespace platform_macos
+
+priv const STYLE_NONACTIVATING_BORDERLESS: u64 = 128
+priv const BACKING_BUFFERED: u64 = 2
+priv const LEVEL_FLOATING: i64 = 3
+/// Join every Space, sit beside full-screen windows, stay out of the window cycle.
+priv const OVERLAY_BEHAVIOR: u64 = 0x141
+priv const PASSIVE_VIEW: std.ffi.CStr = c"OpenNOWBloodPassiveSurfaceView"
+
+@target(os: "macos")
+@c_fn("opennow_blood_macos_hit_test")
+pub fn passive_hit_test(_view: Ref, _command: Ref, move _point: CgPoint) -> Option<Ref> { .None }
+
+@target(os: "macos")
+@c_fn("opennow_blood_macos_refuse")
+pub fn passive_refuse(_view: Ref, _command: Ref) -> u8 { 0 }
+
+/// An `NSView` that never takes the pointer or the keyboard, so input reaches the shell's view.
+priv fn passive_view_class() -> Ref needs { AppKit, MetalFx } fails { BackendError } {
+    if MetalFx.class_named(PASSIVE_VIEW) is .Some(known) { return known }
+    let .Some(class) = AppKit.new_class(AppKit.view_class(), PASSIVE_VIEW, 0) else { fail .MissingContentView }
+    let _ = AppKit.add_hit_test(class, MetalFx.selector(c"hitTest:"), AppKit.hit_test_body(), c"@@:{CGPoint=dd}")
+    let refusal = if std.os.host_cpu() is .X86_64 { c"c@:" } else { c"B@:" }
+    let _ = AppKit.add_refusal(class, MetalFx.selector(c"acceptsFirstResponder"), AppKit.refuse_body(), refusal)
+    let _ = AppKit.add_refusal(class, MetalFx.selector(c"becomeFirstResponder"), AppKit.refuse_body(), refusal)
+    let _ = AppKit.add_refusal(class, MetalFx.selector(c"canBecomeKeyView"), AppKit.refuse_body(), refusal)
+    AppKit.register_class(class)
+    class
+}
+
+priv enum Attachment {
+    /// The view's own layer was replaced and comes back on release.
+    Dedicated { previous_layer: Option<Ref>, previous_wants_layer: u8 }
+    /// SDL made this layer and keeps its size right across resizes and displays. It is only borrowed.
+    ExistingMetal
+    WindowChild { parent: Ref }
+}
+
+/// Main thread only, apart from the shared `visible` flag the presenter reads.
+pub linear struct SurfaceOwner {
+    priv window: Option<Ref>
+    priv view: Ref
+    priv layer: Ref
+    priv attachment: Attachment
+    priv visible: Shared<Atomic<bool>>
+    priv requested_visible: Shared<Atomic<bool>>
+    priv parent_process: Option<i32>
+}
+
+/// Retained until the surface is released, unlike the borrowed references AppKit returns.
+priv struct Placement {
+    window: Option<Ref>
+    view: Ref
+    parent: Option<Ref> = .None
+    ordered: bool
+    requested_visible: bool = true
+    parent_process: Option<i32> = .None
+    reuses_layer: bool = false
+}
+
+pub fn SurfaceOwner.attach(target: SurfaceTarget) -> SurfaceOwner needs { Cf, Metal, MetalFx, AppKit, std.sys.Stdio } fails { BackendError } {
+    require_main_thread()?
+    let place = match target {
+        .OwnedOverlay(config) => place_overlay(config)?
+        .NsView(view) => {
+            let borrowed = Ref { raw: view.as_ptr() }
+            let _ = Cf.retain(borrowed)
+            let window = AppKit.window_of(borrowed)
+            if window is .Some(found) { let _ = Cf.retain(found) }
+            Placement { window, view: borrowed, ordered: true, reuses_layer: true }
+        }
+        .NsWindow(config) => place_child(config)?
+    }
+    let layer = place_layer(place) catch {
+        error => {
+            Placement.release(place)
+            fail error
+        }
+    }
+    AppKit.set_contents_scale(layer, if place.window is .Some(window) { AppKit.backing_scale(window) } else { 1.0 })
+    let attachment: Attachment = if place.reuses_layer {
+        std.sys.Stdio.eprintln("macOS presentation using SDL-managed CAMetalLayer")
+        .ExistingMetal
+    } else {
+        AppKit.set_frame(layer, AppKit.bounds(place.view))
+        let previous_layer = AppKit.layer(place.view)
+        if previous_layer is .Some(previous) { let _ = Cf.retain(previous) }
+        let previous_wants_layer = AppKit.wants_layer(place.view)
+        AppKit.set_wants_layer(place.view, 1)
+        AppKit.set_layer(place.view, .Some(layer))
+        match place.parent {
+            .Some(parent) => {
+                if previous_layer is .Some(previous) { Cf.release(previous) }
+                AppKit.add_subview(parent, place.view)
+                .WindowChild(parent)
+            }
+            .None => .Dedicated { previous_layer, previous_wants_layer }
+        }
+    }
+    SurfaceOwner {
+        window: place.window
+        view: place.view
+        layer
+        attachment
+        visible: Shared.new_atomic(place.ordered)
+        requested_visible: Shared.new_atomic(place.requested_visible)
+        parent_process: place.parent_process
+    }
+}
+
+priv fn Placement.release(p: Placement) needs { Cf } {
+    if p.window is .Some(window) { Cf.release(window) }
+    if p.parent is .Some(parent) { Cf.release(parent) }
+    Cf.release(p.view)
+}
+
+/// A retained layer: SDL's own, or a new one.
+priv fn place_layer(place: Placement) -> Ref needs { Cf, Metal, AppKit } fails { BackendError } {
+    if !place.reuses_layer {
+        let .Some(layer) = Metal.new_object(AppKit.metal_layer_class()) else { fail .Metal("failed to create CAMetalLayer") }
+        return layer
+    }
+    let .Some(layer) = AppKit.layer(place.view) else { fail .Metal("SDL Metal view has no backing CAMetalLayer") }
+    if AppKit.is_kind(layer, AppKit.metal_layer_class()) == 0 { fail .Metal("SDL Metal view has a non-Metal backing layer") }
+    let _ = Cf.retain(layer)
+    layer
+}
+
+priv fn place_overlay(config: OwnedOverlayConfig) -> Placement needs { Cf, AppKit } fails { BackendError } {
+    config.screen_rect.validate() catch { error => fail .Format(error) }
+    if AppKit.application(AppKit.application_class()) is .Some(application) {
+        // A bare executable may not show windows at all; an accessory may, without a Dock icon.
+        let _ = AppKit.set_activation_policy(application, POLICY_ACCESSORY)
+        AppKit.finish_launching(application)
+    }
+    let parent_process = AppKit.parent_process()
+    let ordered = overlay_should_be_ordered(config.visible, is_frontmost(parent_process))
+    let frame = appkit_screen_frame(config.screen_rect)?
+    let made: Option<Ref> = if AppKit.alloc(AppKit.panel_class()) is .Some(raw) { AppKit.init_window(raw, frame, STYLE_NONACTIVATING_BORDERLESS, BACKING_BUFFERED, 0) } else { .None }
+    let .Some(window) = made else { fail .MissingContentView }
+    AppKit.set_released_when_closed(window, 0)
+    AppKit.set_key_only_if_needed(window, 1)
+    // The shell stays the active application, and a panel would otherwise hide with its process.
+    AppKit.set_hides_on_deactivate(window, 0)
+    // AppKit has no child windows across processes, so the panel floats and is ordered out by hand.
+    AppKit.set_level(window, LEVEL_FLOATING)
+    AppKit.set_collection_behavior(window, OVERLAY_BEHAVIOR)
+    AppKit.set_ignores_mouse(window, 1)
+    AppKit.set_accepts_mouse_moved(window, 0)
+    AppKit.set_shadow(window, 0)
+    AppKit.set_opaque(window, 1)
+    AppKit.set_background(window, AppKit.black(AppKit.color_class()))
+    let .Some(view) = AppKit.content_view(window) else {
+        Cf.release(window)
+        fail .MissingContentView
+    }
+    let _ = Cf.retain(view)
+    order_window(window, ordered)
+    Placement { window: .Some(window), view, ordered, requested_visible: config.visible, parent_process: .Some(parent_process) }
+}
+
+priv fn place_child(config: WindowSurfaceConfig) -> Placement needs { Cf, AppKit, MetalFx } fails { BackendError } {
+    config.bounds.validate() catch { error => fail .Format(error) }
+    let window = Ref { raw: config.window.as_ptr() }
+    let .Some(parent) = AppKit.content_view(window) else { fail .MissingContentView }
+    let made: Option<Ref> = if AppKit.alloc(passive_view_class()?) is .Some(raw) { AppKit.init_view(raw, appkit_frame(parent, config.bounds)) } else { .None }
+    let .Some(view) = made else { fail .MissingContentView }
+    AppKit.set_hidden(view, if config.visible { 0 } else { 1 })
+    let _ = Cf.retain(window)
+    let _ = Cf.retain(parent)
+    Placement { window: .Some(window), view, parent: .Some(parent), ordered: config.visible, requested_visible: config.visible }
+}
+
+/// Borrowed; it lives as long as the surface.
+pub fn SurfaceOwner.metal_layer(s: SurfaceOwner) -> Ref { s.layer }
+
+pub fn SurfaceOwner.visibility(s: SurfaceOwner) -> Shared<Atomic<bool>> { s.visible.share() }
+
+/// AppKit handles the running backend keeps alive. Use them on the main thread only.
+pub fn SurfaceOwner.native_handle(s: SurfaceOwner) -> NativeSurfaceHandle {
+    NativeSurfaceHandle { ns_window: if s.window is .Some(window) { .Some(window.raw) } else { .None }, ns_view: s.view.raw }
+}
+
+@derive(Copy, Eq)
+pub struct NativeSurfaceHandle { pub ns_window: Option<u64>, pub ns_view: u64 }
+
+pub fn SurfaceOwner.update_window_child(s: SurfaceOwner, bounds: RendererRect, visible: bool) needs { AppKit } fails { BackendError } {
+    bounds.validate() catch { error => fail .Format(error) }
+    let .WindowChild(parent) = s.attachment else { fail .NotWindowSurface }
+    AppKit.set_frame(s.view, appkit_frame(parent, bounds))
+    AppKit.set_hidden(s.view, if visible { 0 } else { 1 })
+    AppKit.set_frame(s.layer, AppKit.bounds(s.view))
+    s.visible.with { flag => flag.store(visible, .Release) }
+}
+
+pub fn SurfaceOwner.update_owned_overlay(s: SurfaceOwner, screen_rect: ScreenRect, visible: bool) needs { AppKit } fails { BackendError } {
+    if s.parent_process.is_none() { fail .NotOwnedOverlay }
+    screen_rect.validate() catch { error => fail .Format(error) }
+    let .Some(window) = s.window else { fail .Stopped }
+    AppKit.set_window_frame(window, appkit_screen_frame(screen_rect)?, 1)
+    AppKit.set_frame(s.layer, AppKit.bounds(s.view))
+    AppKit.set_contents_scale(s.layer, AppKit.backing_scale(window))
+    s.requested_visible.with { flag => flag.store(visible, .Release) }
+    s.refresh_overlay_ordering()
+}
+
+/// Shows the overlay only while the shell is the frontmost application.
+pub fn SurfaceOwner.refresh_overlay_ordering(s: SurfaceOwner) needs { AppKit } {
+    let .Some(parent_process) = s.parent_process else { return }
+    let .Some(window) = s.window else { return }
+    let requested = s.requested_visible.with { flag => flag.load(.Acquire) }
+    let ordered = overlay_should_be_ordered(requested, is_frontmost(parent_process))
+    let before = s.visible.with { flag => flag.swap(ordered, .AcqRel) }
+    if before != ordered { order_window(window, ordered) }
+}
+
+/// Puts the view back as it was and closes a window this process made.
+pub fn SurfaceOwner.release(move s: SurfaceOwner) needs { Cf, AppKit } {
+    let SurfaceOwner { window, view, layer, attachment, visible, requested_visible, parent_process } = move s
+    match attachment {
+        .Dedicated { previous_layer, previous_wants_layer } => {
+            if AppKit.layer(view) == .Some(layer) {
+                AppKit.set_layer(view, previous_layer)
+                AppKit.set_wants_layer(view, previous_wants_layer)
+            }
+            if previous_layer is .Some(previous) { Cf.release(previous) }
+        }
+        .WindowChild(parent) => {
+            AppKit.remove_from_superview(view)
+            Cf.release(parent)
+        }
+        .ExistingMetal => ()
+    }
+    if window is .Some(held) {
+        if parent_process.is_some() { AppKit.close(held) }
+        Cf.release(held)
+    }
+    Cf.release(view)
+    Cf.release(layer)
+    Shared.release_atomic(move visible)
+    Shared.release_atomic(move requested_visible)
+}
+
+priv fn order_window(window: Ref, ordered: bool) needs { AppKit } {
+    if ordered { AppKit.order_front(window) } else { AppKit.order_out(window, .None) }
+}
+
+priv fn is_frontmost(process: i32) -> bool needs { AppKit } {
+    let .Some(workspace) = AppKit.workspace(AppKit.workspace_class()) else { return false }
+    let .Some(application) = AppKit.frontmost(workspace) else { return false }
+    AppKit.process_id(application) == process
+}
+
+priv fn appkit_frame(parent: Ref, bounds: RendererRect) -> CgRect needs { AppKit } {
+    let outer = AppKit.bounds(parent)
+    let frame = bounds.to_parent_coordinates(RendererRect { x: outer.x, y: outer.y, width: outer.width, height: outer.height }, AppKit.is_flipped(parent) != 0)
+    CgRect { x: frame.x, y: frame.y, width: frame.width, height: frame.height }
+}
+
+/// The shell counts down from the top of the primary screen; AppKit counts up from its bottom.
+pub fn screen_frame_in(primary: CgRect, rect: ScreenRect) -> CgRect {
+    CgRect { x: primary.x + rect.x, y: primary.y + primary.height - rect.y - rect.height, width: rect.width, height: rect.height }
+}
+
+priv fn appkit_screen_frame(rect: ScreenRect) -> CgRect needs { AppKit } fails { BackendError } {
+    let .Some(screens) = AppKit.screens(AppKit.screen_class()) else { fail .MissingPrimaryScreen }
+    let .Some(primary) = AppKit.first(screens) else { fail .MissingPrimaryScreen }
+    screen_frame_in(AppKit.frame(primary), rect)
+}

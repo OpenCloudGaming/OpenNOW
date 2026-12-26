@@ -1,0 +1,327 @@
+namespace platform_linux
+
+priv const TEST_F_SETPIPE_SZ: i32 = 1031
+
+priv fn shell_command(script: str) -> sys.Command {
+    sys.Command { program: std.bytes.of_str("/bin/sh"), args: ["-c", script.clone()] }
+}
+
+/// A sink whose child is `script`, with a small pipe so that a stalled child backs writes up quickly.
+priv fn pipewire_test_sink(script: str, lead: u64) -> PipeWireSink needs { Host } fails { Error } {
+    let command = shell_command(script)
+    let child = spawn_playback(command)?
+    assert sys.C.fcntl(child.pipe, TEST_F_SETPIPE_SZ, 4096) > 0
+    PipeWireSink {
+        command
+        child: .Some(move child)
+        last_restart: .None
+        muted: Shared.new_atomic<bool>(false)
+        silence: Vec.filled<u8>(46_080, 0)
+        lead: Vec.filled<f32>(lead, 0.0)
+        max_queued: std.u64.MAX
+        trimming_since: .None
+        channels: 2
+    }
+}
+
+/// More than any pipe holds: one page after `F_SETPIPE_SZ`, 16 pages otherwise, and a page can be 64 KiB.
+priv const STALLING_SAMPLES: u64 = 300_000
+
+priv fn child_pid(sink: PipeWireSink) -> i32 {
+    if sink.child is .Some(child) { child.pid } else { -1 }
+}
+
+priv fn queued(sink: PipeWireSink) -> u64 needs { Host } {
+    let .Some(child) = sink.child else { return std.u64.MAX }
+    (sys.queued_bytes(child.pipe).ok() ?? std.u64.MAX) / 4
+}
+
+/// Whether `pid` was waited for: `waitpid` no longer knows it.
+priv fn is_reaped(pid: i32) -> bool needs { Host } {
+    let status: i32 = 0
+    sys.Process.waitpid(pid, mut status, 1) == -1 && sys.errno() == 10
+}
+
+test "a stalled child is reaped before its replacement starts and on shutdown" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec sleep 30", 0)?
+        let old_pid = child_pid(sink)
+        let pcm = Vec.filled<f32>(STALLING_SAMPLES, 0.25)
+        assert failure_of(try sink.write(pcm, { => false })) == "PipeWire output stalled: pw-cat input did not drain within 250 ms"
+        sink.command = shell_command("exec cat > /dev/null")
+        assert failure_of(try sink.restart()) == ""
+        assert is_reaped(old_pid)
+        assert (try sink.write(pcm, { => false })).ok() == .Some(.Accepted)
+        let new_pid = child_pid(sink)
+        let start = std.sys.Clock.now()
+        sink.release()
+        assert std.sys.Clock.now() - start < 1_000_000_000
+        assert is_reaped(new_pid)
+    } }
+}
+
+test "a child that exits is noticed and the same command can restart" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec cat > /dev/null", 0)?
+        defer sink.release()
+        let pcm = Vec.filled<f32>(1920, 0.25)
+        assert sys.Process.kill(child_pid(sink), sys.SIGKILL) == 0
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert failure_of(try sink.write(pcm, { => false })) == "PipeWire device was lost: pw-cat exited with signal: 9 (SIGKILL)"
+        sink.restart()?
+        assert sink.write(pcm, { => false })? == .Accepted
+    } }
+}
+
+test "a failed restart leaves no old child" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec sleep 30", 0)?
+        defer sink.release()
+        let pid = child_pid(sink)
+        sink.command = shell_command("exit 7")
+        assert failure_of(try sink.restart()) == "PipeWire is unavailable: pw-cat exited during startup with exit status: 7"
+        assert is_reaped(pid)
+        assert sink.child is .None
+        assert failure_of(try sink.write(Vec.filled<f32>(960, 0.0), { => false })) == "PipeWire device was lost: pw-cat is not running"
+    } }
+}
+
+test "a persistent stall cannot respawn continuously" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec sleep 30", 0)?
+        defer sink.release()
+        let pcm = Vec.filled<f32>(STALLING_SAMPLES, 0.25)
+        for first in [true, false] {
+            assert failure_of(try sink.write(pcm, { => false })) == "PipeWire output stalled: pw-cat input did not drain within 250 ms"
+            let pid = child_pid(sink)
+            let failure = failure_of(try sink.restart())
+            if first {
+                assert failure == ""
+            } else {
+                assert failure == "PipeWire is unavailable: pw-cat failed again within the 5 second recovery interval"
+                assert sink.child is .None
+            }
+            assert is_reaped(pid)
+        }
+    } }
+}
+
+test "a write to a stalled child observes shutdown" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec sleep 30", 0)?
+        let pid = child_pid(sink)
+        let start = std.sys.Clock.now()
+        assert failure_of(try sink.write(Vec.filled<f32>(STALLING_SAMPLES, 0.25), { => std.sys.Clock.now() - start >= 20_000_000 })) == "queue is closed"
+        assert std.sys.Clock.now() - start < 200_000_000
+        sink.release()
+        assert is_reaped(pid)
+    } }
+}
+
+test "a child that closes its input is a lost device, not a dead process" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec 0<&-; exec sleep 30", 0)?
+        defer sink.release()
+        assert failure_of(try sink.write(Vec.filled<f32>(960, 0.25), { => false })) == "PipeWire device was lost: Broken pipe (os error 32)"
+    } }
+}
+
+test "output keeps a lead ahead of the reader" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec sleep 5", 16)?
+        defer sink.release()
+        let pcm = Vec.filled<f32>(4, 0.25)
+        assert sink.write(pcm, { => false })? == .Accepted
+        assert queued(sink) == 20
+        assert sink.write(pcm, { => false })? == .Accepted
+        assert queued(sink) == 24
+    } }
+}
+
+test "a backlog is dropped back down to the lead" {
+    provide { std.Unsafe } { provide { Host } {
+        let sink = pipewire_test_sink("exec sleep 5", 16)?
+        defer sink.release()
+        let pcm = Vec.filled<f32>(4, 0.25)
+        assert sink.write(Vec.filled<f32>(24, 0.25), { => false })? == .Accepted
+        assert queued(sink) == 40
+        sink.max_queued = 32
+        let start = std.sys.Clock.now()
+        assert sink.write(pcm, { => false })? == .Trimmed
+        assert queued(sink) == 40
+        assert std.sys.Clock.now() - start < 50_000_000
+        // Dropping goes on until the pipe is back at the lead, even below the limit that began it.
+        sink.max_queued = std.u64.MAX
+        assert sink.write(pcm, { => false })? == .Trimmed
+        assert queued(sink) == 40
+        std.sys.Clock.sleep(std.time.millis(250))
+        assert failure_of(try sink.write(pcm, { => false })) == "PipeWire output stalled: pw-cat input did not drain within 250 ms"
+    } }
+}
+
+test "the lead is written only when the queue needs priming" {
+    let lead: u64 = 48_000 * 2 * PIPEWIRE_LEAD_MS / 1000
+    assert lead_samples_to_prime(lead, 0, 2) == lead
+    assert lead_samples_to_prime(lead, lead / 8, 2) == lead - lead / 8
+    assert lead_samples_to_prime(lead, lead / 4, 2) == 0
+    assert lead_samples_to_prime(lead, lead, 2) == 0
+    assert lead_samples_to_prime(0, 0, 2) == 0
+    assert lead_samples_to_prime(16, 1, 2) == 16
+}
+
+test "a writer that never accepts data reports a stall before cancellation" {
+    provide { std.Unsafe } { provide { Host } {
+        let start = std.sys.Clock.now()
+        let result = try write_pipewire_pcm({ _ => .WouldBlock }, Vec.filled<f32>(960, 0.0), Vec.filled<u8>(3840, 0), { => false }, { => std.sys.Clock.now() - start >= 1_000_000_000 })
+        assert failure_of(result) == "PipeWire output stalled: pw-cat input did not drain within 250 ms"
+        assert std.sys.Clock.now() - start < 1_000_000_000
+    } }
+}
+
+test "trickling writes cannot extend the write budget" {
+    provide { std.Unsafe } { provide { Host } {
+        let start = std.sys.Clock.now()
+        let result = try write_pipewire_pcm({ _ =>
+            std.sys.Clock.sleep(std.time.millis(2))
+            .Wrote { bytes: 1 }
+        }, Vec.filled<f32>(960, 0.0), Vec.filled<u8>(3840, 0), { => false }, { => std.sys.Clock.now() - start >= 1_000_000_000 })
+        assert failure_of(result) == "PipeWire output stalled: pw-cat input did not drain within 250 ms"
+    } }
+}
+
+test "a write that takes nothing or fails is a lost device" {
+    provide { std.Unsafe } { provide { Host } {
+        let pcm = Vec.filled<f32>(4, 0.0)
+        let silence = Vec.filled<u8>(16, 0)
+        assert failure_of(try write_pipewire_pcm({ _ => .Wrote { bytes: 0 } }, pcm, silence, { => false }, { => false })) == "PipeWire device was lost: pw-cat closed its input"
+        assert failure_of(try write_pipewire_pcm({ _ => .Failed { reason: "gone" } }, pcm, silence, { => false }, { => false })) == "PipeWire device was lost: gone"
+    } }
+}
+
+test "transient backpressure preserves PCM" {
+    provide { std.Unsafe } { provide { Host } {
+        let samples: Vec<f32> = [0.25, -0.25, 0.5, -0.5]
+        let attempts: u64 = 0
+        let received: Vec<u8> = []
+        write_pipewire_pcm({ bytes =>
+            attempts += 1
+            if attempts <= 2 { return PipeWrite.WouldBlock }
+            if attempts == 3 { return PipeWrite.Interrupted }
+            received.append_copy(bytes.to_vec())
+            .Wrote { bytes: bytes.len() }
+        }, samples, Vec.filled<u8>(16, 0), { => false }, { => false })?
+        assert received == [0, 0, 0x80, 0x3e, 0, 0, 0x80, 0xbe, 0, 0, 0, 0x3f, 0, 0, 0, 0xbf]
+    } }
+}
+
+test "muting writes silence and leaves the source alone" {
+    provide { std.Unsafe } { provide { Host } {
+        let samples: Vec<f32> = [0.25, -0.25, 0.5, -0.5, 0.75, -0.75]
+        let received: Vec<u8> = []
+        for muted in [true, false] {
+            write_pipewire_pcm({ bytes =>
+                received.append_copy(bytes.to_vec())
+                .Wrote { bytes: bytes.len() }
+            }, samples, Vec.filled<u8>(16, 0), { => muted }, { => false })?
+        }
+        assert received.view_of()[0..24] == Vec.filled<u8>(24, 0).view_of()
+        assert received.view_of()[24..48] == sys.f32_bytes(samples).view_of()
+        assert samples == [0.25, -0.25, 0.5, -0.5, 0.75, -0.75]
+    } }
+}
+
+test "a mute change never splits a partly written sample" {
+    provide { std.Unsafe } { provide { Host } {
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        let received: Vec<u8> = []
+        write_pipewire_pcm({ bytes =>
+            received.push(bytes[0])
+            let mute = received.len() <= 4
+            muted.with { m => m.store(mute, .Release) }
+            .Wrote { bytes: 1 }
+        }, [0.375, -0.375], Vec.filled<u8>(8, 0), { => is_muted(muted) }, { => false })?
+        assert received == sys.f32_bytes([0.375, 0.0])
+    } }
+}
+
+/// False, after saying so, unless `parity/audio/pipewire.sh` started this test beside its server.
+priv fn has_test_server() -> bool needs { Host } {
+    if sys.env_bytes(c"OPENNOW_TEST_PIPEWIRE") is .Some(_) { return true }
+    sys.log("SKIPPED a PipeWire test: run it with parity/audio/pipewire.sh")
+    false
+}
+
+priv fn test_server_config(name: str) -> AudioConfig {
+    AudioConfig { output_device: "pipewire:$name", ..AudioConfig.default() }
+}
+
+test "restarting recovers a real pw-cat that stopped" {
+    provide { std.Unsafe } { provide { Host } {
+        if !has_test_server() { return }
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        let sink = PipeWireSink.open(test_server_config("opennow_test_output"), muted)?
+        defer sink.release()
+        let pid = child_pid(sink)
+        assert sys.Process.kill(pid, 19) == 0
+        let start = std.sys.Clock.now()
+        let written = try sink.write(Vec.filled<f32>(STALLING_SAMPLES, 0.25), { => std.sys.Clock.now() - start >= 2_000_000_000 })
+        assert written is .Err(.OutputStalled { .. })
+        sink.restart()?
+        assert is_reaped(pid)
+        let restarted = std.sys.Clock.now()
+        assert (try sink.write(Vec.filled<f32>(1_920, 0.25), { => std.sys.Clock.now() - restarted >= 2_000_000_000 })).ok() == .Some(.Accepted)
+    } }
+}
+
+/// Whether the graph shows `pid` playing to `target` alone, with no other output to fall back to.
+priv fn plays_to(objects: [std.json.Value], pid: i32, target: str) -> bool {
+    let sink_id: Option<u64> = .None
+    let client_id: Option<u64> = .None
+    for object in objects {
+        let .Some(props) = path(object, ["info", "props"]) else { continue }
+        if is_text(props.get_view("node.name"), target) { sink_id = whole_number(object.get_view("id")) }
+        if is_text(object.get_view("type"), "PipeWire:Interface:Client") && whole_number(props.get_view("application.process.id")) == .Some(pid.to_u64()) {
+            client_id = whole_number(object.get_view("id"))
+        }
+    }
+    if sink_id is .None || client_id is .None { return false }
+    let stream_id: Option<u64> = .None
+    for object in objects {
+        let .Some(props) = path(object, ["info", "props"]) else { continue }
+        if !is_text(object.get_view("type"), "PipeWire:Interface:Node") || whole_number(props.get_view("client.id")) != client_id { continue }
+        assert is_text(props.get_view("target.object"), target)
+        assert props.get_view("node.dont-fallback") is .Some(.Bool { value: true })
+        stream_id = whole_number(object.get_view("id"))
+    }
+    if stream_id is .None { return false }
+    objects.any({ object =>
+        let .Some(info) = object.get_view("info") else { return false }
+        is_text(object.get_view("type"), "PipeWire:Interface:Link") && whole_number(info.get_view("output-node-id")) == stream_id && whole_number(info.get_view("input-node-id")) == sink_id
+    })
+}
+
+test "a selected PipeWire output is linked, and survives enumeration and a missing choice" {
+    provide { std.Unsafe } { provide { Host } {
+        if !has_test_server() { return }
+        let muted = Shared.new_atomic<bool>(false)
+        defer muted.release_atomic()
+        let sink = PipeWireSink.open(test_server_config("opennow_test_output"), muted)?
+        defer sink.release()
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        let pcm = Vec.filled<f32>(960, 0.0)
+        assert (try sink.write(pcm, { => std.sys.Clock.now() >= deadline })).ok() == .Some(.Accepted)
+        let linked = false
+        while !linked && std.sys.Clock.now() < deadline {
+            let dump = command_output(sys.Command { program: std.bytes.of_str("pw-dump"), args: [] }, 500)?
+            let .List { items } = protocol.parse_value(dump)? else { break }
+            linked = plays_to(items.slice(0, items.len()), child_pid(sink), "opennow_test_output")
+            if !linked { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+        assert linked
+        assert audio_output_devices()? == [AudioOutputDevice { id: "pipewire:opennow_test_output", name: "OpenNOW test output" }]
+        assert open_failure(test_server_config("opennow_missing_output"), muted) == "Session is unavailable: no requested audio backend opened: Session is unavailable: The selected audio output device is unavailable or ambiguous. Select another device or System default."
+        assert (try sink.write(pcm, { => std.sys.Clock.now() >= deadline })).ok() == .Some(.Accepted)
+    } }
+}

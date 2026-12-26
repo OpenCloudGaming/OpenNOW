@@ -1,0 +1,347 @@
+namespace core_services.diagnostics
+
+const LIMIT: u64 = 5 * 1024 * 1024
+
+/// Runs `body` with a service on a fresh folder and that service's diagnostics folder.
+priv fn with_service(body: (DiagnosticsService, str) -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    std.r#test.with_temp_dir("opennow-diagnostics") { root =>
+        let service = DiagnosticsService.new(root)?
+        defer service.close()
+        body(service, core_services.files.join(root, "diagnostics"))?
+    }?
+}
+
+priv fn put(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    core_services.files.write(core_services.files.join(dir, name), std.bytes.of_str(text).view_of())?
+}
+
+priv fn text(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(core_services.files.join(dir, name))?
+}
+
+/// A sparse file of `size` bytes that ends with `tail`.
+priv fn put_sized(dir: str, name: str, size: u64, tail: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(core_services.files.join(dir, name), .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size)?
+    let _ = std.sys.Fs.write_at(fd, size - tail.len(), std.bytes.of_str(tail).view_of())?
+}
+
+priv fn size(dir: str, name: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    core_services.files.metadata(core_services.files.join(dir, name))?.len
+}
+
+test "the combined log merges live and rotated sources and redacts details" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_service { service, dir =>
+            let stop = std.sync.WaitFlag.new()
+            scope {
+                let worker = fork { service.watch_master_log(stop) }
+                let wrote = try {
+                    put(dir, "previous.log", "1000 [rpc] core.hello: outcome=ok\n")?
+                    put(dir, "native-streamer.log", "1970-01-01T00:00:02.000Z connected https://private.example/session\n")?
+                    put(dir, "qt-native.log", "3000 qt-native first frame\n4000 incomplete")?
+                    put(dir, "core-process.log", "1970-01-01T00:00:04.500Z artwork: source=steam outcome=http-not-found\n")?
+                }
+                stop.notify_all()
+                std.tasks.Task.join_ok(move worker)
+                assert wrote.is_ok()
+            }
+            stop.close()
+            assert text(dir, "master.log")? == """
+                OpenNOW combined diagnostics · UTC epoch milliseconds
+                1000 [core] [rpc] core.hello: outcome=ok
+                2000 [streamer] connected [redacted]
+                3000 [qt] qt-native first frame
+                4500 [process] artwork: source=steam outcome=http-not-found
+
+                """
+        }?
+    }
+}
+
+test "the master log and the export keep complete rotated history and long lines" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            let history = "40 retained diagnostic event café 🎮\n".repeat(28_000)
+            let long_detail = "packet counters ".repeat(400)
+            let sources = [
+                ("previous.log", "old core"),
+                ("current.log", "new core"),
+                ("qt-native.log.previous", "old qt"),
+                ("qt-native.log", "new qt"),
+                ("native-streamer.log.previous", "old streamer"),
+                ("native-streamer.previous.log", "legacy streamer"),
+                ("native-streamer.log", "new streamer"),
+                ("core-process.log.previous", "old process"),
+                ("core-process.log", "new process"),
+            ]
+            for (name, marker) in sources {
+                put(dir, name, "10 $marker\n${history}60 café ${long_detail}done token=private-value\ncontinued line\n")?
+            }
+            let exported = service.export_with_runtime(.None)?
+            let master = std.sys.Fs.read_text(exported.index("masterLogPath").str_or(""))?
+            let whole = std.sys.Fs.read_text(exported.index("path").str_or(""))?
+            assert exported.index("sizeBytes").as_u64() == .Some(whole.len())
+            assert master.len() > 8 * 1024 * 1024
+            assert whole.ends_with(master)
+            for (_, marker) in sources { assert std.text.count(master, marker) == 1 }
+            assert std.text.count(master, "retained diagnostic event café 🎮") == 9 * 28_000
+            assert std.text.count(master, "café ${long_detail}done [redacted]") == 9
+            assert std.text.count(master, "continued line") == 9
+            assert !whole.contains("private-value")
+        }?
+    }
+}
+
+test "the live master log picks up partial writes, late entries and rotation" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            put(dir, "native-streamer.log", "header without a timestamp\n1 first\n2 café")?
+            let _ = service.refresh_master_log()?
+            assert text(dir, "master.log")?.contains("undated [streamer] header without a timestamp")
+            assert !text(dir, "master.log")?.contains("café")
+
+            {
+                let fd = std.sys.Fs.open(core_services.files.join(dir, "native-streamer.log"), .Append)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, std.bytes.of_str(" 🎮\n3 third\n").view_of())?
+            }
+            let _ = service.refresh_master_log()?
+            let contents = text(dir, "master.log")?
+            assert contents.contains("2 [streamer] café 🎮\n3 [streamer] third\n")
+            assert std.text.count(contents, "1 [streamer] first") == 1
+
+            put(dir, "current.log", "2 core arrived late\n")?
+            let _ = service.refresh_master_log()?
+            let contents = text(dir, "master.log")?
+            assert contents.find("core arrived late")? < contents.find("third")?
+
+            std.sys.Fs.rename(
+                core_services.files.join(dir, "native-streamer.log"),
+                core_services.files.join(dir, "native-streamer.log.previous"),
+            )?
+            put(dir, "native-streamer.log", "4 after rotation\nlonger replacement file for the active source\n")?
+            let _ = service.refresh_master_log()?
+            let contents = text(dir, "master.log")?
+            assert std.text.count(contents, "1 [streamer] first") == 1
+            assert std.text.count(contents, "4 [streamer] after rotation") == 1
+        }?
+    }
+}
+
+test "the master log is rebuilt when a source is replaced or the log is edited" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            put(dir, "current.log", "1 original\n")?
+            let path = service.refresh_master_log()?
+            put(dir, "current.log", "2 longer replacement\n")?
+            let _ = service.refresh_master_log()?
+            let contents = text(dir, "master.log")?
+            assert !contents.contains("original")
+            assert contents.contains("2 [core] longer replacement")
+
+            let modified = core_services.files.metadata(path)?.modified
+            let last_line = contents.find("2 [core]")?
+            put(dir, "master.log", "${contents[..last_line]}${"x".repeat(contents.len() - last_line)}")?
+            std.sys.Fs.set_times(path, .Omit, .At { value: modified })?
+            let _ = service.refresh_master_log()?
+            assert text(dir, "master.log")? == contents
+        }?
+    }
+}
+
+test "a source above the read limit is cut to its last whole lines" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            let limit: u64 = 16 * 1024 * 1024
+            put_sized(dir, "qt-native.log", limit + 100, "\n7 newest line\n")?
+            let _ = service.refresh_master_log()?
+            assert text(dir, "master.log")?.ends_with("milliseconds\nundated [qt] [older entries omitted after reaching the 16777216-byte source limit]\n7 [qt] newest line\n")
+        }?
+    }
+}
+
+test "disk entries keep details beyond the summary shown in the app" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            service.record("streamer", "detail", "${"stats ".repeat(300)} trailing-value")
+            let _ = service.refresh_master_log()?
+            assert text(dir, "master.log")?.contains("trailing-value")
+            let detail = service.snapshot().index("entries").index_at(0).index("detail").str_or("")
+            assert detail.starts_with("stats stats")
+            assert !detail.contains("trailing-value")
+        }?
+    }
+}
+
+test "the export keeps the complete structured runtime snapshot, redacted" {
+    provide { std.sys.Host } {
+        with_service { service, _ =>
+            let entries = "\"runtime entry\",".repeat(19_999)
+            let runtime = core_app.json.literal("{\"entries\":[$entries\"runtime entry\"],\"lastEntry\":\"final runtime sample\",\"accessToken\":\"opaque-capture-value\"}")
+            let exported = service.export_with_runtime(.Some(runtime))?
+            assert exported.index("runtimeSnapshotIncluded").is_true()
+            let whole = std.sys.Fs.read_text(exported.index("path").str_or(""))?
+            let marker = "Structured runtime snapshot\n---------------------------\n"
+            let section = whole[whole.find(marker)? + marker.len()..]
+            assert section.len() > 200_000
+            let snapshot = core_app.json.literal(section)
+            assert snapshot.index("entries").to_value() == runtime.index("entries").to_value()
+            assert snapshot.index("lastEntry").is_str("final runtime sample")
+            assert snapshot.index("accessToken").is_str("[redacted]")
+            assert !whole.contains("opaque-capture-value")
+
+            let paths = core_app.json.literal(r#"{"unsafe":"user@example.com /home/alice/recording.mkv C:\\Users\\Alice\\capture.mkv /Users/alice/capture.mkv",
+                "streamer":{"queueDropCount":2}}"#)
+            let exported = service.export_with_runtime(.Some(paths))?
+            let whole = std.sys.Fs.read_text(exported.index("path").str_or(""))?
+            assert whole.contains("\"queueDropCount\": 2")
+            assert !whole.contains("user@example.com")
+            assert !whole.contains("lice")
+        }?
+    }
+}
+
+test "the log rotates during a session and replaces the previous log" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            for marker in ["a", "b", "c"] {
+                put_sized(dir, "current.log", LIMIT, marker)?
+                service.record("test", "rotation", "new entry")
+                assert size(dir, "previous.log")? == LIMIT
+                assert text(dir, "previous.log")?.ends_with(marker)
+                assert text(dir, "current.log")?.contains(" [test] rotation: new entry\n")
+                assert std.sys.Fs.list(dir)?.len() == 2
+            }
+        }?
+    }
+}
+
+test "startup keeps a bounded tail of an oversized log" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("opennow-diagnostics") { root =>
+            let dir = core_services.files.join(root, "diagnostics")
+            std.sys.Fs.make_dir_all(dir)?
+            put_sized(dir, "current.log", LIMIT * 2, "tail\n")?
+            {
+                let fd = std.sys.Fs.open(core_services.files.join(dir, "current.log"), .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let _ = std.sys.Fs.write_at(fd, LIMIT - 1, std.bytes.of_str("é\n").view_of())?
+            }
+            let service = DiagnosticsService.new(root)?
+            service.close()
+            assert size(dir, "previous.log")? == LIMIT - 2
+            assert text(dir, "previous.log")?.ends_with("tail\n")
+            assert size(dir, "current.log")? == 0
+        }?
+    }
+}
+
+test "a failed rotation does not grow the log" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            put_sized(dir, "current.log", LIMIT, "x")?
+            let blocked = core_services.files.join(dir, "previous.log")
+            std.sys.Fs.create_dir(blocked)?
+            put(blocked, "keep", "")?
+            service.record("test", "rotation", "still available in memory")
+            assert size(dir, "current.log")? == LIMIT
+            assert service.snapshot().index("entries").len() == 1
+            std.sys.Fs.remove_tree(blocked)?
+            service.record("test", "recovered", "disk logging resumed")
+            assert text(dir, "current.log")?.contains("disk logging resumed")
+        }?
+    }
+}
+
+test "concurrent writers rotate without losing entries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_service { service, dir =>
+            put_sized(dir, "current.log", LIMIT - 1, "x")?
+            let workers: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+            std.tasks.par_for(workers) { worker =>
+                for entry in 0..100 { service.record("test", "concurrent", "worker-$worker-entry-$entry") }
+            }
+            let current = text(dir, "current.log")?
+            assert std.text.count(current, "\n") == 800
+            for worker in 0..8 { for entry in 0..100 { assert current.contains("worker-$worker-entry-$entry\n") } }
+            assert size(dir, "previous.log")? == LIMIT - 1
+        }?
+    }
+}
+
+test "the export includes the complete redacted native log" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            let long = "x".repeat(300_000)
+            put(dir, "native-streamer.log", "$long\ndecoder initialization failed token=secret https://example.com\n")?
+            service.record("auth", "failure", "token=abc user@example.com https://example.com /home/alice/file")
+            let exported = service.export_with_runtime(.None)?
+            let whole = std.sys.Fs.read_text(exported.index("path").str_or(""))?
+            assert whole.contains("undated [streamer] $long\n")
+            assert whole.contains("undated [streamer] decoder initialization failed [redacted]")
+            for sensitive in ["=secret", "example.com", "alice", "abc"] { assert !whole.contains(sensitive) }
+            assert exported.index("runtimeSnapshotIncluded").as_bool() == .Some(false)
+            for entry in std.sys.Fs.list(dir)? { assert !entry.name.ends_with(".tmp") }
+        }?
+    }
+}
+
+test "exports in the same millisecond get their own files" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Fixed } {
+        with_service { service, _ =>
+            let first = service.export_with_runtime(.None)?
+            let second = service.export_with_runtime(.None)?
+            assert first.index("path").str_or("").ends_with("opennow-diagnostics-0.txt")
+            assert second.index("path").str_or("").ends_with("opennow-diagnostics-1.txt")
+        }?
+    }
+}
+
+test "the snapshot adds bounded entries from the native logs, newest first" {
+    provide { std.sys.Host } {
+        with_service { service, dir =>
+            let log = ""
+            for i in 1..251 { log.push("$i qt-native delivered type=ready user@example.com\n") }
+            put(dir, "qt-native.log", log)?
+            let snapshot = service.snapshot()
+            let entries = snapshot.index("entries")
+            assert entries.len() == 60
+            assert entries.index_at(0).index("atMs").is_str("250")
+            assert entries.index_at(59).index("atMs").is_str("191")
+            assert entries.index_at(0).index("detail").is_str("qt-native delivered type=ready [redacted]")
+            assert !snapshot.index("previousRunAvailable").is_true()
+            service.record("core", "newest", "now")
+            assert service.snapshot().index("entries").index_at(0).index("event").is_str("newest")
+        }?
+    }
+}
+
+test "the acceptance export is machine readable and refuses sensitive values" {
+    provide { std.sys.Host } {
+        with_service { service, _ =>
+            let manifest = core_app.json.literal(r#"{"schemaVersion":1,"kind":"opennow.live-acceptance",
+                "platform":{"os":"linux","cpuArchitecture":"x86_64","windowSystem":"wayland"},
+                "stream":{"status":"streaming","firstFrameLatencyMs":1420},"media":{"complete":true}}"#)
+            let exported = service.export_acceptance(manifest)?
+            let bytes = std.sys.Fs.read(exported.index("path").str_or(""))?
+            assert core_app.json.parse(bytes)? == manifest
+            assert exported.index("sizeBytes").as_u64() == .Some(bytes.len())
+            assert exported.index("redacted").is_true()
+            for refused in [
+                r#"{"schemaVersion":1,"kind":"opennow.live-acceptance","sessionId":"secret-session"}"#,
+                r#"{"schemaVersion":1,"kind":"opennow.live-acceptance","message":"/home/alice/private"}"#,
+                r#"{"schemaVersion":1,"kind":"opennow.live-acceptance","nested":[{"Url":1}]}"#,
+                r#"{"schemaVersion":2,"kind":"opennow.live-acceptance"}"#,
+                r#"{"schemaVersion":1,"kind":"other"}"#,
+            ] {
+                let message = try { service.export_acceptance(core_app.json.literal(refused))?; "" } catch {
+                    core_app.Failure { message } => message
+                    std.sys.IoError { .. } => "file error"
+                }
+                assert message == "Acceptance manifest is invalid or contains sensitive values"
+            }
+        }?
+    }
+}

@@ -1,0 +1,66 @@
+/// Port of opennow-streamer-platform-linux.
+Package {
+    name: "platform_linux"
+    entry: "platform_linux.parity.main"
+    deps: [
+        Dep { name: "protocol", allow_ffi: true }
+    ]
+    test_caps: [.Scheduler, .Env, .Fs, .Process, .Stdio, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "@indirect"
+            "__errno_location"
+            "accept"
+            "bind"
+            "calloc"
+            "close"
+            "closedir"
+            "connect"
+            "dladdr"
+            "dlclose"
+            "dlerror"
+            "dlopen"
+            "dlsym"
+            "dup"
+            "eventfd"
+            "fcntl"
+            "free"
+            "fstat"
+            "ftruncate"
+            "getenv"
+            "getsockopt"
+            "ioctl"
+            "kill"
+            "listen"
+            "lseek"
+            "malloc"
+            "memcpy"
+            "memfd_create"
+            "mmap"
+            "munmap"
+            "open"
+            "opendir"
+            "opennow_linux_*"
+            "pipe2"
+            "poll"
+            "posix_spawn*"
+            "pthread_sigmask"
+            "read"
+            "readdir"
+            "recv"
+            "send"
+            "setenv"
+            "socket"
+            "statx"
+            "strerror_r"
+            "strlen"
+            "waitpid"
+            "write"
+        ]
+        linux: Link { c_sources: ["av/state.c", "decoder_guard.c"] }
+    }
+    batches: [
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["platform_linux/*_tests.blood"] }
+        Batch { name: "platform_linux", include: ["platform_linux/*.blood"] }
+    ]
+}

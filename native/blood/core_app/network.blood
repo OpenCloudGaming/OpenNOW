@@ -1,0 +1,65 @@
+/// Region latency over HTTPS, queue latency over TCP, and host lookups with a deadline.
+namespace core_app.network
+
+const QUEUE_PROBE_TIMEOUT_NS: u64 = 750_000_000
+const MAX_REGIONS: u64 = 32
+const MAX_ADDRESSES: u64 = 8
+
+/// Looks up at most eight addresses within 750 ms. `None` after the deadline or a cancellation; an empty
+/// list when the host has no address.
+pub fn resolve_bounded(host: str, port: u16) -> Option<Vec<std.sys.SocketAddr>> needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, base.net.Detach, core_app.requests.Current } {
+    if core_app.requests.Current.cancelled() { return .None }
+    let deadline = base.net.Deadline.after(std.time.millis(750))
+    match try base.net.resolve(host, port, deadline, { => core_app.requests.Current.cancelled() }) {
+        .Ok(found) => {
+            let addresses = found.clone()
+            addresses.truncate(MAX_ADDRESSES)
+            .Some(addresses)
+        }
+        .Err(.Dns) => .Some([])
+        .Err(_) => .None
+    }
+}
+
+/// The mean of two TCP connect times in milliseconds, after one that only warms up the route.
+pub fn measure_queue_region(region_url: str) -> Option<u64> needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, std.sys.Net, base.net.Detach, core_app.requests.Current } {
+    if core_app.requests.Current.cancelled() { return .None }
+    let .Ok(url) = try parse_url(region_url) else { return .None }
+    if url.host.is_empty() { return .None }
+    let .Some(port) = port_or_known_default(url) else { return .None }
+    let .Some(addresses) = resolve_bounded(url.host, port) else { return .None }
+    let _ = bounded_tcp_ping(addresses)
+    let total: u64 = 0
+    let count: u64 = 0
+    for attempt in 0..2u64 {
+        if core_app.requests.Current.cancelled() { return .None }
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(50)) }
+        if bounded_tcp_ping(addresses) is .Some(sample) {
+            total += sample
+            count += 1
+        }
+    }
+    if count == 0 { .None } else { .Some((total + count - 1) / count) }
+}
+
+priv fn bounded_tcp_ping(addresses: Vec<std.sys.SocketAddr>) -> Option<u64> needs { core_app.requests.Current, std.sys.Net, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    for address in addresses {
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= QUEUE_PROBE_TIMEOUT_NS || core_app.requests.Current.cancelled() { return .None }
+        let left = (QUEUE_PROBE_TIMEOUT_NS - elapsed).to_i64()
+        if move (try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 0, nsec: left }))) is .Ok(connection) {
+            let taken = std.sys.Clock.now() - started
+            std.sys.Net.close_quiet(move connection)
+            return .Some(taken / 1_000_000)
+        }
+    }
+    .None
+}
+
+priv fn region_endpoint(region_url: str) -> () needs { core_app.requests.Current } fails { core_app.Failure } {
+    if core_app.requests.Current.cancelled() { fail core_app.Failure.new("Request cancelled") }
+    let url = parse_url(region_url) catch { std.Malformed { .. } => fail core_app.Failure.new("Invalid region URL") }
+    if url.scheme != "https" && url.scheme != "http" { fail core_app.Failure.new("Unsupported region URL scheme") }
+    if url.host.is_empty() { fail core_app.Failure.new("Region URL has no host") }
+}

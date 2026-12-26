@@ -1,0 +1,525 @@
+/// Every chunk type `sctp-proto` reads or writes.
+namespace webrtc.sctp.proto
+
+pub const CHUNK_HEADER: u64 = 4
+pub const DATA_VALUE_HEADER: u64 = 12
+
+pub const CT_PAYLOAD_DATA: u8 = 0
+pub const CT_INIT: u8 = 1
+pub const CT_INIT_ACK: u8 = 2
+pub const CT_SACK: u8 = 3
+pub const CT_HEARTBEAT: u8 = 4
+pub const CT_HEARTBEAT_ACK: u8 = 5
+pub const CT_ABORT: u8 = 6
+pub const CT_SHUTDOWN: u8 = 7
+pub const CT_SHUTDOWN_ACK: u8 = 8
+pub const CT_ERROR: u8 = 9
+pub const CT_COOKIE_ECHO: u8 = 10
+pub const CT_COOKIE_ACK: u8 = 11
+pub const CT_SHUTDOWN_COMPLETE: u8 = 14
+pub const CT_RECONFIG: u8 = 130
+pub const CT_FORWARD_TSN: u8 = 192
+pub const CT_I_FORWARD_TSN: u8 = 194
+
+pub const CAUSE_UNRECOGNIZED_CHUNK_TYPE: u16 = 6
+pub const CAUSE_COOKIE_WHILE_SHUTTING_DOWN: u16 = 10
+pub const CAUSE_USER_INITIATED_ABORT: u16 = 12
+
+/// What a message holds, as WebRTC numbers it.
+@derive(Copy, Eq)
+pub enum PayloadProtocolIdentifier { Dcep, String, Binary, StringEmpty, BinaryEmpty, Unknown }
+
+pub fn PayloadProtocolIdentifier.from_u32(v: u32) -> PayloadProtocolIdentifier {
+    match v { 50 => .Dcep, 51 => .String, 53 => .Binary, 56 => .StringEmpty, 57 => .BinaryEmpty, _ => .Unknown }
+}
+
+pub fn PayloadProtocolIdentifier.to_wire(p: PayloadProtocolIdentifier) -> u32 {
+    match p { .Dcep => 50, .String => 51, .Binary => 53, .StringEmpty => 56, .BinaryEmpty => 57, .Unknown => 58 }
+}
+
+/// A DATA chunk that was read. The payload stays in the packet, at `from..to`.
+@derive(Copy, Eq)
+pub struct DataHeader {
+    pub unordered: bool
+    pub beginning_fragment: bool
+    pub ending_fragment: bool
+    pub immediate_sack: bool
+    pub tsn: u32
+    pub stream_identifier: u16
+    pub stream_sequence_number: u16
+    pub payload_type: PayloadProtocolIdentifier
+    pub from: u64
+    pub to: u64
+}
+
+/// A DATA chunk that is kept, with the sender's bookkeeping.
+pub struct DataChunk {
+    pub unordered: bool = false
+    pub beginning_fragment: bool = false
+    pub ending_fragment: bool = false
+    pub immediate_sack: bool = false
+    pub tsn: u32 = 0
+    pub stream_identifier: u16 = 0
+    pub stream_sequence_number: u16 = 0
+    pub payload_type: PayloadProtocolIdentifier = .Unknown
+    /// Payload bytes this chunk counts for. [[DataChunk.outline]] keeps it without the bytes.
+    pub size: u64 = 0
+    pub user_data: Vec<u8> = []
+    pub acked: bool = false
+    pub miss_indicator: u32 = 0
+    /// When it was first sent.
+    pub since: Option<u64> = .None
+    pub nsent: u32 = 0
+    pub marked_abandoned: bool = false
+    pub all_inflight: bool = false
+    pub retransmit: bool = false
+}
+
+pub fn DataChunk.from_wire(d: DataHeader, payload: [u8]) -> DataChunk {
+    DataChunk {
+        unordered: d.unordered
+        beginning_fragment: d.beginning_fragment
+        ending_fragment: d.ending_fragment
+        immediate_sack: d.immediate_sack
+        tsn: d.tsn
+        stream_identifier: d.stream_identifier
+        stream_sequence_number: d.stream_sequence_number
+        payload_type: d.payload_type
+        size: payload.len()
+        user_data: payload.to_vec()
+    }
+}
+
+/// The chunk without its payload, to try reassembly without copying bytes.
+pub fn DataChunk.outline(c: DataChunk) -> DataChunk {
+    DataChunk {
+        unordered: c.unordered
+        beginning_fragment: c.beginning_fragment
+        ending_fragment: c.ending_fragment
+        tsn: c.tsn
+        stream_identifier: c.stream_identifier
+        stream_sequence_number: c.stream_sequence_number
+        payload_type: c.payload_type
+        size: c.size
+    }
+}
+
+/// `all_inflight` is set on the last fragment, so one transmission too many gives up the end of a
+/// split message only. `abandon_message` sets it on every fragment.
+pub fn DataChunk.abandoned(c: DataChunk) -> bool { c.marked_abandoned && c.all_inflight }
+
+pub fn DataChunk.write(c: DataChunk, mut out: Vec<u8>) {
+    let flags: u8 = 0
+    if c.ending_fragment { flags |= 1 }
+    if c.beginning_fragment { flags |= 2 }
+    if c.unordered { flags |= 4 }
+    if c.immediate_sack { flags |= 8 }
+    write_header(mut out, CT_PAYLOAD_DATA, flags, DATA_VALUE_HEADER + c.user_data.len())
+    out.push_u32_be(c.tsn)
+    out.push_u16_be(c.stream_identifier)
+    out.push_u16_be(c.stream_sequence_number)
+    out.push_u32_be(c.payload_type.to_wire())
+    out.push_bytes(c.user_data)
+}
+
+@derive(Eq)
+pub struct ErrorCause { pub code: u16, pub raw: Vec<u8> = [] }
+
+pub fn ErrorCause.name(e: ErrorCause) -> str {
+    match e.code {
+        1 => "Invalid Stream Identifier",
+        2 => "Missing Mandatory Parameter",
+        3 => "Stale Cookie Error",
+        4 => "Out Of Resource",
+        5 => "Unresolvable IP",
+        6 => "Unrecognized Chunk Type",
+        7 => "Invalid Mandatory Parameter",
+        8 => "Unrecognized Parameters",
+        9 => "No User Data",
+        10 => "Cookie Received While Shutting Down",
+        11 => "Restart Of An Association With New Addresses",
+        12 => "User Initiated Abort",
+        13 => "Protocol Violation",
+        _ => "Unknown CauseCode: ${e.code}",
+    }
+}
+
+/// INIT and INIT-ACK.
+@derive(Eq)
+pub struct InitChunk {
+    pub is_ack: bool = false
+    pub initiate_tag: u32 = 0
+    pub advertised_receiver_window_credit: u32 = 0
+    pub num_outbound_streams: u16 = 0
+    pub num_inbound_streams: u16 = 0
+    pub initial_tsn: u32 = 0
+    pub params: Vec<Param> = []
+}
+
+/// Announces RE-CONFIG and FORWARD-TSN.
+pub fn InitChunk.set_supported_extensions(mut c: InitChunk) {
+    c.params.push(.SupportedExtensions([CT_RECONFIG, CT_FORWARD_TSN]))
+}
+
+@derive(Copy, Eq)
+pub struct GapAckBlock { pub start: u16, pub end: u16 }
+
+@derive(Eq)
+pub struct SackChunk {
+    pub cumulative_tsn_ack: u32 = 0
+    pub advertised_receiver_window_credit: u32 = 0
+    pub gap_ack_blocks: Vec<GapAckBlock> = []
+    pub duplicate_tsn: Vec<u32> = []
+}
+
+@derive(Eq)
+pub struct ReconfigChunk { pub param_a: Param, pub param_b: Option<Param> = .None }
+
+@derive(Copy, Eq)
+pub struct ForwardTsnStream { pub identifier: u16, pub sequence: u16 }
+
+@derive(Eq)
+pub struct ForwardTsnChunk { pub new_cumulative_tsn: u32, pub streams: Vec<ForwardTsnStream> = [] }
+
+@derive(Copy, Eq)
+pub struct IForwardTsnStream { pub identifier: u16, pub unordered: bool, pub mid: u32 }
+
+@derive(Eq)
+pub struct IForwardTsnChunk { pub new_cumulative_tsn: u32, pub streams: Vec<IForwardTsnStream> = [] }
+
+@derive(Eq)
+pub enum Chunk {
+    Data(DataHeader)
+    Init(InitChunk)
+    Sack(SackChunk)
+    Heartbeat(Param)
+    HeartbeatAck(Param)
+    Abort(Vec<ErrorCause>)
+    Error(Vec<ErrorCause>)
+    Shutdown(u32)
+    ShutdownAck
+    ShutdownComplete
+    CookieEcho(Vec<u8>)
+    CookieAck
+    Reconfig(ReconfigChunk)
+    ForwardTsn(ForwardTsnChunk)
+    IForwardTsn(IForwardTsnChunk)
+}
+
+@derive(Copy)
+priv struct Header { typ: u8, flags: u8, end: u64 }
+
+/// Checks the header and that any padding at the end of the packet is zero.
+priv fn parse_header(raw: [u8]) -> Header fails { ProtoError } {
+    if raw.len() < CHUNK_HEADER { fail .ChunkHeaderTooSmall }
+    let length = std.bytes.load_u16_be(raw, 2).to_u64()
+    if length < CHUNK_HEADER { fail .ChunkHeaderInvalidLength }
+    if raw.len() < length { fail .ChunkHeaderNotEnoughSpace }
+    if raw.len() - length < 4 {
+        for i in length..raw.len() { if raw[i] != 0 { fail .ChunkHeaderPaddingNonZero } }
+    }
+    Header { typ: raw[0], flags: raw[1], end: length }
+}
+
+/// Reads the chunk that starts at `at`. `packet` runs to the end of the datagram.
+pub fn Chunk.parse(packet: [u8], at: u64) -> Chunk fails { ProtoError } {
+    let raw: [u8] = packet[at..]
+    let typ = raw[0]
+    let known = typ <= CT_SACK || typ == CT_HEARTBEAT || (typ >= CT_ABORT && typ <= CT_COOKIE_ACK)
+        || typ == CT_SHUTDOWN_COMPLETE || typ == CT_RECONFIG || typ == CT_FORWARD_TSN || typ == CT_I_FORWARD_TSN
+    if !known { fail .UnmarshalUnknownChunkType }
+    let h = parse_header(raw)?
+    let body: [u8] = raw[..h.end]
+    match typ {
+        CT_PAYLOAD_DATA => .Data(parse_data(body, h.flags, at)?),
+        CT_INIT | CT_INIT_ACK => .Init(parse_init(body, h.flags)?),
+        CT_SACK => .Sack(parse_sack(body)?),
+        CT_HEARTBEAT => .Heartbeat(parse_heartbeat(body)?),
+        CT_ABORT => .Abort(parse_causes(body)?),
+        CT_ERROR => .Error(parse_causes(body)?),
+        CT_SHUTDOWN => .Shutdown(parse_shutdown(body)?),
+        CT_SHUTDOWN_ACK => .ShutdownAck,
+        CT_SHUTDOWN_COMPLETE => .ShutdownComplete,
+        CT_COOKIE_ECHO => .CookieEcho(body[CHUNK_HEADER..].to_vec()),
+        CT_COOKIE_ACK => .CookieAck,
+        CT_RECONFIG => .Reconfig(parse_reconfig(body)?),
+        CT_FORWARD_TSN => .ForwardTsn(parse_forward_tsn(body)?),
+        _ => .IForwardTsn(parse_i_forward_tsn(body)?),
+    }
+}
+
+priv fn parse_data(body: [u8], flags: u8, at: u64) -> DataHeader fails { ProtoError } {
+    if body.len() < CHUNK_HEADER + DATA_VALUE_HEADER { fail .ChunkPayloadSmall }
+    DataHeader {
+        unordered: flags & 4 != 0
+        beginning_fragment: flags & 2 != 0
+        ending_fragment: flags & 1 != 0
+        immediate_sack: flags & 8 != 0
+        tsn: std.bytes.load_u32_be(body, 4)
+        stream_identifier: std.bytes.load_u16_be(body, 8)
+        stream_sequence_number: std.bytes.load_u16_be(body, 10)
+        payload_type: PayloadProtocolIdentifier.from_u32(std.bytes.load_u32_be(body, 12))
+        from: at + CHUNK_HEADER + DATA_VALUE_HEADER
+        to: at + body.len()
+    }
+}
+
+priv fn parse_init(body: [u8], flags: u8) -> InitChunk fails { ProtoError } {
+    if body.len() < CHUNK_HEADER + 16 { fail .ChunkValueNotLongEnough }
+    if flags != 0 { fail .ChunkTypeInitFlagZero }
+    let params: Vec<Param> = []
+    let at = CHUNK_HEADER + 16
+    while body.len() > at + PARAM_HEADER {
+        let p = Param.parse(body[at..])?
+        let len = PARAM_HEADER + p.value_length()
+        at += len + padding_size(len)
+        params.push(move p)
+    }
+    InitChunk {
+        is_ack: body[0] == CT_INIT_ACK
+        initiate_tag: std.bytes.load_u32_be(body, 4)
+        advertised_receiver_window_credit: std.bytes.load_u32_be(body, 8)
+        num_outbound_streams: std.bytes.load_u16_be(body, 12)
+        num_inbound_streams: std.bytes.load_u16_be(body, 14)
+        initial_tsn: std.bytes.load_u32_be(body, 16)
+        params
+    }
+}
+
+priv fn parse_sack(body: [u8]) -> SackChunk fails { ProtoError } {
+    if body.len() < CHUNK_HEADER + 12 { fail .SackSizeNotLargeEnoughInfo }
+    let gaps = std.bytes.load_u16_be(body, 12).to_u64()
+    let duplicates = std.bytes.load_u16_be(body, 14).to_u64()
+    if body.len() < CHUNK_HEADER + 12 + 4 * gaps + 4 * duplicates { fail .SackSizeNotLargeEnoughInfo }
+    let gap_ack_blocks: Vec<GapAckBlock> = []
+    let duplicate_tsn: Vec<u32> = []
+    let at: u64 = 16
+    for _i in 0..gaps {
+        gap_ack_blocks.push(GapAckBlock { start: std.bytes.load_u16_be(body, at), end: std.bytes.load_u16_be(body, at + 2) })
+        at += 4
+    }
+    for _i in 0..duplicates {
+        duplicate_tsn.push(std.bytes.load_u32_be(body, at))
+        at += 4
+    }
+    SackChunk {
+        cumulative_tsn_ack: std.bytes.load_u32_be(body, 4)
+        advertised_receiver_window_credit: std.bytes.load_u32_be(body, 8)
+        gap_ack_blocks
+        duplicate_tsn
+    }
+}
+
+priv fn parse_heartbeat(body: [u8]) -> Param fails { ProtoError } {
+    if body.len() < CHUNK_HEADER + PARAM_HEADER { fail .HeartbeatNotLongEnoughInfo }
+    let p = Param.parse(body[CHUNK_HEADER..])?
+    if p.typ() != PT_HEARTBEAT_INFO { fail .HeartbeatParam }
+    p
+}
+
+priv fn parse_causes(body: [u8]) -> Vec<ErrorCause> fails { ProtoError } {
+    let causes: Vec<ErrorCause> = []
+    let at = CHUNK_HEADER
+    while at + 4 <= body.len() {
+        let len = std.bytes.load_u16_be(body, at + 2).to_u64()
+        if len < 4 || body.len() - at < len { fail .ErrorCauseTooSmall }
+        causes.push(ErrorCause { code: std.bytes.load_u16_be(body, at), raw: body[at + 4..at + len].to_vec() })
+        at += len
+    }
+    causes
+}
+
+priv fn parse_shutdown(body: [u8]) -> u32 fails { ProtoError } {
+    if body.len() != CHUNK_HEADER + 4 { fail .InvalidChunkSize }
+    std.bytes.load_u32_be(body, 4)
+}
+
+priv fn parse_reconfig(body: [u8]) -> ReconfigChunk fails { ProtoError } {
+    if body.len() < CHUNK_HEADER + PARAM_HEADER { fail .ChunkTooShort }
+    let param_a = Param.parse(body[CHUNK_HEADER..])?
+    let len = PARAM_HEADER + param_a.value_length()
+    let at = CHUNK_HEADER + len + padding_size(len)
+    let param_b: Option<Param> = .None
+    if body.len() > at { param_b = .Some(Param.parse(body[at..])?) }
+    ReconfigChunk { param_a, param_b }
+}
+
+priv fn parse_forward_tsn(body: [u8]) -> ForwardTsnChunk fails { ProtoError } {
+    if body.len() < CHUNK_HEADER + 4 || body.len() % 4 != 0 { fail .ChunkTooShort }
+    let streams: Vec<ForwardTsnStream> = []
+    let at = CHUNK_HEADER + 4
+    while at < body.len() {
+        streams.push(ForwardTsnStream { identifier: std.bytes.load_u16_be(body, at), sequence: std.bytes.load_u16_be(body, at + 2) })
+        at += 4
+    }
+    ForwardTsnChunk { new_cumulative_tsn: std.bytes.load_u32_be(body, 4), streams }
+}
+
+priv fn parse_i_forward_tsn(body: [u8]) -> IForwardTsnChunk fails { ProtoError } {
+    if body.len() < CHUNK_HEADER + 4 { fail .ChunkTooShort }
+    let streams: Vec<IForwardTsnStream> = []
+    let at = CHUNK_HEADER + 4
+    while at + 8 <= body.len() {
+        streams.push(IForwardTsnStream {
+            identifier: std.bytes.load_u16_be(body, at)
+            unordered: body[at + 2] & 1 != 0
+            mid: std.bytes.load_u32_be(body, at + 4)
+        })
+        at += 8
+    }
+    IForwardTsnChunk { new_cumulative_tsn: std.bytes.load_u32_be(body, 4), streams }
+}
+
+/// The value length the chunk has when written. The parser steps by it, as Rust does, so a chunk
+/// that carries more than it should shifts the ones after it.
+pub fn Chunk.value_length(c: Chunk) -> u64 {
+    match c {
+        .Data(d) => DATA_VALUE_HEADER + (d.to - d.from),
+        .Init(i) => {
+            let len: u64 = 16
+            for n in 0..i.params.len() {
+                let size = PARAM_HEADER + i.params[n].value_length()
+                len += size
+                if n + 1 != i.params.len() { len += padding_size(size) }
+            }
+            len
+        }
+        .Sack(s) => 12 + 4 * s.gap_ack_blocks.len() + 4 * s.duplicate_tsn.len(),
+        .Heartbeat(p) | .HeartbeatAck(p) => PARAM_HEADER + p.value_length(),
+        .Abort(causes) | .Error(causes) => {
+            let len: u64 = 0
+            for e in causes { len += 4 + e.raw.len() }
+            len
+        }
+        .Shutdown(_) => 4,
+        .ShutdownAck | .ShutdownComplete | .CookieAck => 0,
+        .CookieEcho(cookie) => cookie.len(),
+        .Reconfig(r) => {
+            let len = PARAM_HEADER + r.param_a.value_length()
+            if r.param_b is .Some(b) { len += padding_size(len) + PARAM_HEADER + b.value_length() }
+            len
+        }
+        .ForwardTsn(f) => 4 + 4 * f.streams.len(),
+        .IForwardTsn(f) => 4 + 8 * f.streams.len(),
+    }
+}
+
+/// Checks that need the whole chunk, made when it is handled.
+pub fn Chunk.check(c: Chunk) fails { ProtoError } {
+    match c {
+        .Init(i) => {
+            if i.initiate_tag == 0 { fail .ChunkTypeInitInitiateTagZero }
+            if i.num_inbound_streams == 0 { fail .InitInboundStreamRequestZero }
+            if i.num_outbound_streams == 0 { fail .InitOutboundStreamRequestZero }
+            if i.advertised_receiver_window_credit < 1500 { fail .InitAdvertisedReceiver1500 }
+        }
+        .Reconfig(r) => {
+            if r.param_b is .Some(b) {
+                let second = b.typ()
+                if r.param_a.typ() != PT_RECONFIG_RESP || (second != PT_OUT_SSN_RESET_REQ && second != PT_RECONFIG_RESP) {
+                    fail .ChunkReconfigInvalidParamCombination
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn write_header(mut out: Vec<u8>, typ: u8, flags: u8, value_length: u64) {
+    out.push_byte(typ)
+    out.push_byte(flags)
+    out.push_u16_be((value_length + CHUNK_HEADER).to_u16())
+}
+
+/// Appends the chunk without padding. `packet` holds the payload a [[Chunk.Data]] points into.
+pub fn Chunk.write(c: Chunk, packet: [u8], mut out: Vec<u8>) {
+    let len = c.value_length()
+    match c {
+        .Data(d) => { DataChunk.from_wire(d, packet[d.from..d.to]).write(mut out) }
+        .Init(i) => {
+            write_header(mut out, if i.is_ack { CT_INIT_ACK } else { CT_INIT }, 0, len)
+            out.push_u32_be(i.initiate_tag)
+            out.push_u32_be(i.advertised_receiver_window_credit)
+            out.push_u16_be(i.num_outbound_streams)
+            out.push_u16_be(i.num_inbound_streams)
+            out.push_u32_be(i.initial_tsn)
+            for n in 0..i.params.len() {
+                i.params[n].write(mut out)
+                if n + 1 != i.params.len() { push_zeros(mut out, padding_size(i.params[n].value_length())) }
+            }
+        }
+        .Sack(s) => {
+            write_header(mut out, CT_SACK, 0, len)
+            out.push_u32_be(s.cumulative_tsn_ack)
+            out.push_u32_be(s.advertised_receiver_window_credit)
+            out.push_u16_be(s.gap_ack_blocks.len().to_u16())
+            out.push_u16_be(s.duplicate_tsn.len().to_u16())
+            for g in s.gap_ack_blocks {
+                out.push_u16_be(g.start)
+                out.push_u16_be(g.end)
+            }
+            for t in s.duplicate_tsn { out.push_u32_be(t) }
+        }
+        .Heartbeat(p) => {
+            write_header(mut out, CT_HEARTBEAT, 0, len)
+            p.write(mut out)
+        }
+        .HeartbeatAck(p) => {
+            write_header(mut out, CT_HEARTBEAT_ACK, 0, len)
+            p.write(mut out)
+        }
+        .Abort(causes) => {
+            write_header(mut out, CT_ABORT, 0, len)
+            write_causes(causes, mut out)
+        }
+        .Error(causes) => {
+            write_header(mut out, CT_ERROR, 0, len)
+            write_causes(causes, mut out)
+        }
+        .Shutdown(tsn) => {
+            write_header(mut out, CT_SHUTDOWN, 0, len)
+            out.push_u32_be(tsn)
+        }
+        .ShutdownAck => { write_header(mut out, CT_SHUTDOWN_ACK, 0, len) }
+        .ShutdownComplete => { write_header(mut out, CT_SHUTDOWN_COMPLETE, 0, len) }
+        .CookieEcho(cookie) => {
+            write_header(mut out, CT_COOKIE_ECHO, 0, len)
+            out.push_bytes(cookie)
+        }
+        .CookieAck => { write_header(mut out, CT_COOKIE_ACK, 0, len) }
+        .Reconfig(r) => {
+            write_header(mut out, CT_RECONFIG, 0, len)
+            r.param_a.write(mut out)
+            if r.param_b is .Some(b) {
+                push_zeros(mut out, padding_size(r.param_a.value_length()))
+                b.write(mut out)
+            }
+        }
+        .ForwardTsn(f) => {
+            write_header(mut out, CT_FORWARD_TSN, 0, len)
+            out.push_u32_be(f.new_cumulative_tsn)
+            for s in f.streams {
+                out.push_u16_be(s.identifier)
+                out.push_u16_be(s.sequence)
+            }
+        }
+        .IForwardTsn(f) => {
+            write_header(mut out, CT_I_FORWARD_TSN, 0, len)
+            out.push_u32_be(f.new_cumulative_tsn)
+            for s in f.streams {
+                out.push_u16_be(s.identifier)
+                out.push_byte(if s.unordered { 1 } else { 0 })
+                out.push_byte(0)
+                out.push_u32_be(s.mid)
+            }
+        }
+    }
+}
+
+priv fn write_causes(causes: Vec<ErrorCause>, mut out: Vec<u8>) {
+    for e in causes {
+        out.push_u16_be(e.code)
+        out.push_u16_be((e.raw.len() + 4).to_u16())
+        out.push_bytes(e.raw)
+    }
+}

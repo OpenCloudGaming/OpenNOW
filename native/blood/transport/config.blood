@@ -1,0 +1,480 @@
+/// The `nvstVideo` handoff the RTSP step leaves in the session context, checked and bounded.
+namespace transport
+
+pub const MAX_NVST_VIDEO_PEER_PORTS: u64 = 16
+pub const MAX_CONTROL_REPORT_BYTES: u64 = 1_071
+/// One frame acknowledgement: its header and payload.
+pub const MIN_CONTROL_REPORT_BYTES: u64 = 4 + FRAME_ACK_PAYLOAD_LEN
+pub const DEFAULT_REORDER_WINDOW: u64 = 1024
+pub const DEFAULT_MAX_ACCESS_UNIT_BYTES: u64 = 2_097_152
+const MAX_ACCESS_UNIT_BYTES: u64 = 16_777_216
+const DEFAULT_NVST_VIDEO_PACKET_SIZE: u64 = 1280
+const MIN_NVST_VIDEO_PACKET_SIZE: u64 = 256
+const DEFAULT_TIMEOUT_MS: u64 = 5_000
+const MIN_TIMEOUT_MS: u64 = 250
+const MAX_TIMEOUT_MS: u64 = 90_000
+const MAX_PING_BYTES: u64 = 512
+const MAX_ICE_CREDENTIAL_BYTES: u64 = 256
+const NS_PER_MS: u64 = 1_000_000
+
+@derive(Eq)
+pub enum NvstConfigError {
+    HandoffNotObject
+    MissingField { field: str }
+    InvalidFieldType { field: str, expected: str }
+    OutOfRange { field: str }
+    InvalidPeerIp { text: str }
+    InvalidAesKey
+    InvalidSrtpSalt
+    UnsupportedSrtpProfile { name: str }
+    UnsupportedCodec { name: str }
+    InvalidAudioTrack
+    MissingNvstVideoHandoff
+}
+
+pub fn NvstConfigError.text(e: NvstConfigError) -> str {
+    match e {
+        .HandoffNotObject => "nvstVideo must be an object"
+        .MissingField(field) => "nvstVideo is missing $field"
+        .InvalidFieldType { field, expected } => "nvstVideo.$field must be a $expected"
+        .OutOfRange(field) => "nvstVideo.$field is out of range"
+        .InvalidPeerIp(text) => "nvstVideo.videoPeerIp is not a routable unicast IP address: $text"
+        .InvalidAesKey => "nvstVideo.srtpAesKeyHex is invalid for the selected SRTP profile"
+        .InvalidSrtpSalt => "nvstVideo.srtpSaltHex is invalid for the selected SRTP profile"
+        .UnsupportedSrtpProfile(name) => "nvstVideo.srtpProfile $name is not implemented"
+        .UnsupportedCodec(name) => "NVST video codec $name is not implemented; supported codecs are H264, H265, and AV1"
+        .InvalidAudioTrack => "nvstVideo.audioTrack must contain standard negotiated Opus RTP metadata"
+        .MissingNvstVideoHandoff => "nvstTransport cannot be used without the required nvstVideo handoff"
+    }
+}
+
+impl Show for NvstConfigError {
+    fn show(e: NvstConfigError, mut out: str) { out.push(e.text()) }
+}
+
+@derive(Eq)
+pub struct NvstAudioTrack {
+    pub payload_type: u8
+    pub clock_rate_hz: u32
+    pub channels: u8
+    pub mid: str
+    pub ssrc: Option<u32>
+}
+
+pub struct NvstStunCredentials {
+    pub local_username_fragment: str
+    pub local_password: str
+    pub remote_username_fragment: str
+    pub remote_password: str
+}
+
+/// What the server offered for loss recovery. A field it left out stays `None`.
+@derive(Copy, Eq)
+pub struct NvstRecoveryPolicy {
+    pub ref_pic_invalidation: Option<bool> = .None
+    pub stream_recovery_type: Option<u32> = .None
+    pub frames_with_invalid_ref_threshold: Option<u32> = .None
+    pub enable_recovery_mode: Option<bool> = .None
+    pub recovery_mode_trigger_threshold_ms: Option<u32> = .None
+    pub enable_intra_refresh_in_recovery_mode: Option<bool> = .None
+    pub encoder_ltr_feature_setting: Option<u32> = .None
+}
+
+/// Holds key material and passwords, so it has no `Show`.
+pub struct NvstVideoConfig {
+    pub recovery_policy: NvstRecoveryPolicy
+    pub client_udp_port: u16
+    pub video_peer: std.sys.SocketAddr
+    video_peer_port_end: Option<u16>
+    bundle_peer_address: Option<std.sys.SocketAddr>
+    pub srtp: NvstSrtpMaterial
+    pub ping_payload: Vec<u8>
+    pub ping_version: Option<u8>
+    pub bundle_natt_remote_username: Option<str>
+    pub stun_credentials: Option<NvstStunCredentials>
+    pub remote_dtls_fingerprint: Option<str>
+    /// The peer put RTCP feedback on the `rtcp1` data channel, so the video socket must not send a
+    /// second Receiver Report.
+    pub rtcp_on_sctp: bool
+    pub qos_timings_v5: bool
+    pub frame_pacing_feedback: bool
+    pub presentation_estimator: Option<PresentationEstimatorConfig>
+    pub max_control_report_bytes: u64
+    pub hid_device_mask: u32
+    /// Local port of the separate video socket. Without one, video and control share a socket.
+    pub mjolnir_udp_port: Option<u16>
+    /// Video SRTP arrives on the ICE/DTLS bundle socket.
+    pub unified_socket: bool
+    pub codec: NvstVideoCodec
+    pub audio_track: Option<NvstAudioTrack>
+    pub microphone_available: bool
+    pub expected_payload_type: Option<u8>
+    pub expected_ssrc: Option<u32>
+    pub reorder_window_packets: u64
+    pub max_access_unit_bytes: u64
+    pub timeout_ns: u64
+    pub startup_timeout_ns: u64
+    pub video_packet_size: u64
+}
+
+pub fn NvstSrtpProfile.parse(value: str) -> NvstSrtpProfile fails { NvstConfigError } {
+    let upper = std.text.ascii_upper_str(value)
+    let name = std.text.trim_view(upper)
+    let short: view str = if name.starts_with("SRTP_") { name[5..] } else { name }
+    match short {
+        "AEAD_AES_128_GCM" => .AeadAes128Gcm
+        "AEAD_AES_256_GCM" => .AeadAes256Gcm
+        "AEAD_AES_128_GCM_8" => .AeadAes128Gcm8
+        "AEAD_AES_256_GCM_8" => .AeadAes256Gcm8
+        "AES_CM_128_HMAC_SHA1_32" => .AesCm128HmacSha1_32
+        "AES_CM_128_HMAC_SHA1_80" => .AesCm128HmacSha1_80
+        "AES_CM_256_HMAC_SHA1_32" => .AesCm256HmacSha1_32
+        "AES_CM_256_HMAC_SHA1_80" => .AesCm256HmacSha1_80
+        _ => fail .UnsupportedSrtpProfile { name: "$name" }
+    }
+}
+
+pub fn NvstVideoCodec.parse(value: str) -> NvstVideoCodec fails { NvstConfigError } {
+    let upper = std.text.ascii_upper_str(value)
+    let name = std.text.trim_view(upper)
+    match name {
+        "H264" | "AVC" => .H264
+        "H265" | "HEVC" => .H265
+        "AV1" => .Av1
+        _ => fail .UnsupportedCodec { name: "$name" }
+    }
+}
+
+/// The `nvstVideo` member of a session context in the form `protocol.parse_value` gives.
+pub fn parse_nvst_video_handoff(context: std.json.Value) -> Option<NvstVideoConfig> fails { NvstConfigError } {
+    let .Some(handoff) = member(context, "nvstVideo") else {
+        if member(context, "nvstTransport") is .Some(_) { fail .MissingNvstVideoHandoff }
+        return .None
+    }
+    let settings_codec: Option<str> = if member(context, "settings") is .Some(settings) && member(settings, "codec") is .Some(codec) { codec.as_str() } else { .None }
+    .Some(NvstVideoConfig.from_legacy_handoff(handoff, settings_codec)?)
+}
+
+pub fn NvstVideoConfig.from_legacy_handoff(o: std.json.Value, settings_codec: Option<str>) -> NvstVideoConfig fails { NvstConfigError } {
+    if !(o is .Object { .. }) { fail .HandoffNotObject }
+    let client_udp_port = required_port(o, "clientUdpPort")?
+    let video_ip = peer_ip(o, "videoPeerIp")?
+    let video_port = required_port(o, "videoPeerPort")?
+    let video_peer_port_end = optional_u16(o, "videoPeerPortEnd")?
+    if video_peer_port_end is .Some(end) {
+        if end < video_port || (end - video_port).to_u64() >= MAX_NVST_VIDEO_PEER_PORTS { fail .OutOfRange { field: "videoPeerPortEnd" } }
+    }
+    let bundle_peer_address: Option<std.sys.SocketAddr> = .None
+    if member(o, "bundlePeerIp") is .Some(_) || member(o, "bundlePeerPort") is .Some(_) {
+        let ip = peer_ip(o, "bundlePeerIp")?
+        bundle_peer_address = .Some(std.sys.SocketAddr.from_ip(ip, required_port(o, "bundlePeerPort")?))
+    }
+    let srtp = srtp_material(o)?
+
+    let codec_name = optional_text(o, "codec")?
+    if codec_name is .None { codec_name = settings_codec.clone() }
+    let .Some(name) = codec_name else { fail .MissingField { field: "codec" } }
+    let codec = NvstVideoCodec.parse(name)?
+    let audio_track: Option<NvstAudioTrack> = if member(o, "audioTrack") is .Some(track) { .Some(parse_audio_track(track)?) } else { .None }
+    let ping_payload: Vec<u8> = std.bytes.of_str(optional_text(o, "pingPayload")? ?? "PING")
+    if ping_payload.is_empty() || ping_payload.len() > MAX_PING_BYTES { fail .OutOfRange { field: "pingPayload" } }
+    let ping_version = optional_u8(o, "pingVersion")?
+    let bundle_natt_remote_username = optional_text(o, "bundleNattRemoteUsername")?
+    if bundle_natt_remote_username is .Some(username) {
+        if !usable_natt_username(username) || ping_version != .Some(6) { fail .OutOfRange { field: "bundleNattRemoteUsername" } }
+    }
+    let remote_dtls_fingerprint = optional_text(o, "remoteDtlsFingerprint")?
+    let rtcp_on_sctp = optional_bool(o, "rtcpOnSctp")? ?? false
+
+    let feedback_version = optional_u8(o, "qosFeedbackVersion")?
+    let timings_version = optional_u8(o, "qosTimingsVersion")?
+    let blob_version = optional_u8(o, "qosBlobStatsVersion")?
+    if (feedback_version ?? 7) < 7 { fail .OutOfRange { field: "qosFeedbackVersion" } }
+    if (timings_version ?? 5) < 5 { fail .OutOfRange { field: "qosTimingsVersion" } }
+    if (blob_version ?? 9) < 9 { fail .OutOfRange { field: "qosBlobStatsVersion" } }
+    let qos_timings_v5 = timings_version is .Some(_) && blob_version is .Some(_)
+    let pacing_mode = optional_u8(o, "framePacingFeedbackMode")?
+    if (pacing_mode ?? 0) > 1 { fail .OutOfRange { field: "framePacingFeedbackMode" } }
+    let frame_pacing_feedback = if pacing_mode is .Some(mode) { mode == 1 } else { !qos_timings_v5 }
+    let max_control_report_bytes = optional_u64(o, "maxQosMessagesSize")? ?? MAX_CONTROL_REPORT_BYTES
+    if max_control_report_bytes < MIN_CONTROL_REPORT_BYTES { fail .OutOfRange { field: "maxQosMessagesSize" } }
+
+    let mjolnir_udp_port = optional_u16(o, "mjolnirUdpPort")?
+    if mjolnir_udp_port == .Some(0) { fail .OutOfRange { field: "mjolnirUdpPort" } }
+    let unified_socket = optional_bool(o, "unifiedSocket")? ?? false
+    if unified_socket && mjolnir_udp_port is .Some(_) { fail .OutOfRange { field: "unifiedSocket" } }
+    let hid_device_mask = optional_u32(o, "hidDeviceMask")? ?? 0
+    let stun_credentials: Option<NvstStunCredentials> = .None
+    if ping_version == .Some(6) || remote_dtls_fingerprint is .Some(_) {
+        stun_credentials = .Some(NvstStunCredentials {
+            local_username_fragment: ice_credential(o, "localIceUsernameFragment")?
+            local_password: ice_credential(o, "localIcePassword")?
+            remote_username_fragment: ice_credential(o, "remoteIceUsernameFragment")?
+            remote_password: ice_credential(o, "remoteIcePassword")?
+        })
+    }
+
+    let expected_payload_type = optional_u8(o, "rtpPayloadType")?
+    let expected_ssrc = optional_u32(o, "rtpSsrc")?
+    let reorder_window_packets = bounded(o, "reorderWindowPackets", DEFAULT_REORDER_WINDOW, 1, MAX_REORDER_WINDOW)?
+    let max_access_unit_bytes = bounded(o, "maxAccessUnitBytes", DEFAULT_MAX_ACCESS_UNIT_BYTES, 1, MAX_ACCESS_UNIT_BYTES)?
+    let timeout_ms = bounded(o, "timeoutMs", DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)?
+    let startup_timeout_ms = bounded(o, "startupTimeoutMs", timeout_ms, timeout_ms, MAX_TIMEOUT_MS)?
+    let video_packet_size = bounded(o, "packetSize", DEFAULT_NVST_VIDEO_PACKET_SIZE, MIN_NVST_VIDEO_PACKET_SIZE, MAX_NVST_VIDEO_PACKET_SIZE)?
+    let microphone_on_bundle = if member(o, "microphoneOnBundle") is .Some(v) { v.as_bool() == .Some(true) } else { false }
+    let recovery_policy: NvstRecoveryPolicy = if member(o, "recoveryPolicy") is .Some(v) { parse_recovery_policy(v)? } else { NvstRecoveryPolicy {} }
+    let presentation_estimator: Option<PresentationEstimatorConfig> = if member(o, "presentationEstimator") is .Some(v) { parse_estimator(v) } else { .None }
+    NvstVideoConfig {
+        recovery_policy
+        client_udp_port
+        video_peer: std.sys.SocketAddr.from_ip(video_ip, video_port)
+        video_peer_port_end
+        bundle_peer_address
+        srtp
+        ping_payload
+        ping_version
+        bundle_natt_remote_username
+        microphone_available: microphone_on_bundle && remote_dtls_fingerprint is .Some(_) && stun_credentials is .Some(_)
+        stun_credentials
+        remote_dtls_fingerprint
+        rtcp_on_sctp
+        qos_timings_v5
+        frame_pacing_feedback
+        presentation_estimator
+        max_control_report_bytes: std.num.min(max_control_report_bytes, MAX_CONTROL_REPORT_BYTES)
+        hid_device_mask
+        mjolnir_udp_port
+        unified_socket
+        codec
+        audio_track
+        expected_payload_type
+        expected_ssrc
+        reorder_window_packets
+        max_access_unit_bytes
+        timeout_ns: timeout_ms * NS_PER_MS
+        startup_timeout_ns: startup_timeout_ms * NS_PER_MS
+        video_packet_size
+    }
+}
+
+/// The feedback handle a session's threads share. `presentation` learns the negotiated estimator.
+pub fn NvstVideoConfig.new_feedback(c: NvstVideoConfig, move presentation: PresentationTimingState) -> SharedNvstFeedback needs { protocol.log.LogSink } {
+    presentation.configure_estimator(c.presentation_estimator)
+    SharedNvstFeedback.new(c.frame_pacing_feedback, move presentation)
+}
+
+pub fn NvstVideoConfig.accepts_video_source(c: NvstVideoConfig, source: std.sys.SocketAddr) -> bool {
+    let first = c.video_peer.port()
+    source.ip() == c.video_peer.ip() && source.port() >= first && source.port() <= (c.video_peer_port_end ?? first)
+}
+
+pub fn NvstVideoConfig.bundle_peer(c: NvstVideoConfig) -> std.sys.SocketAddr { c.bundle_peer_address ?? c.video_peer }
+
+/// Whether video recovers over the control channel, with NACK v2 and IDR requests, instead of over
+/// RTCP. A unified socket still carries Mjolnir video.
+pub fn NvstVideoConfig.carries_mjolnir_video(c: NvstVideoConfig) -> bool { c.mjolnir_udp_port is .Some(_) || c.unified_socket }
+
+priv fn member(o: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Object { keys, values } = o else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(values[i]) }
+    }
+    .None
+}
+
+/// `null` reads as absent for an optional member.
+priv fn present(o: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(v) = member(o, key) else { return .None }
+    if v is .Null { return .None }
+    .Some(v)
+}
+
+priv fn required_text(o: std.json.Value, field: str) -> str fails { NvstConfigError } {
+    let .Some(v) = member(o, field) else { fail .MissingField { field: field.clone() } }
+    let .Some(text) = v.as_str() else { fail .InvalidFieldType { field: field.clone(), expected: "string" } }
+    text
+}
+
+priv fn optional_text(o: std.json.Value, field: str) -> Option<str> fails { NvstConfigError } {
+    let .Some(v) = present(o, field) else { return .None }
+    let .Some(text) = v.as_str() else { fail .InvalidFieldType { field: field.clone(), expected: "string" } }
+    .Some(text)
+}
+
+priv fn optional_u64(o: std.json.Value, field: str) -> Option<u64> fails { NvstConfigError } {
+    let .Some(v) = present(o, field) else { return .None }
+    let .Some(n) = v.as_u64() else { fail .InvalidFieldType { field: field.clone(), expected: "unsigned integer" } }
+    .Some(n)
+}
+
+priv fn optional_at_most(o: std.json.Value, field: str, limit: u64) -> Option<u64> fails { NvstConfigError } {
+    let n = optional_u64(o, field)?
+    if (n ?? 0) > limit { fail .OutOfRange { field: field.clone() } }
+    n
+}
+
+priv fn optional_u8(o: std.json.Value, field: str) -> Option<u8> fails { NvstConfigError } {
+    let .Some(n) = optional_at_most(o, field, 0xff)? else { return .None }
+    .Some(n.to_u8())
+}
+
+priv fn optional_u16(o: std.json.Value, field: str) -> Option<u16> fails { NvstConfigError } {
+    let .Some(n) = optional_at_most(o, field, 0xffff)? else { return .None }
+    .Some(n.to_u16())
+}
+
+priv fn optional_u32(o: std.json.Value, field: str) -> Option<u32> fails { NvstConfigError } {
+    let .Some(n) = optional_at_most(o, field, 0xffff_ffff)? else { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn optional_bool(o: std.json.Value, field: str) -> Option<bool> fails { NvstConfigError } {
+    let .Some(v) = present(o, field) else { return .None }
+    let .Some(b) = v.as_bool() else { fail .InvalidFieldType { field: field.clone(), expected: "boolean" } }
+    .Some(b)
+}
+
+priv fn bounded(o: std.json.Value, field: str, fallback: u64, low: u64, high: u64) -> u64 fails { NvstConfigError } {
+    let n = optional_u64(o, field)? ?? fallback
+    if n < low || n > high { fail .OutOfRange { field: field.clone() } }
+    n
+}
+
+priv fn required_port(o: std.json.Value, field: str) -> u16 fails { NvstConfigError } {
+    let .Some(v) = member(o, field) else { fail .MissingField { field: field.clone() } }
+    let .Some(n) = v.as_u64() else { fail .InvalidFieldType { field: field.clone(), expected: "unsigned integer" } }
+    if n == 0 || n > 0xffff { fail .OutOfRange { field: field.clone() } }
+    n.to_u16()
+}
+
+priv fn ice_credential(o: std.json.Value, field: str) -> str fails { NvstConfigError } {
+    let text = required_text(o, field)?
+    if text.len() == 0 || text.len() > MAX_ICE_CREDENTIAL_BYTES { fail .OutOfRange { field: field.clone() } }
+    text
+}
+
+priv fn usable_natt_username(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_ICE_CREDENTIAL_BYTES { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= ' ' || c > '~' || c == ':' { return false }
+    }
+    true
+}
+
+priv fn peer_ip(o: std.json.Value, field: str) -> std.sys.IpAddr fails { NvstConfigError } {
+    let text = required_text(o, field)?
+    let .Ok(ip) = try std.sys.IpAddr.parse(text) else { fail .InvalidPeerIp { text } }
+    if !is_unicast_peer(ip) { fail .InvalidPeerIp { text } }
+    ip
+}
+
+priv fn is_unicast_peer(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let bits = v4.bits()
+            bits != 0 && bits != 0xffff_ffff && (bits >> 28) != 0xe
+        }
+        .V6(v6) => {
+            let octets = v6.octets()
+            if octets[0] == 0xff { return false }
+            for i in 0..16 { if octets[i] != 0 { return true } }
+            false
+        }
+    }
+}
+
+priv fn srtp_material(o: std.json.Value) -> NvstSrtpMaterial fails { NvstConfigError } {
+    let key_text = required_text(o, "srtpAesKeyHex")?
+    let profile: NvstSrtpProfile = if optional_text(o, "srtpProfile")? is .Some(name) { NvstSrtpProfile.parse(name)? } else { .AeadAes256Gcm8 }
+    let salt_text = required_text(o, "srtpSaltHex")?
+    let .Some(salt) = decode_hex(salt_text) else { fail .InvalidSrtpSalt }
+    // GFN hands over 12 bytes for every profile, and libsrtp pads the AES-CM salt with zeros.
+    if !profile.is_gcm() && salt.len() < profile.salt_len() { salt.resize_u8(profile.salt_len(), 0) }
+    if salt.len() != profile.salt_len() { fail .InvalidSrtpSalt }
+    let .Some(key) = decode_hex(key_text) else { fail .InvalidAesKey }
+    let .Some(material) = NvstSrtpMaterial.new(profile, move key, move salt) else { fail .InvalidAesKey }
+    material
+}
+
+priv fn decode_hex(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let .Ok(_) = try out.push_hex_decoded(text) else { return .None }
+    .Some(out)
+}
+
+priv fn parse_audio_track(v: std.json.Value) -> NvstAudioTrack fails { NvstConfigError } {
+    let payload_type = track_number(v, "payloadType")?
+    let clock_rate_hz = track_number(v, "clockRateHz")?
+    let channels = track_number(v, "channels")?
+    if payload_type > 127 || clock_rate_hz != 48_000 || (channels != 1 && channels != 2) { fail .InvalidAudioTrack }
+    let .Some(codec) = member(v, "codec") else { fail .InvalidAudioTrack }
+    if !std.text.eq_ignore_ascii_case(codec.as_str() ?? "", "opus") { fail .InvalidAudioTrack }
+    let mid = "audio"
+    if member(v, "mid") is .Some(m) {
+        mid = m.as_str() ?? ""
+        if mid.len() == 0 || mid.len() > 64 { fail .InvalidAudioTrack }
+    }
+    let ssrc: Option<u32> = .None
+    if member(v, "ssrc") is .Some(_) {
+        let n = track_number(v, "ssrc")?
+        if n == 0 || n > 0xffff_ffff { fail .InvalidAudioTrack }
+        ssrc = .Some(n.to_u32())
+    }
+    NvstAudioTrack { payload_type: payload_type.to_u8(), clock_rate_hz: 48_000, channels: channels.to_u8(), mid, ssrc }
+}
+
+priv fn track_number(v: std.json.Value, field: str) -> u64 fails { NvstConfigError } {
+    let .Some(m) = member(v, field) else { fail .InvalidAudioTrack }
+    let .Some(n) = m.as_u64() else { fail .InvalidAudioTrack }
+    n
+}
+
+/// Refuses a member it does not know, so that a renamed setting is not silently ignored.
+pub fn parse_recovery_policy(v: std.json.Value) -> NvstRecoveryPolicy fails { NvstConfigError } {
+    let .Object { keys, .. } = v else { fail bad_policy() }
+    let known = ["refPicInvalidation", "streamRecoveryType", "framesWithInvalidRefThreshold", "enableRecoveryMode", "recoveryModeTriggerThresholdMs", "enableIntraRefreshInRecoveryMode", "encoderLtrFeatureSetting"]
+    for i in 0..keys.len() {
+        let found = false
+        for name in known { if keys[i] == name { found = true } }
+        if !found { fail bad_policy() }
+    }
+    try {
+        NvstRecoveryPolicy {
+            ref_pic_invalidation: optional_bool(v, "refPicInvalidation")?
+            stream_recovery_type: optional_u32(v, "streamRecoveryType")?
+            frames_with_invalid_ref_threshold: optional_u32(v, "framesWithInvalidRefThreshold")?
+            enable_recovery_mode: optional_bool(v, "enableRecoveryMode")?
+            recovery_mode_trigger_threshold_ms: optional_u32(v, "recoveryModeTriggerThresholdMs")?
+            enable_intra_refresh_in_recovery_mode: optional_bool(v, "enableIntraRefreshInRecoveryMode")?
+            encoder_ltr_feature_setting: optional_u32(v, "encoderLtrFeatureSetting")?
+        }
+    } catch { _ => fail bad_policy() }
+}
+
+priv fn bad_policy() -> NvstConfigError { .InvalidFieldType { field: "recoveryPolicy", expected: "a recovery policy object" } }
+
+/// `None` when a setting is missing or malformed: the session then runs without timing feedback.
+priv fn parse_estimator(v: std.json.Value) -> Option<PresentationEstimatorConfig> {
+    let names = ["jitterMode", "jitterN", "jitterStddevsX1000", "jitterOutlierUs", "jitterMinAdvanceUs", "jitterMaxAdvanceUs", "renderMode", "renderN", "renderStddevsX1000", "renderMinTimeUs", "renderMaxTimeUs"]
+    let n: [u64; 11] = [0; 11]
+    for i in 0..11 {
+        let .Some(m) = member(v, names[i]) else { return .None }
+        let .Some(x) = m.as_u64() else { return .None }
+        if x > 0xffff_ffff && i != 1 && i != 7 { return .None }
+        n[i] = x
+    }
+    .Some(PresentationEstimatorConfig {
+        jitter_mode: n[0].to_u32()
+        jitter_n: n[1]
+        jitter_stddevs_x1000: n[2].to_u32()
+        jitter_outlier_us: n[3].to_u32()
+        jitter_min_advance_us: n[4].to_u32()
+        jitter_max_advance_us: n[5].to_u32()
+        render_mode: n[6].to_u32()
+        render_n: n[7]
+        render_stddevs_x1000: n[8].to_u32()
+        render_min_time_us: n[9].to_u32()
+        render_max_time_us: n[10].to_u32()
+    })
+}

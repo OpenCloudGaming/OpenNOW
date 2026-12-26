@@ -1,0 +1,507 @@
+/// The standalone window's presenter: one thread that shows a decoded frame per display refresh.
+namespace platform_macos
+
+priv const PRESENT_SHADERS: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertexOut {
+    float4 position [[position]];
+    float2 texcoord;
+};
+
+vertex VertexOut video_vertex(uint vertex_id [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VertexOut out;
+    out.position = float4(positions[vertex_id], 0.0, 1.0);
+    out.texcoord = texcoords[vertex_id];
+    return out;
+}
+
+fragment float4 video_fragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> luma [[texture(0)]],
+    texture2d<float> chroma [[texture(1)]],
+    constant uint &color_space [[buffer(0)]]) {
+    constexpr sampler linear_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float y = (luma.sample(linear_sampler, in.texcoord).r - (16.0 / 255.0)) * (255.0 / 219.0);
+    float2 cbcr = chroma.sample(linear_sampler, in.texcoord).rg - float2(0.5);
+    float3 rgb;
+    if (color_space == 0) {
+        rgb = float3(
+            y + 1.596027 * cbcr.y,
+            y - 0.391762 * cbcr.x - 0.812968 * cbcr.y,
+            y + 2.017232 * cbcr.x);
+    } else {
+        rgb = float3(
+            y + 1.792741 * cbcr.y,
+            y - 0.213249 * cbcr.x - 0.532909 * cbcr.y,
+            y + 2.112402 * cbcr.x);
+    }
+    return float4(saturate(rgb), 1.0);
+}
+"#
+priv const MAX_PENDING_FRAMES: u64 = 3
+/// One measured decode burst is queued before the first frame is shown.
+priv const PRIMED_FRAMES: u64 = 8
+
+pub shareable extern service DisplayLink {
+    fn create(mut link: Option<Ref>) -> i32 = "CVDisplayLinkCreateWithActiveCGDisplays";
+    fn on_refresh(link: Ref, callback: std.ffi.CFn<fn(Option<Ref>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.Ptr<u8>>) -> i32>, context: u64) -> i32 = "CVDisplayLinkSetOutputCallback";
+    fn start(link: Ref) -> i32 = "CVDisplayLinkStart";
+    fn stop(link: Ref) -> i32 = "CVDisplayLinkStop";
+    @c_symbol("opennow_blood_macos_refresh")
+    fn refresh() -> std.ffi.CFn<fn(Option<Ref>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, u64, Option<std.ffi.Ptr<u64>>, Option<std.ffi.Ptr<u8>>) -> i32>;
+}
+
+priv const REFRESH_WAIT_SECONDS: i64 = 1
+
+/// Counts display refreshes. The callback only bumps a number and wakes the presenter.
+struct Refreshes { generation: Atomic<u64>, stopped: Atomic<bool> }
+
+linear struct RefreshContext { refreshes: Shared<Refreshes>, ready: Shared<std.sync.Semaphore> }
+
+fn RefreshContext.release(move c: RefreshContext) {
+    let RefreshContext { refreshes, ready } = move c
+    Shared.release(move refreshes)
+    Shared.release(move ready)
+}
+
+fn RefreshContext.share(c: RefreshContext) -> RefreshContext { RefreshContext { refreshes: c.refreshes.share(), ready: c.ready.share() } }
+
+fn RefreshContext.stop(c: RefreshContext) {
+    c.refreshes.with { r => r.stopped.store(true, .Release) }
+    c.ready.with { s => s.release(1) }
+}
+
+fn RefreshContext.tick(c: RefreshContext) {
+    let _ = c.refreshes.with { r => r.generation.fetch_add(1, .AcqRel) }
+    let idle = c.ready.with { s => s.available_permits() == 0 }
+    if idle { c.ready.with { s => s.release(1) } }
+}
+
+/// Waits for a refresh after `seen`. Refreshes missed meanwhile count as one. False once stopped.
+fn RefreshContext.wait_next(c: RefreshContext, mut seen: u64) -> bool {
+    loop {
+        let (generation, stopped) = c.refreshes.with { r => (r.generation.load(.Acquire), r.stopped.load(.Acquire)) }
+        if stopped { return false }
+        if generation != seen {
+            seen = generation
+            return true
+        }
+        let _ = c.ready.with { s => s.acquire_timeout(1, std.time.seconds(REFRESH_WAIT_SECONDS)) }
+    }
+}
+
+@target(os: "macos")
+@c_fn("opennow_blood_macos_refresh")
+pub fn display_refreshed(_link: Option<Ref>, _now: Option<std.ffi.Ptr<u8>>, _output: Option<std.ffi.Ptr<u8>>, _flags: u64, _flags_out: Option<std.ffi.Ptr<u64>>, context: Option<std.ffi.Ptr<u8>>) -> i32 {
+    if context is .Some(handle) { let _ = with_context<RefreshContext, ()>(handle.raw()) { c => c.tick() } }
+    0
+}
+
+priv linear struct DisplayClock { link: Ref, handle: u64, context: RefreshContext }
+
+priv fn DisplayClock.start() -> DisplayClock needs { Cf, DisplayLink, std.sys.Stdio } fails { BackendError } {
+    let made: Option<Ref> = .None
+    let status = DisplayLink.create(mut made)
+    let link = created("CVDisplayLinkCreateWithActiveCGDisplays", status, made)?
+    let context = RefreshContext { refreshes: Shared.new(Refreshes { generation: Atomic.new(0), stopped: Atomic.new(false) }), ready: Shared.new(std.sync.Semaphore.new(0)) }
+    let handle = match move std.hot.try_box_new_shared<RefreshContext>(move context.share()) {
+        .Ok(made) => made
+        .Err(refused) => {
+            RefreshContext.release(move refused)
+            RefreshContext.release(move context)
+            Cf.release(link)
+            fail .Metal("failed to allocate the display clock")
+        }
+    }
+    let clock = DisplayClock { link, handle, context: move context }
+    let running: Result<(), BackendError> = try {
+        check_status("CVDisplayLinkSetOutputCallback", DisplayLink.on_refresh(link, DisplayLink.refresh(), handle))?
+        check_status("CVDisplayLinkStart", DisplayLink.start(link))?
+    }
+    if running is .Err(error) {
+        DisplayClock.release(move clock)
+        fail error
+    }
+    std.sys.Stdio.eprintln("macOS AsyncFrameQueue display clock active")
+    clock
+}
+
+/// Stopping the link waits for a callback that is running.
+priv fn DisplayClock.release(move c: DisplayClock) needs { Cf, DisplayLink } {
+    let DisplayClock { link, handle, context } = move c
+    let _ = DisplayLink.stop(link)
+    Cf.release(link)
+    match move std.hot.try_box_into_inner<RefreshContext>(handle) {
+        .Some(boxed) => RefreshContext.release(move boxed)
+        .None => ()
+    }
+    RefreshContext.release(move context)
+}
+
+/// Intervals between frames that reached the screen, since the last report.
+@derive(Copy, Eq)
+pub struct PresentationTiming {
+    pub previous_time: Option<f64> = .None
+    pub interval_samples: u64 = 0
+    pub interval_sum_seconds: f64 = 0.0
+    pub maximum_interval_seconds: f64 = 0.0
+    pub missed_refreshes: u64 = 0
+}
+
+pub fn PresentationTiming.record(mut t: PresentationTiming, presented_time: f64, expected_period: f64) {
+    if t.previous_time is .Some(previous) {
+        let interval = presented_time - previous
+        if std.f64.is_finite(interval) && interval > 0.0 {
+            t.interval_samples += 1
+            t.interval_sum_seconds = t.interval_sum_seconds + interval
+            t.maximum_interval_seconds = std.f64.max(t.maximum_interval_seconds, interval)
+            if std.f64.is_finite(expected_period) && expected_period > 0.0 && interval > expected_period * 1.25 {
+                t.missed_refreshes += std.f64.max(std.f64.round(interval / expected_period), 1.0).to_u64() - 1
+            }
+        }
+    }
+    t.previous_time = .Some(presented_time)
+}
+
+pub fn PresentationTiming.average_seconds(t: PresentationTiming) -> f64 {
+    if t.interval_samples == 0 { 0.0 } else { t.interval_sum_seconds / t.interval_samples.to_f64() }
+}
+
+/// What the presented handlers and the diagnostics thread share with the presenter.
+linear struct PresentationReport { telemetry: Telemetry, timing: Shared<Mutex<PresentationTiming>> }
+
+fn PresentationReport.new(telemetry: Telemetry) -> PresentationReport { PresentationReport { telemetry: telemetry.share(), timing: Shared.new_mutex(PresentationTiming {}) } }
+
+fn PresentationReport.share(r: PresentationReport) -> PresentationReport { PresentationReport { telemetry: r.telemetry.share(), timing: r.timing.share() } }
+
+fn PresentationReport.release(move r: PresentationReport) {
+    let PresentationReport { telemetry, timing } = move r
+    Telemetry.release(move telemetry)
+    Shared.release_mutex(move timing)
+}
+
+/// A drawable Metal never showed reports time zero.
+fn PresentationReport.record(r: PresentationReport, presented_time: f64, expected_period: f64) {
+    if !std.f64.is_finite(presented_time) || presented_time <= 0.0 {
+        r.telemetry.counters.with { c =>
+            count(c.video_frames_dropped, 1)
+            count(c.video_scanout_skipped, 1)
+        }
+        return
+    }
+    r.telemetry.counters.with { c => count(c.video_presented, 1) }
+    r.timing.with_mutex { mut timing => timing.record(presented_time, expected_period) }
+}
+
+fn PresentationReport.take_timing(r: PresentationReport) -> PresentationTiming {
+    r.timing.with_mutex { mut timing =>
+        let taken = timing
+        timing = PresentationTiming { previous_time: taken.previous_time }
+        taken
+    }
+}
+
+/// The largest centered area with the video's shape.
+pub fn aspect_fit_viewport(source_width: f64, source_height: f64, width: f64, height: f64) -> MtlViewport {
+    let source_aspect = source_width / source_height
+    let wide = source_aspect > width / height
+    let shown_width = if wide { width } else { height * source_aspect }
+    let shown_height = if wide { width / source_aspect } else { height }
+    MtlViewport { x: (width - shown_width) * 0.5, y: (height - shown_height) * 0.5, width: shown_width, height: shown_height }
+}
+
+/// A submitted frame. Its plane textures stay until the GPU has finished with them.
+priv struct PendingFrame { command: Ref, luma: Ref, chroma: Ref }
+
+priv linear struct MetalPresenter {
+    layer: Ref
+    device: Ref
+    queue: Ref
+    pipeline: Ref
+    cache: Ref
+    report: u64
+    pending: std.VecDeque<PendingFrame>
+    announced: bool
+}
+
+/// Takes a retained reference to `layer`, even when it fails.
+priv fn MetalPresenter.new(layer: Ref, move report: PresentationReport) -> MetalPresenter needs { Cf, Metal, AppKit } fails { BackendError } {
+    let parts: Result<(Ref, Ref, Ref, Ref), BackendError> = try presenter_parts(layer)
+    match parts {
+        .Ok((device, queue, pipeline, cache)) => match move std.hot.try_box_new_shared<PresentationReport>(move report) {
+            .Ok(handle) => return MetalPresenter { layer, device, queue, pipeline, cache, report: handle, pending: std.VecDeque.with_capacity(MAX_PENDING_FRAMES), announced: false }
+            .Err(refused) => {
+                PresentationReport.release(move refused)
+                for value in [layer, device, queue, pipeline, cache] { Cf.release(value) }
+                fail .Metal("failed to allocate the presentation report")
+            }
+        }
+        .Err(error) => {
+            PresentationReport.release(move report)
+            Cf.release(layer)
+            fail error
+        }
+    }
+}
+
+priv fn presenter_parts(layer: Ref) -> (Ref, Ref, Ref, Ref) needs { Cf, Metal, AppKit } fails { BackendError } {
+    let .Some(device) = Metal.system_device() else { fail .Metal("Metal is unavailable on this Mac") }
+    errdefer Cf.release(device)
+    AppKit.set_device(layer, device)
+    Metal.set_pixel_format(layer, PIXEL_BGRA8)
+    AppKit.set_framebuffer_only(layer, 1)
+    // Three drawables, so one late command buffer does not stall every other 120 Hz frame.
+    AppKit.set_drawable_count(layer, 3)
+    AppKit.set_presents_with_transaction(layer, 0)
+    // The layer paces a fixed rate. Explicit target times would slip past a ProMotion refresh.
+    AppKit.set_display_sync(layer, 1)
+    AppKit.set_drawable_timeout(layer, 1)
+    let .Some(queue) = Metal.new_queue(device) else { fail .Metal("failed to create Metal command queue") }
+    errdefer Cf.release(queue)
+    let library = make_library(device, PRESENT_SHADERS)?
+    defer Cf.release(library)
+    let pipeline = make_pipeline(device, library, "video_vertex", "video_fragment", PIXEL_BGRA8)?
+    errdefer Cf.release(pipeline)
+    (device, queue, pipeline, make_texture_cache(device)?)
+}
+
+priv fn MetalPresenter.release(move p: MetalPresenter) needs { Cf, Metal } {
+    while p.pending.len() > 0 { let _: Result<(), BackendError> = try p.wait_for_oldest() }
+    let MetalPresenter { layer, device, queue, pipeline, cache, report, pending: _, announced: _ } = move p
+    Metal.cache_flush(cache, 0)
+    for value in [cache, pipeline, queue, device, layer] { Cf.release(value) }
+    match move std.hot.try_box_into_inner<PresentationReport>(report) {
+        .Some(boxed) => PresentationReport.release(move boxed)
+        .None => ()
+    }
+}
+
+priv fn MetalPresenter.wait_for_oldest(mut p: MetalPresenter) needs { Cf, Metal } fails { BackendError } {
+    let .Some(frame) = p.pending.pop_front() else { return }
+    Metal.wait(frame.command)
+    let failure: Option<str> = if Metal.status(frame.command) == COMMAND_ERROR { .Some(error_text(Metal.error(frame.command), "Metal command buffer failed without an error description")) } else { .None }
+    for value in [frame.command, frame.luma, frame.chroma] { Cf.release(value) }
+    if failure is .Some(message) { fail .Metal(message) }
+}
+
+priv fn MetalPresenter.present(mut p: MetalPresenter, frame: DecodedFrame) needs { Cf, Media, Metal, AppKit, ObjcHost, std.sys.Stdio } fails { BackendError } {
+    if p.pending.len() >= MAX_PENDING_FRAMES { p.wait_for_oldest()? }
+    let image = frame.image
+    if Media.pixel_format(image) != PIXEL_FORMAT_420V || Media.plane_count(image) != 2 { fail .Metal("VideoToolbox returned a non-NV12 pixel buffer") }
+    if Media.surface(image).is_none() { fail .Metal("VideoToolbox returned a pixel buffer without IOSurface backing") }
+    let color_space: u32 = match frame.color_space { .Bt601 => 0, .Bt709 => 1, .Bt2020 => fail .Metal("BT.2020 HDR requires embedded Metal presentation") }
+    let width = Media.plane_width(image, 0)
+    let height = Media.plane_height(image, 0)
+    let luma_plane = make_plane_texture(p.cache, image, PIXEL_R8, width, height, 0)?
+    errdefer Cf.release(luma_plane)
+    let chroma_plane = make_plane_texture(p.cache, image, PIXEL_RG8, Media.plane_width(image, 1), Media.plane_height(image, 1), 1)?
+    errdefer Cf.release(chroma_plane)
+    let .Some(luma) = Metal.cv_texture(luma_plane) else { fail .Metal("failed to get Metal luma texture") }
+    let .Some(chroma) = Metal.cv_texture(chroma_plane) else { fail .Metal("failed to get Metal chroma texture") }
+    let .Some(drawable) = AppKit.next_drawable(p.layer) else { fail .Metal("CAMetalLayer has no drawable") }
+    let .Some(target) = AppKit.drawable_texture(drawable) else { fail .Metal("CAMetalLayer has no drawable") }
+
+    let .Some(pass) = Metal.pass_descriptor(Metal.pass_descriptor_class()) else { fail .Metal("failed to create Metal render pass") }
+    let attachment = first_attachment(pass)?
+    Metal.set_texture(attachment, target)
+    Metal.set_load_action(attachment, LOAD_CLEAR)
+    Metal.set_store_action(attachment, STORE)
+    Metal.set_clear_color(attachment, MtlClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 })
+    let .Some(command) = Metal.command_buffer(p.queue) else { fail .Metal("failed to create Metal command buffer") }
+    let .Some(encoder) = Metal.render_encoder(command, pass) else { fail .Metal("failed to create Metal render encoder") }
+    Metal.set_pipeline(encoder, p.pipeline)
+    Metal.set_fragment_texture(encoder, luma, 0)
+    Metal.set_fragment_texture(encoder, chroma, 1)
+    Metal.set_words(encoder, [color_space], 4, 0)
+    Metal.set_viewport(encoder, aspect_fit_viewport(width.to_f64(), height.to_f64(), Metal.width(target).to_f64(), Metal.height(target).to_f64()))
+    Metal.draw(encoder, TRIANGLE, 0, 3)
+    Metal.end_encoding(encoder)
+
+    if !p.announced {
+        p.announced = true
+        std.sys.Stdio.eprintln("macOS zero-copy video active: VideoToolbox IOSurface -> CVMetalTexture -> CAMetalLayer")
+        std.sys.Stdio.eprintln("macOS Metal fixed-rate presentation active: sourcePeriodMs=${std.text.fmt_f64_fixed_ties_even(frame.minimum_frame_duration_seconds * 1000.0, 3)} displaySync=true drawables=3")
+    }
+    let report = p.report
+    let expected_period = frame.minimum_frame_duration_seconds
+    let shown = AppKit.block { presented =>
+        let time = AppKit.presented_time(presented)
+        let _ = with_context<PresentationReport, ()>(report) { r => r.record(time, expected_period) }
+    }
+    AppKit.on_presented(drawable, shown)
+    objc.block_release(move shown)
+    AppKit.present(command, drawable)
+    Metal.commit(command)
+    let _ = with_context<PresentationReport, ()>(report) { r => r.telemetry.counters.with { c => count(c.video_metal_submitted, 1) } }
+    let _ = Cf.retain(command)
+    p.pending.push_back(PendingFrame { command, luma: luma_plane, chroma: chroma_plane })
+}
+
+/// The presenter and diagnostics threads. Release it before the surface that owns the layer.
+pub linear struct PresenterHandle {
+    priv queue: BoundedQueue<DecodedFrame>
+    priv refreshes: RefreshContext
+    priv presenter: std.sys.Thread<()>
+    priv diagnostics_stop: Shared<std.sync.Semaphore>
+    priv diagnostics: std.sys.Thread<()>
+}
+
+priv linear struct PresentJob {
+    presenter: MetalPresenter
+    clock: DisplayClock
+    queue: BoundedQueue<DecodedFrame>
+    visible: Shared<Atomic<bool>>
+    telemetry: Telemetry
+}
+
+priv linear struct DiagnosticsJob { report: PresentationReport, stop: Shared<std.sync.Semaphore> }
+
+/// `layer` is borrowed. Takes its share of `visible` even when it fails.
+pub fn PresenterHandle.start(layer: Ref, move visible: Shared<Atomic<bool>>, queue: BoundedQueue<DecodedFrame>, telemetry: Telemetry) -> PresenterHandle needs { Host } fails { BackendError } {
+    let report = PresentationReport.new(telemetry)
+    let _ = Cf.retain(layer)
+    let presenter = MetalPresenter.new(layer, move report.share()) catch {
+        error => {
+            PresentationReport.release(move report)
+            Shared.release_atomic(move visible)
+            fail error
+        }
+    }
+    let clock = DisplayClock.start() catch {
+        error => {
+            MetalPresenter.release(move presenter)
+            PresentationReport.release(move report)
+            Shared.release_atomic(move visible)
+            fail error
+        }
+    }
+    let refreshes = clock.context.share()
+    let job = PresentJob { presenter: move presenter, clock: move clock, queue: queue.share(), visible: move visible, telemetry: telemetry.share() }
+    let worker = match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("opennow-metal-present") }, { move job => present_frames(move job) }) {
+        .Ok(thread) => thread
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+            PresentJob.release(move arg)
+            RefreshContext.release(move refreshes)
+            PresentationReport.release(move report)
+            fail .Thread("Metal presenter")
+        }
+    }
+    let stop = Shared.new(std.sync.Semaphore.new(0))
+    let diagnostics = match move std.sys.Thread.spawn(move DiagnosticsJob { report: move report, stop: stop.share() }, std.sys.Thread.Options { name: .Some("opennow-video-diagnostics") }, { move job => report_pipeline(move job) }) {
+        .Ok(thread) => thread
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+            DiagnosticsJob.release(move arg)
+            Shared.release(move stop)
+            refreshes.stop()
+            std.sys.Thread.join(move worker)
+            RefreshContext.release(move refreshes)
+            fail .Thread("video diagnostics")
+        }
+    }
+    PresenterHandle { queue: queue.share(), refreshes: move refreshes, presenter: move worker, diagnostics_stop: move stop, diagnostics: move diagnostics }
+}
+
+pub fn PresenterHandle.stop(move p: PresenterHandle) needs { Cf } {
+    let PresenterHandle { queue, refreshes, presenter, diagnostics_stop, diagnostics } = move p
+    release_frames(queue.close_and_discard())
+    refreshes.stop()
+    diagnostics_stop.with { s => s.release(1) }
+    std.sys.Thread.join(move presenter)
+    std.sys.Thread.join(move diagnostics)
+    release_frames(BoundedQueue.release(move queue))
+    RefreshContext.release(move refreshes)
+    Shared.release(move diagnostics_stop)
+}
+
+fn release_frames(move frames: std.VecDeque<DecodedFrame>) needs { Cf } {
+    while frames.pop_front() is .Some(frame) { DecodedFrame.release(move frame) }
+}
+
+priv fn PresentJob.release(move j: PresentJob) needs { Cf, Metal, DisplayLink } {
+    let PresentJob { presenter, clock, queue, visible, telemetry } = move j
+    DisplayClock.release(move clock)
+    MetalPresenter.release(move presenter)
+    release_frames(BoundedQueue.release(move queue))
+    Shared.release_atomic(move visible)
+    Telemetry.release(move telemetry)
+}
+
+priv fn DiagnosticsJob.release(move j: DiagnosticsJob) {
+    let DiagnosticsJob { report, stop } = move j
+    PresentationReport.release(move report)
+    Shared.release(move stop)
+}
+
+priv fn present_frames(move job: PresentJob) needs { Host } {
+    let seen: u64 = 0
+    let primed = false
+    while job.clock.context.wait_next(mut seen) {
+        if !primed && job.queue.len() < PRIMED_FRAMES { continue }
+        match move job.queue.pop_now() {
+            .Value(frame) => {
+                primed = true
+                let going = job.show(frame)
+                DecodedFrame.release(move frame)
+                if !going { break }
+            }
+            .Empty => job.telemetry.counters.with { c => count(c.video_display_underflows, 1) }
+            .Closed => break
+        }
+    }
+    PresentJob.release(move job)
+}
+
+/// False once Metal has failed so often in a row that video is lost.
+priv fn PresentJob.show(mut j: PresentJob, frame: DecodedFrame) -> bool needs { Host } {
+    if !j.visible.with({ v => v.load(.Acquire) }) {
+        j.telemetry.counters.with { c => count(c.video_frames_dropped, 1) }
+        return true
+    }
+    let result: Result<(), BackendError> = objc.with_autorelease_pool() { try j.presenter.present(frame) }
+    match result {
+        .Ok(_) => {
+            j.telemetry.failures.metal_succeeded()
+            true
+        }
+        .Err(error) => {
+            j.telemetry.counters.with { c => count(c.video_present_errors, 1) }
+            !j.telemetry.failures.metal_failed(error.message())
+        }
+    }
+}
+
+priv fn report_pipeline(move job: DiagnosticsJob) needs { std.sys.Stdio } {
+    let previous = job.report.telemetry.stats()
+    previous = Counters.new().snapshot()
+    while !job.stop.with({ s => s.acquire_timeout(1, std.time.seconds(1)) }) {
+        let current = job.report.telemetry.stats()
+        std.sys.Stdio.eprintln(pipeline_line(current, previous, job.report.take_timing()))
+        previous = current
+    }
+    DiagnosticsJob.release(move job)
+}
+
+/// One line per second in the log, in the format support tooling already reads.
+pub fn pipeline_line(now: BackendStats, before: BackendStats, timing: PresentationTiming) -> str {
+    let totals: [(str, u64, u64); 8] = [
+        ("encodedSubmitted", now.video_submitted, before.video_submitted)
+        ("decoded", now.video_decoded, before.video_decoded)
+        ("decodedQueueDropped", now.video_decoded_queue_dropped, before.video_decoded_queue_dropped)
+        ("metalSubmitted", now.video_metal_submitted, before.video_metal_submitted)
+        ("displayed", now.video_presented, before.video_presented)
+        ("displayUnderflows", now.video_display_underflows, before.video_display_underflows)
+        ("scanoutSkipped", now.video_scanout_skipped, before.video_scanout_skipped)
+        ("totalDropped", now.video_frames_dropped, before.video_frames_dropped)
+    ]
+    let line = "macOS video pipeline:"
+    for (name, total, earlier) in totals { line.push(" $name=$total (+${if total > earlier { total - earlier } else { 0 }})") }
+    line.push(" backpressured=${now.video_backpressured} decodeErrors=${now.video_decode_errors} presentErrors=${now.video_present_errors}")
+    line.push(" scanoutAverageMs=${std.text.fmt_f64_fixed_ties_even(timing.average_seconds() * 1000.0, 3)} scanoutMaximumMs=${std.text.fmt_f64_fixed_ties_even(timing.maximum_interval_seconds * 1000.0, 3)} missedRefreshes=${timing.missed_refreshes}")
+    line
+}

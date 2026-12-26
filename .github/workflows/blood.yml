@@ -1,0 +1,991 @@
+name: Blood
+
+# Tests the Blood backend, compares it with the Rust one, and builds the application with either.
+# Nothing here is released.
+on:
+  push:
+    branches: [dev, main, capy/blood-backend]
+    paths: &paths
+      - "native/blood/**"
+      - "opennow-qt/CMakeLists.txt"
+      - "opennow-qt/cmake/**"
+      - "opennow-qt/packaging/**"
+      - ".github/actions/setup-blood/**"
+      - ".github/workflows/blood.yml"
+  pull_request:
+    branches: [dev, main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  SDL_VERSION: release-3.2.30
+  # The comparisons print and exchange UTF-8, which Python on Windows does not default to.
+  PYTHONUTF8: "1"
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.label }})
+    # The draft pull request already gets all of this from its pushes.
+    if: &wanted github.event_name != 'pull_request' || github.head_ref != 'capy/blood-backend'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
+          - label: linux-arm64
+            os: blacksmith-8vcpu-ubuntu-2404-arm
+          - label: macos-arm64
+            os: blacksmith-6vcpu-macos-15
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+            blood-target: x86_64-pc-windows-msvc
+          - label: windows-arm64
+            os: windows-11-arm
+            windows-arch: arm64
+            # The x64 Blood runs emulated and builds ARM64 tests with this.
+            blood-target: aarch64-pc-windows-msvc
+    env:
+      BLOOD_CPU: generic
+      # The runners are set to UTC, which hides tests that only pass there.
+      TZ: ${{ !startsWith(matrix.label, 'windows-') && 'Europe/Amsterdam' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.label, 'macos-') && '14.4' || '' }}
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Windows Media Foundation
+        if: matrix.label == 'windows-x64'
+        shell: pwsh
+        run: |
+          .github/scripts/windows-media-foundation-background.ps1 Start
+          .github/scripts/windows-media-foundation-background.ps1 Wait
+          .github/scripts/ensure-windows-media-foundation.ps1
+      - uses: ./.github/actions/setup-blood
+        with:
+          windows-arch: ${{ matrix.windows-arch || 'x64' }}
+      - name: Build Blood's tests for this processor
+        if: matrix.label == 'windows-arm64'
+        shell: bash
+        run: |
+          echo "BLOOD_NATIVE_TARGET=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
+          # Some tests compile a small C program with a plain `clang`, which is the x64 one as well.
+          echo "CCC_OVERRIDE_OPTIONS=#^--target=${{ matrix.blood-target }}" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/linux-dependencies
+        if: runner.os == 'Linux'
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+      - name: Install what the tests run
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y dbus-x11 ffmpeg libopus-dev pipewire pipewire-bin wireplumber
+      - name: Restore FFmpeg
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: native/blood/out/ffmpeg
+          key: &ffmpeg-key blood-ffmpeg-${{ runner.arch }}-${{ hashFiles('native/blood/ffmpeg.sh', 'native/opennow-streamer/vendor/ffmpeg-sys-next/build.rs', 'native/opennow-streamer/vendor/ffmpeg-sys-next/patches/**') }}
+      - name: Check and lint the workspace
+        shell: bash
+        working-directory: native/blood
+        run: |
+          blood pkg fetch
+          blood check --all-errors
+          if [[ "${{ matrix.label }}" == linux-x64 ]]; then blood lint; fi
+      - name: Test every package
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          # .NET turns a proxy or time zone from an earlier step into the machine's, so say what the tests see.
+          [ "$RUNNER_OS" != Windows ] || tzutil //g
+          bash native/blood/ci/test.sh
+      - name: Test with PipeWire and a mock CUDA driver
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        working-directory: native/blood
+        run: |
+          export LD_LIBRARY_PATH=$PWD/out/ffmpeg
+          platform_linux/parity/audio/pipewire.sh blood test platform_linux -k "real pw-cat"
+          platform_linux/parity/audio/pipewire.sh blood test platform_linux -k "PipeWire output is linked"
+          python3 platform_linux/tools/run_cuda_mock.py
+      - name: Use the streamer library from C, with and without faults in it
+        # Blood on Windows ARM64 is the x64 one, whose library an ARM64 program cannot load.
+        if: ${{ !cancelled() && matrix.label != 'windows-arm64' }}
+        shell: bash
+        run: |
+          work=$RUNNER_TEMP/ffi-host
+          if [[ "$RUNNER_OS" == Windows ]]; then work=$(cygpath -m "$work"); fi
+          bash native/blood/streamer_ffi/host/run.sh "$work"
+      - name: Run the opennow-streamer program, with and without faults in it
+        if: ${{ !cancelled() && matrix.label != 'windows-arm64' }}
+        shell: bash
+        run: |
+          work=$RUNNER_TEMP
+          if [[ "$RUNNER_OS" == Windows ]]; then work=$(cygpath -m "$work"); fi
+          mkdir "$work/program"
+          cp "$work"/libraries/lib/* "$work"/ffi-host/good/*opennow_streamer_ffi.* "$work/program/"
+          if [[ "$RUNNER_OS" == Linux ]]; then cp native/blood/out/ffmpeg/*.so* "$work/program/"; fi
+          bash native/blood/launcher/check/run.sh "$work/program-test" "$work/program"
+      - name: Play a clip in the streamer's own window
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
+        timeout-minutes: 10
+        shell: bash
+        working-directory: native/blood
+        run: |
+          export SDL_AUDIODRIVER=dummy DYLD_LIBRARY_PATH="$RUNNER_TEMP/libraries/lib"
+          target=()
+          if [[ "$RUNNER_OS" == Windows ]]; then target=(--target ${{ matrix.blood-target }}); fi
+          blood build platform.parity.main "${target[@]}" -o "$RUNNER_TEMP/window-check.exe"
+          [[ "$RUNNER_OS" != Windows ]] || "$RUNNER_TEMP/window-check.exe" window
+          OPENNOW_NATIVE_EXTERNAL_RENDERER=1 OPENNOW_NATIVE_INPUT_OWNER=native "$RUNNER_TEMP/window-check.exe" window
+      - name: Compare the capability probe with Rust
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          cargo run --quiet --manifest-path native/opennow-streamer/Cargo.toml -p opennow-streamer-platform-windows --example probe | Out-File -Encoding utf8 rust-probe.txt
+          Push-Location native/blood
+          cmd /c "blood test platform_windows -k `"the capability probe explains`" --show-output > ..\..\blood-probe.txt 2>&1"
+          Pop-Location
+          python native/blood/platform_windows/tools/compare_probe.py rust-probe.txt blood-probe.txt
+      - name: Build the program for testers
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        working-directory: native/blood/platform_windows
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          $source = "pc_check/pc_check.blood"
+          $commit = $env:GITHUB_SHA.Substring(0, 8)
+          (Get-Content -Raw $source).Replace('COMMIT: str = "unknown"', "COMMIT: str = `"$commit`"") | Set-Content -NoNewline $source
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/pc-check" | Out-Null
+          ./pc_check/build.ps1 -Target ${{ matrix.blood-target }} -Out "$env:RUNNER_TEMP/pc-check/opennow-windows-check.exe"
+          git checkout -- $source
+          $needs = dumpbin /nologo /dependents "$env:RUNNER_TEMP/pc-check/opennow-windows-check.exe" | Select-String '\.dll'
+          $needs
+          if ($needs -match 'VCRUNTIME|MSVCP|api-ms-win-crt|ucrtbase') { throw "the program needs the C runtime's DLLs" }
+      - name: Run the program for testers
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location pc-check
+          $env:PATH = "$env:SystemRoot\System32"
+          cmd /c "opennow-windows-check.exe < NUL 2> NUL"
+          $code = $LASTEXITCODE
+          $report = Get-Content -Raw opennow-windows-check.txt
+          $report
+          Remove-Item opennow-windows-check.txt
+          if ($code -ne 0) { throw "the program ended with $code" }
+          if ($report -notmatch 'RESULT  \d+ passed, 0 failed') { throw "the report has no clean result" }
+          foreach ($private in $env:USERNAME, $env:COMPUTERNAME, $env:USERPROFILE, ":\") {
+            if ($private -and $report.Contains($private)) { throw "the report names this PC or its user" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        with:
+          name: opennow-windows-check-${{ matrix.label }}
+          path: ${{ runner.temp }}/pc-check/opennow-windows-check.exe
+          if-no-files-found: error
+
+  compare-core:
+    name: Core compared with Rust (${{ matrix.label }})
+    if: *wanted
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy: &three-systems
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+          - label: macos-arm64
+            os: blacksmith-6vcpu-macos-15
+    env:
+      BLOOD_CPU: generic
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/blood
+    steps:
+      - &lf
+        name: Keep LF line endings
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - &prepare
+        name: Prepare Cargo and Python
+        run: |
+          echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+          case "$RUNNER_OS" in
+            # Git Bash puts its own `link` before Microsoft's linker.
+            Windows) echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$VCToolsInstallDir/bin/Hostx64/x64/link.exe")" >> "$GITHUB_ENV" ;;
+            # The LibreSSL of macOS cannot sign with Ed25519.
+            macOS) echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH" ;;
+            Linux) sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config ;;
+          esac
+          blood pkg fetch
+      - name: Compare the HTTP and WebSocket clients
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/reqprobe"
+          cargo build --release --manifest-path base/parity/Cargo.toml
+          blood build base.parity.main -o "$RUNNER_TEMP/blood-http.exe"
+          "$PYTHON" base/parity/compare.py "$RUNNER_TEMP/reqprobe/release/reqprobe" "$RUNNER_TEMP/blood-http.exe"
+          if [ "$RUNNER_OS" != Linux ]; then
+            "$PYTHON" base/parity/compare.py "$RUNNER_TEMP/reqprobe/release/reqprobe" "$RUNNER_TEMP/blood-http.exe" --system
+          fi
+      - name: Build both cores
+        id: build
+        if: ${{ !cancelled() }}
+        run: |
+          core_app/parity/core/build_rust.sh "$RUNNER_TEMP/core"
+          blood build core_app.parity.core.main -o "$RUNNER_TEMP/core/blood-core-parity.exe"
+          for name in opennow_core update_helper update_manifest license_report acceptance_verify; do
+            blood build "core_app.$name.main" -o "$RUNNER_TEMP/core/$name.exe"
+          done
+          {
+            echo "RUST_CORE=$(ls "$RUNNER_TEMP"/core/rust-core-parity*)"
+            echo "BLOOD_CORE=$RUNNER_TEMP/core/blood-core-parity.exe"
+          } >> "$GITHUB_ENV"
+      # The programs get one signing identity, as two releases of the app would have. Otherwise macOS asks
+      # the person before one program may read an item the other saved.
+      - name: Make a temporary keychain the default
+        if: runner.os == 'macOS'
+        run: |
+          for program in "$RUST_CORE" "$BLOOD_CORE"; do
+            codesign --force --sign - --identifier app.opennow.parity -r='designated => identifier "app.opennow.parity"' "$program"
+          done
+          keychain="$RUNNER_TEMP/parity.keychain"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          security default-keychain -d user
+      # On Linux the stores and vaults need a desktop keyring. keyring_compare.py says how to run both there.
+      - name: Compare the credential stores and vaults
+        if: ${{ !cancelled() && runner.os != 'Linux' && steps.build.outcome == 'success' }}
+        run: |
+          "$PYTHON" core_app/parity/core/keyring_items.py "$RUST_CORE" "$BLOOD_CORE"
+          "$PYTHON" core_app/parity/core/vault_fuzz.py "$RUST_CORE" "$BLOOD_CORE" "$RUNNER_TEMP/vault" 100
+      - name: Compare the settings
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          "$PYTHON" core_app/parity/core/settings_fuzz.py "$RUST_CORE" "$BLOOD_CORE" "$RUNNER_TEMP/settings" 1000
+      - name: Close the pipe the programs write to
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          "$PYTHON" core_app/parity/core/closed_pipe.py "$RUNNER_TEMP"/core/{opennow_core,update_helper,update_manifest,license_report,acceptance_verify}.exe
+      - name: Run the Rust program tests on the Blood core
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          sh core_app/parity/core/cli_tests.sh "$RUNNER_TEMP/core/opennow_core.exe" "$RUNNER_TEMP/cli"
+      - name: Compare the services
+        if: ${{ !cancelled() }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          cargo build --release --manifest-path core_services/parity/Cargo.toml
+          blood build core_services.parity.main -o "$RUNNER_TEMP/services-parity.exe"
+          "$PYTHON" core_services/parity/compare.py "$(ls "$RUNNER_TEMP"/rust/release/core-services-parity{,.exe} 2>/dev/null | head -1)" "$RUNNER_TEMP/services-parity.exe" --cases 4000
+      - name: Carry out signed updates with Rust and Blood mixed
+        if: ${{ !cancelled() }}
+        working-directory: native/blood/core_app/parity/update
+        run: |
+          cargo fetch --locked --manifest-path ../../../../opennow-core/Cargo.toml
+          cargo fetch --locked --manifest-path ../../../../opennow-streamer/Cargo.toml
+          "$PYTHON" helper.py
+      - name: Compare the update services and release programs
+        if: ${{ !cancelled() }}
+        working-directory: native/blood/core_app/parity/update
+        run: |
+          "$PYTHON" updater.py 200
+          "$PYTHON" programs.py 200
+
+  compare-streaming:
+    name: Streaming compared with Rust (${{ matrix.label }})
+    if: *wanted
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy: *three-systems
+    env:
+      BLOOD_CPU: generic
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/blood
+    steps:
+      - *lf
+      - *checkout
+      - uses: ./.github/actions/setup-blood
+      - *prepare
+      - name: Build both transports
+        id: programs
+        run: |
+          blood build transport.parity.main -o "$RUNNER_TEMP/transport-parity"
+          cargo build --release --manifest-path transport/parity/Cargo.toml
+      - name: Compare packets, input and offers
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: |
+          "$PYTHON" transport/parity/compare.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1
+          "$PYTHON" transport/parity/peer.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1 --scenarios
+      - name: Compare whole NVST sessions
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: '"$PYTHON" transport/parity/live.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1'
+      - name: Compare whole WebRTC sessions
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        run: '"$PYTHON" transport/parity/peer.py transport/parity/target/release/transport-parity "$RUNNER_TEMP/transport-parity" --seeds 1'
+      - name: Connect WebRTC to the Rust str0m
+        if: ${{ !cancelled() }}
+        run: '"$PYTHON" webrtc/parity/stack/run.py 2'
+      - name: Connect its DTLS to dimpl
+        if: ${{ !cancelled() }}
+        run: '"$PYTHON" webrtc/parity/dtls/run.py'
+
+  compare-linux-video:
+    name: Linux video compared with Rust (${{ matrix.label }})
+    if: *wanted
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
+          - label: linux-arm64
+            os: blacksmith-8vcpu-ubuntu-2404-arm
+    env:
+      BLOOD_CPU: generic
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/blood
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup-blood
+      - uses: ./.github/actions/linux-dependencies
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+      - name: Install what the comparisons run
+        run: |
+          sudo apt-get install -y ffmpeg libopus-dev
+          blood pkg fetch
+      - name: Restore FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: native/blood/out/ffmpeg
+          key: *ffmpeg-key
+      - name: Build the FFmpeg libraries packages ship
+        run: |
+          ./ffmpeg.sh ../opennow-streamer/vendor/ffmpeg-sys-next out/ffmpeg
+          echo "LD_LIBRARY_PATH=$PWD/out/ffmpeg" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/rust-target" >> "$GITHUB_ENV"
+      - name: Crash decoders in a C program
+        run: python3 platform_linux/parity/crash/run.py --rounds 100
+      - name: Compare the MediaCodec, V4L2 and H.264 code
+        if: ${{ !cancelled() }}
+        run: |
+          blood build platform_linux.parity.main -o "$RUNNER_TEMP/parity"
+          for part in decoders h264; do cargo build --release --manifest-path platform_linux/parity/$part/Cargo.toml; done
+          cargo build --release --manifest-path ../opennow-streamer/Cargo.toml -p opennow-streamer-platform-linux --example mediacodec_smoke
+          rust=$CARGO_TARGET_DIR/release
+          python3 platform_linux/parity/decoders/compare_mediacodec.py "$rust/decoders-parity" "$RUNNER_TEMP/parity"
+          python3 platform_linux/parity/decoders/compare_smoke.py "$rust/examples/mediacodec_smoke" "$RUNNER_TEMP/parity"
+          python3 platform_linux/parity/h264/compare.py "$rust/h264-parity" "$RUNNER_TEMP/parity"
+      - name: Compare the frame producer
+        if: ${{ !cancelled() }}
+        run: platform_linux/parity/frames/run.sh
+      - name: Compare whole decoder sessions
+        if: ${{ !cancelled() }}
+        run: python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
+      - name: Map pictures to DMA-BUFs on a mock Vulkan device
+        if: ${{ !cancelled() }}
+        run: |
+          # The session comparison's Rust build leaves FFmpeg's headers there.
+          headers=$(ls -d "$CARGO_TARGET_DIR"/release/build/ffmpeg-sys-next-*/out/dist-*/include | head -1)
+          python3 platform_linux/tools/run_vulkan_drm_mock.py "$headers"
+
+  application:
+    name: Application (${{ matrix.label }})
+    if: *wanted
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: blacksmith-8vcpu-ubuntu-2404
+            qt-host: linux
+            qt-arch: linux_gcc_64
+            target-arch: x64
+            parallel: 8
+            generator: DEB
+            tests: ""
+          - label: linux-x64-hardware-only
+            os: blacksmith-8vcpu-ubuntu-2404
+            qt-host: linux
+            qt-arch: linux_gcc_64
+            target-arch: x64
+            parallel: 8
+            generator: DEB
+            options: -DNO_SOFT_RENDERING=ON
+            # The other tests open windows or streams, which this build refuses without a real GPU.
+            tests: -L ci-unit -E sonychain
+          - label: linux-arm64
+            os: blacksmith-8vcpu-ubuntu-2404-arm
+            qt-host: linux_arm64
+            qt-arch: linux_gcc_arm64
+            target-arch: arm64
+            parallel: 8
+            generator: DEB
+            tests: ""
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+            qt-host: windows
+            qt-arch: win64_msvc2022_64
+            target-arch: x64
+            parallel: 8
+            generator: ZIP
+            tests: -L ci-unit
+          # Cross-built, as the released package is. The job below runs its tests on an ARM64 machine.
+          - label: windows-arm64
+            os: blacksmith-8vcpu-windows-2025
+            qt-host: windows
+            qt-arch: win64_msvc2022_arm64_cross_compiled
+            target-arch: arm64
+            parallel: 8
+            generator: ZIP
+          - label: macos-arm64
+            os: blacksmith-6vcpu-macos-15
+            qt-host: mac
+            qt-arch: clang_64
+            target-arch: arm64
+            parallel: 3
+            generator: ZIP
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^app-termination-signal-
+          - label: macos-x64
+            os: blacksmith-6vcpu-macos-15
+            qt-host: mac
+            qt-arch: clang_64
+            target-arch: x86_64
+            parallel: 3
+            generator: ZIP
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^app-termination-signal-
+          # The Rust backend is not shipped, except on FreeBSD, but has to keep building.
+          - label: linux-x64-rust
+            os: blacksmith-8vcpu-ubuntu-2404
+            qt-host: linux
+            qt-arch: linux_gcc_64
+            target-arch: x64
+            parallel: 8
+            generator: DEB
+            options: -DOPENNOW_BLOOD_BACKEND=OFF
+            tests: ""
+          - label: windows-x64-rust
+            os: blacksmith-8vcpu-windows-2025
+            qt-host: windows
+            qt-arch: win64_msvc2022_64
+            target-arch: x64
+            parallel: 8
+            generator: ZIP
+            options: -DOPENNOW_BLOOD_BACKEND=OFF
+            tests: -L ci-unit
+          - label: macos-arm64-rust
+            os: blacksmith-6vcpu-macos-15
+            qt-host: mac
+            qt-arch: clang_64
+            target-arch: arm64
+            parallel: 3
+            generator: ZIP
+            options: -DOPENNOW_BLOOD_BACKEND=OFF
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.label, 'macos-') && '13.0' || '' }}
+      OPENNOW_MACOS_ARCH: ${{ startsWith(matrix.label, 'macos-') && matrix.target-arch || '' }}
+      OPENNOW_MACOS_HOST_ARCH: ${{ startsWith(matrix.label, 'macos-') && 'arm64' || '' }}
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Ubuntu HTTPS mirrors
+        if: runner.os == 'Linux'
+        run: sudo python3 .github/scripts/prepare-ubuntu-apt-https.py
+      - name: Install Linux media dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-dependencies
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
+      - name: Map the Windows workspace to one path on every machine
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/map-windows-workspace.ps1
+      - name: Install Windows Media Foundation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .github/scripts/windows-media-foundation-background.ps1 Start
+          .github/scripts/windows-media-foundation-background.ps1 Wait
+          .github/scripts/ensure-windows-media-foundation.ps1
+      # Cargo still builds the license report and the test peer.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare macOS build target
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          bash .github/scripts/prepare-macos-target.sh
+      - uses: ./.github/actions/setup-blood
+        with:
+          windows-arch: ${{ matrix.label == 'windows-arm64' && 'amd64_arm64' || 'x64' }}
+      - name: Find the MSVC linkers for Cargo
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($target in @("X86_64", "x64"), @("AARCH64", "arm64")) {
+            $linker = Join-Path $env:VCToolsInstallDir "bin\Hostx64\$($target[1])\link.exe"
+            "CARGO_TARGET_$($target[0])_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+      - name: Install Qt's tools for the machine that builds
+        if: matrix.label == 'windows-arm64'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qtshadertools
+          dir: ${{ runner.temp }}/qt-host
+          cache: true
+          cache-key-prefix: qt-blood-host-windows
+      - name: Remember them
+        if: matrix.label == 'windows-arm64'
+        shell: bash
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          echo "OPENNOW_QT_HOST_PATH=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: ${{ matrix.qt-host }}
+          target: desktop
+          arch: ${{ matrix.qt-arch }}
+          modules: qtmultimedia qtshadertools ${{ runner.os == 'Linux' && 'qtwaylandcompositor' || '' }}
+          cache: true
+          cache-key-prefix: qt-blood-${{ matrix.qt-host }}${{ matrix.label == 'windows-arm64' && '-arm64' || '' }}
+      - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639
+        with:
+          key: blood-app-${{ matrix.label }}
+          restore-keys: blood-app-${{ matrix.label }}
+          max-size: 1G
+          evict-old-files: job
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: ${{ matrix.target-arch }}
+          parallel: ${{ matrix.parallel }}
+      - name: Configure
+        shell: bash
+        run: |
+          args=(${{ matrix.options }})
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cd /o
+            args+=(-G "Ninja Multi-Config" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
+            if [[ "${{ matrix.target-arch }}" == arm64 ]]; then
+              args+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 -DOPENNOW_RUST_TARGET=aarch64-pc-windows-msvc "-DQT_HOST_PATH=$OPENNOW_QT_HOST_PATH")
+            fi
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            args+=(-DCMAKE_OSX_ARCHITECTURES="$OPENNOW_MACOS_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" -DOPENNOW_MACOS_ADHOC_SIGN=ON)
+          else
+            args+=(-DCMAKE_INSTALL_LIBDIR=lib)
+          fi
+          cmake -S opennow-qt -B build/app -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" "${args[@]}"
+      - name: Build
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
+          cmake --build build/app --config Release --parallel ${{ matrix.parallel }}
+      - name: Pack the tests for an ARM64 machine
+        if: matrix.label == 'windows-arm64'
+        shell: bash
+        run: cd /o && python .github/scripts/windows-test-bundle.py pack --build build/app --output windows-arm64-tests.zip --revision "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: matrix.label == 'windows-arm64'
+        with:
+          name: blood-app-windows-arm64-tests
+          path: windows-arm64-tests.zip
+          retention-days: 7
+          compression-level: 0
+      - name: Test
+        if: matrix.label != 'windows-arm64'
+        shell: bash
+        run: ctest --test-dir build/app -C Release --output-on-failure --parallel ${{ matrix.parallel }} --no-tests=error -LE interactive-desktop $TESTS
+        env:
+          TESTS: ${{ matrix.tests }}
+      - name: Package
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
+          cpack --config build/app/CPackConfig.cmake -C Release -G ${{ matrix.generator }} -B build/packages
+          ls -l build/packages
+      - name: Run what is in the package
+        if: ${{ !cancelled() && matrix.label != 'windows-arm64' }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
+          native/blood/ci/check_package.sh build/unpacked build/packages/*.* ${{ matrix.label == 'linux-x64-hardware-only' && 'hardware-only' || '' }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: blood-app-${{ matrix.label }}
+          path: |
+            build/packages/*.deb
+            build/packages/*.zip
+          retention-days: 7
+          compression-level: 0
+
+  updates:
+    name: Update from 1.0.8 and back (${{ matrix.kind }})
+    needs: application
+    if: ${{ !cancelled() && needs.application.result != 'skipped' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: appimage
+            os: blacksmith-8vcpu-ubuntu-2404
+            app: blood-app-linux-x64
+            released: OpenNOW-Qt-1.0.8-Linux-x64.AppImage
+          - kind: deb
+            os: blacksmith-8vcpu-ubuntu-2404
+            app: blood-app-linux-x64
+            released: OpenNOW-Qt-1.0.8-Linux-x64.deb
+          - kind: zip
+            os: blacksmith-8vcpu-windows-2025
+            app: blood-app-windows-x64
+            released: OpenNOW-Qt-1.0.8-Windows-x64.zip
+          - kind: dmg
+            os: blacksmith-6vcpu-macos-15
+            app: blood-app-macos-arm64
+            released: OpenNOW-Qt-1.0.8-Darwin-arm64.zip
+    env:
+      BLOOD_CPU: generic
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git fetch --depth 1 origin tag v1.0.8
+      - name: Install Windows Media Foundation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .github/scripts/windows-media-foundation-background.ps1 Start
+          .github/scripts/windows-media-foundation-background.ps1 Wait
+          .github/scripts/ensure-windows-media-foundation.ps1
+      - uses: ./.github/actions/setup-blood
+      - name: Prepare Cargo and Python
+        run: |
+          echo "PYTHON=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
+          case "$RUNNER_OS" in
+            Windows) echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$VCToolsInstallDir/bin/Hostx64/x64/link.exe")" >> "$GITHUB_ENV" ;;
+            Linux) sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config dbus-x11 gnome-keyring libsecret-tools squashfs-tools xvfb mesa-vulkan-drivers libopengl0 libegl1 libgl1 pkexec polkitd ;;
+            macOS) echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH" ;;
+          esac
+          cd native/blood && blood pkg fetch
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.app }}
+          path: update/blood
+      - name: Download the released package
+        run: curl -fsSL --retry 5 --retry-all-errors -o "update/${{ matrix.released }}" "https://github.com/OpenCloudGaming/OpenNOW/releases/download/v1.0.8/${{ matrix.released }}"
+      - name: Let the update install a system package without asking
+        if: matrix.kind == 'deb'
+        run: |
+          echo "polkit.addRule(function(action, subject) { if (action.id == \"org.freedesktop.policykit.exec\" && subject.user == \"$USER\") return polkit.Result.YES; });" |
+            sudo tee /etc/polkit-1/rules.d/00-opennow-test.rules > /dev/null
+          sudo chmod 644 /etc/polkit-1/rules.d/00-opennow-test.rules
+          sudo apt-get install -y "./update/${{ matrix.released }}"
+          sudo systemctl restart polkit
+          pkexec /usr/bin/true
+      - name: Make a temporary keychain the default
+        if: runner.os == 'macOS'
+        run: |
+          keychain="$RUNNER_TEMP/update.keychain"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+      - name: Update, go back and update again
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then run=(native/blood/core_app/parity/core/with_keyring.sh xvfb-run -a); fi
+          "${run[@]}" "$PYTHON" native/blood/core_app/parity/update/upgrade.py ${{ matrix.kind }} "update/${{ matrix.released }}" update/blood/* --work "$RUNNER_TEMP/upgrade"
+      - name: Show the logs
+        if: failure()
+        run: tail -n 60 "$RUNNER_TEMP"/upgrade/core.log "$RUNNER_TEMP/upgrade/installed here"/*.log || true
+
+  keyrings:
+    name: Credential stores compared with Rust (Linux)
+    if: *wanted
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    env:
+      CORE: native/blood/core_app/parity/core
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: Build both
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config dbus-x11 gnome-keyring libsecret-tools libkf5wallet-bin libglib2.0-bin
+          "$CORE/build_rust.sh" "$RUNNER_TEMP/core"
+          cd native/blood && blood pkg fetch
+          blood build core_app.parity.core.main -o "$RUNNER_TEMP/core/blood-core-parity"
+      # Short runs, because GNOME's daemon crashes now and then in long ones, with either build.
+      - name: GNOME Keyring
+        run: |
+          for seed in 1 2 3; do
+            "$CORE/with_keyring.sh" python3 "$CORE/keyring_compare.py" "$RUNNER_TEMP"/core/{rust,blood}-core-parity 12 $seed
+          done
+          "$CORE/with_keyring.sh" python3 "$CORE/vault_fuzz.py" "$RUNNER_TEMP"/core/{rust,blood}-core-parity "$RUNNER_TEMP/vault" 40
+      - name: KWallet
+        run: |
+          "$CORE/with_kwallet.sh" python3 "$CORE/kwallet_compare.py" "$RUNNER_TEMP"/core/{rust,blood}-core-parity 300
+
+  windows-arm64-tests:
+    name: Application tests (windows-arm64)
+    needs: application
+    if: ${{ !cancelled() && needs.application.result != 'skipped' }}
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-app-windows-arm64-tests
+      - uses: actions/download-artifact@v4
+        with:
+          name: blood-app-windows-arm64
+          path: arm64-package
+      - name: Run what is in the package
+        timeout-minutes: 5
+        shell: bash
+        run: native/blood/ci/check_package.sh arm64-unpacked arm64-package/*.zip
+      - name: Map the workspace to the path the tests were built in
+        shell: pwsh
+        run: .github/scripts/map-windows-workspace.ps1
+      - name: Test
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          # One test starts copies of itself from other folders, which find Qt's plugins only through this.
+          QT_PLUGIN_PATH: O:\build\app\Release
+        run: |
+          cd /o
+          python .github/scripts/windows-test-bundle.py unpack --archive windows-arm64-tests.zip --build build/app --revision "$GITHUB_SHA"
+          ctest --test-dir build/app -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -L ci-unit
+      # The frame generation test sometimes fails without printing anything, with either backend.
+      - name: Show the result files
+        if: failure()
+        shell: bash
+        run: |
+          cd /o/build/app/Testing/Temporary
+          ls -l *results.xml
+          grep -h -A5 '<failure' *results.xml || tail -c 2000 native-frame-generation-results.xml
+
+  macos-13-build:
+    name: Build for macOS 13 (${{ matrix.arch }})
+    if: *wanted
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build the probe and the AWDL helper
+        run: bash native/blood/platform_macos/ci/build_programs.sh ${{ matrix.arch }} "$RUNNER_TEMP/built/programs"
+      - name: Build every package's comparison program
+        if: ${{ !cancelled() }}
+        run: bash native/blood/platform_macos/ci/build_packages.sh ${{ matrix.arch }} "$RUNNER_TEMP/built/packages"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-13-${{ matrix.arch }}
+          path: ${{ runner.temp }}/built
+
+  macos-13-run:
+    name: Run the macOS 13 build (${{ matrix.arch }})
+    needs: macos-13-build
+    if: ${{ !cancelled() && needs.macos-13-build.result != 'skipped' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: blacksmith-6vcpu-macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-13-${{ matrix.arch }}
+      - name: Run the probe
+        run: bash native/blood/platform_macos/ci/run_programs.sh programs
+      - name: Compare every package with Rust
+        if: ${{ !cancelled() }}
+        run: bash native/blood/platform_macos/ci/compare_packages.sh packages
+      - name: Play a session in the window of the packaged opennow-streamer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: bash native/blood/platform_macos/ci/play_window.sh "$RUNNER_TEMP/window" packages
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-window-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/window/*.json
+            ${{ runner.temp }}/window/*.log
+            ${{ runner.temp }}/window/*.png
+      - name: Compare the Rust and Blood AWDL helpers as root
+        if: ${{ !cancelled() }}
+        env:
+          MANIFEST: native/opennow-streamer/Cargo.toml
+          RUST_MAIN: native/opennow-streamer/crates/opennow-awdl-helper/src/macos.rs
+        run: |
+          chmod +x programs/*
+          sudo ifconfig feth7 create
+          sudo ifconfig feth7 up
+          for interface in awdl0 feth7; do
+            sed -i '' "s/\"awdl0\"/\"$interface\"/" "$RUST_MAIN"
+            cargo build --quiet --release --manifest-path "$MANIFEST" --target-dir "$RUNNER_TEMP/cargo" -p opennow-awdl-helper
+            cp "$RUNNER_TEMP/cargo/release/opennow-awdl-helper" "$RUNNER_TEMP/rust-$interface"
+            for calls in system private; do
+              echo "== $interface, $calls waiting calls"
+              python3 native/blood/awdl_helper/ci/compare.py "$interface" "$RUNNER_TEMP/rust-$interface" "programs/awdl_helper-$interface-$calls"
+            done
+          done
+
+  macos-13:
+    name: Run on macOS 13 (x86_64)
+    needs: macos-13-build
+    if: ${{ !cancelled() && needs.macos-13-build.result != 'skipped' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-13-x86_64
+      - name: Install QEMU
+        run: bash native/blood/platform_macos/ci/install_qemu.sh
+      - name: Compare macOS 13 in a virtual machine with this Mac
+        run: PATH="/opt/local/bin:$PATH" python3 native/blood/platform_macos/ci/macos_13.py programs packages "$RUNNER_TEMP/work"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-13-machine
+          path: |
+            ${{ runner.temp }}/work/got
+            ${{ runner.temp }}/work/screens
+
+  intel-blood:
+    name: Blood compiler for Intel
+    if: *wanted
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: ${{ runner.temp }}/intel-blood.tar.gz
+          key: intel-blood-${{ env.BLOOD_VERSION }}-${{ hashFiles('native/blood/platform_macos/ci/intel_blood.sh') }}
+      - name: Build it
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          PATH="$HOME/.blood/bin:$PATH" bash native/blood/platform_macos/ci/intel_blood.sh "$BLOOD_VERSION" "$RUNNER_TEMP/intel-blood"
+          tar -czf "$RUNNER_TEMP/intel-blood.tar.gz" -C "$RUNNER_TEMP/intel-blood" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-blood
+          path: ${{ runner.temp }}/intel-blood.tar.gz
+
+  intel-tests:
+    name: Tests (macos-x64)
+    needs: intel-blood
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: intel-blood
+      - name: Test every package that runs on a Mac
+        run: |
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf intel-blood.tar.gz -C "$RUNNER_TEMP/blood"
+          bash native/blood/platform_macos/ci/test_intel.sh "$RUNNER_TEMP/blood" platform_macos awdl_helper protocol hid platform transport webrtc base engine streamer streamer_ffi core_services core_gfn core_app

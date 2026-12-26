@@ -1,0 +1,494 @@
+/// Saved sign-ins: sessions in the operating system's credential store, and the account list in
+/// `accounts.json`. Sessions the Electron client and older builds saved in plain files are moved in
+/// and their files removed.
+///
+/// Every message here may reach the shell, so none quotes a token.
+namespace core_app.credential_vault
+
+const MAXIMUM_WARNINGS: u64 = 16
+
+/// Threads borrow it across a task scope. Call `release` when done.
+pub struct CredentialVault {
+    priv data_dir: str
+    priv backing: Backing
+    /// Warnings by the condition that raised them, ordered by that key.
+    priv warnings: Mutex<core_app.json.Object>
+    /// Accounts signed out in this run, even when `accounts.json` could not be written.
+    priv suppressed: Mutex<Vec<str>>
+}
+
+/// Opens the vault in `data_dir` with the store this device uses.
+pub fn CredentialVault.new(data_dir: str) -> CredentialVault needs { std.sys.Fs } {
+    open_vault(data_dir, if std.os.windows() { .Encrypted } else if std.os.linux() && core_app.settings.on_steam_deck() { .LocalOnly } else { .Keyring })
+}
+
+priv fn open_vault(data_dir: str, backing: Backing) -> CredentialVault needs { std.sys.Fs } {
+    let v = CredentialVault { data_dir: data_dir.clone(), backing, warnings: Mutex.new(core_app.json.Object.new()), suppressed: Mutex.new([]) }
+    if (try cleanup_temporary_files(v)) is .Err(e) { warn(v, "cleanup:local-temporary-files", e.message) }
+    v
+}
+
+pub fn CredentialVault.release(move v: CredentialVault) {
+    let CredentialVault { warnings, suppressed, .. } = move v
+    let _ = Mutex.into_inner(move warnings)
+    let _ = Mutex.into_inner(move suppressed)
+}
+
+/// What the person should know about their saved sign-ins.
+pub fn CredentialVault.warnings(v: CredentialVault) -> Vec<str> {
+    v.warnings.with { mut warnings =>
+        let out: Vec<str> = []
+        for i in 0..warnings.len() { out.push(warnings.value_at(i).str_or("")) }
+        out
+    }
+}
+
+priv fn warn(v: CredentialVault, key: str, warning: str) {
+    v.warnings.with { mut warnings =>
+        if warnings.len() < MAXIMUM_WARNINGS || warnings.contains_key(key) { warnings.put(key, core_app.json.string(warning)) }
+    }
+}
+
+priv fn clear_warning(v: CredentialVault, key: str) {
+    v.warnings.with { mut warnings => let _ = warnings.remove(key) }
+}
+
+priv fn clear_source_warnings(v: CredentialVault) {
+    v.warnings.with { mut warnings =>
+        for key in warnings.keys_view().to_vec() { if key.starts_with("source:") { let _ = warnings.remove(key) } }
+    }
+}
+
+priv fn has_discovery_warning(v: CredentialVault) -> bool {
+    v.warnings.with { mut warnings =>
+        let found = false
+        for key in warnings.keys_view() { if key.starts_with("source:") { found = true } }
+        found
+    }
+}
+
+priv fn metadata_path(v: CredentialVault) -> str { core_app.files.join(v.data_dir, "accounts.json") }
+
+priv fn legacy_state_path(v: CredentialVault) -> str { core_app.files.join(v.data_dir, "auth-state.json") }
+
+priv fn sessions_dir(v: CredentialVault) -> str { core_app.files.join(v.data_dir, "sessions") }
+
+/// The file an older build kept one session in.
+priv fn session_file(v: CredentialVault, user_id: str) -> str {
+    let name: str = ""
+    for c in user_id.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { name.push(std.text.from_scalar(c)) } else { name.push("_") }
+    }
+    core_app.files.join(sessions_dir(v), "$name.json")
+}
+
+/// A document of at most 4 MiB, or `None` when there is no such file.
+priv fn read_document(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { core_app.Failure } {
+    match move (try core_app.files.read_bounded(path, MAXIMUM_DOCUMENT_BYTES)) {
+        .Ok(.Some(bytes)) => .Some(move bytes)
+        .Ok(.None) => fail core_app.Failure.new("Account document exceeds size limit")
+        .Err(e) => if core_app.files.is_not_found(e) { .None } else { fail core_app.Failure { message: core_app.io_text(e) } }
+    }
+}
+
+priv fn read_metadata(v: CredentialVault) -> Metadata needs { std.sys.Fs } fails { core_app.Failure } {
+    let read = read_document(metadata_path(v)) catch {
+        core_app.Failure { .. } => fail core_app.Failure.new("Account metadata could not be read; recovery is required")
+    }
+    let .Some(bytes) = move read else { return Metadata {} }
+    try {
+        let value = core_app.json.parse(bytes.view_of())?
+        metadata_from(value.root())?
+    } catch {
+        core_app.json.Error { .. } => fail core_app.Failure.new("Account metadata is invalid; recovery is required")
+        Misshapen {} => fail core_app.Failure.new("Account metadata is invalid; recovery is required")
+    }
+}
+
+priv fn write_metadata(v: CredentialVault, metadata: Metadata) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    let path = metadata_path(v)
+    try {
+        std.sys.Fs.make_dir_all(v.data_dir)?
+        core_app.files.write_synced("$path.tmp", 0o600, metadata_text(metadata))?
+        std.sys.Fs.rename("$path.tmp", path)?
+        core_app.files.sync_dir(v.data_dir)?
+    } catch { std.sys.IoError { path: failed, kind } => fail core_app.Failure { message: core_app.io_text(std.sys.IoError { path: failed, kind }) } }
+}
+
+/// Saves a session, makes its account the active one, and removes older copies of it.
+pub fn CredentialVault.save(v: CredentialVault, session: core_gfn.gfn.AuthSession) -> () needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    let user_id = session.user.user_id
+    let encoded = session_text(session)
+    let metadata = read_metadata(v)?
+    secret_set(v, user_id, encoded)?
+    if secret_get(v, user_id)? != .Some(encoded) { fail core_app.Failure.new("OS credential store verification failed") }
+    metadata.suppressed.retain { id => id != user_id }
+    metadata.active_user_id = .Some(user_id.clone())
+    let identity = identity_of(session)
+    let known = false
+    for account in mut metadata.accounts {
+        if account.user_id == user_id && !known {
+            account = identity.clone()
+            known = true
+        }
+    }
+    if !known { metadata.accounts.push(identity.clone()) }
+    if (try write_metadata(v, metadata)) is .Err(e) {
+        warn(v, "persistence:$user_id", "Session credentials were saved, but the account list could not be updated. Restoring this account may fail.")
+        fail core_app.Failure.new("Could not save account metadata: ${e.message}")
+    }
+    clear_warning(v, "persistence:$user_id")
+    v.suppressed.with { mut ids => ids.retain { id => id != user_id } }
+    match try remove_session_file(v, user_id) {
+        .Ok(_) => clear_warning(v, "cleanup:$user_id")
+        .Err(e) => warn(v, "cleanup:$user_id", e.message)
+    }
+    clear_warning(v, "migration:$user_id")
+}
+
+/// Moves every session the Electron client or an older build left into the vault, and returns how
+/// many accounts are saved. A source is removed only once all of its sessions are.
+pub fn CredentialVault.migrate_legacy_electron_sessions(v: CredentialVault) -> u64 needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    let metadata = read_metadata(v)?
+    let imported: u64 = 0
+    let failures: Vec<str> = []
+    for user_id in metadata.suppressed {
+        if (try v.remove(user_id)) is .Err(e) { failures.push(e.message.clone()) }
+    }
+    for user_id in discovered_user_ids(v)? {
+        match try v.load(user_id) {
+            .Ok(.Some(session)) => if v.durable(session) { imported += 1 } else { failures.push("Legacy credential migration is pending") }
+            .Ok(.None) => ()
+            .Err(e) => failures.push(e.message.clone())
+        }
+    }
+    if has_discovery_warning(v) { failures.push("Some legacy credential sources need recovery") }
+    if metadata.active_user_id is .Some(active) { if !contains(metadata.suppressed, active) { v.set_active(active)? } }
+    let read = read_document(legacy_state_path(v)) catch {
+        core_app.Failure { message } => fail core_app.Failure.new("Could not read the Electron account state: $message")
+    }
+    let .Some(bytes) = move read else {
+        if !failures.is_empty() { fail core_app.Failure.new(std.text.join(failures, "; ")) }
+        clear_warning(v, "migration")
+        return imported
+    }
+    let legacy = parse_legacy_state(bytes.view_of())?
+    if legacy.sessions.is_empty() { return 0 }
+    for session in legacy.sessions {
+        let user_id = session.user.user_id
+        if contains(metadata.suppressed, user_id) || contains(metadata.legacy_discarded, user_id) { continue }
+        match try import_session(v, session) {
+            .Ok(_) => imported += 1
+            .Err(e) => failures.push(e.message.clone())
+        }
+    }
+    if !failures.is_empty() {
+        warn(v, "migration", "Legacy credential migration is pending; recoverable source data was retained")
+        fail core_app.Failure.new(std.text.join(failures, "; "))
+    }
+    let active = if metadata.active_user_id.is_some() { metadata.active_user_id.clone() } else { legacy.active_user_id.clone() }
+    if active is .Some(user_id) { if !contains(metadata.suppressed, user_id) { v.set_active(user_id)? } }
+    core_app.files.remove_file(legacy_state_path(v)) catch {
+        std.sys.IoError { .. } => fail core_app.Failure.new("Legacy credential cleanup is pending")
+    }
+    clear_warning(v, "migration")
+    imported
+}
+
+/// Saves an Electron session unless the vault already has one for its account, which wins.
+priv fn import_session(v: CredentialVault, session: core_gfn.gfn.AuthSession) -> () needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    match secret_get(v, session.user.user_id)? {
+        .Some(encoded) => v.save(decode_session(encoded, session.user.user_id)?)?
+        .None => v.save(session)?
+    }
+}
+
+/// The session to start with: the active account's, or the first that can be restored.
+pub fn CredentialVault.load_active(v: CredentialVault) -> Option<core_gfn.gfn.AuthSession> needs { std.sys.Fs, std.sys.Stdio, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    let metadata = read_metadata(v)?
+    let candidates = discovered_user_ids(v)?
+    let last_error: Option<str> = if has_discovery_warning(v) { .Some("Legacy credential sources need recovery") } else { .None }
+    for user_id in candidates {
+        match try v.load(user_id) {
+            .Ok(.Some(session)) => {
+                if metadata.active_user_id != .Some(user_id.clone()) {
+                    if (try v.set_active(user_id)) is .Err(e) {
+                        std.sys.Stdio.eprintln("auth: recovered account could not be marked active: ${e.message}")
+                    }
+                }
+                return .Some(session.clone())
+            }
+            .Ok(.None) => ()
+            .Err(e) => last_error = .Some(e.message.clone())
+        }
+    }
+    match last_error { .Some(message) => fail core_app.Failure.new(message), .None => .None }
+}
+
+/// One account's session, or `None` when it was signed out or never saved. A session found only in
+/// an older file is moved into the vault; when that fails it is still returned, with a warning.
+pub fn CredentialVault.load(v: CredentialVault, user_id: str) -> Option<core_gfn.gfn.AuthSession> needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    if signed_out_now(v, user_id) { return .None }
+    if contains(read_metadata(v)?.suppressed, user_id) { return .None }
+    match try secret_get(v, user_id) {
+        .Ok(.Some(encoded)) => {
+            let session = decode_session(encoded, user_id)?
+            if v.backing == .LocalOnly && !is_plaintext(v, user_id) {
+                if (try move_to_local_file(v, user_id, encoded)) is .Err(e) {
+                    warn(v, "migration:$user_id", "Credential migration to this device is pending: ${e.message}")
+                    return .Some(session)
+                }
+            }
+            if core_app.files.exists(session_file(v, user_id)) {
+                if (try v.save(session)) is .Err(e) { warn(v, "cleanup:$user_id", "Legacy credential cleanup is pending: ${e.message}") }
+            }
+            clear_warning(v, "migration:$user_id")
+            .Some(session)
+        }
+        .Ok(.None) => {
+            let .Some(session) = load_legacy_session(v, user_id)? else { return .None }
+            if (try v.save(session)) is .Err(e) { warn(v, "migration:$user_id", "Legacy credential migration is pending: ${e.message}") }
+            .Some(session)
+        }
+        .Err(unreadable) => {
+            let .Some(session) = load_legacy_session(v, user_id)? else { fail unreadable.clone() }
+            if v.backing == .LocalOnly && !is_plaintext(v, user_id) {
+                if (try v.save(session)) is .Err(e) {
+                    warn(v, "migration:$user_id", "Credential migration to this device is pending: ${e.message}")
+                }
+            } else {
+                warn(v, "migration:$user_id", "Legacy credential migration is pending; this session is not securely persisted")
+            }
+            .Some(session)
+        }
+    }
+}
+
+priv fn signed_out_now(v: CredentialVault, user_id: str) -> bool {
+    v.suppressed.with { mut ids => contains(ids, user_id) }
+}
+
+priv fn move_to_local_file(v: CredentialVault, user_id: str, encoded: str) -> () needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    secret_set(v, user_id, encoded)?
+    if !is_plaintext(v, user_id) || secret_get(v, user_id)? != .Some(encoded.clone()) {
+        fail core_app.Failure.new("Local credential verification failed")
+    }
+}
+
+/// Whether exactly this session would be restored after a restart.
+pub fn CredentialVault.durable(v: CredentialVault, session: core_gfn.gfn.AuthSession) -> bool needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } {
+    let user_id = session.user.user_id
+    if v.backing == .LocalOnly && !is_plaintext(v, user_id) { return false }
+    match try secret_get(v, user_id) { .Ok(.Some(encoded)) => encoded == session_text(session), .Ok(.None) | .Err(_) => false }
+}
+
+/// Where the session is saved, in the shell's words.
+pub fn CredentialVault.persistence_state(v: CredentialVault, session: core_gfn.gfn.AuthSession) -> str needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } {
+    if !v.durable(session) { return "migration-pending" }
+    if !is_plaintext(v, session.user.user_id) { return "secure-store" }
+    if v.backing == .LocalOnly { "device-file" } else { "local-file" }
+}
+
+/// Where a session is after `save` failed.
+pub fn CredentialVault.failed_save_state(v: CredentialVault, session: core_gfn.gfn.AuthSession) -> str needs { std.sys.Fs, base.crypto.Native } {
+    if is_plaintext(v, session.user.user_id) { "local-file" } else { "memory-only" }
+}
+
+/// The saved accounts as the shell shows them.
+pub fn CredentialVault.list(v: CredentialVault) -> Vec<core_app.json.Value> needs { std.sys.Fs } fails { core_app.Failure } {
+    let out: Vec<core_app.json.Value> = []
+    for identity in read_metadata(v)?.accounts { out.push(identity_value(identity)) }
+    out
+}
+
+/// Marks an account whose sign-in expired; an unknown one is ignored.
+pub fn CredentialVault.mark_needs_sign_in(v: CredentialVault, user_id: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    let metadata = read_metadata(v)?
+    let changed = false
+    for account in mut metadata.accounts {
+        if account.user_id == user_id {
+            changed = !account.needs_sign_in
+            account.needs_sign_in = true
+            break
+        }
+    }
+    if changed { write_metadata(v, metadata)? }
+}
+
+pub fn CredentialVault.set_active(v: CredentialVault, user_id: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    let metadata = read_metadata(v)?
+    let known = false
+    for account in metadata.accounts { if account.user_id == user_id { known = true } }
+    if !known { fail core_app.Failure.new("Saved account not found") }
+    metadata.active_user_id = .Some(user_id.clone())
+    write_metadata(v, metadata)?
+}
+
+/// Signs an account out. It never comes back, even when a secret could not be removed; the next
+/// start tries that again.
+pub fn CredentialVault.remove(v: CredentialVault, user_id: str) -> () needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    v.suppressed.with { mut ids => ids.push(user_id.clone()) }
+    let suppression = try suppress(v, user_id)
+    let secret = try secret_delete(v, user_id)
+    let legacy = try remove_session_file(v, user_id)
+    clear_warning(v, "persistence:$user_id")
+    if suppression.is_err() || secret.is_err() || legacy.is_err() {
+        warn(v, "cleanup:$user_id", "Removed account credential cleanup is pending")
+    } else {
+        clear_warning(v, "cleanup:$user_id")
+        clear_warning(v, "migration:$user_id")
+    }
+    suppression?
+    secret?
+    legacy?
+}
+
+priv fn suppress(v: CredentialVault, user_id: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    let metadata = read_metadata(v)?
+    if !contains(metadata.suppressed, user_id) { metadata.suppressed.push(user_id.clone()) }
+    if !contains(metadata.legacy_discarded, user_id) { metadata.legacy_discarded.push(user_id.clone()) }
+    metadata.accounts.retain { account => account.user_id != user_id }
+    if metadata.active_user_id == .Some(user_id.clone()) {
+        metadata.active_user_id = if metadata.accounts.is_empty() { .None } else { .Some(metadata.accounts[0].user_id.clone()) }
+    }
+    write_metadata(v, metadata)?
+}
+
+/// Signs every account out, including sessions `accounts.json` does not know.
+pub fn CredentialVault.remove_all(v: CredentialVault) -> () needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    let failures: Vec<str> = []
+    match try accounts_to_remove(v) {
+        .Ok(user_ids) => for user_id in user_ids {
+            if (try v.remove(user_id)) is .Err(e) { failures.push(e.message.clone()) }
+        }
+        .Err(e) => failures.push(e.message.clone())
+    }
+    if (try remove_all_local(v)) is .Err(e) { failures.push(e.message.clone()) }
+    if !failures.is_empty() { fail core_app.Failure.new(std.text.join(failures, "; ")) }
+}
+
+priv fn accounts_to_remove(v: CredentialVault) -> Vec<str> needs { std.sys.Fs } fails { core_app.Failure } {
+    let metadata = read_metadata(v)?
+    let user_ids = discovered_user_ids(v)?
+    for user_id in metadata.suppressed { user_ids.push(user_id.clone()) }
+    user_ids
+}
+
+/// Removes every private session file, signing out the account each one names. Reports the first
+/// failure once all files have been tried.
+priv fn remove_all_local(v: CredentialVault) -> () needs { std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    let root = local_root(v)
+    match try std.sys.Fs.lstat(root) {
+        .Ok(st) => if st.kind != .Dir { fail core_app.Failure.new("Local session directory cleanup is pending") }
+        .Err(e) => if core_app.files.is_not_found(e) { return } else { fail core_app.Failure.new("Local session directory cleanup is pending") }
+    }
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => fail core_app.Failure.new("Local session directory cleanup is pending")
+    }
+    let failure: Option<str> = .None
+    for entry in entries {
+        let .Some(extension) = local_extension(entry.name) else { continue }
+        let path = core_app.files.join(root, entry.name)
+        let session: Option<core_gfn.gfn.AuthSession> = .None
+        if entry.kind == .File {
+            match try read_document(path) {
+                .Ok(.Some(bytes)) => session = parse_session(bytes.view_of())
+                .Ok(.None) => continue
+                .Err(_) => ()
+            }
+        }
+        match owner_of_file(v, session, path, extension) {
+            .Some(user_id) => if (try v.remove(user_id)) is .Err(e) { failure = .Some(failure ?? e.message) }
+            .None => failure = .Some(failure ?? "Local session identity could not be recovered; secure cleanup is pending")
+        }
+        if (try remove_if_there(path)).is_err() { failure = .Some(failure ?? "Could not remove the local session file") }
+    }
+    if failure is .Some(message) { fail core_app.Failure.new(message) }
+}
+
+/// The account a private file belongs to, when its name and content agree.
+priv fn owner_of_file(v: CredentialVault, session: Option<core_gfn.gfn.AuthSession>, path: str, extension: str) -> Option<str> needs { base.crypto.Native } {
+    let .Some(found) = session else { return .None }
+    let user_id = found.user.user_id
+    if core_app.text.trim(user_id).is_empty() || local_path(v, user_id, extension) != path { return .None }
+    .Some(user_id.clone())
+}
+
+priv fn remove_session_file(v: CredentialVault, user_id: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    if load_session_file(v, user_id)?.is_none() { return }
+    core_app.files.remove_file(session_file(v, user_id)) catch {
+        std.sys.IoError { .. } => fail core_app.Failure.new("Legacy credential cleanup is pending")
+    }
+}
+
+priv fn load_session_file(v: CredentialVault, user_id: str) -> Option<core_gfn.gfn.AuthSession> needs { std.sys.Fs } fails { core_app.Failure } {
+    let read = read_document(session_file(v, user_id)) catch {
+        core_app.Failure { message } => fail core_app.Failure.new("Could not read the local session store: $message")
+    }
+    let .Some(bytes) = move read else { return .None }
+    let encoded = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => fail core_app.Failure.new("Saved session is invalid: the file is not UTF-8")
+    }
+    .Some(decode_session(encoded, user_id)?)
+}
+
+priv fn load_legacy_session(v: CredentialVault, user_id: str) -> Option<core_gfn.gfn.AuthSession> needs { std.sys.Fs } fails { core_app.Failure } {
+    if contains(read_metadata(v)?.legacy_discarded, user_id) { return .None }
+    if load_session_file(v, user_id)? is .Some(session) { return .Some(session.clone()) }
+    let read = read_document(legacy_state_path(v)) catch {
+        core_app.Failure { .. } => fail core_app.Failure.new("Legacy account state could not be read")
+    }
+    let .Some(bytes) = move read else { return .None }
+    for session in parse_legacy_state(bytes.view_of())?.sessions {
+        if session.user.user_id == user_id { return .Some(session.clone()) }
+    }
+    .None
+}
+
+/// Every account with a session anywhere, the active one first, leaving out those signed out.
+/// Sources that cannot be read raise a `source:` warning and are kept.
+priv fn discovered_user_ids(v: CredentialVault) -> Vec<str> needs { std.sys.Fs } fails { core_app.Failure } {
+    let metadata = read_metadata(v)?
+    let ids = candidate_user_ids(metadata)
+    clear_source_warnings(v)
+    match try read_document(legacy_state_path(v)) {
+        .Ok(.Some(bytes)) => match try parse_legacy_state(bytes.view_of()) {
+            .Ok(legacy) => for session in legacy.sessions {
+                if !contains(ids, session.user.user_id) { ids.push(session.user.user_id.clone()) }
+            }
+            .Err(e) => warn(v, "source:legacy", e.message)
+        }
+        .Ok(.None) => ()
+        .Err(_) => warn(v, "source:legacy", "Legacy account state could not be read")
+    }
+    match try std.sys.Fs.list(sessions_dir(v)) {
+        .Ok(entries) => for entry in entries {
+            if entry.name.len() <= 5 || !entry.name.ends_with(".json") { continue }
+            let path = core_app.files.join(sessions_dir(v), entry.name)
+            let .Some(user_id) = session_file_owner(v, path) else { continue }
+            if !contains(ids, user_id) { ids.push(user_id.clone()) }
+        }
+        .Err(e) => if !core_app.files.is_not_found(e) { warn(v, "source:directory", "Legacy session directory could not be read") }
+    }
+    ids.retain { id => !contains(metadata.suppressed, id) }
+    ids
+}
+
+/// The account in an older session file, or `None` with a warning when the file is damaged or named
+/// for someone else.
+priv fn session_file_owner(v: CredentialVault, path: str) -> Option<str> needs { std.sys.Fs } {
+    let session: Option<core_gfn.gfn.AuthSession> = match try read_document(path) {
+        .Ok(.Some(bytes)) => parse_session(bytes.view_of())
+        .Ok(.None) | .Err(_) => .None
+    }
+    let .Some(found) = session else {
+        warn(v, "source:$path", "A legacy credential file is invalid or unavailable; it was retained for recovery")
+        return .None
+    }
+    let user_id = found.user.user_id
+    if user_id.is_empty() || session_file(v, user_id) != path {
+        warn(v, "source:$path", "Legacy credential filename does not match its identity")
+        return .None
+    }
+    .Some(user_id.clone())
+}

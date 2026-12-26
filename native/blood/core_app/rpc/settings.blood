@@ -1,0 +1,94 @@
+/// The settings requests.
+namespace core_app.rpc
+
+pub fn is_settings_method(method: str) -> bool {
+    method == "settings.get" || method == "settings.set" || method == "settings.shortcuts.update" || method == "settings.reset"
+}
+
+/// Runs a settings request. `publish` sees a successful answer while the settings are still locked,
+/// so the shell hears of concurrent changes in the order they were saved.
+pub fn settings_request(
+    store: Mutex<core_app.settings.SettingsStore>,
+    method: str,
+    params: core_app.json.Value,
+    publish: (Answer) -> (),
+) -> Answer needs { std.sys.Fs, base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    store.with { mut settings =>
+        let answer = apply_settings(mut settings, method, params)?
+        publish(answer)
+        answer
+    }
+}
+
+priv fn refusal(code: str, message: str) -> core_gfn.gfn.ServiceError { core_gfn.gfn.ServiceError.new(code, message) }
+
+priv fn apply_settings(mut settings: core_app.settings.SettingsStore, method: str, params: core_app.json.Value) -> Answer needs { std.sys.Fs, base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    if method == "settings.get" {
+        return Answer.of(core_app.json.Object.new().with("settings", settings.all()).with("keyboardLayouts", core_app.language.keyboard_choices()).into_value())
+    }
+    if method == "settings.set" { return set_setting(mut settings, params)? }
+    if method == "settings.shortcuts.update" {
+        let bindings = settings.set_shortcuts(params.index("bindings")) catch { core_app.Failure { message } => fail refusal("invalid_setting", message) }
+        let event = changed(bindings.key_at(0), bindings.value_at(0).to_owned())
+        event.set("changes", bindings.clone().into_value())
+        return Answer {
+            value: core_app.json.Object.new().with("bindings", bindings.into_value()).into_value()
+            event: .Some(Event { name: "settings.changed", payload: move event })
+        }
+    }
+    assert method == "settings.reset"
+    let values = settings.reset() catch { core_app.Failure { message } => fail refusal("settings_write_failed", message) }
+    Answer {
+        value: core_app.json.Object.new().with("settings", move values).into_value()
+        event: .Some(Event { name: "settings.reset", payload: core_app.json.empty_object() })
+    }
+}
+
+priv fn changed(key: str, move value: core_app.json.Value) -> core_app.json.Value {
+    core_app.json.Object.new().with("key", core_app.json.string(key)).with("value", move value).into_value()
+}
+
+priv fn set_setting(mut settings: core_app.settings.SettingsStore, params: core_app.json.Value) -> Answer needs { std.sys.Fs, base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    let .Some(named) = params.index("key").as_str() else { fail refusal("invalid_params", "settings.set requires a key") }
+    let key: str = named.to_owned()
+    let .Some(value) = params.get("value") else { fail refusal("invalid_params", "settings.set requires a value") }
+    let codec = settings.index("codec").to_value()
+    let fallback = settings.index("fallbackCodec").to_value()
+    let applied = settings.set(key, value.to_owned()) catch { core_app.Failure { message } => fail refusal("invalid_setting", message) }
+    let changes = side_effects(settings, key, applied, codec, fallback)
+    let event = changed(key, move applied)
+    if !changes.is_empty() { event.set("changes", changes.into_value()) }
+    Answer.announced(move event, "settings.changed")
+}
+
+/// The other settings that saving `key` may have changed, so the shell follows without rereading all.
+priv fn side_effects(
+    settings: core_app.settings.SettingsStore,
+    key: str,
+    applied: core_app.json.Value,
+    codec: core_app.json.Value,
+    fallback: core_app.json.Value,
+) -> core_app.json.Object {
+    let changes = core_app.json.Object.new()
+    if key == "colorQuality" {
+        // A saved codec that the new colour mode cannot use falls back towards Auto in the same save.
+        let codec_now = settings.index("codec").to_value()
+        if !(codec_now == codec) { changes.put("codec", move codec_now) }
+        let fallback_now = settings.index("fallbackCodec").to_value()
+        if !(fallback_now == fallback) { changes.put("fallbackCodec", move fallback_now) }
+    } else if key == "launchInConsoleMode" && applied is .Bool(false) {
+        changes.put("switchToConsoleOnPad", core_app.json.bool(false))
+    } else if key == "themePack" {
+        changes.put("appTheme", settings.index("appTheme").to_value())
+        changes.put("themeAccentOverride", settings.index("themeAccentOverride").to_value())
+    } else if key == "appAccentColor" {
+        changes.put("themeAccentOverride", core_app.json.bool(true))
+    } else if key == "webrtcCompatibilityMode" {
+        changes.put("allianceWebrtcCompatibility", settings.index("allianceWebrtcCompatibility").to_value())
+    } else if key == "allianceWebrtcCompatibility" {
+        changes.put("webrtcCompatibilityMode", settings.index("webrtcCompatibilityMode").to_value())
+    } else if key == "microphoneMode" && applied.is_str("voice-activity") {
+        changes.put("microphoneDeviceId", core_app.json.string(""))
+    }
+    changes
+}

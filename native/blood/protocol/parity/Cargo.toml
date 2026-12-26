@@ -1,0 +1,11 @@
+[package]
+name = "protocol-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+opennow-streamer-protocol = { path = "../../../opennow-streamer/crates/opennow-streamer-protocol" }
+serde_json = "1"

@@ -1,0 +1,27 @@
+/// ICE, DTLS, SCTP, SRTP and SDP, replacing the parts of str0m the streamer uses.
+Package {
+    name: "webrtc"
+    entry: "webrtc.parity.main"
+    ffi: Ffi {
+        symbols: [
+            "ASN1_*"
+            "BIO_*"
+            "BN_*"
+            "DTLS_method"
+            "ERR_*"
+            "EVP_*"
+            "SSL_*"
+            "X509_*"
+            "GetSystemTimePreciseAsFileTime"
+            "memcpy"
+            "opennow_dtls_accept_certificate"
+            "timespec_get"
+        ]
+        linux: Link { libs: ["ssl", "crypto"] }
+        macos: Link { libs: ["ssl", "crypto"] }
+        windows: Link { libs: ["libssl", "libcrypto", "kernel32"] }
+    }
+    deps: [
+        Dep { name: "base", allow_ffi: true }
+    ]
+}

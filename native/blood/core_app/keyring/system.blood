@@ -1,0 +1,40 @@
+namespace core_app.keyring
+
+/// The operating system's credential store. `bus` is used on Linux alone.
+pub layer Keyring.System(bus: core_app.dbus.SessionBus): Keyring needs { base.net.Online, core_app.dbus.Sockets, Credentials, Keychain } {
+    fn get(service: str, account: str) -> Option<str> fails { Error } {
+        match std.os.target() {
+            .Windows => credentials_get(service, account)?
+            .MacOs => keychain_get(service, account)?
+            .Linux | .Wasm => secret_service_get(bus, service, account)?
+        }
+    }
+    fn set(service: str, account: str, secret: str) fails { Error } {
+        match std.os.target() {
+            .Windows => credentials_set(service, account, secret)?
+            .MacOs => keychain_set(service, account, secret)?
+            .Linux | .Wasm => secret_service_set(bus, service, account, secret)?
+        }
+    }
+    fn delete(service: str, account: str) fails { Error } {
+        match std.os.target() {
+            .Windows => credentials_delete(service, account)?
+            .MacOs => keychain_delete(service, account)?
+            .Linux | .Wasm => secret_service_delete(bus, service, account)?
+        }
+    }
+    fn get_unlocked(service: str, account: str) -> Option<str> fails { Error } {
+        match std.os.target() {
+            .Windows => credentials_get(service, account)?
+            .MacOs => keychain_get(service, account)?
+            .Linux | .Wasm => secret_service_get_unlocked(bus, service, account)?
+        }
+    }
+    fn delete_unlocked(service: str, account: str) fails { Error } {
+        match std.os.target() {
+            .Windows => credentials_delete(service, account)?
+            .MacOs => keychain_delete(service, account)?
+            .Linux | .Wasm => secret_service_delete_unlocked(bus, service, account)?
+        }
+    }
+}

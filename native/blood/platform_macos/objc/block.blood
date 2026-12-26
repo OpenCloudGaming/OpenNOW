@@ -1,0 +1,125 @@
+/// Sealed Apple 32-byte `Block_literal_1` Zero-RC handles (`BlockView`, `OnceBlock`, `ObjcBlock`,
+/// `BlockRef`). All block handle types are `NominalCrossing.Pinned` in `compiler/own/types.blood`.
+/// `BlockRef<Sig>` is non-`copy` and lent only through scoped borrows (`with_block_ref`,
+/// `with_block_view`) with `from { f }` so references cannot escape past `block_release`.
+namespace objc;
+
+pub const BLOCK_HEADER_BYTES: u64 = 32
+pub const BLOCK_NEEDS_FREE: u32 = 16777216
+pub const BLOCK_HAS_COPY_DISPOSE: u32 = 33554432
+pub const BLOCK_IS_GLOBAL: u32 = 268435456
+pub const BLOCK_USE_STRET: u32 = 536870912
+pub const BLOCK_HAS_SIGNATURE: u32 = 1073741824
+pub const BLOCK_FLAGS_OWNING: u32 = 1107296256
+pub const BLOCK_ONCE_UNCLAIMED: i32 = 0
+pub const BLOCK_ONCE_RUNNING: i32 = 1
+pub const BLOCK_ONCE_DONE: i32 = 2
+
+@repr(transparent) priv linear struct BlockRaw { priv raw: u64 }
+/// Synchronous stack block (`_NSConcreteStackBlock`, zero heap allocation, valid strictly for one call).
+@repr(transparent) pub linear struct BlockView<F> { priv raw: u64 }
+/// Linear non-copyable borrowed view of a live heap `ObjcBlock<Sig>`; cannot escape `with_block_ref`.
+@repr(transparent) pub linear struct BlockRef<Sig> { priv raw: u64 }
+/// Repeatable heap block (`_Block_copy`, linear owner; `Pinned` in `own/types.blood`).
+@repr(transparent) pub linear struct ObjcBlock<Sig> { priv raw: u64 }
+/// Single-shot heap block (`_Block_copy`, atomic one-shot claim, linear owner; `Pinned` in `own/types.blood`).
+@repr(transparent) pub linear struct OnceBlock<Sig> { priv raw: u64 }
+
+/// Namespace-private seal token preventing external namespaces from spoofing `BlockRuntime`.
+@derive(Copy)
+priv struct BlockRuntimeSeal {}
+
+pub shareable extern service BlockSys {
+    fn copy_raw(blk: BlockRaw) -> Option<BlockRaw> = "_Block_copy";
+    fn release_raw(blk: BlockRaw) = "_Block_release";
+}
+
+/// Sealed Objective-C block runtime service.
+pub shareable service BlockRuntime {
+    priv fn _block_seal() -> BlockRuntimeSeal;
+    fn copy_ptr(move blk: BlockRaw) -> Option<BlockRaw>;
+    fn release_ptr(move blk: BlockRaw);
+}
+
+pub layer DarwinBlockRuntime: BlockRuntime needs { BlockSys } {
+    fn _block_seal() -> BlockRuntimeSeal { BlockRuntimeSeal {} }
+    fn copy_ptr(move blk: BlockRaw) -> Option<BlockRaw> {
+        let out = BlockSys.copy_raw(blk)
+        let BlockRaw { raw } = blk
+        let _ = raw
+        out
+    }
+    fn release_ptr(move blk: BlockRaw) {
+        BlockSys.release_raw(blk)
+        let BlockRaw { raw } = blk
+        let _ = raw
+    }
+}
+
+/// Test-private no-op block runtime provider (never exported to external callers).
+priv layer NoopBlockRuntime: BlockRuntime {
+    fn _block_seal() -> BlockRuntimeSeal { BlockRuntimeSeal {} }
+    fn copy_ptr(move blk: BlockRaw) -> Option<BlockRaw> { .Some(blk) }
+    fn release_ptr(move blk: BlockRaw) { let BlockRaw { raw } = blk; let _ = raw }
+}
+
+priv fn copy_block_checked(raw: u64) -> u64 needs { BlockRuntime } {
+    objc_check(raw != 0u64)
+    match BlockRuntime.copy_ptr(move BlockRaw { raw }) {
+        .Some(kept) => {
+            let BlockRaw { raw: out } = kept
+            objc_check(out != 0u64)
+            out
+        }
+        .None => {
+            objc_check(false)
+            0u64
+        }
+    }
+}
+
+/// End a borrowed one-call `BlockView<Sig>` without releasing the underlying heap or stack block.
+priv fn block_view_end<Sig>(move v: BlockView<Sig>) { let BlockView { raw } = v; let _ = raw }
+
+priv fn end_block_ref<Sig>(move br: BlockRef<Sig>) { let BlockRef { raw } = br; let _ = raw }
+
+/// Scoped immutable borrow of `b` as a linear `BlockRef<Sig>` tied to `f`'s call frame.
+/// Because `BlockRef<Sig>` is `linear` and lent by view, `f` cannot copy, store, or return it.
+@inline
+pub fn with_block_ref<Sig, R: ?Discard>(b: ObjcBlock<Sig>, f: |BlockRef<Sig>| -> R from { f }) -> R {
+    let br = BlockRef<Sig> { raw: b.raw }
+    defer end_block_ref<Sig>(move br)
+    f(br)
+}
+
+/// Scoped one-call `BlockView<Sig>` borrow of `b`; ends automatically on exit from `f`.
+@inline
+pub fn with_block_view<Sig, R: ?Discard>(b: ObjcBlock<Sig>, f: |BlockView<Sig>| -> R from { f }) -> R {
+    let v = BlockView<Sig> { raw: b.raw }
+    defer block_view_end<Sig>(move v)
+    f(v)
+}
+
+pub fn BlockRef.same<Sig>(a: BlockRef<Sig>, b: BlockRef<Sig>) -> bool { a.raw == b.raw }
+
+pub fn block_clone<Sig>(b: ObjcBlock<Sig>) -> ObjcBlock<Sig> needs { BlockRuntime } {
+    ObjcBlock<Sig> { raw: copy_block_checked(b.raw) }
+}
+
+pub fn block_release<Sig>(move b: ObjcBlock<Sig>) needs { BlockRuntime } {
+    let ObjcBlock { raw } = b
+    BlockRuntime.release_ptr(move BlockRaw { raw })
+}
+
+pub fn once_block_release<Sig>(move b: OnceBlock<Sig>) needs { BlockRuntime } {
+    let OnceBlock { raw } = b
+    BlockRuntime.release_ptr(move BlockRaw { raw })
+}
+
+priv fn mock_block<Sig>() -> ObjcBlock<Sig> needs { BlockRuntime } {
+    ObjcBlock<Sig> { raw: copy_block_checked(1u64) }
+}
+priv fn mock_once_block<Sig>() -> OnceBlock<Sig> needs { BlockRuntime } {
+    OnceBlock<Sig> { raw: copy_block_checked(2u64) }
+}
+priv fn mock_block_view<Sig>() -> BlockView<Sig> { BlockView<Sig> { raw: 3u64 } }

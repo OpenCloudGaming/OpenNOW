@@ -1,0 +1,85 @@
+namespace engine
+
+/// A session like the shell sends, with these settings, accepted profile and extra session members.
+priv fn sent(settings: str, profile: str, extra: str) -> std.json.Value fails { std.json.Bad } {
+    let accepted = if profile.is_empty() { "" } else { ",\"negotiatedStreamProfile\":$profile" }
+    std.json.Value.parse("{\"session\":{\"sessionId\":\"seat\",\"serverIp\":\"127-0-0-1.synthetic.invalid\"$accepted$extra},\"settings\":$settings,\"shortcuts\":{\"stopStream\":\"Ctrl+Shift+Q\"}}")?
+}
+
+/// Why the session is refused, or nothing when it may start.
+priv fn verdict(move context: std.json.Value) -> str {
+    let parsed = match try parse_context(.Some(move context), "start") { .Ok(c) => c, .Err(e) => return reason(e) }
+    match try validate_context(parsed, "start") { .Ok(_) => "", .Err(e) => reason(e) }
+}
+
+priv fn reason(e: Refused) -> str {
+    let code = engine.json.str_at(e.reply, "code") ?? ""
+    if engine.json.str_at(e.reply, "id") != .Some("start") || code != "invalid-context" { return "unexpected reply" }
+    engine.json.str_at(e.reply, "message") ?? ""
+}
+
+const MEDIA: str = ",\"mediaConnectionInfo\":{\"ip\":\"127-0-0-1.media.synthetic.invalid\",\"port\":18784,\"usage\":17}"
+const NOT_PRESERVED: str = "The accepted codec and color profile cannot be preserved by the streamer"
+const INCOMPLETE: str = "The accepted color or HDR profile is incomplete or unsupported"
+const HDR: str = "HDR requires an accepted HEVC/AV1 10-bit profile with supported chroma"
+
+test "a command without a session is refused" {
+    assert (try parse_context(.None, "a")) is .Err(e) && engine.json.str_at(e.reply, "code") == .Some("missing-context")
+    assert verdict(std.json.Value.parse("{\"session\":{}}")?).starts_with("Invalid session context: ")
+}
+
+test "an unusable audio output is refused" {
+    let long = ""
+    for _ in 0..513 { long.push("é") }
+    for value in ["1", "null", r#""a\u0000b""#, "\"$long\""] {
+        assert !verdict(sent("{\"audioOutputDevice\":$value}", "", MEDIA)?).is_empty()
+    }
+    assert verdict(sent("{\"audioOutputDevice\":\"speakers\"}", "", MEDIA)?) == ""
+}
+
+test "the seat's name and address must be there" {
+    for (session, message) in [
+        (r#"{"sessionId":" ","serverIp":"host"}"#, "Session context requires a non-empty sessionId")
+        (r#"{"sessionId":"seat","serverIp":"\u00a0"}"#, "Session context requires a non-empty serverIp endpoint")
+    ] {
+        assert verdict(std.json.Value.parse("{\"session\":$session,\"settings\":{},\"shortcuts\":{}}")?) == message
+    }
+    assert verdict(sent("[]", "", "")?) == "Session context settings and shortcuts must be objects"
+}
+
+test "only the media connection has to be usable" {
+    let others = r#","connectionInfo":[{"usage":15,"ip":"unused.example","port":0},{"usage":14,"ip":"signaling.example","port":322}]"#
+    assert verdict(sent("{}", "", "$others,\"mediaConnectionInfo\":{\"ip\":\"203.0.113.20\",\"port\":5004,\"usage\":17}")?) == ""
+    for (ip, port) in [("203.0.113.20", 0u64), (" ", 5004), ("203.0.113.20", 65536)] {
+        assert verdict(sent("{}", "", ",\"mediaConnectionInfo\":{\"ip\":\"$ip\",\"port\":$port,\"usage\":17}")?) == "mediaConnectionInfo requires a hostname and a port in 1..=65535"
+    }
+}
+
+test "accepted color profiles are not silently downgraded" {
+    for (codec, color, expected) in [
+        ("H264", "8bit_444", NOT_PRESERVED), ("H264", "10bit_420", NOT_PRESERVED), ("H264", "10bit_444", NOT_PRESERVED)
+        ("AV1", "8bit_444", NOT_PRESERVED), ("AV1", "10bit_444", NOT_PRESERVED), (" av1 ", " 10bit_444 ", NOT_PRESERVED)
+        ("H264", "8bit_420", ""), ("H265", "8bit_444", ""), ("H265", "10bit_444", ""), ("AV1", "10bit_420", "")
+    ] {
+        assert verdict(sent("{}", "{\"codec\":\"$codec\",\"colorQuality\":\"$color\",\"enableHdr\":false}", MEDIA)?) == expected
+    }
+}
+
+test "an accepted color nobody named is not replaced by the local setting" {
+    let settings = r#"{"colorQuality":"10bit_444"}"#
+    assert verdict(sent(settings, r#"{"codec":"H265","colorQuality":null,"bitDepthSource":"finalized"}"#, MEDIA)?) == INCOMPLETE
+    assert verdict(sent(settings, r#"{"codec":"H265","chromaFormatSource":"server"}"#, MEDIA)?) == INCOMPLETE
+    assert verdict(sent(settings, r#"{"codec":"H265","enableHdrSource":"server"}"#, MEDIA)?) == INCOMPLETE
+    assert verdict(sent(settings, r#"{"codec":"H265","bitDepthSource":"guess"}"#, MEDIA)?) == ""
+}
+
+test "HDR needs a ten-bit stream the codec can carry" {
+    for (codec, color, expected) in [
+        ("H265", "10bit_420", ""), ("HEVC", "10bit_444", ""), ("AV1", "10bit_420", "")
+        ("H265", "8bit_420", HDR), ("H264", "8bit_420", HDR), ("H264", "10bit_420", NOT_PRESERVED), ("AV1", "10bit_444", NOT_PRESERVED)
+    ] {
+        assert verdict(sent(r#"{"enableHdr":false}"#, "{\"codec\":\"$codec\",\"colorQuality\":\"$color\",\"enableHdr\":true}", MEDIA)?) == expected
+    }
+    // The client picked the codec and nobody else reported one.
+    assert verdict(sent(r#"{"codec":"H265","colorQuality":"10bit_420"}"#, r#"{"enableHdr":true}"#, MEDIA)?) == ""
+}

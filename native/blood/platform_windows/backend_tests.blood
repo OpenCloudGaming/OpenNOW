@@ -1,0 +1,125 @@
+namespace platform_windows
+
+/// A backend in `state` without a media thread.
+fn idle_backend(state: LifecycleState) -> WindowsBackend {
+    let link = BackendLink.new(hidden_config(sdr_stream(.H264)), std.sync.Shared.new_atomic(false))
+    link.set_state(state)
+    let _ = link.events.try_pop()
+    WindowsBackend { link, worker: std.sync.Shared.new_mutex(Option<std.sys.Thread<()>>.None) }
+}
+
+fn small_keyframe() -> EncodedVideoFrame {
+    EncodedVideoFrame {
+        codec: .H264, data: [0, 0, 0, 1, 0x67], timestamp_100ns: 0, duration_100ns: 166_667, key_frame: true
+        reset_decoder: false
+    }
+}
+
+test "stop closes the media queues and may be called again" {
+    provide { std.Unsafe } { provide { Host } {
+        let backend = idle_backend(.Running)
+        defer WindowsBackend.release(move backend)
+        backend.stop()
+        backend.stop()
+        assert backend.state() == .Stopped
+        assert backend.link.video.is_closed() && backend.link.audio.is_closed()
+        backend.link.set_state(.Failed)
+        backend.stop()
+        assert backend.state() == .Failed
+    } }
+}
+
+test "a new surface does not stop media from being accepted" {
+    provide { std.Unsafe } { provide { Host } {
+        let backend = idle_backend(.Reconfiguring)
+        defer WindowsBackend.release(move backend)
+        assert backend.submit_video(small_keyframe())? == .Queued
+        let format = AudioFormat { sample_rate: 48_000, channels: 2 }
+        assert backend.submit_audio(PcmFrame { samples: [0.0, 0.0], format })? == .Queued
+        assert backend.link.video.try_pop() is .Some(_)
+        assert backend.link.audio.try_pop() is .Some(_)
+    } }
+}
+
+test "media is refused, paused and counted the way the caller expects" {
+    provide { std.Unsafe } { provide { Host } {
+        let backend = idle_backend(.Running)
+        defer WindowsBackend.release(move backend)
+        let mono = AudioFormat { sample_rate: 48_000, channels: 1 }
+        assert (try backend.submit_audio(PcmFrame { samples: [0.0], format: mono })) is .Err(_)
+        for _ in 0..2 { assert backend.submit_video(small_keyframe())? == .Queued }
+        assert backend.submit_video(small_keyframe())? == .DroppedOldest
+        assert backend.try_event() == .Some(.QueueOverflow { subsystem: .VideoDecode })
+        backend.set_paused(true)?
+        assert backend.link.video.len() == 0
+        assert backend.submit_video(small_keyframe())? == .Paused
+        backend.set_paused(true)?
+        assert backend.link.controls.len() == 1
+        backend.link.set_state(.Failed)
+        assert (try backend.submit_video(small_keyframe())) == .Err(BackendError.NotRunning { state: .Failed })
+    } }
+}
+
+test "requests reach the media thread in order and fail once it is gone" {
+    provide { std.Unsafe } { provide { Host } {
+        let backend = idle_backend(.Running)
+        defer WindowsBackend.release(move backend)
+        let hevc = sdr_stream(.H265)
+        backend.reconfigure_video(hevc)?
+        backend.set_paused(true)?
+        assert backend.state() == .Reconfiguring && backend.link.settings().video == hevc
+        assert backend.link.controls.try_pop() is .Some(.ReconfigureVideo(_))
+        assert backend.link.controls.try_pop() is .Some(.SetPaused(_))
+        backend.link.controls.close()
+        let target = SurfaceTarget.Owned { window: HIDDEN_WINDOW }
+        assert (try backend.set_surface(target)) == .Err(BackendError.WorkerDisconnected)
+    } }
+}
+
+test "handles share one backend and the last one stops it" {
+    provide { std.Unsafe } { provide { Host } {
+        let backend = idle_backend(.Running)
+        let other = backend.share()
+        WindowsBackend.release(move backend)
+        assert other.state() == .Running
+        let link = other.link.share()
+        WindowsBackend.release(move other)
+        assert link.state() == .Stopped && link.video.is_closed()
+        BackendLink.release(move link)
+    } }
+}
+
+test "other systems have no Windows backend" {
+    if std.os.target() is .Windows { return }
+    provide { std.Unsafe } { provide { Host } {
+        let probe = WindowsBackend.probe_for(.D3d11, .None)
+        assert !probe.available && probe.reason == .Some("the current target is not Windows")
+        match move try WindowsBackend.start_for_mode(.D3d11, .Hardware, hidden_config(sdr_stream(.H264)), std.sync.Shared.new_atomic(false)) {
+            .Ok(backend) => {
+                WindowsBackend.release(move backend)
+                assert false
+            }
+            .Err(e) => assert e == .UnsupportedPlatform
+        }
+    } }
+}
+
+test "the capability probe explains what is missing" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let apis: [WindowsGraphicsApi; 2] = [.D3d11, .D3d12]
+        for api in apis {
+            let probe = WindowsBackend.probe_for(api, .None)
+            protocol.log.LogSink.stderr("$api: $probe")
+            assert probe.available == probe.bundled_backend_available()
+            assert probe.available == (probe.reason is .None)
+        }
+    } }
+}
+
+test "the backend decodes and shows frames in its own window" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert passes_or_skips(.StandaloneBackend)
+    } }
+}

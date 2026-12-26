@@ -1,0 +1,47 @@
+/// What the media pipeline reports back to the session.
+namespace platform
+
+@derive(Copy, Eq, Show)
+pub struct DecodeStageTimings {
+    pub p50_us: u64
+    pub p95_us: u64
+    pub max_us: u64
+}
+
+@derive(Eq, Show)
+pub struct DecodeTimingsReport {
+    pub call: Option<DecodeStageTimings>
+    pub residence: Option<DecodeStageTimings>
+    pub call_window_samples: u64
+    pub residence_window_samples: u64
+    pub submissions_total: u64
+    pub outputs_total: u64
+    pub output_calls_total: u64
+    pub last_submission_at: Option<std.time.Instant>
+    pub last_output_at: Option<std.time.Instant>
+    pub in_flight: u64
+    pub oldest_in_flight_at: Option<std.time.Instant>
+    pub epoch: u64
+    pub epoch_started_at: Option<std.time.Instant>
+    pub unmatched_outputs: u64
+    pub unmatched_submissions: u64
+}
+
+@derive(Eq, Show)
+pub enum MediaFeedback {
+    VideoFrameAccepted { frame_index: Option<u32>, timestamp: u64, clock_rate_hz: u32, accepted_at: std.time.Instant, bytes: u32, keyframe: bool }
+    PlaybackStarted { backend: str }
+    BackendFallback { from: str, to: str, reason: str }
+    ColorFormatChanged { requested: MediaColorQuality, actual: MediaColorQuality }
+    RequestKeyframe { mid: str, reason: str }
+    DecoderError { codec: str, message: str }
+    AudioDecoderError { message: str, consecutive: u32 }
+    AudioUnavailable { backend: str, reason: str, rejected: u64 }
+    QueueDropped { media: str, count: u64 }
+    OutputError { message: str }
+    DeviceLost { subsystem: str, recovered: bool, message: Option<str> }
+    DecodeTimings(DecodeTimingsReport)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PushOutcome { Queued, DroppedOldest, Paused, Unsupported, Closed }

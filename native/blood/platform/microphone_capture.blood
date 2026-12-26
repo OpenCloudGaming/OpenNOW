@@ -1,0 +1,196 @@
+/// The microphone's device and encoder. The runtime's host thread owns them and looks after them every 20 ms.
+namespace platform
+
+priv const REOPEN_EVERY_NS: u64 = 250_000_000
+priv const REOPEN_LIMIT_NS: u64 = 1_000_000_000
+
+/// What SDL's thread writes into.
+priv linear struct CaptureContext {
+    link: MicrophoneLink
+    assembler: Shared<std.sync.Mutex<CaptureAssembler>>
+}
+
+priv fn CaptureContext.release(move c: CaptureContext) {
+    let CaptureContext { link, assembler } = move c
+    link.release()
+    Shared.release_mutex(move assembler)
+}
+
+priv struct CaptureDevice { id: u32, context: u64 }
+
+linear struct MicrophoneCapture {
+    audio: SdlAudio
+    device: Option<CaptureDevice>
+    encoder: std.sys.Thread<()>
+    link: MicrophoneLink
+    origin: std.time.Instant
+    reopen_started: Option<std.time.Instant> = .None
+    next_reopen: std.time.Instant
+}
+
+priv fn cancelled() -> MediaError { MediaError { message: "microphone capture request was cancelled" } }
+
+/// Starts recording into `link`. `origin` is when the runtime's microphone clock started.
+fn MicrophoneCapture.start(device_id: str, link: MicrophoneLink, origin: std.time.Instant) -> MicrophoneCapture needs { SoundHost, std.sys.Clock, std.sys.Threads, protocol.log.LogSink } fails { MediaError } {
+    if link.is_stopped() { fail cancelled() }
+    if !device_id.is_empty() { fail MediaError { message: "microphone device selection is not supported; select the default input device" } }
+    let encoder = OpusEncoder.open(OpusLibrary.open()?)?
+    let opened = try open_microphone(link, origin)
+    let pair = match move opened {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            encoder.release()
+            fail e
+        }
+    }
+    let (audio, device) = move pair
+    link.heard_at(now())
+    let options = std.sys.Thread.Options { name: .Some("opennow-microphone-opus") }
+    let spawned = std.sys.Thread.spawn<(MicrophoneLink, OpusEncoder), ()>((link.share(), move encoder), options) { move job =>
+        let (shared, opus) = move job
+        shared.run_encoder(opus)
+        opus.release()
+        shared.release()
+    }
+    match move spawned {
+        .Ok(worker) => {
+            audio.pause(device.id, false)
+            let capture = MicrophoneCapture { audio: move audio, device: .Some(device), encoder: move worker, link: link.share(), origin, next_reopen: now() }
+            capture.poll()
+            if capture.link.is_stopped() {
+                let why = capture.link.failure()
+                capture.release()
+                fail match why { .Some(message) => MediaError { message }, .None => cancelled() }
+            }
+            capture
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let (shared, opus) = move arg
+            shared.release()
+            opus.release()
+            audio.close_capture(device)
+            audio.release()
+            fail MediaError { message: "microphone encoder worker could not start: $error" }
+        }
+    }
+}
+
+priv fn open_microphone(link: MicrophoneLink, origin: std.time.Instant) -> (SdlAudio, CaptureDevice) needs { SoundHost, std.sys.Clock, protocol.log.LogSink } fails { MediaError } {
+    let audio = SdlAudio.start() catch { e => fail MediaError { message: "microphone ${e.message}" } }
+    errdefer audio.release()
+    let device = audio.open_capture(link, origin)?
+    (move audio, device)
+}
+
+/// Opens the default input, paused.
+priv fn SdlAudio.open_capture(audio: SdlAudio, link: MicrophoneLink, origin: std.time.Instant) -> CaptureDevice needs { SoundHost, std.sys.Clock, protocol.log.LogSink } fails { MediaError } {
+    if link.is_stopped() { fail cancelled() }
+    let assembler = Shared.new_mutex(CaptureAssembler.new(0))
+    defer Shared.release_mutex(move assembler)
+    let context = match move std.hot.try_box_new_shared<CaptureContext>(CaptureContext { link: link.share(), assembler: assembler.share() }) {
+        .Ok(raw) => raw,
+        .Err(unused) => {
+            unused.release()
+            fail MediaError { message: "microphone capture could not open the default device: out of memory" }
+        }
+    }
+    let desired = SdlAudioSpec { rate: 48_000, format: FORMAT_S16, channels: 1, samples: 1024, callback: SdlSymbols.capture(), context }
+    let obtained = SdlObtained {}
+    let id = audio.open("", true, desired, mut obtained)
+    if id == 0 {
+        let reason = audio.error()
+        release_capture_context(context)
+        fail MediaError { message: "microphone capture could not open the default device: $reason" }
+    }
+    let device = CaptureDevice { id, context }
+    if obtained.rate != 48_000 || obtained.channels != 1 || obtained.format != FORMAT_S16 {
+        audio.close_capture(device)
+        fail MediaError { message: "microphone device did not provide signed 16-bit mono 48 kHz PCM" }
+    }
+    assembler.with_mutex { mut a => a = CaptureAssembler.new(now().ns.saturating_sub(origin.ns)) }
+    protocol.log.log_line("INFO", "microphone", "capture_open driver=${audio.driver()} device=system-default rate=${obtained.rate} channels=${obtained.channels} callback_samples=${obtained.samples}")
+    device
+}
+
+priv fn SdlAudio.close_capture(audio: SdlAudio, device: CaptureDevice) needs { SdlCalls } {
+    audio.close(device.id)
+    release_capture_context(device.context)
+}
+
+priv fn release_capture_context(context: u64) { if move std.hot.try_box_into_inner<CaptureContext>(context) is .Some(c) { c.release() } }
+
+/// Looks for a lost device, and opens the new default one within a second.
+fn MicrophoneCapture.poll(mut m: MicrophoneCapture) needs { SoundHost, std.sys.Clock, protocol.log.LogSink } {
+    if m.link.is_stopped() { return }
+    let status = if m.device is .Some(device) { m.audio.status(device.id) } else { SDL_STOPPED }
+    if status == SDL_PAUSED {
+        m.link.close(.Some("microphone capture device stopped or disconnected"))
+        return
+    }
+    if m.reopen_started.is_none() && status != SDL_STOPPED { return }
+    m.close_device()
+    let at = now()
+    if m.reopen_started.is_none() {
+        m.link.flush_for_reopen(at)
+        m.reopen_started = .Some(at)
+    }
+    if at.ns < m.next_reopen.ns { return }
+    m.next_reopen = std.time.Instant { ns: at.ns + REOPEN_EVERY_NS }
+    match try m.audio.open_capture(m.link, m.origin) {
+        .Ok(device) => {
+            m.audio.pause(device.id, false)
+            m.device = .Some(device)
+            m.link.flush_for_reopen(at)
+            m.reopen_started = .None
+        }
+        .Err(e) => if m.reopen_started is .Some(started) && at.ns.saturating_sub(started.ns) >= REOPEN_LIMIT_NS {
+            m.link.close(.Some("microphone device recovery failed: ${e.message}"))
+        },
+    }
+}
+
+fn MicrophoneCapture.close_device(mut m: MicrophoneCapture) needs { SdlCalls } { if m.device.take() is .Some(device) { m.audio.close_capture(device) } }
+
+fn MicrophoneCapture.release(move m: MicrophoneCapture) needs { SdlCalls, std.sys.Threads } {
+    m.close_device()
+    let MicrophoneCapture { audio, encoder, link, .. } = move m
+    link.close(.None)
+    std.sys.Thread.join(move encoder)
+    audio.release()
+    link.release()
+}
+
+/// Encodes until the microphone stops.
+fn MicrophoneLink.run_encoder(l: MicrophoneLink, encoder: OpusEncoder) needs { NativeLoader, OpusCalls, std.sys.Clock } {
+    while l.pop_pcm() is .Some(frame) {
+        l.measure(frame.samples)
+        match try encoder.encode(frame.samples) {
+            .Ok(opus) => l.push_encoded(EncodedMicrophoneFrame { opus, timestamp: frame.timestamp }, frame.captured_at, frame.generation, now()),
+            .Err(e) => {
+                l.close(.Some("microphone Opus encoding failed: ${e.message}"))
+                return
+            }
+        }
+    }
+}
+
+@c_fn("opennow_sdl_capture")
+fn sdl_capture(context: u64, stream: u64, bytes: i32) {
+    if stream == 0 || bytes <= 0 || bytes % 2 != 0 { return }
+    provide { SoundBytes, std.sys.Clock.Live } {
+        let _ = std.hot.try_with_box<CaptureContext, ()>(context) { c => take_sound(c, stream, bytes.to_u64() / 2) }
+    }
+}
+
+priv fn take_sound(c: CaptureContext, stream: u64, samples: u64) needs { SoundBytes, std.sys.Clock } {
+    let at = now()
+    let block: [i16; 1024] = [0; 1024]
+    let done: u64 = 0
+    while done < samples {
+        let count = std.num.min(samples - done, 1024)
+        let _ = SoundBytes.read_samples(mut block[0..count], stream + done * 2, count * 2)
+        c.assembler.with_mutex { mut a => a.push(c.link, block[0..count], at) }
+        done += count
+    }
+}

@@ -1,0 +1,99 @@
+namespace core_gfn.queue_servers
+
+priv fn parsed(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn queue() -> core_app.json.Value {
+    parsed(r#"{"status":true,"data":{
+        "NP-NEW9-01":{"QueuePosition":3,"Last Updated":10000,"Region":"US","eta":60000},
+        "NP-NEW9-02":{"QueuePosition":10,"Last Updated":10000,"Region":"US"}
+    }}"#)
+}
+
+priv fn refused(queue: core_app.json.Value) -> str {
+    match try parse_zones(queue, .Null, 10000) { .Ok(_) => "", .Err(error) => error.message.clone() }
+}
+
+test "strict zone identity allows unknown locations not host injection or alliance" {
+    for zone in ["NP-NEW9-01", "NP-LAX-03", "NP-SJC6-04"] { assert zone_url(zone).is_some() }
+    for zone in [
+        "NPA-GKR-SEL-01", "np-lax-03", "NP-LAX-3", "NP-LAX-003", "NP-LAX-03.evil", "NP-LAX-03/path"
+        "NP-LAX-03@evil", "NP--03", "NP-123-01", "NP-LAX-03\n", "NP-LAX-03-EXTRA"
+    ] { assert zone_url(zone).is_none() }
+    assert zone_url("NP-LAX-03") == .Some("https://np-lax-03.cloudmatchbeta.nvidiagrid.net/")
+}
+
+test "queue errors are explicit and mapping failure preserves raw ids" {
+    for payload in ["null", r#"{"status":false,"data":{}}"#, r#"{"status":true}"#, r#"{"status":true,"data":[]}"#, r#"{"status":true,"data":{}}"#] {
+        assert refused(parsed(payload)) != ""
+    }
+    for mapping in ["null", r#"{"status":false}"#, r#"{"status":true,"data":{}}"#] {
+        let zones = parse_zones(queue(), parsed(mapping), 10000)?
+        assert zones[0].title == "NP-NEW9-01"
+        assert zones[0].area == "North America"
+        assert zones[0].eta_ms == .Some(60000)
+        assert zones[1].eta_ms.is_none()
+    }
+}
+
+test "oversized zone sets fail before any probe work" {
+    let data = core_app.json.Object.new()
+    for i in 0..MAX_ZONES + 1 {
+        let _ = data.insert("NP-LOC$i-01", parsed(r#"{"QueuePosition":1,"Last Updated":10000,"Region":"US"}"#))
+    }
+    let payload = parsed(r#"{"status":true}"#)
+    payload.set("data", data.clone().into_value())
+    assert refused(payload) == "Queue data contains too many usable zones"
+    for i in 0..257u64 { let _ = data.insert("$i", .Null) }
+    payload.set("data", data.into_value())
+    assert refused(payload) == "Queue data contains too many entries"
+}
+
+test "nuked stale future and malformed rows are not selectable" {
+    let payload = parsed(r#"{"status":true,"data":{
+        "NP-NEW9-01":{"QueuePosition":3,"Last Updated":10000,"Region":"US","eta":60000},
+        "NP-NEW9-02":{"QueuePosition":10,"Last Updated":10000,"Region":"US"},
+        "NP-OLD-01":{"QueuePosition":0,"Last Updated":9099,"Region":"US"},
+        "NP-FUT-01":{"QueuePosition":0,"Last Updated":10061,"Region":"US"},
+        "NP-BAD-01":{"QueuePosition":-1,"Last Updated":10000,"Region":"US"},
+        "NP-BAD-02":{"QueuePosition":1.5,"Last Updated":10000,"Region":"US"},
+        "NP-BAD-03":{"QueuePosition":"1","Last Updated":10000,"Region":"US"},
+        "NPA-BAD-01":{"QueuePosition":1,"Last Updated":10000,"Region":"US"}
+    }}"#)
+    let mapping = parsed(r#"{"status":true,"data":{"NP-NEW9-02":{"nuked":true}}}"#)
+    let zones = parse_zones(payload, mapping, 10000)?
+    assert zones.len() == 1
+    assert zones[0].zone_id == "NP-NEW9-01"
+    assert (try parse_zones(payload, mapping, 20000)).is_err()
+}
+
+test "recommendation weights latency and queue and guards high latency" {
+    let zones = parse_zones(queue(), .Null, 10000)?
+    zones[0].ping_ms = .Some(20)
+    zones[0].queue_position = 100
+    zones[1].ping_ms = .Some(25)
+    zones[1].queue_position = 0
+    assert best(zones) == 1
+    zones[1].ping_ms = .Some(80)
+    assert best(zones) == 0
+    zones[0].ping_ms = .Some(110)
+    zones[1].ping_ms = .Some(120)
+    assert best(zones) == 0
+    zones[0].ping_ms = .None
+    assert best(zones) == 1
+    zones[1].ping_ms = .None
+    assert best(zones) == 1
+}
+
+test "grouped locations use measured primary and recommend returned id" {
+    let mapping = parsed(r#"{"status":true,"data":{
+        "NP-NEW9-01":{"title":" New location ","region":" US West "},
+        "NP-NEW9-02":{"title":"New location","region":"US West"}
+    }}"#)
+    let result = rank(queue(), mapping, 10000, { _ => [.None, .Some(20)] })?
+    assert result.index("locations").len() == 1
+    let first = result.index("locations").index_at(0)
+    assert first.index("title").is_str("New location")
+    assert first.index("alternateCount").as_u64() == .Some(1)
+    assert first.index("zoneId").is_str("NP-NEW9-02")
+    assert result.index("recommendedZoneId").is_str("NP-NEW9-02")
+}

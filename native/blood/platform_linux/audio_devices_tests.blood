@@ -1,0 +1,113 @@
+namespace platform_linux
+
+priv fn listed_ids(devices: [AudioOutputDevice]) -> Vec<str> { [device.id.clone() for device in devices] }
+
+priv fn sink_ids(dump: str) -> Vec<str> fails { Error } { [sink.device.id.clone() for sink in parse_pipewire_sinks(dump)?] }
+
+test "a query is bounded in time and output" {
+    provide { std.Unsafe } { provide { Host } {
+        let started = std.sys.Clock.now()
+        let slow = sys.Command { program: std.bytes.of_str("sleep"), args: ["10"] }
+        assert failure_of(try command_output(slow, 25)) == "PipeWire is unavailable: Audio query timed out"
+        let silent = sys.Command { program: std.bytes.of_str("sh"), args: ["-c", "exec >&-; exec sleep 10"] }
+        assert failure_of(try command_output(silent, 100)) == "PipeWire is unavailable: Audio query timed out"
+        assert std.sys.Clock.now() - started < 2_000_000_000
+        let limit = sys.Command { program: std.bytes.of_str("head"), args: ["-c", "4194304", "/dev/zero"] }
+        assert command_output(limit, 5_000)?.len() == 4_194_304
+        let endless = sys.Command { program: std.bytes.of_str("head"), args: ["-c", "4194305", "/dev/zero"] }
+        assert failure_of(try command_output(endless, 5_000)) == "PipeWire is unavailable: Audio query exceeded the 4 MiB limit"
+    } }
+}
+
+test "a query reports a failed or missing program" {
+    provide { std.Unsafe } { provide { Host } {
+        let failing = sys.Command { program: std.bytes.of_str("sh"), args: ["-c", "echo partial; exit 3"] }
+        assert failure_of(try command_output(failing, 2_000)) == "PipeWire is unavailable: Audio query failed: exit status: 3"
+        let missing = sys.Command { program: std.bytes.of_str("opennow-no-such-program"), args: [] }
+        assert failure_of(try command_output(missing, 2_000)) == "PipeWire I/O failed: No such file or directory (os error 2)"
+    } }
+}
+
+test "PipeWire ids use names, not transient numbers, and only sinks" {
+    let devices = [sink.device.clone() for sink in parse_pipewire_sinks("""
+        [
+            {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "alsa_output.usb-speakers", "node.description": "Speakers"}}},
+            {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Source", "node.name": "mic", "node.description": "Speakers"}}},
+            {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "42", "node.description": "Speakers"}}},
+            {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "+42", "node.description": "Speakers"}}},
+            {"id": 42, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "auto", "node.description": "Speakers"}}}
+        ]
+    """)?]
+    assert devices == [AudioOutputDevice { id: "pipewire:alsa_output.usb-speakers", name: "Speakers" }]
+    assert (try require_device("pipewire:missing", devices)).is_err()
+    assert (try require_device(devices[0].id, devices)).is_ok()
+    let twice = [devices[0].clone(), devices[0].clone()]
+    assert (try require_device(devices[0].id, twice)).is_err()
+    assert unique_devices(twice).is_empty()
+}
+
+test "a sink is named by its description, its nick or its node name, up to 1024 characters" {
+    let long = "é".repeat(1025)
+    let sinks = parse_pipewire_sinks("""
+        [
+            {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "a", "node.nick": "Nick"}}},
+            {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "b", "node.description": 5}}},
+            {"type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "c", "node.description": "$long"}}}
+        ]
+    """)?
+    assert [sink.device.name.clone() for sink in sinks] == ["Nick", "b", "é".repeat(1024)]
+}
+
+/// One SOF laptop card with a speaker and two HDMI sinks, plus a Bluetooth sink without card routes.
+priv const LAPTOP_DUMP: str = """
+[
+    {"id": 80, "type": "PipeWire:Interface:Device", "info": {"params": {"EnumRoute": [
+        {"direction": "Output", "name": "[Out] HDMI2", "available": "no", "devices": [1]},
+        {"direction": "Output", "name": "[Out] HDMI1", "available": "yes", "devices": [2]},
+        {"direction": "Output", "name": "[Out] Speaker", "available": "unknown", "devices": [3]},
+        {"direction": "Input", "name": "[In] Mic1", "available": "no", "devices": [3]}
+    ]}}},
+    {"id": 100, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "hdmi2", "node.description": "hdmi2", "device.id": 80, "card.profile.device": 1}}},
+    {"id": 100, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "hdmi1", "node.description": "hdmi1", "device.id": 80, "card.profile.device": 2}}},
+    {"id": 100, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "speaker", "node.description": "speaker", "device.id": 80, "card.profile.device": 3}}},
+    {"id": 100, "type": "PipeWire:Interface:Node", "info": {"props": {"media.class": "Audio/Sink", "node.name": "bluez_output.headset", "node.description": "bluez_output.headset"}}}
+]
+"""
+
+test "disconnected ports are not listed but still validate a saved choice" {
+    let asked_alsa = false
+    let listed = listed_output_devices(try parse_pipewire_sinks(LAPTOP_DUMP), { =>
+        asked_alsa = true
+        .Ok([])
+    })?
+    assert !asked_alsa
+    assert listed_ids(listed) == ["pipewire:hdmi1", "pipewire:speaker", "pipewire:bluez_output.headset"]
+    assert sink_ids(LAPTOP_DUMP)?.contains("pipewire:hdmi2")
+}
+
+priv fn no_alsa() -> Result<Vec<AudioOutputDevice>, Error> { .Err(Error.unavailable(.Alsa, "no library")) }
+
+test "raw ALSA outputs are offered only without PipeWire sinks" {
+    let alsa: Vec<AudioOutputDevice> = [AudioOutputDevice { id: "alsa:sysdefault:CARD=sofhdadsp", name: "sof-hda-dsp (ALSA)" }]
+    assert listed_output_devices(.Ok([]), { => .Ok(alsa.clone()) })? == alsa
+    assert listed_output_devices(.Err(Error.unavailable(.PipeWire, "pw-dump is missing")), { => .Ok(alsa.clone()) })? == alsa
+    assert listed_output_devices(.Ok([]), { => no_alsa() })?.is_empty()
+    assert failure_of(try listed_output_devices(.Err(Error.unavailable(.PipeWire, "pw-dump is missing")), { => no_alsa() })) == "Session is unavailable: Audio enumeration failed: PipeWire is unavailable: pw-dump is missing; Alsa is unavailable: no library"
+}
+
+test "a malformed dump is refused" {
+    for dump in ["", "{}", "null", "[", "[1,]", "[] []", "[{\"a\":1e999}]"] {
+        assert failure_of(try parse_pipewire_sinks(dump)).starts_with("PipeWire operation failed: Invalid pw-dump response: ")
+    }
+    assert sink_ids("[1, null, [], {}, {\"type\": \"PipeWire:Interface:Node\"}]")?.is_empty()
+}
+
+test "more sinks than anyone has are refused" {
+    let dump = "["
+    for i in 0..1025u64 {
+        if i > 0 { dump.push(",") }
+        dump.push("{\"type\": \"PipeWire:Interface:Node\", \"info\": {\"props\": {\"media.class\": \"Audio/Sink\", \"node.name\": \"sink-$i\"}}}")
+        if i == 1023 { assert sink_ids("$dump]")?.len() == 1024 }
+    }
+    assert failure_of(try parse_pipewire_sinks("$dump]")) == "PipeWire is unavailable: Too many audio output devices"
+}

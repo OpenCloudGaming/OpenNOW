@@ -26,6 +26,8 @@ From an OpenNOW source checkout inside the Linux guest, with Cargo and FFmpeg in
 bash scripts/check-mediacodec-bridge.sh "$OPENNOW_MEDIACODEC_SOCKET"
 ```
 
+Add `blood` as a second argument to check the Blood backend instead of the Rust one; that needs Blood in place of Cargo.
+
 The script generates a known black 720p H.264 access unit. The native example opens only MediaCodec, checks the original timestamp and NV12 pixels, closes the decoder, then repeats with a fresh decoder. A successful check proves hardware-component selection, guest socket access, pixel transfer and acknowledged release. It does not prove gameplay, zero-copy or sustained performance. Check the Android codec name in DroidDeck's diagnostics to corroborate the selected hardware component.
 
 Next, test an actual stream for at least 15 minutes at the required resolution and rate. Compare decoder residence, CPU use, thermal behavior, frame drops and memory against the previous software path. At 1440p60, packed NV12 alone carries about 332 MB/s before extra copies and GPU upload.

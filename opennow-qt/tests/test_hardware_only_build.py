@@ -47,7 +47,7 @@ include("{QT_SOURCE.as_posix()}/cmake/NativeRuntime.cmake")
             for policy in (None, True, False):
                 configure = ["cmake", "-S", str(source), "-B", str(build),
                              "-G", "Unix Makefiles", "-DCMAKE_BUILD_TYPE=Release",
-                             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+                             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DOPENNOW_BLOOD_BACKEND=OFF"]
                 if policy is not None:
                     configure.append(f'-DNO_SOFT_RENDERING={"ON" if policy else "OFF"}')
                 result = subprocess.run(configure, capture_output=True, text=True)
@@ -103,7 +103,8 @@ set(NO_SOFT_RENDERING ON)
 set(CMAKE_CURRENT_SOURCE_DIR "{QT_SOURCE.as_posix()}")
 include("{QT_SOURCE.as_posix()}/cmake/NativeRuntime.cmake")
 ''')
-            result = subprocess.run(["cmake", "-S", str(source), "-B", str(source / "build")],
+            result = subprocess.run(["cmake", "-S", str(source), "-B", str(source / "build"),
+                                     "-DOPENNOW_BLOOD_BACKEND=OFF"],
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("NO_SOFT_RENDERING is supported only on Linux", result.stderr)

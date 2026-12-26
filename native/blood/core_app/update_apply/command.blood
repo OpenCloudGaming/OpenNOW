@@ -1,0 +1,58 @@
+namespace core_app.update_apply
+
+priv const MAX_COMMAND_OUTPUT: u64 = 65_536
+
+priv struct CommandOutput {
+    success: bool
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+}
+
+/// Runs a system tool to its end. One that runs too long or writes too much is stopped, with what it started.
+priv fn command_output(path: str, args: Vec<str>, timeout_ms: u64) -> CommandOutput needs { std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    let program = Program { path: path.clone(), args: args.clone(), directory: "", environment: .None }
+    let child = start(program, .OwnGroup, .Capture) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    let read = try read_to_end(mut child, timeout_ms)
+    match read {
+        .Ok(output) => {
+            let_go(move child)
+            output.clone()
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e.clone()
+        }
+    }
+}
+
+/// Reads without waiting: a read that waits for one stream collects all the other one gives meanwhile.
+priv fn read_to_end(mut child: std.sys.IoChild, timeout_ms: u64) -> CommandOutput needs { std.sys.Clock } fails { core_app.Failure } {
+    let started = std.sys.Clock.now()
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_open = true
+    let stderr_open = true
+    loop {
+        let before = stdout.len() + stderr.len()
+        if stdout_open { stdout_open = child_wrote(try child.read_stdout_within(mut stdout, 0))? }
+        if stderr_open { stderr_open = child_wrote(try child.read_stderr_within(mut stderr, 0))? }
+        if stdout.len() > MAX_COMMAND_OUTPUT || stderr.len() > MAX_COMMAND_OUTPUT {
+            fail core_app.Failure.new("Native package command output exceeds its limit")
+        }
+        if !stdout_open && !stderr_open {
+            let status = child.try_wait() catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+            if status is .Some(exit) { return CommandOutput { success: exit is .Code { code: 0 }, stdout, stderr } }
+        }
+        if stdout.len() + stderr.len() == before { pause(10) }
+        if elapsed_ms(started) > timeout_ms { fail core_app.Failure.new("Native package command exceeded its deadline") }
+        continue
+    }
+}
+
+/// Whether the stream may still give something, from the answer to one bounded read.
+priv fn child_wrote(read: Result<u64, std.sys.IoError>) -> bool fails { core_app.Failure } {
+    match read {
+        .Ok(length) => length != 0
+        .Err(e) => if e.kind is .TimedOut { true } else { fail core_app.Failure.new(core_app.io_text(e)) }
+    }
+}

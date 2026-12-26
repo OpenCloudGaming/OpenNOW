@@ -1,0 +1,122 @@
+/// `serde_json::Value` semantics on `std.json.Value`: members sorted by key, the last duplicate
+/// winning, and a number outside `f64` or half a surrogate pair refused. `std` alone keeps the text as
+/// written and reads such a half as U+FFFD.
+namespace protocol
+
+/// `serde_json` refuses the 128th nested container.
+const MAX_NESTING: u64 = 127
+
+/// `serde_json::from_slice::<Value>`.
+pub fn parse_value(bytes: [u8]) -> std.json.Value fails { std.json.Bad } {
+    let value = std.json.decode_value_bytes(bytes, MAX_NESTING)?
+    refuse_lone_surrogates(bytes)?
+    canonical(move value)?
+}
+
+/// Refuses a `\u` escape that is half a surrogate pair. `bytes` must be valid JSON, where a backslash
+/// always starts a whole escape.
+fn refuse_lone_surrogates(bytes: [u8]) fails { std.json.Bad } {
+    let at = std.bytes.find_byte(bytes, 0, bytes.len(), '\\')
+    while at < bytes.len() {
+        let length: u64 = 2
+        if bytes[at + 1] == 'u' {
+            let unit = hex_unit(bytes, at + 2)
+            length = 6
+            if unit >= 0xd800 && unit <= 0xdfff {
+                let paired = unit < 0xdc00 && at + 12 <= bytes.len() && bytes[at + 6] == '\\' && bytes[at + 7] == 'u' && hex_unit(bytes, at + 8) & 0xfc00 == 0xdc00
+                if !paired { fail std.json.Bad { at, field: .None, expected: "a whole surrogate pair", found: .Str } }
+                length = 12
+            }
+        }
+        at = std.bytes.find_byte(bytes, at + length, bytes.len(), '\\')
+    }
+}
+
+/// The four hex digits at `at`.
+priv fn hex_unit(bytes: [u8], at: u64) -> u32 {
+    let unit: u32 = 0
+    for i in at..at + 4 {
+        let c = bytes[i]
+        unit = unit << 4 | (if c <= '9' { c - '0' } else { (c | 0x20) - 'a' + 10 }).to_u32()
+    }
+    unit
+}
+
+pub fn canonical(move v: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    match move v {
+        .List { items } => {
+            canonical_items(mut items)?
+            .List { items }
+        }
+        .Object { keys, values } => {
+            canonical_items(mut values)?
+            sort_members(mut keys, mut values)
+            .Object { keys, values }
+        }
+        .Number(n) => .Number(canonical_number(n)?)
+        other => other
+    }
+}
+
+pub fn canonical_option(move v: Option<std.json.Value>) -> Option<std.json.Value> fails { std.json.Bad } {
+    match move v {
+        .Some(value) => .Some(canonical(move value)?)
+        .None => .None
+    }
+}
+
+priv fn canonical_items(mut items: buf<std.json.Value>) fails { std.json.Bad } {
+    for i in 0..items.len() {
+        if items[i] is .Object { .. } | .List { .. } | .Number { .. } {
+            items[i] = canonical(std.mem.replace(mut items[i], .Null))?
+        }
+    }
+}
+
+/// Integers that fit `u64` or `i64` stay exact; everything else is an `f64`, `-0` included.
+priv fn canonical_number(n: std.json.Number) -> std.json.Number fails { std.json.Bad } {
+    let text: view str = n.text
+    let whole = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' || c == 'e' || c == 'E' { whole = false }
+    }
+    if whole && text != "-0" {
+        let fits = if text.starts_with("-") {
+            let signed: Option<i64> = try std.num.parse_i64(text)
+            signed is .Some(_)
+        } else {
+            let unsigned: Option<u64> = try std.num.parse_u64(text)
+            unsigned is .Some(_)
+        }
+        if fits { return n.clone() }
+    }
+    let x = std.num.parse_f64(text) ?? std.f64.INFINITY
+    if !x.is_finite() {
+        fail std.json.Bad { at: 0, field: .None, expected: "a number in range", found: .Number }
+    }
+    std.json.Number { text: std.json.encode(x) }
+}
+
+/// Session documents have a few dozen members at most, usually already in order.
+priv fn sort_members(mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    for i in 1..keys.len() {
+        let at = i
+        while at > 0 && keys[at] < keys[at - 1] {
+            keys.swap(at, at - 1)
+            values.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    let kept: u64 = 0
+    for i in 0..keys.len() {
+        if i + 1 < keys.len() && keys[i] == keys[i + 1] { continue }
+        if kept != i {
+            keys.swap(kept, i)
+            values.swap(kept, i)
+        }
+        kept += 1
+    }
+    keys.truncate(kept)
+    values.truncate(kept)
+}

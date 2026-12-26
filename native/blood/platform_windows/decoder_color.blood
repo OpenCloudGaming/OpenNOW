@@ -1,0 +1,54 @@
+namespace platform_windows
+
+/// One colour attribute a decoder reported.
+@derive(Copy)
+pub enum Descriptor<T> {
+    Unspecified
+    Recognized { value: T }
+    Unsupported { raw: u32 }
+}
+
+/// Colour attributes of a decoded surface. Whatever is missing or unusable keeps the negotiated value.
+@derive(Copy)
+pub struct ColorDescriptors {
+    pub transfer: Descriptor<VideoTransferFunction> = .Unspecified
+    pub primaries: Descriptor<VideoColorPrimaries> = .Unspecified
+    pub matrix: Descriptor<VideoColorMatrix> = .Unspecified
+    pub range: Descriptor<bool> = .Unspecified
+    pub chroma_siting: Descriptor<VideoChromaSiting> = .Unspecified
+}
+
+fn Descriptor.resolve<T: Copy>(d: Descriptor<T>, fallback: T) -> T {
+    if d is .Recognized(value) { value.clone() } else { fallback.clone() }
+}
+
+pub fn ColorDescriptors.resolve(d: ColorDescriptors, fallback: VideoFormat) -> VideoFormat {
+    let format = VideoFormat {
+        transfer_function: d.transfer.resolve(fallback.transfer_function)
+        color_primaries: d.primaries.resolve(fallback.color_primaries)
+        color_matrix: d.matrix.resolve(fallback.color_matrix)
+        full_range: d.range.resolve(fallback.full_range)
+        chroma_siting: d.chroma_siting.resolve(fallback.chroma_siting)
+        ..fallback
+    }
+    if d.matrix is .Unspecified && format.transfer_function == .Sdr && format.color_primaries == .Bt709 {
+        format.color_matrix = .Bt709
+    }
+    format
+}
+
+/// What to log for each attribute the presenter cannot use, with the attribute's bit so the caller
+/// can report each one once per process.
+pub fn ColorDescriptors.unsupported(d: ColorDescriptors, fallback: VideoFormat) -> Vec<(u32, str)> {
+    let found: Vec<(u32, str)> = []
+    if d.transfer is .Unsupported(raw) { found.push((1, unsupported_text("transfer function", raw, "${fallback.transfer_function}"))) }
+    if d.primaries is .Unsupported(raw) { found.push((2, unsupported_text("color primaries", raw, "${fallback.color_primaries}"))) }
+    if d.matrix is .Unsupported(raw) { found.push((4, unsupported_text("YCbCr matrix", raw, "${fallback.color_matrix}"))) }
+    if d.range is .Unsupported(raw) { found.push((8, unsupported_text("nominal range", raw, "${fallback.full_range}"))) }
+    if d.chroma_siting is .Unsupported(raw) { found.push((16, unsupported_text("chroma siting", raw, "${fallback.chroma_siting}"))) }
+    found
+}
+
+fn unsupported_text(field: str, raw: u32, fallback: str) -> str {
+    "warning: decoded Media Foundation $field $raw is not presentable; using negotiated $fallback"
+}

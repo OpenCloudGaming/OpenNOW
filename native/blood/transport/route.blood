@@ -1,0 +1,305 @@
+/// Which local address, interface and packet size the system would use to reach a peer.
+namespace transport
+
+/// System calls `std.os` does not have. Provide it once at the root.
+pub shareable extern service Native {
+    @target(os: "linux", os: "macos")
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    @target(os: "linux", os: "macos")
+    fn ioctl(fd: i32, request: u64, ...@ptr mut value: [u8]) -> i32 = "ioctl";
+    @target(os: "linux", os: "macos")
+    fn interface_name(index: u32, @ptr mut name: [u8]) -> u64 = "if_indextoname";
+    @target(os: "macos")
+    fn process_id() -> i32 = "getpid";
+
+    @target(os: "windows")
+    fn best_interface(@ptr peer: [u8], mut index: u32) -> u32 = "GetBestInterfaceEx";
+    @target(os: "windows")
+    fn ip_interface(@ptr mut row: [u8]) -> u32 = "GetIpInterfaceEntry";
+    @target(os: "windows")
+    fn link_interface(@ptr mut row: [u8]) -> u32 = "GetIfEntry2";
+    @target(os: "windows")
+    fn win_socket(family: i32, kind: i32, protocol: i32) -> u64 = "socket";
+    @target(os: "windows")
+    fn win_connect(socket: u64, @ptr peer: [u8], length: i32) -> i32 = "connect";
+    @target(os: "windows")
+    fn win_name(socket: u64, @ptr mut address: [u8], mut length: i32) -> i32 = "getsockname";
+    @target(os: "windows")
+    fn win_close(socket: u64) -> i32 = "closesocket";
+}
+
+/// `name` is what [[known_vpn_adapter]] reads.
+@derive(Eq)
+struct RouteInterface { name: str, mtu: u64 }
+
+priv fn no_route() -> UdpError { UdpError { kind: "NotFound", message: "Local interface MTU not found" } }
+
+priv fn link_mtu(index: u32) -> RouteInterface needs { Native, std.os.Libc } fails { UdpError } {
+    let request = Vec.filled<u8>(40, 0)
+    if Native.interface_name(index, mut request[0..16]) == 0 { fail no_route() }
+    let name = std.text.from_utf8_lossy(request[..std.bytes.find_byte(request, 0, 16, 0)])
+    let raw = std.os.socket_of(std.os.SOCK_DGRAM) catch { e => fail udp_error(e) }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    if Native.ioctl(raw, if std.os.target() is .Linux { 0x8921 } else { 0xc020_6933 }, mut request) != 0 { fail no_route() }
+    RouteInterface { name, mtu: std.bytes.load_u32_le(request, 16).to_u64() }
+}
+
+/// Asks the routing table through netlink.
+priv fn linux_route(peer: std.sys.IpAddr) -> RouteInterface needs { Native, std.os.Libc } fails { UdpError } {
+    let octets = address_octets(peer)
+    let request: Vec<u8> = []
+    request.push_u32_le(32 + octets.len().to_u32())
+    request.push_u16_le(26) // RTM_GETROUTE
+    request.push_u16_le(5) // NLM_F_REQUEST | NLM_F_ACK
+    request.push_u32_le(1)
+    request.push_u32_le(0)
+    request.push_bytes([if octets.len() == 4 { 2u8 } else { 10u8 }, octets.len().to_u8() * 8, 0, 0, 254, 0, 0, 1, 0, 0, 0, 0])
+    request.push_u16_le(4 + octets.len().to_u16())
+    request.push_u16_le(1) // RTA_DST
+    request.push_bytes(octets)
+    let raw = Native.socket(16, 3 | 0x80000, 0)
+    if raw < 0 { fail no_route() }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    let _ = std.os.send(fd, request) catch { e => fail udp_error(e) }
+    let reply = Vec.filled<u8>(8192, 0)
+    loop {
+        let length = std.os.recv(fd, mut reply) catch { e => fail udp_error(e) }
+        if length == 0 { fail no_route() }
+        match route_reply(reply[..length]) {
+            .Index(index) => return link_mtu(index)?
+            .Failed(code) => fail udp_error(std.os.Errno { code })
+            .None => {}
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum RouteReply { None, Index(u32), Failed(i32) }
+
+/// Reads one block of netlink messages, stopping at anything that does not fit.
+fn route_reply(block: [u8]) -> RouteReply {
+    let at: u64 = 0
+    while at + 16 <= block.len() {
+        let end = at + std.bytes.load_u32_le(block, at).to_u64()
+        if end < at + 16 || end > block.len() { return .None }
+        match std.bytes.load_u16_le(block, at + 4) {
+            2 => {
+                if end < at + 20 { return .None }
+                let code = std.bytes.load_u32_le(block, at + 16).to_i32()
+                if code != 0 { return .Failed(code.wrapping_neg()) }
+            }
+            24 => {
+                let field = at + 28
+                while field + 4 <= end {
+                    let length = std.bytes.load_u16_le(block, field).to_u64()
+                    if length < 4 || field + length > end { return .None }
+                    if std.bytes.load_u16_le(block, field + 2) == 4 && length >= 8 { return .Index(std.bytes.load_u32_le(block, field + 4)) }
+                    field += (length + 3) / 4 * 4
+                }
+                return .None
+            }
+            _ => {}
+        }
+        at = (end + 3) / 4 * 4
+    }
+    .None
+}
+
+/// Asks the routing table through a routing socket.
+priv fn macos_route(peer: std.sys.IpAddr) -> RouteInterface needs { Native, std.os.Libc } fails { UdpError } {
+    let address = bsd_address(peer)
+    let request = Vec.filled<u8>(92, 0)
+    request.put_u16_le(0, 92 + address.len().to_u16())
+    request[2] = 5 // RTM_VERSION
+    request[3] = 4 // RTM_GET
+    request.put_u32_le(12, 1) // RTA_DST
+    request.put_u32_le(20, 1)
+    request.push_bytes(address)
+    let raw = Native.socket(17, 3, 0)
+    if raw < 0 { fail no_route() }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(move fd)
+    let _ = std.os.send(fd, request) catch { e => fail udp_error(e) }
+    let ours = Native.process_id().to_u32()
+    let reply = Vec.filled<u8>(2048, 0)
+    loop {
+        let length = std.os.recv(fd, mut reply) catch { e => fail udp_error(e) }
+        if length < 92 { fail no_route() }
+        if reply[2] != 5 || std.bytes.load_u32_le(reply, 16) != ours || std.bytes.load_u32_le(reply, 20) != 1 { continue }
+        let index = std.bytes.load_u16_le(reply, 4).to_u32()
+        if reply[3] != 4 || index == 0 { fail no_route() }
+        let link = link_mtu(index)?
+        let route_mtu = std.bytes.load_u32_le(reply, 40).to_u64()
+        if route_mtu != 0 { link.mtu = route_mtu }
+        return link
+    }
+}
+
+priv fn bsd_address(peer: std.sys.IpAddr) -> Vec<u8> {
+    let octets = address_octets(peer)
+    let v4 = octets.len() == 4
+    let out = Vec.filled<u8>(if v4 { 16 } else { 28 }, 0)
+    out[0] = out.len().to_u8()
+    out[1] = if v4 { 2 } else { 30 }
+    out.copy_from_slice(if v4 { 4 } else { 8 }, octets, 0, octets.len())
+    out
+}
+
+/// The name is the driver's description, which says what kind of tunnel an adapter is.
+priv fn windows_route(peer: std.sys.IpAddr) -> RouteInterface needs { Native, std.os.Libc } fails { UdpError } {
+    let index: u32 = 0
+    let found = Native.best_interface(windows_address(std.sys.SocketAddr.from_ip(peer, 0)), mut index)
+    if found != 0 { fail windows_error(found) }
+    let ip = Vec.filled<u8>(168, 0)
+    ip.put_u16_le(0, if address_octets(peer).len() == 4 { 2 } else { 23 })
+    ip.put_u32_le(16, index)
+    let read = Native.ip_interface(mut ip)
+    if read != 0 { fail windows_error(read) }
+    let link = Vec.filled<u8>(1352, 0)
+    link.put_u32_le(8, index)
+    let name = ""
+    if Native.link_interface(mut link) == 0 {
+        let units: Vec<u16> = []
+        for at in 0..257 {
+            let unit = std.bytes.load_u16_le(link, 542 + 2 * at)
+            if unit == 0 { break }
+            units.push(unit)
+        }
+        name = std.utf16.utf16_to_utf8_lossy(units)
+    }
+    RouteInterface { name, mtu: std.bytes.load_u32_le(ip, 152).to_u64() }
+}
+
+priv fn windows_error(code: u32) -> UdpError { UdpError { kind: "Uncategorized", os_code: .Some(code.to_i32()), message: "route lookup failed (os error $code)" } }
+
+priv fn windows_address(address: std.sys.SocketAddr) -> Vec<u8> {
+    let octets = address_octets(address.ip())
+    let v4 = octets.len() == 4
+    let out = Vec.filled<u8>(if v4 { 16 } else { 28 }, 0)
+    out.put_u16_le(0, if v4 { 2 } else { 23 })
+    out.put_u16_be(2, address.port())
+    out.copy_from_slice(if v4 { 4 } else { 8 }, octets, 0, octets.len())
+    out
+}
+
+fn address_octets(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip { .V4(v4) => v4.octets().to_vec(), .V6(v6) => v6.octets().to_vec() }
+}
+
+priv fn linux_vpn(name: str) -> bool needs { std.os.Libc } {
+    if known_vpn_adapter(name) || numbered_interface(name, "wg") { return true }
+    let .Ok(raw) = try std.os.Libc.open("/sys/class/net/$name/tun_flags", 0, 0) else { return false }
+    std.os.close_quiet(std.os.from_raw(raw))
+    true
+}
+
+priv fn macos_vpn(name: str) -> bool needs { std.os.Libc } {
+    known_vpn_adapter(name) || numbered_interface(name, "utun") || numbered_interface(name, "tun") || numbered_interface(name, "tap") || numbered_interface(name, "wg")
+}
+
+/// The local address the system picks to reach `peer`. Nothing is sent.
+priv fn posix_routed_address(peer: std.sys.SocketAddr) -> std.sys.IpAddr needs { Native, std.os.Libc } fails { UdpError } {
+    try {
+        let raw = if peer.is_v4() { std.os.socket_of(std.os.SOCK_DGRAM)? } else { std.os.socket_of_v6(std.os.SOCK_DGRAM)? }
+        let fd = std.os.from_raw(raw)
+        defer std.os.close_quiet(move fd)
+        std.os.connect_fd(fd, peer)?
+        let (local, _) = std.os.sockaddr_encode(std.sys.SocketAddr.unspecified(0))
+        let length = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getsockname(raw, mut local, mut length)?
+        std.os.sockaddr_decode(local, length.len)?.ip()
+    } catch { e => fail udp_error(e) }
+}
+
+priv fn windows_routed_address(peer: std.sys.SocketAddr) -> std.sys.IpAddr needs { Native, std.os.Libc } fails { UdpError } {
+    std.sys.wsa_ensure() catch { e => fail udp_error(e) }
+    let address = windows_address(peer)
+    let socket = Native.win_socket(if peer.is_v4() { 2 } else { 23 }, 2, 17)
+    if socket == 0xffff_ffff_ffff_ffff { fail no_route() }
+    defer { let _ = Native.win_close(socket) }
+    let local = Vec.filled<u8>(28, 0)
+    let length: i32 = 28
+    if Native.win_connect(socket, address, address.len().to_i32()) != 0 || Native.win_name(socket, mut local, mut length) != 0 {
+        fail UdpError { kind: "NetworkUnreachable", message: "no local route to the peer" }
+    }
+    if peer.is_v4() {
+        let v4: [u8; 4] = [0; 4]
+        for i in 0..4 { v4[i] = local[4 + i] }
+        return .V4(std.sys.Ipv4Addr.from_octets(v4))
+    }
+    let v6: [u8; 16] = [0; 16]
+    for i in 0..16 { v6[i] = local[8 + i] }
+    .V6(std.sys.Ipv6Addr.from_octets(v6))
+}
+
+fn interface_and_mtu(peer: std.sys.IpAddr) -> RouteInterface needs { Native, std.os.Libc } fails { UdpError } {
+    if std.os.target() is .Windows { windows_route(peer)? } else if std.os.target() is .MacOs { macos_route(peer)? } else { linux_route(peer)? }
+}
+
+fn is_vpn_interface(name: str) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { known_vpn_adapter(name) } else if std.os.target() is .MacOs { macos_vpn(name) } else { linux_vpn(name) }
+}
+
+fn routed_address(peer: std.sys.SocketAddr) -> std.sys.IpAddr needs { Native, std.os.Libc } fails { UdpError } {
+    if std.os.target() is .Windows { windows_routed_address(peer)? } else { posix_routed_address(peer)? }
+}
+
+fn is_unspecified_or_loopback(ip: std.sys.IpAddr) -> bool {
+    let octets = address_octets(ip)
+    if octets.len() == 4 { return octets[0] == 127 || std.bytes.load_u32_be(octets, 0) == 0 }
+    for i in 0..15 { if octets[i] != 0 { return false } }
+    octets[15] <= 1
+}
+
+/// The IPv4 address to announce: the one the default route uses, since the sockets listen on all.
+pub fn advertised_nvst_ipv4() -> Option<std.sys.IpAddr> needs { Native, std.os.Libc } {
+    let anywhere = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]), 9)
+    let .Ok(ip) = try routed_address(anywhere) else { return .None }
+    if is_unspecified_or_loopback(ip) { .None } else { .Some(ip) }
+}
+
+/// `local` with the address that reaches `peer` in place of "any" or loopback: ICE candidates need a real one.
+fn routed_host_addr(peer: std.sys.SocketAddr, local: std.sys.SocketAddr) -> std.sys.SocketAddr needs { Native, std.os.Libc } {
+    if !is_unspecified_or_loopback(local.ip()) { return local }
+    let routed = try routed_address(peer)
+    if routed is .Ok(ip) && !is_unspecified_or_loopback(ip) { return std.sys.SocketAddr.from_ip(ip, local.port()) }
+    local
+}
+
+/// ICE refuses link-local addresses, so both ends of such a path stand in as loopback ones.
+pub fn logical_ice_addr(address: std.sys.SocketAddr, loopback_octet: u8) -> std.sys.SocketAddr {
+    let octets = address_octets(address.ip())
+    if octets.len() != 4 || octets[0] != 169 || octets[1] != 254 { return address }
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, loopback_octet]), address.port())
+}
+
+/// The video packet size to ask for. Only a VPN's smaller MTU lowers it.
+pub fn nvst_video_packet_size(peer: std.sys.IpAddr) -> u64 needs { Native, std.os.Libc, protocol.log.LogSink } fails { UdpError } {
+    let route = interface_and_mtu(peer) catch { error => {
+        protocol.log.log_line("WARN", "nvst-udp", "video route lookup failed: $error; VPN unverified, retaining packet_size=$DEFAULT_NVST_VIDEO_PACKET_SIZE")
+        return DEFAULT_NVST_VIDEO_PACKET_SIZE
+    } }
+    let vpn = is_vpn_interface(route.name)
+    let size = video_packet_size_for_vpn_mtu(peer, if vpn { .Some(route.mtu) } else { .None })?
+    protocol.log.log_line("INFO", "nvst-udp", "video route peer=${peer.text()} interface_mtu=${route.mtu} vpn_detected=$vpn packet_size=$size")
+    size
+}
+
+priv fn ip_header_bytes(peer: std.sys.IpAddr) -> u64 { if peer is .V4(_) { 20 } else { 40 } }
+priv const UDP_HEADER_BYTES: u64 = 8
+
+/// The packet size that fits when a datagram of `datagram_size` bytes got through.
+pub fn measured_video_packet_size(datagram_size: u64, peer: std.sys.IpAddr) -> Option<u64> {
+    let mtu = datagram_size.saturating_add(UDP_HEADER_BYTES + ip_header_bytes(peer))
+    (try video_packet_size_for_vpn_mtu(peer, .Some(mtu))).ok()
+}
+
+fn video_packet_size_for_vpn_mtu(peer: std.sys.IpAddr, route_mtu: Option<u64>) -> u64 fails { UdpError } {
+    let .Some(mtu) = route_mtu else { return DEFAULT_NVST_VIDEO_PACKET_SIZE }
+    let overhead = ip_header_bytes(peer) + UDP_HEADER_BYTES + NVST_FEC_RTP_HEADER_ALLOWANCE + 16
+    let size = std.num.min(mtu.saturating_sub(overhead), DEFAULT_NVST_VIDEO_PACKET_SIZE) / 16 * 16
+    if size < MIN_NVST_VIDEO_PACKET_SIZE { fail UdpError { kind: "InvalidInput", message: "video route MTU is too small for an NVST video packet" } }
+    size
+}

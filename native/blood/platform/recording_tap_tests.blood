@@ -1,0 +1,161 @@
+namespace platform
+
+priv const COMPLETIONS: [protocol.RecordingCompletion; 4] = [.Complete, .Cut { reason: .Discontinuity }, .Cut { reason: .QueueOverflow }, .Cut { reason: .Interrupted }]
+
+fn t_tapped(index: u32) -> EncodedFrame {
+    EncodedFrame {
+        mid: "video", codec: .H264, data: [0, 0, 0, 1, 0x65, 0x88], frame_index: .Some(index), timestamp: 90_000 + index.to_u64() * 3_000
+        clock_rate_hz: 90_000, keyframe: true, contiguous: true, ssrc: .Some(9)
+    }
+}
+
+/// The next frame's index, or how the session ended.
+priv fn index_of(receiver: RecordingReceiver) -> u32 fails { protocol.RecordingCompletion } { receiver.recv()?.frame_index ?? 0 }
+
+priv fn ending(receiver: RecordingReceiver) -> Option<protocol.RecordingCompletion> { (try index_of(receiver)).err() }
+
+test "a complete session delivers its accepted frames and a cut one does not" {
+    for completion in COMPLETIONS {
+        let tap = RecordingTap.new()
+        defer RecordingTap.release(move tap)
+        let receiver = tap.subscribe()?
+        tap.publish(t_tapped(1))
+        tap.publish(t_tapped(2))
+        tap.close(completion)
+        tap.publish(t_tapped(3))
+        let complete = completion == .Complete
+        let first = if complete { (try index_of(receiver)).ok() } else { Option<u32>.Some(1) }
+        let second = if complete { (try index_of(receiver)).ok() } else { Option<u32>.Some(2) }
+        let last = ending(receiver)
+        let again = ending(receiver)
+        receiver.release()
+        assert first == .Some(1) && second == .Some(2)
+        assert last == .Some(completion) && again == .Some(completion)
+    }
+}
+
+test "the first reason a session ends for wins" {
+    for first in COMPLETIONS {
+        for second in COMPLETIONS {
+            let tap = RecordingTap.new()
+            defer RecordingTap.release(move tap)
+            let receiver = tap.subscribe()?
+            tap.close(first)
+            tap.close(second)
+            tap.close(.Complete)
+            let ended = ending(receiver)
+            receiver.release()
+            assert ended == .Some(first)
+        }
+    }
+}
+
+test "an overflow cuts the session and the next one starts empty" {
+    let tap = RecordingTap.new()
+    defer RecordingTap.release(move tap)
+    let receiver = tap.subscribe()?
+    for index in 0..RECORDING_QUEUE_CAPACITY { tap.publish(t_tapped(index.to_u32())) }
+    let before = tap.status.with { s => s.load(.Acquire) }
+    tap.publish(t_tapped(999))
+    let after = tap.status.with { s => s.load(.Acquire) }
+    let cut = ending(receiver)
+    receiver.release()
+    let next = tap.subscribe()?
+    tap.publish(t_tapped(7))
+    let index = (try index_of(next)).ok()
+    next.release()
+    assert before != after
+    assert cut == .Some(.Cut { reason: .QueueOverflow })
+    assert index == .Some(7)
+}
+
+test "only one receiver exists at a time" {
+    let tap = RecordingTap.new()
+    defer RecordingTap.release(move tap)
+    let receiver = tap.subscribe()?
+    let refused_while_running = refuses(tap)
+    tap.close(.Complete)
+    let refused_while_ended = refuses(tap)
+    receiver.release()
+    let refused_after = refuses(tap)
+    assert refused_while_running && refused_while_ended && !refused_after
+}
+
+priv fn refuses(tap: RecordingTap) -> bool {
+    match move (try tap.subscribe()) {
+        .Ok(receiver) => {
+            receiver.release()
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+test "a stale publisher cannot end or enter the next session" {
+    let tap = RecordingTap.new()
+    defer RecordingTap.release(move tap)
+    let old = tap.subscribe()?
+    let stale = tap.status.with { s => s.load(.Acquire) }
+    old.release()
+    let receiver = tap.subscribe()?
+    tap.end(stale, .Cut { reason: .QueueOverflow })
+    let _ = tap.sink.try_send(TappedFrame { session: stale, frame: t_tapped(1) })
+    tap.publish(t_tapped(42))
+    tap.close(.Complete)
+    let index = (try index_of(receiver)).ok()
+    let ended = ending(receiver)
+    receiver.release()
+    assert index == .Some(42)
+    assert ended == .Some(.Complete)
+}
+
+/// Counts frames until the session ends, and returns the count with how it ended. `seen` follows the count.
+priv fn count_frames(move receiver: RecordingReceiver, move seen: Shared<std.sync.Atomic<u64>>) -> (u64, protocol.RecordingCompletion) {
+    let count: u64 = 0
+    loop {
+        if (try index_of(receiver)) is .Err(ended) {
+            receiver.release()
+            Shared.release_atomic(move seen)
+            return (count, ended)
+        }
+        let _ = seen.with { n => n.fetch_add(1, .AcqRel) }
+        count += 1
+    }
+}
+
+test "a waiting recorder wakes for frames, for every ending and for a dropped tap" {
+    provide { std.sys.Threads.Live, std.sys.Clock.Live } {
+        for case in 0..5u64 {
+            let tap = RecordingTap.new()
+            let receiver = match move (try tap.subscribe()) { .Ok(r) => r, .Err(why) => {
+                tap.release()
+                fail why
+            } }
+            let seen = Shared.new_atomic<u64>(0)
+            let worker = match move std.sys.Thread.spawn((move receiver, seen.share()), { move job =>
+                let (r, counter) = move job
+                count_frames(move r, move counter)
+            }) {
+                .Ok(worker) => worker
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    let (unused, counter) = move arg
+                    unused.release()
+                    Shared.release_atomic(move counter)
+                    Shared.release_atomic(move seen)
+                    tap.release()
+                    fail error
+                }
+            }
+            for index in 0..100u32 { tap.publish(t_tapped(index)) }
+            // A cut drops what is still queued, so it must come after the last frame was read.
+            for _ in 0..2000 { if seen.with({ n => n.load(.Acquire) }) < 100 { std.time.sleep(std.time.millis(5)) } }
+            Shared.release_atomic(move seen)
+            if case < 4 { tap.close(COMPLETIONS[case]) }
+            tap.release()
+            let (count, ended) = std.sys.Thread.join(move worker)
+            assert count == 100
+            assert ended == if case < 4 { COMPLETIONS[case] } else { .Complete }
+        }
+    }
+}

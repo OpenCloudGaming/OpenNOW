@@ -1,0 +1,157 @@
+/// The Blood side of the core_app parity check: one request per input line, one answer per output
+/// line, in the same form as the Rust side in `driver.rs`.
+namespace core_app.parity.core
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, base.net.Live, core_app.dbus.Sockets, core_app.keyring.Credentials, core_app.keyring.Keychain } {
+        let bus = core_app.dbus.SessionBus.from_env()
+        try { provide { core_app.keyring.Keyring.System(bus) } { run()? } } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("input or output failed: $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("input is not UTF-8")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let mode: str = if args.is_empty() { "" } else { args[0].clone() }
+    let input = std.sys.Stdio.read_all_bytes(1024 * 1024 * 1024)?.to_str()?
+    let out = std.bytes.Bytes.new()
+    let store: Vec<core_app.settings.SettingsStore> = []
+    for line in input.lines() {
+        if mode == "json" { out.push_str(json(line)) }
+        else if mode == "settings" { out.push_str(settings(mut store, line)) }
+        else if mode == "vault" { out.push_str(vault(line)) }
+        else if mode == "keyring" { out.push_str(keyring(line)) }
+        else {
+            std.sys.Stdio.eprintln("usage: core-parity json|settings|vault|keyring")
+            return 2
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn json(line: str) -> str {
+    let bytes = std.enc.hex_decode_vec(line) ?? []
+    match try core_app.json.parse(bytes) {
+        .Ok(value) => "ok ${value.to_text()} ${core_app.json.string(value.to_text_pretty()).to_text()}"
+        .Err(e) => "err ${e.message()}"
+    }
+}
+
+priv fn answer(result: Result<core_app.json.Value, core_app.Failure>) -> str {
+    match result {
+        .Ok(value) => "ok ${value.to_text()}"
+        .Err(e) => "err ${e.message}"
+    }
+}
+
+/// `store` holds the last settings loaded, if any.
+priv fn settings(mut store: Vec<core_app.settings.SettingsStore>, line: str) -> str needs { std.sys.Fs, base.crypto.Native } {
+    let request = core_app.json.literal(line)
+    let op: str = request.index("op").str_or("")
+    let dir: str = request.index("dir").str_or("")
+    if op == "load" {
+        store.clear()
+        return match try core_app.settings.SettingsStore.load(dir) {
+            .Ok(loaded) => {
+                let all: str = loaded.all().to_text()
+                store.push(move loaded)
+                "ok $all"
+            }
+            .Err(e) => "err ${e.message}"
+        }
+    }
+    if op == "gpu" {
+        return match try core_app.settings.windows_gpu_device_id_read_only(dir) {
+            .Ok(id) => "ok ${core_app.json.string(id).to_text()}"
+            .Err(e) => "err ${e.message}"
+        }
+    }
+    if store.is_empty() { return "no store" }
+    answer(try apply(mut store[0], op, request))
+}
+
+priv fn apply(mut store: core_app.settings.SettingsStore, op: str, request: core_app.json.Value) -> core_app.json.Value needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    if op == "set" { store.set(request.index("key").str_or(""), request.index("value").to_value())? }
+    else if op == "reset" { store.reset()? }
+    else if op == "shortcuts" { store.set_shortcuts(request.index("bindings"))?.into_value() }
+    else if op == "region" { store.set_provider_region(request.index("provider").str_or(""), request.index("value").to_value())? }
+    else { store.all() }
+}
+
+priv fn vault(line: str) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } {
+    let request = core_app.json.literal(line)
+    if !request.index("service").is_null() { return keyring(line) }
+    let dir: str = request.index("dir").str_or("")
+    let store = core_app.credential_vault.open_for_parity(dir)
+    defer store.release()
+    if request.index("op").str_or("") == "device" {
+        let legacy: str = request.index("legacy").str_or("")
+        return match try core_app.device_identity.load(dir, { => legacy.clone() }) {
+            .Ok(id) => "ok ${core_app.json.string(id).to_text()} []"
+            .Err(e) => "err ${e.message} []"
+        }
+    }
+    let answered: str = answer(try use_vault(store, request))
+    "$answered ${core_app.json.strings(store.warnings()).to_text()}"
+}
+
+priv fn session_value(session: Option<core_gfn.gfn.AuthSession>) -> core_app.json.Value {
+    match session { .Some(found) => core_app.json.literal(core_app.credential_vault.session_text(found)), .None => .Null }
+}
+
+priv fn use_vault(store: core_app.credential_vault.CredentialVault, request: core_app.json.Value) -> core_app.json.Value needs { std.sys.Stdio, std.sys.Fs, base.crypto.Native, core_app.keyring.Keyring } fails { core_app.Failure } {
+    let op: str = request.index("op").str_or("")
+    let user: str = request.index("user").str_or("")
+    if op == "save" { store.save(session_of(request)?)? }
+    else if op == "load" { return session_value(store.load(user)?) }
+    else if op == "active" { return session_value(store.load_active()?) }
+    else if op == "set_active" { store.set_active(user)? }
+    else if op == "sign_in" { store.mark_needs_sign_in(user)? }
+    else if op == "remove" { store.remove(user)? }
+    else if op == "remove_all" { store.remove_all()? }
+    else if op == "migrate" { return core_app.json.u64(store.migrate_legacy_electron_sessions()?) }
+    else if op == "list" { return .Array(store.list()?) }
+    else {
+        let session = session_of(request)?
+        return .Array([
+            core_app.json.bool(store.durable(session))
+            core_app.json.string(store.persistence_state(session))
+            core_app.json.string(store.failed_save_state(session))
+        ])
+    }
+    .Null
+}
+
+priv fn session_of(request: core_app.json.Value) -> core_gfn.gfn.AuthSession fails { core_app.Failure } {
+    core_app.credential_vault.session_from(request.index("session")) catch { _ => fail core_app.Failure.new("not a session") }
+}
+
+/// The credential store as push registrations use it.
+priv fn keyring(line: str) -> str needs { core_app.keyring.Keyring } {
+    let request = core_app.json.literal(line)
+    let op: str = request.index("op").str_or("")
+    let service: str = request.index("service").str_or("")
+    let account: str = request.index("account").str_or("")
+    try {
+        if op == "get" {
+            match core_app.keyring.Keyring.get(service, account)? {
+                .Some(secret) => "ok ${core_app.json.string(secret).to_text()}"
+                .None => "ok null"
+            }
+        } else {
+            if op == "set" { core_app.keyring.Keyring.set(service, account, request.index("secret").str_or(""))? }
+            else { core_app.keyring.Keyring.delete(service, account)? }
+            "ok null"
+        }
+    } catch { core_app.keyring.Error.Unavailable | core_app.keyring.Error.Ambiguous | core_app.keyring.Error.NotText => "err failed" }
+}

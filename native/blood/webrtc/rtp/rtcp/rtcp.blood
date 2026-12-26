@@ -1,0 +1,344 @@
+/// RTCP datagrams: reading the packets of one, and packing queued packets into one.
+namespace webrtc.rtp
+
+@derive(Eq)
+pub enum Rtcp {
+    SenderReport(SenderReport)
+    ReceiverReport(ReceiverReport)
+    ExtendedReport(ExtendedReport)
+    SourceDescription(Descriptions)
+    Goodbye(Goodbye)
+    Nack(Nack)
+    Pli(Pli)
+    Fir(Fir)
+    Twcc(Twcc)
+    Remb(Remb)
+    AppSpecificFeedback(AppSpecificFeedback)
+}
+
+priv const PT_SR: u8 = 200
+priv const PT_RR: u8 = 201
+priv const PT_SDES: u8 = 202
+priv const PT_BYE: u8 = 203
+priv const PT_APP: u8 = 204
+priv const PT_TRANSPORT_FB: u8 = 205
+priv const PT_PAYLOAD_FB: u8 = 206
+priv const PT_XR: u8 = 207
+
+/// Whether Rust can name this packet. It stops reading a datagram at the first it cannot.
+priv fn known_kind(kind: u8, fmt: u8) -> bool {
+    match kind {
+        205 => fmt == 1 || fmt == 15,
+        206 => fmt == 1 || fmt == 2 || fmt == 3 || fmt == 4 || fmt == 15,
+        _ => kind >= PT_SR && kind <= PT_XR,
+    }
+}
+
+/// Appends the packets of one decrypted datagram to `feedback`. A packet that makes no sense is
+/// skipped, and one whose length makes no sense ends the datagram.
+pub fn Rtcp.read_packet(buf: [u8], mut feedback: std.VecDeque<Rtcp>) {
+    let at: u64 = 0
+    while buf.len() - at >= 4 {
+        let fmt = buf[at] & 31
+        if buf[at] >> 6 != 2 || !known_kind(buf[at + 1], fmt) { return }
+        let full = (get_u16(buf, at + 2).to_u64() + 1) * 4
+        if full > buf.len() - at { return }
+        let len = full
+        if buf[at] & 32 != 0 {
+            let pad = buf[at + full - 1].to_u64()
+            if pad > full { return }
+            len -= pad
+        }
+        if len >= 4 {
+            if parse_rtcp(buf[at + 1], fmt, buf[at + 4..at + len]) is .Some(packet) { feedback.push_back(packet.clone()) }
+        }
+        at += full
+    }
+}
+
+/// Reads one packet from the bytes after its 4-byte header, without the padding.
+priv fn parse_rtcp(kind: u8, fmt: u8, b: [u8]) -> Option<Rtcp> {
+    match kind {
+        200 => .Some(.SenderReport(SenderReport.parse(b)?)),
+        201 => .Some(.ReceiverReport(ReceiverReport.parse(b)?)),
+        202 => .Some(.SourceDescription(Descriptions.parse(b)?)),
+        203 => .Some(.Goodbye(Goodbye.parse(b, fmt.to_u64())?)),
+        205 => if fmt == 1 { .Some(.Nack(Nack.parse(b)?)) } else { .Some(.Twcc(Twcc.parse(b)?)) },
+        206 => match fmt {
+            1 => .Some(.Pli(Pli.parse(b)?)),
+            4 => .Some(.Fir(Fir.parse(b)?)),
+            15 => {
+                if Remb.parse(b) is .Some(remb) { return .Some(.Remb(remb.clone())) }
+                .Some(.AppSpecificFeedback(AppSpecificFeedback.parse(b)?))
+            }
+            _ => .None,
+        },
+        207 => .Some(.ExtendedReport(ExtendedReport.parse(b)?)),
+        _ => .None,
+    }
+}
+
+/// Merges what it can of `feedback`, writes as many whole packets as fit in `buf`, takes them off
+/// the queue and returns the bytes written.
+pub fn Rtcp.write_packet(mut feedback: std.VecDeque<Rtcp>, mut buf: [u8]) -> u64 {
+    pack(mut feedback, buf.len() / 4)
+    let at: u64 = 0
+    loop {
+        let .Some(next) = feedback.front() else { break }
+        let len = next.length_words() * 4
+        if buf.len() - at < len { break }
+        next.write(mut buf, at)
+        at += len
+        let _ = feedback.pop_front()
+    }
+    at
+}
+
+/// Length on the wire in 4-byte words, header included.
+pub fn Rtcp.length_words(r: Rtcp) -> u64 {
+    match r {
+        .SenderReport(v) => 7 + 6 * v.reports.len(),
+        .ReceiverReport(v) => 2 + 6 * v.reports.len(),
+        .ExtendedReport(v) => {
+            let bytes: u64 = 8
+            for b in v.blocks { bytes += b.byte_len() }
+            bytes / 4
+        }
+        .SourceDescription(v) => {
+            let words: u64 = 1
+            for s in v.reports { words += s.word_size() }
+            words
+        }
+        .Goodbye(v) => 1 + v.reports.len(),
+        .Nack(v) => 3 + v.reports.len(),
+        .Pli(_) => 3,
+        .Fir(v) => 3 + 2 * v.reports.len(),
+        .Twcc(v) => v.length_words(),
+        .Remb(v) => 5 + v.ssrcs.len(),
+        .AppSpecificFeedback(v) => 3 + (v.payload.len() + 3) / 4,
+    }
+}
+
+priv fn put_header(mut buf: [u8], at: u64, kind: u8, fmt: u64, words: u64) {
+    assert fmt <= 31
+    buf[at] = 128 | fmt.to_u8()
+    buf[at + 1] = kind
+    put_u16(mut buf, at + 2, (words - 1).to_u16())
+}
+
+/// Writes one packet at `at`, where [[Rtcp.length_words]] words must be free.
+pub fn Rtcp.write(r: Rtcp, mut buf: [u8], at: u64) {
+    let words = r.length_words()
+    let body = at + 4
+    match r {
+        .SenderReport(v) => {
+            put_header(mut buf, at, PT_SR, v.reports.len(), words)
+            v.write(mut buf, body)
+        }
+        .ReceiverReport(v) => {
+            put_header(mut buf, at, PT_RR, v.reports.len(), words)
+            v.write(mut buf, body)
+        }
+        .ExtendedReport(v) => {
+            put_header(mut buf, at, PT_XR, 0, words)
+            v.write(mut buf, body)
+        }
+        .SourceDescription(v) => {
+            put_header(mut buf, at, PT_SDES, v.reports.len(), words)
+            v.write(mut buf, body)
+        }
+        .Goodbye(v) => {
+            put_header(mut buf, at, PT_BYE, v.reports.len(), words)
+            v.write(mut buf, body)
+        }
+        .Nack(v) => {
+            put_header(mut buf, at, PT_TRANSPORT_FB, 1, words)
+            v.write(mut buf, body)
+        }
+        .Pli(v) => {
+            put_header(mut buf, at, PT_PAYLOAD_FB, 1, words)
+            v.write(mut buf, body)
+        }
+        .Fir(v) => {
+            put_header(mut buf, at, PT_PAYLOAD_FB, 4, words)
+            v.write(mut buf, body)
+        }
+        .Twcc(v) => {
+            put_header(mut buf, at, PT_TRANSPORT_FB, 15, words)
+            v.write(mut buf, at, words * 4)
+        }
+        .Remb(v) => {
+            put_header(mut buf, at, PT_PAYLOAD_FB, 15, words)
+            v.write(mut buf, body)
+        }
+        .AppSpecificFeedback(v) => {
+            put_header(mut buf, at, PT_PAYLOAD_FB, 15, words)
+            v.write(mut buf, body)
+        }
+    }
+}
+
+/// The order packets take in a datagram: a report first, as RFC 3550 wants, and goodbyes last.
+priv fn order_no(r: Rtcp) -> u8 {
+    match r {
+        .SenderReport(_) => 0, .ReceiverReport(_) => 1, .SourceDescription(_) => 2, .Nack(_) => 3, .Pli(_) => 4, .Fir(_) => 5,
+        .Twcc(_) => 6, .Remb(_) => 7, .AppSpecificFeedback(_) => 8, .ExtendedReport(_) => 10, .Goodbye(_) => 11,
+    }
+}
+
+priv fn is_full(r: Rtcp) -> bool {
+    match r {
+        .SenderReport(v) => v.reports.len() == MAX_REPORTS,
+        .ReceiverReport(v) => v.reports.len() == MAX_REPORTS,
+        .SourceDescription(v) => v.reports.len() == MAX_REPORTS,
+        .Goodbye(v) => v.reports.len() == MAX_REPORTS,
+        .Nack(v) => v.reports.len() == MAX_REPORTS,
+        .Fir(v) => v.reports.len() == MAX_REPORTS,
+        .ExtendedReport(_) | .Pli(_) | .Twcc(_) | .Remb(_) | .AppSpecificFeedback(_) => true,
+    }
+}
+
+priv fn has_nothing(r: Rtcp) -> bool {
+    match r {
+        .ReceiverReport(v) => v.reports.is_empty(),
+        .ExtendedReport(v) => v.blocks.is_empty(),
+        .SourceDescription(v) => v.reports.is_empty(),
+        .Goodbye(v) => v.reports.is_empty(),
+        .Nack(v) => v.reports.is_empty(),
+        .Fir(v) => v.reports.is_empty(),
+        .SenderReport(_) | .Pli(_) | .Twcc(_) | .Remb(_) | .AppSpecificFeedback(_) => false,
+    }
+}
+
+/// Both packets after moving reports from `from` to `into`, or `.None` when nothing can move.
+priv fn merge(into: Rtcp, from: Rtcp, words_left: u64) -> Option<(Rtcp, Rtcp)> {
+    match (into, from) {
+        (.SenderReport(a), .ReceiverReport(b)) => {
+            let (x, y) = (a.clone(), b.clone())
+            if take_reports(mut x.reports, mut y.reports, words_left, { _ => 6 }) { return .Some((.SenderReport(x), .ReceiverReport(y))) }
+        }
+        (.ReceiverReport(a), .ReceiverReport(b)) => {
+            let (x, y) = (a.clone(), b.clone())
+            if take_reports(mut x.reports, mut y.reports, words_left, { _ => 6 }) { return .Some((.ReceiverReport(x), .ReceiverReport(y))) }
+        }
+        (.SourceDescription(a), .SourceDescription(b)) => {
+            let (x, y) = (a.clone(), b.clone())
+            if take_reports(mut x.reports, mut y.reports, words_left, { s => s.word_size() }) { return .Some((.SourceDescription(x), .SourceDescription(y))) }
+        }
+        (.Goodbye(a), .Goodbye(b)) => {
+            let (x, y) = (a.clone(), b.clone())
+            if take_reports(mut x.reports, mut y.reports, words_left, { _ => 1 }) { return .Some((.Goodbye(x), .Goodbye(y))) }
+        }
+        (.Nack(a), .Nack(b)) => {
+            if a.ssrc != b.ssrc { return .None }
+            let (x, y) = (a.clone(), b.clone())
+            if take_reports(mut x.reports, mut y.reports, words_left, { _ => 1 }) { return .Some((.Nack(x), .Nack(y))) }
+        }
+        (.Fir(a), .Fir(b)) => {
+            let (x, y) = (a.clone(), b.clone())
+            if take_reports(mut x.reports, mut y.reports, words_left, { _ => 2 }) { return .Some((.Fir(x), .Fir(y))) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Sorts the queue, merges packets of a kind up to `word_capacity` words, and drops emptied ones.
+priv fn pack(mut feedback: std.VecDeque<Rtcp>, word_capacity: u64) {
+    if feedback.len() < 2 { return }
+    let queue: Vec<Rtcp> = []
+    while feedback.pop_front() is .Some(r) { queue.push(move r) }
+    queue.sort_by_key { r => order_no(r) }
+    merge_queue(mut queue, word_capacity)
+    for r in move queue { if !has_nothing(r) { feedback.push_back(move r) } }
+}
+
+priv fn merge_queue(mut queue: Vec<Rtcp>, word_capacity: u64) {
+    let left = word_capacity
+    let i: u64 = 0
+    while i + 1 < queue.len() {
+        if left < queue[i].length_words() { return }
+        let changed = false
+        for j in i + 1..queue.len() {
+            if is_full(queue[i]) || has_nothing(queue[i]) { break }
+            if left < queue[i].length_words() { return }
+            let room = left - queue[i].length_words()
+            let .Some((into, from)) = merge(queue[i], queue[j], room) else { continue }
+            queue[i] = move into
+            queue[j] = move from
+            changed = true
+        }
+        if !changed {
+            left -= queue[i].length_words()
+            i += 1
+        }
+    }
+}
+
+/// One report or request, on its way to the stream it is about.
+pub enum RtcpFb {
+    SenderInfo(SenderInfo)
+    ReceptionReport(ReceptionReport)
+    DlrrItem(DlrrItem)
+    Rrtr { rrtr: Rrtr, ssrc: Ssrc }
+    SourceDescription(Sdes)
+    Goodbye(Ssrc)
+    Nack { ssrc: Ssrc, reports: Vec<NackEntry> }
+    Pli(Ssrc)
+    Fir(FirEntry)
+    Twcc(Twcc)
+    Remb(Remb)
+    AppSpecificFeedback(AppSpecificFeedback)
+}
+
+/// Whether a receiving stream wants it; a sending stream wants the rest.
+pub fn RtcpFb.is_for_rx(f: RtcpFb) -> bool { f is .SenderInfo(_) | .SourceDescription(_) | .Goodbye(_) | .DlrrItem(_) }
+
+/// The stream it is about.
+pub fn RtcpFb.ssrc(f: RtcpFb) -> Ssrc {
+    match f {
+        .SenderInfo(v) => v.ssrc,
+        .ReceptionReport(v) => v.ssrc,
+        .DlrrItem(v) => v.ssrc,
+        .Rrtr { ssrc, .. } => ssrc,
+        .SourceDescription(v) => v.ssrc,
+        .Goodbye(v) => v,
+        .Nack { ssrc, .. } => ssrc,
+        .Pli(v) => v,
+        .Fir(v) => v.ssrc,
+        .Twcc(v) => v.ssrc,
+        .Remb(v) => if v.ssrcs.is_empty() { v.ssrc } else { Ssrc { value: v.ssrcs[0] } },
+        .AppSpecificFeedback(v) => v.media_ssrc,
+    }
+}
+
+/// Empties `feedback` into single reports, in order.
+pub fn RtcpFb.from_rtcp(mut feedback: std.VecDeque<Rtcp>) -> Vec<RtcpFb> {
+    let out: Vec<RtcpFb> = []
+    while feedback.pop_front() is .Some(packet) {
+        match move packet {
+            .SenderReport(v) => {
+                out.push(.SenderInfo(v.sender_info))
+                for r in v.reports { out.push(.ReceptionReport(r)) }
+            }
+            .ReceiverReport(v) => { for r in v.reports { out.push(.ReceptionReport(r)) } }
+            .ExtendedReport(v) => {
+                for block in v.blocks {
+                    match block {
+                        .Rrtr(rrtr) => { out.push(.Rrtr { rrtr, ssrc: v.ssrc }) }
+                        .Dlrr(d) => { for i in d.items { out.push(.DlrrItem(i)) } }
+                    }
+                }
+            }
+            .SourceDescription(v) => { for s in move v.reports { out.push(.SourceDescription(move s)) } }
+            .Goodbye(v) => { for s in v.reports { out.push(.Goodbye(s)) } }
+            .Nack(v) => { out.push(.Nack { ssrc: v.ssrc, reports: move v.reports }) }
+            .Pli(v) => { out.push(.Pli(v.ssrc)) }
+            .Fir(v) => { for e in v.reports { out.push(.Fir(e)) } }
+            .Twcc(v) => { out.push(.Twcc(v)) }
+            .Remb(v) => { out.push(.Remb(v)) }
+            .AppSpecificFeedback(v) => { out.push(.AppSpecificFeedback(v)) }
+        }
+    }
+    out
+}

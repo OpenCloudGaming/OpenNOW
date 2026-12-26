@@ -86,6 +86,8 @@ qt_add_executable(opennow-qt
     src/app/ApplicationStartup.h
     src/app/SingleInstance.cpp
     src/app/SingleInstance.h
+    src/app/TerminationSignals.cpp
+    src/app/TerminationSignals.h
     src/core/CoreClient.cpp
     src/core/CoreClient.h
     src/diagnostics/DiagnosticsPaths.h
