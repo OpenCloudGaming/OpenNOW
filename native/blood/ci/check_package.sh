@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Unpacks a finished package and runs what is in it: the streamer program, and on macOS and Windows the application.
-# Usage: check_package.sh WORK PACKAGE
+# Usage: check_package.sh WORK PACKAGE [hardware-only]
+# A hardware-only streamer must refuse to start here, because no CI machine has a hardware decoder.
 set -euo pipefail
 rm -rf "$1"
 mkdir -p "$1"
@@ -22,8 +23,18 @@ case $2 in
     ;;
 esac
 streamer=$(find "$1" -name "opennow-streamer$exe" -type f)
-printf '%s\n' '{"id":"h","type":"hello","protocolVersion":8}' '{"id":"s","type":"shutdown"}' |
-    env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH "$streamer" >"$1/answers"
+code=0
+printf '%s\n' '{"id":"h","type":"hello","protocolVersion":8}' '{"id":"s","type":"shutdown"}' >"$1/commands"
+env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH "$streamer" <"$1/commands" >"$1/answers" 2>"$1/errors" || code=$?
+cat "$1/errors"
+if [ "${3:-}" = hardware-only ]; then
+    [ $code = 1 ]
+    [ ! -s "$1/answers" ]
+    grep -q '^Error: hardware-only build forbids software video decoding and composition: no Linux decoder is available' "$1/errors"
+    echo "ok: opennow-streamer refuses to start without a hardware decoder"
+    exit
+fi
+[ $code = 0 ]
 grep -q '"type":"ready"' "$1/answers"
 grep -qF '{"id":"s","type":"ok"}' "$1/answers"
 echo "ok: opennow-streamer"

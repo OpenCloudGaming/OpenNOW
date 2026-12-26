@@ -631,7 +631,7 @@ jobs:
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then cd /o; fi
-          native/blood/ci/check_package.sh build/unpacked build/packages/*.*
+          native/blood/ci/check_package.sh build/unpacked build/packages/*.* ${{ matrix.label == 'linux-x64-hardware-only' && 'hardware-only' || '' }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
