@@ -217,7 +217,8 @@ themselves without it.
 ## Frame producer comparison
 
 `parity/frames/run.sh` converts the same frames, malformed ones included, with the Rust producer and this
-one, and compares every pixel and error. It needs cargo and a Vulkan driver such as Mesa's lavapipe.
+one, and compares every pixel and error. Both draw with the shaders in `shaders/`. It needs cargo,
+`glslangValidator` and a Vulkan driver such as Mesa's lavapipe.
 
 ```sh
 platform_linux/parity/frames/run.sh
