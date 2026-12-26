@@ -1894,12 +1894,15 @@ if(BUILD_TESTING)
                     ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
             endforeach()
         endforeach()
+    endif()
+    if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
         foreach(situation idle streaming quit-dialog)
             add_test(NAME "app-termination-signal-${situation}"
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_termination_signal.py"
                     "$<TARGET_FILE:opennow-qt>" ${situation})
             set_tests_properties("app-termination-signal-${situation}" PROPERTIES
-                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" RUN_SERIAL TRUE TIMEOUT 90)
         endforeach()
     endif()
     foreach(surface desktop console)

@@ -482,7 +482,7 @@ jobs:
             target-arch: arm64
             parallel: 3
             generator: ZIP
-            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^app-termination-signal-
           - label: macos-x64
             os: blacksmith-6vcpu-macos-15
             qt-host: mac
@@ -490,7 +490,7 @@ jobs:
             target-arch: x86_64
             parallel: 3
             generator: ZIP
-            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$|^app-termination-signal-
           # The Rust backend is not shipped, except on FreeBSD, but has to keep building.
           - label: linux-x64-rust
             os: blacksmith-8vcpu-ubuntu-2404

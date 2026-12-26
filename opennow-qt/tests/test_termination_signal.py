@@ -8,15 +8,13 @@ import time
 
 
 def children(pid):
-    found = []
-    for stat in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            fields = stat.read_text().rsplit(")", 1)[1].split()
-        except OSError:
-            continue
-        if int(fields[1]) == pid and fields[0] != "Z":
-            found.append(int(stat.parent.name))
-    return found
+    listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,stat="], check=True, capture_output=True, text=True)
+    rows = [line.split() for line in listed.stdout.splitlines()]
+    return [int(row[0]) for row in rows if int(row[1]) == pid and not row[2].startswith("Z")]
+
+
+def running(pid):
+    return subprocess.run(["ps", "-p", str(pid)], stdout=subprocess.DEVNULL).returncode == 0
 
 
 def wait_until(ready, primary, what):
@@ -56,7 +54,7 @@ def check(binary, situation, number):
             code = primary.wait(timeout=8)
             assert code == 0, f"exit code {code}"
             time.sleep(0.2)
-            assert not [pid for pid in started if Path(f"/proc/{pid}").exists()], "the core is still running"
+            assert not [pid for pid in started if running(pid)], "the core is still running"
             print(f"{situation}: {signal.Signals(number).name} ended it in {time.monotonic() - start:.1f} s")
         finally:
             for process in (request, primary):
