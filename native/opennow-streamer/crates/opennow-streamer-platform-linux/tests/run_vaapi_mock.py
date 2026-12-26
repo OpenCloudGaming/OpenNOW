@@ -41,6 +41,7 @@ def main():
             ("unguarded dependency still rejects the constructor", [128], {"MOCK_REJECT_TINY": "1"},
              "probe_constructor_still_requires_the_initial_context"),
             ("pictures are not held back", [128], {}, "decode_returns_each_picture_from_its_own_access_unit"),
+            ("surfaces are used again", [128], {}, "decode_reuses_surfaces_nobody_shows"),
         ]
         for name, nodes, settings, test in cases:
             for node in dri.iterdir():
