@@ -30,10 +30,17 @@ function run([picture]) {
     for (const screen of $.NSScreen.screens.js) $.NSWorkspace.sharedWorkspace.setDesktopImageURLForScreenOptionsError($.NSURL.fileURLWithPath(picture), screen, $(), null)
 }
 JS
+# A program of an earlier step may have left macOS asking whether it may use the local network, in the middle of the screen.
+screencapture -x "$work/before.png"
+killall UserNotificationCenter 2>/dev/null || true
 sleep 2
 
 export SCREEN_SIZE=$(python3 streamer/parity/mac_desktop.py) OPENNOW_NATIVE_EXTERNAL_RENDERER=1 OPENNOW_NATIVE_INPUT_OWNER=native OPENNOW_STREAMER_LOG_FILE=$work/native.log
-python3 streamer/parity/window_session.py "$packages/opennow-streamer" "$work/cargo/release/nvst-peer-probe" "$work/seat.pem" "$work/seat.key" window "$work/screen.rgb" \
-    >"$work/seen.json" 2>"$work/errors.log" || { cat "$work/errors.log"; exit 1; }
-ffmpeg -v error -y -f rawvideo -pix_fmt rgb24 -video_size "$SCREEN_SIZE" -i "$work/screen.rgb" "$work/screen.png"
+failed=0
+python3 streamer/parity/window_session.py "$packages/opennow-streamer" "$work/cargo/release/nvst-peer-probe" "$work/seat.pem" "$work/seat.key" window "$work/screen" \
+    >"$work/seen.json" 2>"$work/errors.log" || failed=1
+for picture in screen screen.unclear; do
+    if [ -f "$work/$picture" ]; then ffmpeg -v error -y -f rawvideo -pix_fmt rgb24 -video_size "$SCREEN_SIZE" -i "$work/$picture" "$work/$picture.png"; fi
+done
+if [ $failed = 1 ]; then cat "$work/errors.log"; exit 1; fi
 python3 platform_macos/ci/check_window.py "$work/seen.json" "$work/errors.log"

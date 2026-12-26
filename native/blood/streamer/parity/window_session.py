@@ -111,6 +111,10 @@ def bright(place):
             at = (y * width + x) * 3
             looked += 1
             seen += max(pixels[at:at + 3]) > 40
+    if 0.1 <= seen / looked <= 0.9:
+        # Neither there nor gone, as when something else lies over it.
+        with open(SCREENSHOT + ".unclear", "wb") as file:
+            file.write(pixels)
     return seen / looked
 
 
@@ -156,6 +160,7 @@ def shape(message):
 
 
 def main():
+    assert bright({**WINDOW, "width": MOVED["x"] + MOVED["width"] - WINDOW["x"], "height": MOVED["y"] + MOVED["height"] - WINDOW["y"]}) == 0, "something lies where the window goes"
     program = Program()
     seen = {"hello": program.ask("hello", type="hello", protocolVersion=8)["type"]}
     bound = program.ask("bind", type="nvst-bind")
