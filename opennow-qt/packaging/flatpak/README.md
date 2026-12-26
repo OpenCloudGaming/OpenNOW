@@ -42,17 +42,17 @@ for both workspaces, including Git dependencies and their submodules. Downloads 
 compilation. The Flatpak build has no network access and uses the generated sources under
 `build/flatpak/cargo`. Do not commit that directory.
 
-The build uses the Blood backend in `native/blood` and compiles no Rust. The manifest names everything Blood needs, so `flatpak-builder` downloads it before entering the build
-sandbox: the Blood compiler for each architecture, its packages, OpenSSL, SDL2 and OpenH264.
-Each has a checksum, or a commit in the case of the packages, whose content the compiler checks
-against `native/blood/package.lock`. `test_flatpak.py` fails when one of these versions differs from
-the one the other builds use. The vendored Rust crates serve the Rust
-backend. To package that one instead, add `-DOPENNOW_BLOOD_BACKEND=OFF` to the `config-opts` of the
-`opennow` module.
+The build uses the Blood backend in `native/blood` and compiles no Rust. The manifest names
+everything Blood needs, so `flatpak-builder` downloads it before entering the build sandbox: the
+Blood compiler for each architecture, its packages, OpenSSL, SDL2 and OpenH264. Each has a
+checksum, or a commit in the case of the packages, whose content the compiler checks against
+`native/blood/package.lock`. `test_flatpak.py` fails when one of these versions differs from the one
+the other builds use. The vendored Rust crates serve the Rust backend. To package that one instead,
+add `-DOPENNOW_BLOOD_BACKEND=OFF` to the `config-opts` of the `opennow` module.
 
 The package also downloads a checksum-pinned FFmpeg source archive. Both architectures use the
-FFmpeg 9.0.3 release tarball. On ARM64 the build applies the V4L2 request hwaccel patches from `native/opennow-streamer/vendor/ffmpeg-sys-next/patches`,
-the same ones the native ARM64 packages use. `OPENNOW_FFMPEG_ARCHIVE`
+FFmpeg 9.0.3 release tarball. On ARM64 the build applies the V4L2 request hwaccel patches from
+`native/opennow-streamer/vendor/ffmpeg-sys-next/patches`, the same ones the native ARM64 packages use. `OPENNOW_FFMPEG_ARCHIVE`
 tells `native/blood/ffmpeg.sh`, or the Rust build, to extract that archive into its private build
 directory instead of fetching Git sources. Decoder features and GPU presentation stay
 the same as the native package.
