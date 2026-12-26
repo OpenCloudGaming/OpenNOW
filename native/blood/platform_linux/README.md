@@ -238,7 +238,8 @@ python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
 `--decoder vaapi` (or `vulkan`, `cuda`, `v4l2`, `mediacodec`, `hardware`, `automatic`) does the same on a
 machine's own hardware, and fails when that gives no pictures. `--embedded` asks for pictures the app can show, as the
 app does; `v4l2` implies it. DMA-BUF pictures are compared by layout only. With `vaapi`, H.264 differs from a Rust
-crate without `parity/vaapi/one-picture-late.patch`.
+crate without `parity/vaapi/one-picture-late.patch`. With `vulkan`, the pixels of some damaged streams differ while Rust's
+FFmpeg lacks `ffmpeg-patches/0002`; to compare those, build this package's FFmpeg without that patch.
 
 ## Staged crashes
 
