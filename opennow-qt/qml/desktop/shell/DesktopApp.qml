@@ -12,7 +12,6 @@ FocusScope {
     property bool modeErrorVisible: false
     property string searchText: ""
     property string settingsSubtitle: qsTr("Profile")
-    property bool bugReportNoticeAllowed: !SmokeTestMode
     readonly property string route: AppController.route
     // Game details are modal on desktop. Keep the route beneath the modal so
     // opening a Home or Store tile does not silently swap in the Library page.
@@ -124,10 +123,6 @@ FocusScope {
             streamEndNotice.restoreFocus()
             return
         }
-        if (bugReportNotice.opened) {
-            bugReportNotice.restoreFocus()
-            return
-        }
         if (root.shellVisible && root.route !== "game-detail" && !root.commandOpen
                 && AppController.overlay === "" && pageLoader.item)
             pageLoader.item.forceActiveFocus()
@@ -144,7 +139,7 @@ FocusScope {
             if (root.signInVisible)
                 desktopSignIn.forceActiveFocus()
             else if (root.shellVisible && gameModal.opened && !root.commandOpen
-                    && AppController.overlay === "" && !streamEndNotice.opened && !bugReportNotice.opened)
+                    && AppController.overlay === "" && !streamEndNotice.opened)
                 gameModal.forceActiveFocus()
             else
                 root.restoreShellFocus()
@@ -200,7 +195,7 @@ FocusScope {
         onConsoleModeRequested: root.toggleConsoleMode()
         onCommandPaletteRequested: root.commandOpen = true
         accountSwitcherAllowed: root.shellVisible && !root.commandOpen && AppController.overlay === ""
-            && !bugReportNotice.opened && !streamEndNotice.opened && root.route !== "game-detail"
+            && !streamEndNotice.opened && root.route !== "game-detail"
         onAccountSwitcherClosed: focusRestoreTimer.restart()
 
         Loader {
@@ -277,18 +272,6 @@ FocusScope {
         settingsStore: ShellStore
     }
 
-    DesktopBugReportNotice {
-        id: bugReportNotice
-        anchors.fill: parent
-        opened: root.shellVisible && root.bugReportNoticeAllowed && ShellStore.bugReports.noticePending
-            && AppController.overlay === "" && root.route !== "game-detail"
-            && !ShellStore.queueSelector.opened && !streamEndNotice.opened
-        z: 130
-        onOpenedChanged: {
-            if (opened) root.commandOpen = false
-            else focusRestoreTimer.restart()
-        }
-    }
     DesktopStreamEndNotice {
         id: streamEndNotice
         anchors.fill: parent
@@ -300,14 +283,6 @@ FocusScope {
             if (opened) root.commandOpen = false
             else focusRestoreTimer.restart()
         }
-    }
-    DesktopBugReportToast {
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: DesktopTokens.px(24)
-        active: root.shellVisible
-        z: 125
-        onSettingsRequested: AppController.navigate("settings-account")
     }
 
     Rectangle {
@@ -414,10 +389,6 @@ FocusScope {
         focusRestoreTimer.restart()
     }
     Keys.onPressed: event => {
-        if (bugReportNotice.opened) {
-            event.accepted = true
-            return
-        }
         if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_K) {
             root.commandOpen = !root.commandOpen
             event.accepted = true
