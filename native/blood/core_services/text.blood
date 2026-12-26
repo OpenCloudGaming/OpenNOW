@@ -95,31 +95,6 @@ pub fn without_controls(s: str, limit: u64) -> str {
     out
 }
 
-/// The first `limit` characters with control characters as spaces, trimmed. `lines` keeps line breaks.
-pub fn controls_as_spaces(s: str, limit: u64, lines: bool = false) -> str {
-    let out = ""
-    let at: u64 = 0
-    let taken: u64 = 0
-    while at < s.len() && taken < limit {
-        let decoded = std.text.decode_char(s, at)
-        if is_control(decoded.c) && !(lines && decoded.c == '\n') { out.push(" ") } else { out.push(s[at..at + decoded.len]) }
-        at += decoded.len
-        taken += 1
-    }
-    trim(out).to_owned()
-}
-
-/// The words of `s` with one space between them, cut to `limit` characters.
-pub fn on_one_line(s: str, limit: u64) -> str {
-    let out = ""
-    let at: u64 = 0
-    while next_word(s, mut at) is .Some((from, to)) {
-        if !out.is_empty() { out.push(" ") }
-        out.push(s[from..to])
-    }
-    take_chars(out, limit)
-}
-
 /// `percent_encoding::utf8_percent_encode` with the control characters, everything outside ASCII and
 /// the bytes of `also` encoded.
 pub fn percent_encode(s: str, also: str) -> str {

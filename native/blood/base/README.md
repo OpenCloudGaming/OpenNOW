@@ -51,7 +51,7 @@ let body = base.http.Response.bytes(move response)?
 | `redirect::Policy::none()`, `limited(n)` | `redirects: 0`, `redirects: n` |
 | `redirect::Policy::custom` | `c.send_checked(request, { next, hops => .Some("why not") }, cancelled)` |
 | `.header`, `.headers` | `r.header` adds, `r.set_header` replaces |
-| `.query`, `.json`, `.form`, `.multipart`, `.body`, `.timeout` | the same names on `Request`; JSON as text |
+| `.query`, `.json`, `.form`, `.body`, `.timeout` | the same names on `Request`; JSON as text |
 | `.send()` | `c.send(r)`, or `c.send_until(r, cancelled)` to stop early |
 | `.bytes()`, `.text()` | `Response.bytes(move r)`, `Response.text(move r)` |
 | `.take(limit + 1).read_to_end()` | `Response.bytes_within(move r, limit)` |

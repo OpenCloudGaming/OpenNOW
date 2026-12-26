@@ -41,7 +41,7 @@ threads and sockets).
 | `base` | OpenSSL 3 bindings, the HTTP client and the WebSocket client that other packages share |
 | `core_app` | the `opennow-core` program, its settings, credentials, network code, updater and helper programs |
 | `core_gfn` | CloudMatch, GFN sessions, catalog and store services |
-| `core_services` | push, Discord, diagnostics, analytics, reports and community services |
+| `core_services` | push, Discord, diagnostics and community services |
 | `webrtc` | the parts of str0m the streamer uses |
 | `protocol`, `hid`, `transport` | the streamer crates of the same name |
 | `platform`, `platform_linux`, `platform_windows`, `platform_macos` | the streamer platform crates |

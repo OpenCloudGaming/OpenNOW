@@ -92,106 +92,6 @@ mod version {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/version.rs"));
 }
 
-mod streamer {
-    use serde_json::Value;
-
-    include!(concat!(env!("OUT_DIR"), "/streamer.rs"));
-}
-
-mod analytics {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/analytics.rs"));
-
-    pub fn parity(input: &str) -> String {
-        let input: Value = serde_json::from_str(input).unwrap();
-        let mut output = Value::Object(sanitize(input["event"].as_str().unwrap(), &input["props"])).to_string();
-        output.push_str(&match shell_event(&input) {
-            Ok(event) => format!("\n{} {}", event.name, Value::Object(event.props)),
-            Err(error) => format!("\n{error}"),
-        });
-        output.push_str(&match ui_surface(&input) {
-            Ok(surface) => format!("\n{}", surface.unwrap_or("none")),
-            Err(error) => format!("\n{error}"),
-        });
-        output.push_str(&format!("\n{}", gpu_vendor(input["gpu"].as_str())));
-        let root = std::env::current_dir().unwrap();
-        let service = AnalyticsService::new("http://127.0.0.1:9", &root).unwrap();
-        service.observe_runtime(&input["capabilities"]);
-        output.push_str(&format!("\n{}", service.device()));
-        for item in input["queue"].as_array().unwrap() {
-            let props = item["props"].as_object().unwrap().clone();
-            service.enqueue(item["install"].as_str().unwrap(), item["account"].clone(), "app_opened", props);
-        }
-        let queue = service.state.lock().unwrap().queue.drain(..).collect::<Vec<_>>();
-        for mut batch in batches(queue.into_iter()) {
-            for event in batch["events"].as_array_mut().unwrap() {
-                event["ts"] = json!(0);
-            }
-            output.push_str(&format!("\n{batch}"));
-        }
-        output
-    }
-}
-
-mod bug_reports {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/bug_reports.rs"));
-
-    pub fn parity(input: &Value) -> String {
-        let text = |key: &str| input[key].as_str().unwrap();
-        let reporter = BugReporter::default();
-        let mut output = format!("{}", enabled(&input["settings"]));
-        for launch in input["launches"].as_array().unwrap() {
-            output.push_str(&format!("\n{}", reporter.observe_launch(launch)));
-        }
-        output.push_str(&format!("\n{}", reporter.activity()));
-        let rpc = BugReporter::rpc_incident(text("method"), text("code"), text("message"));
-        let shell = BugReporter::shell_incident(&input["incident"]);
-        for incident in rpc.iter().chain(shell.iter()) {
-            output.push_str(&format!("\n{} {}", incident.trigger(), incident.details));
-        }
-        if let Err(error) = shell {
-            output.push_str(&format!("\n{error}"));
-        }
-        output
-    }
-}
-
-mod reports {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/reports.rs"));
-
-    pub fn parity(input: &str) -> String {
-        let input: Value = serde_json::from_str(input).unwrap();
-        let mut output = super::bug_reports::parity(&input);
-        output.push_str(&match required_text(&input["title"], 2, 9, "Title") {
-            Ok(text) => format!("\n{text}"),
-            Err(error) => format!("\n{error}"),
-        });
-        let install = input["install"].as_str().unwrap();
-        output.push_str(&format!("\n{}", valid_install_id(install)));
-        let document = || Document {
-            install_id: install,
-            account: &input["account"],
-            activity: input["settings"].clone(),
-            app: json!({}),
-        };
-        output.push_str(&format!("\n{}", document().automatic(input["incident"].clone())));
-        output.push_str(&format!("\n{}", document().manual(install, "d")));
-        let root = PathBuf::from(input["root"].as_str().unwrap());
-        let client = ReportsClient::new("http://127.0.0.1:0", &root).unwrap();
-        fs::create_dir_all(&client.pending).unwrap();
-        for file in input["files"].as_array().unwrap() {
-            fs::write(client.pending.join(file["name"].as_str().unwrap()), file["text"].as_str().unwrap()).unwrap();
-        }
-        assert!(client.retry_pending(1_000_000_000_000).is_empty());
-        let mut left = fs::read_dir(&client.pending)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>();
-        left.sort();
-        output.push_str(&format!("\n{}", left.join(" ")));
-        output
-    }
-}
-
 mod community {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../opennow-core/src/community.rs"));
 
@@ -687,7 +587,6 @@ fn main() {
         let (operation, hex) = line.split_once(' ').unwrap();
         let text = String::from_utf8(unhex(hex)).unwrap();
         let answer = match operation {
-            "analytics" => analytics::parity(&text),
             "discord" => discord::parity(&text),
             "discord-live" => discord::live(&text),
             "push-config" => push::config(&text),
@@ -697,7 +596,6 @@ fn main() {
             "thanks" => thanks::parity(&text),
             "artwork" => artwork_cache::parity(&text),
             "media" => media::parity(&text),
-            "reports" => reports::parity(&text),
             "profiles" => console_profiles::parity(&text),
             _ => diagnostics::parity(operation, &text).expect("unknown operation"),
         };

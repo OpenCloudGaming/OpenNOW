@@ -1,0 +1,27 @@
+/// Removes what earlier versions left for services that no longer exist.
+namespace core_app.retired_data
+
+/// Deletes the reports and events that earlier versions queued. They can hold account details and are
+/// never sent, so every start removes what is left, including what an older version wrote after a
+/// downgrade. A failure does not stop the rest, and the first one is the answer.
+pub fn remove(data_dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reports = core_app.files.join(data_dir, "reports")
+    let events = core_app.files.join(data_dir, "analytics")
+    let queued = try std.sys.Fs.remove_tree(core_app.files.join(reports, "pending"))
+    let spool = try remove_file(core_app.files.join(events, "spool.jsonl"))
+    let unfinished = try remove_file(core_app.files.join(events, "spool.jsonl.tmp"))
+    remove_if_empty(reports)
+    remove_if_empty(events)
+    queued?
+    spool?
+    unfinished?
+}
+
+priv fn remove_file(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    core_app.files.remove_file(path) catch { e => if !core_app.files.is_not_found(e) { fail e } }
+}
+
+/// `Fs.remove` leaves a directory that still holds something, but would remove a file or a link.
+priv fn remove_if_empty(dir: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(dir)) is .Ok(found) && found.kind == .Dir { let _ = try std.sys.Fs.remove(dir) }
+}

@@ -3,7 +3,7 @@ namespace core_app.rpc
 
 pub const PROTOCOL_VERSION: i64 = 6
 
-const CAPABILITIES: [str; 38] = [
+const CAPABILITIES: [str; 35] = [
     "settings"
     "gfn.deviceAuth"
     "gfn.providers"
@@ -38,9 +38,6 @@ const CAPABILITIES: [str; 38] = [
     "mediaLibrary"
     "githubUpdateDiscovery"
     "discordRpc"
-    "feedback"
-    "bugReports"
-    "automaticBugReports.v2"
     "social.capabilitySurface"
 ]
 
@@ -124,10 +121,6 @@ priv fn Core.answer(c: Core, request: Request) -> Answer needs { Work } fails { 
         "account.storage.locations" => Answer.of(c.gfn.persistent_storage_locations(params)?)
         "account.storage.reset" => Answer.of(c.gfn.reset_persistent_storage(params)?)
         "cache.delete" => Answer { value: c.gfn.clear_cache(), event: .Some(Event { name: "cache.changed", payload: core_app.json.empty_object() }) }
-        "analytics.track" => Answer.of(c.track_shell_event(params)?)
-        "feedback.submit" => Answer.of(c.submit_feedback(params)?)
-        "bug_report.submit" => Answer.of(c.submit_bug_report(params)?)
-        "bug_report.incident" => Answer.of(c.report_shell_incident(request)?)
         _ => fail unknown(method)
     }
 }

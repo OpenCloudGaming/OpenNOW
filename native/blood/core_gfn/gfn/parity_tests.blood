@@ -123,7 +123,7 @@ priv fn account_answer(name: str, a: core_app.json.Value) -> str needs { base.cr
         "jwt" => {
             let token = a.index("token").str_or("")
             let described: str = match user_from_jwt(token) {
-                .Some(user) => "${holding(no_tokens(), user).public().to_text()} ${bug_report_identity(user, described_provider(a.index("provider").to_value())).to_text()}"
+                .Some(user) => holding(no_tokens(), user).public().to_text()
                 .None => "none"
             }
             "${jwt_expiry(token) ?? 1} ${received_jwt_expiry(token, NOW_MS) ?? 1} $described"

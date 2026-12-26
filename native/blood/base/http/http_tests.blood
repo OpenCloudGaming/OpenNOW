@@ -200,20 +200,6 @@ test "HTTPS works with a trusted certificate and fails with another" {
     }
 }
 
-test "a multipart body matches reqwest's" {
-    provide { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let form = Form { boundary: "boundary", parts: std.bytes.Bytes.new() }
-        form.part("key1", "value1")
-        form.part("key2", "value2", .Some("image/bmp"))
-        form.part("key3", "value3", .None, .Some("a\"b"))
-        let r = Request.post("http://x/")
-        r.multipart(form)
-        assert std.text.from_utf8_lossy(r.body ?? Vec.new<u8>()) == "--boundary\r\nContent-Disposition: form-data; name=\"key1\"\r\n\r\nvalue1\r\n--boundary\r\nContent-Disposition: form-data; name=\"key2\"\r\nContent-Type: image/bmp\r\n\r\nvalue2\r\n--boundary\r\nContent-Disposition: form-data; name=\"key3\"; filename=\"a\\\"b\"\r\n\r\nvalue3\r\n--boundary--\r\n"
-        assert r.headers == [Header { name: "content-type", value: "multipart/form-data; boundary=boundary" }]
-        assert Form.new().boundary.len() == 67
-    }
-}
-
 test "NO_PROXY and proxy variables follow curl's rules as reqwest reads them" {
     let list = bypass_list(".foo.bar, bar.baz,10.42.1.1/24,::1,10.124.7.8,2001::/17")
     for host in ["foo.bar", "www.FOO.bar", "bar.baz", "a.bar.baz", "10.42.1.100", "[::1]", "10.124.7.8", "[2001:db8::1]"] { assert bypasses(list, host) }

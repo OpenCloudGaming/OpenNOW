@@ -121,15 +121,12 @@ when it is linked in):
 - `libswscale.so.10`
 
 `native/blood/ffmpeg.sh` builds them, on the kind of processor they are for. It uses the sources and patches of `native/opennow-streamer/vendor/ffmpeg-sys-next`: FFmpeg 9.0.3 with
-`patches/common`, and on aarch64 also `patches/v4l2-request`. `native/blood/ffmpeg-patches` adds two:
+`patches/common`, and on aarch64 also `patches/v4l2-request`. `native/blood/ffmpeg-patches` adds `0002`. Without it, the
+`vulkan` decoder can hang for good when it runs on its own device, as seen on Intel after lost pictures. Drop it once
+FFmpeg includes f9808ae2ce. `tools/run_vulkan_drm_mock.py INCLUDE_DIR` checks it on any Vulkan device, Mesa's software
+one included.
 
-- `0001`: without it, drivers with `VK_KHR_internally_synchronized_queues` (Mesa 26.2) give no queue to
-  `vkGetDeviceQueue`, and the shared device reports `Unavailable`.
-- `0002`: without it, the `vulkan` decoder can hang for good when it runs on its own device, as seen on Intel after
-  lost pictures. Drop it once FFmpeg includes f9808ae2ce. `tools/run_vulkan_drm_mock.py INCLUDE_DIR` checks it on any
-  Vulkan device, Mesa's software one included.
-
-The Rust build lacks both. Should its `patches/common` gain one of them, delete it here, or `ffmpeg.sh` fails.
+The Rust build lacks this patch. Should its `patches/common` gain it, delete it here, or `ffmpeg.sh` fails.
 
 Rust's `build.rs` makes static libraries, so change these parts of its `configure` call and keep the rest:
 

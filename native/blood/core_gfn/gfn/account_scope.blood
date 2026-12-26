@@ -131,11 +131,6 @@ pub fn Accounts.token_for(a: Accounts, expected: AccountIdentity) -> Option<str>
     if current == expected { .Some(view.session.tokens.service_token().to_owned()) } else { .None }
 }
 
-/// Who a bug report comes from; null when nobody is signed in.
-pub fn Accounts.bug_report_identity(a: Accounts) -> core_app.json.Value {
-    match current_session(a) { .Some(session) => bug_report_identity(session.user, session.provider), .None => .Null }
-}
-
 /// Forgets the discovered providers and returns how many there were.
 pub fn Accounts.clear_providers(a: Accounts) -> u64 {
     a.state.with { s =>

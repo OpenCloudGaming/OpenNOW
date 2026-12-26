@@ -410,25 +410,20 @@ test "the microphone is opt in and open mode survives a reload" {
     }
 }
 
-test "the automatic bug report choice starts unset and rejects unknown values" {
+test "retired reporting settings still load and cannot be written" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
-        let dir = scratch()?
+        let dir = profile(r#"{"errorReportingConsent":"denied","automaticBugReports":"disabled","telemetryInstallId":"0123456789abcdef0123456789abcdef","fps":120}"#)?
         defer discard(dir)
         let store = SettingsStore.load(dir)?
-        assert holds(store, "automaticBugReports", r#""unset""#)
-        assert sets(mut store, "automaticBugReports", r#""disabled""#, r#""disabled""#)?
-        assert saved(dir, "automaticBugReports", r#""disabled""#)?
-        assert sets(mut store, "automaticBugReports", r#""always""#, r#""unset""#)?
-    }
-}
-
-test "denied crash reports migrate to disabled bug reports" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        for (legacy, choice, expected) in [("denied", "unset", "disabled"), ("denied", "enabled", "enabled"), ("granted", "unset", "unset")] {
-            let dir = profile("{\"errorReportingConsent\":\"$legacy\",\"automaticBugReports\":\"$choice\"}")?
-            defer discard(dir)
-            assert saved(dir, "automaticBugReports", "\"$expected\"")?
+        assert holds(store, "fps", "120")
+        for key in ["errorReportingConsent", "automaticBugReports", "telemetryInstallId"] {
+            assert store.all().get(key).is_none() && refuses(mut store, key, r#""enabled""#)
         }
+        assert sets(mut store, "fps", "60", "60")?
+        let kept = saved_object(dir)?
+        assert kept.index("automaticBugReports").is_str("disabled") && kept.index("errorReportingConsent").is_str("denied")
+        assert kept.get("telemetryInstallId").is_none()
+        assert holds(SettingsStore.load(dir)?, "fps", "60")
     }
 }
 

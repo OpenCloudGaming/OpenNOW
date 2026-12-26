@@ -1,4 +1,4 @@
-/// Push, Discord, diagnostics, analytics, reports and community services for opennow-core.
+/// Push, Discord, diagnostics and community services for opennow-core.
 Package {
     name: "core_services"
     entry: "core_services.parity.main"

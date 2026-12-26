@@ -49,13 +49,11 @@ priv fn answer(operation: str, input: str, mut redactor: core_services.diagnosti
     if operation == "runtime-evidence" { return .Some(core_services.diagnostics.native_runtime_evidence(value).to_text()) }
     if operation == "drop-evidence" { return .Some(core_services.diagnostics.embedded_drop_evidence(value).to_text()) }
     if operation == "log-files" { return .Some(log_files(value)?) }
-    if operation == "analytics" { return .Some(analytics(value)?) }
     if operation == "discord" { return .Some(match try core_services.discord.activity_payload(value) { .Ok(activity) => activity.to_text(), .Err(e) => e.message.clone() }) }
     if operation == "discord-live" { return .Some(discord_live(value)?) }
     if operation == "thanks" { return .Some(thanks(value)) }
     if operation == "artwork" { return .Some(artwork(value)?) }
     if operation == "media" { return .Some(media(value)?) }
-    if operation == "reports" { return .Some(reports(value)?) }
     if operation == "profiles" { return .Some(profiles(value)?) }
     push(operation, value)?
 }
@@ -177,92 +175,6 @@ priv fn profiles(input: core_app.json.Value) -> str
         out.push("${answer.to_text()}\n")
     }
     out.push(std.sys.Fs.read_text(path)?)
-    out
-}
-
-priv fn analytics(input: core_app.json.Value) -> str
-    needs { base.net.Online, std.sys.Env } fails { core_app.Failure } {
-    let out = core_services.analytics.sanitize(input.index("event").str_or(""), input.index("props").to_value()).into_value().to_text()
-    match try core_services.analytics.shell_event(input) {
-        .Ok(event) => out.push("\n${event.name} ${event.props.clone().into_value().to_text()}")
-        .Err(e) => out.push("\n${e.message}")
-    }
-    match try core_services.analytics.ui_surface(input) {
-        .Ok(surface) => out.push("\n${surface ?? "none"}")
-        .Err(e) => out.push("\n${e.message}")
-    }
-    let gpu = input.index("gpu")
-    out.push("\n${core_services.analytics.gpu_vendor(if gpu.is_string() { .Some(gpu.str_or("")) } else { .None })}")
-    let service = core_services.analytics.AnalyticsService.new("http://127.0.0.1:9", ".")?
-    defer core_services.analytics.AnalyticsService.release(move service)
-    service.observe_runtime(input.index("capabilities").to_value())
-    out.push("\n${service.device().to_text()}")
-    let queue = input.index("queue")
-    for i in 0..queue.len() {
-        let item = queue.index_at(i)
-        let props = item.index("props").to_value().into_object() ?? core_app.json.Object.new()
-        let _ = service.enqueue(item.index("install").str_or(""), item.index("account").to_value(), "app_opened", props)
-    }
-    let (found, _) = service.take_batches()
-    for batch in found {
-        let events = batch.index("events")
-        let timeless: Vec<core_app.json.Value> = []
-        for i in 0..events.len() {
-            let event = events.index_at(i).to_value()
-            event.set("ts", core_app.json.u64(0))
-            timeless.push(move event)
-        }
-        let shown = batch.clone()
-        shown.set("events", core_app.json.array(move timeless))
-        out.push("\n${shown.to_text()}")
-    }
-    out
-}
-
-priv fn reports(input: core_app.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Env, base.net.Online, base.tls.Issuer, std.os.Libc, core_services.media.Sys, core_services.discord.Sys } fails { std.sys.IoError, core_app.Failure } {
-    let reporter = core_services.bug_reports.BugReporter.new()
-    defer core_services.bug_reports.BugReporter.release(move reporter)
-    let out = "${core_services.bug_reports.enabled(input.index("settings").to_value())}"
-    let launches = input.index("launches")
-    for i in 0..launches.len() { out.push("\n${reporter.observe_launch(launches.index_at(i).to_value())}") }
-    out.push("\n${reporter.activity().to_text()}")
-    let found = core_services.bug_reports.rpc_incident(input.index("method").str_or(""), input.index("code").str_or(""), input.index("message").str_or(""))
-    if found is .Some(incident) { out.push("\n${incident.trigger().to_text()} ${incident.details.to_text()}") }
-    match try core_services.bug_reports.shell_incident(input.index("incident").to_value()) {
-        .Ok(incident) => out.push("\n${incident.trigger().to_text()} ${incident.details.to_text()}")
-        .Err(e) => out.push("\n${e.message}")
-    }
-    match try core_services.reports.required_text(input.index("title").to_value(), 2, 9, "Title") {
-        .Ok(text) => out.push("\n$text")
-        .Err(e) => out.push("\n${e.message}")
-    }
-    let install = input.index("install").str_or("")
-    out.push("\n${core_services.reports.valid_install_id(install)}")
-    let document = core_services.reports.Document {
-        install_id: install.clone()
-        account: input.index("account").to_value()
-        activity: input.index("settings").to_value()
-        app: core_app.json.empty_object()
-    }
-    out.push("\n${document.automatic(input.index("incident").to_value()).to_text()}")
-    out.push("\n${document.manual(install, "d").to_text()}")
-    let root = input.index("root").str_or("")
-    let pending = "$root/reports/pending"
-    std.sys.Fs.make_dir_all(pending)?
-    let files = input.index("files")
-    for i in 0..files.len() {
-        let file = files.index_at(i)
-        core_services.files.write("$pending/${file.index("name").str_or("")}", file.index("text").str_or(""))?
-    }
-    // Nothing can listen on port 0, so Windows refuses at once. It tries a closed port for two seconds.
-    let client = core_services.reports.ReportsClient.new("http://127.0.0.1:0", root)?
-    defer core_services.reports.ReportsClient.release(move client)
-    assert client.retry_pending(1_000_000_000_000).is_empty()
-    let left: Vec<str> = []
-    for entry in std.sys.Fs.list(pending)? { left.push(entry.name.clone()) }
-    left.sort()
-    out.push("\n${std.text.join(left, " ")}")
     out
 }
 

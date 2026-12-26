@@ -132,7 +132,7 @@ priv fn SettingsStore.adopt(mut store: SettingsStore, saved: core_app.json.Objec
                 continue
             }
             store.values.put(key, move value)
-        } else if key != "nativeHdrSupported" && key != "nativeHdrDisplay" {
+        } else if key != "nativeHdrSupported" && key != "nativeHdrDisplay" && key != "telemetryInstallId" {
             if writable && key == "sessionTimeRemainingDisplay" && (value.is_str("stats") || value.is_str("both")) {
                 store.values.put("showSessionTimeRemainingInStatsOverlay", core_app.json.bool(true))
             }

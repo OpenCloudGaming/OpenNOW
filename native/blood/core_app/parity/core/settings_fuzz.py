@@ -142,7 +142,8 @@ class Values:
 
 
 LEGACY = ["allianceWebrtcCompatibility", "consoleProfilePickerOnLaunch", "sessionTimeRemainingDisplay", "nativeHdrSupported",
-          "nativeHdrDisplay", "qtConsoleModePolicyVersion", "steamDeckIdentityDefaultApplied", "errorReportingConsent", "futureSetting"]
+          "nativeHdrDisplay", "qtConsoleModePolicyVersion", "steamDeckIdentityDefaultApplied", "errorReportingConsent",
+          "automaticBugReports", "telemetryInstallId", "futureSetting"]
 
 
 def saved_file(rng, values):

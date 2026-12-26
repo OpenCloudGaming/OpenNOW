@@ -39,12 +39,6 @@ pub struct Core {
     priv community: core_services.community.CommunityService
     priv thanks: core_services.thanks.ThanksService
     pub discord: core_services.discord.DiscordService
-    pub analytics: core_services.analytics.AnalyticsService
-    priv reports: core_services.reports.ReportsClient
-    priv bug_reports: core_services.bug_reports.BugReporter
-    /// How often this process was asked to send the reports of an earlier run.
-    priv pending_reports_retried: std.sync.Atomic<u64>
-    priv background: Mutex<Workers>
 }
 
 pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { core_app.Failure } {
@@ -76,15 +70,6 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
     let thanks = core_services.thanks.ThanksService.new() catch {
         core_app.Failure { message } => fail core_app.Failure.new("Could not initialize acknowledgements: $message")
     }
-    errdefer core_services.thanks.ThanksService.release(move thanks)
-    let reports_api = core_services.reports.api_base_from_env()
-    let reports = core_services.reports.ReportsClient.new(reports_api, data_dir) catch {
-        core_app.Failure { message } => fail core_app.Failure.new("Could not initialize reporting services: $message")
-    }
-    errdefer core_services.reports.ReportsClient.release(move reports)
-    let analytics = core_services.analytics.AnalyticsService.new(reports_api, data_dir) catch {
-        core_app.Failure { message } => fail core_app.Failure.new("Could not initialize analytics: $message")
-    }
     Core {
         requests: core_app.requests.Requests.new()
         diagnostics: move diagnostics
@@ -101,17 +86,12 @@ pub fn Core.open(data_dir: str) -> Core needs { Machine, std.sys.Env } fails { c
         community: move community
         thanks: move thanks
         discord: core_services.discord.DiscordService.new()
-        analytics: move analytics
-        reports: move reports
-        bug_reports: core_services.bug_reports.BugReporter.new()
-        pending_reports_retried: std.sync.Atomic.new(0)
-        background: Mutex.new(Workers.new())
     }
 }
 
-/// Call once no request and no background work is left.
+/// Call once no request is left.
 pub fn Core.release(move c: Core) needs { base.net.Online } {
-    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, push, artwork, updater, community, thanks, discord, analytics, reports, bug_reports, background, .. } = move c
+    let Core { requests, diagnostics, session_update_gate, settings, gfn, streamer, push, artwork, updater, community, thanks, discord, .. } = move c
     core_app.requests.Requests.release(move requests)
     core_gfn.streamer.StreamerService.release(move streamer)
     core_gfn.gfn.GfnService.release(move gfn)
@@ -121,13 +101,8 @@ pub fn Core.release(move c: Core) needs { base.net.Online } {
     core_services.community.CommunityService.release(move community)
     core_services.thanks.ThanksService.release(move thanks)
     core_services.discord.DiscordService.release(move discord)
-    core_services.analytics.AnalyticsService.release(move analytics)
-    core_services.reports.ReportsClient.release(move reports)
-    core_services.bug_reports.BugReporter.release(move bug_reports)
     let _ = Mutex.into_inner(move session_update_gate)
     let _ = Mutex.into_inner(move settings)
-    let running = Mutex.into_inner(move background)
-    running.join()
     core_services.diagnostics.DiagnosticsService.close(move diagnostics)
 }
 

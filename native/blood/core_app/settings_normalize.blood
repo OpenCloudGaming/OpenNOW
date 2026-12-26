@@ -59,10 +59,6 @@ priv fn normalize_values(mut values: core_app.json.Object) {
     clamp_integer(mut values, "upscalingDenoise", 0, 20, 0)
     choice(mut values, "decoderPreference", ["auto", "hardware", "software"], "auto")
     choice(mut values, "encoderPreference", ["auto", "hardware", "software"], "auto")
-    choice(mut values, "automaticBugReports", ["unset", "enabled", "disabled"], "unset")
-    if values.index("errorReportingConsent").is_str("denied") && values.index("automaticBugReports").is_str("unset") {
-        values.put("automaticBugReports", core_app.json.string("disabled"))
-    }
     choice(mut values, "microphoneMode", ["disabled", "voice-activity"], "disabled")
     choice(mut values, "statsOverlayPosition", ["bottom-left", "bottom-right", "top-left", "top-right"], "bottom-left")
     choice(mut values, "appTheme", ["light", "dark", "auto"], "auto")
@@ -240,7 +236,6 @@ priv fn normalize_bounded_strings(mut values: core_app.json.Object) {
     truncate_text(mut values, "sessionProxyUrl", 2048)
     truncate_text(mut values, "nativeStreamerExecutablePath", 2048)
     truncate_text(mut values, "microphoneDeviceId", 512)
-    truncate_text(mut values, "telemetryInstallId", 128)
     truncate_text(mut values, "lastSeenReleaseHighlightsVersion", 128)
     for key in SHORTCUT_KEYS { truncate_text(mut values, key, 80) }
     normalize_game_ids(mut values, "favoriteGameIds")

@@ -75,44 +75,6 @@ priv fn Request.typed_body(mut r: Request, content_type: str, text: str) {
     r.body = .Some(bytes.to_vec())
 }
 
-pub fn Request.multipart(mut r: Request, form: Form) {
-    r.header("content-type", "multipart/form-data; boundary=${form.boundary}")
-    let out = std.bytes.Bytes.new()
-    out.push_bytes(form.parts)
-    if form.parts.len() > 0 { out.push_str("--${form.boundary}--\r\n") }
-    r.body = .Some(std.bytes.Bytes.into_vec(move out))
-}
-
-/// The fields of a `multipart/form-data` body.
-pub struct Form { priv boundary: str, priv parts: std.bytes.Bytes }
-
-pub fn Form.new() -> Form needs { base.crypto.Native } {
-    let groups: Vec<str> = []
-    for _ in 0..4 {
-        let n = base.crypto.random_u64()
-        groups.push(std.text.fmt_hex_u64(n, 16))
-    }
-    Form { boundary: std.text.join(groups, "-"), parts: std.bytes.Bytes.new() }
-}
-
-/// Adds a field. `name` must be plain ASCII letters, digits, `-` or `_`.
-pub fn Form.part(mut f: Form, name: str, data: [u8], content_type: Option<str> = .None, file_name: Option<str> = .None) {
-    assert is_name(name)
-    f.parts.push_str("--${f.boundary}\r\nContent-Disposition: form-data; name=\"$name\"")
-    if file_name is .Some(file) {
-        f.parts.push_str("; filename=\"")
-        for b in bytes_of(file) {
-            if b == '\\' || b == '"' || b == '\r' || b == '\n' { f.parts.push_byte('\\') }
-            f.parts.push_byte(b)
-        }
-        f.parts.push_str("\"")
-    }
-    if content_type is .Some(t) { f.parts.push_str("\r\nContent-Type: $t") }
-    f.parts.push_str("\r\n\r\n")
-    f.parts.push_bytes(data)
-    f.parts.push_str("\r\n")
-}
-
 priv fn basic(user: str, password: str) -> str {
     let raw = "$user:$password"
     "Basic ${std.enc.base64_str(raw, .Standard)}"

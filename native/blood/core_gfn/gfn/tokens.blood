@@ -202,23 +202,3 @@ pub fn ServiceError.response(context: str, status: u16, body: [u8]) -> ServiceEr
     }
     ServiceError { code: if status == 401 { "http_unauthorized" } else { "upstream_error" }, message }
 }
-
-/// Who a bug report comes from: a chosen user name, else the email address.
-pub fn bug_report_identity(user: AuthUser, provider: LoginProvider) -> core_app.json.Value {
-    let email = core_services.text.trim(user.email ?? "").to_owned()
-    let name = core_services.text.trim(user.display_name).to_owned()
-    let derived = !email.is_empty() && email.split("@")[0] == name
-    let named = !name.is_empty() && name != "User" && !derived
-    let basis = if named { "username" } else if !email.is_empty() { "email" } else { "none" }
-    let reporter: core_app.json.Value = if named { core_app.json.string(name) } else if !email.is_empty() { core_app.json.string(email) } else { .Null }
-    core_app.json.Object.new()
-        .with("userId", core_app.json.string(user.user_id))
-        .with("providerIdpId", core_app.json.string(provider.idp_id))
-        .with("providerCode", core_app.json.string(provider.code))
-        .with("providerName", core_app.json.string(provider.display_name))
-        .with("reporter", move reporter)
-        .with("reporterBasis", core_app.json.string(basis))
-        .with("alliancePartner", core_app.json.bool(is_alliance_provider(provider.code)))
-        .with("membershipTier", core_app.json.string(user.membership_tier))
-        .into_value()
-}

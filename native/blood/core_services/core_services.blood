@@ -1,13 +1,5 @@
-/// Push, Discord, diagnostics, analytics, reports and community services for opennow-core.
+/// Push, Discord, diagnostics and community services for opennow-core.
 namespace core_services
 
 /// Milliseconds since the Unix epoch, or zero while the clock is set before it.
 pub fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
-
-/// `std::env::consts::OS`.
-pub fn os_name() -> str {
-    match std.os.target() { .Linux => "linux", .MacOs => "macos", .Windows => "windows", _ => "" }
-}
-
-/// `std::env::consts::ARCH`.
-pub fn arch_name() -> str { if std.os.host_cpu() is .Aarch64 { "aarch64" } else { "x86_64" } }

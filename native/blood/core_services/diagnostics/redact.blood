@@ -1,4 +1,4 @@
-/// Redaction shared by every diagnostics surface: log lines, exports, snapshots and bug reports.
+/// Redaction shared by every diagnostics surface: log lines, exports and snapshots.
 namespace core_services.diagnostics
 
 /// The credential, URL and home-path pattern of `redact_trace` in `diagnostics.rs`, unchanged.

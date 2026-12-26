@@ -116,7 +116,10 @@ pub fn Core.run(c: Core, move request: Request, token: core_app.requests.Cancell
     let result = try c.dispatch_live(request)
     let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
     c.diagnostics.record("rpc", request.method, "${outcome_text(request, result)} durationMs=$elapsed_ms")
-    c.observe_reporting(request, result)
+    if request.method == "session.create" {
+        let title = request.params.index("title").str_or("")
+        c.diagnostics.record("activity", "game_launch", "title=$title appId=${request.params.index("appId").str_or("")}")
+    }
     let Request { core, id, method, output, .. } = move request
     defer Shared.release_with(move core) { move last => last.release() }
     let cancelled = token.cancelled()
