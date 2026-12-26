@@ -723,6 +723,8 @@ pub fn serve(program: &str, scenario: &str, seed: u64) {
                 server.frame(rng, n % 50 == 0, 200 + rng_length(n));
                 server.write(server.audio, MediaTime::new(n * 960, Frequency::FORTY_EIGHT_KHZ), vec![0xf8, n as u8, 1]);
             }
+            // The request makes the client drop every frame that is still on its way.
+            server.until(5, &format!(" {} 90000 ", server.timestamp));
             let mid = server.video.to_string();
             server.ask(&format!("keyframe {mid}"));
             server.run(1_300);
