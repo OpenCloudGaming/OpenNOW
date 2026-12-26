@@ -42,11 +42,18 @@ for both workspaces, including Git dependencies and their submodules. Downloads 
 compilation. The Flatpak build has no network access and uses the generated sources under
 `build/flatpak/cargo`. Do not commit that directory.
 
-The package downloads a checksum-pinned FFmpeg source archive before entering the build
-sandbox. Both architectures use the FFmpeg 9.0.3 release tarball. On ARM64 the build applies
-the V4L2 request hwaccel patches from `native/opennow-streamer/vendor/ffmpeg-sys-next/patches`,
+The build uses the Blood backend in `native/blood` and needs Cargo only for the license report. The
+manifest names everything Blood needs, so `flatpak-builder` downloads it before entering the build
+sandbox: the Blood compiler for each architecture, its packages, OpenSSL, SDL2 and OpenH264.
+Each has a checksum, or a commit in the case of the packages, whose content the compiler checks
+against `native/blood/package.lock`. `test_flatpak.py` fails when one of these versions differs from
+the one the other builds use. To package the Rust backend instead, add
+`-DOPENNOW_BLOOD_BACKEND=OFF` to the `config-opts` of the `opennow` module.
+
+The package also downloads a checksum-pinned FFmpeg source archive. Both architectures use the
+FFmpeg 9.0.3 release tarball. On ARM64 the build applies the V4L2 request hwaccel patches from `native/opennow-streamer/vendor/ffmpeg-sys-next/patches`,
 the same ones the native ARM64 packages use. `OPENNOW_FFMPEG_ARCHIVE`
-tells the existing bundled-FFmpeg build to extract that archive into its private build
+tells `native/blood/ffmpeg.sh`, or the Rust build, to extract that archive into its private build
 directory instead of fetching Git sources. Decoder features and GPU presentation stay
 the same as the native package.
 
@@ -66,7 +73,8 @@ flatpak install --user -y ./OpenNOW-x86_64.flatpak
 flatpak run io.github.opencloudgaming.OpenNOW
 ```
 
-The bundle includes OpenNOW, SDL3, and the native core and streamer with bundled FFmpeg.
+The bundle includes OpenNOW, SDL3, and the native core and streamer with bundled FFmpeg, SDL2,
+Opus and OpenH264.
 Flatpak downloads the shared KDE runtime, including Qt, from Flathub when needed.
 The bundle is not a fully offline installer. Recipients need internet access for the first
 installation and working host graphics drivers. They do not need the SDK or build tools.
@@ -78,6 +86,10 @@ flatpak install --user -y build/flatpak/OpenNOW-x86_64.flatpak
 python3 opennow-qt/packaging/verify_flatpak.py
 flatpak run io.github.opencloudgaming.OpenNOW
 ```
+
+On a build machine, `opennow-qt/packaging/verify_flatpak_keyring.py` also checks that the installed
+core saves a made-up sign-in in a real keyring, reads it back and removes it. Run it in a session bus
+of its own, as described at the top of the file, and never on your own desktop session.
 
 The verification command checks the installed streamer's VAAPI and FFmpeg capabilities,
 external update handling, the acceptance verifier, and Qt startup without a display. For playback validation, log in

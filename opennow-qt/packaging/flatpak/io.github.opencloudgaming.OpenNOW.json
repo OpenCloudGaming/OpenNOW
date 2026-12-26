@@ -50,12 +50,17 @@
                 "-DBUILD_TESTING=OFF"
             ],
             "build-options": {
-                "append-path": "/usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin",
+                "append-path": "/run/build/opennow/blood-toolchain:/usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin",
                 "env": {
+                    "BLOOD_OFFLINE": "1",
+                    "BLOOD_PKG_OFFICIAL_REPO": "/run/build/opennow/blood-packages",
                     "CARGO_HOME": "/run/build/opennow/cargo",
                     "CARGO_NET_OFFLINE": "true",
                     "LIBCLANG_PATH": "/usr/lib/sdk/llvm20/lib",
-                    "OPENNOW_FFMPEG_ARCHIVE": "/run/build/opennow/ffmpeg-source.tar"
+                    "OPENNOW_FFMPEG_ARCHIVE": "/run/build/opennow/ffmpeg-source.tar",
+                    "OPENNOW_OPENH264_SOURCE": "/run/build/opennow/openh264-source",
+                    "OPENNOW_OPENSSL_ARCHIVE": "/run/build/opennow/openssl-source.tar.gz",
+                    "OPENNOW_SDL2_SOURCE": "/run/build/opennow/sdl2-source"
                 }
             },
             "sources": [
@@ -79,6 +84,12 @@
                 },
                 {
                     "type": "dir",
+                    "path": "../../../native/blood",
+                    "dest": "native/blood",
+                    "skip": [".blood", "base/vendor", "hid/parity/target", "out", "platform/parity/target"]
+                },
+                {
+                    "type": "dir",
                     "path": "../../../locales",
                     "dest": "locales"
                 },
@@ -94,6 +105,48 @@
                     "type": "dir",
                     "path": "../../../build/flatpak/cargo",
                     "dest": "cargo"
+                },
+                {
+                    "type": "archive",
+                    "only-arches": ["x86_64"],
+                    "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
+                    "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a",
+                    "strip-components": 0,
+                    "dest": "blood-toolchain"
+                },
+                {
+                    "type": "archive",
+                    "only-arches": ["aarch64"],
+                    "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-arm64.tar.gz",
+                    "sha256": "d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e",
+                    "strip-components": 0,
+                    "dest": "blood-toolchain"
+                },
+                {
+                    "type": "git",
+                    "url": "https://github.com/anomalyco/blood.git",
+                    "tag": "v0.0.23",
+                    "commit": "f3fc22cb0beab5bef698feaf274a7d472deb61af",
+                    "dest": "blood-packages"
+                },
+                {
+                    "type": "file",
+                    "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz",
+                    "sha256": "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a",
+                    "dest-filename": "openssl-source.tar.gz"
+                },
+                {
+                    "type": "archive",
+                    "url": "https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz",
+                    "sha256": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165",
+                    "dest": "sdl2-source"
+                },
+                {
+                    "type": "archive",
+                    "archive-type": "tar-gzip",
+                    "url": "https://static.crates.io/crates/openh264-sys2/openh264-sys2-0.9.8.crate",
+                    "sha256": "6ada29a4cadc13d4d326737af87c13e224210d7d99fe47594e9f3f9b0102fd70",
+                    "dest": "openh264-source"
                 },
                 {
                     "type": "file",
