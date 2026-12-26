@@ -3,12 +3,15 @@ namespace platform
 
 shareable extern service SdlProbe {
     @indirect fn push(fp: u64, @ptr event: [u32]) -> i32;
+    @indirect fn set_target(fp: u64, renderer: u64, texture: u64) -> i32;
     @indirect fn read_pixels(fp: u64, renderer: u64, area: u64, format: u32, @ptr mut pixels: [u8], pitch: i32) -> i32;
 }
 
 bundle WindowBench = { Host, SdlWindowCalls, SdlProbe }
 
-struct Probe { sdl: SdlVideo, push: u64, read_pixels: u64 }
+priv const TARGET_TEXTURE: i32 = 2
+
+struct Probe { sdl: SdlVideo, push: u64, set_target: u64, read_pixels: u64 }
 
 /// SDL on the video driver `driver`. Skips the test where our SDL is not built.
 fn probe(driver: std.ffi.CStr) -> Option<Probe> needs { WindowBench, std.test.Asserts } fails { MediaError } {
@@ -16,7 +19,10 @@ fn probe(driver: std.ffi.CStr) -> Option<Probe> needs { WindowBench, std.test.As
         std.test.skip(e.message)
         return .None
     } }
-    let found = Probe { sdl: SdlVideo.open()?, push: native_symbol(library, c"SDL_PushEvent")?, read_pixels: native_symbol(library, c"SDL_RenderReadPixels")? }
+    let found = Probe {
+        sdl: SdlVideo.open()?, push: native_symbol(library, c"SDL_PushEvent")?
+        set_target: native_symbol(library, c"SDL_SetRenderTarget")?, read_pixels: native_symbol(library, c"SDL_RenderReadPixels")?
+    }
     let _ = SdlWindowCalls.hint(found.sdl.hint, c"SDL_VIDEODRIVER", driver)
     .Some(found)
 }
@@ -61,6 +67,9 @@ priv fn draw_in(w: StreamWindow, p: Probe, format: platform_linux.StreamFormat) 
     assert w.size() == Extent { width: 320, height: 240 }
     let r = WindowRenderer.open(w)?
     defer r.release(w.sdl)
+    // A window's pixels are undefined once shown, a texture's are not. The renderer frees this one.
+    let canvas = SdlWindowCalls.create_texture(w.sdl.create_texture, r.renderer, PIXEL_RGBA32, TARGET_TEXTURE, 320, 240)
+    assert canvas != 0 && SdlProbe.set_target(p.set_target, r.renderer, canvas) == 0
     // Red in BT.601 with limited range, 16:9 in a 4:3 window.
     r.show(w.sdl, plain_picture(64, 36, 81, 90, 240))?
     assert r.shown == .Some(Extent { width: 64, height: 36 })

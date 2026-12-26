@@ -25,19 +25,23 @@ struct Showing { backends: Vec<str>, notes: Vec<str>, problems: Vec<str> }
 
 priv fn Showing.require(mut s: Showing, what: str, done: Result<(), MediaError>) { if done is .Err(e) { s.problems.push("$what: ${e.message}") } }
 
-/// Feeds the clip until the window shows a picture, or for ten seconds.
-priv fn Asker.play(a: Asker, sink: MediaSink, mut showing: Showing) needs { Host } {
-    let index = 0u64
+/// Sends the clip's pictures from `next` on, then one for each keyframe asked for, until the window shows a picture, or for
+/// ten seconds.
+priv fn Asker.play(a: Asker, sink: MediaSink, next: u64, mut showing: Showing) needs { Host } {
+    let index = next
+    let asked = false
     for _ in 0..100 {
-        if index < CLIP.len() {
+        if index < CLIP.len() || asked {
             let unit: Vec<u8> = []
-            if (try unit.push_hex_decoded(CLIP[index])).is_ok() { let _ = sink.push(frame_of(.H264, index.to_u32() + 1, unit, true)) }
+            if (try unit.push_hex_decoded(CLIP[index % CLIP.len()])).is_ok() { let _ = sink.push(frame_of(.H264, index.to_u32() + 1, unit, true)) }
             index += 1
+            asked = false
         }
         while a.feedback.recv_timeout(100_000_000) is .Ok(report) {
             match report {
                 .PlaybackStarted { backend } => return showing.backends.push(backend)
                 .BackendFallback { from, to, reason } => showing.notes.push("$from -> $to: $reason")
+                .RequestKeyframe { .. } => asked = true
                 .OutputError { message } => showing.problems.push("output: $message")
                 .DecoderError { codec, message } => showing.problems.push("$codec: $message")
                 _ => ()
@@ -94,10 +98,10 @@ priv fn Asker.watch(a: Asker, midway: Midway) -> Showing needs { Host } {
         }
     }
     let sink = session.sink()
-    a.play(sink, mut showing)
+    a.play(sink, 0, mut showing)
     if midway == .Breaks {
         let _ = sink.push(frame_of(.H264, 9, [], true))
-        a.play(sink, mut showing)
+        a.play(sink, CLIP.len(), mut showing)
     }
     if midway == .Pauses && (try a.pause_often(session, sink, mut showing)).is_err() { showing.problems.push("the clip is not hexadecimal") }
     let control = session.control()
@@ -174,7 +178,8 @@ test "a session decodes in software and shows in a window of its own" {
 @target(os: "linux")
 test "a session's Linux decoder may fail to start, or half way, and software goes on" {
     provide { std.sys.Host, std.Unsafe } { provide { SessionBench } {
-        for (preference, breaks) in [(platform_linux.DecoderPreference.VaApiOnly, false), (.SoftwareOnly, true)] {
+        // Only an Android phone has MediaCodec, so it never starts here.
+        for (preference, breaks) in [(platform_linux.DecoderPreference.MediaCodecOnly, false), (.SoftwareOnly, true)] {
             let .Some(s) = show_session(c"dummy", LinuxVideoSelection { path: .Hardware(preference), use_vulkan_output: false, fallback_reason: .None }, if breaks { .Breaks } else { .Nothing })? else { return }
             log_showing(s)
             assert s.problems.is_empty() && s.notes.len() == 1
