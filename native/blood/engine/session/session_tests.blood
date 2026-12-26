@@ -281,6 +281,20 @@ test "the transport's own recovery is the only one while it owns the stall" {
     }
 }
 
+test "video the decoder was never given asks for a keyframe, without sorting the stage samples on every turn" {
+    provide { Threads } {
+        // Still new for the whole test, so the video never counts as stopped.
+        let stages = transport.FrameStageTimings { last_assembled_at: .Some(engine.time.now().ns + 60 * SECOND), assembled_frames_total: 12 }
+        let r = start(bench(0, Seen { policy: millis(500, 8000, 8000), stages: .Some(stages) })?)
+        let events: Vec<std.json.Value> = []
+        assert r.collect(.Some(report(1, 4, 4, 0, ago(5000))), 6, mut events, { s, _ => s.keyframes > 0 })
+        assert r.collect(.None, 1, mut events, { _, out => mentions(out, "Decoder produced no frame for ") && mentions(out, " with 0 frame(s) outstanding; requested a keyframe") })
+        // Once to see that there are samples, then once for each telemetry message.
+        assert r.bench.probe.with({ mut s => s.stage_reads }) <= 10
+        r.stop().release()
+    }
+}
+
 test "an idle decoder with nothing outstanding never escalates" {
     provide { Threads } {
         let r = start(bench(0, Seen { policy: millis(100, 100, 8000) })?)

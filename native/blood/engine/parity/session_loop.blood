@@ -51,6 +51,7 @@ priv layer Recorder(move book: Notebook): engine.session.SessionLink {
     fn network_metrics() -> Option<transport.NetworkMetrics> { .None }
     fn socket_receive_bytes() -> Option<u64> { .None }
     fn frame_stage_timings() -> Option<transport.FrameStageTimings> { .None }
+    fn last_assembled_at() -> Option<std.time.Instant> { .None }
     fn decode_progress_policy() -> engine.DecodeProgressPolicy {
         engine.DecodeProgressPolicy { stall: std.time.seconds(8), keyframe_grace: std.time.seconds(8), recovery_grace: std.time.seconds(8) }
     }

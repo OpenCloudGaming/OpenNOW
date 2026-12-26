@@ -49,6 +49,9 @@ layer SessionLink.Live(live: LiveSession): SessionLink needs { protocol.log.LogS
         let timings = live.feedback.with({ mut f => f.frame_stage_timings() })
         if timings.is_empty() { .None } else { .Some(timings) }
     }
+    fn last_assembled_at() -> Option<std.time.Instant> {
+        match live.feedback.with({ mut f => f.last_assembled_frame_at() }) { .Some(ns) => .Some(std.time.Instant { ns }), .None => .None }
+    }
     fn decode_progress_policy() -> engine.DecodeProgressPolicy {
         let limit = std.time.millis(engine.rtsp.VIDEO_TIMEOUT_MS.to_i64())
         engine.DecodeProgressPolicy { stall: limit, keyframe_grace: limit, recovery_grace: limit }

@@ -111,7 +111,8 @@ priv fn FeedbackState.watch_decoder(mut st: FeedbackState, s: SessionScope) -> b
     }
     let last_assembled_at: Option<std.time.Instant> = .None
     if sample.in_flight == 0 {
-        if SessionLink.frame_stage_timings() is .Some(stage) && stage.last_assembled_at is .Some(ns) { last_assembled_at = .Some(std.time.Instant { ns }) }
+        if !st.stages_measured { st.stages_measured = SessionLink.frame_stage_timings().is_some() }
+        if st.stages_measured { last_assembled_at = SessionLink.last_assembled_at() }
     }
     let policy = SessionLink.decode_progress_policy()
     match st.decode_progress.poll(sample, st.transport_stalled, last_assembled_at, engine.time.now(), policy) {

@@ -26,7 +26,9 @@ pub service SessionLink {
     fn ping_ms() -> Option<f64>;
     fn network_metrics() -> Option<transport.NetworkMetrics>;
     fn socket_receive_bytes() -> Option<u64>;
+    /// Sorts the last samples of every stage, so it is not for each turn of the loop.
     fn frame_stage_timings() -> Option<transport.FrameStageTimings>;
+    fn last_assembled_at() -> Option<std.time.Instant>;
     fn decode_progress_policy() -> engine.DecodeProgressPolicy;
     fn request_keyframe();
     fn cut_recording(reason: protocol.RecordingCutReason);

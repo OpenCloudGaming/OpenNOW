@@ -22,6 +22,8 @@ struct FeedbackState {
     decode_progress: engine.DecodeProgressWatchdog
     decode_recovery_deadline: Option<std.time.Instant> = .None
     transport_stalled: bool = false
+    /// Whether any stage has a sample. Once one has, it always will.
+    stages_measured: bool = false
     last_decoder_error: Option<str> = .None
 }
 

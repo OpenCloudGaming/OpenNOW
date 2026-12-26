@@ -15,6 +15,7 @@ struct Seen {
     ping_ms: Option<f64> = .None
     socket_bytes: Option<u64> = .None
     stages: Option<transport.FrameStageTimings> = .None
+    stage_reads: u64 = 0
     policy: engine.DecodeProgressPolicy = millis(8000, 8000, 8000)
     pointer: PointerLock = .Failed { message: "native media runtime is unavailable" }
 }
@@ -58,7 +59,15 @@ layer SessionLink.Fake(move probe: Probe): SessionLink {
     fn ping_ms() -> Option<f64> { probe.with({ mut seen => seen.ping_ms }) }
     fn network_metrics() -> Option<transport.NetworkMetrics> { .None }
     fn socket_receive_bytes() -> Option<u64> { probe.with({ mut seen => seen.socket_bytes }) }
-    fn frame_stage_timings() -> Option<transport.FrameStageTimings> { probe.with({ mut seen => seen.stages }) }
+    fn frame_stage_timings() -> Option<transport.FrameStageTimings> {
+        probe.with({ mut seen =>
+            seen.stage_reads += 1
+            seen.stages
+        })
+    }
+    fn last_assembled_at() -> Option<std.time.Instant> {
+        probe.with({ mut seen => if seen.stages is .Some(stages) && stages.last_assembled_at is .Some(ns) { Option<std.time.Instant>.Some(std.time.Instant { ns }) } else { .None } })
+    }
     fn decode_progress_policy() -> engine.DecodeProgressPolicy { probe.with({ mut seen => seen.policy }) }
     fn request_keyframe() { probe.with({ mut seen => seen.keyframes += 1 }) }
     fn cut_recording(reason: protocol.RecordingCutReason) { probe.with({ mut seen => seen.cuts.push(reason) }) }
