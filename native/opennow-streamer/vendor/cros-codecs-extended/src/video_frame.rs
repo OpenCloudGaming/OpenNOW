@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#[cfg(feature = "vaapi")]
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::fmt::Debug;
 #[cfg(any(feature = "vaapi", feature = "v4l2"))]
@@ -73,7 +75,7 @@ pub trait VideoFrame: Send + Sync + Sized + Debug + 'static {
     #[cfg(feature = "vaapi")]
     type MemDescriptor: SurfaceMemoryDescriptor;
     #[cfg(feature = "vaapi")]
-    type NativeHandle: Equivalent<Surface<Self::MemDescriptor>>;
+    type NativeHandle: Borrow<Surface<Self::MemDescriptor>> + Into<Surface<Self::MemDescriptor>>;
 
     fn fourcc(&self) -> Fourcc;
 

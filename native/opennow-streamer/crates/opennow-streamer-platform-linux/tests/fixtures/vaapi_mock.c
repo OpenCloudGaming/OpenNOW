@@ -65,7 +65,8 @@ VAStatus vaDestroyContext(VADisplay display, VAContextID id) { return VA_STATUS_
 VAStatus vaCreateSurfaces(VADisplay display, unsigned int format, unsigned int width,
                           unsigned int height, VASurfaceID *ids, unsigned int count,
                           VASurfaceAttrib *attributes, unsigned int attribute_count) {
-    for (unsigned int index = 0; index < count; index++) ids[index] = index + 1;
+    static VASurfaceID created;
+    for (unsigned int index = 0; index < count; index++) ids[index] = ++created;
     return VA_STATUS_SUCCESS;
 }
 
