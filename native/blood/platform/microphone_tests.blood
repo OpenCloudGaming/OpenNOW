@@ -168,7 +168,12 @@ test "a waiting encoder wakes for a frame and for the stop" {
         match move spawned {
             .Ok(worker) => {
                 let now = std.time.Instant { ns: std.sys.Clock.now() }
-                session.link.push_pcm(tone(1), 0, now, now)
+                // A push that finds the encoder looking at the queue loses its frame.
+                loop {
+                    let lost = receiver.status().dropped_pcm_frames
+                    session.link.push_pcm(tone(1), 0, now, now)
+                    if receiver.status().dropped_pcm_frames == lost { break }
+                }
                 while session.link.state.with_mutex({ s => !s.pcm.is_empty() }) { std.sys.Clock.sleep(std.time.millis(1)) }
                 session.release()
                 assert std.sys.Thread.join(move worker) == 1
