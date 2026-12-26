@@ -3,11 +3,7 @@
 
 usage: keyring_compare.py RUST_PROGRAM BLOOD_PROGRAM [ROUNDS] [SEED]
 
-Run it inside a private session bus with an unlocked keyring, never the person's own:
-
-    HOME=$(mktemp -d) dbus-run-session -- bash -c '
-      echo -n test | gnome-keyring-daemon --unlock --components=secrets
-      python3 keyring_compare.py RUST_PROGRAM BLOOD_PROGRAM'
+Run it with with_keyring.sh, which gives it a private session bus and unlocked GNOME keyring, never the person's own.
 """
 import json, os, random, subprocess, sys, tempfile
 
