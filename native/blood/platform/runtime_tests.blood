@@ -321,7 +321,7 @@ test "two sessions in a row decode in software when the settings ask for it" {
                 .Ok(running) => running,
                 .Err(e) => {
                     // This machine has no FFmpeg 9 or no sound output.
-                    platform_linux.sys.log("SKIPPED a runtime session test: ${e.message}")
+                    std.test.skip(e.message)
                     break
                 }
             }

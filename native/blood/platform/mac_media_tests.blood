@@ -219,7 +219,7 @@ test "pausing and stopping a macOS session reach the thread that owns its decode
 test "a macOS session decodes a stream and hands its pictures to Qt" {
     provide { std.sys.Host, std.Unsafe } { provide { MediaHost } {
         if !platform_macos.probe_h264_hardware() {
-            std.sys.Stdio.eprintln("SKIPPED the macOS session test: no H.264 decoder")
+            std.test.skip("no H.264 decoder")
             return
         }
         let feedback = std.sync.Channel.unbounded<MediaFeedback>()

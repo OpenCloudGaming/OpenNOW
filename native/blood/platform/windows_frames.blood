@@ -231,7 +231,7 @@ priv fn D3d11Decoder.draw(mut d: D3d11Decoder, id: u64, context: GraphicsContext
 }
 
 fn D3d11Decoder.color_change(mut d: D3d11Decoder, actual: platform_windows.VideoPixelFormat) -> Option<MediaFeedback> {
-    if d.reported is .Some(known) && known == actual { return .None }
+    if d.reported == .Some(actual) { return .None }
     d.reported = .Some(actual)
     .Some(.ColorFormatChanged { requested: windows_color_quality(d.format.pixel_format), actual: windows_color_quality(actual) })
 }

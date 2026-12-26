@@ -70,7 +70,7 @@ sound device. Its two threads empty the queues, as in Rust.
 
 ## Tests
 
-Some tests need more than the package, and say `SKIPPED` without it:
+Some tests need more than the package. Without it they count as skipped, and `--show-output` says why:
 
 - The live Linux sessions need FFmpeg 9 and a sound output. See `platform_linux/README.md`.
 - The live macOS session needs a Mac with a hardware H.264 decoder. Its decisions are tested on every system.

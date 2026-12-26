@@ -10,22 +10,15 @@ bundle WindowBench = { Host, SdlWindowCalls, SdlProbe }
 
 struct Probe { sdl: SdlVideo, push: u64, read_pixels: u64 }
 
-/// SDL on the video driver `driver`, or nothing where our SDL is not built.
-fn probe(driver: std.ffi.CStr) -> Option<Probe> needs { WindowBench } {
-    match try open_probe(driver) {
-        .Ok(found) => .Some(found)
-        .Err(e) => {
-            platform_linux.sys.log("SKIPPED a window test: ${e.message}")
-            .None
-        }
-    }
-}
-
-priv fn open_probe(driver: std.ffi.CStr) -> Probe needs { WindowBench } fails { MediaError } {
-    let library = open_native("opennow-sdl2", [])?
+/// SDL on the video driver `driver`. Skips the test where our SDL is not built.
+fn probe(driver: std.ffi.CStr) -> Option<Probe> needs { WindowBench, std.test.Asserts } fails { MediaError } {
+    let library = open_native("opennow-sdl2", []) catch { e => {
+        std.test.skip(e.message)
+        return .None
+    } }
     let found = Probe { sdl: SdlVideo.open()?, push: native_symbol(library, c"SDL_PushEvent")?, read_pixels: native_symbol(library, c"SDL_RenderReadPixels")? }
     let _ = SdlWindowCalls.hint(found.sdl.hint, c"SDL_VIDEODRIVER", driver)
-    found
+    .Some(found)
 }
 
 fn window_on(p: Probe, settings: WindowSettings, flags: u32) -> StreamWindow needs { WindowBench } fails { MediaError } {
@@ -90,7 +83,7 @@ priv fn draw_in(w: StreamWindow, p: Probe, format: platform_linux.StreamFormat) 
 
 test "draws pictures in the middle of the window, with black bars" {
     provide { std.sys.Host, std.Unsafe } { provide { WindowBench } {
-        let .Some(p) = probe(c"dummy") else { return }
+        let .Some(p) = probe(c"dummy")? else { return }
         let format = platform_linux.StreamFormat.video_default(40, 32)?
         let w = window_on(p, WindowSettings {}, WINDOW_BORDERLESS)?
         assert w.sdl.driver_name() == "dummy" && w.native() == .Unknown
@@ -135,7 +128,7 @@ priv fn use_window(p: Probe, cursors: u64) needs { WindowBench } fails { MediaEr
 
 test "SDL's events reach the stream, and server cursors reach SDL" {
     provide { std.sys.Host, std.Unsafe } { provide { WindowBench } {
-        let .Some(p) = probe(c"dummy") else { return }
+        let .Some(p) = probe(c"dummy")? else { return }
         // This display has no system cursors.
         use_window(p, 1)?
     } }
@@ -147,11 +140,11 @@ test "the window works on a real X server" {
         let turn = x_server_turn()
         if turn.is_none() {
             end_turn(move turn)
-            platform_linux.sys.log("SKIPPED a window test: no DISPLAY")
+            std.test.skip("no DISPLAY")
             return
         }
         defer end_turn(move turn)
-        let .Some(p) = probe(c"x11") else { return }
+        let .Some(p) = probe(c"x11")? else { return }
         use_window(p, 2)?
         let format = platform_linux.StreamFormat.video_default(40, 32)?
         let w = window_on(p, WindowSettings {}, WINDOW_BORDERLESS)?

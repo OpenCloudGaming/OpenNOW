@@ -86,14 +86,17 @@ priv fn Asker.watch(a: Asker, breaks: bool) -> Showing needs { Host } {
 }
 
 /// Runs a session on SDL's `driver`, or says why this machine cannot.
-priv fn show_session(driver: std.ffi.CStr, selection: LinuxVideoSelection, breaks: bool) -> Option<Showing> needs { SessionBench, std.sys.Env } fails { MediaError } {
-    let .Some(_) = probe(driver) else { return .None }
+priv fn show_session(driver: std.ffi.CStr, selection: LinuxVideoSelection, breaks: bool) -> Option<Showing> needs { SessionBench, std.sys.Env, std.test.Asserts } fails { MediaError } {
+    let .Some(_) = probe(driver)? else { return .None }
     if openh264_library().is_none() { return .None }
     let created = match move (try create_runtime()) {
         .Ok(pair) => pair
         .Err(e) => {
             // The tests' thread is not the main one.
-            if std.os.target() is .MacOs { return .None }
+            if std.os.target() is .MacOs {
+                std.test.skip(e.message)
+                return .None
+            }
             fail e
         }
     }
@@ -161,7 +164,7 @@ test "a session shows on a real X server, through Vulkan where it can" {
         let turn = x_server_turn()
         if turn.is_none() {
             end_turn(move turn)
-            platform_linux.sys.log("SKIPPED a window test: no DISPLAY")
+            std.test.skip("no DISPLAY")
             return
         }
         defer end_turn(move turn)

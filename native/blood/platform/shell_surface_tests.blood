@@ -17,11 +17,11 @@ test "the window moves into another window of a real X server, and says when it 
         let turn = x_server_turn()
         if turn.is_none() {
             end_turn(move turn)
-            platform_linux.sys.log("SKIPPED a window test: no DISPLAY")
+            std.test.skip("no DISPLAY")
             return
         }
         defer end_turn(move turn)
-        let .Some(p) = probe(c"x11") else { return }
+        let .Some(p) = probe(c"x11")? else { return }
         let w = window_on(p, WindowSettings {}, WINDOW_BORDERLESS)?
         let shell = SdlWindowCalls.create_window(p.sdl.create_window, c"Shell", 0, 0, 640, 480, 0)
         let result = try move_in(w, p.sdl, shell)

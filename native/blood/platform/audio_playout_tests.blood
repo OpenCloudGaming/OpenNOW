@@ -46,5 +46,5 @@ test "a short burst does not resample and clear resets recovery" {
     audio.clear()
     assert audio.high_frames == 0
     assert !audio.recovering
-    assert audio.is_empty()
+    assert audio.len == 0
 }

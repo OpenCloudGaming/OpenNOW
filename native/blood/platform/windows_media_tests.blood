@@ -7,7 +7,10 @@ priv fn compressed(timestamp_100ns: i64, key_frame: bool) -> platform_windows.En
     platform_windows.EncodedVideoFrame { codec: .H264, data: [0, 0, 0, 1, if key_frame { 0x65 } else { 0x41 }], timestamp_100ns, duration_100ns: 166_667, key_frame, reset_decoder: key_frame }
 }
 
-priv fn admit(mut s: D3d11Submission, at: u64, key_frame: bool) -> D3d11Admit { s.push(compressed(at.to_i64(), key_frame)) catch { _ => D3d11Admit { queued: false, dropped: 999, needs_graphics: false, preserved_keyframe: false } } }
+priv fn admit(mut s: D3d11Submission, at: u64, key_frame: bool) -> D3d11Admit {
+    let .Ok(admitted) = (try s.push(compressed(at.to_i64(), key_frame))) else { assert false }
+    admitted
+}
 
 priv const TAKEN: D3d11Admit = D3d11Admit { queued: true, dropped: 0, needs_graphics: true, preserved_keyframe: false }
 priv const DEFERRED: D3d11Admit = D3d11Admit { queued: false, dropped: 1, needs_graphics: true, preserved_keyframe: true }
@@ -87,11 +90,9 @@ test "a changed colour format is reported once" {
     provide { std.Unsafe } { provide { MediaHost } {
         let core = D3d11Core.new(MediaStreamConfig { color_quality: .TenBit420, ..MediaStreamConfig.new() }, ready.sink())
         defer core.release()
-        core.decoder.with_mutex { mut d =>
-            assert d.color_change(.Nv12) == .Some(.ColorFormatChanged { requested: .TenBit420, actual: .EightBit420 })
-            assert d.color_change(.Nv12).is_none()
-            assert d.color_change(.P010) == .Some(.ColorFormatChanged { requested: .TenBit420, actual: .TenBit420 })
-        }
+        let (first, again, other) = core.decoder.with_mutex { mut d => (d.color_change(.Nv12), d.color_change(.Nv12), d.color_change(.P010)) }
+        assert first == .Some(.ColorFormatChanged { requested: .TenBit420, actual: .EightBit420 }) && again.is_none()
+        assert other == .Some(.ColorFormatChanged { requested: .TenBit420, actual: .TenBit420 })
     } }
 }
 
@@ -112,7 +113,7 @@ test "the frame duration follows the timestamps, not the negotiated frame rate" 
 }
 
 /// A notifier without a decoder or a drawing Qt, and what it reports.
-priv fn with_notifier(check: |D3d11Notifier, std.sync.Channel<MediaFeedback>| -> ()) needs { std.sys.Clock, MediaHost } {
+priv fn with_notifier<R>(check: |D3d11Notifier, std.sync.Channel<MediaFeedback>| -> R) -> R needs { std.sys.Clock, MediaHost } {
     let feedback = std.sync.Channel.unbounded<MediaFeedback>()
     let host = std.sync.Channel.unbounded<HostCommand>()
     let ready = std.sync.Channel.new<()>(1)
@@ -123,17 +124,18 @@ priv fn with_notifier(check: |D3d11Notifier, std.sync.Channel<MediaFeedback>| ->
         pipeline: MediaPipeline.new(OutputBuffers.new(CapturedInputQueue.new()), feedback.sink(), host.sink(), Shared.new_atomic<u64>(0), MediaStreamConfig.new(), .Windows(move media))
         core: move core, frames: move frames, label: Shared.new_mutex(D3d11Label {})
     }
-    check(notifier, feedback)
+    let found = check(notifier, feedback)
     notifier.release()
     graphics.release()
     ready.release()
     feedback.release()
     std.sync.Channel.close_drain(move host) { move command => command.release() }
+    found
 }
 
 test "a stream that Qt does not draw asks for one keyframe per gap" {
     provide { std.Unsafe } { provide { MediaHost } {
-        with_notifier { n, feedback =>
+        let (held, waiting, accepted, asked) = with_notifier { n, feedback =>
             let clock = AdaptiveSampleClock.new(60)
             let deferred = false
             for index in 0..FULL + 6 {
@@ -141,22 +143,22 @@ test "a stream that Qt does not draw asks for one keyframe per gap" {
                 let _ = n.pipeline.video.push(move frame)
                 if n.pipeline.video.pop_packet() is .Some(packet) { n.submit(move packet, mut clock, mut deferred) }
             }
-            assert deferred
+            let held = deferred
             // The decoder takes the keyframe, so the next delta may ask for another.
             n.core.submission.with_mutex { mut waiting => let _ = waiting.pending.pop_front() }
             for index in 20..23u32 {
                 let _ = n.pipeline.video.push(frame_of(.H264, index, [0, 0, 0, 1, 0x41], false))
                 if index == 20 { if n.pipeline.video.pop_packet() is .Some(packet) { n.submit(move packet, mut clock, mut deferred) } }
             }
-            assert !deferred
             let accepted: u64 = 0
             let asked: Vec<str> = []
             while feedback.try_recv() is .Ok(report) {
                 if report is .VideoFrameAccepted { .. } { accepted += 1 }
                 if report is .RequestKeyframe { reason, .. } { asked.push(reason) }
             }
-            assert accepted == FULL
-            assert asked == ["embedded D3D11 decoder dequeued its retained keyframe after a dropped delta"]
+            (held, deferred, accepted, asked)
         }
+        assert held && !waiting && accepted == FULL
+        assert asked == ["embedded D3D11 decoder dequeued its retained keyframe after a dropped delta"]
     } }
 }

@@ -115,7 +115,7 @@ test "stopping twice acts on the window and the sound once" {
         let _ = r.session.pipeline.output.push_audio([0.25, -0.25])
         control.stop()
         assert r.command().is_empty()
-        assert !r.session.pipeline.output.audio.with_mutex { audio => audio.is_empty() }
+        assert !r.session.pipeline.output.audio.with_mutex { audio => audio.len == 0 }
     } }
 }
 
@@ -284,7 +284,7 @@ test "a Linux session decodes a stream and hands its pictures to Qt" {
             .Ok(running) => running,
             .Err(e) => {
                 // This machine has no FFmpeg 9 or no sound output.
-                platform_linux.sys.log("SKIPPED a Linux session test: ${e.message}")
+                std.test.skip(e.message)
                 graphics.shutdown()?
                 return
             }

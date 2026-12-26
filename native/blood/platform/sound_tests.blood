@@ -4,9 +4,6 @@ namespace platform
 
 priv fn device_named(id: str) -> protocol.AudioDevice { protocol.AudioDevice { id: id.clone(), name: id.clone() } }
 
-/// Says why a sound test did not run.
-priv fn skipped(reason: str) needs { platform_linux.sys.C } { platform_linux.sys.log("SKIPPED a sound test: $reason") }
-
 priv fn eventually(done: () -> bool) -> bool needs { std.sys.Clock } {
     for _ in 0..400 {
         if done() { return true }
@@ -15,7 +12,7 @@ priv fn eventually(done: () -> bool) -> bool needs { std.sys.Clock } {
     false
 }
 
-priv fn OutputBuffers.has_played(o: OutputBuffers) -> bool { o.audio.with_mutex { audio => audio.is_empty() } }
+priv fn OutputBuffers.has_played(o: OutputBuffers) -> bool { o.audio.with_mutex { audio => audio.len == 0 } }
 
 /// 10 ms of a 440 Hz tone.
 priv fn hum(start: u64) -> Vec<i16> {
@@ -35,7 +32,7 @@ test "Opus carries a tone from the microphone's encoder to stereo sound, and hid
         let opus = match try OpusLibrary.open() {
             .Ok(found) => found
             .Err(e) => {
-            skipped(e.message)
+            std.test.skip(e.message)
             return
         } }
         let encoder = OpusEncoder.open(opus)?
@@ -68,7 +65,7 @@ test "the decoding thread plays mono on both sides, fills gaps and leaves nothin
         let opus = match try OpusLibrary.open() {
             .Ok(found) => found
             .Err(e) => {
-            skipped(e.message)
+            std.test.skip(e.message)
             return
         } }
         let encoder = OpusEncoder.open(opus)?
@@ -106,11 +103,11 @@ test "a chosen sound output plays, goes on while outputs are listed, and a missi
         let output = OutputBuffers.new(CapturedInputQueue.new())
         defer output.release()
         let devices = match try sdl_audio_devices() { .Ok(found) => found, .Err(e) => {
-            skipped(e.message)
+            std.test.skip(e.message)
             return
         } }
         if devices.is_empty() {
-            skipped("this machine has no sound output; set SDL_AUDIODRIVER=dummy")
+            std.test.skip("this machine has no sound output; set SDL_AUDIODRIVER=dummy")
             return
         }
         let playback = SdlPlayback.start(output, devices[0].id)?
@@ -146,12 +143,14 @@ priv fn MicrophoneReceiver.next_timestamp(r: MicrophoneReceiver) -> u32 needs { 
     fail MicrophoneError { message: "no packet came" }
 }
 
-/// Opens the default microphone, or says why the test is skipped.
-priv fn open_default_microphone(link: MicrophoneLink) -> Option<MicrophoneCapture> needs { MediaHost } {
+/// Opens the default microphone. Skips the test where a library, a sound system or a microphone is missing.
+priv fn open_default_microphone(link: MicrophoneLink) -> Option<MicrophoneCapture> needs { MediaHost, std.test.Asserts } fails { MediaError } {
     match move (try MicrophoneCapture.start("", link, now())) {
         .Ok(capture) => .Some(move capture),
         .Err(e) => {
-            skipped(e.message)
+            let missing = ["could not be loaded", "SDL audio initialization failed", "could not open the default device"]
+            if !missing.any({ part => e.message.contains(part) }) { fail e }
+            std.test.skip(e.message)
             .None
         }
     }
@@ -176,7 +175,7 @@ test "a lost microphone opens again on the new default device, with the clock ru
     provide { std.sys.Host, std.Unsafe } { provide { Host } {
         let link = MicrophoneLink.new(now())
         defer link.release()
-        let .Some(capture) = move open_default_microphone(link) else { return }
+        let .Some(capture) = move (open_default_microphone(link)?) else { return }
         defer capture.release()
         let receiver = MicrophoneReceiver { link: link.share() }
         defer receiver.release()
@@ -198,19 +197,22 @@ test "a microphone that stays lost for a second is given up, and only that one" 
     provide { std.sys.Host, std.Unsafe } { provide { Host } {
         let link = MicrophoneLink.new(now())
         defer link.release()
-        let .Some(capture) = move open_default_microphone(link) else { return }
+        let .Some(capture) = move (open_default_microphone(link)?) else { return }
         defer capture.release()
         capture.close_device()
         let other = MicrophoneLink.new(now())
         defer other.release()
         // The dummy driver has one microphone, which this keeps busy.
-        let .Some(blocker) = move open_default_microphone(other) else { return }
+        let .Some(blocker) = move (open_default_microphone(other)?) else { return }
         defer blocker.release()
         capture.reopen_started = .Some(std.time.Instant { ns: now().ns.saturating_sub(2_000_000_000) })
         capture.poll()
-        let gave_up = (link.failure() ?? "").starts_with("microphone device recovery failed: ")
-        if !link.is_stopped() { skipped("this system lets two programs record at once") } else { assert gave_up }
         assert !other.is_stopped()
+        if !link.is_stopped() {
+            std.test.skip("this system lets two programs record at once")
+            return
+        }
+        assert (link.failure() ?? "").starts_with("microphone device recovery failed: ")
     } }
 }
 
@@ -228,7 +230,7 @@ test "the runtime's microphone delivers Opus with a running clock until it is st
         let session = match move (try b.runtime.start_microphone("")) {
             .Ok(open) => open,
             .Err(e) => {
-                skipped(e.message)
+                std.test.skip(e.message)
                 return
             }
         }

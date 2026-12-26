@@ -73,9 +73,12 @@ priv fn shell(script: str) -> str needs { std.sys.Process } {
 }
 
 /// Whether the clip's grey is on the Mac's screen at `x`, halfway down the picture. Beside it the window is black.
-priv fn grey_at(x: i32) -> bool needs { std.sys.Process, std.sys.Fs } {
+priv fn grey_at(x: i32) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let _ = shell("rm -f $PATCH; screencapture -x -R$x,230,8,8 /tmp/window-patch.png && sips -s format bmp /tmp/window-patch.png --out $PATCH")
-    let file: Vec<u8> = std.sys.Fs.read_os(std.path.OsPath.from_str(PATCH)) catch { _ => return false }
+    let file: Vec<u8> = std.sys.Fs.read_os(std.path.OsPath.from_str(PATCH)) catch { e => {
+        std.sys.Stdio.eprintln("no look at the screen: $e")
+        return false
+    } }
     if file.len() < 64 { return false }
     let at = file[10].to_u64() + file[11].to_u64() * 256
     if at + 3 > file.len() { return false }
