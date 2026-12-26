@@ -265,13 +265,13 @@ test "decoded pictures reach a window with the right colors" {
     } }
 }
 
-/// A decoder-owned picture made of the plane images `from` last uploaded, on its device.
-priv fn shared_frame(from: VulkanPresenter, format: StreamFormat, queue_lock: QueueLock, move owner: FrameOwner) -> DecodedVideoFrame {
+/// A decoder-owned picture made of the plane images `from` last uploaded, on its device. The images are `size` large.
+priv fn shared_frame(from: VulkanPresenter, format: StreamFormat, size: vk.Extent2D, queue_lock: QueueLock, move owner: FrameOwner) -> DecodedVideoFrame {
     let images: Vec<VulkanImage> = []
     if from.nv12 is .Some(nv12) {
         for plane in [(nv12.luma, vk.FORMAT_R8_UNORM), (nv12.chroma, vk.FORMAT_R8G8_UNORM)] {
             images.push(VulkanImage {
-                image: plane.0.image, format: plane.1, width: format.width, height: format.height
+                image: plane.0.image, format: plane.1, width: size.width, height: size.height
                 layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, access: 0, semaphore: 0, semaphore_value: 0
                 queue_family: from.queue_family
             })
@@ -342,13 +342,60 @@ test "a picture on the decoder's own device is shown without a copy and given ba
         let s = sys.Scratch.new()
         defer s.release()
         let released = s.put_u64s([0])
-        let frame = shared_frame(decoder, format, QueueLock {}, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
+        let frame = shared_frame(decoder, format, vk.Extent2D { width: format.width, height: format.height }, QueueLock {}, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
         let wrong = shared_wrong(target, frame)
         let early = sys.load_u64(released)
         frame.release()
         assert wrong == ""
         assert early == 0
         assert sys.load_u64(released) == 1
+    } }
+}
+
+/// Whether the outermost pixels of the picture have the color of the quarter they are in.
+priv fn edges_wrong(window: TestWindow, format: StreamFormat) -> str needs { Host, Xlib } {
+    let pixels = window.pixels()
+    let (left, top, width, height) = aspect_fit_extent(format.width, format.height, window.width, window.height)
+    for i in 0u32..4 {
+        let quarter = QUARTERS[i.to_u64()]
+        let expected = yuv_to_rgb(quarter.0, quarter.1, quarter.2, format.color_matrix, format.color_range)
+        let (right, lower) = (i % 2, i / 2)
+        let edge = (left + right * (width - 1), top + lower * (height - 1))
+        let inside = (left + width / 4 + right * (width / 2), top + height / 4 + lower * (height / 2))
+        for (x, y) in [(edge.0, inside.1), (inside.0, edge.1), edge] {
+            let shown = pixels[(y * window.width + x).to_u64()]
+            if !near(shown, expected) { return "$x,$y in quarter $i is ${shown.0},${shown.1},${shown.2}, not ${expected.0},${expected.1},${expected.2}" }
+        }
+    }
+    ""
+}
+
+test "columns and rows a Vulkan decoder pads around the picture stay off the window" {
+    provide { std.Unsafe } { provide { Host, Xlib } {
+        let .Some(source) = TestWindow.open_at(600, 200, 64, 64) else {
+            assert sys.env(c"DISPLAY") is .None
+            return
+        }
+        defer source.close()
+        let .Some(target) = TestWindow.open_at(300, 200, 200, 160) else { fail Error.unavailable(.Vulkan, "no second test window") }
+        defer target.close()
+        let format = StreamFormat.video_default(128, 64)?
+        let padded = quarters_frame(StreamFormat { width: 144, height: 80, ..format }, 0)
+        let picture = quarters_frame(format, 16)
+        for i in 0..2u64 {
+            let data = picture.planes[i].data.clone()
+            data.append_move(Vec.filled<u8>(144 * 16 >> i, 0))
+            padded.planes[i].data = data
+        }
+        picture.release()
+        defer padded.release()
+        let .Some(decoder) = test_presenter(source, 64, 64)? else { return }
+        defer decoder.release()
+        assert decoder.present(padded)?
+        let frame = shared_frame(decoder, format, vk.Extent2D { width: 144, height: 80 }, QueueLock {}, .Nothing)
+        defer frame.release()
+        assert shared_wrong(target, frame) == ""
+        assert edges_wrong(target, format) == ""
     } }
 }
 
@@ -380,7 +427,7 @@ test "a presenter on the decoder's device keeps it alive and locks the queue it 
         let released = s.put_u64s([0])
         let locks = s.put_u64s([0, 0, 0])
         let queue_lock = QueueLock { context: locks, lock: QueueTestSymbols.count_lock().raw(), unlock: QueueTestSymbols.count_unlock().raw() }
-        let frame = shared_frame(decoder, format, queue_lock, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
+        let frame = shared_frame(decoder, format, vk.Extent2D { width: format.width, height: format.height }, queue_lock, FrameOwner.native(released, OwnerTestSymbols.count_release().raw()))
         let opened = try VulkanPresenter.new_for_vulkan_video(target.surface(), target.width, target.height, frame)
         frame.release()
         let presenter = opened?

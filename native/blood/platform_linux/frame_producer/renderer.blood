@@ -528,7 +528,7 @@ pub fn LinuxFrameProducer.set_slot_frame(mut p: LinuxFrameProducer, slot: u64, m
 }
 
 /// Everything after `prepare`: returns the slot's output image.
-priv fn LinuxFrameProducer.record_prepared(
+fn LinuxFrameProducer.record_prepared(
     mut p: LinuxFrameProducer, slot: u64, command: u64, prepared: PreparedLinuxFrame, format: StreamFormat, texture_format: GpuTextureFormat,
 ) -> GpuImage needs { Host } fails { Error } {
     p.ensure_renderer(texture_format)?

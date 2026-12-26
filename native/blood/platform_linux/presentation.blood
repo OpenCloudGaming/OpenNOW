@@ -300,7 +300,8 @@ priv fn VulkanPresenter.wait_idle(p: VulkanPresenter) needs { Host } fails { vk.
 enum Source {
     Upload { luma_len: u64 }
     Imported { image: u64, coded_height: u32 }
-    Direct
+    /// The images can be larger than the picture.
+    Direct { width: u32, height: u32 }
 }
 
 /// Presents one frame. Returns `false` when the compositor has no swapchain image right now, which is
@@ -363,7 +364,7 @@ priv fn VulkanPresenter.prepare(mut p: VulkanPresenter, frame: DecodedVideoFrame
         }
         let (luma, chroma) = p.ensure_direct_views(vulkan)?
         p.update_descriptors(luma, chroma)
-        return .Direct
+        return .Direct { width: vulkan.images[0].width, height: vulkan.images[0].height }
     }
     if frame.dmabuf is .Some(dmabuf) {
         if !p.dmabuf_import_supported {
@@ -418,8 +419,13 @@ priv fn VulkanPresenter.record(mut p: VulkanPresenter, frame: DecodedVideoFrame,
     p.device.cmd_set_scissor(command, 0, [area])
     p.device.cmd_bind_pipeline(command, vk.PIPELINE_BIND_POINT_GRAPHICS, p.swapchain.pipeline)
     p.device.cmd_bind_descriptor_sets(command, vk.PIPELINE_BIND_POINT_GRAPHICS, p.swapchain.pipeline_layout, 0, [p.swapchain.descriptor_set], [])
-    let coded: Option<u32> = if source is .Imported { coded_height, .. } { .Some(coded_height) } else { .None }
+    let coded: Option<u32> = match source {
+        .Imported { coded_height, .. } => .Some(coded_height),
+        .Direct { height, .. } => .Some(height),
+        .Upload { .. } => .None,
+    }
     let constants = presenter_constants(frame.format, p.swapchain.extent, coded)
+    if source is .Direct { width, .. } { constants.crop_columns(frame.format.width, width) }
     p.device.cmd_push_constants(command, p.swapchain.pipeline_layout, vk.SHADER_STAGE_FRAGMENT_BIT, 0,
         std.mem.size_of<PresenterConstants>().to_u32(), constants.put(mut s))
     p.device.cmd_draw(command, 3, 1, 0, 0)
@@ -432,7 +438,7 @@ priv fn VulkanPresenter.record(mut p: VulkanPresenter, frame: DecodedVideoFrame,
 /// Makes the source readable by the fragment shader, taking GPU images from their producer.
 priv fn VulkanPresenter.record_acquire(mut p: VulkanPresenter, frame: DecodedVideoFrame, source: Source) needs { Host } fails { Error } {
     match source {
-        .Direct => {
+        .Direct { .. } => {
             let .Some(vulkan) = frame.vulkan else { return }
             let barriers: Vec<vk.ImageMemoryBarrier> = []
             for image in vulkan.images {
@@ -492,7 +498,7 @@ priv fn VulkanPresenter.record_upload(p: VulkanPresenter, luma_len: u64) needs {
 /// Gives GPU images back to their producer in the layout it left them in.
 priv fn VulkanPresenter.record_release(mut p: VulkanPresenter, frame: DecodedVideoFrame, source: Source) needs { Host } {
     match source {
-        .Direct => {
+        .Direct { .. } => {
             let .Some(vulkan) = frame.vulkan else { return }
             let barriers: Vec<vk.ImageMemoryBarrier> = []
             for image in vulkan.images {
@@ -925,6 +931,14 @@ fn presenter_constants(format: StreamFormat, extent: vk.Extent2D, coded_height: 
         full_range: if format.color_range == .Full { 1u32 } else { 0 }
         chroma_offset: format.chroma_offset(coded_height)
     }
+}
+
+/// Leaves out the columns of an image `coded` wide past its first `visible`.
+priv fn PresenterConstants.crop_columns(mut c: PresenterConstants, visible: u32, coded: u32) {
+    if coded <= visible { return }
+    let share = visible.to_f32() / coded.to_f32()
+    c.coded_scale[0] = share
+    c.chroma_offset[0] = c.chroma_offset[0] * share
 }
 
 /// Copies `rows` rows of `row_bytes`, dropping the plane's padding.

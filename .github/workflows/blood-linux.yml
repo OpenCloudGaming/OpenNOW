@@ -47,7 +47,7 @@ jobs:
           arch: ${{ matrix.arch }}
       - name: Install what the tests and comparisons run
         run: |
-          sudo apt-get install -y dbus-x11 ffmpeg libopus-dev pipewire pipewire-bin wireplumber
+          sudo apt-get install -y dbus-x11 ffmpeg glslang-tools libopus-dev pipewire pipewire-bin wireplumber
           blood pkg fetch
       - name: Restore FFmpeg
         uses: actions/cache@v4

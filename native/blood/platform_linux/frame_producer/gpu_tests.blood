@@ -443,3 +443,65 @@ test "a padded linear DMA-BUF is imported at its coded height and shared between
         }
     } }
 }
+
+/// Images standing in for an imported decoder buffer: `format`'s picture in one color, then rows no one may see.
+priv fn Bench.padded_import(b: Bench, format: StreamFormat, coded_height: u32) -> Nv12Import needs { Host } fails { Error, vk.Failure } {
+    let (width, height) = (format.width.to_u64(), format.height.to_u64())
+    let coded = coded_height.to_u64()
+    let bytes = Vec.filled<u8>(width * coded * 3 / 2, 90)
+    for i in (width * height)..(width * coded) { bytes[i] = 255 }
+    for i in (width * coded)..bytes.len() { bytes[i] = if i >= width * coded + width * height / 2 { 0 } else if i % 2 == 0 { 100 } else { 170 } }
+    let upload = b.buffer(bytes.len(), vk.BUFFER_USAGE_TRANSFER_SRC_BIT)?
+    defer b.gpu.destroy_sand_buffers([upload])
+    b.write(upload, bytes)?
+    let usage = vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT
+    let luma = b.gpu.create_image(format.width, coded_height, vk.FORMAT_R8_UNORM, usage)?
+    let chroma = b.gpu.create_image(format.width / 2, coded_height / 2, vk.FORMAT_R8G8_UNORM, usage)?
+    b.begin()?
+    for (image, area) in [(luma.image, whole_image(0, format.width, coded_height)), (chroma.image, whole_image(width * coded, format.width / 2, coded_height / 2))] {
+        b.barrier(image, vk.IMAGE_LAYOUT_UNDEFINED, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        b.gpu.device.cmd_copy_buffer_to_image(b.command, upload.buffer, image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [area])
+        b.barrier(image, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.IMAGE_LAYOUT_GENERAL)
+    }
+    b.finish()?
+    Nv12Import {
+        key: Nv12ImportKey { ten_bit: false, device: 1, inode: 1, width: format.width, height: format.height, modifier: 0, luma: test_plane(0), chroma: test_plane(0) }
+        image: luma.image, memory: luma.memory, chroma_image: chroma.image, chroma_memory: chroma.memory
+        luma_view: luma.view, chroma_view: chroma.view, coded_height
+    }
+}
+
+test "rows a decoder pads below the picture never reach its last row" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(b) = Bench.open()? else { return }
+        defer b.close()
+        for (width, height, coded) in [(1280u32, 720u32, 736u32), (1920, 1080, 1088), (3840, 2160, 2176)] {
+            let size = (width * height * 4).to_u64()
+            let readback = b.buffer(size, vk.BUFFER_USAGE_TRANSFER_DST_BIT)?
+            defer b.gpu.destroy_sand_buffers([readback])
+            for location in [ChromaLocation.Left, .Center, .TopLeft] {
+                let format = test_format(.Nv12, width, height)?
+                format.color_range = .Full
+                format.chroma_location = location
+                let p = LinuxFrameProducer.new_with_slots(b.render, 1)?
+                errdefer p.release()
+                let output = b.make_readable(mut p, 0, width, height, .Rgba8)?
+                let import = b.padded_import(format, coded)?
+                let source = Shared.new_mutex(DecodedVideoFrame { format, planes: [], dmabuf: .None, vulkan: .None, timestamp_us: 1 })
+                let prepared = PreparedLinuxFrame.DmaBuf { frame: Shared.new_mutex(ImportedNv12Frame { import, source: move source }) }
+                defer prepared.release(b.gpu)
+                b.begin()?
+                let drawn = try p.record_prepared(0, b.command, prepared, format, .Rgba8)
+                b.copy_out(output.image, readback, 0, width, height)
+                b.finish()?
+                let rows = b.read(readback, size)?
+                p.release()
+                assert drawn is .Ok(_)
+                let row = (width * 4).to_u64()
+                let flat = Vec.filled<u8>(width.to_u64() * 2, 90)
+                assert wrong_pixels(rows.view_of()[(size - row * 2)..size], flat, 100, 170) == 0
+                assert wrong_pixels(rows.view_of()[0..(row * 2)], flat, 100, 170) == 0
+            }
+        }
+    } }
+}

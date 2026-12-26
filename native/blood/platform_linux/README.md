@@ -17,7 +17,7 @@ keeps its Rust name, arguments and error cases.
 | `parity/` | Comparisons with the Rust code. `main.blood` is the package's one program and picks a part |
 | `sys/` | C calls, C memory helpers, runtime library loading, child processes |
 | `vk/` | Vulkan bindings. `generated.blood` comes from `tools/vkgen.py` |
-| `shaders/` | SPIR-V from the Rust crate, written by `tools/spvgen.py` |
+| `shaders/` | The GLSL, and its SPIR-V in `shaders.blood`, written by `tools/spvgen.py` |
 | `frame_producer/` | Decoded frames as RGBA textures in Qt's command buffer. `producer` is what `platform` calls, `renderer` records, `direct`, `dmabuf` and `sand` bring each kind of frame to the GPU |
 | `av/` | FFmpeg bindings. `generated.blood` comes from `tools/avgen.py`, the fixtures from `tools/fixturegen.py`; `state.c` holds the state Blood has no place for |
 | `ffmpeg_decoder`, `vaapi_probe`, `cuda_probe` | Decoding through libavcodec, which render node suits it, and what NVIDIA's driver decodes |
@@ -90,6 +90,10 @@ keeps its Rust name, arguments and error cases.
 - H.264 over VA-API decodes into surfaces it used before, once no picture needs them and nobody shows them. At most 8
   wait for that. Rust makes a surface per picture, about 12 MB at 4K, which the kernel clears each time. A picture is
   still exported anew each time, and its export is held until the GPU has read it, so that count says who shows it.
+- The shaders stop at the middle of the last visible row and column. Rust's blend chroma from rows a decoder padded on
+  into the last row, so its color is wrong there with VA-API and V4L2 DMA-BUFs.
+- The window crops Vulkan pictures to their visible size. FFmpeg's images are as large as the coded picture, 1088 rows
+  for 1080, and Rust shows all of them.
 - Stopping a session waits at most 3 seconds for a video thread that is stuck in its decoder, then leaves the thread
   behind and fails. A start that times out does not wait for it at all. Rust joins the thread without a limit.
 - When a driver refuses a surface, the H.264 decoder reports a VA-API error. Rust panicked and the session
