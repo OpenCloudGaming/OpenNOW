@@ -34,6 +34,11 @@ pub linear struct FfmpegDecoder {
     priv zero_copy_unavailable_reported: bool
     priv shared_device: Option<SharedVulkanDevice>
     priv snapshots: Option<VulkanCopyPool>
+    priv planes: PlanePool
+    /// The last picture fetched from the GPU, whose memory the next one overwrites.
+    priv downloaded: Option<av.Frame>
+    /// The software format and size `downloaded` was made for.
+    priv downloaded_for: (i32, u32, u32)
 }
 
 pub fn FfmpegDecoder.open(codec: VideoCodec, format: StreamFormat, mode: FfmpegMode) -> FfmpegDecoder needs { Host } fails { Error } {
@@ -54,6 +59,7 @@ priv fn unopened(codec: VideoCodec, format: StreamFormat, mode: FfmpegMode, move
         library: av.Library {}, context: 0, selection: 0, wanted: av.AV_PIX_FMT_NONE, scaler: 0, scaler_input: (0, 0, 0)
         codec, mode, configured: format, negotiated: format, format_change: .None, last_timestamp_us: 0
         zero_copy_active: false, zero_copy_unavailable_reported: false, shared_device, snapshots: .None
+        planes: PlanePool.new(), downloaded: .None, downloaded_for: (0, 0, 0)
     }
 }
 
@@ -287,12 +293,14 @@ priv fn request_device_ready(codec: VideoCodec, format: StreamFormat) needs { Ho
 }
 
 pub fn FfmpegDecoder.release(move d: FfmpegDecoder) needs { Host } {
-    let FfmpegDecoder { library, context, selection, scaler, shared_device, snapshots, .. } = move d
+    let FfmpegDecoder { library, context, selection, scaler, shared_device, snapshots, planes, downloaded, .. } = move d
     // The context goes first: libavcodec may call `get_format` while it closes.
     av.dispose(library.free_context, context)
     sys.C.free(selection)
     if scaler != 0 { av.Calls.on_void(library.scaler_free, scaler) }
     if move snapshots is .Some(pool) { pool.release() }
+    if move downloaded is .Some(frame) { frame.release() }
+    planes.close()
     if move shared_device is .Some(device) { device.release() }
 }
 
@@ -473,16 +481,44 @@ fn FfmpegDecoder.convert(mut d: FfmpegDecoder, frame: u64) -> DecodedVideoFrame 
     }
     if !cpu_allowed { fail Error.unavailable(.Ffmpeg, "HDR/10-bit/4:4:4 frame has no supported zero-copy decode path") }
     if !hardware { return d.convert_cpu(frame, frame, metadata)? }
-    let downloaded = l.new_frame()
-    let code = av.Calls.move_frame(l.hwframe_transfer, downloaded.raw, frame, 0)
+    let downloaded = d.download(frame)?
+    d.convert_cpu(downloaded, frame, metadata)?
+}
+
+/// Fetches a hardware picture into `d.downloaded` and returns that `AVFrame`.
+fn FfmpegDecoder.download(mut d: FfmpegDecoder, frame: u64) -> u64 needs { Host } fails { Error } {
+    let l = d.library
+    let frames = frames_context(frame)
+    // FFmpeg fetches whole coded pictures, so the memory fits as long as their size stays.
+    let (width, height) = (sys.load_u32(frames + av.AVHWFRAMESCONTEXT_WIDTH), sys.load_u32(frames + av.AVHWFRAMESCONTEXT_HEIGHT))
+    let shape = (sys.load_i32(frames + av.AVHWFRAMESCONTEXT_SW_FORMAT), width, height)
+    let into = match move std.mem.take(mut d.downloaded) {
+        .Some(last) => if d.downloaded_for == shape {
+            set_frame_size(last.raw, width, height)
+            last
+        } else {
+            last.release()
+            l.new_frame()
+        },
+        .None => l.new_frame(),
+    }
+    let code = av.Calls.move_frame(l.hwframe_transfer, into.raw, frame, 0)
     if code < 0 {
-        downloaded.release()
+        into.release()
         fail l.failure("${d.mode.label()} frame download failed", code)
     }
-    let _ = av.Calls.pair(l.frame_copy_props, downloaded.raw, frame)
-    let output = try d.convert_cpu(downloaded.raw, frame, metadata)
-    downloaded.release()
-    match move output { .Ok(picture) => picture, .Err(e) => fail e }
+    let (shown_width, shown_height) = frame_size(frame)
+    set_frame_size(into.raw, shown_width, shown_height)
+    let raw = into.raw
+    let replaced = std.mem.replace(mut d.downloaded, .Some(move into))
+    if move replaced is .Some(old) { old.release() }
+    d.downloaded_for = shape
+    raw
+}
+
+priv fn set_frame_size(frame: u64, width: u32, height: u32) needs { sys.C } {
+    sys.store_u32(frame + av.AVFRAME_WIDTH, width)
+    sys.store_u32(frame + av.AVFRAME_HEIGHT, height)
 }
 
 priv fn FfmpegDecoder.convert_shared(mut d: FfmpegDecoder, frame: u64, metadata: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
@@ -523,7 +559,8 @@ priv fn FfmpegDecoder.map_zero_copy(mut d: FfmpegDecoder, frame: u64, metadata: 
         .Ok(output) => {
             if d.mode == .Vulkan {
                 if move (try map_vulkan_frame_direct(l, frame, time, metadata)) is .Ok(direct) {
-                    let DecodedVideoFrame { vulkan, dmabuf, .. } = move direct
+                    let DecodedVideoFrame { vulkan, dmabuf, pool, .. } = move direct
+                    if move pool is .Some(home) { home.release() }
                     if move dmabuf is .Some(unused) { unused.release() }
                     let previous = std.mem.replace(mut output.vulkan, move vulkan)
                     if move previous is .Some(old) { old.release() }
@@ -551,13 +588,13 @@ priv fn FfmpegDecoder.map_zero_copy(mut d: FfmpegDecoder, frame: u64, metadata: 
 }
 
 /// Copies `source`, in CPU memory, to NV12. `decoded` is the frame it came from.
-priv fn FfmpegDecoder.convert_cpu(mut d: FfmpegDecoder, source: u64, decoded: u64, metadata: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
+fn FfmpegDecoder.convert_cpu(mut d: FfmpegDecoder, source: u64, decoded: u64, metadata: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
     let pixel = sys.load_i32(source + av.AVFRAME_FORMAT)
     if !cpu_conversion_allowed(d.library, metadata, pixel) {
         fail Error.unavailable(.Ffmpeg, "downloaded video format cannot be presented as 8-bit 4:2:0 SDR")
     }
     let (width, height) = frame_size(source)
-    let direct = direct_cpu_nv12_planes(source)?
+    let direct = direct_cpu_nv12_planes(source, d.planes)?
     let planes = if direct is .Some(_) { direct ?? [] } else {
         if d.scaler == 0 || d.scaler_input != (pixel, width, height) {
             if d.scaler != 0 { av.Calls.on_void(d.library.scaler_free, d.scaler) }
@@ -565,12 +602,15 @@ priv fn FfmpegDecoder.convert_cpu(mut d: FfmpegDecoder, source: u64, decoded: u6
             d.scaler_input = (pixel, width, height)
             if d.scaler == 0 { fail Error.backend(.Ffmpeg, "NV12 conversion setup failed: Invalid data found when processing input") }
         }
-        scale_to_nv12(d.library, d.scaler, source, "NV12 conversion failed")?
+        scale_to_nv12(d.library, d.scaler, source, d.planes, "NV12 conversion failed")?
     }
     let format = StreamFormat { width, height, pixel_format: .Nv12, ..metadata }
     format.validate()?
     d.note_format(format)
-    DecodedVideoFrame.from_planes(format, move planes, frame_timestamp(decoded, d.last_timestamp_us))
+    DecodedVideoFrame {
+        format, planes: move planes, dmabuf: .None, vulkan: .None
+        timestamp_us: frame_timestamp(decoded, d.last_timestamp_us), pool: .Some(d.planes.share())
+    }
 }
 
 priv fn new_scaler(l: av.Library, pixel: i32, width: u32, height: u32) -> u64 needs { Host } {
@@ -578,7 +618,7 @@ priv fn new_scaler(l: av.Library, pixel: i32, width: u32, height: u32) -> u64 ne
     av.Calls.scaler_new(l.scaler_new, w, h, pixel, w, h, av.AV_PIX_FMT_NV12, av.SWS_FAST_BILINEAR, 0, 0, 0)
 }
 
-priv fn scale_to_nv12(l: av.Library, scaler: u64, source: u64, operation: str) -> Vec<FramePlane> needs { Host } fails { Error } {
+priv fn scale_to_nv12(l: av.Library, scaler: u64, source: u64, pool: PlanePool, operation: str) -> Vec<FramePlane> needs { Host } fails { Error } {
     let (width, height) = frame_size(source)
     let stride = (width.to_u64() + 63) / 64 * 64
     let rows = height.to_u64()
@@ -589,22 +629,22 @@ priv fn scale_to_nv12(l: av.Library, scaler: u64, source: u64, operation: str) -
     let chroma = luma + stride * rows
     let code = av.Calls.scale(l.scale, scaler, source + av.AVFRAME_DATA, source + av.AVFRAME_LINESIZE, 0, height.to_i32(), s.put_u64s([luma, chroma, 0, 0]), s.put_i32s([stride.to_i32(), stride.to_i32(), 0, 0]))
     if code < 0 { fail l.failure(operation, code) }
-    [pack_plane(luma, stride, width.to_u64(), rows)?, pack_plane(chroma, stride, width.to_u64(), rows / 2)?]
+    [pack_plane(pool, luma, stride, width.to_u64(), rows)?, pack_plane(pool, chroma, stride, width.to_u64(), rows / 2)?]
 }
 
 /// The NV12 planes of a picture that needs no scaler: NV12, or planar 4:2:0 with even sides.
-priv fn direct_cpu_nv12_planes(source: u64) -> Option<Vec<FramePlane>> needs { Host } fails { Error } {
+priv fn direct_cpu_nv12_planes(source: u64, pool: PlanePool) -> Option<Vec<FramePlane>> needs { Host } fails { Error } {
     let (w, h) = frame_size(source)
     let (width, height) = (w.to_u64(), h.to_u64())
     if width == 0 || height == 0 { fail Error.backend(.Ffmpeg, "decoded frame has no dimensions") }
     let pixel = sys.load_i32(source + av.AVFRAME_FORMAT)
     if pixel == av.AV_PIX_FMT_NV12 {
-        return .Some([pack_plane(plane_address(source, 0), plane_stride(source, 0), width, height)?, pack_plane(plane_address(source, 1), plane_stride(source, 1), width, height / 2)?])
+        return .Some([pack_plane(pool, plane_address(source, 0), plane_stride(source, 0), width, height)?, pack_plane(pool, plane_address(source, 1), plane_stride(source, 1), width, height / 2)?])
     }
     if (pixel == av.AV_PIX_FMT_YUV420P || pixel == av.AV_PIX_FMT_YUVJ420P) && width % 2 == 0 && height % 2 == 0 {
         return .Some([
-            pack_plane(plane_address(source, 0), plane_stride(source, 0), width, height)?,
-            interleave_chroma(plane_address(source, 1), plane_stride(source, 1), plane_address(source, 2), plane_stride(source, 2), width / 2, height / 2)?,
+            pack_plane(pool, plane_address(source, 0), plane_stride(source, 0), width, height)?,
+            interleave_chroma(pool, plane_address(source, 1), plane_stride(source, 1), plane_address(source, 2), plane_stride(source, 2), width / 2, height / 2)?,
         ])
     }
     .None
@@ -618,19 +658,22 @@ priv fn plane_stride(frame: u64, index: u64) -> u64 needs { sys.C } {
 }
 
 /// Copies `rows` rows of `row_bytes` bytes that lie `stride` apart from `address` on.
-priv fn pack_plane(address: u64, stride: u64, row_bytes: u64, rows: u64) -> FramePlane needs { Host } fails { Error } {
+priv fn pack_plane(pool: PlanePool, address: u64, stride: u64, row_bytes: u64, rows: u64) -> FramePlane needs { Host } fails { Error } {
     if address == 0 || row_bytes == 0 || rows == 0 || stride < row_bytes { fail Error.backend(.Ffmpeg, "decoded plane layout is incomplete") }
-    if stride == row_bytes { return FramePlane { data: sys.load_bytes(address, row_bytes * rows), stride: row_bytes, rows } }
-    let data: Vec<u8> = Vec.filled<u8>(row_bytes * rows, 0)
+    let data = pool.take(row_bytes * rows)
+    if stride == row_bytes {
+        let _ = sys.C.copy_out(mut data.view_of_mut(), address, row_bytes * rows)
+        return FramePlane { data, stride: row_bytes, rows }
+    }
     for row in 0..rows { let _ = sys.C.copy_out(mut data.slice_mut(row * row_bytes, (row + 1) * row_bytes), address + row * stride, row_bytes) }
     FramePlane { data, stride: row_bytes, rows }
 }
 
-priv fn interleave_chroma(u_plane: u64, u_stride: u64, v_plane: u64, v_stride: u64, width: u64, rows: u64) -> FramePlane needs { Host } fails { Error } {
+priv fn interleave_chroma(pool: PlanePool, u_plane: u64, u_stride: u64, v_plane: u64, v_stride: u64, width: u64, rows: u64) -> FramePlane needs { Host } fails { Error } {
     if u_plane == 0 || v_plane == 0 || width == 0 || rows == 0 || u_stride < width || v_stride < width {
         fail Error.backend(.Ffmpeg, "decoded chroma layout is incomplete")
     }
-    let data: Vec<u8> = Vec.filled<u8>(width * 2 * rows, 0)
+    let data = pool.take(width * 2 * rows)
     let u: Vec<u8> = Vec.filled<u8>(width, 0)
     let v: Vec<u8> = Vec.filled<u8>(width, 0)
     for row in 0..rows {
@@ -663,11 +706,13 @@ pub fn DecodedVideoFrame.download_nv12(f: DecodedVideoFrame) -> Vec<FramePlane> 
 priv fn fetch_nv12(l: av.Library, into: u64, frame: u64) -> Vec<FramePlane> needs { Host } fails { Error } {
     let code = av.Calls.move_frame(l.hwframe_transfer, into, frame, 0)
     if code < 0 { fail l.failure("Vulkan frame CPU fallback download failed", code) }
-    if direct_cpu_nv12_planes(into)? is .Some(planes) { return planes.clone() }
+    let pool = PlanePool.new()
+    defer pool.release()
+    if move direct_cpu_nv12_planes(into, pool)? is .Some(planes) { return planes }
     let (width, height) = frame_size(into)
     let scaler = new_scaler(l, sys.load_i32(into + av.AVFRAME_FORMAT), width, height)
     if scaler == 0 { fail Error.backend(.Ffmpeg, "Vulkan CPU fallback conversion setup failed: Invalid data found when processing input") }
-    let planes = try scale_to_nv12(l, scaler, into, "Vulkan CPU fallback NV12 conversion failed")
+    let planes = try scale_to_nv12(l, scaler, into, pool, "Vulkan CPU fallback NV12 conversion failed")
     av.Calls.on_void(l.scaler_free, scaler)
     match move planes { .Ok(copied) => copied, .Err(e) => fail e }
 }

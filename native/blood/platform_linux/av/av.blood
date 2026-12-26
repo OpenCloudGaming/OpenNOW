@@ -75,7 +75,6 @@ pub struct Library {
     pub frame_alloc: u64 = 0
     pub frame_free: u64 = 0
     pub frame_ref: u64 = 0
-    pub frame_copy_props: u64 = 0
     pub buffer_ref: u64 = 0
     pub buffer_unref: u64 = 0
     pub dict_set: u64 = 0
@@ -169,7 +168,6 @@ pub fn Library.load() -> Library needs { platform_linux.Host } fails { platform_
         frame_alloc: need(avutil, c"av_frame_alloc")?
         frame_free: need(avutil, c"av_frame_free")?
         frame_ref: need(avutil, c"av_frame_ref")?
-        frame_copy_props: need(avutil, c"av_frame_copy_props")?
         buffer_ref: need(avutil, c"av_buffer_ref")?
         buffer_unref: need(avutil, c"av_buffer_unref")?
         dict_set: need(avutil, c"av_dict_set")?

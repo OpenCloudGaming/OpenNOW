@@ -232,6 +232,8 @@ pub linear struct DecodedVideoFrame {
     pub dmabuf: Option<DmaBufFrame>
     pub vulkan: Option<VulkanVideoFrame>
     pub timestamp_us: u64
+    /// Where the memory of `planes` goes on release.
+    pool: Option<PlanePool> = .None
 }
 
 /// A picture in memory. Decoders check theirs with `validate`; this does not.
@@ -245,7 +247,11 @@ pub fn DecodedVideoFrame.planes(f: DecodedVideoFrame) -> [FramePlane] { f.planes
 pub fn DecodedVideoFrame.is_vulkan(f: DecodedVideoFrame) -> bool { f.vulkan is .Some(_) }
 
 pub fn DecodedVideoFrame.release(move f: DecodedVideoFrame) needs { Host } {
-    let DecodedVideoFrame { dmabuf, vulkan, .. } = move f
+    let DecodedVideoFrame { planes, dmabuf, vulkan, pool, .. } = move f
+    if move pool is .Some(home) {
+        home.give(move planes)
+        home.release()
+    }
     if move dmabuf is .Some(frame) { frame.release() }
     if move vulkan is .Some(frame) { frame.release() }
 }

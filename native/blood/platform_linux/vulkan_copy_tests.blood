@@ -179,6 +179,8 @@ test "a Vulkan frame is copied to images of its own, which the pool reuses and l
             failed: std.sync.Atomic.new(false), retiring: std.sync.Atomic.new(false), copy_queue: (families[0].idx.to_u32(), 0)
         }) }
         defer owner.release()
+        let plane_memory = PlanePool.new()
+        defer plane_memory.release()
         for pixel in [av.AV_PIX_FMT_NV12, av.AV_PIX_FMT_P010LE] {
             let pool = av.Calls.retain(ff_symbol(c"av_hwframe_ctx_alloc"), device)
             let c = sys.load_u64(pool + av.AVBUFFERREF_DATA)
@@ -210,13 +212,22 @@ test "a Vulkan frame is copied to images of its own, which the pool reuses and l
                 let back = try direct.download_nv12()
                 direct.release()
                 let planes = back?
-                let original = direct_cpu_nv12_planes(source.raw)? ?? []
+                let original = direct_cpu_nv12_planes(source.raw, plane_memory)? ?? []
                 assert planes[0].data == original[0].data && planes[1].data == original[1].data
+                let decoder = ff_converter(l, format, .Vulkan, av.AV_PIX_FMT_VULKAN)
+                let fetched = (try decoder.download(frame.raw)).ok() ?? 0
+                let again = (try decoder.download(frame.raw)).ok() ?? 0
+                let converted = try decoder.convert_cpu(again, frame.raw, format)
+                decoder.release()
+                assert fetched != 0 && again == fetched
+                let shown = converted?
+                assert shown.planes()[0].data == original[0].data && shown.planes()[1].data == original[1].data
+                shown.release()
             }
             let sample: u64 = if pixel == av.AV_PIX_FMT_NV12 { 1 } else { 2 }
             let wanted: Vec<u8> = []
             for (index, rows) in [(0u64, 48u64), (1, 24)] {
-                wanted.append_copy(pack_plane(plane_address(source.raw, index), plane_stride(source.raw, index), 64 * sample, rows)?.data)
+                wanted.append_copy(pack_plane(plane_memory, plane_address(source.raw, index), plane_stride(source.raw, index), 64 * sample, rows)?.data)
             }
             let copier = VulkanCopyPool.new(l, owner.share())?
             let first: Option<u64> = .None

@@ -90,6 +90,9 @@ keeps its Rust name, arguments and error cases.
 - H.264 over VA-API decodes into surfaces it used before, once no picture needs them and nobody shows them. At most 8
   wait for that. Rust makes a surface per picture, about 12 MB at 4K, which the kernel clears each time. A picture is
   still exported anew each time, and its export is held until the GPU has read it, so that count says who shows it.
+- A decoder that copies pictures to the CPU (`cuda`, software and the fallbacks) keeps the memory of up to four released
+  pictures for the next ones (`plane_pool.blood`). Rust allocates each picture anew, and depending on the order of
+  allocations the C library then returns those megabytes to the system and fetches them again.
 - The shaders stop at the middle of the last visible row and column. Rust's blend chroma from rows a decoder padded on
   into the last row, so its color is wrong there with VA-API and V4L2 DMA-BUFs.
 - The window crops Vulkan pictures to their visible size. FFmpeg's images are as large as the coded picture, 1088 rows

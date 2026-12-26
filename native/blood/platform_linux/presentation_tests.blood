@@ -384,7 +384,7 @@ test "columns and rows a Vulkan decoder pads around the picture stay off the win
             return
         }
         defer source.close()
-        let .Some(target) = TestWindow.open_at(300, 200, 200, 160) else { fail Error.unavailable(.Vulkan, "no second test window") }
+        let .Some(target) = TestWindow.open_at(0, 200, 200, 160) else { fail Error.unavailable(.Vulkan, "no second test window") }
         defer target.close()
         let format = StreamFormat.video_default(128, 64)?
         let padded = quarters_frame(StreamFormat { width: 144, height: 80, ..format }, 0)
