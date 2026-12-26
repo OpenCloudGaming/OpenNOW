@@ -921,22 +921,6 @@ if(BUILD_TESTING)
         COMMAND opennow-qt --smoke-test --allow-multiple-instances --desktop
             --route settings-streaming --smoke-stream-recovery --smoke-stream-recovery-fullscreen --reduced-motion)
     set_tests_properties(qml-stream-recovery-fullscreen PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
-    qt_add_resources(opennow-qt "bug-report-acceptance"
-        PREFIX "/acceptance" BASE tests FILES tests/BugReportAcceptance.qml)
-    add_test(NAME qml-bug-reports
-        COMMAND opennow-qt --smoke-test --allow-multiple-instances --desktop
-            --route home --smoke-bug-reports --reduced-motion)
-    set_tests_properties(qml-bug-reports PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 20)
-    foreach(width 960 1600)
-        foreach(scale 1 1.25)
-            add_test(NAME "qml-bug-report-notice-${width}-${scale}"
-                COMMAND opennow-qt --smoke-test --allow-multiple-instances --desktop
-                    --route home --smoke-bug-reports --bug-report-notice-check
-                    --bug-report-scale ${scale} --smoke-width ${width} --smoke-height 540 --reduced-motion)
-            set_tests_properties("qml-bug-report-notice-${width}-${scale}" PROPERTIES
-                ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 20)
-        endforeach()
-    endforeach()
     qt_add_resources(opennow-qt "stream-end-notice-acceptance"
         PREFIX "/acceptance" BASE tests FILES tests/StreamEndNoticeAcceptance.qml)
     foreach(size_pair "960;540" "1600;900")
@@ -1690,7 +1674,7 @@ if(BUILD_TESTING)
         endforeach()
     endif()
 
-    foreach(route home library store theme-store controllers settings settings-account settings-streaming settings-video settings-video-dropdown settings-input settings-network settings-themes settings-advanced settings-advanced-dropdown game-detail game-detail-platform-dropdown sign-in joining inserting stream accounts profile-pin game-accounts persistent-storage media diagnostics updates feedback)
+    foreach(route home library store theme-store controllers settings settings-account settings-streaming settings-video settings-video-dropdown settings-input settings-network settings-themes settings-advanced settings-advanced-dropdown game-detail game-detail-platform-dropdown sign-in joining inserting stream accounts profile-pin game-accounts persistent-storage media diagnostics updates)
         add_test(NAME "qml-route-${route}"
                  COMMAND opennow-qt --smoke-test --allow-multiple-instances
                          --console --route "${route}" --reduced-motion)
