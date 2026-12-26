@@ -60,10 +60,11 @@ that startup or streaming fails without CPU decoding or composition.
 Pull requests and pushes to `dev` or `main` run workflow lint, packaging-contract
 tests and localization validation, followed by a native test matrix for Linux x64,
 Windows x64, and macOS ARM64. Each platform must pass Rust format/lint/tests, QML
-syntax checks, and the headless-compatible `ci-unit` Qt tests. The Qt check compiles only the
-`opennow-ci-unit-tests` target, not the application or the release streamer with
-bundled FFmpeg. Rust test binaries and the SDL3 test dependency still need compiling;
-Rust, Qt, and SDL caches reduce repeated work.
+syntax checks, and Qt tests. Linux x64 builds the application with the default Blood
+backend and runs the whole Qt suite against it. Windows and macOS compile only the
+`opennow-ci-unit-tests` target, which links neither backend, and run the
+headless-compatible `ci-unit` tests. Rust test binaries and the SDL3 test dependency
+still need compiling; Rust, Qt, and SDL caches reduce repeated work.
 General-purpose check and package jobs use Blacksmith runners. The isolated
 release-signing jobs run on `blacksmith-2vcpu-ubuntu-2404`.
 
@@ -72,10 +73,11 @@ Platform-specific shared keys survive job renames, and dependency caches are sav
 even if a later test fails. Check and release-build caches remain separate; each
 still invalidates when the Rust toolchain or dependency configuration changes.
 
-Full application builds, embedded-runtime/QML acceptance tests, Linux/Windows ARM64
-builds, and package creation run only on manual dispatch. Automatic checks do not
-prove those full-application or ARM64 cross-platform paths work; run a manual build
-before shipping changes that touch them. All five package platforms share one
+Changes to `native/blood`, the CMake files, `opennow-qt/packaging`, or their CI also start `blood.yml`, which
+builds, tests, and packages the application on every platform, and on three of them with
+Rust. For other changes, applications on platforms other than Linux x64 and all packages
+are built only on manual dispatch. Automatic checks do not prove those paths work; run a
+manual build before shipping changes that touch them. All five package platforms share one
 matrix, including macOS; platform-specific steps handle its app bundle and relocation.
 
 Required status names are `linux-x64`, `windows-x64`, and `macos-arm64`. Keep all

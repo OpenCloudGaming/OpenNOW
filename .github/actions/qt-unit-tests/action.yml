@@ -1,5 +1,5 @@
 name: Qt and Rust unit tests
-description: Run native platform checks without compiling or packaging the desktop application
+description: Run native platform checks without packaging. Linux also builds and tests the desktop application
 inputs:
   label:
     description: Platform cache identity
@@ -87,6 +87,9 @@ runs:
           libx11-dev libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcursor-dev libxext-dev libxfixes-dev \
           libxi-dev libxkbcommon-dev libxkbcommon-x11-0 libxrandr-dev libxrender-dev libxss-dev \
           mesa-vulkan-drivers nasm ninja-build pkg-config wayland-protocols xvfb
+    - name: Set up the default backend's compiler
+      if: runner.os == 'Linux'
+      uses: ./.github/actions/setup-blood
     - name: Limit Rust debug info
       shell: bash
       run: echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
@@ -97,7 +100,7 @@ runs:
         host: ${{ inputs.qt-host }}
         target: desktop
         arch: ${{ inputs.qt-arch }}
-        modules: qtmultimedia qtshadertools
+        modules: qtmultimedia qtshadertools ${{ runner.os == 'Linux' && 'qtwaylandcompositor' || '' }}
         cache: true
         cache-key-prefix: qt-target-${{ inputs.label }}
     - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639

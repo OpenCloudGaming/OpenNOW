@@ -19,7 +19,8 @@ Windows package and candidate jobs use Ninja Multi-Config and limit each Cargo
 invocation to four jobs. macOS package and candidate builds use
 `blacksmith-6vcpu-macos-15`.
 
-Windows desktop-application tests are not run by GitHub Actions. Windows x64
+The Linux x64 check builds the application with the default Blood backend and runs the
+whole Qt suite. `qt-ci` does not run desktop-application tests on Windows. Windows x64
 checks run Cargo tests, `ctest -L ci-unit`, and the signed update-helper
 integration. Windows ARM64 is cross-built and packaged, not runtime-tested.
 The desktop-test workflow and its test-bundle uploads have been removed.
