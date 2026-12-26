@@ -78,7 +78,7 @@
     ["selectNativeStreamerExecutable","request","void","string | null","qt","AppController.normalizeNativeStreamerExecutable + FileDialog","ported",{},null],
     ["getMicrophonePermission","request","void","MicrophonePermissionResult","streamer","native microphone permission/start status","superseded",{}, {"status":"unknown"}],
     ["exportLogs","request","'text' | 'json' | undefined","string","core","diagnostics.export","ported",{"format":"text"},"/tmp/opennow-diagnostics.txt"],
-    ["submitBugReport","request","DesktopBugReportRequest","DesktopBugReportReceipt","core","bug_report.submit","ported",{"summary":"Fixture report"},{"ok":true}],
+    ["submitBugReport","request","DesktopBugReportRequest","DesktopBugReportReceipt","qt","GitHub issues link via AppController.openExternalUrl","superseded",{"summary":"Fixture report"},{"ok":true}],
     ["pingRegions","request","StreamRegion[]","PingResult[]","core","network.regions.ping","ported",{"regions":[]},[]],
     ["saveScreenshot","request","ScreenshotSaveRequest","ScreenshotEntry","qt","AppController.captureScreenRegion + media.list","superseded",{}, {"id":"fixture.png","kind":"screenshot"}],
     ["listScreenshots","request","void","ScreenshotEntry[]","core","media.list screenshot projection","superseded",{},[]],

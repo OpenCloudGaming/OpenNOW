@@ -36,7 +36,9 @@ Three safety changes accompany the upstream logic:
   references. Adaptive reference marking can otherwise leave a full DPB with no
   bumpable picture after early output, causing the next storage operation to fail.
 
-The existing one-picture lookahead for identifying slice boundaries is unchanged.
+`StatelessDecoder::<H264, _>::end_access_unit` submits the current picture without waiting for the
+first slice of the next one. OpenNOW decodes whole access units and calls it after each, because the
+one-picture lookahead that `decode` uses to find picture boundaries shows every picture one late.
 No OpenNOW VA-API submission, Annex-B parsing, surface ownership, or device code
 is changed.
 

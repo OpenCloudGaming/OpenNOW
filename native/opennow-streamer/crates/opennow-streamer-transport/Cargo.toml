@@ -39,6 +39,9 @@ str0m = { workspace = true, features = ["rust-crypto"] }
 fastrand = "2"
 serde_json.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media"] }
+
 [features]
 sony-peer-probe = []
 
