@@ -103,7 +103,8 @@ set(NO_SOFT_RENDERING ON)
 set(CMAKE_CURRENT_SOURCE_DIR "{QT_SOURCE.as_posix()}")
 include("{QT_SOURCE.as_posix()}/cmake/NativeRuntime.cmake")
 ''')
-            result = subprocess.run(["cmake", "-S", str(source), "-B", str(source / "build")],
+            result = subprocess.run(["cmake", "-S", str(source), "-B", str(source / "build"),
+                                     "-DOPENNOW_BLOOD_BACKEND=OFF"],
                                     capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("NO_SOFT_RENDERING is supported only on Linux", result.stderr)
