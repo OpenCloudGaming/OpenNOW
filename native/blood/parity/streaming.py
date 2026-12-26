@@ -208,7 +208,7 @@ def prepare(work, libraries):
     (work / "silent.conf").write_text("pcm.!default { type null }\nctl.!default { type null }\n")
     system = Path("/etc/ssl/certs/ca-certificates.crt").resolve()
     (work / "roots.crt").write_bytes(system.read_bytes() + (work / "authority.pem").read_bytes())
-    subprocess.run(["cc", "-O2", "-I", HEADERS, HERE / "streaming_host.c", libraries["rust"], "-lvulkan", "-lpthread", "-o", work / "host"], check=True)
+    subprocess.run(["cc", "-O2", "-I", HEADERS, HERE / "streaming_host.c", "-L", Path(libraries["rust"]).parent, "-lopennow_streamer_ffi", "-lvulkan", "-lpthread", "-o", work / "host"], check=True)
     return system
 
 

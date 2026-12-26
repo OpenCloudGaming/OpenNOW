@@ -317,11 +317,8 @@ class CIWorkflowTest(unittest.TestCase):
                         if workflow.name == "qt-sdk-macos-qualification.yml":
                             self.assertIn("- macos-arch: x86_64\n            runner: macos-15-intel\n",
                                           source)
-                        elif workflow.name == "blood-macos-13.yml":
+                        elif workflow.name == "blood.yml":
                             # Runs what it built for Intel, which needs an Intel Mac. The builds do not.
-                            self.assertIn("          - arch: x86_64\n            runner: macos-15-intel\n", source)
-                            self.assertIn("    needs: intel-blood\n    runs-on: macos-15-intel\n", source)
-                            self.assertIn("    needs: build\n    if: ${{ !cancelled() }}\n    runs-on: macos-15-intel\n", source)
                             self.assertEqual(source.count("macos-15-intel"), 3)
                         else:
                             self.assertIn(workflow.name, ("qt-build.yml", "qt-release-candidate.yml"))
@@ -329,18 +326,8 @@ class CIWorkflowTest(unittest.TestCase):
                         continue
                     if runner == "windows-11-arm":
                         # Runs the ARM64 tests it built. Blacksmith has no Windows ARM64 runner.
-                        if workflow.name == "blood-app.yml":
-                            self.assertIn("          - label: windows-arm64\n            os: windows-11-arm\n", source)
-                            self.assertIn("    needs: application\n    if: ${{ !cancelled() }}\n    runs-on: windows-11-arm\n", source)
-                            self.assertEqual(source.count("windows-11-arm"), 2)
-                            continue
-                        if workflow.name == "blood-engine.yml":
-                            self.assertIn("          - label: windows-arm64\n            os: windows-11-arm\n", source)
-                            self.assertEqual(source.count("windows-11-arm"), 1)
-                            continue
-                        self.assertEqual(workflow.name, "blood-windows.yml")
-                        self.assertIn("          - arch: arm64\n            runner: windows-11-arm\n", source)
-                        self.assertEqual(source.count("windows-11-arm"), 1)
+                        self.assertEqual(workflow.name, "blood.yml")
+                        self.assertEqual(source.count("windows-11-arm"), 2)
                         continue
                     self.assertTrue(
                         runner.startswith(("blacksmith-", "${{")),

@@ -63,7 +63,10 @@ def verify_package(bin_dir, lib_dir=None):
         raise ValueError("The package is missing its executable update helper")
     for binary in (bin_dir / "opennow-streamer", lib_dir / "libopennow_streamer_ffi.so"):
         name = binary.name
-        dependencies = subprocess.check_output(["readelf", "-d", binary], text=True)
+        # The Rust streamer links FFmpeg in. The Blood one opens the copy the package brings, which then links to VA-API.
+        ffmpeg = [lib_dir / "libavutil.so.61", lib_dir / "libavcodec.so.63"]
+        linked = [binary, *(library for library in ffmpeg if library.is_file())]
+        dependencies = subprocess.check_output(["readelf", "-d", *linked], text=True)
         for library in ("libva.so.2", "libva-drm.so.2"):
             if f"[{library}]" not in dependencies:
                 raise ValueError(f"{name} is missing its {library} dependency")

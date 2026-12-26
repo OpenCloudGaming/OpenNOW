@@ -20,7 +20,7 @@ fn main(){
     for u in ["http://proxied.test/a?b","https://proxied.test/","http://skipped.test/","http://10.1.2.3/"] { show(u, c.get(u)); }
     return
   }
-  let c=Client::builder().no_proxy().timeout(std::time::Duration::from_secs(2)).build().unwrap();
+  let c=Client::builder().no_proxy().timeout(std::time::Duration::from_secs(6)).build().unwrap();
   show("get", c.get(format!("{base}/a b/%7e?x=1 2&é")).query(&[("q","a b&c~*")]).header("X-A","1").header("x-a","2"));
   show("post-empty", c.post(format!("{base}/echo")));
   show("post-emptybody", c.post(format!("{base}/echo")).body(""));

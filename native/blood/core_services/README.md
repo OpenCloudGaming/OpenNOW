@@ -55,4 +55,4 @@ blood build core_services.parity.main -o /tmp/blood-parity
 python3 core_services/parity/compare.py core_services/parity/target/release/core-services-parity /tmp/blood-parity --cases 4000
 ```
 
-`.github/workflows/blood-core-services.yml` runs the tests and this comparison on Windows and macOS.
+`.github/workflows/blood.yml` runs the tests and this comparison on Windows and macOS.

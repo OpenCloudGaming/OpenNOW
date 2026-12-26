@@ -20,7 +20,7 @@ kinds of result. It exits with 1 when a line differs.
 application. On Linux and Windows it also mixes the cores that prepare an update; on Linux it spoils updates in 17 ways that both must
 refuse with the same words. `./updater.py COUNT` drives both update services through generated releases, downloads and
 faults on a local server. `./programs.py COUNT` compares `opennow-update-manifest`, `opennow-license-report` and
-`opennow-acceptance-verify`. All three need `openssl` 3; `.github/workflows/blood-update.yml` runs them on Windows and
+`opennow-acceptance-verify`. All three need `openssl` 3; `.github/workflows/blood.yml` runs them on Windows and
 macOS.
 
 One known difference of `archive` is counted apart. A damaged deflate stream may refer to data before its start: miniz_oxide

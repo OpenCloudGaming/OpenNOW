@@ -41,5 +41,5 @@ blood test platform_windows --show-output
 ## Proof
 
 `proof/` is a small DLL that a C program loads. It checks D3D11 through COM, Media Foundation loaded at
-run time, a window procedure and a callback from a Blood thread. `.github/workflows/blood-windows.yml`
-runs it, and this package's tests, on Windows.
+run time, a window procedure and a callback from a Blood thread. CI no longer
+runs it; `.github/workflows/blood.yml` runs this package's tests on Windows.

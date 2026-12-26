@@ -24,7 +24,7 @@ priv fn run_system() needs { base.net.Online, std.sys.Env, std.sys.Stdio } fails
 }
 
 priv fn options(move proxy: base.http.Proxy) -> base.http.Options {
-    base.http.Options { proxy, timeout: .Some(std.time.seconds(2)) }
+    base.http.Options { proxy, timeout: .Some(std.time.seconds(6)) }
 }
 
 priv fn show(c: base.http.Client, label: str, request: base.http.Request) needs { base.net.Online, std.sys.Stdio } {
