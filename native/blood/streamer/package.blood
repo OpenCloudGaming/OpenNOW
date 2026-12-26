@@ -1,15 +1,10 @@
-/// Port of the standalone opennow-streamer program.
+/// Port of the standalone opennow-streamer program: its commands and answers.
 Package {
     name: "streamer"
-    entry: "streamer.main"
     deps: [
         Dep { name: "engine", allow_ffi: true }
         Dep { name: "platform", allow_ffi: true }
         Dep { name: "protocol", allow_ffi: true }
     ]
-    ffi: Ffi {
-        symbols: ["opennow_streamer_serve"]
-        // The core runs this program in the background, so it must not open a console.
-        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
-    }
+    ffi: Ffi {}
 }

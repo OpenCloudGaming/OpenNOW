@@ -1,5 +1,5 @@
 /// H.264 in software through OpenH264, for the `opennow-streamer` program's own window. Only that program's main
-/// thread leads here, so the library inside Qt neither holds nor loads any of it.
+/// thread leads here. Its code is in the library that Qt loads, but Qt's process never opens OpenH264.
 namespace platform
 
 /// `SBufferInfo`.

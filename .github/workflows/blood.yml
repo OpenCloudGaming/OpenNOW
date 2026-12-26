@@ -124,6 +124,16 @@ jobs:
           work=$RUNNER_TEMP/ffi-host
           if [[ "$RUNNER_OS" == Windows ]]; then work=$(cygpath -m "$work"); fi
           bash native/blood/streamer_ffi/host/run.sh "$work"
+      - name: Run the opennow-streamer program, with and without faults in it
+        if: ${{ !cancelled() && matrix.label != 'windows-arm64' }}
+        shell: bash
+        run: |
+          work=$RUNNER_TEMP
+          if [[ "$RUNNER_OS" == Windows ]]; then work=$(cygpath -m "$work"); fi
+          mkdir "$work/program"
+          cp "$work"/libraries/lib/* "$work"/ffi-host/good/*opennow_streamer_ffi.* "$work/program/"
+          if [[ "$RUNNER_OS" == Linux ]]; then cp native/blood/out/ffmpeg/*.so* "$work/program/"; fi
+          bash native/blood/launcher/check/run.sh "$work/program-test" "$work/program"
       - name: Play a clip in the streamer's own window
         if: ${{ !cancelled() && runner.os != 'Linux' }}
         timeout-minutes: 10

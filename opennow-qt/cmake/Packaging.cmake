@@ -60,8 +60,8 @@ else()
         DESTINATION "${OPENNOW_EXECUTABLE_NAME}.app/Contents/Resources")
 endif()
 if(OPENNOW_BLOOD_BACKEND)
-    # The Blood streamer opens these from its own folder; on Linux the library and the program each have one,
-    # and the program's holds links.
+    # The streamer library opens these from its own folder, and opennow-streamer opens the library. On Linux the library
+    # and the program each have a folder, and the program's holds links.
     if(APPLE)
         set(OPENNOW_BLOOD_PROGRAM_FOLDER "${OPENNOW_EXECUTABLE_NAME}.app/Contents/MacOS")
     else()
@@ -74,7 +74,7 @@ if(OPENNOW_BLOOD_BACKEND)
         install(FILES ${OPENNOW_BLOOD_RUNTIME_LIBRARIES} DESTINATION "${CMAKE_INSTALL_LIBDIR}")
         file(RELATIVE_PATH OPENNOW_BLOOD_LIBRARY_PATH "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/blood-links")
-        foreach(library IN LISTS OPENNOW_BLOOD_RUNTIME_LIBRARIES)
+        foreach(library IN LISTS OPENNOW_BLOOD_RUNTIME_LIBRARIES ITEMS "${OPENNOW_STREAMER_FFI_RUNTIME}")
             get_filename_component(name "${library}" NAME)
             file(CREATE_LINK "${OPENNOW_BLOOD_LIBRARY_PATH}/${name}" "${CMAKE_BINARY_DIR}/blood-links/${name}" SYMBOLIC)
             install(FILES "${CMAKE_BINARY_DIR}/blood-links/${name}" DESTINATION "${OPENNOW_BLOOD_PROGRAM_FOLDER}")

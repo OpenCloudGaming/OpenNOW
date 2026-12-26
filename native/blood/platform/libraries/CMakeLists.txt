@@ -1,7 +1,9 @@
 # Builds the libraries that the platform package opens at run time: opennow-sdl2 for sound devices and the
-# streamer's own window, opennow-opus, and opennow-openh264, which only the opennow-streamer program opens. They are the sources the Rust streamer links, under names of their own so that they can never be
-# mistaken for the system's or for the SDL3 that the Qt application uses. The results land in <build>/lib and
-# have to be shipped beside the program that holds the Blood code.
+# streamer's own window, opennow-opus, and opennow-openh264, which only the opennow-streamer program opens. They
+# are the sources the Rust streamer links, under names of their own so that they can never be mistaken for the
+# system's or for the SDL3 that the Qt application uses. Also builds opennow-streamer, a small C program that
+# starts the Blood code in the streamer library. The results land in <build>/lib and have to be shipped beside
+# the library that holds the Blood code.
 cmake_minimum_required(VERSION 3.24)
 project(opennow_blood_libraries C CXX)
 
@@ -68,3 +70,12 @@ foreach(library SDL2 opus openh264)
     target_link_options(${library} PRIVATE "LINKER:-Bsymbolic")
   endif()
 endforeach()
+
+add_executable(opennow-streamer "${CMAKE_CURRENT_SOURCE_DIR}/../../launcher/launcher.c")
+target_link_libraries(opennow-streamer PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(opennow-streamer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/lib>"
+  MSVC_RUNTIME_LIBRARY MultiThreaded)
+if(MSVC)
+  # The core runs this program in the background, so it must not open a console. The stack is what Blood gives a program.
+  target_link_options(opennow-streamer PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /STACK:8388608)
+endif()

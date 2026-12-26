@@ -10,6 +10,7 @@ status codes of `opennow_streamer_ffi.h` in the Rust crate, which stays the only
 | `guard.c` | Turns a trap into `OPENNOW_STREAMER_PANIC` |
 | `calls.blood` | What each call does. An address is a `u64`, 0 for `NULL` |
 | `streamer.blood` | The engine's thread, the threads that call Qt back, sending, closing |
+| `program.blood` | The `opennow-streamer` program. `launcher/launcher.c` opens the library and starts it |
 | `host/` | Programs that use the built library, and the scripts that run them |
 
 ## Traps
@@ -27,6 +28,16 @@ The engine's thread runs through the same guard. After a trap there:
 A trap in a thread the engine started is raised again when the engine joins that thread.
 
 `opennow_ffi_run` is exported because C has to reach it. It is not part of the interface.
+
+The `opennow-streamer` program has a guard of its own, because no caller is there to ask: a trap on its main thread or
+its commands' thread ends the process at once with code 101. A trap elsewhere does so when the program ends.
+
+## The opennow-streamer program
+
+It shares this library so that the engine is compiled and shipped once. `opennow_streamer_program` is not in the C
+header. The number it takes must match the launcher's, so a library from another version refuses to start. Only
+`program.blood` provides `platform.StreamWindowCalls`, and the compiler refuses any other way to the window or to
+OpenH264. `launcher/check/run.sh` checks both, and the exit codes.
 
 ## Threads
 

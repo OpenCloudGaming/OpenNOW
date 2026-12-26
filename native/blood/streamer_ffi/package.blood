@@ -9,6 +9,7 @@ Package {
         Dep { name: "platform_linux", allow_ffi: true }
         Dep { name: "platform_windows", allow_ffi: true }
         Dep { name: "protocol", allow_ffi: true }
+        Dep { name: "streamer", allow_ffi: true }
         Dep { name: "transport", allow_ffi: true }
     ]
     ffi: Ffi {

@@ -1,70 +1,10 @@
-/// The `opennow-streamer` program: JSON commands on standard input, answers and events on standard output.
-/// The core runs it to learn what this machine decodes.
+/// What the `opennow-streamer` program does: JSON commands on standard input, answers and events on standard output.
+/// The core runs it to learn what this machine decodes. `streamer_ffi/program.blood` starts it.
 namespace streamer
 
 pub bundle Host = { engine.Host, std.sys.Stdio }
 
 priv const READ_AT_ONCE: u64 = 65_536
-
-pub fn main() -> u8 { provide { std.sys.Host, std.Unsafe } { provide { engine.Host, platform.StreamWindowCalls, Commands } { run() } } }
-
-/// The way into [[serve]]. Only an exported function can give another thread the environment.
-priv shareable extern service Commands {
-    fn serve(runtime: u64) -> i32 = "opennow_streamer_serve";
-}
-
-priv fn run() -> u8 needs { Host, platform.StreamWindowCalls, Commands, std.sys.Env } {
-    // The core has no other way to see this program's log.
-    if std.sys.Env.var("OPENNOW_STREAMER_LOG_FILE") is .Some(path) { let _ = try protocol.log.set_log_file(path) }
-    let created = match move (try platform.create_runtime()) {
-        .Ok(pair) => pair
-        .Err(e) => {
-            std.sys.Stdio.eprintln("Error: ${e.message}")
-            return 1
-        }
-    }
-    // The window system wants the main thread, so the commands get another.
-    let (host, runtime) = move created
-    let spawned = std.sys.Thread.spawn<platform.MediaRuntime, bool>(runtime.share(), std.sys.Thread.Options { name: .Some("opennow-protocol") }) { move shared =>
-        match move std.hot.try_box_new_shared<platform.MediaRuntime>(move shared) {
-            .Ok(raw) => Commands.serve(raw) == 0
-            .Err(refused) => {
-                refused.shutdown()
-                refused.release()
-                false
-            }
-        }
-    }
-    let answered = match move spawned {
-        .Ok(thread) => {
-            host.run()
-            std.sys.Thread.join(move thread)
-        }
-        .Err(refused) => {
-            let std.sys.Thread.SpawnError { arg, error } = move refused
-            std.sys.Stdio.eprintln("Error: $error")
-            arg.shutdown()
-            arg.release()
-            host.run()
-            false
-        }
-    }
-    runtime.release()
-    if answered { 0 } else { 1 }
-}
-
-/// Answers commands until they end, then ends the main thread's loop. Returns 0 if it could read and write.
-@export("opennow_streamer_serve")
-priv fn serve(raw: u64) -> i32 {
-    provide { std.sys.Host, std.Unsafe } { provide { engine.Host, std.sys.Env.Snapshot } {
-        let runtime = std.hot.box_into_inner<platform.MediaRuntime>(raw)
-        let result = try answer(runtime)
-        if result is .Err(e) { std.sys.Stdio.eprintln("Error: $e") }
-        runtime.shutdown()
-        runtime.release()
-        if result.is_ok() { 0 } else { 1 }
-    } }
-}
 
 priv fn write_message(message: std.json.Value) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let line = std.json.encode(message)
@@ -73,7 +13,7 @@ priv fn write_message(message: std.json.Value) needs { std.sys.Stdio } fails { s
 }
 
 /// Answers commands until one ends the program or standard input ends.
-priv fn answer(runtime: platform.MediaRuntime) needs { Host, std.sys.Env } fails { std.sys.IoError } {
+pub fn answer(runtime: platform.MediaRuntime) needs { Host, std.sys.Env } fails { std.sys.IoError } {
     let events = std.sync.Channel.unbounded<std.json.Value>()
     let sender = engine.EventSender.new(events.sink())
     let spawned = std.sys.Thread.spawn<std.sync.Channel<std.json.Value>, ()>(move events, std.sys.Thread.Options { name: .Some("opennow-events") }) { move queue =>

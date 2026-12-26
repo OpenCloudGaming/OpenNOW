@@ -2,18 +2,21 @@
 """Builds the programs OpenNOW ships from the Blood workspace. CMake calls it for -DOPENNOW_BLOOD_BACKEND=ON.
 
 It works in a copy of the workspace, because the version and the update key are part of the source, and
-builds everything for the oldest processors we support."""
-import argparse, os, pathlib, platform, re, shutil, subprocess, sys
+builds everything for the oldest processors we support. The C libraries and the Blood programs are built side by side."""
+import argparse, concurrent.futures, os, pathlib, platform, re, shutil, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROGRAMS = {
     "opennow-core": "core_app.opennow_core.main",
     "opennow-acceptance-verify": "core_app.acceptance_verify.main",
     "opennow-update-helper": "core_app.update_helper.main",
-    "opennow-streamer": "streamer.main",
     "opennow-awdl-helper": "awdl_helper.main",
 }
 LIBRARY = "opennow_streamer_ffi"
+# A small C program that starts the Blood code in LIBRARY. CMake builds it with the C libraries.
+LAUNCHER = "opennow-streamer"
+# Blood builds a program on all processors but leaves many idle, and more than two at once gain nothing.
+AT_ONCE = 2
 OPENSSL = {
     ("Linux", "x86_64"): "linux-x86_64", ("Linux", "arm64"): "linux-aarch64",
     ("Darwin", "x86_64"): "darwin64-x86_64-cc", ("Darwin", "arm64"): "darwin64-arm64-cc",
@@ -50,14 +53,67 @@ def run(*command, **options):
         sys.exit(f"build.py: {pathlib.Path(str(command[0])).name} failed")
 
 
+def finish(tasks):
+    """Waits for all, or until one fails. Then those that have not started never do."""
+    done, others = concurrent.futures.wait(tasks, return_when=concurrent.futures.FIRST_EXCEPTION)
+    for task in others:
+        task.cancel()
+    for task in done:
+        task.result()
+
+
+def build_ffmpeg(out, env):
+    run(shutil.which("bash"), HERE / "ffmpeg.sh", HERE.parent / "opennow-streamer/vendor/ffmpeg-sys-next", out, env=env)
+
+
+def build_libraries(out, libraries, arch, env):
+    settings = ["-DCMAKE_BUILD_TYPE=Release", *(f"-D{name}={os.environ.get(name, '')}" for name in ("OPENNOW_SDL2_SOURCE", "OPENNOW_OPENH264_SOURCE"))]
+    if SYSTEM == "Darwin":
+        settings += [f"-DCMAKE_OSX_ARCHITECTURES={arch}", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
+    if SYSTEM == "Windows":
+        # Visual Studio's own generator mixes up the settings of C++ and NASM files.
+        settings += ["-G", "Ninja", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
+        if arch != architecture(platform.machine()):
+            settings += ["-DCMAKE_SYSTEM_NAME=Windows", f"-DCMAKE_SYSTEM_PROCESSOR={arch.upper()}"]
+    run("cmake", "-S", HERE / "platform/libraries", "-B", libraries, *settings, env=env)
+    run("cmake", "--build", libraries, "--config", "Release", "--parallel", env=env)
+    launcher = LAUNCHER + (".exe" if SYSTEM == "Windows" else "")
+    for file in *(SHARED.format(name) for name in ("opennow-sdl2", "opennow-opus", "opennow-openh264")), launcher:
+        shutil.copy2(libraries / "lib" / file, out)
+
+
+def build_program(name, out, work, arch, dev, env):
+    if name == LIBRARY:
+        file, entry, kind = SHARED.format(name), "streamer_ffi", "cdylib"
+    else:
+        file, entry, kind = name + (".exe" if SYSTEM == "Windows" else ""), PROGRAMS[name], "exe"
+    # In a slot of its own, a program's compiler cache survives the build of the next program.
+    slot = ["--slot", name + "-dev", "--dev"] if dev else ["--slot", name]
+    if SYSTEM == "Darwin":
+        run(shutil.which("bash"), work / "platform_macos/build.sh", entry, kind, arch, out / file, *slot, cwd=work, env=env)
+    else:
+        target = []
+        if SYSTEM == "Windows" and arch == "arm64":
+            # Blood itself has no Windows ARM64 release, so the x64 one builds for it, on either processor.
+            target = ["--target", "aarch64-pc-windows-msvc"]
+        elif arch != architecture(platform.machine()):
+            sys.exit(f"build.py: cannot build for {arch} on this machine")
+        # By default Blood optimizes a library at link time only where it finds ld.lld, so say what we ship.
+        run("blood", "build", entry, "--emit", kind, *target, *slot, *([] if dev else ["--lto", "off"]), "-o", out / file, cwd=work, env=env)
+    if name == LIBRARY and SYSTEM == "Windows":
+        # Rust's name for the import library, which CMake links.
+        shutil.copyfile(out / f"{name}.lib", out / f"{name}.dll.lib")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("names", nargs="+", choices=[*PROGRAMS, LIBRARY], help="what to build")
+    parser.add_argument("names", nargs="+", choices=[*PROGRAMS, LIBRARY, LAUNCHER], help="what to build")
     parser.add_argument("--out", type=pathlib.Path, required=True, help="folder for the finished files")
     parser.add_argument("--work", type=pathlib.Path, required=True, help="folder for the workspace copy")
     parser.add_argument("--version", required=True)
     parser.add_argument("--public-key", default="")
     parser.add_argument("--hardware-only", action="store_true", help="refuse software video decoding on Linux")
+    parser.add_argument("--dev", action="store_true", help="build quickly and optimize little, to try a change")
     parser.add_argument("--arch", type=architecture, default=architecture(platform.machine()))
     options = parser.parse_args()
     out, work = options.out.resolve(), options.work.resolve() / "workspace"
@@ -75,49 +131,26 @@ def main():
             sys.exit(f"build.py: no HARDWARE_ONLY switch in {switch}")
         switch.write_text(source)
 
-    env = {**os.environ, "BLOOD_CPU": "generic", "ARCH": options.arch}
+    # Two Blood compilers share their workers by default, and then leave processors idle.
+    env = {"BLOOD_JOBSERVER": "off", **os.environ, "BLOOD_CPU": "generic", "ARCH": options.arch}
     if SYSTEM == "Darwin":
         env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
     bash = shutil.which("bash") or sys.exit("build.py: bash is needed")
-    run(bash, (work / "base/openssl/build.sh").as_posix(), OPENSSL[SYSTEM, options.arch], env=env)
-    if SYSTEM == "Darwin":
-        opus = HERE.parent / "opennow-streamer/vendor/audiopus-sys/opus"
-        run(bash, work / "platform_macos/opus/build_opus.sh", env={**env, "OPUS_SOURCE": str(opus)})
-    run("blood", "pkg", "fetch", cwd=work, env=env)
-    if SYSTEM == "Linux" and LIBRARY in options.names:
-        run(bash, HERE / "ffmpeg.sh", HERE.parent / "opennow-streamer/vendor/ffmpeg-sys-next", out, env=env)
-    if LIBRARY in options.names:
-        libraries = options.work.resolve() / "libraries"
-        settings = ["-DCMAKE_BUILD_TYPE=Release", *(f"-D{name}={os.environ.get(name, '')}" for name in ("OPENNOW_SDL2_SOURCE", "OPENNOW_OPENH264_SOURCE"))]
+    with concurrent.futures.ThreadPoolExecutor() as beside, concurrent.futures.ThreadPoolExecutor(AT_ONCE) as compilers:
+        tasks = []
+        if SYSTEM == "Linux" and LIBRARY in options.names:
+            tasks.append(beside.submit(build_ffmpeg, out, env))
+        if {LIBRARY, LAUNCHER} & set(options.names):
+            tasks.append(beside.submit(build_libraries, out, options.work.resolve() / "libraries", options.arch, env))
+        run(bash, (work / "base/openssl/build.sh").as_posix(), OPENSSL[SYSTEM, options.arch], env=env)
         if SYSTEM == "Darwin":
-            settings += [f"-DCMAKE_OSX_ARCHITECTURES={options.arch}", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
-        if SYSTEM == "Windows":
-            # Visual Studio's own generator mixes up the settings of C++ and NASM files.
-            settings += ["-G", "Ninja", "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"]
-            if options.arch != architecture(platform.machine()):
-                settings += ["-DCMAKE_SYSTEM_NAME=Windows", f"-DCMAKE_SYSTEM_PROCESSOR={options.arch.upper()}"]
-        run("cmake", "-S", HERE / "platform/libraries", "-B", libraries, *settings, env=env)
-        run("cmake", "--build", libraries, "--config", "Release", "--parallel", env=env)
-        for name in "opennow-sdl2", "opennow-opus", "opennow-openh264":
-            shutil.copy2(libraries / "lib" / SHARED.format(name), out)
-    for name in options.names:
-        if name == LIBRARY:
-            file, entry, kind = SHARED.format(name), "streamer_ffi", "cdylib"
-        else:
-            file, entry, kind = name + (".exe" if SYSTEM == "Windows" else ""), PROGRAMS[name], "exe"
-        if SYSTEM == "Darwin":
-            run(bash, work / "platform_macos/build.sh", entry, kind, options.arch, out / file, cwd=work, env=env)
-        else:
-            target = []
-            if SYSTEM == "Windows" and options.arch == "arm64":
-                # Blood itself has no Windows ARM64 release, so the x64 one builds for it, on either processor.
-                target = ["--target", "aarch64-pc-windows-msvc"]
-            elif options.arch != architecture(platform.machine()):
-                sys.exit(f"build.py: cannot build for {options.arch} on this machine")
-            run("blood", "build", entry, "--emit", kind, *target, "-o", out / file, cwd=work, env=env)
-        if name == LIBRARY and SYSTEM == "Windows":
-            # Rust's name for the import library, which CMake links.
-            shutil.copyfile(out / f"{name}.lib", out / f"{name}.dll.lib")
+            opus = HERE.parent / "opennow-streamer/vendor/audiopus-sys/opus"
+            run(bash, work / "platform_macos/opus/build_opus.sh", env={**env, "OPUS_SOURCE": str(opus)})
+        run("blood", "pkg", "fetch", cwd=work, env=env)
+        # The library takes longest, so it goes first.
+        for name in sorted(set(options.names) - {LAUNCHER}, key=lambda name: (name != LIBRARY, options.names.index(name))):
+            tasks.append(compilers.submit(build_program, name, out, work, options.arch, options.dev, env))
+        finish(tasks)
 
 
 if __name__ == "__main__":

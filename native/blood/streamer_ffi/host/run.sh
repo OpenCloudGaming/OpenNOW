@@ -32,6 +32,10 @@ link() { "${compiler[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$header" "$her
 link "$work/good"
 "$work/good/host" run >"$work/good/output"
 cat "$work/good/output"
+if [[ $(uname -s) == Linux ]] && LD_DEBUG=files "$work/good/host" run 2>&1 | grep -q openh264; then
+    echo "the library opened OpenH264, which is only for the opennow-streamer program"
+    exit 1
+fi
 
 if [[ -n $rust ]]; then
     cp "$rust" "$work/rust/$library"

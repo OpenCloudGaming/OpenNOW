@@ -26,8 +26,9 @@ The results in `build-libraries/lib` belong beside the program or library that h
 | macOS | `libopennow-sdl2.dylib`, `libopennow-opus.dylib` |
 | Linux | `libopennow-sdl2.so`, `libopennow-opus.so` |
 
-`opennow-openh264`, named the same way, belongs beside `opennow-streamer` only. The library inside Qt never
-opens it.
+`opennow-openh264`, named the same way, belongs beside `opennow-streamer` only. Qt's process never
+opens it. The same build makes `opennow-streamer` itself: a small C program that starts the code in the streamer
+library, which has to be in its folder.
 
 They are the SDL2, Opus and OpenH264 sources that Rust links, so sound devices keep the names that settings hold.
 The build downloads SDL2 and OpenH264 unless `OPENNOW_SDL2_SOURCE` and `OPENNOW_OPENH264_SOURCE` name copies.
@@ -57,7 +58,8 @@ missing one, except that Linux then tries the system's own SDL2 and Opus.
 - **`update_surface` and `toggle_pointer_lock` act on the separate program's window.** For an embedded
   runtime they do nothing and succeed, as in Rust. `toggle_pointer_lock` is Rust's `control(PointerLock)`.
 - **The window's main thread starts its sessions,** and needs `platform.StreamWindowCalls` besides
-  `platform.Host`. Nothing else leads to the window or to OpenH264, so the library inside Qt has neither.
+  `platform.Host`. Nothing else leads to the window or to OpenH264. Only
+  `streamer_ffi/program.blood` provides them, so Qt's process has the code but cannot reach it.
 - **Pasted text** reaches the engine as `CapturedInput.Text { paste }`, a number. Collect the text with
   `CapturedInputQueue.take_text`.
 - **On macOS the server's cursor updates go nowhere inside Qt,** as in Rust: its embedded session ignores them.

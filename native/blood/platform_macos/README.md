@@ -26,7 +26,7 @@ Blood 0.0.23 alone builds for macOS 14.4 and newer and cannot link Intel program
 macOS 13.0 on both, from an Apple silicon Mac:
 
 ```sh
-platform_macos/build.sh streamer.main exe x86_64 out/opennow-streamer    # from the workspace root
+platform_macos/build.sh core_app.opennow_core.main exe x86_64 out/opennow-core    # from the workspace root
 ```
 
 It runs `blood build` with `os/clang` in place of clang. `os/os_sync.c` stands in for the waiting calls

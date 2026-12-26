@@ -46,6 +46,7 @@ threads and sockets).
 | `protocol`, `hid`, `transport` | the streamer crates of the same name |
 | `platform`, `platform_linux`, `platform_windows`, `platform_macos` | the streamer platform crates |
 | `engine`, `streamer_ffi`, `streamer` | `opennow-streamer-core`, `-ffi` and the standalone program |
+| `launcher` | the C program that starts the standalone program's code in the streamer library |
 | `awdl_helper` | `opennow-awdl-helper` |
 
 `parity/core.py RUST BLOOD` compares two whole `opennow-core` programs through the JSON protocol, with no
