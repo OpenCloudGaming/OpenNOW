@@ -37,7 +37,8 @@
 <p align="center"><em>Desktop Home, from the OpenNOW Paper design.</em></p>
 
 OpenNOW is a community-built GeForce NOW client. The desktop app uses Qt Quick for
-the interface and Rust for account services and streaming. Use a keyboard and mouse,
+the interface and [Blood](https://github.com/anomalyco/blood) for account services and
+streaming. Use a keyboard and mouse,
 or switch to the console layout for a controller. Both layouts run in the same app.
 
 > [!NOTE]

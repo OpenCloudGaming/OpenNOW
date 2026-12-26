@@ -126,7 +126,7 @@ jobs:
       - name: Prepare public release notes
         run: |
           cat > release-notes.md <<EOF
-          OpenNOW $RELEASE_VERSION uses Qt Quick and a native Rust streaming engine.
+          OpenNOW $RELEASE_VERSION uses Qt Quick and a native streaming engine written in Blood.
 
           This release includes:
           - Updated translations for Spanish, French, Japanese, Korean, Polish, Russian, Turkish and Simplified Chinese.
