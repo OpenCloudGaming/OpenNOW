@@ -26,6 +26,9 @@ pub const MAX_RTP_OVERHEAD: usize = 80;
 /// (AES-GCM, AES-CCM, CHACHA20-POLY1305).
 pub const MAX_DTLS_OVERHEAD: usize = 48;
 
+/// STUN attribute type of MESSAGE-INTEGRITY.
+const STUN_MESSAGE_INTEGRITY: [u8; 2] = [0x00, 0x08];
+
 mod error;
 pub use self::error::NetError;
 #[allow(unused_imports)]
@@ -93,7 +96,15 @@ impl<'a> TryFrom<&'a [u8]> for DatagramRecv<'a> {
         let kind = MultiplexKind::try_from(value)?;
 
         let inner = match kind {
-            MultiplexKind::Stun => Stun(StunMessage::parse(value)?),
+            MultiplexKind::Stun => {
+                // `is` 0.11 cannot verify a MESSAGE-INTEGRITY that covers no attributes.
+                if value.get(20..22) == Some(&STUN_MESSAGE_INTEGRITY[..]) {
+                    return Err(
+                        StunError::Parse("no attributes before message integrity".into()).into(),
+                    );
+                }
+                Stun(StunMessage::parse(value)?)
+            }
             MultiplexKind::Dtls => Dtls(value),
             MultiplexKind::Rtp => Rtp(value),
             MultiplexKind::Rtcp => Rtcp(value),
@@ -179,4 +190,19 @@ impl fmt::Debug for DatagramRecvInner<'_> {
         }
     }
     //
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn stun_with_leading_message_integrity_is_rejected() {
+        let mut packet = vec![0x01, 0x11, 0x00, 24, 0x21, 0x12, 0xa4, 0x42];
+        packet.extend_from_slice(&[7; 12]);
+        packet.extend_from_slice(&[0x00, 0x08, 0x00, 20]);
+        packet.extend_from_slice(&[0; 20]);
+
+        assert!(DatagramRecv::try_from(&packet[..]).is_err());
+    }
 }
