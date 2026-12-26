@@ -117,15 +117,27 @@ def log_bytes(rng):
 
 
 def log_files(rng, number):
-    steps = []
+    steps, sizes, used = [], {}, set()
+
+    def distinct(action, name, content):
+        """Both programs know a changed log by its size and time, and two writes can get the same time. So no two
+        logs of a case, that are not empty, have the same size."""
+        before = sizes.get(name, 0) if action == "append" else 0
+        while content and before + len(content) in used:
+            content = b"x" + content
+        sizes[name] = before + len(content)
+        used.add(sizes[name])
+        return content
     for _ in range(rng.randint(2, 14)):
         action = rng.choice(["write", "write", "append", "append", "append", "rename", "restart", "record", "refresh",
                              "refresh", "refresh", "snapshot", "export", "acceptance"])
         step = {"do": action, "name": rng.choice(LOGS)}
         if action in ("write", "append"):
-            step["hex"] = log_bytes(rng).hex()
+            step["hex"] = distinct(action, step["name"], log_bytes(rng)).hex()
         elif action == "rename":
             step["to"] = rng.choice(LOGS + ["master.log"])
+            if step["name"] in sizes:
+                sizes[step["to"]] = sizes.pop(step["name"])
         elif action == "record":
             # The time of a recorded entry differs between the programs, so it goes to a log that is then removed.
             step.update(name=line(rng), event=line(rng), detail=line(rng) * rng.choice([1, 1, 40, 900]))
