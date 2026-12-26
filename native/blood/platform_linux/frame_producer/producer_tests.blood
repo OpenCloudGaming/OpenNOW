@@ -317,7 +317,8 @@ test "conversion constants match the shader's layout" {
         let x: f32 = 0.5 / 1920.0
         let y: f32 = 0.5 / 1088.0
         let one: f32 = 1.0
-        assert CONVERSION_CONSTANTS_BYTES == 28
-        assert sys.load_u32_all(at, 7) == [one.to_bits(), scale.to_bits(), x.to_bits(), y.to_bits(), 2, 1, 10]
+        let last_row: f32 = 539.5 / 544.0
+        assert CONVERSION_CONSTANTS_BYTES == 32
+        assert sys.load_u32_all(at, 8) == [one.to_bits(), scale.to_bits(), x.to_bits(), y.to_bits(), 2, 1, 10, last_row.to_bits()]
     } }
 }

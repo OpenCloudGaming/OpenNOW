@@ -4,8 +4,8 @@ namespace platform_linux
 pub const DEFAULT_FRAME_SLOTS: u32 = 3
 pub const MAX_FRAME_SLOTS: u32 = 8
 /// Bytes of the fragment shader's push constants: `vec2 texture_scale`, `vec2 chroma_offset`,
-/// `uint color_matrix`, `uint full_range`, `uint sample_bits`.
-pub const CONVERSION_CONSTANTS_BYTES: u32 = 28
+/// `uint color_matrix`, `uint full_range`, `uint sample_bits`, `float last_chroma_row`.
+pub const CONVERSION_CONSTANTS_BYTES: u32 = 32
 
 /// The Vulkan handles Qt renders with.
 @derive(Copy, Eq, Show)
@@ -693,6 +693,7 @@ pub fn StreamFormat.put_conversion_constants(f: StreamFormat, sample_bits: u32, 
     let address = s.reserve(CONVERSION_CONSTANTS_BYTES.to_u64())
     let _ = sys.C.store_f32(address, [1.0, scale, offset[0], offset[1]], 16)
     let _ = sys.C.store_u32(address + 16, [matrix, full_range, sample_bits], 12)
+    let _ = sys.C.store_f32(address + 28, [f.last_chroma_row(coded_height)], 4)
     address
 }
 

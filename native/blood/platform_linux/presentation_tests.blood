@@ -51,7 +51,7 @@ test "GPU conversion constants preserve range, matrix and letterboxing" {
     assert close_to(constants.texture_scale, [1.0, letterbox])
     assert constants.color_matrix == 2
     assert constants.full_range == 1
-    assert std.mem.size_of<PresenterConstants>() == 32
+    assert std.mem.size_of<PresenterConstants>() == 48
     assert close_to(constants.chroma_offset, [wide, 0.0])
 
     // Only a padded import crops, and the letterbox stays the same either way.
@@ -59,6 +59,9 @@ test "GPU conversion constants preserve range, matrix and letterboxing" {
     let padded = presenter_constants(format, extent, .Some(1088))
     assert close_to(padded.coded_scale, [1.0, crop])
     assert close_to(padded.texture_scale, constants.texture_scale)
+    let last_luma: f32 = 1079.5 / 1088.0
+    let last_chroma: f32 = 539.5 / 544.0
+    assert padded.last_luma[1] == last_luma && padded.last_chroma[1] == last_chroma
     format.chroma_location = .TopLeft
     assert close_to(presenter_constants(format, extent, .Some(1088)).chroma_offset, [wide, coded])
     format.chroma_location = .Center

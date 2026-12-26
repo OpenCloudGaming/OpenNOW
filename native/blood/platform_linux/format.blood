@@ -55,6 +55,17 @@ pub fn StreamFormat.chroma_offset(f: StreamFormat, coded_height: Option<u32>) ->
     }
 }
 
+/// The middle of the last visible chroma row, in normalized texture coordinates.
+fn StreamFormat.last_chroma_row(f: StreamFormat, coded_height: Option<u32>) -> f32 {
+    let coded = coded_height ?? f.height
+    if f.pixel_format.is_444() { last_texel(f.height, coded) } else { last_texel(f.height / 2, (coded + 1) / 2) }
+}
+
+/// The middle of texel `visible` of the `coded` ones in a row or column, in normalized texture coordinates.
+fn last_texel(visible: u32, coded: u32) -> f32 {
+    (visible.to_f32() - 0.5) / std.num.max(std.num.max(visible, coded), 1).to_f32()
+}
+
 pub fn StreamFormat.video_default(width: u32, height: u32) -> StreamFormat fails { Error } {
     let format = StreamFormat {
         width, height

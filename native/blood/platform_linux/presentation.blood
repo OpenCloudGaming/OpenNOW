@@ -916,6 +916,9 @@ pub struct PresenterConstants {
     pub color_matrix: u32 = 0
     pub full_range: u32 = 0
     pub chroma_offset: [f32; 2] = [0.0, 0.0]
+    /// The middle of the last visible texel of each plane, where sampling stops.
+    pub last_luma: [f32; 2] = [0.0, 0.0]
+    pub last_chroma: [f32; 2] = [0.0, 0.0]
 }
 
 fn presenter_constants(format: StreamFormat, extent: vk.Extent2D, coded_height: Option<u32>) -> PresenterConstants {
@@ -930,6 +933,8 @@ fn presenter_constants(format: StreamFormat, extent: vk.Extent2D, coded_height: 
         color_matrix: match format.color_matrix { .Bt601 => 0u32, .Bt709 => 1, .Bt2020 => 2 }
         full_range: if format.color_range == .Full { 1u32 } else { 0 }
         chroma_offset: format.chroma_offset(coded_height)
+        last_luma: [last_texel(format.width, format.width), last_texel(format.height, coded)]
+        last_chroma: [last_texel(format.width / 2, format.width / 2), last_texel(format.height / 2, (coded + 1) / 2)]
     }
 }
 
@@ -939,6 +944,8 @@ priv fn PresenterConstants.crop_columns(mut c: PresenterConstants, visible: u32,
     let share = visible.to_f32() / coded.to_f32()
     c.coded_scale[0] = share
     c.chroma_offset[0] = c.chroma_offset[0] * share
+    c.last_luma[0] = last_texel(visible, coded)
+    c.last_chroma[0] = last_texel(visible / 2, coded / 2)
 }
 
 /// Copies `rows` rows of `row_bytes`, dropping the plane's padding.

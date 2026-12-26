@@ -9,16 +9,14 @@ layout(push_constant) uniform Conversion {
     uint color_matrix;
     uint full_range;
     vec2 chroma_offset;
+    // The middle of the last visible texel of each plane. Filtering past it would blend in a row or column the
+    // decoder padded on.
+    vec2 last_luma;
+    vec2 last_chroma;
 } conversion;
 
 layout(location = 0) in vec2 texture_coordinates;
 layout(location = 0) out vec4 output_color;
-
-// `coordinates`, but no further than the middle of the last visible texel of `plane`: past that, filtering
-// blends in a row or column the decoder padded on. `visible` is the picture's share of the plane.
-vec2 inside(sampler2D plane, vec2 coordinates, vec2 visible) {
-    return min(coordinates, visible - 0.5 / vec2(textureSize(plane, 0)));
-}
 
 void main() {
     // Letterbox first, about the centre, and paint the bars black.
@@ -33,8 +31,8 @@ void main() {
     // buffer the image was imported at. coded_scale is 1.0 when unpadded.
     source *= conversion.coded_scale;
 
-    float y = texture(luma_texture, inside(luma_texture, source, conversion.coded_scale)).r;
-    vec2 uv = texture(chroma_texture, inside(chroma_texture, source + conversion.chroma_offset, conversion.coded_scale)).rg;
+    float y = texture(luma_texture, min(source, conversion.last_luma)).r;
+    vec2 uv = texture(chroma_texture, min(source + conversion.chroma_offset, conversion.last_chroma)).rg;
     float u;
     float v;
     if (conversion.full_range != 0) {
