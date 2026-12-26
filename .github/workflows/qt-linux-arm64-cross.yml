@@ -43,6 +43,8 @@ jobs:
           host: linux
           arch: linux_gcc_64
           modules: qtshadertools
+          # Qt's own server sends our runners to a mirror whose files fail their checksums.
+          extra: --base https://qt.mirror.constant.com/
           dir: ${{ runner.temp }}/qt-host
           set-env: false
           cache: true
@@ -54,6 +56,7 @@ jobs:
           host: linux_arm64
           arch: linux_gcc_arm64
           modules: qtmultimedia qtshadertools qtwaylandcompositor
+          extra: --base https://qt.mirror.constant.com/
           set-env: false
           cache: true
           cache-key-prefix: qt-target-linux-arm64
