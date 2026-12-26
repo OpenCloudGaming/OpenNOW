@@ -186,17 +186,24 @@ priv fn near(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
 priv fn shown_wrong(mut p: VulkanPresenter, window: TestWindow, format: StreamFormat, padding: u64) -> str needs { Host, Xlib } {
     let frame = quarters_frame(format, padding)
     defer frame.release()
-    // A window manager can change the surface at any time, and the presenter leaves the answer to its owner.
+    match try present_settled(mut p, window, frame) {
+        .Ok(shown) => if shown { eventually_wrong(window, format) } else { "no swapchain image" },
+        .Err(e) => e.message(),
+    }
+}
+
+/// Presents `frame`. A window manager can change the surface at any time, and the presenter leaves the answer to its owner.
+priv fn present_settled(mut p: VulkanPresenter, window: TestWindow, frame: DecodedVideoFrame) -> bool needs { Host } fails { Error } {
     for _ in 0..20 {
         match try p.present(frame) {
-            .Ok(shown) => return if shown { eventually_wrong(window, format) } else { "no swapchain image" },
+            .Ok(shown) => return shown,
             .Err(e) => {
-                if !e.message().contains("surface changed") { return e.message() }
-                if (try p.reconfigure(window.width, window.height)) is .Err(refused) { return refused.message() }
+                if !e.message().contains("surface changed") { fail e }
+                p.reconfigure(window.width, window.height)?
             },
         }
     }
-    "the surface kept changing"
+    fail Error.backend(.Vulkan, "the surface kept changing")
 }
 
 /// `wrong_pixel` once the X server has had time to show a presented picture.
@@ -316,7 +323,7 @@ priv fn shared_wrong(window: TestWindow, frame: DecodedVideoFrame) -> str needs 
     }
     let wrong = if presenter.matches_vulkan_video_device(frame) { "" } else { "the presenter left the frame's device" }
     for _ in 0..2 {
-        match try presenter.present(frame) {
+        match try present_settled(mut presenter, window, frame) {
             .Ok(_) => { if wrong == "" { wrong = eventually_wrong(window, frame.format) } },
             .Err(e) => { wrong = e.message() },
         }
@@ -391,7 +398,7 @@ test "columns and rows a Vulkan decoder pads around the picture stay off the win
         defer padded.release()
         let .Some(decoder) = test_presenter(source, 64, 64)? else { return }
         defer decoder.release()
-        assert decoder.present(padded)?
+        assert present_settled(mut decoder, source, padded)?
         let frame = shared_frame(decoder, format, vk.Extent2D { width: 144, height: 80 }, QueueLock {}, .Nothing)
         defer frame.release()
         assert shared_wrong(target, frame) == ""
