@@ -46,7 +46,8 @@ set(CARGO_EXECUTABLE "{cargo.as_posix()}")
 include("{(ROOT / 'opennow-qt/cmake/NativeRuntime.cmake').as_posix()}")
 ''')
                 result = subprocess.run(["cmake", "-S", str(source), "-B", str(build),
-                                         "-G", "Unix Makefiles", "-DCMAKE_BUILD_TYPE=Release"],
+                                         "-G", "Unix Makefiles", "-DCMAKE_BUILD_TYPE=Release",
+                                         "-DOPENNOW_BLOOD_BACKEND=OFF"],
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 helper = (build / "CMakeFiles/opennow-update-helper-build.dir/build.make").read_text()

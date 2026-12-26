@@ -1,4 +1,11 @@
-option(OPENNOW_BLOOD_BACKEND "Build and bundle the Blood port of the core and streamer instead of Rust" OFF)
+# Blood cannot build for FreeBSD, which keeps the Rust backend.
+if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    set(OPENNOW_BLOOD_BACKEND_DEFAULT OFF)
+else()
+    set(OPENNOW_BLOOD_BACKEND_DEFAULT ON)
+endif()
+option(OPENNOW_BLOOD_BACKEND "Build and bundle the Blood core and streamer; OFF builds the Rust ones"
+    ${OPENNOW_BLOOD_BACKEND_DEFAULT})
 set(OPENNOW_CORE_TARGET_DIR "${CMAKE_BINARY_DIR}/rust-target")
 set(OPENNOW_CORE_PROFILE "$<IF:$<CONFIG:Release>,release,debug>")
 set(OPENNOW_LICENSE_PROFILE "${OPENNOW_CORE_PROFILE}")
@@ -49,6 +56,15 @@ add_custom_target(opennow-core ALL
 endif()
 add_dependencies(opennow-qt opennow-core)
 
+set(OPENNOW_GENERATED_NOTICES "${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES.generated")
+if(OPENNOW_BLOOD_BACKEND)
+    add_custom_target(opennow-license-notices ALL
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../native/blood/licenses/notices.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES" "${BLOOD_EXECUTABLE}" "${OPENNOW_GENERATED_NOTICES}"
+        BYPRODUCTS "${OPENNOW_GENERATED_NOTICES}"
+        COMMENT "Writing the license notices"
+        VERBATIM)
+else()
 find_program(OPENNOW_LICENSE_RUSTC_EXECUTABLE rustc REQUIRED)
 execute_process(COMMAND "${OPENNOW_LICENSE_RUSTC_EXECUTABLE}" -vV
     OUTPUT_VARIABLE OPENNOW_LICENSE_RUSTC_VERSION
@@ -65,7 +81,6 @@ set(OPENNOW_LICENSE_HOST_SUFFIX "")
 if(CMAKE_HOST_WIN32)
     set(OPENNOW_LICENSE_HOST_SUFFIX ".exe")
 endif()
-set(OPENNOW_GENERATED_NOTICES "${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES.generated")
 add_custom_target(opennow-license-notices ALL
     COMMAND "${CARGO_EXECUTABLE}" build
             --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-core/Cargo.toml"
@@ -86,6 +101,7 @@ add_custom_target(opennow-license-notices ALL
     COMMAND_EXPAND_LISTS
     VERBATIM
 )
+endif()
 add_dependencies(opennow-qt opennow-license-notices)
 
 option(NO_SOFT_RENDERING "Forbid software video decoding and graphics composition on Linux" OFF)

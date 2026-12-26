@@ -1,7 +1,8 @@
 # OpenNOW backend in Blood
 
 A port of `native/opennow-core` and `native/opennow-streamer` to [Blood](https://github.com/anomalyco/blood),
-pinned to 0.0.23. Rust is still the default backend; nothing here ships until a build asks for it.
+pinned to 0.0.23. OpenNOW ships it on Linux, Windows and macOS. FreeBSD, which Blood cannot build for, uses the
+Rust one, and so does any build with `-DOPENNOW_BLOOD_BACKEND=OFF`.
 
 ## Setup
 

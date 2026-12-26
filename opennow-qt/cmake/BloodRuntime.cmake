@@ -1,6 +1,5 @@
 # Builds the Blood backend under the names and folder layout that the Rust build uses, so that deployment,
-# packaging and tests do not care which one ran. Cargo still builds the license report and the peer probe,
-# which are not part of the backend.
+# packaging and tests do not care which one ran. Cargo still builds the peer probe, which only a test uses.
 if(WIN32 AND NOT MSVC)
     message(FATAL_ERROR "OPENNOW_BLOOD_BACKEND needs the MSVC toolchain on Windows")
 endif()

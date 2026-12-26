@@ -1,7 +1,7 @@
 name: Blood
 
-# Tests the Blood port of the native backend, compares it with the Rust one, and builds the application with it.
-# Releases still use Rust, and nothing here is released.
+# Tests the Blood backend, compares it with the Rust one, and builds the application with either.
+# Nothing here is released.
 on:
   push:
     branches: [dev, main, capy/blood-backend]
@@ -491,6 +491,34 @@ jobs:
             parallel: 3
             generator: ZIP
             tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$
+          # The Rust backend is not shipped, except on FreeBSD, but has to keep building.
+          - label: linux-x64-rust
+            os: blacksmith-8vcpu-ubuntu-2404
+            qt-host: linux
+            qt-arch: linux_gcc_64
+            target-arch: x64
+            parallel: 8
+            generator: DEB
+            options: -DOPENNOW_BLOOD_BACKEND=OFF
+            tests: ""
+          - label: windows-x64-rust
+            os: blacksmith-8vcpu-windows-2025
+            qt-host: windows
+            qt-arch: win64_msvc2022_64
+            target-arch: x64
+            parallel: 8
+            generator: ZIP
+            options: -DOPENNOW_BLOOD_BACKEND=OFF
+            tests: -L ci-unit
+          - label: macos-arm64-rust
+            os: blacksmith-6vcpu-macos-15
+            qt-host: mac
+            qt-arch: clang_64
+            target-arch: arm64
+            parallel: 3
+            generator: ZIP
+            options: -DOPENNOW_BLOOD_BACKEND=OFF
+            tests: -R ^opennow-.*-tests$|^opennow-acceptance-verifier-help$
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.label, 'macos-') && '13.0' || '' }}
       OPENNOW_MACOS_ARCH: ${{ startsWith(matrix.label, 'macos-') && matrix.target-arch || '' }}
@@ -593,7 +621,7 @@ jobs:
           else
             args+=(-DCMAKE_INSTALL_LIBDIR=lib)
           fi
-          cmake -S opennow-qt -B build/app -DOPENNOW_BLOOD_BACKEND=ON -DCMAKE_BUILD_TYPE=Release \
+          cmake -S opennow-qt -B build/app -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" "${args[@]}"
       - name: Build

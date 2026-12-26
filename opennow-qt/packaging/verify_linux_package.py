@@ -53,6 +53,9 @@ def verify_apprun(appdir):
             raise ValueError(f"{library} must not shadow the host libva in usr/lib")
         if not (appdir / "usr/lib/libva-fallback" / library).is_file():
             raise ValueError(f"The AppDir is missing its fallback {library}")
+    for library in ("libglib-2.0.so.0", "libgthread-2.0.so.0"):
+        if (appdir / "usr/lib" / library).exists():
+            raise ValueError(f"{library} must not replace the host's, which the host's video drivers need")
 
 
 def verify_package(bin_dir, lib_dir=None):

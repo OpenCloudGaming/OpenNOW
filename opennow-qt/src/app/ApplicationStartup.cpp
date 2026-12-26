@@ -20,6 +20,7 @@
 #include "streaming/NativeStreamRuntime.h"
 #endif
 #include "app/SingleInstance.h"
+#include "app/TerminationSignals.h"
 #include "streaming/StreamVideoItem.h"
 #include "media/ThumbnailGenerator.h"
 
@@ -213,6 +214,10 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
 #endif
         application.quit();
     });
+    // Nobody is there to answer a question when the system ends the application.
+    TerminationSignals terminationSignals;
+    QObject::connect(&terminationSignals, &TerminationSignals::received,
+                     &controller, &AppController::quitApplication);
     if (!controller.ensureDirectLaunchAssociation())
         qWarning("Could not register the opennow:// direct-launch association");
     FileOpenFilter fileOpenFilter(&controller);

@@ -38,6 +38,8 @@ def make_lanes(phase, parallel, environment):
             "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
             "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
             f"-DCMAKE_PREFIX_PATH={environment['RUNNER_TEMP']}/SDL-install",
+            # These tests link neither backend. blood.yml builds and tests the application with both.
+            "-DOPENNOW_BLOOD_BACKEND=OFF",
         ]
         if environment.get("RUNNER_OS") == "Windows":
             configure.extend(["-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"])

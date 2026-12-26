@@ -64,19 +64,20 @@ SDL
 ===
 
 The Qt shell dynamically links SDL 3 for controller input. The native streamer
-also embeds the Rust SDL 2 binding and its SDL runtime. SDL is distributed under
-the zlib license; the complete SDL3-LICENSE.txt is packaged beside this notice,
-and the generated Rust dependency section includes the resolved SDL 2 notices.
+uses SDL 2 for sound devices and its own window. Both are distributed under the
+same zlib license; the complete SDL3-LICENSE.txt is packaged beside this notice.
 
 https://www.libsdl.org/
 
 FFmpeg
 ======
 
-Bundled Linux builds statically link FFmpeg through ffmpeg-sys-next. FFmpeg's
-default combined license is LGPL-2.1-or-later; the binding crate's WTFPL does
-not replace FFmpeg's license. These builds do not enable GPL, version3, or
-nonfree components. The complete LGPL 2.1 text and upstream licensing details
+Linux builds include FFmpeg. With the Blood backend it is shipped as the shared
+libraries libavutil, libavcodec and libswscale, which users may replace with
+compatible modified versions. With the Rust backend it is linked statically
+through ffmpeg-sys-next. FFmpeg's default combined license is
+LGPL-2.1-or-later; the binding crate's WTFPL does not replace FFmpeg's license.
+These builds do not enable GPL, version3, or nonfree components. The complete LGPL 2.1 text and upstream licensing details
 are packaged as FFmpeg-LGPL-2.1.txt and FFmpeg-LICENSE.md.
 
 Linux ARM64 bundled builds use the FFmpeg n9.0.3 release with the LGPL-2.1-or-later
@@ -88,9 +89,9 @@ Other Linux architectures use the same upstream FFmpeg release without these pat
 https://github.com/FFmpeg/FFmpeg/tree/n9.0.3
 
 The OpenNOW source distribution contains the build configuration in
-native/opennow-streamer/vendor/ffmpeg-sys-next/build.rs and the Qt/Rust build
-files needed to rebuild the application with modified FFmpeg libraries.
-The fetched FFmpeg checkout preserves its original copyright and COPYING
+native/blood/ffmpeg.sh and
+native/opennow-streamer/vendor/ffmpeg-sys-next/build.rs and the build files
+needed to rebuild the application with modified FFmpeg libraries. The fetched FFmpeg checkout preserves its original copyright and COPYING
 files. Distributors of a statically linked binary must provide its exact
 corresponding FFmpeg source and the materials required to relink against a
 modified compatible FFmpeg, as required by LGPL 2.1 section 6. A source URL
@@ -99,8 +100,8 @@ or this notice alone does not replace those distribution obligations.
 OpenH264
 ========
 
-The software decoder fallback builds Cisco OpenH264 from source through the
-openh264 Rust package. OpenH264 is available under the BSD 2-Clause license;
+The software decoder fallback builds Cisco OpenH264 from the source in the
+openh264-sys2 package. OpenH264 is available under the BSD 2-Clause license;
 the complete OpenH264-LICENSE.txt is packaged beside this notice.
 
 https://github.com/cisco/openh264
@@ -186,8 +187,8 @@ SOFTWARE.
 oxideav-core and oxideav-mkv
 ============================
 
-OpenNOW uses oxideav-core 0.1.34 and oxideav-mkv 0.0.9 for its pure-Rust
-Matroska recording path:
+OpenNOW's Matroska recording uses, or in the Blood backend is modelled on,
+oxideav-core 0.1.34 and oxideav-mkv 0.0.9:
 
 https://github.com/OxideAV/oxideav-core
 https://github.com/OxideAV/oxideav-mkv
@@ -217,8 +218,9 @@ SOFTWARE.
 scuffle-av1 and scuffle-bytes-util
 ===================================
 
-OpenNOW uses scuffle-av1 0.1.4 and scuffle-bytes-util 0.1.5 to validate AV1
-sequence headers and construct the required AV1 codec configuration record:
+OpenNOW uses scuffle-av1 0.1.4 and scuffle-bytes-util 0.1.5, or in the Blood
+backend code modelled on them, to validate AV1 sequence headers and construct
+the required AV1 codec configuration record:
 
 https://github.com/scufflecloud/scuffle
 

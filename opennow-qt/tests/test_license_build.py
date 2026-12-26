@@ -75,7 +75,7 @@ include("{QT_SOURCE.as_posix()}/cmake/NativeRuntime.cmake")
                 env["CARGO_BUILD_TARGET"] = env_target
             result = subprocess.run(
                 ["cmake", "-S", str(source), "-B", str(build), "-G", "Unix Makefiles",
-                 "-DCMAKE_BUILD_TYPE=Release",
+                 "-DCMAKE_BUILD_TYPE=Release", "-DOPENNOW_BLOOD_BACKEND=OFF",
                  f'-DNO_SOFT_RENDERING={"ON" if hardware_only else "OFF"}'],
                 env=env, capture_output=True, text=True,
             )

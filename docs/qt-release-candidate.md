@@ -68,7 +68,7 @@ the update-signing seed, and does not require a manually registered runner.
   Promotion validates the Intel ZIP and its manifest but keeps them candidate-only, because
   older Windows updaters can mistake `Darwin-x64.zip` for a Windows package. Intel Macs update
   from the published DMG and its manifest.
-  Intel builds use the GitHub-hosted `macos-15-intel` runner. The application retains only the hardened-runtime exceptions
+  Both build on the Apple silicon `macos-15` runner, because Blood has no compiler for Intel Macs. The application retains only the hardened-runtime exceptions
   needed for QML JIT compilation and microphone input. Library validation stays enabled.
 - Linux x64/ARM64 DEB and checksum-pinned AppImage builds use native runners. Both the probe and
   embedded streamer enable `linux-vaapi` and `linux-ffmpeg-bundled`. Native VAAPI supports H.264

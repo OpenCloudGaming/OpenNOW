@@ -12,7 +12,8 @@ If a tradeoff is required, choose correctness and robustness over short-term con
 ## Active Product Scope
 
 - The supported desktop product is the Qt 6 application in `opennow-qt/` backed by
-  `native/opennow-core/` and `native/opennow-streamer/`.
+  `native/blood/`, the port of `native/opennow-core/` and `native/opennow-streamer/` to Blood. The Rust
+  originals are the backend on FreeBSD and with `-DOPENNOW_BLOOD_BACKEND=OFF`, and must keep building.
 - Interpret unqualified references to OpenNOW, the desktop app, the client, the stream view, or
   the streamer as referring to this Qt/native stack.
 - Electron implementations, Node-based desktop shells, browser renderer processes, preload
@@ -28,6 +29,8 @@ If a tradeoff is required, choose correctness and robustness over short-term con
 - `opennow-qt/` is the current OpenNOW desktop application. C++ shell/runtime integration lives
   in `src/`, Qt Quick UI lives in `qml/`, packaging assets live in `packaging/`, and Qt tests live
   in `tests/`.
+- `native/blood/` is the core and streamer that OpenNOW ships, written in Blood. Its README lists the packages
+  and what each replaces. Keep its behavior equal to the Rust originals below.
 - `native/opennow-core/` is the Rust application core. It owns settings, credentials, NVIDIA/GFN
   account and session orchestration, catalog services, CloudMatch, diagnostics, and updates.
 - `native/opennow-streamer/` is the in-process native NVST streaming workspace. Its focused crates
@@ -204,6 +207,7 @@ Crowdin and should change only through Crowdin synchronization pull requests.
 - Test: `ctest --test-dir build/opennow-qt --output-on-failure`
 - Run the narrowest relevant Qt test first, then build and run the complete Qt test suite when
   practical.
+- For Blood changes, run `blood check` and `blood test PACKAGE` from `native/blood/`.
 - For Rust core changes, run the affected crate tests from its Cargo workspace.
 - For native streamer changes, run the affected crate test first, then
   `cargo test --manifest-path native/opennow-streamer/Cargo.toml --workspace` when practical.

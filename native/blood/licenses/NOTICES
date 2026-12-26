@@ -1,0 +1,55 @@
+Blood backend
+=============
+
+The application core, the native streamer and the update helper are written in
+Blood and contain its runtime and standard library. Blood's own license and
+notices follow at the end of this file.
+
+https://github.com/anomalyco/blood
+
+OpenSSL
+=======
+
+The application core and the native streamer statically link OpenSSL 3.5.9,
+which is available under the Apache License 2.0. The complete text follows
+below.
+
+https://github.com/openssl/openssl/tree/openssl-3.5.9
+
+str0m, is and sctp-proto
+========================
+
+The WebRTC compatibility transport is a port of the parts OpenNOW uses of
+str0m 0.23, is 0.11.0 and sctp-proto 0.10.3. They are available under
+MIT OR Apache-2.0. OpenNOW redistributes the port under the MIT option.
+
+https://github.com/algesten/str0m
+https://github.com/algesten/is
+https://github.com/algesten/sctp-proto
+
+str0m and is: Copyright 2022 Martin Algesten
+
+sctp-proto:
+
+MIT License
+
+Copyright (c) 2021-2026 WebRTC.rs
+Copyright (c) 2026 Martin Algesten
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
