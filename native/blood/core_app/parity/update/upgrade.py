@@ -487,7 +487,10 @@ class Bundle(Installation):
             if package.suffix == ".dmg":
                 Bundle.copy_out(package, folder / version)
             else:
-                run("ditto", "-x", "-k", package, folder / version)
+                run("ditto", "-x", "-k", package, folder / "unpacked")
+                # CPack puts the application into a folder with the package's name, which a release does not.
+                next((folder / "unpacked").glob("**/OpenNOW.app")).rename(folder / version / "OpenNOW.app")
+                shutil.rmtree(folder / "unpacked")
 
     @staticmethod
     def copy_out(package, folder):

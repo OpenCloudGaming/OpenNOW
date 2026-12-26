@@ -4,6 +4,8 @@
 # Usage: with_keyring.sh COMMAND [ARGUMENT...]
 # Needs dbus-x11, gnome-keyring and libsecret-tools.
 set -euo pipefail
+# rustup and Cargo stay where they are.
+export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
 HOME=$(mktemp -d)
 XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
