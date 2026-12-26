@@ -82,23 +82,13 @@ keeps its Rust name, arguments and error cases.
 - The software decoder's thread count follows CPU affinity and cgroup v2 quotas. Rust also read cgroup v1.
 - `probe_vaapi` is Rust's `VaApiDecoder::probe`. libva is opened when it is needed, so a machine without it reports
   VA-API as unavailable, where the Rust program did not start.
-- A picture's VA-API buffers are destroyed as soon as it is submitted. Rust keeps them a little longer, and Intel's
-  driver then fails streams with several slices per picture.
-- H.264 over VA-API submits each picture at the end of its own access unit. Rust waits for the first slice of the
-  next one, so it shows every picture one frame late and never shows the last. `parity/vaapi/one-picture-late.patch`
-  is the same fix for Rust.
-- H.264 over VA-API decodes into surfaces it used before, once no picture needs them and nobody shows them. At most 8
-  wait for that. Rust makes a surface per picture, about 12 MB at 4K, which the kernel clears each time. A picture is
-  still exported anew each time, and its export is held until the GPU has read it, so that count says who shows it.
 - A decoder that copies pictures to the CPU (`cuda`, software and the fallbacks) keeps the memory of up to four released
   pictures for the next ones (`plane_pool.blood`). Rust allocates each picture anew, and depending on the order of
   allocations the C library then returns those megabytes to the system and fetches them again.
-- The shaders stop at the middle of the last visible row and column. Rust's blend chroma from rows a decoder padded on
-  into the last row, so its color is wrong there with VA-API and V4L2 DMA-BUFs.
+- The window's shader stops at the middle of the last visible row and column, as the one for Qt does in both versions.
+  Rust's window blends chroma from rows a decoder padded on into the last row.
 - The window crops Vulkan pictures to their visible size. FFmpeg's images are as large as the coded picture, 1088 rows
   for 1080, and Rust shows all of them.
-- Stopping a session waits at most 3 seconds for a video thread that is stuck in its decoder, then leaves the thread
-  behind and fails. A start that times out does not wait for it at all. Rust joins the thread without a limit.
 - When a driver refuses a surface, the H.264 decoder reports a VA-API error. Rust panicked and the session
   reported that. The first context is also made once instead of twice.
 - `h264` turns input that made cros-codecs panic into decode errors.
@@ -151,8 +141,8 @@ old: it lacks the Vulkan queue list. The offsets are the same on x86-64 and aarc
 
 Tests that need FFmpeg, a Vulkan device or the CUDA mock log `SKIPPED` and pass without them;
 `blood test platform_linux --show-output` shows that. To run them all, build the libraries as above and point
-`LD_LIBRARY_PATH` at them. Adding `--enable-libdav1d` to that build also tests software AV1, which the shipped
-build does not have. `tools/run_cuda_mock.py` runs the CUDA test against a mock driver.
+`LD_LIBRARY_PATH` at them. Adding `--enable-libdav1d --enable-decoder=libdav1d` to that build also tests software AV1,
+which the shipped build does not have. `tools/run_cuda_mock.py` runs the CUDA test against a mock driver.
 
 ## H.264 and VA-API comparisons
 
@@ -162,13 +152,13 @@ with x264, damaged copies and synthetic slice headers.
 
 `parity/vaapi/` runs the Rust `vaapi.rs` and `VaApiDecoder` on a mock libva and compares every driver call,
 buffer and shown picture, with drivers that refuse things and calls that fail. Nothing is decoded, so pixels
-need a real GPU. `build.sh` builds the Rust side with `one-picture-late.patch`.
+need a real GPU.
 
 Both need `ffmpeg` with libx264, and the second `cc` and `libva-dev`. From `native/blood`:
 
 ```sh
 (cd platform_linux/parity/h264 && cargo build --release)
-platform_linux/parity/vaapi/build.sh
+(cd platform_linux/parity/vaapi && cargo build --release)
 BLOOD_CPU=generic blood build platform_linux.parity.main -o /tmp/linux-parity
 python3 platform_linux/parity/h264/compare.py platform_linux/parity/h264/target/release/h264-parity /tmp/linux-parity
 python3 platform_linux/parity/vaapi/compare.py platform_linux/parity/vaapi/target/release/vaapi-parity /tmp/linux-parity
@@ -214,8 +204,7 @@ themselves without it.
 ## Frame producer comparison
 
 `parity/frames/run.sh` converts the same frames, malformed ones included, with the Rust producer and this
-one, and compares every pixel and error. Both draw with the shaders in `shaders/`. It needs cargo,
-`glslangValidator` and a Vulkan driver such as Mesa's lavapipe.
+one, and compares every pixel and error. It needs cargo and a Vulkan driver such as Mesa's lavapipe.
 
 ```sh
 platform_linux/parity/frames/run.sh
@@ -234,8 +223,7 @@ python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
 
 `--decoder vaapi` (or `vulkan`, `cuda`, `v4l2`, `mediacodec`, `hardware`, `automatic`) does the same on a
 machine's own hardware, and fails when that gives no pictures. `--embedded` asks for pictures the app can show, as the
-app does; `v4l2` implies it. DMA-BUF pictures are compared by layout only. With `vaapi`, H.264 differs from a Rust
-crate without `parity/vaapi/one-picture-late.patch`.
+app does; `v4l2` implies it. DMA-BUF pictures are compared by layout only.
 
 ## Staged crashes
 

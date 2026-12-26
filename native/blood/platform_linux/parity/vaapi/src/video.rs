@@ -7,5 +7,5 @@ pub trait VideoDecoder {
     fn take_format_change(&mut self) -> Option<StreamFormat>;
 }
 
-#[path = "../out/rust/native/opennow-streamer/crates/opennow-streamer-platform-linux/src/video/vaapi.rs"]
+#[path = "../../../../../opennow-streamer/crates/opennow-streamer-platform-linux/src/video/vaapi.rs"]
 pub mod vaapi;

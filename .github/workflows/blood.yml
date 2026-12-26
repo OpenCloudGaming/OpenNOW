@@ -87,7 +87,7 @@ jobs:
           arch: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
       - name: Install what the tests run
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y dbus-x11 ffmpeg glslang-tools libopus-dev pipewire pipewire-bin wireplumber
+        run: sudo apt-get install -y dbus-x11 ffmpeg libopus-dev pipewire pipewire-bin wireplumber
       - name: Restore FFmpeg
         if: runner.os == 'Linux'
         uses: actions/cache@v4
@@ -387,7 +387,7 @@ jobs:
           arch: ${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
       - name: Install what the comparisons run
         run: |
-          sudo apt-get install -y ffmpeg glslang-tools libopus-dev
+          sudo apt-get install -y ffmpeg libopus-dev
           blood pkg fetch
       - name: Restore FFmpeg
         uses: actions/cache@v4

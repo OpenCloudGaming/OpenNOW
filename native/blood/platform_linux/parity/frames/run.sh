@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the Rust frame producer and the Blood port on the same frames and compares every answer.
-# Usage: run.sh [WORK_DIR]. Needs cargo, python3, blood, glslangValidator and a Vulkan driver such as Mesa's lavapipe.
+# Usage: run.sh [WORK_DIR]. Needs cargo, python3, blood and a Vulkan driver such as Mesa's lavapipe.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 blood_root=$(cd "$here/../../.." && pwd)
@@ -10,10 +10,6 @@ crate=$work/crates/linux
 mkdir -p "$crate"
 cp -r "$streamer/crates/opennow-streamer-platform-linux/." "$crate/"
 cp "$streamer/Cargo.lock" "$work/"
-# Rust's own shaders blend rows below the picture into its last row, so both versions draw with the port's.
-for shader in "$blood_root"/platform_linux/shaders/*.{frag,vert}; do
-    glslangValidator -V -o "$crate/shaders/$(basename "$shader").spv" "$shader" > /dev/null
-done
 ln -sfn "$(realpath "$streamer/vendor")" "$work/vendor"
 sed 's/^members = \[/members = ["crates\/linux"]\nunused = [/; /^default-members/d; /^exclude/d' "$streamer/Cargo.toml" \
     | python3 -c 'import re, sys; print(re.sub(r"\nunused = \[.*?\n\]", "", sys.stdin.read(), flags=re.S))' > "$work/Cargo.toml"
