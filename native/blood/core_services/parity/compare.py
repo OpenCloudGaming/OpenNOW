@@ -392,7 +392,7 @@ def main():
         broken |= fake_discord.compare(lambda program, request: run(program, [("discord-live", json.dumps(request))])[0], options.rust, options.blood)
     if options.only in (None, "push"):
         broken |= fake_push.messages(random.Random(options.seed), run, options.rust, options.blood, options.cases // 4)
-        broken |= fake_push.compare(lambda program, operation, request: run(program, [(operation, json.dumps(request))])[0], options.rust, options.blood)
+        broken |= fake_push.compare(run, options.rust, options.blood)
     sys.exit(1 if failures or broken else 0)
 
 

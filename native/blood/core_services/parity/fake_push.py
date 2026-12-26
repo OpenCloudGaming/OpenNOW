@@ -90,6 +90,10 @@ class Servers:
         self.seal, self.connections, self.context = seal, connections, context
         self.web_log, self.log, self.running, self.keys = [], [], True, KEYS
         self.answers = {**ACCEPT, **web}
+        # Sealing starts a program, which a slow machine takes long over while the client's steps go on. A saved
+        # registration's keys are known, so its messages are sealed before the client starts.
+        self.ready = {}
+        self.seal_all(connections)
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -193,9 +197,10 @@ class Servers:
         while count == 0:
             if not self.running or not read(0.02):
                 return
-        # Sealing starts a program, which on a slow machine would spread a burst over more than one event.
-        plan = [self.sealed(action) if isinstance(action, Message) else action for action in plan]
+        self.seal_all([plan])
         for action in plan:
+            if isinstance(action, Message):
+                action = self.ready[action, self.keys["public"]]
             if isinstance(action, float):
                 until = time.monotonic() + action
                 while time.monotonic() < until:
@@ -212,8 +217,14 @@ class Servers:
         while self.running and read(0.02):
             pass
 
-    def sealed(self, message):
-        body, dh, salt = self.seal({**self.keys, "scheme": message.scheme, "plain": message.plain})
+    def seal_all(self, plans):
+        """Makes the frames of the messages in `plans` that are not sealed for the client's keys yet."""
+        messages = [action for plan in plans for action in plan if isinstance(action, Message) and (action, self.keys["public"]) not in self.ready]
+        requests = [{**self.keys, "scheme": message.scheme, "plain": message.plain} for message in messages]
+        for message, sealed in zip(messages, self.seal(requests) if requests else []):
+            self.ready[message, self.keys["public"]] = self.framed(message, *sealed)
+
+    def framed(self, message, body, dh, salt):
         if message.broken:
             body = body[:-1] + bytes([body[-1] ^ 1])
         payload = text(3, "from") + text(5, "category")
@@ -312,7 +323,8 @@ SCENARIOS = {
     "a refused connection": ({}, [["refuse"], ["refuse"], [WELCOME, LIBRARY]], saved(), CONFIG, [1200]),
     "a lost connection": ({}, [[WELCOME, "leave"], ["leave"], ["leave"], [WELCOME, LIBRARY]], saved(), CONFIG, [1500]),
     "signed out during a registration": (refused("/checkin", (200, CHECKIN, 0.4)), [[WELCOME]], None, CONFIG, [150, {"account": None}, 800]),
-    "signed out and in again": ({}, [[WELCOME, LIBRARY], [WELCOME, LIBRARY]], saved(), CONFIG, [60, {"account": None}, 700, {"account": USER}, 700]),
+    # The first change still waits when the account goes, and so is never published.
+    "signed out and in again": ({}, [[WELCOME, LIBRARY], [WELCOME, LIBRARY]], saved(), timed(collect=1500), [500, {"account": None}, 700, {"account": USER}, 2500]),
     "another account": ({}, [[WELCOME]], saved(), CONFIG, [200, {"account": {**USER, "user": "other", "generation": 8}}, 700]),
     "a new generation of the same account": ({}, [[WELCOME, 0.4, LIBRARY]], saved(), CONFIG, [200, {"account": {**USER, "generation": 8}}, 700]),
     "another provider": ({}, [[WELCOME]], saved(), CONFIG, [200, {"account": {**USER, "provider": "other"}}, 500]),
@@ -335,12 +347,15 @@ def certificate(run, blood):
     return context, made["cert"]
 
 
-def compare(run, rust, blood):
-    context, root = certificate(run, blood)
+def compare(run_all, rust, blood):
+    def run(program, operation, request):
+        return run_all(program, [(operation, json.dumps(request))])[0]
 
-    def seal(request):
-        sealed = json.loads(run(rust, "push-seal", request))
-        return bytes.fromhex(sealed["body"]), sealed["dh"], sealed["salt"]
+    def seal(requests):
+        answers = [json.loads(answer) for answer in run_all(rust, [("push-seal", json.dumps(request)) for request in requests])]
+        return [(bytes.fromhex(sealed["body"]), sealed["dh"], sealed["salt"]) for sealed in answers]
+
+    context, root = certificate(run, blood)
 
     failed = False
     for name, (web, connections, stored, config, steps) in SCENARIOS.items():
