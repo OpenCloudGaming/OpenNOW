@@ -1,0 +1,35 @@
+A frame that was mapped to a DMA-BUF is not kept by the frames context's own commands.
+
+Taking a mapping away submits a command on compute_exec, which kept a reference to the frame until that
+execution context was used again. When that was the last reference and the pool was empty, the next
+av_buffer_pool_get() allocated with the pool locked, prepare_frame() reused the context, and releasing the
+frame waited for the lock its own thread held. Decoding hung for good.
+
+From FFmpeg f9808ae2ce7ecc3d357fea3c94d32e6853217631 ("avutil/hwcontext_vulkan: fix leaking DRM mappings
+and their frames context"), which n9.0.3 lacks. Freeing a frame already waits on its semaphores.
+
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -3644,13 +3644,20 @@
+         if (err < 0)
+             return err;
+ 
+-        err = ff_vk_exec_add_dep_frame(&p->vkctx, exec, dst,
++        /* No reference to the mapping: it references this frames context,
++         * which owns compute_exec. Unmapping waits on the frame's semaphores. */
++        AVFrame map_frame = {
++            .data[0]       = dst->data[0],
++            .hw_frames_ctx = dst->hw_frames_ctx,
++        };
++
++        err = ff_vk_exec_add_dep_frame(&p->vkctx, exec, &map_frame,
+                                        VK_PIPELINE_STAGE_2_NONE,
+                                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+         if (err < 0)
+             return err;
+ 
+-        ff_vk_frame_barrier(&p->vkctx, exec, dst, img_bar, &nb_img_bar,
++        ff_vk_frame_barrier(&p->vkctx, exec, &map_frame, img_bar, &nb_img_bar,
+                             VK_PIPELINE_STAGE_2_NONE,
+                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                             ((flags & AV_HWFRAME_MAP_READ) ?

@@ -225,6 +225,26 @@ pub struct LinuxSession {
     audio_worker: Option<JoinHandle<()>>,
 }
 
+const VIDEO_WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Joins a video worker whose command queue is closed. One that is still busy after `limit` is stuck
+/// in its decoder and left behind: it holds shares of all it uses, and ends by itself if the decoder
+/// ever returns.
+fn end_video_worker(worker: JoinHandle<()>, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    while !worker.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!("The Linux video decoder is stuck, so its thread is left behind");
+            return Err(Error::backend(
+                Subsystem::Session,
+                "the video decoder did not stop in time",
+            ));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    worker.join().map_err(|_| Error::WorkerPanic("video"))
+}
+
 impl LinuxSession {
     pub fn start(config: SessionConfig) -> Result<Self> {
         Self::start_inner(config, None)
@@ -279,17 +299,18 @@ impl LinuxSession {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 video_commands.close();
-                let _ = video_worker.join();
+                let _ = end_video_worker(video_worker, VIDEO_WORKER_STOP_TIMEOUT);
                 return Err(error);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 video_commands.close();
-                let _ = video_worker.join();
+                let _ = end_video_worker(video_worker, VIDEO_WORKER_STOP_TIMEOUT);
                 return Err(Error::WorkerPanic("video startup"));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 video_commands.close();
-                let _ = video_worker.join();
+                // It has had its time.
+                let _ = end_video_worker(video_worker, Duration::ZERO);
                 return Err(Error::backend(
                     Subsystem::Session,
                     "video worker startup timed out and was cancelled",
@@ -320,7 +341,7 @@ impl LinuxSession {
                     Ok(worker) => worker,
                     Err(error) => {
                         video_commands.close();
-                        let _ = video_worker.join();
+                        let _ = end_video_worker(video_worker, VIDEO_WORKER_STOP_TIMEOUT);
                         return Err(Error::io(Subsystem::Session, error));
                     }
                 }
@@ -331,14 +352,14 @@ impl LinuxSession {
                     queue.close();
                     let _ = worker.join();
                     video_commands.close();
-                    let _ = video_worker.join();
+                    let _ = end_video_worker(video_worker, VIDEO_WORKER_STOP_TIMEOUT);
                     return Err(error);
                 }
                 Err(_) => {
                     queue.close();
                     let _ = worker.join();
                     video_commands.close();
-                    let _ = video_worker.join();
+                    let _ = end_video_worker(video_worker, VIDEO_WORKER_STOP_TIMEOUT);
                     return Err(Error::backend(
                         Subsystem::Session,
                         "audio worker startup timed out",
@@ -489,9 +510,7 @@ impl LinuxSession {
         }
         let mut failure = None;
         if let Some(worker) = self.video_worker.take() {
-            if worker.join().is_err() {
-                failure = Some(Error::WorkerPanic("video"));
-            }
+            failure = end_video_worker(worker, VIDEO_WORKER_STOP_TIMEOUT).err();
         }
         if let Some(error) = self
             .video_close_error
@@ -1900,6 +1919,42 @@ fn emit(events: &EventQueue, event: BackendEvent) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stop_leaves_a_stuck_video_decoder_behind() {
+        let (release, stuck) = mpsc::channel::<()>();
+        let config = SessionConfig::new(StreamFormat::video_default(64, 64).unwrap());
+        let mut session = LinuxSession {
+            state: Arc::new(Mutex::new(LifecycleState::Running)),
+            video_commands: Arc::new(BoundedQueue::new(config.encoded_queue_depth)),
+            decoded_frames: Arc::new(BoundedQueue::new(config.decoded_queue_depth)),
+            audio_packets: None,
+            audio_unavailable: Arc::new(AtomicBool::new(false)),
+            events: Arc::new(BoundedQueue::new(64)),
+            video_generation: AtomicU64::new(0),
+            video_needs_keyframe: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            video_submit: Mutex::new(()),
+            decode_timings: Default::default(),
+            video_worker: Some(thread::spawn(move || {
+                let _ = stuck.recv();
+            })),
+            video_close_error: Arc::new(Mutex::new(None)),
+            audio_worker: None,
+            config,
+        };
+        let (stopped, result) = mpsc::channel();
+        thread::spawn(move || {
+            let outcome = session.stop();
+            let _ = stopped.send((outcome, session.state()));
+        });
+        let (outcome, state) = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("stop waited for the stuck decoder");
+        assert!(outcome.is_err());
+        assert_eq!(state, LifecycleState::Stopped);
+        drop(release);
+    }
+
     #[test]
     fn hardware_only_policy_controls_every_software_fallback_order() {
         use super::{DecoderBackend, DecoderPreference, SessionConfig, StreamFormat};
