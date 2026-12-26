@@ -31,8 +31,13 @@ if(APPLE)
     set(OPENNOW_BLOOD_ARCH "${OPENNOW_PACKAGE_ARCH}")
 endif()
 
+set(OPENNOW_BLOOD_ENV)
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(OPENNOW_BLOOD_ENV "CMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
+endif()
+
 add_custom_target(opennow-blood-build
-    COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
+    COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS ${OPENNOW_BLOOD_ENV}
             --modify "PATH=path_list_prepend:${OPENNOW_BLOOD_BIN_DIR}"
             "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../native/blood/build.py"
             ${OPENNOW_BLOOD_PROGRAMS}

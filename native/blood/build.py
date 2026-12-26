@@ -25,6 +25,8 @@ OPENSSL = {
 SHARED = {"Darwin": "lib{}.dylib", "Windows": "{}.dll"}.get(platform.system(), "lib{}.so")
 KEPT = {".blood", "vendor", "out", "lib"}
 SYSTEM = platform.system()
+# Linux programs for another processor: Blood's name for it, and what GCC's tools for it start with.
+CROSS = {"arm64": ("linux-arm64", "aarch64-linux-gnu-")} if SYSTEM == "Linux" else {}
 
 
 def architecture(name):
@@ -97,7 +99,7 @@ def build_program(name, out, work, arch, dev, env):
             # Blood itself has no Windows ARM64 release, so the x64 one builds for it, on either processor.
             target = ["--target", "aarch64-pc-windows-msvc"]
         elif arch != architecture(platform.machine()):
-            sys.exit(f"build.py: cannot build for {arch} on this machine")
+            target = ["--target", CROSS[arch][0]]
         # By default Blood optimizes a library at link time only where it finds ld.lld, so say what we ship.
         run("blood", "build", entry, "--emit", kind, *target, *slot, *([] if dev else ["--lto", "off"]), "-o", out / file, cwd=work, env=env)
     if name == LIBRARY and SYSTEM == "Windows":
@@ -116,6 +118,15 @@ def main():
     parser.add_argument("--dev", action="store_true", help="build quickly and optimize little, to try a change")
     parser.add_argument("--arch", type=architecture, default=architecture(platform.machine()))
     options = parser.parse_args()
+    # Two Blood compilers share their workers by default, and then leave processors idle.
+    env = {"BLOOD_JOBSERVER": "off", **os.environ, "BLOOD_CPU": "generic", "ARCH": options.arch}
+    if SYSTEM == "Linux" and options.arch != architecture(platform.machine()):
+        # Needs that GCC, its pkg-config and ld.lld, which Blood links with. CMake reads the same variable.
+        if options.arch not in CROSS or not env.get("CMAKE_TOOLCHAIN_FILE"):
+            sys.exit(f"build.py: cannot build for {options.arch} on this machine without a CMAKE_TOOLCHAIN_FILE for it")
+        env["CROSS_COMPILE"] = CROSS[options.arch][1]
+    if SYSTEM == "Darwin":
+        env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
     out, work = options.out.resolve(), options.work.resolve() / "workspace"
     out.mkdir(parents=True, exist_ok=True)
 
@@ -131,10 +142,6 @@ def main():
             sys.exit(f"build.py: no HARDWARE_ONLY switch in {switch}")
         switch.write_text(source)
 
-    # Two Blood compilers share their workers by default, and then leave processors idle.
-    env = {"BLOOD_JOBSERVER": "off", **os.environ, "BLOOD_CPU": "generic", "ARCH": options.arch}
-    if SYSTEM == "Darwin":
-        env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
     bash = shutil.which("bash") or sys.exit("build.py: bash is needed")
     with concurrent.futures.ThreadPoolExecutor() as beside, concurrent.futures.ThreadPoolExecutor(AT_ONCE) as compilers:
         tasks = []

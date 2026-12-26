@@ -61,6 +61,7 @@ jobs:
         run: |
           bash .github/scripts/prepare-linux-arm64-cross.sh
           echo "QT_ROOT_DIR=$(dirname "$GITHUB_WORKSPACE")/Qt/6.8.3/gcc_arm64" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-blood
       - name: Cache cross-build Rust artifacts
         uses: ./.github/actions/rust-build-cache
         with:
@@ -80,6 +81,7 @@ jobs:
       - name: Configure complete ARM64 release and test build
         run: |
           cmake -S opennow-qt -B build/opennow-qt-release \
+            -DOPENNOW_BLOOD_BACKEND=ON \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/.github/cmake/linux-arm64-cross.cmake" \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$RUNNER_TEMP/SDL-install" \

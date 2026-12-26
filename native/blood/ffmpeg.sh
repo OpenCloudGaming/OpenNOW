@@ -3,7 +3,7 @@
 # Only the decoders that platform_linux opens are in them, a small part of FFmpeg that builds much faster.
 # usage: ffmpeg.sh SYS_CRATE OUTPUT_DIR
 #   SYS_CRATE is native/opennow-streamer/vendor/ffmpeg-sys-next. OPENNOW_FFMPEG_ARCHIVE names an offline
-#   source archive, as it does for the Rust build.
+#   source archive, as it does for the Rust build. CROSS_COMPILE=aarch64-linux-gnu- builds for ARM64 with that GCC.
 set -euo pipefail
 
 crate=$(cd "$1" && pwd)
@@ -11,7 +11,12 @@ out=$(mkdir -p "$2" && cd "$2" && pwd)
 release=$(sed -n 's/^const FFMPEG_RELEASE: &str = "\(.*\)";$/\1/p' "$crate/build.rs")
 patches=("$crate"/patches/common/*.patch)
 options=()
-if [ "$(uname -m)" = aarch64 ]; then
+machine=$(uname -m)
+if [ -n "${CROSS_COMPILE:-}" ]; then
+    machine=${CROSS_COMPILE%%-*}
+    options+=(--enable-cross-compile --cross-prefix="$CROSS_COMPILE" --arch="$machine" --target-os=linux)
+fi
+if [ "$machine" = aarch64 ]; then
     patches+=("$crate"/patches/v4l2-request/*.patch)
     options+=(--enable-libudev --enable-v4l2-request --enable-hwaccel="$(printf '%s,' {h264,hevc,av1}_v4l2request)")
 fi
