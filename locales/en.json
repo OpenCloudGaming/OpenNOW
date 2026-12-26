@@ -4071,7 +4071,7 @@
     "stoppedHere": "stopped here",
     "switchPANE": "← → SWITCH PANE",
     "keyboardShortcutsForStreamControlsShowsYourCurrentBindings": "Keyboard shortcuts for stream controls. Shows your current bindings.",
-    "lockThePointerToTheGameWindow": "Lock the pointer to the game window",
+    "cursorOverlayDescription": "On macOS, turn this off to keep the pointer locked while the stream draws the game cursor. Applies to the next session.",
     "showStreamStatisticsWhenASessionStarts": "Show stream statistics when a session starts",
     "currentResolution": "Current resolution",
     "exactStreamSizeUpDownToBrowseAToPick": "Exact stream size · up / down to browse, A to pick",

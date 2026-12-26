@@ -1462,6 +1462,8 @@ fn prepare_on_endpoint(
     handoff["bundlePeerIp"] = json!(bundle_peer.ip().to_string());
     handoff["bundlePeerPort"] = json!(bundle_peer.port());
     handoff["recoveryPolicy"] = json!(recovery_policy(&describe.body));
+    handoff["retainServerCursor"] =
+        json!(retain_server_cursor(context, cfg!(target_os = "macos")));
 
     // Only log transport shape, never SDP, runtime keys, or ICE credentials.
     opennow_streamer_protocol::log::log_line(
@@ -1659,6 +1661,12 @@ fn omit_server_announce_attributes(announce: &str, describe: &str) -> String {
         filtered.push_str(line);
     }
     filtered
+}
+
+/// macOS cannot show a local cursor while the pointer is locked, so turning the cursor
+/// overlay off leaves drawing to the server. Other platforms keep the local handoff.
+fn retain_server_cursor(context: &SessionContext, macos: bool) -> bool {
+    macos && context.settings["nativeCursorOverlay"].as_bool() == Some(false)
 }
 
 fn build_announce(context: &SessionContext, params: AnnounceParams<'_>) -> String {
@@ -3327,6 +3335,17 @@ mod tests {
         assert!(sdp.contains("a=x-nv-video[0].initialBitrateKbps:220"));
         assert!(sdp.contains("a=x-nv-vqos[0].bw.maximumBitrateKbps:220"));
         assert!(sdp.contains("a=x-nv-vqos[0].bw.minimumBitrateKbps:220"));
+    }
+
+    #[test]
+    fn server_cursor_is_retained_only_when_the_macos_overlay_is_off() {
+        let mut value = context();
+        assert!(!retain_server_cursor(&value, true));
+        value.settings["nativeCursorOverlay"] = json!(true);
+        assert!(!retain_server_cursor(&value, true));
+        value.settings["nativeCursorOverlay"] = json!(false);
+        assert!(retain_server_cursor(&value, true));
+        assert!(!retain_server_cursor(&value, false));
     }
 
     #[test]

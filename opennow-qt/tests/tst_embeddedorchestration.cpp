@@ -2039,6 +2039,8 @@ private slots:
                 "macPointerLockEnabled: ShellStore.settings.macPointerLockEnabled !== false")));
             QVERIFY(stream.contains(QStringLiteral(
                 "ShellStore.setSetting(\"macPointerLockEnabled\", macPointerLockEnabled)")));
+            QVERIFY(stream.contains(QStringLiteral(
+                "nativeCursorOverlay: ShellStore.settings.nativeCursorOverlay !== false")));
             QVERIFY(stream.contains(QStringLiteral("StreamPointerLockHint {")));
             QVERIFY(stream.contains(QStringLiteral("pointerLockEnabled: streamVideo.macPointerLockEnabled")));
             QVERIFY(stream.contains(QStringLiteral(": streamVideo.relativeMouse ? streamVideo.inputCaptureError : \"\"")));
