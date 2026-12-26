@@ -372,6 +372,306 @@ fn chroma_impulse_conversion_distinguishes_left_center_and_top_left() {
     }
 }
 
+#[test]
+#[ignore = "requires Vulkan; padded pictures run with Mesa lavapipe"]
+fn padding_below_the_picture_never_reaches_its_last_row() {
+    unsafe {
+        let entry = ash::Entry::load().unwrap();
+        let application = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        let instance = entry
+            .create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&application),
+                None,
+            )
+            .unwrap();
+        let physical = instance.enumerate_physical_devices().unwrap()[0];
+        let family = instance
+            .get_physical_device_queue_family_properties(physical)
+            .iter()
+            .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .unwrap() as u32;
+        let priorities = [1.0];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&priorities)];
+        let mut features =
+            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let device = instance
+            .create_device(
+                physical,
+                &vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .push_next(&mut features),
+                None,
+            )
+            .unwrap();
+        let queue = device.get_device_queue(family, 0);
+        let pool = device
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .unwrap();
+        let commands = device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )
+            .unwrap();
+        let command = commands[0];
+        let render = VulkanRenderDevice {
+            instance: instance.handle().as_raw() as usize,
+            physical_device: physical.as_raw() as usize,
+            device: device.handle().as_raw() as usize,
+            queue: queue.as_raw() as usize,
+            queue_family: family,
+            dmabuf_import_enabled: false,
+            dmabuf_buffer_import_enabled: false,
+        };
+        let whole = |offset: usize, width: u32, height: u32| {
+            [vk::BufferImageCopy::default()
+                .buffer_offset(offset as u64)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })]
+        };
+        for (width, height, coded_height) in [
+            (1280u32, 720u32, 736u32),
+            (1920, 1080, 1088),
+            (3840, 2160, 2176),
+        ] {
+            let row = width as usize;
+            let (visible, coded) = (row * height as usize, row * coded_height as usize);
+            let mut pixels = vec![90u8; coded * 3 / 2];
+            pixels[visible..coded].fill(255);
+            pixels[coded + visible / 2..].fill(0);
+            for texel in pixels[coded..coded + visible / 2].chunks_exact_mut(2) {
+                texel.copy_from_slice(&[100, 170]);
+            }
+            let size = visible * 4;
+            let (upload, upload_memory) = host_buffer(
+                &instance,
+                physical,
+                &device,
+                pixels.len() as u64,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            );
+            let (readback, readback_memory) = host_buffer(
+                &instance,
+                physical,
+                &device,
+                size as u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+            );
+            let mapped = device
+                .map_memory(
+                    upload_memory,
+                    0,
+                    vk::WHOLE_SIZE,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .unwrap();
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped.cast(), pixels.len());
+            device.unmap_memory(upload_memory);
+            for chroma_location in [
+                ChromaLocation::Left,
+                ChromaLocation::Center,
+                ChromaLocation::TopLeft,
+            ] {
+                let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+                let [luma, chroma] = [
+                    (width, coded_height, vk::Format::R8_UNORM),
+                    (width / 2, coded_height / 2, vk::Format::R8G8_UNORM),
+                ]
+                .map(|(width, height, format)| {
+                    create_gpu_image(&instance, physical, &device, width, height, format, usage)
+                        .unwrap()
+                });
+                device
+                    .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+                    .unwrap();
+                device
+                    .begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
+                    .unwrap();
+                for (image, area) in [
+                    (luma.image, whole(0, width, coded_height)),
+                    (chroma.image, whole(coded, width / 2, coded_height / 2)),
+                ] {
+                    image_barrier(
+                        &device,
+                        command,
+                        image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                    device.cmd_copy_buffer_to_image(
+                        command,
+                        upload,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &area,
+                    );
+                    image_barrier(
+                        &device,
+                        command,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::MEMORY_READ,
+                    );
+                }
+                let format = StreamFormat {
+                    chroma_location,
+                    color_range: ColorRange::Full,
+                    ..StreamFormat::video_default(width, height).unwrap()
+                };
+                // Images of our own stand in for an imported decoder buffer.
+                let prepared = PreparedLinuxFrame::DmaBuf(Arc::new(ImportedNv12Frame {
+                    image: luma.image.as_raw(),
+                    chroma_image: chroma.image.as_raw(),
+                    luma_view: luma.view.as_raw(),
+                    chroma_view: chroma.view.as_raw(),
+                    modifier: 0,
+                    coded_height,
+                    external_queue_family: vk::QUEUE_FAMILY_FOREIGN_EXT,
+                    render_queue_family: family,
+                    image_handle: luma.image,
+                    luma_view_handle: luma.view,
+                    chroma_view_handle: chroma.view,
+                    memory: luma.memory,
+                    chroma_image_handle: Some(chroma.image),
+                    chroma_memory: Some(chroma.memory),
+                    device: device.clone(),
+                    source: Arc::new(DecodedVideoFrame {
+                        format,
+                        planes: Vec::new(),
+                        dmabuf: None,
+                        vulkan: None,
+                        timestamp_us: 0,
+                    }),
+                }));
+                let mut producer = LinuxFrameProducer::new_with_slots(render, 1).unwrap();
+                producer.ensure_renderer(GpuTextureFormat::Rgba8).unwrap();
+                let output = create_gpu_image(
+                    &instance,
+                    physical,
+                    &device,
+                    width,
+                    height,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                )
+                .unwrap();
+                let output_image = output.image;
+                let framebuffer = device
+                    .create_framebuffer(
+                        &vk::FramebufferCreateInfo::default()
+                            .render_pass(producer.renderers[&GpuTextureFormat::Rgba8].render_pass)
+                            .attachments(&[output.view])
+                            .width(width)
+                            .height(height)
+                            .layers(1),
+                        None,
+                    )
+                    .unwrap();
+                producer.slots[0] = Some(FrameSlotResources {
+                    width,
+                    height,
+                    texture_format: GpuTextureFormat::Rgba8,
+                    output,
+                    output_initialized: false,
+                    framebuffer,
+                    cpu: None,
+                    sand: None,
+                    owned_input_views: Vec::new(),
+                    frame: None,
+                });
+                producer.update_descriptors(0, luma.view, chroma.view);
+                producer
+                    .record_conversion(
+                        0,
+                        command,
+                        &prepared,
+                        width,
+                        height,
+                        format.color_matrix,
+                        true,
+                        chroma_location,
+                    )
+                    .unwrap();
+                image_barrier(
+                    &device,
+                    command,
+                    output_image,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::MEMORY_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+                device.cmd_copy_image_to_buffer(
+                    command,
+                    output_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback,
+                    &whole(0, width, height),
+                );
+                device.end_command_buffer(command).unwrap();
+                device
+                    .queue_submit(
+                        queue,
+                        &[vk::SubmitInfo::default().command_buffers(&commands)],
+                        vk::Fence::null(),
+                    )
+                    .unwrap();
+                device.queue_wait_idle(queue).unwrap();
+                let mapped = device
+                    .map_memory(
+                        readback_memory,
+                        0,
+                        vk::WHOLE_SIZE,
+                        vk::MemoryMapFlags::empty(),
+                    )
+                    .unwrap();
+                let rgba = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
+                device.unmap_memory(readback_memory);
+                let inside = &rgba[size / 2..size / 2 + 4];
+                let wrong = rgba[size - row * 8..]
+                    .chunks_exact(4)
+                    .filter(|pixel| *pixel != inside)
+                    .count();
+                assert_eq!(
+                    wrong, 0,
+                    "{width}x{height} {chroma_location:?}: pixels of the last two rows differ"
+                );
+                drop(producer);
+                drop(prepared);
+            }
+            device.destroy_buffer(upload, None);
+            device.free_memory(upload_memory, None);
+            device.destroy_buffer(readback, None);
+            device.free_memory(readback_memory, None);
+        }
+        device.destroy_command_pool(pool, None);
+        device.destroy_device(None);
+        instance.destroy_instance(None);
+    }
+}
+
 unsafe fn host_buffer(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
