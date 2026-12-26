@@ -29,6 +29,11 @@ BLOOD_CPU=generic blood build core_app.main -o out/opennow-core
 
 Always build what ships with `BLOOD_CPU=generic`: Blood's default needs AVX2, and Rust's does not.
 
+Run `blood lint` without a name before you push; only warnings make it fail. `blood-lint.json` turns off two
+rules for the whole workspace, because Blood cannot do it for single functions: `unwired_export` (some
+functions are public in Rust too and unused there, others serve tests) and `sleep_in_test` (tests of real
+threads and sockets).
+
 ## Packages
 
 | Package | Replaces |

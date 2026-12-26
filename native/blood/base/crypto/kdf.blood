@@ -2,26 +2,12 @@ namespace base.crypto
 
 /// RFC 5869 extract then expand, `len` bytes. Fails when `len` is over 255 digests.
 pub fn hkdf(hash: Hash, salt: [u8], key: [u8], info: [u8], len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {
-    hkdf_run(0, hash, salt, key, info, len)?
-}
-
-/// Only RFC 5869's extract: the pseudorandom key, one digest long.
-pub fn hkdf_extract(hash: Hash, salt: [u8], key: [u8]) -> Vec<u8> needs { Native } { hmac(hash, salt, key) }
-
-/// Only RFC 5869's expand, from a pseudorandom key.
-pub fn hkdf_expand(hash: Hash, prk: [u8], info: [u8], len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {
-    hkdf_run(2, hash, b"", prk, info, len)?
-}
-
-@derive(Copy, Eq, Show) pub struct InvalidLength {}
-
-priv fn hkdf_run(mode: i32, hash: Hash, salt: [u8], key: [u8], info: [u8], len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {
     if len > 255 * hash.size() { fail InvalidLength {} }
     if len == 0 { return [] }
     let ctx = Native.pkey_ctx_new(PKEY_HKDF, .None)
     defer Native.pkey_ctx_free(ctx)
     assert Native.derive_init(ctx) == 1
-    assert Native.hkdf_mode(ctx, mode) == 1
+    assert Native.hkdf_mode(ctx, 0) == 1
     assert Native.hkdf_md(ctx, md_of(hash)) == 1
     if salt.len() > 0 { assert Native.hkdf_salt(ctx, salt, c_len(salt.len())) == 1 }
     assert Native.hkdf_key(ctx, key, c_len(key.len())) == 1
@@ -31,6 +17,8 @@ priv fn hkdf_run(mode: i32, hash: Hash, salt: [u8], key: [u8], info: [u8], len: 
     assert Native.derive(ctx, mut out, mut out_len) == 1
     out
 }
+
+@derive(Copy, Eq, Show) pub struct InvalidLength {}
 
 /// scrypt with cost `2^log_n`, as `scrypt::Params::new(log_n, r, p, len)`.
 pub fn scrypt(password: [u8], salt: [u8], log_n: u8, r: u32, p: u32, len: u64) -> Vec<u8> needs { Native } fails { InvalidLength } {

@@ -74,11 +74,6 @@ pub fn sha256(data: [u8]) -> [u8; 32] needs { Native } {
     out
 }
 
-pub fn sha512(data: [u8]) -> [u8; 64] needs { Native } {
-    let out: [u8; 64] = [0u8; 64]
-    digest(.Sha512, data, mut out)
-    out
-}
 
 pub fn sha256_hex(data: [u8]) -> str needs { Native } { std.enc.hex_str(sha256(data)) }
 

@@ -7,7 +7,9 @@ test "digests match their published vectors" {
         assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         assert std.enc.hex_str(sha1(b"abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
         assert std.enc.hex_str(md5(b"")) == "d41d8cd98f00b204e9800998ecf8427e"
-        assert std.enc.hex_str(sha512(b"abc")).starts_with("ddaf35a193617abacc417349ae204131")
+        let long: [u8; 64] = [0u8; 64]
+        digest(.Sha512, b"abc", mut long)
+        assert std.enc.hex_str(long).starts_with("ddaf35a193617abacc417349ae204131")
         let h = Hasher.new(.Sha256)
         h.update(b"a")
         h.update(b"")
@@ -40,7 +42,6 @@ test "HKDF matches RFC 5869, with and without a salt" {
         let info = hex("f0f1f2f3f4f5f6f7f8f9")
         let okm = "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         assert std.enc.hex_str(hkdf(.Sha256, salt, ikm, info, 42)?) == okm
-        assert std.enc.hex_str(hkdf_expand(.Sha256, hkdf_extract(.Sha256, salt, ikm), info, 42)?) == okm
         assert std.enc.hex_str(hkdf(.Sha256, b"", ikm, b"", 42)?) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
         assert (try hkdf(.Sha256, salt, ikm, info, 255 * 32 + 1)).is_err()
     }

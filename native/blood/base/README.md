@@ -10,10 +10,10 @@ once at the root: `provide { base.crypto.Native } { .. }`. It works from any thr
 | Rust | Blood |
 |---|---|
 | `rand::rng().fill_bytes`, `getrandom::fill` | `random(mut out)`, `random_bytes(n)`, `random_u64()` |
-| `Sha256::digest`, `Sha1`, `md5` | `sha256(data)`, `sha256_hex(data)`, `sha1`, `sha512`, `md5` |
+| `Sha256::digest`, `Sha1`, `md5` | `sha256(data)`, `sha256_hex(data)`, `sha1`, `md5` |
 | `Sha256::new` / `update` / `finalize` | `Hasher.new(.Sha256)` / `update` / `Hasher.finish(move h)` |
 | `Hmac<Sha1>` | `hmac(.Sha1, key, data)`, or `Hmac` to reuse a key |
-| `Hkdf`, `scrypt` | `hkdf`, `hkdf_extract`, `hkdf_expand`, `scrypt` |
+| `Hkdf`, `scrypt` | `hkdf`, `scrypt` |
 | `Aes128Gcm`, `Aes256Gcm` | `AesGcm` (the key's length picks the cipher) |
 | AES-CTR, one AES block | `AesCtr`, `AesBlock` |
 | `cbc::Encryptor`, `Decryptor` with PKCS#7 | `aes_cbc_encrypt`, `aes_cbc_decrypt` |

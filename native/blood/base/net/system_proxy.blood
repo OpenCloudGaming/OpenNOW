@@ -143,5 +143,8 @@ test "Windows bypass lists become NO_PROXY lists" {
 }
 
 test "the settings of this machine can be read" {
-    provide { SystemSettings } { let _ = system_proxy() }
+    provide { SystemSettings } {
+        let found = system_proxy()
+        for text in [found.http, found.https, found.bypass] { assert !text.contains("\0") }
+    }
 }
