@@ -13,9 +13,17 @@
 namespace {
 constexpr int Signals[] = {SIGTERM, SIGINT, SIGHUP};
 int pipeEnds[2] = {-1, -1};
+volatile std::sig_atomic_t seen[NSIG] = {};
 
-void forward(int)
+// Counts instead of asking for SA_RESETHAND, with which Rosetta sometimes ends an Intel application at the first signal.
+void forward(int number)
 {
+    if (seen[number]) {
+        std::signal(number, SIG_DFL);
+        ::raise(number);
+        return;
+    }
+    seen[number] = 1;
     const int previousError = errno;
     const char byte = 0;
     [[maybe_unused]] const auto written = ::write(pipeEnds[1], &byte, 1);
@@ -29,7 +37,7 @@ void replaceHandler(int number, void (*expected)(int), void (*handler)(int))
     if (sigaction(number, nullptr, &current) != 0 || current.sa_handler != expected) return;
     struct sigaction action {};
     action.sa_handler = handler;
-    action.sa_flags = SA_RESTART | SA_RESETHAND;
+    action.sa_flags = SA_RESTART;
     sigemptyset(&action.sa_mask);
     sigaction(number, &action, nullptr);
 }
