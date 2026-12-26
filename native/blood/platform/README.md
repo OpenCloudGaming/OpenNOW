@@ -94,6 +94,7 @@ On Windows, leave the variable out to test the usual window, which lies inside a
 `streamer/parity/window_session.sh` plays whole sessions in the window of the Rust and the Blood program on an X
 server, against the stand-in seat in `streamer_ffi/host`. It compares the last picture on the screen, what the seat
 gets for keys, buttons, the wheel and the mouse, free and locked, and what the window does when it moves, hides and pauses.
+On hosted Macs, `platform_macos/ci/play_window.sh` plays the same session through the packaged `opennow-streamer`.
 
 `parity/` compares recordings, clips, codec records, queues, audio playout and shortcuts with the Rust
 crate, byte for byte:

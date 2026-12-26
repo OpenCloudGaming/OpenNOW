@@ -1,4 +1,4 @@
-"""A whole session in the window of the `opennow-streamer` program, on a stand-in seat and an X server.
+"""A whole session in the window of the `opennow-streamer` program, on a stand-in seat, on an X server or a Mac.
 
 Usage: window_session.py PROGRAM PEER_PROGRAM CERTIFICATE KEY SCENARIO SCREENSHOT. window_session.sh runs a Rust and a Blood
 program and compares them. The seat and its video come from streamer_ffi/host. Prints what the seat, its media peer
@@ -98,6 +98,10 @@ def screen():
                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, check=True).stdout
 
 
+if sys.platform == "darwin":
+    from mac_desktop import Player, screen, main_thread_has_window  # noqa: F811
+
+
 def bright(place):
     """How much of `place` on the screen is not black."""
     width = int(os.environ["SCREEN_SIZE"].split("x")[0])
@@ -176,9 +180,11 @@ def main():
         def stream():
             while not ended.is_set():
                 pictures.play(units[:video.FPS])
-        streaming = threading.Thread(target=stream)
+        streaming = threading.Thread(target=stream, daemon=True)
         streaming.start()
         use(program, Player(), peer, seen)
+        if sys.platform == "darwin":
+            seen["the window is on the main thread"] = main_thread_has_window(program.process.pid)
         seen["move"] = program.ask("move", type="surface", surface=surface(MOVED))
         time.sleep(0.5)
         seen["it moved"] = bright({**MOVED, "x": WINDOW["x"] + WINDOW["width"], "width": 160}) > 0.9 and bright({**WINDOW, "width": 160}) < 0.1

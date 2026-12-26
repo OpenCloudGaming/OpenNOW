@@ -742,6 +742,18 @@ jobs:
       - name: Compare every package with Rust
         if: ${{ !cancelled() }}
         run: bash native/blood/platform_macos/ci/compare_packages.sh packages
+      - name: Play a session in the window of the packaged opennow-streamer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        run: bash native/blood/platform_macos/ci/play_window.sh "$RUNNER_TEMP/window" packages
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-window-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/window/*.json
+            ${{ runner.temp }}/window/*.log
+            ${{ runner.temp }}/window/*.png
       - name: Compare the Rust and Blood AWDL helpers as root
         if: ${{ !cancelled() }}
         env:

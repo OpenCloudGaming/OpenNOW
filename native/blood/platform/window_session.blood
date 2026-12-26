@@ -123,10 +123,13 @@ fn WindowLoop.run(mut w: WindowLoop) needs { StreamHost } {
         }
         w.devices.poll()
         w.pump()
-        // This loop runs in place of AppKit's own, so without this no window moves.
-        if mac { platform_macos.pump_app_events() }
+        // This loop runs in place of AppKit's own, so without this no window moves. SDL does it for its window, and
+        // would never hear of the keys that this takes.
+        if mac && !w.has_sdl_window() { platform_macos.pump_app_events() }
     }
 }
+
+priv fn WindowLoop.has_sdl_window(w: WindowLoop) -> bool { !w.live.is_empty_linear() && !w.live[0].output.is_empty_linear() && w.live[0].output[0].has_sdl_window() }
 
 /// False when the program should end.
 priv fn WindowLoop.apply(mut w: WindowLoop, move command: HostCommand) -> bool needs { StreamHost } {

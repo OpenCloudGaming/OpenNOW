@@ -73,6 +73,9 @@ fn WindowOutput.release(move o: WindowOutput) needs { StreamHost } {
 
 fn WindowOutput.uses_vulkan(o: WindowOutput) -> bool { !o.drawn.is_empty_linear() && o.drawn[0].uses_vulkan() }
 
+/// Whether SDL opened the window, and so takes its events.
+fn WindowOutput.has_sdl_window(o: WindowOutput) -> bool { !o.drawn.is_empty_linear() || !o.mac.is_empty_linear() && !o.mac[0].surface.is_empty_linear() }
+
 fn WindowOutput.place(mut o: WindowOutput, surface: protocol.RenderSurface) needs { StreamHost } fails { MediaError } {
     if !o.windows.is_empty_linear() { return o.windows[0].place(surface)? }
     if !o.mac.is_empty_linear() { return o.mac[0].place(surface)? }
