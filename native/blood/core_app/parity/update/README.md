@@ -23,6 +23,12 @@ faults on a local server. `./programs.py COUNT` compares `opennow-update-manifes
 `opennow-acceptance-verify`. All three need `openssl` 3; `.github/workflows/blood.yml` runs them on Windows and
 macOS.
 
+`./upgrade.py KIND RELEASED_PACKAGE BLOOD_PACKAGE` works with whole applications: the released 1.0.8 updates itself to a
+Blood build, that one to a newer one, and 1.0.8 comes back, all on one filled profile. It also stops the helper halfway
+and offers an application that does not start. On Linux:
+
+    ../core/with_keyring.sh xvfb-run -a python3 upgrade.py appimage OpenNOW-Qt-1.0.8-Linux-x64.AppImage BLOOD.deb
+
 One known difference of `archive` is counted apart. A damaged deflate stream may refer to data before its start: miniz_oxide
 reads zeros there, `std.compress.deflate` refuses. Rust accepts such an archive only when its checksum was made
 for the damaged data. Where both refuse, they may name a different fault of the same stream.

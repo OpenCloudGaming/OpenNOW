@@ -87,7 +87,11 @@ def programs(work, key):
         built[OLD].mkdir(exist_ok=True)
         for name in (CORE, HELPER):
             shutil.copy2(target / "release" / name, built[OLD] / name)
-    copy = work / "blood"
+    # build.py takes Opus from beside the workspace on macOS.
+    copy = work / "native/blood"
+    if MACOS and not (work / "native/opennow-streamer").exists():
+        (work / "native").mkdir(exist_ok=True)
+        (work / "native/opennow-streamer").symlink_to(ROOT / "native/opennow-streamer")
     if not (built[NEWER] / HELPER).exists():
         copy_workspace(copy)
         redirect_to_site(copy / "core_app/updater.blood", copy / "core_app/updater_releases.blood")

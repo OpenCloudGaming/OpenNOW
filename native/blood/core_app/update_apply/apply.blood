@@ -401,7 +401,7 @@ priv fn restart_and_acknowledge(plan: Plan, directory: str, timeout_ms: u64) nee
         return
     }
     let stopped = try application.stop()
-    OwnedApplication.discard(move application)
+    OwnedApplication.release(move application)
     fail failed_restart(error.message, stopped) { message =>
         try write_outcome(directory, plan, .Failed, message, .Some(plan.version.clone()), .Some(identity.clone()))
     }
