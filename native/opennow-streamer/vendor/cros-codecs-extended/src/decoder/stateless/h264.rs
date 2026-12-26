@@ -839,6 +839,15 @@ where
     B: StatelessH264DecoderBackend,
     B::Handle: Clone,
 {
+    /// Submits the current picture at the end of its access unit. Otherwise only the first slice of
+    /// the next picture would, so every picture would be shown one picture late.
+    pub fn end_access_unit(&mut self) -> Result<(), DecodeError> {
+        if let Some(cur_pic) = self.codec.current_pic.take() {
+            self.finish_picture(cur_pic)?;
+        }
+        Ok(())
+    }
+
     fn negotiation_possible(sps: &Sps, old_negotiation_info: &NegotiationInfo) -> bool {
         let negotiation_info = NegotiationInfo::from(sps);
         *old_negotiation_info != negotiation_info
