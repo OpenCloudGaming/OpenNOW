@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE.parent))
 import build
 
 FEATURES = ["--features", "linux-ffmpeg-bundled,linux-vaapi"]
-PROGRAMS = [name for name in build.PROGRAMS if name != "opennow-awdl-helper"]
+PROGRAMS = [name for name in build.PROGRAMS if name != "opennow-awdl-helper"] + [build.LAUNCHER, build.LIBRARY]
 # The same message in both languages: one in the core, one low in the streamer.
 EDITS = {
     "core": ("Invalid CloudMatch session URL", "opennow-core/src/cloudmatch.rs", "core_gfn/cloudmatch/create.blood"),
@@ -79,8 +79,8 @@ class Rust:
             command, folder = self.cargo("clean", crate, "--release", *(part for package in described["packages"] for part in ("-p", package["name"])))
             output(*command, cwd=folder, stderr=subprocess.DEVNULL)
 
-    def source(self, edit):
-        return self.native / EDITS[edit][1]
+    def sources(self, edit):
+        return [self.native / EDITS[edit][1]]
 
 
 class Blood:
@@ -91,17 +91,14 @@ class Blood:
         self.env = {**env, "BLOOD_CACHE_DIR": str(self.cache), "BLOOD_PKG_CACHE": str(packages), "BLOOD_CPU": "generic"}
 
     def everything(self):
-        return [([sys.executable, self.native / "blood/build.py", *PROGRAMS, build.LIBRARY, "--out", self.out, "--work", self.work, "--version", "1.0.0"], self.native)]
+        return [([sys.executable, self.native / "blood/build.py", *PROGRAMS, "--out", self.out, "--work", self.work, "--version", "1.0.0"], self.native)]
 
-    def build(self, *profile):
-        entries = [(build.PROGRAMS[name], "exe", name) for name in PROGRAMS] + [("streamer_ffi", "cdylib", build.SHARED.format(build.LIBRARY))]
-        return [(["blood", "build", entry, "--emit", kind, *profile, "-o", self.out / file], self.workspace) for entry, kind, file in entries]
-
-    def shipped(self):
-        return self.build()
+    # build.py is what CMake runs. After the first time it finds the C libraries built.
+    shipped = everything
 
     def development(self):
-        return self.build("--dev")
+        command, folder = self.everything()[0]
+        return [(command + ["--dev"], folder)]
 
     # One command checks programs and tests alike, and the packages of every operating system.
     def check(self):
@@ -118,8 +115,9 @@ class Blood:
         shutil.rmtree(self.cache, ignore_errors=True)
         self.cache.mkdir(parents=True)
 
-    def source(self, edit):
-        return self.workspace / EDITS[edit][2]
+    # build.py updates its copy of the workspace, but the checks run there without it.
+    def sources(self, edit):
+        return [folder / EDITS[edit][2] for folder in (self.native / "blood", self.workspace)]
 
 
 def machine():
@@ -184,18 +182,20 @@ def main():
         for commands in (language.development(), language.check(), language.check_with_tests()):
             timed(commands, language.env)
     for edit, (message, *_) in EDITS.items():
-        originals = {name: language.source(edit).read_text() for name, language in languages.items()}
+        originals = {name: language.sources(edit)[0].read_text() for name, language in languages.items()}
         for name, original in originals.items():
             if original.count(message) != 1:
-                sys.exit(f"{languages[name].source(edit)} should hold {message!r} once")
+                sys.exit(f"{languages[name].sources(edit)[0]} should hold {message!r} once")
         counter = 0
         for kind, commands in (("build", "shipped"), ("development build", "development"), ("check", "check"), ("check with tests", "check_with_tests")):
             for number, name, language in in_turn(options.edits):
                 counter += 1
-                language.source(edit).write_text(originals[name].replace(message, f"{message} {counter}"))
+                for source in language.sources(edit):
+                    source.write_text(originals[name].replace(message, f"{message} {counter}"))
                 record(f"{kind} after {edit} edit", name, getattr(language, commands)())
         for name, original in originals.items():
-            languages[name].source(edit).write_text(original)
+            for source in languages[name].sources(edit):
+                source.write_text(original)
 
     print()
     for kind, taken in results["timings"].items():
