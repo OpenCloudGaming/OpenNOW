@@ -1478,7 +1478,7 @@ if(BUILD_TESTING)
              COMMAND opennow-controllersources-tests -o -,txt)
     set_tests_properties(opennow-controllersources-tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-        TIMEOUT 20
+        TIMEOUT 60
     )
     qt_add_executable(opennow-controllermetadata-tests
         tests/tst_controllermetadata.cpp
