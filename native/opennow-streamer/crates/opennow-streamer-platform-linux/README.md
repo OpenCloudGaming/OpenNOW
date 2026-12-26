@@ -59,6 +59,8 @@ Actual decode tests require `/dev/video*` and, for V4L2 Request, `/dev/media*`; 
 
 Run `python3 crates/opennow-streamer-platform-linux/tests/run_vaapi_mock.py` from the streamer workspace to check the native H.264 VA-API decoder without a GPU: which device it picks, and that each access unit returns its own picture. It needs `libva-dev` and unprivileged user namespaces, and does not decode pixels.
 
+Run `python3 crates/opennow-streamer-platform-linux/tests/run_vulkan_drm_mock.py` from the streamer workspace to check that the bundled FFmpeg releases a picture once its DMA-BUF mapping is gone, instead of hanging. It adds the DMA-BUF extensions to any Vulkan device, including Mesa software Vulkan, and does not decode video.
+
 Run `python3 crates/opennow-streamer-platform-linux/tests/run_cuda_mock.py` from the streamer workspace to check CUDA capability queries without a GPU. The mock compiles against the bundled NVIDIA headers and verifies codec/chroma/depth inputs, unsupported AV1, driver query errors, and balanced push/pop on the caller-supplied context. It does not exercise FFmpeg device creation or replace real hardware decode validation.
 
 The ignored shared-device HEVC tests exercise the embedded GPU-only snapshot path separately for NV12, P010, NV24, and P410. Run them on a Vulkan Video device supporting the corresponding HEVC profiles; 4:4:4 requires Range Extensions support. Compilation, ordinary unit tests, and synthetic conversion tests on Mesa software Vulkan do not establish hardware decode support:

@@ -121,12 +121,9 @@ when it is linked in):
 - `libswscale.so.10`
 
 `native/blood/ffmpeg.sh` builds them, on the kind of processor they are for. It uses the sources and patches of `native/opennow-streamer/vendor/ffmpeg-sys-next`: FFmpeg 9.0.3 with
-`patches/common`, and on aarch64 also `patches/v4l2-request`. `native/blood/ffmpeg-patches` adds `0002`. Without it, the
-`vulkan` decoder can hang for good when it runs on its own device, as seen on Intel after lost pictures. Drop it once
-FFmpeg includes f9808ae2ce. `tools/run_vulkan_drm_mock.py INCLUDE_DIR` checks it on any Vulkan device, Mesa's software
-one included.
-
-The Rust build lacks this patch. Should its `patches/common` gain it, delete it here, or `ffmpeg.sh` fails.
+`patches/common`, and on aarch64 also `patches/v4l2-request`. Without `patches/common/0003`, the `vulkan` decoder can
+hang for good when it runs on its own device, as seen on Intel after lost pictures.
+`tools/run_vulkan_drm_mock.py INCLUDE_DIR` checks it on any Vulkan device, Mesa's software one included.
 
 Rust's `build.rs` makes static libraries, so change these parts of its `configure` call and keep the rest:
 
@@ -235,8 +232,7 @@ python3 platform_linux/parity/session/run.py --seed 1 --damaged 100
 `--decoder vaapi` (or `vulkan`, `cuda`, `v4l2`, `mediacodec`, `hardware`, `automatic`) does the same on a
 machine's own hardware, and fails when that gives no pictures. `--embedded` asks for pictures the app can show, as the
 app does; `v4l2` implies it. DMA-BUF pictures are compared by layout only. With `vaapi`, H.264 differs from a Rust
-crate without `parity/vaapi/one-picture-late.patch`. With `vulkan`, the pixels of some damaged streams differ while Rust's
-FFmpeg lacks `ffmpeg-patches/0002`; to compare those, build this package's FFmpeg without that patch.
+crate without `parity/vaapi/one-picture-late.patch`.
 
 ## Staged crashes
 

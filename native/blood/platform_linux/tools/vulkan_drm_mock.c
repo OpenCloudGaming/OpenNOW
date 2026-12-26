@@ -1,5 +1,5 @@
 // Checks that FFmpeg gives a picture back to its pool once its DMA-BUF mapping is gone. n9.0.3 kept it, and
-// the next picture waited for a lock its own thread held (ffmpeg-patches/0002). It took a GPU that decodes
+// the next picture waited for a lock its own thread held (patches/common/0003). It took a GPU that decodes
 // video and exports DMA-BUFs to see that, so this program adds the missing extensions to any Vulkan device:
 // images are linear, exported files are empty, and semaphores of other processes count as signalled.
 //

@@ -21,6 +21,10 @@ With the `build` feature, all targets build the FFmpeg `n9.0.3` release
   `VK_KHR_internally_synchronized_queues` (Mesa 26.1 and later), FFmpeg created its queues
   with a flag for which `vkGetDeviceQueue` returns null, so OpenNOW and Qt could
   not use the shared device.
+- `0003-vulkan-release-frames-mapped-to-drm.patch`: after a picture's DMA-BUF
+  mapping was gone, the frames context still held the picture. Releasing it later
+  could wait for the picture pool's lock while holding it, which hung decoding.
+  Backported from FFmpeg `f9808ae2ce`.
 
 Linux `aarch64` targets then apply every
 `patches/v4l2-request/*.patch` in name order with `patch -p1 --fuzz=0`:

@@ -29,6 +29,7 @@ const LABEL_RTCP_SALT: u8 = 5;
 
 pub const SRTP_BLOCK_SIZE: usize = 16;
 const SRTCP_INDEX_LEN: usize = 4;
+const SRTCP_HEADER_LEN: usize = 8;
 const MAX_TAG_LEN: usize = AeadAes256Gcm::TAG_LEN;
 pub const SRTCP_OVERHEAD: usize = MAX_TAG_LEN + SRTCP_INDEX_LEN;
 pub const SRTP_OVERHEAD: usize = MAX_TAG_LEN;
@@ -311,7 +312,7 @@ impl SrtpContext {
     ) -> Option<&[u8]> {
         match &mut self.rtp {
             Derived::Aes128CmSha1_80 { key, salt, dec, .. } => {
-                if buf.len() < Aes128CmSha1_80::HMAC_TAG_LEN {
+                if buf.len() < header.header_len + Aes128CmSha1_80::HMAC_TAG_LEN {
                     return None;
                 }
 
@@ -348,7 +349,7 @@ impl SrtpContext {
                 Some(&self.rx_scratch[..input.len()])
             }
             Derived::AeadAes128Gcm { salt, dec, .. } => {
-                if buf.len() < AeadAes128Gcm::TAG_LEN {
+                if buf.len() < header.header_len + AeadAes128Gcm::TAG_LEN {
                     return None;
                 }
 
@@ -379,7 +380,7 @@ impl SrtpContext {
                 Some(&self.rx_scratch[..out_len])
             }
             Derived::AeadAes256Gcm { salt, dec, .. } => {
-                if buf.len() < AeadAes256Gcm::TAG_LEN {
+                if buf.len() < header.header_len + AeadAes256Gcm::TAG_LEN {
                     return None;
                 }
 
@@ -513,7 +514,7 @@ impl SrtpContext {
     pub fn unprotect_rtcp(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
         match &mut self.rtcp {
             Derived::Aes128CmSha1_80 { key, salt, dec, .. } => {
-                if buf.len() < Aes128CmSha1_80::HMAC_TAG_LEN + SRTCP_INDEX_LEN {
+                if buf.len() < SRTCP_HEADER_LEN + SRTCP_INDEX_LEN + Aes128CmSha1_80::HMAC_TAG_LEN {
                     return None;
                 }
 
@@ -573,7 +574,7 @@ impl SrtpContext {
                 Some(output)
             }
             Derived::AeadAes128Gcm { salt, dec, .. } => {
-                if buf.len() < SRTCP_INDEX_LEN + AeadAes128Gcm::TAG_LEN {
+                if buf.len() < SRTCP_HEADER_LEN + SRTCP_INDEX_LEN + AeadAes128Gcm::TAG_LEN {
                     // Too short
                     return None;
                 }
@@ -645,7 +646,7 @@ impl SrtpContext {
                 Some(output)
             }
             Derived::AeadAes256Gcm { salt, dec, .. } => {
-                if buf.len() < SRTCP_INDEX_LEN + AeadAes256Gcm::TAG_LEN {
+                if buf.len() < SRTCP_HEADER_LEN + SRTCP_INDEX_LEN + AeadAes256Gcm::TAG_LEN {
                     // Too short
                     return None;
                 }
@@ -1289,6 +1290,30 @@ mod test {
             assert_eq!(out, rfc7714::PLAINTEXT_RTCP_PACKET);
         }
 
+        #[test]
+        fn unprotect_rtp_rejects_payload_shorter_than_tag() {
+            let mut context = make_rtp_context();
+            let packet = rfc7714::PROTECTED_RTP_PACKET;
+            let header = RtpHeader::parse(&packet[..12], &ExtensionMap::empty())
+                .expect("header to parse");
+
+            for len in header.header_len..header.header_len + TAG_LEN {
+                assert!(context.unprotect_rtp(&packet[..len], &header, 0).is_none());
+            }
+        }
+
+        #[test]
+        fn unprotect_rtcp_rejects_packet_shorter_than_overhead() {
+            let mut context = make_rtcp_context();
+
+            for len in 0..SRTCP_HEADER_LEN + TAG_LEN + SRTCP_INDEX_LEN {
+                for e_flag in [0x00, 0x80] {
+                    let packet = vec![e_flag; len];
+                    assert!(context.unprotect_rtcp(&packet).is_none());
+                }
+            }
+        }
+
         fn make_rtp_context() -> SrtpContext {
             crate::init_crypto_default();
             SrtpContext::new_aead_aes_128_gcm(
@@ -1515,6 +1540,30 @@ mod test {
                 .expect("Unprotect RTCP");
 
             assert_eq!(out, rfc7714::PLAINTEXT_RTCP_PACKET);
+        }
+
+        #[test]
+        fn unprotect_rtp_rejects_payload_shorter_than_tag() {
+            let mut context = make_rtp_context();
+            let packet = rfc7714::PROTECTED_RTP_PACKET;
+            let header = RtpHeader::parse(&packet[..12], &ExtensionMap::empty())
+                .expect("header to parse");
+
+            for len in header.header_len..header.header_len + TAG_LEN {
+                assert!(context.unprotect_rtp(&packet[..len], &header, 0).is_none());
+            }
+        }
+
+        #[test]
+        fn unprotect_rtcp_rejects_packet_shorter_than_overhead() {
+            let mut context = make_rtcp_context();
+
+            for len in 0..SRTCP_HEADER_LEN + TAG_LEN + SRTCP_INDEX_LEN {
+                for e_flag in [0x00, 0x80] {
+                    let packet = vec![e_flag; len];
+                    assert!(context.unprotect_rtcp(&packet).is_none());
+                }
+            }
         }
 
         fn make_rtp_context() -> SrtpContext {
