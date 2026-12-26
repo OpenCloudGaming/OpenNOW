@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use anyhow::Context as AnyhowContext;
 use libva::{
-    Buffer, Context, Display, Picture, PictureEnd, PictureNew, PictureSync, Surface, VaError,
+    Buffer, Context, Display, Picture, PictureNew, Surface, VaError,
 };
 
 use crate::decoder::stateless::StatelessBackendResult;
@@ -57,7 +57,7 @@ impl<V: VideoFrame> DecodedHandleTrait for DecodedHandle<V> {
     }
 
     fn is_ready(&self) -> bool {
-        self.borrow().state.is_ready().unwrap_or(true)
+        self.borrow().submitted.is_ready().unwrap_or(true)
     }
 
     fn sync(&self) -> anyhow::Result<()> {
@@ -82,64 +82,41 @@ pub(crate) trait VaStreamInfo {
     fn visible_rect(&self) -> Rect;
 }
 
-/// Rendering state of a VA picture.
-enum PictureState<V: VideoFrame> {
-    Ready(Picture<PictureSync, V::NativeHandle>),
-    Pending(Picture<PictureEnd, V::NativeHandle>),
-    // Only set in sync when we take ownership of the VA picture.
-    Invalid,
+/// A submitted VA picture and whether its surface has been synced.
+///
+/// Intel's driver can fail streams with several slices per picture when a submitted picture's
+/// buffers are still alive while those of the next picture are created. `Picture` only destroys its
+/// buffers when it is dropped, so this drops the submitted picture and keeps a buffer-less one on
+/// the same surface.
+struct SubmittedPicture<V: VideoFrame> {
+    picture: Picture<PictureNew, V::NativeHandle>,
+    synced: bool,
 }
 
-impl<V: VideoFrame> PictureState<V> {
+impl<V: VideoFrame> SubmittedPicture<V> {
+    /// Submits `picture` to the driver and destroys its buffers.
+    fn submit(picture: Picture<PictureNew, V::NativeHandle>) -> Result<Self, VaError> {
+        let submitted = picture.begin()?.render()?.end()?;
+        Ok(Self {
+            picture: Picture::new_from_same_surface(submitted.timestamp(), &submitted),
+            synced: false,
+        })
+    }
+
     /// Make sure that all pending operations on the picture have completed.
     fn sync(&mut self) -> Result<(), VaError> {
-        let res;
-
-        (*self, res) = match std::mem::replace(self, PictureState::Invalid) {
-            state @ PictureState::Ready(_) => (state, Ok(())),
-            PictureState::Pending(picture) => match picture.sync() {
-                Ok(picture) => (PictureState::Ready(picture), Ok(())),
-                Err((e, picture)) => (PictureState::Pending(picture), Err(e)),
-            },
-            PictureState::Invalid => unreachable!(),
-        };
-
-        res
-    }
-
-    fn surface(&self) -> &Surface<V::MemDescriptor> {
-        match self {
-            PictureState::Ready(picture) => picture.surface(),
-            PictureState::Pending(picture) => picture.surface(),
-            PictureState::Invalid => unreachable!(),
+        if !self.synced {
+            self.picture.surface().sync()?;
+            self.synced = true;
         }
-    }
-
-    fn timestamp(&self) -> u64 {
-        match self {
-            PictureState::Ready(picture) => picture.timestamp(),
-            PictureState::Pending(picture) => picture.timestamp(),
-            PictureState::Invalid => unreachable!(),
-        }
+        Ok(())
     }
 
     fn is_ready(&self) -> Result<bool, VaError> {
-        match self {
-            PictureState::Ready(_) => Ok(true),
-            PictureState::Pending(picture) => picture
-                .surface()
-                .query_status()
-                .map(|s| s == libva::VASurfaceStatus::VASurfaceReady),
-            PictureState::Invalid => unreachable!(),
+        if self.synced {
+            return Ok(true);
         }
-    }
-
-    fn new_from_same_surface(&self, timestamp: u64) -> Picture<PictureNew, V::NativeHandle> {
-        match &self {
-            PictureState::Ready(picture) => Picture::new_from_same_surface(timestamp, picture),
-            PictureState::Pending(picture) => Picture::new_from_same_surface(timestamp, picture),
-            PictureState::Invalid => unreachable!(),
-        }
+        self.picture.surface().query_status().map(|s| s == libva::VASurfaceStatus::VASurfaceReady)
     }
 }
 
@@ -149,7 +126,7 @@ impl<V: VideoFrame> PictureState<V> {
 /// meta-information.
 pub struct VaapiDecodedHandle<V: VideoFrame> {
     backing_frame: Arc<V>,
-    state: PictureState<V>,
+    submitted: SubmittedPicture<V>,
     /// Actual resolution of the visible rectangle in the decoded buffer.
     display_resolution: Resolution,
 }
@@ -158,34 +135,34 @@ impl<V: VideoFrame> VaapiDecodedHandle<V> {
     /// Creates a new pending handle on `surface_id`.
     fn new(picture: VaapiPicture<V>, display_resolution: Resolution) -> anyhow::Result<Self> {
         let backing_frame = picture.backing_frame;
-        let picture = picture.picture.begin()?.render()?.end()?;
+        let submitted = SubmittedPicture::submit(picture.picture)?;
         Ok(Self {
             backing_frame: backing_frame,
-            state: PictureState::Pending(picture),
+            submitted,
             display_resolution: display_resolution,
         })
     }
 
     fn sync(&mut self) -> Result<(), VaError> {
-        self.state.sync()
+        self.submitted.sync()
     }
 
     /// Creates a new picture from the surface backing the current one. Useful for interlaced
     /// decoding. TODO: Do we need this for other purposes? We don't intend to support interlaced.
     pub(crate) fn new_picture_from_same_surface(&self, timestamp: u64) -> VaapiPicture<V> {
         VaapiPicture {
-            picture: self.state.new_from_same_surface(timestamp),
+            picture: Picture::new_from_same_surface(timestamp, &self.submitted.picture),
             backing_frame: self.backing_frame.clone(),
         }
     }
 
     pub(crate) fn surface(&self) -> &Surface<<V as VideoFrame>::MemDescriptor> {
-        self.state.surface()
+        self.submitted.picture.surface()
     }
 
     /// Returns the timestamp of this handle.
     fn timestamp(&self) -> u64 {
-        self.state.timestamp()
+        self.submitted.picture.timestamp()
     }
 }
 
