@@ -662,6 +662,14 @@ jobs:
           cd /o
           python .github/scripts/windows-test-bundle.py unpack --archive windows-arm64-tests.zip --build build/app --revision "$GITHUB_SHA"
           ctest --test-dir build/app -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop -L ci-unit
+      # The frame generation test sometimes fails without printing anything, with either backend.
+      - name: Show the result files
+        if: failure()
+        shell: bash
+        run: |
+          cd /o/build/app/Testing/Temporary
+          ls -l *results.xml
+          grep -h -A5 '<failure' *results.xml || tail -c 2000 native-frame-generation-results.xml
 
   macos-13-build:
     name: Build for macOS 13 (${{ matrix.arch }})
