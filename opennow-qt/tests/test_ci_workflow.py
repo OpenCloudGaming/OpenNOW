@@ -326,9 +326,9 @@ class CIWorkflowTest(unittest.TestCase):
                             self.assertIn("            macos-arch: x86_64\n", source)
                         continue
                     if runner == "windows-11-arm":
-                        # Runs the ARM64 tests it built. Blacksmith has no Windows ARM64 runner.
+                        # Runs the ARM64 tests and library it built. Blacksmith has no Windows ARM64 runner.
                         self.assertEqual(workflow.name, "blood.yml")
-                        self.assertEqual(source.count("windows-11-arm"), 2)
+                        self.assertEqual(source.count("windows-11-arm"), 3)
                         continue
                     self.assertTrue(
                         runner.startswith(("blacksmith-", "${{")),

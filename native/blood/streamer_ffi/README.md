@@ -66,6 +66,9 @@ OpenH264. `launcher/check/run.sh` checks both, and the exit codes.
   The `window` scenarios use `host/window.py`: the separate `opennow-streamer` programs beside the libraries, each on an X
   server of its own from `xvfb-run`. The window must open, move, hide and come back where the shell says, show the moving
   picture, lock and free the mouse on F8, and send a key to the seat. Without those programs, `seat.sh` leaves these out.
+- `host/captured_input.sh WORK BLOOD_LIBRARY RUST_LIBRARY` clicks and types into sessions on Windows with `SendInput` and
+  checks what the seat receives, with the pointer free and captured. It is for CI machines: it changes which certificate
+  authorities Windows trusts and turns off the firewall's questions. `blood.yml` runs it on x64 and ARM64, with the library of OpenNOW 1.0.8 as the Rust one.
 
 Linux frames stand in for Rust's fake frames, and frames that are not ready or not supported are tested by status only.
 
