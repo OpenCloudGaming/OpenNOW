@@ -32,9 +32,10 @@ struct RawInput {
     device: u64 = 0
     w: u64 = 0
     flags: u16 = 0
+    /// The buttons are a union that holds a `ULONG`, so they start at a multiple of four.
+    padding: u16 = 0
     button_flags: u16 = 0
     button_data: u16 = 0
-    padding: u16 = 0
     raw_buttons: u32 = 0
     x: i32 = 0
     y: i32 = 0
