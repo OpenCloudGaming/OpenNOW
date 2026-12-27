@@ -126,6 +126,16 @@ jobs:
           work=$RUNNER_TEMP/ffi-host
           if [[ "$RUNNER_OS" == Windows ]]; then work=$(cygpath -m "$work"); fi
           bash native/blood/streamer_ffi/host/run.sh "$work"
+      - name: Run many sessions and frames in one process
+        if: ${{ !cancelled() && matrix.label != 'windows-arm64' }}
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          work=$RUNNER_TEMP
+          if [[ "$RUNNER_OS" == Windows ]]; then work=$(cygpath -m "$work"); fi
+          cp "$work"/libraries/lib/* "$work/ffi-host/faulty/"
+          if [[ "$RUNNER_OS" == Linux ]]; then export LD_LIBRARY_PATH=$PWD/native/blood/out/ffmpeg:$work/ffi-host/faulty; fi
+          bash native/blood/streamer_ffi/host/soak.sh "$work/soak" "$(ls "$work"/ffi-host/faulty/*opennow_streamer_ffi.{so,dylib,dll} 2>/dev/null)"
       - name: Run the opennow-streamer program, with and without faults in it
         if: ${{ !cancelled() && matrix.label != 'windows-arm64' }}
         shell: bash

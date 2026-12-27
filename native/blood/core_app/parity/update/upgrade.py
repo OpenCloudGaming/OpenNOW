@@ -749,7 +749,8 @@ class Test:
         for version in (OLD, NEW):
             print(f"== {version} updates to an application that does not start")
             self.installation.install(self.made[version])
-            before = self.starts()[version]
+            # The update itself is driven through a core of this version, which counts as one start.
+            before = self.starts()[version] + 1
             outcome = self.update(NEWER, self.made["broken"])
             # Files of a system package are the package manager's, so the helper does not put the old ones back.
             wanted = "failed" if self.kind is Deb else "rolledBack"
