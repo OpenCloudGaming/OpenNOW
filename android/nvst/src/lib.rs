@@ -250,6 +250,7 @@ fn run(
             .map_err(|e| e.to_string())?
             .ok_or("Missing NVST handoff")?;
     let feedback = config.feedback();
+    event(env, callback, "stage", &prepared.route_summary).map_err(|e| e.to_string())?;
     if alliance_partner {
         event(
             env,
@@ -349,6 +350,8 @@ fn run(
             Ok(false)
         }, Duration::from_secs(8)).map_err(|e| format!("{}: {}", e.code, e.message))?;
     }
+    let control_ping = prepared.control_ping();
+    let route_summary = prepared.route_summary.clone();
     let _rtsp = prepared.finish().map_err(|e| e.message)?;
     feedback.set_application_ready(true);
     event(env, callback, "connected", "NVST encrypted UDP").map_err(|e| e.to_string())?;
@@ -415,9 +418,20 @@ fn run(
                 .network_metrics()
                 .map(|(jitter, loss)| format!("{jitter},{loss}"))
                 .unwrap_or_else(|| ",".into());
+            let ping_ms = round_trip_ms.or_else(|| control_ping.ping_ms(Instant::now()));
+            let ping_source = match (round_trip_ms, ping_ms) {
+                (Some(_), _) => "ice",
+                (None, Some(_)) => "control",
+                (None, None) => "none",
+            };
+            let (nacks_sent, nacks_recovered) = feedback.nack_counts();
+            let transport = format!(
+                "{route_summary} pingSource={ping_source} nackSent={nacks_sent} nackRecovered={nacks_recovered}"
+            );
+            event(env, callback, "transport", &transport).map_err(|e| e.to_string())?;
             let detail = format!(
                 "{metrics},{},{duplicate_stun_responses}",
-                round_trip_ms.map(|rtt| rtt.to_string()).unwrap_or_default()
+                ping_ms.map(|rtt| rtt.to_string()).unwrap_or_default()
             );
             event(env, callback, "network", &detail).map_err(|e| e.to_string())?;
             last_stats = Instant::now();

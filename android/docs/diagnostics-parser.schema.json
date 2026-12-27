@@ -2225,6 +2225,12 @@
                         }
                     ]
                 },
+                "nvstConnections": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/NvstConnectionInfo"
+                    }
+                },
                 "negotiatedStreamProfile": {
                     "anyOf": [
                         {
@@ -2620,6 +2626,36 @@
             "required": [
                 "ip",
                 "port"
+            ],
+            "additionalProperties": true
+        },
+        "NvstConnectionInfo": {
+            "type": "object",
+            "properties": {
+                "ip": {
+                    "type": "string"
+                },
+                "port": {
+                    "type": "integer"
+                },
+                "usage": {
+                    "type": "integer"
+                },
+                "protocol": {
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                }
+            },
+            "required": [
+                "ip",
+                "port",
+                "usage"
             ],
             "additionalProperties": true
         },

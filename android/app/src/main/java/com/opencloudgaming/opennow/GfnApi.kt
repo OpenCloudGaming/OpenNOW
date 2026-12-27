@@ -3662,6 +3662,7 @@ class GfnSessionRepository(
             iceServers = normalizeIceServers(payload),
             mediaConnectionInfo = signaling?.mediaConnectionInfo,
             bundleConnectionInfo = signaling?.bundleConnectionInfo,
+            nvstConnections = signaling?.nvstConnections.orEmpty(),
             rtspsEndpoints = nvstRtspEndpoints(session.arr("connectionInfo")),
             nativeTransportRequired = signaling?.nativeTransportRequired == true,
             negotiatedStreamProfile = extractNegotiatedStreamProfile(session),

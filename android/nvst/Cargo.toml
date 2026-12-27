@@ -42,6 +42,8 @@ serde_json.workspace = true
 getrandom.workspace = true
 rustls.workspace = true
 tungstenite.workspace = true
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
 [profile.release]
 lto = "thin"
 codegen-units = 1

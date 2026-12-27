@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Read;
 use std::net::TcpListener;
 
 const TARGET: &str = "rtsps://seat.nvidiagrid.net:322";
@@ -438,4 +439,48 @@ fn video_setup_uses_bundle_peer_on_first_peerless_success_without_retry() {
         header_value(&setup.response, "x-nv-ping-payload"),
         Some("00ff")
     );
+}
+
+#[test]
+fn control_ping_uses_pongs_and_falls_back_to_tcp_for_silent_seats() {
+    for answers in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(address).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let server = thread::spawn(move || tungstenite::accept(server_stream).unwrap());
+        let (socket, _) = tungstenite::client(
+            format!("ws://{address}/rtsp"),
+            MaybeTlsStream::Plain(stream),
+        )
+        .unwrap();
+        let mut server = server.join().unwrap();
+        let client = RtspClient {
+            socket,
+            cseq: 2,
+            buffer: String::new(),
+        };
+        let ping = NvstControlPing::default();
+        let mut active = ActiveNvstRtspSession::spawn(
+            client,
+            String::new(),
+            Vec::new(),
+            String::new(),
+            ping.clone(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            if answers {
+                assert!(matches!(server.read().unwrap(), Message::Ping(_)));
+                server.flush().unwrap();
+            } else {
+                // Past tungstenite, which would answer the ping by itself.
+                assert!(server.get_mut().read(&mut [0; 64]).unwrap() > 0);
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        let expected = answers || cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(ping.ping_ms(Instant::now()).is_some(), expected);
+        active.shutdown();
+    }
 }

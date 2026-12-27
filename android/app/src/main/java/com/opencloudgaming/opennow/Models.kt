@@ -2043,6 +2043,15 @@ data class MediaConnectionInfo(
     val port: Int,
 )
 
+/** One CloudMatch port mapping, named as the native NVST context expects it. */
+@Serializable
+data class NvstConnectionInfo(
+    val ip: String,
+    val port: Int,
+    val usage: Int,
+    val protocol: Int? = null,
+)
+
 @Serializable
 data class NegotiatedStreamProfile(
     val resolution: String? = null,
@@ -2138,6 +2147,8 @@ data class SessionInfo(
     val mediaConnectionInfo: MediaConnectionInfo? = null,
     /** Explicit usage-17 BUNDLE mapping; native transport falls back to mediaConnectionInfo. */
     val bundleConnectionInfo: MediaConnectionInfo? = null,
+    /** Every usable CloudMatch mapping. A seat that names no peer in SETUP is reached through these. */
+    val nvstConnections: List<NvstConnectionInfo> = emptyList(),
     val negotiatedStreamProfile: NegotiatedStreamProfile? = null,
     val monitorSnapshot: SessionMonitorSnapshot? = null,
     val requestedStreamingFeatures: StreamingFeatures? = null,
