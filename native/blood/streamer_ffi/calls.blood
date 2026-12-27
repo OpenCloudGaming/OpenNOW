@@ -39,6 +39,10 @@ priv fn hold(handle: u64) -> Option<Streamer> {
     }
 }
 
+/// Destroys a handle and gives back what it held, or nothing for one that is gone. `std.hot.try_box_take` would
+/// keep the handle's place, and Blood has 65,535 places for the whole process.
+fn close<T: std.Storable + ?Discard>(raw: u64) -> Option<T> { std.hot.try_box_into_inner<T>(raw) }
+
 /// Runs `body` on the streamer behind `handle`.
 priv fn with_streamer(handle: u64, body: |Streamer| -> Status) -> Status needs { Host } {
     if handle == 0 { return .NullPointer }
@@ -173,7 +177,7 @@ priv fn vulkan_info(handle: u64, output: u64) -> Status needs { Host, std.Unsafe
 
 priv fn vulkan_destroy(handle: u64) -> Status needs { Host } {
     if handle == 0 { return .NullPointer }
-    let device = std.hot.try_box_take<platform_linux.SharedVulkanDevice>(handle)
+    let device = close<platform_linux.SharedVulkanDevice>(handle)
     if device.is_none() {
         release_device(move device)
         return .Closed
@@ -534,7 +538,7 @@ priv fn acquire_frame(handle: u64, output: u64, info: u64) -> Status needs { Hos
             .Ok(token) => move token
             .Err(why) => {
                 let status = graphics_status(why)
-                if status != .NoFrame { protocol.log.log_throttled("acquire-latest-frame", "WARN", "present", "acquire latest frame failed: $status") }
+                if status != .NoFrame { protocol.log.log_throttled("acquire-latest-frame", "WARN", "present", "acquire latest frame failed: $status detail=${engine.text.first_chars(why.message(), 512)}") }
                 return status
             }
         }
@@ -551,6 +555,7 @@ priv fn acquire_frame(handle: u64, output: u64, info: u64) -> Status needs { Hos
             }
             .Err(refused) => {
                 refused.release()
+                protocol.log.log_throttled("frame-handle", "WARN", "present", "acquire latest frame failed: no handle is left for the frame")
                 .RenderFailed
             }
         }
@@ -613,7 +618,7 @@ priv fn record_frame(handle: u64, frame: u64, command: u64, output: u64) -> Stat
 
 priv fn release_frame(frame: u64) -> Status needs { Host } {
     if frame == 0 { return .NullPointer }
-    match move std.hot.try_box_take<platform.GraphicsFrameToken>(frame) {
+    match move close<platform.GraphicsFrameToken>(frame) {
         .Some(token) => {
             token.release()
             .Ok
