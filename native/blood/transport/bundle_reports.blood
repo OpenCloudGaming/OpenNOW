@@ -111,6 +111,7 @@ fn send_pending_nack(feedback: SharedNvstFeedback, now: u64, mut rtc: webrtc.Rtc
         feedback.with({ mut f => f.mark_nack_send_failed(range) })
         return false
     }
+    feedback.with({ mut f => f.nacks_sent += range.last - range.first + 1 })
     protocol.log.LogSink.stderr("NVST NACK sent format=${if mjolnir { "private-v2" } else { "rtcp-generic" }} channel=${channels.label(channel)} mediaSsrc=$media_ssrc missing=${range.first}..=${range.last}")
     true
 }

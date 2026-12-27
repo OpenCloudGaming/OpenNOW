@@ -155,6 +155,7 @@ pub struct NvstFeedbackState {
     /// Ascending by index.
     pending_nacks: Vec<PendingNack> = []
     nack_overflows: u64 = 0
+    nacks_sent: u64 = 0
     last_sender_frame: u32 = 0
     completed_frame_bytes: u64 = 0
     pending_frame_acks: std.VecDeque<CompletedFrameFeedback> = std.VecDeque.new()

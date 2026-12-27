@@ -650,6 +650,7 @@ pub struct NvstFeedbackState {
     pub(crate) frame_invalidation: FrameInvalidationFeedback,
     pending_nacks: Mutex<BTreeMap<u64, PendingNack>>,
     nack_overflows: AtomicU64,
+    nacks_sent: AtomicU64,
     last_sender_frame: AtomicU32,
     completed_frame_bytes: AtomicU64,
     pending_frame_acks: Mutex<VecDeque<CompletedFrameFeedback>>,
@@ -684,6 +685,7 @@ impl Default for NvstFeedbackState {
             frame_invalidation: FrameInvalidationFeedback::default(),
             pending_nacks: Mutex::new(BTreeMap::new()),
             nack_overflows: AtomicU64::new(0),
+            nacks_sent: AtomicU64::new(0),
             last_sender_frame: AtomicU32::new(0),
             completed_frame_bytes: AtomicU64::new(0),
             pending_frame_acks: Mutex::new(VecDeque::new()),
@@ -3134,6 +3136,9 @@ fn send_pending_nack(
         channels.send_rtcp(rtc, &build_rtcp_nack(sender_ssrc, media_ssrc, first, last))
     };
     if admitted {
+        feedback
+            .nacks_sent
+            .fetch_add(last - first + 1, Ordering::Relaxed);
         let format = if mjolnir {
             "private-v2"
         } else {
@@ -4871,14 +4876,12 @@ impl NvstVideoReceiver {
             .poll_backstop(now, RFI_BACKSTOP_TIMEOUT, &self.config.feedback);
         self.authenticated_packets += 1;
         let sequence = u32::try_from(packet.index & 0xffff_ffff).unwrap_or(u32::MAX);
-        let reordered =
-            self.authenticated_packets > 1 && sequence <= self.highest_sequence_received;
         self.highest_sequence_received = self.highest_sequence_received.max(sequence);
         let retransmitted = self.config.feedback.resolve_nack(packet.index);
         if retransmitted {
             self.recovered_retransmissions += 1;
         }
-        let video = (!retransmitted && !reordered)
+        let video = (!retransmitted)
             .then(|| packet.header.payload(&packet.plaintext).ok())
             .flatten()
             .and_then(|payload| NvVideoPacket::parse(&packet.header, payload).ok())
@@ -5107,7 +5110,7 @@ impl NvstVideoReceiver {
     /// depend on when buffered log lines happen to flush.
     pub fn stats_line(&self, origin: Instant) -> String {
         format!(
-            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackRecovered={} nackPending={} nackOverflow={} gaps={} {} ssrc={:?}",
+            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackSent={} nackRecovered={} nackPending={} nackOverflow={} gaps={} {} ssrc={:?}",
             origin.elapsed().as_secs_f64(),
             self.authenticated_packets,
             self.fec_packets,
@@ -5115,6 +5118,7 @@ impl NvstVideoReceiver {
             self.frames_emitted,
             self.replay_rejections,
             self.stale_packets,
+            self.config.feedback.nacks_sent.load(Ordering::Relaxed),
             self.recovered_retransmissions,
             self.config
                 .feedback

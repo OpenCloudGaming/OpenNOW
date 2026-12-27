@@ -32,12 +32,20 @@ struct FrameSample {
     last_at: Instant,
     first_timestamp: u64,
     last_timestamp: u64,
+    first_sequence: u32,
     last_sequence: u32,
+    /// Packets that arrived in the sequence range, whatever their order.
+    packets: u32,
     bytes: u64,
     sender_gap_ms: f64,
     started: bool,
     ended: bool,
-    contiguous: bool,
+}
+
+impl FrameSample {
+    fn is_complete(&self) -> bool {
+        self.started && self.ended && self.packets == self.last_sequence - self.first_sequence + 1
+    }
 }
 
 #[derive(Debug)]
@@ -85,12 +93,9 @@ impl BandwidthEstimator {
     pub(crate) fn observe_parity(&mut self, frame_number: u32, sequence: u32) {
         if let Some(frame) = self.active_frame.as_mut()
             && frame.number == frame_number
-            && sequence > frame.last_sequence
         {
-            if sequence != frame.last_sequence + 1 {
-                frame.contiguous = false;
-            }
-            frame.last_sequence = sequence;
+            frame.packets += 1;
+            frame.last_sequence = frame.last_sequence.max(sequence);
         }
     }
 
@@ -104,6 +109,21 @@ impl BandwidthEstimator {
             ended,
             received_at: at,
         } = sample;
+        // A packet overtaken on the way still completes its frame. Reporting it as loss makes
+        // the server cut the bitrate on every path that reorders, such as a VPN tunnel.
+        if let Some(frame) = self.active_frame.as_mut()
+            && sequence <= frame.last_sequence
+        {
+            if frame.number == frame_number {
+                frame.first_sequence = frame.first_sequence.min(sequence);
+                frame.packets += 1;
+                frame.bytes = frame.bytes.saturating_add(bytes as u64);
+                frame.started |= started;
+                frame.ended |= ended;
+                frame.last_at = at;
+            }
+            return;
+        }
         let first = *self.first_arrival.get_or_insert(at);
         let extended = match self.last_timestamp {
             Some((last, extended)) => {
@@ -132,13 +152,6 @@ impl BandwidthEstimator {
         if let Some(frame) = self.active_frame.as_mut()
             && frame.number == frame_number
         {
-            if sequence <= frame.last_sequence {
-                frame.contiguous = false;
-                return;
-            }
-            if sequence != frame.last_sequence + 1 {
-                frame.contiguous = false;
-            }
             let sender_gap_ms = extended.saturating_sub(frame.last_timestamp) as f64 / 90.0;
             let receive_gap_ms =
                 at.saturating_duration_since(frame.last_at).as_secs_f64() * 1_000.0;
@@ -148,6 +161,7 @@ impl BandwidthEstimator {
             frame.last_at = at;
             frame.last_timestamp = extended;
             frame.last_sequence = sequence;
+            frame.packets += 1;
             frame.bytes = frame.bytes.saturating_add(bytes as u64);
             frame.ended |= ended;
             return;
@@ -160,7 +174,7 @@ impl BandwidthEstimator {
                 return;
             }
             self.lossy_frames = self.lossy_frames.saturating_add(distance.saturating_sub(1));
-            if previous.started && previous.ended && previous.contiguous {
+            if previous.is_complete() {
                 let frame_ms = extended.saturating_sub(previous.first_timestamp) as f64 / 90.0;
                 let received_ms = (previous
                     .last_at
@@ -203,12 +217,13 @@ impl BandwidthEstimator {
             last_at: at,
             first_timestamp: extended,
             last_timestamp: extended,
+            first_sequence: sequence,
             last_sequence: sequence,
+            packets: 1,
             bytes: bytes as u64,
             sender_gap_ms: 0.0,
             started,
             ended,
-            contiguous: true,
         });
     }
 
@@ -368,6 +383,34 @@ mod tests {
         );
         assert_eq!(estimator.frames_observed, 0);
         assert!(estimator.average_receive_kbps.is_none());
+    }
+
+    #[test]
+    fn overtaken_packets_complete_their_frame() {
+        let mut estimator = BandwidthEstimator::default();
+        let origin = Instant::now();
+        for frame in 0..=100_u32 {
+            let at = origin + Duration::from_millis(u64::from(frame) * 20);
+            // Sent as data 0, 1, 2 then parity 3; arrives as 1, 0, 3, 2.
+            for (step, part) in [1_u32, 0, 3, 2].into_iter().enumerate() {
+                let sequence = frame * 4 + part;
+                if part == 3 {
+                    estimator.observe_parity(frame, sequence);
+                    continue;
+                }
+                estimator.observe(packet(
+                    frame,
+                    sequence,
+                    90_000 + frame * 1_800 + part,
+                    200,
+                    (part == 0, part == 2),
+                    at + Duration::from_micros(step as u64 * 500),
+                ));
+            }
+        }
+        let report = estimator.report(origin + Duration::from_millis(2_001));
+        assert_eq!(report.lossy_frames, 0);
+        assert_eq!(report.estimate_kbps, 3_200);
     }
 
     #[test]

@@ -192,6 +192,25 @@ test "incomplete and reordered frames do not inflate the estimate" {
     assert e.average_receive_kbps is .None
 }
 
+test "overtaken packets complete their frame" {
+    let e = BandwidthEstimator {}
+    for i in 0..101 {
+        let frame = i.to_u32()
+        // Sent as data 0, 1, 2 then parity 3; arrives as 1, 0, 3, 2.
+        let step: u64 = 0
+        for part in [1u32, 0, 3, 2] {
+            let sequence = frame * 4 + part
+            if part == 3 { e.observe_parity(frame, sequence) } else {
+                observe_packet(mut e, frame, sequence, 90_000 + frame * 1_800 + part, 200, part == 0, part == 2, i * 20 * MS + step * MS / 2)
+            }
+            step += 1
+        }
+    }
+    let report = e.report(2_001 * MS)
+    assert report.lossy_frames == 0
+    assert report.estimate_kbps == 3_200
+}
+
 test "sender timestamp wrap preserves estimated server clock" {
     let e = BandwidthEstimator {}
     observe_packet(mut e, 1, 10, 0xffff_ffff - 899, 300, true, true, 0)

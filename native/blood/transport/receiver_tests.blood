@@ -626,7 +626,7 @@ test "a long clean stream allocates no new packet buffers" {
             assert s.delivered().len() == 1
             assert s.receiver.srtp.spare.len() == 1
         }
-        assert s.receiver.stats_line(1_500 * MS).starts_with("elapsed=1.5s auth=64 fec=0 fecRecovered=0 frames=64 replay=0 stale=0 nackRecovered=0 nackPending=0 nackOverflow=0 gaps=0 rfiSent=0")
+        assert s.receiver.stats_line(1_500 * MS).starts_with("elapsed=1.5s auth=64 fec=0 fecRecovered=0 frames=64 replay=0 stale=0 nackSent=0 nackRecovered=0 nackPending=0 nackOverflow=0 gaps=0 rfiSent=0")
     }
 }
 
