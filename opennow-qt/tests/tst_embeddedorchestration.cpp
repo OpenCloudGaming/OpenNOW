@@ -113,6 +113,8 @@ bool prepareAuthentication(QJSEngine &engine)
         var settingsOwner = {settingWrites:{},acceptResponse:function() {return false;},acceptFailure:function() {return false;}};
         var onboardingOwner = {acceptResponse:function() {return false;},acceptFailure:function() {return false;}};
         var bugReports = {observeTelemetry:function() {},observeFrameDrops:function() {},reportStreamError:function() {}};
+        var embeddedStreamerEventRequests = {};
+        function forwardEmbeddedStreamerEvent() {}
         var launchRequestedAtMs = 0;
         function reportSessionStart() {}
         function reportSessionEnd() {}
@@ -259,6 +261,7 @@ private slots:
             var bugReports={reportStreamError:function(){reports++;},observeTelemetry:function(){telemetry++;}};
             function updateStreamerFields(fields) {updates++;}
             function textInputErrorAnnounced(message) {announced.push(message);}
+            function forwardEmbeddedStreamerEvent() {}
             function qsTr(text) {return text;}
         )JS")).isError());
         QVERIFY(loadShellFunction(engine, QStringLiteral("acceptNativeEvent")));
@@ -328,6 +331,7 @@ private slots:
                 calls.push({method:method,params:params,timeout:timeout}); return 'fixture-request';
             }};
             function updateStreamerFields(fields) {snapshot=fields;}
+            function forwardEmbeddedStreamerEvent() {}
             function qsTr(text) {return text;}
         )JS")).isError());
         const auto reporting = source(QStringLiteral("qml/state/reporting/BugReportState.qml"));
@@ -1142,6 +1146,7 @@ private slots:
             var settingsOwner = {acceptResponse:function(){return false;}};
             var onboardingOwner = {acceptResponse:function(){return false;}};
             var activeSession = null, remoteSessions = [conflictSession], creates = 0;
+            var embeddedStreamerEventRequests = {};
             function ownedSessionTermination(){return null;}
             function finishArtworkRequest(){return false;}
             function acceptStreamingSession(session){activeSession=session;}
@@ -1216,6 +1221,7 @@ private slots:
             var requests = [], streamState = 'checking', streamMessage = '', lastError = '';
             var settingsOwner = {acceptFailure:function(){return false;}};
             var onboardingOwner = {acceptFailure:function(){return false;}};
+            var embeddedStreamerEventRequests = {};
             function finishArtworkRequest(){return false;}
             var CoreClient = {request:function(method,params){
                 requests.push({method:method,params:params});return 'request-' + requests.length;
@@ -2165,6 +2171,7 @@ private slots:
             function streamCaptureAnnounced(message) {notices.push(message);}
             function updateStreamerFields(fields) {streamer = Object.assign({},streamer,fields);}
             function sendNativeCommand(type) {commands.push(type);return 'created';}
+            function forwardEmbeddedStreamerEvent() {}
             function check(value) {if (!value) throw Error('recording assertion');}
             function begin(id) {
                 streamRecordingAttempt = {requestId:id,sessionId:'seat',completed:false,acceptStart:true};
@@ -2843,6 +2850,7 @@ private slots:
             function setStreamInputPaused() {}
             function syncDiscordPresence() {}
             function sendNativeCommand() {}
+            function forwardEmbeddedStreamerEvent() {}
             function updateStreamerFields(fields) { acceptStreamerSnapshot(Object.assign({}, streamer, fields)); }
         )JS")).isError());
         const auto shell = source(QStringLiteral("qml/state/ShellStore.qml"));
