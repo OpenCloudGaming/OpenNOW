@@ -11,6 +11,7 @@
 //!     transport-parity offers FILE           print the answer to every WebRTC offer and candidate
 //!     transport-parity serve-peer CLIENT SCENARIO [SEED]  play one WebRTC session with a client program
 //!     transport-parity peer FILE             be that client
+//!     transport-parity upload HZ LOSS OUTAGE ROUND_TRIP SECONDS SEED  play on a link that loses uploads, see upload.py
 #![allow(dead_code, unused_imports)]
 
 include!(concat!(env!("OUT_DIR"), "/transport/lib.rs"));
@@ -142,6 +143,10 @@ fn main() {
         (Some("serve-peer"), Some(program)) => {
             let seed = text(3).map_or(1, |seed| seed.parse().expect("seed"));
             webrtc::harness::serve(program, text(2).expect("SCENARIO"), seed);
+        }
+        (Some("upload"), Some(_)) => {
+            let number = |at: usize| text(at).expect("HZ LOSS OUTAGE ROUND_TRIP SECONDS SEED").parse().expect("number");
+            nvst::harness::upload::run(number(1), number(2), number(3), number(4), number(5), number(6));
         }
         (Some("serve"), Some(program)) => {
             let seed = text(3).map_or(1, |seed| seed.parse().expect("seed"));

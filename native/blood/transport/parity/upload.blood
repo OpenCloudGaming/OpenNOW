@@ -1,0 +1,251 @@
+/// A session in simulated time whose upload loses packets: the input delivery, data channels, DTLS and SCTP
+/// between two ends in memory. `src/upload.rs` does the same with the Rust crate and prints the same line;
+/// `upload.py` runs both and explains the numbers.
+namespace transport.parity
+
+priv const OUTAGE_EVERY_MS: u64 = 20_000
+priv const KEY_EVERY_MS: u64 = 250
+priv const KEY_HELD_MS: u64 = 80
+
+/// `loss` is in lost packets per 100,000.
+@derive(Copy)
+struct UploadPlan { hertz: u64, loss: u64, outage_ms: u64, round_trip_ms: u64, seconds: u64, seed: u64 }
+
+@derive(Copy, Show)
+struct UploadResult {
+    moves: u64 = 0
+    dropped: u64 = 0
+    arrived: u64 = 0
+    /// Movements that arrived more than 300 ms after they were made.
+    late: u64 = 0
+    oldest_move_ms: u64 = 0
+    /// The longest time in which the server got neither movement nor key.
+    longest_gap_ms: u64 = 0
+    release_p50_ms: u64 = 0
+    release_p99_ms: u64 = 0
+    release_max_ms: u64 = 0
+    keys: u64 = 0
+    keys_arrived: u64 = 0
+    reports: u64 = 0
+    refused: u64 = 0
+    packets: u64 = 0
+}
+
+/// One direction: what is under way with the time it arrives, and which datagrams never do.
+priv struct Wire {
+    under_way: std.VecDeque<(u64, webrtc.net.Transmit)>
+    random: webrtc.Rng
+    latency: u64
+    loss: u64 = 0
+    out: bool = false
+    sent: u64 = 0
+}
+
+priv fn Wire.new(latency: u64, seed: u64) -> Wire { Wire { under_way: std.VecDeque.new(), random: webrtc.Rng.new(seed), latency } }
+
+priv fn Wire.carry(mut w: Wire, now: u64, move packet: webrtc.net.Transmit) {
+    w.sent += 1
+    let lost = w.random.below(100_000) < w.loss
+    if !lost && !w.out { w.under_way.push_back((now + w.latency, move packet)) }
+}
+
+priv fn introduce(mut rtc: webrtc.Rtc, peer: webrtc.Rtc, own: std.sys.SocketAddr, other: std.sys.SocketAddr, active: bool) needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError } {
+    let _ = rtc.add_local_candidate(webrtc.Candidate.host(own, .Udp)?)
+    rtc.add_remote_candidate(webrtc.Candidate.host(other, .Udp)?)
+    rtc.set_remote_fingerprint(peer.local_dtls_fingerprint())
+    rtc.set_remote_ice_credentials(peer.local_ice_credentials())
+    rtc.set_ice_controlling(active)
+    rtc.start_dtls(active)?
+}
+
+priv fn send(mut rtc: webrtc.Rtc, now: u64, mut wire: Wire, mut events: Vec<webrtc.Event>) needs { webrtc.Native } fails { webrtc.RtcError } {
+    loop {
+        match move rtc.poll_output()? {
+            .Timeout(_) => return
+            .Transmit(packet) => wire.carry(now, move packet)
+            .Event(event) => events.push(move event)
+        }
+    }
+}
+
+/// Runs the timers of `rtc` at `clock`, which is `now` on the connection's clock, and hands it what has arrived, sending after each as the app does.
+priv fn turn(mut rtc: webrtc.Rtc, clock: u64, now: u64, mut from: Wire, mut to: Wire, mut events: Vec<webrtc.Event>) needs { webrtc.Native } fails { webrtc.RtcError } {
+    rtc.handle_timeout(clock)?
+    send(mut rtc, now, mut to, mut events)?
+    loop {
+        let due = match from.under_way.front() { .Some(first) => first.0 <= now, .None => false }
+        if !due { return }
+        let .Some((_, p)) = move from.under_way.pop_front() else { return }
+        rtc.handle_receive(clock, webrtc.net.Receive { proto: p.proto, source: p.source, destination: p.destination, contents: p.contents })?
+        send(mut rtc, now, mut to, mut events)?
+    }
+}
+
+priv fn motion(at_us: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(22, 0)
+    bytes[0] = 7
+    bytes[5] = 1
+    bytes.put_u64_be(14, at_us)
+    bytes
+}
+
+priv fn key(pressed: bool, at_us: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(18, 0)
+    bytes[0] = if pressed { 3 } else { 4 }
+    bytes[5] = 65
+    bytes.put_u64_be(10, at_us)
+    bytes
+}
+
+/// Returns the measurements and, if the session ended early, when and why.
+fn upload(plan: UploadPlan) -> (UploadResult, str) needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError, transport.NvstUdpReceiverError, std.sys.IoError } {
+    let client = transport.create_nvst_bundle_rtc()?
+    defer client.free()
+    let server = transport.create_nvst_bundle_rtc()?
+    defer server.free()
+    let delivery = transport.NvstInputDelivery.new()
+    defer delivery.release()
+    // Both ends took the real time when they were made. From here on they get the simulated one.
+    let origin = std.perf.now_ns()
+    let here = std.sys.SocketAddr.parse("192.0.2.1:1000") ?? std.sys.SocketAddr.localhost(1000)
+    let there = std.sys.SocketAddr.parse("192.0.2.2:2000") ?? std.sys.SocketAddr.localhost(2000)
+    introduce(mut client, server, here, there, true)?
+    introduce(mut server, client, there, here, false)?
+    let channels = transport.NvstInputChannels.create(mut client, true)
+    let _ = transport.NvstInputChannels.create(mut server, true)
+    client.start_sctp(true)?
+    server.start_sctp(false)?
+    let up = Wire.new(plan.round_trip_ms / 2, plan.seed)
+    let down = Wire.new(plan.round_trip_ms / 2, 0)
+    let codec = transport.NvstInputCodec {}
+    let r = UploadResult {}
+    let start: u64 = 0
+    let now: u64 = 0
+    let last_arrival: u64 = 0
+    let waiting: std.VecDeque<u64> = std.VecDeque.new()
+    let ages: Vec<u64> = []
+    let ended = "-"
+    while ended == "-" {
+        now += 1
+        assert start != 0 || now < 10_000
+        let time = if start == 0 { 0 } else { now - start }
+        up.out = time % OUTAGE_EVERY_MS >= OUTAGE_EVERY_MS / 2 && time % OUTAGE_EVERY_MS < OUTAGE_EVERY_MS / 2 + plan.outage_ms
+        let events: Vec<webrtc.Event> = []
+        let replies: Vec<webrtc.Event> = []
+        turn(mut server, origin + now * 1_000_000, now, mut up, mut down, mut events)?
+        turn(mut client, origin + now * 1_000_000, now, mut down, mut up, mut replies)?
+        if start == 0 {
+            if channels.send_control(mut client, transport.control_keepalive(1)) {
+                start = now
+                last_arrival = now
+                up.loss = plan.loss
+                up.sent = 0
+            }
+        } else {
+            if time >= plan.seconds * 1000 { break }
+            let input: Vec<Vec<u8>> = []
+            if time * plan.hertz % 1000 < plan.hertz {
+                r.moves += 1
+                input.push(motion(now * 1000))
+            }
+            if time % KEY_EVERY_MS == 0 || time % KEY_EVERY_MS == KEY_HELD_MS {
+                let pressed = time % KEY_EVERY_MS == 0
+                r.keys += 1
+                if !pressed { waiting.push_back(now) }
+                input.push(key(pressed, now * 1000))
+            }
+            let result = try delivery.flush({ m => channels.send_encoded(mut client, m) })
+            for bytes in input {
+                if result.is_ok() { result = try delivery.submit(mut codec, bytes, now * 1000, { m => channels.send_encoded(mut client, m) }) }
+            }
+            if result is .Err(error) {
+                ended = "${time / 1000}s:${match error { .Closed => "closed", .Exhausted => "exhausted", .Encoding(_) => "encoding" }}"
+            }
+            // Frame acknowledgements at 120 fps and quality reports share the channel of the movement.
+            for (every, length) in [(25u64, 106u64), (150, 56)] {
+                if time * 3 % every < 3 {
+                    r.reports += 1
+                    if !channels.send_partial_control(mut client, Vec.filled<u8>(length, 0)) { r.refused += 1 }
+                }
+            }
+            if time % 3000 == 0 { let _ = channels.send_control(mut client, transport.control_keepalive(0)) }
+        }
+        send(mut client, now, mut up, mut replies)?
+        for event in replies { if event is .ChannelClose(_) && ended == "-" { ended = "${time / 1000}s:channel" } }
+        for event in events {
+            let .ChannelData(message) = event else { continue }
+            let bytes = message.data.view_of()
+            if bytes.len() < 28 || std.bytes.load_u16_le(bytes, 0) != 0x0206 { continue }
+            let made = std.bytes.load_u64_le(bytes, bytes.len() - 8) / 1000
+            let age = now - made
+            r.longest_gap_ms = std.num.max(r.longest_gap_ms, now - last_arrival)
+            last_arrival = now
+            match bytes[16] {
+                7 => {
+                    r.arrived += 1
+                    if age > 300 { r.late += 1 }
+                    r.oldest_move_ms = std.num.max(r.oldest_move_ms, age)
+                }
+                3 => r.keys_arrived += 1
+                4 => {
+                    r.keys_arrived += 1
+                    // Keys arrive in order.
+                    let _ = waiting.pop_front()
+                    ages.push(age)
+                    r.release_max_ms = std.num.max(r.release_max_ms, age)
+                }
+                _ => {}
+            }
+        }
+    }
+    r.longest_gap_ms = std.num.max(r.longest_gap_ms, now - last_arrival)
+    if waiting.front() is .Some(made) { r.release_max_ms = std.num.max(r.release_max_ms, now - made) }
+    ages.sort()
+    if !ages.is_empty() {
+        r.release_p50_ms = ages[ages.len() / 2]
+        r.release_p99_ms = ages[ages.len() * 99 / 100]
+    }
+    r.dropped = delivery.snapshot().dropped_motion
+    r.packets = up.sent
+    (r, ended)
+}
+
+priv fn upload_line(plan: UploadPlan) -> str needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError, transport.NvstUdpReceiverError, std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let (r, ended) = upload(plan)?
+    let cpu = (std.perf.now_ns() - started) / 1_000_000
+    "moves=${r.moves} dropped=${r.dropped} arrived=${r.arrived} late=${r.late} oldest_move_ms=${r.oldest_move_ms} longest_gap_ms=${r.longest_gap_ms} release_p50_ms=${r.release_p50_ms} release_p99_ms=${r.release_p99_ms} release_max_ms=${r.release_max_ms} keys=${r.keys} keys_arrived=${r.keys_arrived} reports=${r.reports} refused=${r.refused} packets=${r.packets} ended=$ended cpu_ms=$cpu\n"
+}
+
+/// Plays the session that the numbers in `args` describe.
+fn play_upload(args: [str]) -> u8 needs { webrtc.Native, std.sys.Stdio } {
+    try {
+        let n: Vec<u64> = []
+        for text in args { n.push(std.num.parse_u64(text)?) }
+        std.sys.Stdio.write_out(upload_line(UploadPlan { hertz: n[0], loss: n[1], outage_ms: n[2], round_trip_ms: n[3], seconds: n[4], seed: n[5] })?)?
+        0
+    } catch {
+        webrtc.RtcError.Sctp(e) => { std.sys.Stdio.eprintln("sctp $e"); 6 }
+        webrtc.RtcError.Dtls(e) => { std.sys.Stdio.eprintln("dtls $e"); 6 }
+        webrtc.RtcError.Ice(e) => { std.sys.Stdio.eprintln("ice $e"); 6 }
+        transport.NvstUdpReceiverError.WebrtcBundle(e) => { std.sys.Stdio.eprintln("nvst $e"); 6 }
+        _ => { std.sys.Stdio.eprintln("not a number, or nobody reads the output"); 7 }
+    }
+}
+
+/// Whether the player notices nothing but the outages themselves.
+priv fn stays_playable(plan: UploadPlan) -> bool needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError, transport.NvstUdpReceiverError, std.sys.IoError } {
+    let (r, ended) = upload(plan)?
+    ended == "-" && r.dropped == 0 && r.refused == 0 && r.longest_gap_ms < plan.outage_ms + 500 && r.release_max_ms < 5_000 && r.keys_arrived + 20 > r.keys
+}
+
+test "a lossy upload neither drops movement nor holds keys back" {
+    provide { webrtc.Native } {
+        for hertz in [125u64, 1000] {
+            // The longer round trips leave less room in the congestion window than the mouse needs.
+            for round_trip_ms in [20u64, 60, 100] {
+                assert stays_playable(UploadPlan { hertz, loss: 700, outage_ms: 1200, round_trip_ms, seconds: 25, seed: 1 })?
+            }
+        }
+    }
+}

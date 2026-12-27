@@ -19,6 +19,7 @@ public:
         virtual QString associate(bool associated) = 0;
         virtual QString center(QWindow *window, const QRect &windowRegion) = 0;
         virtual QString setHidden(bool hidden) = 0;
+        virtual QString moveTo(const QPoint &globalPosition) = 0;
         virtual QString startMotion(QWindow *window, std::function<void(QPointF)> callback) = 0;
         virtual void stopMotion() = 0;
     };
@@ -32,6 +33,7 @@ public:
     [[nodiscard]] QString error() const;
     void setCapture(QWindow *window, bool enabled, const QRect &windowRegion);
     void release();
+    void moveTo(const QPoint &globalPosition);
 
 signals:
     void stateChanged();

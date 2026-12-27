@@ -1,5 +1,6 @@
 #include "input/platform/MacPointerCapture.h"
 
+#include <QCursor>
 #include <QGuiApplication>
 #include <QMoveEvent>
 #include <QPlatformSurfaceEvent>
@@ -54,6 +55,7 @@ public:
     {
         return state->call(hidden ? QStringLiteral("hide") : QStringLiteral("show"));
     }
+    QString moveTo(const QPoint &) override { return state->call(QStringLiteral("move")); }
     QString startMotion(QWindow *, std::function<void(QPointF)> callback) override
     {
         state->callback = std::move(callback);
@@ -107,6 +109,12 @@ private slots:
         capture->setCapture(&window, true, QRect(QPoint(), window.size()));
         QVERIFY2(capture->locked(), qPrintable(capture->error()));
         QTRY_VERIFY_WITH_TIMEOUT(!CGCursorIsVisible(), 1000);
+        const auto inside = window.mapToGlobal(QPoint(40, 60));
+        capture->moveTo(inside);
+        QVERIFY(QCursor::pos() != inside);
+        capture->release();
+        capture->moveTo(inside);
+        QTRY_COMPARE_WITH_TIMEOUT(QCursor::pos(), inside, 1000);
         capture.reset();
         QTRY_COMPARE_WITH_TIMEOUT(bool(CGCursorIsVisible()), wasVisible, 1000);
 #else

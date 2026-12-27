@@ -257,6 +257,7 @@ pub fn Association.handle_timeout(mut a: Association, now: u64) {
             .T3Rtx => {
                 a.ssthresh = std.num.max(a.cwnd / 2, 4 * a.mtu)
                 a.cwnd = a.mtu
+                if a.state == .Established { give_up_expired(mut a, now) }
                 if a.use_forward_tsn { advance_over_abandoned(mut a) }
                 a.inflight.mark_all_to_retransmit()
             }
