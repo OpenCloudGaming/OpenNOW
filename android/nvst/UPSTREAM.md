@@ -209,3 +209,21 @@ Android already defaults to WebRTC, so no desktop compatibility-mode preference 
 provider identity policy was copied. Existing Android JNI/media/input ownership and
 attachment-only disconnect remain. Scripted SETUP and encrypted UDP loopback tests
 cover negotiation and media demux; ABYA/provider acceptance still needs a live session.
+
+MY YES seats that name no media peer (2026-12-27), ported from the matching desktop NVST change:
+- Only the exact CloudMatch host `my-yes.yes.geforcenow.nvidiagrid.net` enables the extra mappings.
+  Other partners and NVIDIA retain the previous bundle, ICE, keepalive and ping behavior.
+- A 200 to SETUP without a peer, on a seat that does not offer a unified socket, selects a socket per
+  CloudMatch mapping: video on usage 2, the bundle on the port `general.clientBundlePortUsage`
+  names, by default UDP control (usage 1). Kotlin now passes every mapping with its protocol.
+  Seats that name a peer keep their route.
+- That bundle runs without ICE: DTLS is the first datagram and no STUN or NATT ping is sent. The
+  desktop build patches str0m for this. Android keeps the crates.io str0m and answers its ICE checks
+  locally (`answer_ice_locally`), so no vendored copy is needed.
+- On this separate route only, ping falls back to the control connection: the WebSocket pong, or the kernel's TCP round trip when
+  the seat never answers one.
+- The desktop reordering fix does not apply: it is in a bandwidth estimator that Android does not have.
+- Diagnostics show the route, `bundle_port_usage`, `bundleIce`, the ping source and the number of
+  packets requested again and recovered. Ports only, no addresses.
+
+The contributor tested a fork on a live YES seat. The scoped merge has no live-seat verification.

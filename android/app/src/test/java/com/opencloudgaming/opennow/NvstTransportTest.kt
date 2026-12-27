@@ -75,6 +75,42 @@ class NvstTransportTest {
         assertFalse(settings.experimentalNvst)
     }
 
+    @Test fun everyCloudMatchMappingReachesNativeWithItsProtocol() {
+        // The connection list of a YES seat: native needs the UDP control port, not only VIDEO and BUNDLE.
+        val payload = OpenNowJson.parseToJsonElement("""{"connectionInfo":[
+            {"usage":14,"protocol":1,"ip":"203.0.113.2","port":322,"resourcePath":"rtsps://seat.yes.example:322"},
+            {"usage":2,"protocol":2,"ip":"203.0.113.2","port":13897},
+            {"usage":17,"protocol":2,"ip":"203.0.113.2","port":11231},
+            {"usage":1,"protocol":1,"ip":"203.0.113.2","port":13900},
+            {"usage":1,"protocol":2,"ip":"203.0.113.2","port":13944},
+            {"usage":3,"protocol":2,"ip":"203.0.113.2","port":0}
+        ]}""").jsonObject
+        val route = resolveGfnSessionConnections(payload)!!
+        val base = "https://my-yes.yes.geforcenow.nvidiagrid.net/"
+        val session = SessionInfo("seat", 2, serverIp = route.serverIp,
+            signalingServer = route.signalingServer, signalingUrl = route.signalingUrl,
+            bundleConnectionInfo = route.bundleConnectionInfo, streamingBaseUrl = base,
+            nvstConnections = myYesNvstConnections(base, payload))
+        for (other in listOf("https://prod.yes.geforcenow.nvidiagrid.net", "https://prod.cloudmatch.nvidiagrid.net",
+            "https://other.partner.example", "https://203.0.113.2", base.dropLast(1) + ".example")) {
+            assertTrue(myYesNvstConnections(other, payload).isEmpty())
+            val legacy = OpenNowJson.parseToJsonElement(nvstSessionContext(
+                session.copy(streamingBaseUrl = other), StreamSettings())).jsonObject.getValue("session").jsonObject
+            assertNull(legacy["myYes"])
+            assertEquals(17, legacy.getValue("connectionInfo").jsonArray.single().jsonObject.getValue("usage").jsonPrimitive.int)
+        }
+        assertTrue(OpenNowJson.parseToJsonElement(nvstSessionContext(session, StreamSettings())).jsonObject
+            .getValue("session").jsonObject.getValue("myYes").jsonPrimitive.boolean)
+        val sent = OpenNowJson.parseToJsonElement(nvstSessionContext(session, StreamSettings())).jsonObject
+            .getValue("session").jsonObject.getValue("connectionInfo").jsonArray.map {
+                Triple(it.jsonObject.getValue("usage").jsonPrimitive.int,
+                    it.jsonObject.getValue("protocol").jsonPrimitive.int,
+                    it.jsonObject.getValue("port").jsonPrimitive.int)
+            }
+        assertEquals(listOf(Triple(14, 1, 322), Triple(2, 2, 13897), Triple(17, 2, 11231),
+            Triple(1, 1, 13900), Triple(1, 2, 13944)), sent)
+    }
+
     @Test fun newAndLegacyProfilesDefaultOff() {
         for (raw in listOf(null, "invalid", "{}", """{"stream":{"fps":120,"experimentalNvst":true}}""")) {
             val loaded = loadSettingsWithNvstDefault(raw)

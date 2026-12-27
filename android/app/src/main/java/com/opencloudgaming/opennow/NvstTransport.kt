@@ -91,15 +91,16 @@ internal fun nvstSessionContext(session: SessionInfo, settings: StreamSettings):
         put("serverIp", session.serverIp)
         if (isAllianceCloudMatchBase(session.streamingBaseUrl)) put("alliancePartner", true)
         session.mediaConnectionInfo?.let { put("mediaConnectionInfo", OpenNowJson.encodeToJsonElement(it)) }
-        session.bundleConnectionInfo?.let { bundle ->
-            putJsonArray("connectionInfo") {
-                add(buildJsonObject {
-                    put("ip", bundle.ip)
-                    put("port", bundle.port)
-                    put("usage", 17)
-                })
-            }
+        // YES answers SETUP without a media peer, so native picks the video and bundle ports from
+        // these mappings. The protocol tells the UDP control port from the TCP one.
+        val myYes = isMyYesCloudMatchBase(session.streamingBaseUrl)
+        if (myYes) put("myYes", true)
+        val connections = if (myYes && session.nvstConnections.isNotEmpty()) {
+            session.nvstConnections
+        } else {
+            listOfNotNull(session.bundleConnectionInfo?.let { NvstConnectionInfo(it.ip, it.port, usage = 17) })
         }
+        if (connections.isNotEmpty()) put("connectionInfo", OpenNowJson.encodeToJsonElement(connections))
         put("rtspsEndpoints", JsonArray(session.rtspsEndpoints.map(::JsonPrimitive)))
     })
     put("settings", buildJsonObject {
@@ -277,6 +278,10 @@ internal class NvstTransport(
     @Keep fun onNativeEvent(kind: String, detail: String) {
         if (stopped) return
         if (kind == "stage") NativeInputDiagnostics.add(detail)
+        if (kind == "transport") {
+            NativeInputDiagnostics.retain("nvst.transport", detail)
+            return
+        }
         when (kind) {
             "input-ready" -> inputReady = true
             "input-unavailable", "error" -> inputReady = false
@@ -296,7 +301,8 @@ internal class NvstTransport(
             network.duplicateStunResponses?.let { duplicates ->
                 NativeInputDiagnostics.retain(
                     "nvst.rtt",
-                    "NVST ping source=ice-first-response duplicateResponsesIgnored=$duplicates",
+                    if (isMyYesCloudMatchBase(session.streamingBaseUrl)) "NVST ICE duplicateResponsesIgnored=$duplicates"
+                    else "NVST ping source=ice-first-response duplicateResponsesIgnored=$duplicates",
                 )
             }
             val decodedFps = (decodedFrames.getAndSet(0) / seconds).toInt()

@@ -357,6 +357,8 @@ pub struct NvstFeedbackState {
     keyframe_needed: AtomicBool,
     /// Missing packets awaiting RFC 4585 generic NACK, each with an independent budget.
     pending_nacks: Mutex<NackQueue>,
+    nacks_sent: AtomicU64,
+    nacks_recovered: AtomicU64,
     completed_frames: AtomicU32,
     completed_frame_bytes: AtomicU64,
     last_completed_rtp_timestamp: AtomicU32,
@@ -377,6 +379,8 @@ impl Default for NvstFeedbackState {
             reception_timing: Mutex::new(ReceptionTiming::default()),
             keyframe_needed: AtomicBool::new(false),
             pending_nacks: Mutex::new(NackQueue::default()),
+            nacks_sent: AtomicU64::new(0),
+            nacks_recovered: AtomicU64::new(0),
             completed_frames: AtomicU32::new(0),
             completed_frame_bytes: AtomicU64::new(0),
             last_completed_rtp_timestamp: AtomicU32::new(0),
@@ -579,6 +583,14 @@ impl NvstFeedbackState {
         Some((f64::from(report.jitter) / 90.0, loss.clamp(0.0, 100.0)))
     }
 
+    /// Packets requested again, and those of them that then arrived.
+    pub fn nack_counts(&self) -> (u64, u64) {
+        (
+            self.nacks_sent.load(Ordering::Relaxed),
+            self.nacks_recovered.load(Ordering::Relaxed),
+        )
+    }
+
     // QoS has independent interval accounting: sending RTCP or reading the UI
     // must not consume the 50 ms loss window. Commit the snapshot only on send.
     fn qos_packet_snapshot(&self) -> (u32, u32) {
@@ -721,6 +733,9 @@ pub struct NvstVideoConfig {
     /// ICE/DTLS bundle socket only carries control/audio keepalive traffic.
     mjolnir_udp_port: Option<u16>,
     unified_socket: bool,
+    /// False when the seat expects DTLS as the first datagram on the bundle port and
+    /// never answers STUN there. The bundle then sends no ICE checks and no NATT pings.
+    bundle_ice: bool,
     codec: NvstVideoCodec,
     audio_track: Option<NvstAudioTrack>,
     expected_payload_type: Option<u8>,
@@ -752,6 +767,7 @@ impl fmt::Debug for NvstVideoConfig {
             .field("rtcp_on_sctp", &self.rtcp_on_sctp)
             .field("mjolnir_udp_port", &self.mjolnir_udp_port)
             .field("unified_socket", &self.unified_socket)
+            .field("bundle_ice", &self.bundle_ice)
             .field("codec", &self.codec)
             .field("audio_track", &self.audio_track)
             .field("expected_payload_type", &self.expected_payload_type)
@@ -1068,6 +1084,7 @@ impl NvstVideoConfig {
             rtcp_on_sctp,
             mjolnir_udp_port,
             unified_socket,
+            bundle_ice: optional_bool(object, "bundleIce")?.unwrap_or(true),
             codec,
             audio_track,
             expected_payload_type,
@@ -3495,6 +3512,12 @@ impl NvstVideoReceiver {
         );
         if self.config.feedback.resolve_nack(packet.index) {
             self.recovered_retransmissions += 1;
+            if !self.config.bundle_ice {
+                self.config
+                    .feedback
+                    .nacks_recovered
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         let result = if let Some(layout) = FecPacketLayout::from_packet(&packet) {
@@ -4767,7 +4790,6 @@ fn looks_like_stun(datagram: &[u8]) -> bool {
     datagram.len() >= STUN_HEADER_LEN && datagram[4..8] == STUN_MAGIC_COOKIE.to_be_bytes()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn synthesize_ice_binding_success(
     transaction_id: &[u8; 12],
     mapped: SocketAddr,
@@ -4782,6 +4804,31 @@ fn synthesize_ice_binding_success(
             xor_mapped_address(mapped, transaction_id),
         )],
     )
+}
+
+/// str0m starts DTLS only once ICE has a pair, but some alliance seats never answer STUN
+/// on the bundle port. Answering its checks here lets DTLS be all that reaches such a seat.
+fn answer_ice_locally(
+    rtc: &mut Rtc,
+    request: &[u8],
+    local: SocketAddr,
+    peer: SocketAddr,
+    remote_password: &str,
+) -> Result<(), str0m::RtcError> {
+    if request[..2] != STUN_BINDING_REQUEST.to_be_bytes() {
+        return Ok(());
+    }
+    let transaction = request[8..20].try_into().expect("STUN header checked");
+    let answer = synthesize_ice_binding_success(transaction, local, remote_password);
+    rtc.handle_input(Input::Receive(
+        Instant::now(),
+        Receive {
+            proto: RtcProtocol::Udp,
+            source: peer,
+            destination: local,
+            contents: answer[..].try_into().expect("own STUN answer is valid"),
+        },
+    ))
 }
 
 fn looks_like_dtls(datagram: &[u8]) -> bool {
@@ -4916,7 +4963,14 @@ fn run_nvst_webrtc_bundle(
     } = outputs;
     let bundle_peer = config.bundle_peer();
     let local_port = socket.local_addr().map_or(0, |addr| addr.port());
-    let stun_credentials = config.stun_credentials.clone();
+    let bundle_ice = config.bundle_ice;
+    let remote_ice_password = config
+        .stun_credentials
+        .as_ref()
+        .filter(|_| !bundle_ice)
+        .map(|credentials| credentials.remote_password.clone())
+        .unwrap_or_default();
+    let stun_credentials = config.stun_credentials.clone().filter(|_| bundle_ice);
     let ping_payload = stun_credentials
         .as_ref()
         .map(|credentials| credentials.remote_username_fragment.as_bytes())
@@ -5400,6 +5454,11 @@ fn run_nvst_webrtc_bundle(
                         feedback.mark_nack_send_failed(first, last);
                         break;
                     }
+                    if !bundle_ice {
+                        feedback
+                            .nacks_sent
+                            .fetch_add(last - first + 1, Ordering::Relaxed);
+                    }
                 }
             }
             last_recovery_send = now;
@@ -5444,6 +5503,21 @@ fn run_nvst_webrtc_bundle(
         let timeout = loop {
             match rtc.poll_output() {
                 Ok(Output::Timeout(timeout)) => break timeout,
+                Ok(Output::Transmit(transmit))
+                    if !bundle_ice && looks_like_stun(&transmit.contents) =>
+                {
+                    if let Err(error) = answer_ice_locally(
+                        &mut rtc,
+                        &transmit.contents,
+                        receive_destination,
+                        receive_source,
+                        &remote_ice_password,
+                    ) {
+                        eprintln!("NVST local ICE answer failed: {error}");
+                        forward_optional(&event_sender, receiver.stop());
+                        return;
+                    }
+                }
                 Ok(Output::Transmit(transmit)) => {
                     outbound_datagrams += 1;
                     let kind = if looks_like_stun(&transmit.contents) {
@@ -5476,6 +5550,8 @@ fn run_nvst_webrtc_bundle(
                     Event::PeerStats(stats) => {
                         let rtt = stats
                             .selected_candidate_pair
+                            // Without ICE the pair only measures our own local answer.
+                            .filter(|_| bundle_ice)
                             .and_then(|pair| pair.current_round_trip_time);
                         let _ = event_sender.send(NvstReceiveEvent::RoundTripTime {
                             rtt,
@@ -6548,6 +6624,114 @@ mod tests {
     fn unified_socket_bundle_demuxes_raw_mjolnir_video() {
         assert_eq!(unified_bundle_frame(true), Some(42));
         assert_eq!(unified_bundle_frame(false), None);
+    }
+
+    #[test]
+    fn bundle_without_ice_starts_with_dtls_and_never_sends_stun() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_address = client.local_addr().unwrap();
+        let mut client_rtc = create_nvst_bundle_rtc(&client).unwrap();
+        let client_identity = nvst_local_bundle_identity(&mut client_rtc);
+        let mut remote = create_nvst_bundle_rtc(&server).unwrap();
+        let credentials = stun_credentials();
+        let mut config = config();
+        config.client_udp_port = client_address.port();
+        config.video_peer = server.local_addr().unwrap();
+        config.bundle_ice = false;
+        config.remote_dtls_fingerprint =
+            Some(nvst_local_bundle_identity(&mut remote).dtls_fingerprint);
+        config.stun_credentials = Some(credentials.clone());
+        let (local, peer) = (config.video_peer, client_address);
+        remote.add_local_candidate(Candidate::host(local, "udp").unwrap());
+        remote.add_remote_candidate(Candidate::host(peer, "udp").unwrap());
+        {
+            let mut api = remote.direct_api();
+            api.set_ice_controlling(true);
+            api.set_local_ice_credentials(IceCreds {
+                ufrag: credentials.remote_username_fragment.clone(),
+                pass: credentials.remote_password.clone(),
+            });
+            api.set_remote_ice_credentials(IceCreds {
+                ufrag: credentials.local_username_fragment.clone(),
+                pass: credentials.local_password.clone(),
+            });
+            api.set_remote_fingerprint(
+                parse_nvst_fingerprint(&client_identity.dtls_fingerprint).unwrap(),
+            );
+            api.start_dtls(false).unwrap();
+        }
+        let (media_consumer, _media_receiver) = mpsc::sync_channel(1);
+        let (event_sender, event_receiver) = mpsc::channel();
+        let session = spawn_nvst_udp_receiver_with_socket(
+            config,
+            media_consumer,
+            event_sender,
+            Some(client),
+            Some(client_rtc),
+        )
+        .unwrap();
+
+        let mut packet = [0_u8; 65_536];
+        let mut first = None;
+        let mut authenticated_at = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Keep listening after DTLS, when str0m still wants periodic ICE checks.
+        while Instant::now() < deadline
+            && authenticated_at.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(2))
+        {
+            if let Ok((length, source)) = server.recv_from(&mut packet) {
+                let datagram = &packet[..length];
+                assert!(!looks_like_stun(datagram), "STUN reached the seat");
+                first.get_or_insert(looks_like_dtls(datagram));
+                remote
+                    .handle_input(Input::Receive(
+                        Instant::now(),
+                        Receive {
+                            proto: RtcProtocol::Udp,
+                            source,
+                            destination: local,
+                            contents: datagram.try_into().unwrap(),
+                        },
+                    ))
+                    .unwrap();
+            }
+            remote.handle_input(Input::Timeout(Instant::now())).unwrap();
+            loop {
+                match remote.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(sent) if looks_like_stun(&sent.contents) => {
+                        answer_ice_locally(
+                            &mut remote,
+                            &sent.contents,
+                            local,
+                            peer,
+                            &credentials.local_password,
+                        )
+                        .unwrap();
+                    }
+                    Output::Transmit(sent) => {
+                        server.send_to(&sent.contents, peer).unwrap();
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+            for event in event_receiver.try_iter() {
+                match event {
+                    NvstReceiveEvent::TransportReady("dtls") => {
+                        authenticated_at = Some(Instant::now());
+                    }
+                    NvstReceiveEvent::RoundTripTime { rtt, .. } => assert_eq!(rtt, None),
+                    _ => {}
+                }
+            }
+        }
+        session.stop();
+        assert_eq!(first, Some(true), "the first datagram must be DTLS");
+        assert!(authenticated_at.is_some(), "DTLS did not complete");
     }
 
     #[test]

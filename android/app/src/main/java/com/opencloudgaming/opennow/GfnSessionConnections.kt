@@ -86,6 +86,17 @@ internal class GfnSessionConnectionResolver(private val retainedSessionLimit: In
     }
 }
 
+internal fun myYesNvstConnections(base: String, session: JsonObject): List<NvstConnectionInfo> {
+    if (!isMyYesCloudMatchBase(base)) return emptyList()
+    return (session["connectionInfo"] as? JsonArray).orEmpty().mapNotNull {
+        val mapping = it as? JsonObject ?: return@mapNotNull null
+        val usage = mapping.connectionValue("usage")?.toIntOrNull() ?: return@mapNotNull null
+        val media = sessionMediaConnection(mapping) ?: return@mapNotNull null
+        if (!isSessionIpLiteral(media.ip)) return@mapNotNull null
+        NvstConnectionInfo(media.ip, media.port, usage, mapping.connectionValue("protocol")?.toIntOrNull())
+    }
+}
+
 private fun sessionMediaConnection(connection: JsonObject): MediaConnectionInfo? {
     val rawResource = connection.connectionValue("resourcePath")
     val resource = rawResource?.let {

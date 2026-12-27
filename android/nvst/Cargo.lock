@@ -830,6 +830,7 @@ dependencies = [
  "audiopus_sys",
  "getrandom 0.3.4",
  "jni",
+ "libc",
  "opennow-streamer-protocol",
  "opennow-streamer-transport",
  "opus",
