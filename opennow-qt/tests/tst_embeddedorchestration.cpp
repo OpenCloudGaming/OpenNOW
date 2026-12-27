@@ -1619,6 +1619,7 @@ private slots:
             var gameAccountsRequestId = 'connections', streamState = 'idle', streamMessage = '', lastError = '';
             var requests = [], selectedGame = {title:'Game'}, settings = {}, selectedRegion = '', regions = [], onboardingReplaying = false;
             var storeLaunchTarget = null;
+            var embeddedStreamerEventRequests = {};
             var CoreClient = {request:function(method,params){requests.push(method);return 'request-'+requests.length;}};
             var AppController = {navigate:function(){}};
             var onboardingOwner = {acceptFailure:function(){return false;}};
