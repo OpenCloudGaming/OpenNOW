@@ -142,6 +142,16 @@ test "unordered messages go first" {
     assert waiting(q) == 0
 }
 
+test "an ordered message goes before unordered ones written later" {
+    let q = PendingQueue.new()
+    for (tsn, unordered, written) in [(0u32, true, 1u64), (1, true, 3), (2, false, 2), (3, false, 3)] {
+        let c = piece(tsn, unordered, .Whole)
+        c.written = written
+        q.push(move c)
+    }
+    assert drain(mut q) == [0, 2, 1, 3]
+}
+
 test "fragments stay together" {
     let q = PendingQueue.new()
     for unordered in [false, true] {

@@ -208,10 +208,13 @@ test "pausing and stopping a macOS session reach the thread that owns its decode
         let asked: Vec<str> = []
         while feedback.try_recv() is .Ok(report) { if report is .RequestKeyframe { reason, .. } { asked.push(reason) } }
         assert asked == ["lost", "after the pause"]
+        // Qt locks the pointer from these updates, so they have to reach the runtime's host.
+        let cursors: i64 = 0
         while host.try_recv() is .Ok(command) {
-            assert !(command is .Cursor(_))
+            if command is .Cursor(update) && update.start_id == "id" && update.bytes.len() == 1 && update.bytes[0] == 1u8 { cursors += 1 }
             command.release()
         }
+        assert cursors == 1
     } }
 }
 

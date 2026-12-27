@@ -1,5 +1,6 @@
 """Builds the Rust side twice: from a copy of sctp-proto with fixed secrets, and from the published crate.
-Builds Blood twice as well: as it is, and from a copy that waits for message numbers that never come."""
+Builds Blood three times: as it is, from a copy that gives messages up as late and sends them in the same order
+as Rust, and from that copy when it also waits for message numbers that never come."""
 import pathlib
 import re
 import shutil
@@ -11,6 +12,7 @@ NATIVE = BLOOD.parent
 TARGET = HERE / "target"
 PROGRAMS = [[str(TARGET / n / "target/release" / n)] for n in ("fixed", "published")]
 BLOOD_PROGRAM = [str(TARGET / "webrtc-parity"), "sctp"]
+PATIENT_PROGRAM = [str(TARGET / "webrtc-parity-patient"), "sctp"]
 WAITING_PROGRAM = [str(TARGET / "webrtc-parity-waiting"), "sctp"]
 
 MANIFEST = """[package]
@@ -75,16 +77,30 @@ def rust():
     return PROGRAMS
 
 
+def build_blood(program, cwd):
+    subprocess.run(["blood", "build", "webrtc.parity.main", "-o", program[0]], cwd=cwd, check=True)
+
+
 def blood():
     TARGET.mkdir(exist_ok=True)
-    waiting = TARGET / "blood"
-    shutil.rmtree(waiting, ignore_errors=True)
+    copied = TARGET / "blood"
+    shutil.rmtree(copied, ignore_errors=True)
     for package in ("base", "webrtc"):
-        shutil.copytree(BLOOD / package, waiting / package, ignore=shutil.ignore_patterns("target"))
-    shutil.copy(BLOOD / "package.lock", waiting)
+        shutil.copytree(BLOOD / package, copied / package, ignore=shutil.ignore_patterns("target"))
+    shutil.copy(BLOOD / "package.lock", copied)
     workspace = (BLOOD / "workspace.blood").read_text()
-    (waiting / "workspace.blood").write_text(re.sub(r"members: \[.*?\]", 'members: ["base", "webrtc"]', workspace, flags=re.S))
-    replace(waiting / "webrtc/sctp/proto/reassembly.blood", "    q.next_ssn = q.ordered[0].ssn\n    true\n", "    false\n")
-    for program, cwd in ((BLOOD_PROGRAM, BLOOD), (WAITING_PROGRAM, waiting)):
-        subprocess.run(["blood", "build", "webrtc.parity.main", "-o", program[0]], cwd=cwd, check=True)
+    (copied / "workspace.blood").write_text(re.sub(r"members: \[.*?\]", 'members: ["base", "webrtc"]', workspace, flags=re.S))
+    build_blood(BLOOD_PROGRAM, BLOOD)
+    proto = copied / "webrtc/sctp/proto"
+    send = proto / "association_send.blood"
+    replace(send, "            give_up_expired(mut a, now)\n", "")
+    replace(proto / "association.blood", "                if a.state == .Established { give_up_expired(mut a, now) }\n", "")
+    replace(send, "lifetime(a, a.inflight.items[i]).is_none() && is_spent(a, i, now)", "is_spent(a, i, now)")
+    replace(send, "elapsed_ms(a.inflight.items[i].written, now) >= limit.to_u64()",
+            "match a.inflight.items[i].since { .Some(since) => elapsed_ms(since, now) >= limit.to_u64(), .None => false }")
+    replace(proto / "queue.blood", "u.written <= o.written", "true")
+    replace(proto / "queue.blood", "    q.items[i].since = .None\n    q.free_payload(i)\n", "    q.items[i].since = .None\n    q.items[i].retransmit = false\n    0\n")
+    build_blood(PATIENT_PROGRAM, copied)
+    replace(proto / "reassembly.blood", "    q.next_ssn = q.ordered[0].ssn\n    true\n", "    false\n")
+    build_blood(WAITING_PROGRAM, copied)
     return BLOOD_PROGRAM

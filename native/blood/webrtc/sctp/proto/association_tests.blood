@@ -884,9 +884,9 @@ test "message sizes are limited on both sides" {
         let a = Association.new(false, 1400, most_sent, most_received, Secrets { tag: 1, initial_tsn: 1, cookie: [] }, T0)
         a.open_stream(1)?
         let fits: Vec<u8> = Vec.filled(most_sent.to_u64(), 0)
-        assert (try a.write_stream(1, fits, .Unknown)).err() == .Some(.PayloadDataStateNotExist)
+        assert (try a.write_stream(T0, 1, fits, .Unknown)).err() == .Some(.PayloadDataStateNotExist)
         fits.push(0)
-        assert (try a.write_stream(1, fits, .Unknown)).err() == .Some(.OutboundPacketTooLarge)
+        assert (try a.write_stream(T0, 1, fits, .Unknown)).err() == .Some(.OutboundPacketTooLarge)
         let text = "x".repeat(most_received.to_u64())
         arrive(mut a, 1, 1, 0, "whole", text)?
         assert (try arrive(mut a, 1, 2, 1, "whole", "${text}x")).err() == .Some(.InboundPacketTooLarge)

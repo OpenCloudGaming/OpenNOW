@@ -82,6 +82,10 @@ pub fn RtoManager.new() -> RtoManager { RtoManager { srtt: 0, rttvar: 0.0, rto: 
 
 pub fn RtoManager.rto(m: RtoManager) -> u64 { m.rto }
 
+/// After how many milliseconds a chunk without an answer is probably lost: the timeout without its limits,
+/// but with room for a peer that holds back its SACK.
+pub fn RtoManager.patience(m: RtoManager) -> u64 { m.srtt + std.num.max((4.0 * m.rttvar).to_u64(), ACK_INTERVAL_MS) }
+
 /// Takes a round trip measured between two instants. Returns the smoothed value in milliseconds.
 pub fn RtoManager.measure(mut m: RtoManager, since: u64, now: u64) -> u64 {
     m.set_new_rtt(elapsed_ms(since, now))

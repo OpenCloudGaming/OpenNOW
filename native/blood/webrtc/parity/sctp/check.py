@@ -9,7 +9,9 @@
 4. `hostile`: as `replay`, with forged packets added whose checksums and tags are good.
 
 Where Blood is meant to differ, `exceptions.py` names the reason. `replay` and `hostile` compare a
-connection up to that point and count it under the name; any other difference is a failure.
+connection up to that point and count it under the name; any other difference is a failure. Both also
+run a build of Blood that gives messages up as late and sends them in the same order as Rust. It must
+pass the same comparison, and only where it follows Rust further may Blood differ for that reason.
 """
 import argparse
 import random
@@ -26,6 +28,7 @@ SIZES = [1, 2, 3, 4, 5, 16, 63, 500, 1099, 1111, 1112, 1113, 1200, 2224, 2225, 5
 
 
 NEVER_CAME = "message number that never came"
+SOONER = "message given up or sent sooner"
 
 
 class Scenario:
@@ -51,6 +54,8 @@ class Scenario:
         self.has_empties = self.empties.random() < 0.2
 
     def write(self, link, side, sid, binary, size, seed):
+        # A lifetime starts at the time the connection knows, which the app keeps up to date.
+        link.tell(side, f"timeout {link.now}")
         for line in link.do(side, f"write {sid} {binary} {size} {seed}"):
             if line.startswith("wrote"):
                 _, length, digest = line.split(" ")
@@ -224,7 +229,7 @@ def totals(link):
 
 
 def replay(rust, blood, seeds, wrap):
-    pairs = [[Endpoint(rust), Endpoint(rust)], [Endpoint(blood), Endpoint(blood)]]
+    pairs = [[Endpoint(program), Endpoint(program)] for program in (rust, blood, build.PATIENT_PROGRAM)]
     packets_seen = compared = messages = bad = 0
     named, excused = Counter(), Counter()
     for seed in seeds:
@@ -233,9 +238,9 @@ def replay(rust, blood, seeds, wrap):
             scenario = Scenario(seed, wrap)
             links.append(scenario.play(pair))
             for text in problems(scenario, links[-1], {0, 1} if pair is pairs[0] else set(), excused):
-                print(f"seed {seed} {'rust' if pair is pairs[0] else 'blood'}: {text}")
+                print(f"seed {seed} {('rust', 'blood', 'patient blood')[len(links) - 1]}: {text}")
                 bad += 1
-        text, name, n = judge(*(link.log for link in links))
+        text, name, n = judge_both(*(link.log for link in links))
         named[name] += 1
         compared += n
         if text:
@@ -252,13 +257,22 @@ def replay(rust, blood, seeds, wrap):
 
 def tell(named, excused):
     if named:
-        print(f"  {named[None]} compared to the end; up to an exception: {listed({n: named[n] for n in (*exceptions.NAMES, NEVER_CAME) if n in named or n != NEVER_CAME})}")
+        print(f"  {named[None]} compared to the end; up to an exception: {listed({n: named[n] for n in (*exceptions.NAMES, SOONER, NEVER_CAME) if n in named or n != NEVER_CAME})}")
     if excused:
         print(f"  Rust alone: {listed(excused)}")
 
 
 def listed(counts):
     return ", ".join(f"{n} {name}" for name, n in counts.items())
+
+
+def judge_both(rust, blood, patient):
+    """As `judge`, and the build that is as patient as Rust must pass too."""
+    text, name, agreed = judge(rust, blood)
+    if text and parting(rust, patient) > parting(rust, blood):
+        text, name = None, SOONER
+    wrong = judge(rust, patient)[0]
+    return text or (wrong and f"  as patient as Rust:\n{wrong}"), name, agreed
 
 
 def parting(a, b):
@@ -319,24 +333,28 @@ def hostile(rust, blood, seeds):
     packets_seen = compared = lost = bad = died = gaps = 0
     named = Counter()
     for seed in seeds:
-        logs = [live(program, seed) for program in (rust, blood)]
-        if isinstance(logs[0], str) or isinstance(logs[1], str):
-            if isinstance(logs[1], str) or "endpoint" not in logs[0]:
-                print(f"seed {seed}: rust {logs[0] if isinstance(logs[0], str) else 'ran'}; blood {logs[1] if isinstance(logs[1], str) else 'ran'}")
-                bad += logs[0] != logs[1]
+        logs = [live(program, seed) for program in (rust, blood, build.PATIENT_PROGRAM)]
+        if any(isinstance(log, str) for log in logs):
+            if any(isinstance(log, str) for log in logs[1:]) or "endpoint" not in logs[0]:
+                print(f"seed {seed}: " + "; ".join(f"{name} {log if isinstance(log, str) else 'ran'}" for name, log in zip(("rust", "blood", "patient blood"), logs)))
+                bad += len({log if isinstance(log, str) else "ran" for log in logs}) > 1
             else:
                 died += 1
             continue
-        text, name, n = judge(*logs)
+        for log in logs[2:0:-1]:
+            text, name, n = judge(logs[0], log)
+            gap = text and parted_by_bad_gap_block(logs[0], log)
+            if text and not gap:
+                if parting(logs[0], logs[2]) > parting(logs[0], log):
+                    text, name = None, SOONER
+                elif reads_on(logs[0], log, seed):
+                    text, name = None, NEVER_CAME
+                else:
+                    print(f"seed {seed}{' as patient as Rust' if log is logs[2] else ''}\n{text}")
+                    bad += 1
         compared += n
-        if text and parted_by_bad_gap_block(*logs):
-            gaps += 1
-        elif text and reads_on(*logs, seed):
-            named[NEVER_CAME] += 1
-        elif text:
-            print(f"seed {seed}\n{text}")
-            bad += 1
-        else:
+        gaps += bool(gap)
+        if not text:
             named[name] += 1
         packets_seen += sum(len(exceptions.packets_in(answer)) for _, _, answer in logs[1])
         lost += any("lost" in answer for _, _, answer in logs[1])
