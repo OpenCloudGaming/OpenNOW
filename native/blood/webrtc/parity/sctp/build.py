@@ -94,6 +94,7 @@ def blood():
     proto = copied / "webrtc/sctp/proto"
     send = proto / "association_send.blood"
     replace(send, "            give_up_expired(mut a, now)\n", "")
+    replace(proto / "association.blood", "                if a.state == .Established { give_up_expired(mut a, now) }\n", "")
     replace(send, "lifetime(a, a.inflight.items[i]).is_none() && is_spent(a, i, now)", "is_spent(a, i, now)")
     replace(send, "elapsed_ms(a.inflight.items[i].written, now) >= limit.to_u64()",
             "match a.inflight.items[i].since { .Some(since) => elapsed_ms(since, now) >= limit.to_u64(), .None => false }")

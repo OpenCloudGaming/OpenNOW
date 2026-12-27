@@ -229,7 +229,7 @@ fn play_upload(args: [str]) -> u8 needs { webrtc.Native, std.sys.Stdio } {
         webrtc.RtcError.Dtls(e) => { std.sys.Stdio.eprintln("dtls $e"); 6 }
         webrtc.RtcError.Ice(e) => { std.sys.Stdio.eprintln("ice $e"); 6 }
         transport.NvstUdpReceiverError.WebrtcBundle(e) => { std.sys.Stdio.eprintln("nvst $e"); 6 }
-        _ => 7
+        _ => { std.sys.Stdio.eprintln("not a number, or nobody reads the output"); 7 }
     }
 }
 

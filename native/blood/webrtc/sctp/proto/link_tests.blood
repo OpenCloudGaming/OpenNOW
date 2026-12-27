@@ -292,6 +292,18 @@ test "messages that waited past their lifetime are not sent and hold nothing up"
     assert read_numbered(mut l, 3, 1000)?.is_none() && caught_up(l) && buffered(l, CLIENT) == 0
 }
 
+test "a message that waited behind an expired one arrives at the first timeout" {
+    let l = connected(3)?
+    for side in [CLIENT, SERVER] { l.sides[side].a.set_reliability(3, false, .Timed, 10)? }
+    write_numbered(mut l, 3, 0, 100)?
+    lose(mut l)
+    write_numbered(mut l, 3, 1, 100)?
+    let since = l.now
+    settle(mut l)
+    assert read_numbered(mut l, 3, 100)? == .Some(1)
+    assert caught_up(l) && l.now - since < 1500 * MS
+}
+
 test "the message that opens a channel has no lifetime" {
     let l = connected(3)?
     l.sides[CLIENT].a.open_stream(5)?
