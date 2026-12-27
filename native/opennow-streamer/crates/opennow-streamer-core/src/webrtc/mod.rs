@@ -653,7 +653,7 @@ impl Worker {
             }
             MediaFeedback::RequestKeyframe { mid, .. } => control.request_keyframe(mid).map_err(Failure::transport)?,
             MediaFeedback::DecoderError { message, .. } => {
-                self.emit("log", json!({"level":"warn","message":message}));
+                self.emit("log", json!({"event":"decoder-error","level":"warn","message":message}));
                 control.request_keyframe(video_mid).map_err(Failure::transport)?;
             }
             MediaFeedback::OutputError { message } => return Err(Failure { code:"media-output-error", message }),

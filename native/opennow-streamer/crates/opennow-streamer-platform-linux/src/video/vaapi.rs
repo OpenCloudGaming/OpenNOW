@@ -326,7 +326,9 @@ impl VaApiDecoder {
                                 .collect(),
                         })
                         .collect();
-                    let dmabuf = DmaBufFrame::new(objects, layers, frame);
+                    let coded = frame.coded;
+                    let dmabuf = DmaBufFrame::new(objects, layers, frame)
+                        .with_coded_size(coded.width, coded.height);
                     let decoded = DecodedVideoFrame {
                         format: StreamFormat {
                             width: visible.width,

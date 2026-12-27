@@ -949,6 +949,11 @@ fn dispatch(
                 .map_err(gfn_error)
         }
         "streamer.status.get" => Ok((core.streamer.status(), None)),
+        "streamer.embedded.event" => core
+            .streamer
+            .apply_embedded_event(params)
+            .map(|value| (value, None))
+            .map_err(streamer_error),
         "streamer.stop" => core
             .streamer
             .stop(params["reason"].as_str().unwrap_or("session stopped"))

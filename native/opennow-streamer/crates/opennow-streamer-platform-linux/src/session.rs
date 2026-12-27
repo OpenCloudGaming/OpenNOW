@@ -880,51 +880,53 @@ fn run_video_worker(
                 need_keyframe = true;
                 emit(&events, BackendEvent::NeedKeyframe);
             }
-            Err(error) => match open_fallback_decoder(&config, active_format, backend) {
-                Ok((new_backend, mut new_decoder)) => {
-                    let reason = error.to_string();
-                    emit(
-                        &events,
-                        BackendEvent::DecoderChanged {
-                            from: backend,
-                            to: new_backend,
-                            reason,
-                        },
-                    );
-                    backend = new_backend;
-                    decode_timings.clear();
-                    if let Some(frame) = frame.as_ref().filter(|frame| frame.keyframe) {
-                        decode_timings.record_submission(frame.timestamp_us);
-                        let retry_started = Instant::now();
-                        match decode_frame(&mut new_decoder, frame) {
-                            Ok(frames) => {
-                                if let Some(format) = new_decoder.take_format_change() {
-                                    active_format = format;
-                                    emit(&events, BackendEvent::FormatChanged(format));
+            Err(error) => {
+                match open_fallback_decoder(&config, active_format, backend, &error.to_string()) {
+                    Ok((new_backend, mut new_decoder)) => {
+                        let reason = error.to_string();
+                        emit(
+                            &events,
+                            BackendEvent::DecoderChanged {
+                                from: backend,
+                                to: new_backend,
+                                reason,
+                            },
+                        );
+                        backend = new_backend;
+                        decode_timings.clear();
+                        if let Some(frame) = frame.as_ref().filter(|frame| frame.keyframe) {
+                            decode_timings.record_submission(frame.timestamp_us);
+                            let retry_started = Instant::now();
+                            match decode_frame(&mut new_decoder, frame) {
+                                Ok(frames) => {
+                                    if let Some(format) = new_decoder.take_format_change() {
+                                        active_format = format;
+                                        emit(&events, BackendEvent::FormatChanged(format));
+                                    }
+                                    record_decoded_outputs(&decode_timings, &frames);
+                                    decode_timings
+                                        .record_call(retry_started.elapsed(), !frames.is_empty());
+                                    enqueue_frames(&decoded, &events, frames);
                                 }
-                                record_decoded_outputs(&decode_timings, &frames);
-                                decode_timings
-                                    .record_call(retry_started.elapsed(), !frames.is_empty());
-                                enqueue_frames(&decoded, &events, frames);
+                                Err(fallback_error) => {
+                                    report_worker_error(&state, &events, fallback_error);
+                                    return;
+                                }
                             }
-                            Err(fallback_error) => {
-                                report_worker_error(&state, &events, fallback_error);
-                                return;
-                            }
+                            need_keyframe = false;
+                        } else {
+                            need_keyframe = true;
+                            emit(&events, BackendEvent::NeedKeyframe);
                         }
-                        need_keyframe = false;
-                    } else {
-                        need_keyframe = true;
-                        emit(&events, BackendEvent::NeedKeyframe);
+                        decoder = new_decoder;
                     }
-                    decoder = new_decoder;
+                    Err(_) => {
+                        finish_video_close(&mut decoder, &close_error, &state, &events);
+                        report_worker_error(&state, &events, error);
+                        return;
+                    }
                 }
-                Err(_) => {
-                    finish_video_close(&mut decoder, &close_error, &state, &events);
-                    report_worker_error(&state, &events, error);
-                    return;
-                }
-            },
+            }
         }
     }
     finish_decoder_drain(
@@ -1523,15 +1525,61 @@ fn confirm_audio_write(
     status
 }
 
+fn decoder_backend_label(backend: DecoderBackend) -> &'static str {
+    match backend {
+        DecoderBackend::MediaCodec => "mediacodec",
+        DecoderBackend::Vulkan => "vulkan",
+        DecoderBackend::Cuda => "cuda",
+        DecoderBackend::VaApi => "vaapi",
+        DecoderBackend::V4l2 => "v4l2",
+        DecoderBackend::Ffmpeg => "ffmpeg",
+    }
+}
+
+fn decoder_preference_label(preference: DecoderPreference) -> &'static str {
+    match preference {
+        DecoderPreference::MediaCodecOnly => "mediacodec",
+        DecoderPreference::Automatic => "auto",
+        DecoderPreference::HardwareOnly => "hardware",
+        DecoderPreference::VulkanOnly => "vulkan",
+        DecoderPreference::CudaOnly => "cuda",
+        DecoderPreference::VaApiThenV4l2 => "vaapi,v4l2",
+        DecoderPreference::V4l2ThenVaApi => "v4l2,vaapi",
+        DecoderPreference::VaApiOnly => "vaapi",
+        DecoderPreference::V4l2Only => "v4l2",
+        DecoderPreference::SoftwareOnly => "ffmpeg",
+    }
+}
+
 fn open_preferred_decoder(
     config: &SessionConfig,
     format: StreamFormat,
 ) -> Result<(DecoderBackend, Box<dyn VideoDecoder>)> {
     let order = decoder_order(config.decoder_preference);
+    let requested = decoder_preference_label(config.decoder_preference);
     let mut failures = Vec::new();
     for backend in order {
         match open_decoder(config, format, *backend) {
-            Ok(decoder) => return Ok((*backend, decoder)),
+            Ok(decoder) => {
+                let selected = decoder_backend_label(*backend);
+                if failures.is_empty() {
+                    opennow_streamer_protocol::log::log_line(
+                        "INFO",
+                        "video-backend",
+                        &format!("requested={requested} selected={selected}"),
+                    );
+                } else {
+                    opennow_streamer_protocol::log::log_line(
+                        "WARN",
+                        "video-backend",
+                        &format!(
+                            "requested={requested} selected={selected} fallback from={requested} to={selected} reason={}",
+                            failures.join("; ")
+                        ),
+                    );
+                }
+                return Ok((*backend, decoder));
+            }
             Err(error) => failures.push(error.to_string()),
         }
     }
@@ -1549,6 +1597,7 @@ fn open_fallback_decoder(
     config: &SessionConfig,
     format: StreamFormat,
     current: DecoderBackend,
+    reason: &str,
 ) -> Result<(DecoderBackend, Box<dyn VideoDecoder>)> {
     let order = decoder_order(config.decoder_preference);
     let Some(current_index) = order.iter().position(|backend| *backend == current) else {
@@ -1560,7 +1609,18 @@ fn open_fallback_decoder(
     let mut failures = Vec::new();
     for backend in &order[current_index + 1..] {
         match open_decoder(config, format, *backend) {
-            Ok(decoder) => return Ok((*backend, decoder)),
+            Ok(decoder) => {
+                opennow_streamer_protocol::log::log_line(
+                    "WARN",
+                    "video-backend",
+                    &format!(
+                        "fallback from={} to={} reason={reason}",
+                        decoder_backend_label(current),
+                        decoder_backend_label(*backend)
+                    ),
+                );
+                return Ok((*backend, decoder));
+            }
             Err(error) => failures.push(error.to_string()),
         }
     }
@@ -2057,8 +2117,13 @@ mod tests {
         let mut config = super::SessionConfig::new(format);
         config.decoder_preference = super::DecoderPreference::MediaCodecOnly;
         assert!(
-            super::open_fallback_decoder(&config, format, super::DecoderBackend::MediaCodec)
-                .is_err()
+            super::open_fallback_decoder(
+                &config,
+                format,
+                super::DecoderBackend::MediaCodec,
+                "test"
+            )
+            .is_err()
         );
     }
 
@@ -2185,7 +2250,7 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("independent device"));
-        assert!(open_fallback_decoder(&config, format, DecoderBackend::Vulkan).is_err());
+        assert!(open_fallback_decoder(&config, format, DecoderBackend::Vulkan, "test").is_err());
         assert!(validate_decoder_presentation(DecoderBackend::Cuda).is_ok());
         assert!(validate_decoder_presentation(DecoderBackend::VaApi).is_ok());
         assert!(validate_decoder_presentation(DecoderBackend::Ffmpeg).is_ok());

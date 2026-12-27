@@ -838,6 +838,7 @@ QtObject {
     property bool nativeRuntimeReady: false
     readonly property int nativeProtocolVersion: 8
     property var nativeRuntimeCapabilities: ({})
+    property var embeddedStreamerEventRequests: ({})
     property var audioOutputDevices: []
     property bool audioOutputDevicesBusy: false
     property string audioOutputDevicesError: ""
@@ -4013,6 +4014,89 @@ QtObject {
             ? {sessionId: String(activeSession.sessionId), secondsLeft: secondsLeft, receivedAtMs: Date.now()} : null
     }
 
+    function rememberEmbeddedStreamerEventRequest(requestId) {
+        const pending = Object.assign({}, embeddedStreamerEventRequests)
+        pending[requestId] = true
+        embeddedStreamerEventRequests = pending
+    }
+
+    function forgetEmbeddedStreamerEventRequest(requestId) {
+        if (!embeddedStreamerEventRequests[requestId])
+            return
+        const pending = Object.assign({}, embeddedStreamerEventRequests)
+        delete pending[requestId]
+        embeddedStreamerEventRequests = pending
+    }
+
+    // Mirror normalized native runtime telemetry into the core acceptance
+    // snapshot. This is strictly best-effort: failures are ignored and never
+    // touch playback state.
+    function forwardEmbeddedStreamerEvent(event, type) {
+        if (!activeSession || !streamer || streamer.status === "stopped" || streamer.status === "error")
+            return
+        const eventName = String(event && event.event || "")
+        let payload = null
+        if (type === "status") {
+            payload = {
+                type: "status",
+                status: String(event.status || ""),
+                message: String(event.message || "")
+            }
+            if (eventName === "first-frame") {
+                payload.event = "first-frame"
+                payload.backend = String(event.backend || "")
+            }
+        } else if (type === "telemetry") {
+            payload = { type: "telemetry" }
+            for (const key of ["framesPerSecond", "bitrateMbps", "peakBitrateMbps"]) {
+                if (event[key] !== undefined && event[key] !== null && Number.isFinite(Number(event[key])))
+                    payload[key] = Number(event[key])
+            }
+        } else if (type === "error") {
+            payload = { type: "error", message: String(event.message || "") }
+            let errorEvent = ""
+            if (eventName === "decoder-error" || eventName === "output-error")
+                errorEvent = eventName
+            else if (event.code === "media-decode-error")
+                errorEvent = "decoder-error"
+            else if (event.code === "media-output-error")
+                errorEvent = "output-error"
+            if (errorEvent !== "")
+                payload.event = errorEvent
+        } else if (eventName === "backend-fallback" || eventName === "decoder-error"
+                || eventName === "output-error" || eventName === "device-state"
+                || eventName === "queue-dropped") {
+            payload = { type: "log", event: eventName }
+            if (eventName === "device-state") {
+                payload.recovered = event.recovered === true
+            } else if (eventName === "queue-dropped") {
+                if (!Number.isSafeInteger(Number(event.count)) || Number(event.count) <= 0)
+                    return
+                payload.count = Number(event.count)
+            } else if (eventName === "decoder-error" || eventName === "output-error") {
+                payload.message = String(event.message || "")
+            }
+        } else if (type === "input-ready") {
+            payload = { type: "input-ready" }
+        } else if (type === "input-unavailable") {
+            payload = { type: "input-unavailable", reason: String(event.reason || "") }
+        } else if (type === "microphone-state") {
+            const state = ["disabled", "muted", "ready", "unavailable", "error"]
+                .indexOf(String(event.state)) >= 0 ? String(event.state) : "error"
+            payload = {
+                type: "microphone-state",
+                state: state,
+                enabled: state === "ready" && event.enabled === true,
+                message: String(event.message || "")
+            }
+        }
+        if (!payload)
+            return
+        const requestId = CoreClient.request("streamer.embedded.event", payload, 5000)
+        if (requestId !== "")
+            rememberEmbeddedStreamerEventRequest(requestId)
+    }
+
     function acceptNativeEvent(event) {
         const type = String(event && event.type || "")
         if (type === "text-input-error") {
@@ -4151,6 +4235,7 @@ QtObject {
             else if (fields.shortcutAction === "toggle-fullscreen")
                 fields.fullscreenToggleCount = Number(streamer && streamer.fullscreenToggleCount || 0) + 1
         }
+        forwardEmbeddedStreamerEvent(event, type)
         updateStreamerFields(fields)
         if (type === "telemetry")
             bugReports.observeTelemetry(event)
@@ -4232,6 +4317,10 @@ QtObject {
             }
         }
         function onResponseReceived(requestId, result) {
+            if (root.embeddedStreamerEventRequests[requestId]) {
+                root.forgetEmbeddedStreamerEventRequest(requestId)
+                return
+            }
             if (requestId === root.sessionAdRequestId && root.finishSessionAdReport(requestId, result, "")) return
             if (result.adReportIdentity !== undefined) return
             if (settingsOwner.acceptResponse(requestId, result)) return
@@ -4667,6 +4756,10 @@ QtObject {
             }
         }
         function onRequestFailed(requestId, code, message) {
+            if (root.embeddedStreamerEventRequests[requestId]) {
+                root.forgetEmbeddedStreamerEventRequest(requestId)
+                return
+            }
             if (requestId === root.sessionAdRequestId && root.finishSessionAdReport(requestId, null, message)) return
             if (requestId === root.sessionEndRequestId && requestId !== "") {
                 root.sessionEndRequestId = ""

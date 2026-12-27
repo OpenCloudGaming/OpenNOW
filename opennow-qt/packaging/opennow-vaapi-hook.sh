@@ -30,3 +30,46 @@ if ! opennow_host_libva; then
         export LIBVA_DRIVERS_PATH
     fi
 fi
+
+opennow_ivy_bridge_render_node() {
+    opennow_drm_root="${OPENNOW_DRM_SYSFS:-/sys/class/drm}"
+    for opennow_render in "$opennow_drm_root"/renderD*/device; do
+        [ -r "$opennow_render/vendor" ] || continue
+        [ -r "$opennow_render/device" ] || continue
+        opennow_vendor=$(cat "$opennow_render/vendor" 2>/dev/null) || continue
+        opennow_device_id=$(cat "$opennow_render/device" 2>/dev/null) || continue
+        if [ "$opennow_vendor" = "0x8086" ] && [ "$opennow_device_id" = "0x0152" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+opennow_has_i965_driver() {
+    if [ -n "${LIBVA_DRIVERS_PATH:-}" ]; then
+        opennow_paths=$LIBVA_DRIVERS_PATH
+    else
+        opennow_paths="${OPENNOW_DEFAULT_LIBVA_DRIVERS_PATH:-/usr/lib64/dri-nonfree:/usr/lib64/dri-freeworld:/usr/lib64/dri:/usr/lib/x86_64-linux-gnu/dri:/usr/lib/dri}"
+    fi
+    while [ -n "$opennow_paths" ]; do
+        case "$opennow_paths" in
+            *:*)
+                opennow_dir=${opennow_paths%%:*}
+                opennow_paths=${opennow_paths#*:}
+                ;;
+            *)
+                opennow_dir=$opennow_paths
+                opennow_paths=''
+                ;;
+        esac
+        if [ -f "$opennow_dir/i965_drv_video.so" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ "${LIBVA_DRIVER_NAME:-}" = "" ] && opennow_ivy_bridge_render_node && opennow_has_i965_driver; then
+    LIBVA_DRIVER_NAME=i965
+    export LIBVA_DRIVER_NAME
+fi

@@ -21,9 +21,17 @@ def ld_cache(abi, libraries=("libva.so.2", "libva-drm.so.2")):
     return "".join(f"\t{library} (libc6,{abi}) => /usr/lib64/{library}\n" for library in libraries)
 
 
+def write_render_node(root, vendor, device):
+    node = Path(root) / "renderD128" / "device"
+    node.mkdir(parents=True)
+    (node / "vendor").write_text(f"{vendor}\n")
+    (node / "device").write_text(f"{device}\n")
+    return Path(root)
+
+
 class VaapiLauncherTest(unittest.TestCase):
     def launch(self, architecture, cache=None, override=None, driver=None, library_path=None,
-               repeat=False):
+               repeat=False, sysfs=None, default_drivers=None):
         with tempfile.TemporaryDirectory() as directory:
             uname = Path(directory) / "uname"
             uname.write_text(f'#!/bin/sh\nprintf "%s\\n" "{architecture}"\n')
@@ -36,9 +44,13 @@ class VaapiLauncherTest(unittest.TestCase):
                 ldconfig.write_text(f'#!/bin/sh\n[ "$1" = -p ] && cat "{directory}/cache"\n')
             ldconfig.chmod(0o755)
             env = {key: value for key, value in os.environ.items()
-                   if key not in ("LIBVA_DRIVERS_PATH", "LIBVA_DRIVER_NAME", "LD_LIBRARY_PATH")}
+                   if key not in ("LIBVA_DRIVERS_PATH", "LIBVA_DRIVER_NAME", "LD_LIBRARY_PATH",
+                                  "OPENNOW_DRM_SYSFS", "OPENNOW_DEFAULT_LIBVA_DRIVERS_PATH")}
             env["PATH"] = directory + os.pathsep + env["PATH"]
             env["this_dir"] = APPDIR
+            env["OPENNOW_DRM_SYSFS"] = str(sysfs) if sysfs is not None else str(Path(directory) / "sysfs")
+            if default_drivers is not None:
+                env["OPENNOW_DEFAULT_LIBVA_DRIVERS_PATH"] = str(default_drivers)
             if override is not None:
                 env["LIBVA_DRIVERS_PATH"] = override
             if driver is not None:
@@ -70,6 +82,60 @@ class VaapiLauncherTest(unittest.TestCase):
                           library_path="/custom")
         self.assertEqual(env, {"LIBVA_DRIVERS_PATH": "/one:/two", "LIBVA_DRIVER_NAME": "radeonsi",
                                "LD_LIBRARY_PATH": "/custom"})
+
+    def test_ivy_bridge_defaults_to_i965_when_driver_is_present(self):
+        for cache in (None, ld_cache("x86-64")):
+            for driver in (None, ""):
+                with self.subTest(host_libva=cache is not None, driver=driver):
+                    with tempfile.TemporaryDirectory() as directory:
+                        sysfs = write_render_node(Path(directory) / "sysfs", "0x8086", "0x0152")
+                        drivers = Path(directory) / "drivers"
+                        drivers.mkdir()
+                        (drivers / "i965_drv_video.so").write_text("driver\n")
+                        env = self.launch("x86_64", cache=cache,
+                                          override=f"{Path(directory) / 'missing'}:{drivers}",
+                                          driver=driver, sysfs=sysfs)
+                        self.assertEqual(env["LIBVA_DRIVER_NAME"], "i965")
+
+    def test_explicit_driver_name_is_never_overridden(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs = write_render_node(Path(directory) / "sysfs", "0x8086", "0x0152")
+            drivers = Path(directory) / "drivers"
+            drivers.mkdir()
+            (drivers / "i965_drv_video.so").write_text("driver\n")
+            env = self.launch("x86_64", cache=ld_cache("x86-64"), override=str(drivers),
+                              driver="iHD", sysfs=sysfs)
+            self.assertEqual(env["LIBVA_DRIVER_NAME"], "iHD")
+
+    def test_non_ivy_bridge_gpu_does_not_select_i965(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs = write_render_node(Path(directory) / "sysfs", "0x8086", "0x9a49")
+            drivers = Path(directory) / "drivers"
+            drivers.mkdir()
+            (drivers / "i965_drv_video.so").write_text("driver\n")
+            env = self.launch("x86_64", cache=ld_cache("x86-64"), override=str(drivers),
+                              sysfs=sysfs)
+            self.assertNotIn("LIBVA_DRIVER_NAME", env)
+
+    def test_ivy_bridge_without_i965_driver_leaves_driver_unset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs = write_render_node(Path(directory) / "sysfs", "0x8086", "0x0152")
+            drivers = Path(directory) / "drivers"
+            drivers.mkdir()
+            env = self.launch("x86_64", cache=ld_cache("x86-64"), override=str(drivers),
+                              sysfs=sysfs)
+            self.assertNotIn("LIBVA_DRIVER_NAME", env)
+
+    def test_empty_drivers_path_searches_default_driver_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sysfs = write_render_node(Path(directory) / "sysfs", "0x8086", "0x0152")
+            defaults = Path(directory) / "default-drivers"
+            defaults.mkdir()
+            (defaults / "i965_drv_video.so").write_text("driver\n")
+            env = self.launch("x86_64", cache=ld_cache("x86-64"), override="",
+                              sysfs=sysfs, default_drivers=defaults)
+            self.assertEqual(env["LIBVA_DRIVERS_PATH"], "")
+            self.assertEqual(env["LIBVA_DRIVER_NAME"], "i965")
 
     def test_incomplete_foreign_or_unreadable_host_cache_uses_the_bundled_libva(self):
         for name, cache in (("no ldconfig", None),

@@ -115,12 +115,60 @@ fn capabilities() -> &'static LinuxCapabilitySnapshot {
     CAPABILITIES.get_or_init(LinuxCapabilitySnapshot::probe)
 }
 
+fn decoder_preference_label(preference: DecoderPreference) -> &'static str {
+    match preference {
+        DecoderPreference::MediaCodecOnly => "mediacodec",
+        DecoderPreference::Automatic => "auto",
+        DecoderPreference::HardwareOnly => "hardware",
+        DecoderPreference::VulkanOnly => "vulkan",
+        DecoderPreference::CudaOnly => "cuda",
+        DecoderPreference::VaApiThenV4l2 => "vaapi,v4l2",
+        DecoderPreference::V4l2ThenVaApi => "v4l2,vaapi",
+        DecoderPreference::VaApiOnly => "vaapi",
+        DecoderPreference::V4l2Only => "v4l2",
+        DecoderPreference::SoftwareOnly => "ffmpeg",
+    }
+}
+
+fn selected_backend_label(selection: &LinuxVideoSelection) -> String {
+    match selection.path {
+        LinuxVideoPath::Hardware(preference) => decoder_preference_label(preference).to_owned(),
+        LinuxVideoPath::Software => "openh264-sdl".to_owned(),
+    }
+}
+
+fn log_selection(requested: &str, selection: &LinuxVideoSelection) {
+    let selected = selected_backend_label(selection);
+    match selection.fallback_reason.as_deref() {
+        Some(reason) => opennow_streamer_protocol::log::log_line(
+            "WARN",
+            "video-backend",
+            &format!(
+                "requested={requested} selected={selected} fallback from={requested} to={selected} reason={reason}"
+            ),
+        ),
+        None => opennow_streamer_protocol::log::log_line(
+            "INFO",
+            "video-backend",
+            &format!("requested={requested} selected={selected}"),
+        ),
+    }
+}
+
 pub(crate) fn select_video_path() -> LinuxVideoSelection {
-    select_video_path_for(
-        std::env::var(VIDEO_BACKEND_ENV).ok().as_deref(),
+    let requested = std::env::var(VIDEO_BACKEND_ENV).ok();
+    let selection = select_video_path_for(
+        requested.as_deref(),
         capabilities(),
         selected_window_system(),
-    )
+    );
+    let requested = requested
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("auto");
+    log_selection(requested, &selection);
+    selection
 }
 
 pub(crate) fn select_embedded_video_path(
@@ -140,36 +188,40 @@ pub(crate) fn select_embedded_video_path(
     } else {
         &requested
     };
-    if requested == "mediacodec" {
-        return select_mediacodec(stream);
-    }
-    let codec = match stream.codec {
-        crate::MediaVideoCodec::H264 => opennow_streamer_platform_linux::VideoCodec::H264,
-        crate::MediaVideoCodec::H265 => opennow_streamer_platform_linux::VideoCodec::H265,
-        crate::MediaVideoCodec::Av1 => opennow_streamer_platform_linux::VideoCodec::Av1,
-    };
-    if requested == "vulkan"
-        || (matches!(requested, "auto" | "hardware")
-            && device.is_some_and(|device| {
-                device.supports_format(
-                    codec,
-                    stream.color_quality.linux_pixel_format(),
-                    stream.width,
-                    stream.height,
-                )
-            }))
-    {
-        return LinuxVideoSelection {
-            path: LinuxVideoPath::Hardware(DecoderPreference::VulkanOnly),
-            use_vulkan_output: true,
-            fallback_reason: None,
+    let selection = if requested == "mediacodec" {
+        select_mediacodec(stream)
+    } else {
+        let codec = match stream.codec {
+            crate::MediaVideoCodec::H264 => opennow_streamer_platform_linux::VideoCodec::H264,
+            crate::MediaVideoCodec::H265 => opennow_streamer_platform_linux::VideoCodec::H265,
+            crate::MediaVideoCodec::Av1 => opennow_streamer_platform_linux::VideoCodec::Av1,
         };
-    }
-    select_embedded_fallback(
-        requested,
-        stream,
-        &crate::embedded_video_backends_with_config(device, None),
-    )
+        if requested == "vulkan"
+            || (matches!(requested, "auto" | "hardware")
+                && device.is_some_and(|device| {
+                    device.supports_format(
+                        codec,
+                        stream.color_quality.linux_pixel_format(),
+                        stream.width,
+                        stream.height,
+                    )
+                }))
+        {
+            LinuxVideoSelection {
+                path: LinuxVideoPath::Hardware(DecoderPreference::VulkanOnly),
+                use_vulkan_output: true,
+                fallback_reason: None,
+            }
+        } else {
+            select_embedded_fallback(
+                requested,
+                stream,
+                &crate::embedded_video_backends_with_config(device, None),
+            )
+        }
+    };
+    log_selection(requested, &selection);
+    selection
 }
 
 fn select_mediacodec(stream: crate::MediaStreamConfig) -> LinuxVideoSelection {

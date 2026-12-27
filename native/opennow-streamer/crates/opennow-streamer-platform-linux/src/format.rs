@@ -271,6 +271,11 @@ pub(crate) fn nv12_coded_height(
 pub struct DmaBufFrame {
     pub objects: Vec<DmaBufObject>,
     pub layers: Vec<DmaBufLayer>,
+    /// Decoder surface coded dimensions, when the producer reports them.
+    /// Zero means the importer derives the layout from the visible picture and
+    /// the exported plane offsets, as FFmpeg's DRM mapping does.
+    pub coded_width: u32,
+    pub coded_height: u32,
     owner: Arc<dyn Send + Sync>,
 }
 
@@ -426,8 +431,16 @@ impl DmaBufFrame {
         Self {
             objects,
             layers,
+            coded_width: 0,
+            coded_height: 0,
             owner,
         }
+    }
+
+    pub fn with_coded_size(mut self, width: u32, height: u32) -> Self {
+        self.coded_width = width;
+        self.coded_height = height;
+        self
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -469,6 +482,8 @@ impl fmt::Debug for DmaBufFrame {
             .debug_struct("DmaBufFrame")
             .field("objects", &self.objects)
             .field("layers", &self.layers)
+            .field("coded_width", &self.coded_width)
+            .field("coded_height", &self.coded_height)
             .finish_non_exhaustive()
     }
 }

@@ -1732,6 +1732,7 @@ dependencies = [
  "ffmpeg-sys-next",
  "libc",
  "libloading",
+ "opennow-streamer-protocol",
  "opus",
  "raw-window-handle",
  "serde_json",
