@@ -56,13 +56,12 @@ internal fun XboxStreamScreen(
             var stats by remember { mutableStateOf(StreamRuntimeStats()) }
             XboxVideoSurface(renderer, state.settings.xboxScreenFit)
             LaunchedEffect(launch) {
-                val (width, height) = streamResolutionPixels(launch.settings)
                 val firstFrame = CompletableDeferred<Unit>()
                 var step = "webrtc_setup"
                 try {
                     coroutineScope {
                         val rtc = XCloudWebRtcClient(
-                            context, api, this, renderer, input.pad, width, height, launch.settings.maxBitrateMbps * 1000,
+                            context, api, this, renderer, input.pad, launch.settings,
                             isHudEnabled = { statsEnabled || overlay == PartnerOverlay.Menu },
                             onStats = {
                                 stats = StreamRuntimeStats(
@@ -102,28 +101,39 @@ internal fun XboxStreamScreen(
                     diagnostics.failure(step, error)
                     ended(launch, true)
                 } finally {
-                    renderer.prepareForRelease()
-                    client?.close()
+                    val closing = client
                     client = null
+                    closing?.close()
                 }
             }
-            val allowInput = playing && overlay == null
+            val keyboard = client?.keyboard
+            val prompt = keyboard?.pending
+            val allowInput = playing && overlay == null && prompt == null
             DisposableEffect(allowInput) {
                 route(input.takeIf { allowInput })
                 onDispose { route(null); input.reset() }
             }
             if (playing) {
+                if (prompt != null) key(prompt) {
+                    XboxKeyboardDialog(prompt) { keyboard.finish(prompt, it) }
+                }
                 val gameKey = launch.game.id
                 val editing = overlay == PartnerOverlay.EditTouch
                 if ((touch && allowInput) || editing) {
                     XboxGamepad(input, state.settings, gameKey, viewModel, editing, allowInput)
                 }
                 if (editing) TouchLayoutEditorPanel(onDone = { overlay = null }, modifier = Modifier.fillMaxSize())
+                val capture = client?.let {
+                    rememberStreamCaptureActions(
+                        it.capture, launch.path, playing, launch.game.title, state.settings,
+                        onFolderSelected = viewModel::setRecordingDirectory,
+                    )
+                }
                 PartnerStreamOverlay(
                     gameKey, launch.game.title, state.settings, launch.settings, state.androidTvProfile, stats,
                     viewModel, overlay, show = { overlay = it }, touchVisible = touch, setTouchVisible = viewModel::setXboxTouchControls,
                     setMuted = { client?.setAudioMuted(it) }, openProviderMenu = { client?.sendXboxGuideTap() },
-                    onExit = stop,
+                    onExit = stop, capture = capture,
                 )
             }
         }

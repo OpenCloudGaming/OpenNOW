@@ -8,6 +8,24 @@ import org.junit.Test
 
 class SessionReportTest {
     @Test
+    fun packetLossStallsCountTowardsAverageWithoutBlamingDecoder() {
+        val settings = StreamSettings(fps = 60)
+        val accumulator = StreamSessionReportAccumulator(
+            StreamReportLaunchProfile("Test Game", settings, settings, settings),
+            startedAtMs = 0L,
+        )
+        accumulator.record(StreamRuntimeStats(pingMs = 37))
+        accumulator.record(StreamRuntimeStats(fps = 60, receivedFps = 60, decodedFps = 60, decodeMs = 34.0))
+        accumulator.record(
+            StreamRuntimeStats(fps = 0, receivedFps = 0, decodedFps = 0, packetsLostDelta = 348, packetsReceivedDelta = 66),
+        )
+        val report = requireNotNull(accumulator.finish(3_000L))
+        assertEquals(30.0, report.averageFps)
+        assertTrue(report.recommendations.any { it.reasonCode == "packet_loss" })
+        assertFalse(report.recommendations.any { it.reasonCode == "decoder_bottleneck" })
+    }
+
+    @Test
     fun resumedSessionProfileIsNotAttributedToTheDeviceProbeOrRecovery() {
         val requested = StreamSettings(fps = 360)
         val active = requested.copy(fps = 60)

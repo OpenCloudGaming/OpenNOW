@@ -260,6 +260,7 @@
     <string name="settings_reset_tutorial">Reset tutorial</string>
     <string name="settings_reset_settings">Reset settings</string>
     <string name="settings_reset_and_relaunch">Reset and relaunch</string>
+    <string name="account_switch_title">Switch account</string>
     <string name="account_switch">Switch</string>
     <string name="account_add">Add account</string>
     <string name="account_sign_out">Sign out</string>
@@ -371,6 +372,10 @@
     <string name="settings_haptics_output_device">Phone</string>
     <!-- Kept as the source-language fallback until generated translations drop the old key. -->
     <string name="stream_panel_phone_rumble">Phone rumble fallback</string>
+    <string name="settings_hold_select_mouse">Hold Select to toggle mouse mode</string>
+    <string name="settings_hold_select_mouse_description">Hold Select on your controller to move the cursor with the left stick and scroll with the right. Hold again to return to game controls. A short press sends Select on release.</string>
+    <string name="stream_controller_mouse_on">Mouse mode on · Left stick moves the cursor</string>
+    <string name="stream_controller_mouse_off">Mouse mode off · Game controls restored</string>
     <string name="stream_panel_mouse_mode">Full gamepad mouse mode</string>
     <string name="stream_panel_mouse_mode_summary">Left stick moves · right stick scrolls · A/B click</string>
     <string name="stream_mouse_mode_title">Full gamepad mouse mode</string>
@@ -695,6 +700,9 @@
     <string name="settings_disable_update_checking">Disable update checking</string>
     <string name="settings_nerd_mode">Advanced options</string>
     <string name="settings_nerd_mode_desc">Shows experimental catalog and tuning options. The Advanced diagnostics tab stays available.</string>
+    <string name="interface_style">Interface style</string>
+    <string name="interface_material_3" translatable="false">Material 3</string>
+    <string name="interface_liquid_glass" translatable="false">Liquid Glass</string>
     <string name="settings_expressive_ui">Expressive card styling</string>
     <string name="settings_expressive_ui_desc">Uses brighter card surfaces and softer corners. Turn it off for a flatter, quieter Material style.</string>
     <string name="settings_live_selected_outlines">Add games border</string>
@@ -726,6 +734,7 @@
     <string name="settings_hide_stream_buttons">Hide stream buttons</string>
     <string name="settings_stream_keyboard_button">On-screen keyboard button</string>
     <string name="settings_stream_keyboard_button_desc">Shows a compact keyboard icon in the stream status bar.</string>
+    <string name="settings_remove_warnings">Remove warnings</string>
     <string name="settings_show_stats">Show status bar by default</string>
     <string name="settings_stats_position">Stats overlay position</string>
     <string name="settings_hide_server_selector">Hide server selector</string>
@@ -1107,6 +1116,19 @@
     <string name="settings_recording_sharpness_desc">Apply the stream sharpness filter to the saved video only; this does not increase its resolution.</string>
     <string name="settings_recording_sharpness_amount">Sharpness amount</string>
     <string name="settings_recording_sharpness_amount_desc">Use a subtle value to avoid halos around edges.</string>
+    <string name="keyboard_combo">Key combo</string>
+    <string name="keyboard_sprint_lock">Lock sprint</string>
+    <string name="keyboard_sprint_hint">Drag the WASD stick up to Shift and lift to keep sprinting. Move sideways or back to stop.</string>
+    <string name="touch_outline_opacity">Outline opacity · %1$d%%</string>
+    <string name="touch_icon_full_size">Use image as entire button</string>
+    <string name="touch_button_opacity">Button opacity · %1$d%%</string>
+    <string name="keyboard_wheel_order">Choose 4–12 keys, clockwise from the top.</string>
+    <string name="keyboard_wheel">Key wheel</string>
+    <string name="keyboard_choose">Choose input</string>
+    <string name="keyboard_combo_hint">Hold one button to press all inputs together. Scrolling fires once per press.</string>
+    <string name="keyboard_combo_invalid">Choose distinct inputs and only one scroll direction.</string>
+    <string name="keyboard_wheel_hint">Drag toward a key and lift to tap it. Return to the center to cancel.</string>
+    <string name="keyboard_reassign">Edit bindings</string>
 
     <!-- English resources generated from locales/en.json -->
     <string name="stream_statusbar_touch_controls_button">Touch controls shortcut</string>
@@ -1126,6 +1148,8 @@
     <string name="controls_gamepad">Gamepad buttons</string>
     <string name="controls_keyboard">Keyboard &amp; mouse buttons</string>
     <string name="controls_selected">Selected · tap to customize</string>
+    <string name="controls_controller_lock">Controller lock</string>
+    <string name="controls_controller_lock_hint">Ignore taps and swipes between gamepad buttons so the game won’t switch to mouse and keyboard.</string>
     <string name="controls_gamepad_hint">Customize controller buttons and sticks</string>
     <string name="controls_keyboard_hint">Customize keyboard keys, mouse buttons and a WASD stick</string>
     <string name="controls_use_layout">Use this layout</string>
@@ -1159,6 +1183,8 @@
     <string name="game_status_patching_message">This game is being updated. Check back later.</string>
     <string name="game_status_launch_warning">The game may not launch while this work is in progress. Continue anyway?</string>
     <string name="game_status_continue_anyway">Continue anyway</string>
+    <string name="stream_tap_to_click">Tap to click</string>
+    <string name="stream_tap_to_click_description">Turn off to aim without firing. Use the mouse buttons to click.</string>
     <string name="stream_mouse_with_touch_controller">Finger mouse with touch controller</string>
     <string name="stream_mouse_with_touch_controller_description">Allow touches outside the controller to move or click the mouse. Leave off to avoid accidental input switching.</string>
     <string name="settings_high_settings_warning_title">High settings may prevent a session from launching</string>
@@ -1182,6 +1208,11 @@
     <string name="stream_menu_shortcut_disabled">Disabled</string>
     <string name="stream_menu_shortcut_disable">Disable shortcut</string>
     <string name="stream_menu_shortcut_reset">Reset</string>
+    <string name="settings_hdr_confirm">Enable HDR</string>
+    <string name="settings_hdr_warning">Enabling HDR may cause stutters. Don\'t bother complaining cause it will be ignored.</string>
+    <string name="settings_hdr_profile">HDR uses H.265 and 10-bit 4:2:0. Choosing 8-bit turns HDR off. Native touch sessions use SDR. Changes apply to new sessions.</string>
+    <string name="settings_hdr_limit">Choose up to 3840 × 2160 at 60 FPS and turn off Website client mode to use HDR.</string>
+    <string name="settings_hdr_plan_required">HDR requires a Performance or Ultimate membership.</string>
     <string name="stream_recovery_exhausted">OpenNOW could not reconnect after several attempts. Try resuming the cloud session from Home.</string>
     <string name="stream_screenshot">Screenshot</string>
     <string name="stream_screenshot_saving">Saving screenshot…</string>
@@ -1254,14 +1285,14 @@
     <string name="ad_support_copied">Ad support ID copied</string>
     <string name="support_notice_title">A note from OpenNOW</string>
     <string name="support_notice_body">Hello,\n\nI just wanted to thank everyone for using OpenNOW.  I know it\'s been a great application for many and I\'m happy that I\'m supporting more devices and allowing gamers from across the world to experience games that they haven\'t been able to.\n\nPart of developing these apps causes me to stress over school and having to spend my own money on testing tools, or automated bug checking that prevents bad bugs from going into production.  I\'ve been struggling for some cash recently.  I wanted to thank those who have donated, but unfortunately, it\'s not enough to pay my bills for developing this app.  I have 3 different Android phones dedicated to testing, which shows you how serious I am.\n\nI will be putting in very minimal ads into this app, as many users have suggested me.  I personally hate ads, which is why I plan for them to be as un-intrusive as possible, and I am making a promise that I won\'t add more except to the places I\'ve mentioned:\n\n- Store\n- Library\n- Queue Selector\n- Queueing screen\n- App customization (one video that\'s it. Won\'t do more.)\n\nAs always, if you have any suggestions, feel free to let me know through the bug reporting feature. Again, I will never put up pop-up Ads and I\'ll try my best to integrate them so they are hardly noticeable. If I hit enough donations, I will disable them entirely.\n\nThanks for your understanding.</string>
-    <string name="appearance_unlock_description">Watch one ad to permanently unlock colours and backgrounds for this OpenNOW installation.</string>
+    <string name="appearance_unlock_description">Watch one ad to permanently unlock Material 3, Liquid Glass, colours and backgrounds for this OpenNOW installation.</string>
     <string name="appearance_unlock_watch">Watch one ad</string>
     <string name="appearance_unlock_loading">Loading ad…</string>
     <string name="appearance_unlock_unavailable">An ad is unavailable right now. You can try again later.</string>
     <string name="dev_clear_ad_state">Clear ad state</string>
     <string name="dev_clear_ad_state_desc">Reset the Interface reward so you can watch the ad again.</string>
     <string name="dev_toast_ad_state_cleared">Interface ad reset. Open Interface to watch it again.</string>
-    <string name="appearance_backup_locked">Your current colours and backgrounds will stay in place until customization is unlocked.</string>
+    <string name="appearance_backup_locked">Your current interface style, colours and backgrounds will stay in place until customization is unlocked.</string>
     <string name="store_ad_attribution">Sponsored</string>
     <string name="store_ad_privacy_choices">Ad privacy choices</string>
     <string name="store_ad_privacy_unavailable">Could not open ad privacy choices. Try again.</string>
@@ -1275,6 +1306,49 @@
     <string name="game_shortcut_sign_in">Sign in to GeForce NOW, then tap the game shortcut again.</string>
     <string name="game_shortcut_finish_setup">Finish setting up OpenNOW, then tap the game shortcut again.</string>
     <string name="game_shortcut_launch_busy">Finish the current launch or session before starting another game.</string>
+    <string name="xbox_name">Xbox</string>
+    <string name="xbox_screen_fit">Screen fit</string>
+    <string name="xbox_fit_bars">Fit (with bars)</string>
+    <string name="xbox_fit_stretch">Stretch to fill</string>
+    <string name="xbox_fit_fill">Fill the screen</string>
+    <string name="xbox_fit_no_margins">No margins</string>
+    <string name="xbox_guide">Xbox guide</string>
+    <string name="xbox_in_library">In your Xbox library</string>
+    <string name="xbox_code_copied">Xbox code copied to your clipboard. Paste it on Microsoft’s sign-in page.</string>
+    <string name="xbox_checking_access">Microsoft sign-in complete. Checking Xbox Cloud Gaming access…</string>
+    <string name="xbox_bypass">Bypass region restriction</string>
+    <string name="xbox_bypass_hint">Use at your own risk. Changes the country reported at Xbox Cloud Gaming sign-in. Access is not guaranteed.</string>
+    <string name="xbox_bypass_off">Off</string>
+    <string name="xbox_region">Xbox server region</string>
+    <string name="xbox_region_hint">Experimental. Choose a nearby streaming server. Availability depends on your Xbox session. A distant server may increase input delay.</string>
+    <string name="xbox_invalid_country">Xbox Cloud Gaming rejected your location. Try a different sign-in country or server region.</string>
+    <string name="xbox_region_failed">Couldn’t connect through this Xbox server. Try Auto or another region.</string>
+    <string name="xbox_region_australiaeast">Australia East</string>
+    <string name="xbox_region_australiasoutheast">Australia Southeast</string>
+    <string name="xbox_region_brazilsouth">Brazil South</string>
+    <string name="xbox_region_centralindia">Central India</string>
+    <string name="xbox_region_chilecentral">Chile Central</string>
+    <string name="xbox_region_eastus2">East US 2</string>
+    <string name="xbox_region_japaneast">Japan East</string>
+    <string name="xbox_region_koreacentral">Korea Central</string>
+    <string name="xbox_region_mexicocentral">Mexico Central</string>
+    <string name="xbox_region_northcentralus">North Central US</string>
+    <string name="xbox_region_southindia">South India</string>
+    <string name="xbox_region_southcentralus">South Central US</string>
+    <string name="xbox_region_swedencentral">Sweden Central</string>
+    <string name="xbox_region_eus">East US</string>
+    <string name="xbox_region_wus">West US</string>
+    <string name="xbox_region_uks">UK South</string>
+    <string name="xbox_region_weu">West Europe</string>
+    <string name="xbox_region_neu">North Europe</string>
+    <string name="xbox_access_denied">Microsoft sign-in succeeded, but Xbox returned an access error (403). Check whether you can play at xbox.com/play with the same account and network.</string>
+    <string name="xbox_connection_failed">Microsoft sign-in succeeded, but OpenNOW couldn’t finish connecting to Xbox Cloud Gaming. Try again.</string>
+    <string name="xbox_code_manual">Couldn’t copy the Xbox code. Enter it manually on Microsoft’s sign-in page.</string>
+    <string name="xbox_queue_waiting">Waiting for an Xbox server</string>
+    <string name="xbox_queue_preparing">Setting up your Xbox session</string>
+    <string name="xbox_queue_elapsed">Time in queue · %1$d:%2$02d</string>
+    <string name="xbox_queue_estimate">Estimated Xbox wait · %1$d seconds</string>
+    <string name="xbox_stop_failed">Xbox could not confirm that the session ended.</string>
     <string name="boosteroid_name">Boosteroid</string>
     <string name="login_service_nvidia">NVIDIA</string>
     <string name="cloud_account_select_provider">Choose the service for the account you want to add.</string>
@@ -1637,9 +1711,12 @@
     <string name="touch_import_clipboard">Paste code</string>
     <string name="touch_preset_one_vote">1 upvote</string>
     <string name="touch_preset_copy_done">Code copied.</string>
+    <string name="touch_preset_without_images">Custom images were left out to fit the code. Export YAML to keep them.</string>
     <string name="touch_preset_save">Save preset</string>
     <string name="touch_preset_import_done">Added to My presets.</string>
     <string name="touch_preset_failed">Could not open this preset. Check the file or connection and try again.</string>
+    <string name="touch_preset_search">Search presets</string>
+    <string name="touch_preset_no_matches">No matching presets.</string>
     <string name="touch_preset_empty">No shared presets yet.</string>
     <string name="touch_preset_loading">Loading presets…</string>
     <string name="touch_preset_vote">Upvote</string>

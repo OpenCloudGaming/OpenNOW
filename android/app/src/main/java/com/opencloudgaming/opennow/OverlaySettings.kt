@@ -136,7 +136,7 @@ internal fun OverlaySettings(settings: AppSettings, search: String, update: (App
         }
     }
     SearchableSettingsSection(search, stringResource(R.string.settings_section_status_bar),
-        "overlay", "performance monitor", "position", "stats", "layout", "lock", "status bar") {
+        "overlay", "performance monitor", "position", "stats", "layout", "lock", "status bar", "warnings", "ping", "latency", "packet loss", "jitter") {
         Box(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = .46f), RoundedCornerShape(16.dp))
             .padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -147,6 +147,9 @@ internal fun OverlaySettings(settings: AppSettings, search: String, update: (App
         }
         SettingSwitch(stringResource(R.string.settings_show_stats), settings.showStatsOnLaunch) {
             update(settings.copy(showStatsOnLaunch = it))
+        }
+        SettingSwitch(stringResource(R.string.settings_remove_warnings), settings.hideStreamWarnings) {
+            update(settings.copy(hideStreamWarnings = it))
         }
         ControlNavigationRow(stringResource(R.string.overlay_edit), { positioning = true },
             leadingIcon = Icons.Outlined.OpenWith, enabled = enabled && !appearance.locked)

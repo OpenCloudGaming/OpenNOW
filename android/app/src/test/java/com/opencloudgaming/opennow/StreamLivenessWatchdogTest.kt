@@ -7,6 +7,70 @@ import org.junit.Test
 
 class StreamLivenessWatchdogTest {
     @Test
+    fun tvKeepsConnectedPeerThroughLossAndRequestsCleanFrameWhenDeliveryImproves() {
+        val watchdog = newStreamLivenessWatchdog(androidTvProfile = true)
+        val gate = StreamPacketLossRecoveryGate()
+        watchdog.markConnected(0)
+        watchdog.observe(0, bytesReceived = 100, framesDecoded = 360, connected = true)
+        // Per-second raw video counters from the TV after its last decoded frame.
+        val lost = listOf(102, 118, 188, 144, 151, 128, 48, 38, 37, 28, 4, 44, 41, 39)
+        val received = listOf(93, 84, 63, 69, 81, 75, 112, 114, 115, 113, 126, 108, 118, 124)
+        lost.indices.forEach { i ->
+            gate.observe(
+                StreamRuntimeStats(
+                    packetsLostDelta = lost[i].toLong(), packetsReceivedDelta = received[i].toLong(), receivedFps = 0,
+                ),
+                recoveryEligible = true,
+            )
+            val action = watchdog.observe((i + 1) * 1000L, 200L + i, 360, true, gate.lossBlockingFrames)
+            assertFalse(action is StreamLivenessAction.RestartTransport)
+        }
+        assertTrue(watchdog.waitingForLossRecovery)
+        assertTrue(watchdog.recoveringVideo)
+        val clean = StreamRuntimeStats(packetsLostDelta = 0, packetsReceivedDelta = 120, receivedFps = 0)
+        gate.observe(clean, recoveryEligible = true)
+        assertFalse(gate.lossBlockingFrames)
+        assertTrue(watchdog.observe(15_000, 300, 360, true, gate.lossBlockingFrames) is StreamLivenessAction.RequestKeyframe)
+        assertEquals(StreamLivenessAction.None, watchdog.observe(16_000, 400, 361, true))
+        assertFalse(watchdog.waitingForLossRecovery)
+        assertFalse(watchdog.recoveringVideo)
+    }
+
+    @Test
+    fun firstFrameAndPlaybackShareOneBoundedLossWindow() {
+        val watchdog = newStreamLivenessWatchdog(androidTvProfile = true)
+        val startup = FirstVideoFrameWatchdog(firstVideoFrameRecoveryTimeoutMs(androidTvProfile = true))
+        watchdog.markConnected(0)
+        for (second in 0L..28L) {
+            val now = second * 1000
+            val bytes = (second + 1) * 1000
+            val action = watchdog.observe(now, bytes, 0, true, lossBlockingFrames = second >= 2)
+            assertEquals(second == 28L, action is StreamLivenessAction.RestartTransport)
+            assertEquals(second == 28L, startup.shouldRecover(now, bytes, true, watchdog.waitingForLossRecovery))
+        }
+    }
+
+    @Test
+    fun lossGraceEndsOnDeadTransportDisconnectOrFailedKeyframe() {
+        val watchdog = newStreamLivenessWatchdog(androidTvProfile = true)
+        fun stall() {
+            watchdog.markConnected(0)
+            watchdog.observe(13_000, 100, 0, true, lossBlockingFrames = true)
+            assertTrue(watchdog.waitingForLossRecovery)
+        }
+        stall()
+        assertTrue(watchdog.observe(14_000, 100, 0, true) is StreamLivenessAction.RestartTransport)
+        stall()
+        watchdog.observe(14_000, 200, 0, false)
+        assertFalse(watchdog.waitingForLossRecovery)
+        stall()
+        // The 13s request is still within the keyframe interval. Do not send a second burst.
+        assertEquals(StreamLivenessAction.None, watchdog.observe(14_000, 200, 0, true))
+        assertTrue(watchdog.observe(16_000, 250, 0, true) is StreamLivenessAction.RequestKeyframe)
+        assertTrue(watchdog.observe(19_000, 300, 0, true) is StreamLivenessAction.RestartTransport)
+    }
+
+    @Test
     fun decodedResolutionTrackerAcceptsInitialAndRuntimeModeChanges() {
         val tracker = DecodedResolutionTracker()
 

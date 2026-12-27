@@ -28,6 +28,7 @@ internal fun AndroidTouchSettings.withInputPreferencesFrom(input: AndroidTouchSe
         mousePad = input.mousePad,
         mouseWithTouchController = input.mouseWithTouchController,
         keyboardModeEnabled = input.keyboardModeEnabled,
+        mouseTapToClick = input.mouseTapToClick,
         mouseDirectClick = input.mouseDirectClick,
         mouseButtonDragEnabled = input.mouseButtonDragEnabled,
         experimentalSlideDirectClick = input.experimentalSlideDirectClick,
@@ -43,8 +44,8 @@ internal fun AppSettings.createGameTouchLayout(gameKey: String, name: String): A
     return addGameTouchLayout(gameKey, name, touchSettingsFor(profile.selected))
 }
 
-internal fun GameTouchLayout.shareCode(): String =
-    exportTouchPresetJson(TouchControlPreset(id, name, controls.withInputPreferencesFrom(AndroidTouchSettings())))
+internal fun GameTouchLayout.shareCode(): TouchShareCode =
+    TouchControlPreset(id, name, controls.withInputPreferencesFrom(AndroidTouchSettings())).shareText()
 
 internal fun AppSettings.addGameTouchLayout(gameKey: String, name: String, controls: AndroidTouchSettings): AppSettings {
     val cleanName = cleanLayoutName(name)

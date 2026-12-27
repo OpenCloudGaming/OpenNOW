@@ -260,9 +260,9 @@ object NativeStreamInputRouter {
     private var directClickMode = DirectClickMode.Off
     private val externalMouseDirectClick get() = directClickMode == DirectClickMode.FingersAndMouse
     @Volatile
-    private var experimentalSlideDirectClick = false
+    private var mouseTapToClick = true
     @Volatile
-    private var touchMouseButtonsEnabled = true
+    private var experimentalSlideDirectClick = false
     @Volatile
     private var decodedStreamResolution = 0 to 0
     @Volatile
@@ -318,7 +318,7 @@ object NativeStreamInputRouter {
      */
     @Volatile
     private var nativeTouchEnabled = false
-    private val touchSlots = TouchSlotAllocator()
+    private val nativeTouches = NativeTouchDispatcher { records -> client?.sendNativeTouch(records) == true }
 
     internal fun attach(
         next: NativeStreamClient,
@@ -326,6 +326,7 @@ object NativeStreamInputRouter {
         mouseOutput: TouchMouseOutput = NativeTouchMouseOutput(next),
     ) {
         if (client !== next) {
+            nativeTouches.cancelAll()
             controllerMouseShortcut.reset()
             touchMouseState.reset(touchMouseOutput)
         }
@@ -353,7 +354,7 @@ object NativeStreamInputRouter {
         controllerMouseShortcut.reset()
         client?.releasePhysicalInputForLifecycle(reason)
         touchMouseState.reset(touchMouseOutput)
-        releaseAllNativeTouches()
+        nativeTouches.cancelAll()
         nativeUiTouchRouting.endPointerGesture()
     }
 
@@ -364,24 +365,22 @@ object NativeStreamInputRouter {
         }
     }
 
-    internal fun setMouseDirectClick(mode: DirectClickMode, experimentalSlideDirectClick: Boolean = false) {
+    internal fun setMouseDirectClick(
+        mode: DirectClickMode,
+        experimentalSlideDirectClick: Boolean = false,
+        mouseTapToClick: Boolean = true,
+    ) {
+        this.mouseTapToClick = mouseTapToClick
         directClickMode = mode
         this.experimentalSlideDirectClick = experimentalSlideDirectClick
         touchMouseState.reset(touchMouseOutput)
-    }
-
-    /** K&M overlay buttons own clicks; background fingers only position the cursor. */
-    fun setTouchMouseButtonsEnabled(enabled: Boolean) {
-        if (touchMouseButtonsEnabled == enabled) return
-        touchMouseState.reset(touchMouseOutput)
-        touchMouseButtonsEnabled = enabled
     }
 
     fun setNativeTouchEnabled(enabled: Boolean) {
         if (nativeTouchEnabled == enabled) return
         nativeTouchEnabled = enabled
         // Leaving the mode mid-gesture would otherwise strand whatever fingers are down.
-        releaseAllNativeTouches()
+        nativeTouches.cancelAll()
         nativeUiTouchRouting.endPointerGesture()
         touchMouseState.reset(touchMouseOutput)
     }
@@ -392,7 +391,7 @@ object NativeStreamInputRouter {
             if (decodedStreamResolution != next) {
                 // End held gestures before the host starts accepting input in the new resolution.
                 touchMouseState.reset(touchMouseOutput)
-                releaseAllNativeTouches()
+                nativeTouches.cancelAll()
             }
             decodedStreamResolution = next
         }
@@ -432,7 +431,7 @@ object NativeStreamInputRouter {
             // A system/menu action can open app UI while a native game touch is still held. The
             // host will not receive that finger's eventual UP once UI routing takes over, so cancel
             // it at the transition instead of leaving a stuck press in the game.
-            releaseAllNativeTouches()
+            nativeTouches.cancelAll()
             touchMouseState.reset(touchMouseOutput)
             client?.releasePhysicalInputForLifecycle("stream-ui-opened")
         }
@@ -550,6 +549,8 @@ object NativeStreamInputRouter {
         ) {
             return false
         }
+        // A fresh gesture can start on the HUD after Android skipped the previous UP.
+        if (isNativeTouch && event.actionMasked == MotionEvent.ACTION_DOWN) nativeTouches.cancelAll()
         updateNativeUiTouchPointers(event, width, height)
         // Compose and AndroidView can receive different subsets of a multi-touch gesture.
         // Route Finger Mouse from the original event while views still receive HUD presses.
@@ -571,21 +572,25 @@ object NativeStreamInputRouter {
         !sendsFingerMouseAlongsideViews(event) && !nativeUiTouchRouting.hasOwnedPointer()
 
     fun dispatchTouch(event: MotionEvent, width: Int, height: Int, eventOriginInRoot: Offset? = null): Boolean {
-        val current = client ?: return false
-        if (streamUiActive) return false
+        if (client == null || streamUiActive) return false
         val isFinger = event.isFingerTouchEvent()
         val isDirectClick = if (isFinger) directClickMode != DirectClickMode.Off
             else externalMouseDirectClick && event.isExternalMousePointerEvent()
         if (!isFinger && !isDirectClick) return false
-        if (eventOriginInRoot != null && sendsFingerMouseAlongsideViews(event)) return false
+        // During native capture the activity owns the full pointer list. A view can
+        // receive a split copy (even a second DOWN) when another finger touches the HUD.
+        if (eventOriginInRoot != null) {
+            if (isFinger && nativeTouchEnabled && captureAllTouch) return false
+            if (sendsFingerMouseAlongsideViews(event)) return false
+        }
         updateNativeUiTouchPointers(event, width, height, eventOriginInRoot)
         if (nativeTouchEnabled && isFinger) {
             val videoBounds = inputLayout?.videoBounds(eventOriginInRoot)
             if (videoBounds == null) {
-                releaseAllNativeTouches()
+                nativeTouches.cancelAll()
                 return false
             }
-            return dispatchNativeTouch(event, current, videoBounds)
+            return nativeTouches.dispatch(event, videoBounds, nativeUiTouchRouting.ownedPointers())
         }
         // Direct click must respect the finger-mouse gate too. External mouse/touchpad input
         // remains independent, including when background fingers are blocked by the controller.
@@ -600,107 +605,15 @@ object NativeStreamInputRouter {
             enabled = if (isDirectClick) videoBounds != null else touchMouseEnabled && width > 0 && height > 0,
             client = touchMouseOutput ?: return false,
             ignoredPointerIds = nativeUiTouchRouting.ownedPointers(),
+            buttonsEnabled = !isFinger || mouseTapToClick,
             directClick = isDirectClick,
             experimentalSlideDirectClick = experimentalSlideDirectClick && isFinger,
-            buttonsEnabled = touchMouseButtonsEnabled || !isFinger,
             width = width,
             height = height,
             videoBounds = videoBounds,
             decodedStreamWidth = decodedResolution.first,
             decodedStreamHeight = decodedResolution.second,
         )
-    }
-
-    /**
-     * Forwards every finger as native touch, so the host presents a digitizer and touch-aware games
-     * switch to their own mobile UI. Unlike the cursor paths this keeps no per-gesture state of its
-     * own — the only thing carried across events is the pointer-id to slot mapping.
-     */
-    private fun dispatchNativeTouch(
-        event: MotionEvent,
-        client: NativeStreamClient,
-        videoBounds: StreamVideoBounds,
-    ): Boolean {
-        val phase = when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> TouchPhase.DOWN
-            MotionEvent.ACTION_MOVE -> TouchPhase.MOVE
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> TouchPhase.UP
-            MotionEvent.ACTION_CANCEL -> TouchPhase.CANCEL
-            else -> return false
-        }
-
-        // Android reports which pointer changed only for the down/up actions; a MOVE carries fresh
-        // positions for every finger at once, and all of them belong in the batch.
-        val indices = if (phase == TouchPhase.MOVE || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            0 until event.pointerCount
-        } else {
-            val index = if (event.actionMasked == MotionEvent.ACTION_DOWN) 0 else event.actionIndex
-            index..index
-        }
-
-        fun recordsAt(historyIndex: Int?): Pair<Boolean, List<TouchRecord>> {
-            var hasGameTouchPointer = false
-            val pointers = indices.mapNotNull { index ->
-                if (index !in 0 until event.pointerCount) return@mapNotNull null
-                val pointerId = event.getPointerId(index)
-                // Fingers on our own chrome belong to the overlay, not the game.
-                if (nativeUiTouchRouting.ownsPointer(pointerId)) return@mapNotNull null
-                hasGameTouchPointer = true
-
-                TouchPointerSample(
-                    pointerId = pointerId,
-                    x = historyIndex?.let { event.getHistoricalX(index, it) } ?: event.getX(index),
-                    y = historyIndex?.let { event.getHistoricalY(index, it) } ?: event.getY(index),
-                    radiusX = (historyIndex?.let { event.getHistoricalTouchMajor(index, it) }
-                        ?: event.getTouchMajor(index)) / 2f,
-                    radiusY = (historyIndex?.let { event.getHistoricalTouchMinor(index, it) }
-                        ?: event.getTouchMinor(index)) / 2f,
-                )
-            }
-            if (pointers.isEmpty()) return hasGameTouchPointer to emptyList()
-            return hasGameTouchPointer to buildTouchBatch(
-                allocator = touchSlots,
-                phase = phase,
-                pointers = pointers,
-                videoBounds = videoBounds,
-            )
-        }
-
-        // Android batches several digitizer samples into one MOVE under load. Jumping directly to
-        // the current coordinate makes a fast drag freeze at DOWN and then teleport, while a slow
-        // drag looks fine. Feed the history oldest-first; the client's latest-state limiter sends
-        // the leading position immediately and retains only the newest trailing position.
-        val historyIndices: List<Int?> = if (phase == TouchPhase.MOVE) {
-            (0 until event.historySize).map<Int, Int?> { it } + null
-        } else {
-            listOf(null)
-        }
-        var handled = false
-        var sent = false
-        historyIndices.forEach { historyIndex ->
-            val (hasGameTouchPointer, records) = recordsAt(historyIndex)
-            handled = handled || hasGameTouchPointer
-            if (records.isNotEmpty()) sent = client.sendNativeTouch(records) || sent
-        }
-        return sent || handled
-    }
-
-    /**
-     * Lifts every finger the host still believes is down. Called when touch is turned off or the
-     * session is interrupted, because in neither case will the platform deliver the missing UP.
-     */
-    private fun releaseAllNativeTouches() {
-        val current = client
-        val pointerIds = touchSlots.activePointerIds()
-        if (current != null && pointerIds.isNotEmpty()) {
-            val records = pointerIds.mapNotNull { pointerId ->
-                touchSlots.release(pointerId)?.let { slot ->
-                    TouchRecord(slot = slot, phase = TouchPhase.CANCEL, x = 0, y = 0)
-                }
-            }
-            if (records.isNotEmpty()) current.sendNativeTouch(records)
-        }
-        touchSlots.clear()
     }
 
     fun dispatchExternalMouseTouch(event: MotionEvent, width: Int, height: Int): Boolean {
@@ -1213,6 +1126,7 @@ object NativeStreamInputRouter {
             }
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_CANCEL -> {
+                nativeTouches.cancelAll()
                 nativeUiTouchRouting.endPointerGesture()
             }
         }

@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -59,13 +60,32 @@ internal fun CommunityTouchPresets(
             finally { refreshing = false }
         }
     }
+    var query by rememberSaveable { mutableStateOf("") }
+    val matches = remember(entries, query) {
+        val term = query.trim()
+        if (term.isEmpty()) entries.orEmpty() else entries.orEmpty().filter { preset ->
+            preset.name.contains(term, ignoreCase = true) ||
+                preset.author?.contains(term, ignoreCase = true) == true ||
+                preset.description.contains(term, ignoreCase = true) ||
+                preset.genre.contains(term, ignoreCase = true)
+        }
+    }
     LazyColumn(modifier, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            NativeSearchField(
+                query = query,
+                onQueryChange = { query = it },
+                placeholder = stringResource(R.string.touch_preset_search),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         if (failed) item {
             ControlActionRow(stringResource(R.string.touch_preset_failed), stringResource(R.string.touch_preset_retry), { attempt++ })
         } else if (entries == null) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         else if (entries.isNullOrEmpty()) item { Text(stringResource(R.string.touch_preset_empty)) }
-        items(entries.orEmpty(), key = { it.id }) { item ->
+        else if (matches.isEmpty()) item { Text(stringResource(R.string.touch_preset_no_matches)) }
+        items(matches, key = { it.id }) { item ->
             ControlSection("") {
                 Text(item.name, style = MaterialTheme.typography.titleMedium)
                 item.author?.let {

@@ -36,6 +36,7 @@ internal fun BoxScope.PartnerStreamOverlay(
     openProviderMenu: () -> Unit,
     onExit: () -> Unit,
     controllerMouse: (() -> Unit)? = null,
+    capture: StreamCaptureActions? = null,
 ) {
     val openMenu by rememberUpdatedState {
         if (overlay == null) {
@@ -107,6 +108,7 @@ internal fun BoxScope.PartnerStreamOverlay(
             )
         }
     }
+    StreamRecordingIndicator(capture?.recordingPhase)
     if (moving) {
         Button(onClick = { show(null) }, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp)) {
             Text(stringResource(R.string.stream_panel_done))
@@ -155,6 +157,7 @@ internal fun BoxScope.PartnerStreamOverlay(
                     }
                 }
                 StreamControlsPage.Main -> {
+                    if (capture != null) item { StreamCaptureButtons(capture, tone) }
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
                             OutlinedButton(

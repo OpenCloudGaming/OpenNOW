@@ -3,15 +3,22 @@ package com.opencloudgaming.opennow.xbox.webrtc
 import android.content.Context
 import android.media.AudioAttributes
 import android.util.Log
+import com.opencloudgaming.opennow.StreamCaptureController
+import com.opencloudgaming.opennow.StreamSettings
 import com.opencloudgaming.opennow.StreamVideoSurface
+import com.opencloudgaming.opennow.streamResolutionPixels
 import com.opencloudgaming.opennow.xbox.api.RemoteIceCandidate
 import com.opencloudgaming.opennow.xbox.api.XCloudApiClient
 import com.opencloudgaming.opennow.xbox.input.ControlAndMessageChannels
+import com.opencloudgaming.opennow.xbox.input.XboxKeyboard
 import com.opencloudgaming.opennow.xbox.input.GamepadInputHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -57,9 +64,7 @@ class XCloudWebRtcClient(
     private val scope: CoroutineScope,
     private val renderer: StreamVideoSurface,
     private val inputHandler: GamepadInputHandler,
-    private val width: Int,
-    private val height: Int,
-    private val maxBitrateKbps: Int,
+    private val settings: StreamSettings,
     private val rumbleEnabled: Boolean = true,
     private val isHudEnabled: () -> Boolean,
     private val onStats: (StreamStats) -> Unit,
@@ -74,8 +79,16 @@ class XCloudWebRtcClient(
     private var peerConnection: PeerConnection? = null
     private var chat: DataChannel? = null
     private var channels: ControlAndMessageChannels? = null
+    internal val keyboard = XboxKeyboard { channels?.sendKeyboardReply(it) }
     private var audioDeviceModule: JavaAudioDeviceModule? = null
+    // Serialize sink changes with disposal, away from input dispatch and WebRTC callbacks.
+    private val mediaDispatcher = Dispatchers.IO.limitedParallelism(1)
     private var activeVideoTrack: VideoTrack? = null
+    private var activeAudioTrack: AudioTrack? = null
+    internal val capture = StreamCaptureController(
+        context.applicationContext, eglBase, renderer = { renderer }, sourceSettings = { settings },
+        requestAudioUpdate = ::requestRecordingAudioUpdate,
+    )
 
     private var host: String = ""
     private var gsToken: String = ""
@@ -166,10 +179,16 @@ class XCloudWebRtcClient(
         )
 
         // Create xCloud's 4 DataChannels with their required subprotocols
+        val (width, height) = streamResolutionPixels(settings)
         val chCoordinator = ControlAndMessageChannels(
             width = width,
             height = height,
             inputHandler = inputHandler,
+            onKeyboard = { id, content ->
+                scope.launch(Dispatchers.Main) {
+                    if (!closed.get()) keyboard.receive(id, content)
+                }
+            },
             analogMinIntervalMs = 8L,
             rumbleEnabled = rumbleEnabled,
         )
@@ -193,7 +212,7 @@ class XCloudWebRtcClient(
         })?.let { chCoordinator.attachMessageChannel(it) }
 
         val offer = createOfferSuspend(pc)
-        val mungedOffer = SdpMunger.preferH264AndSetBitrate(offer.description, maxBitrateKbps)
+        val mungedOffer = SdpMunger.preferH264AndSetBitrate(offer.description, settings.maxBitrateMbps * 1000)
         setLocalDescriptionSuspend(pc, SessionDescription(SessionDescription.Type.OFFER, mungedOffer))
 
         val remoteAnswerSdp = api.exchangeSdp(host, gsToken, sessionPath, mungedOffer)
@@ -220,23 +239,55 @@ class XCloudWebRtcClient(
         channels?.sendXboxGuideTap()
     }
 
-    fun close() {
+    private fun requestRecordingAudioUpdate() {
+        if (closed.get()) return
+        scope.launch(mediaDispatcher) {
+            if (!closed.get()) capture.updateAudioSink(activeAudioTrack)
+        }
+    }
+
+    private fun attachRemoteTrack(track: MediaStreamTrack?) {
+        if (track == null || closed.get()) return
+        scope.launch(mediaDispatcher) {
+            if (closed.get()) return@launch
+            when (track) {
+                is VideoTrack -> if (activeVideoTrack == null) {
+                    activeVideoTrack = track
+                    track.setEnabled(true)
+                    track.addSink(renderer)
+                }
+                is AudioTrack -> {
+                    activeAudioTrack = track
+                    capture.updateAudioSink(track)
+                }
+            }
+        }
+    }
+
+    suspend fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching { channels?.close() }
-        runCatching { chat?.dispose() }
-        runCatching { activeVideoTrack?.removeSink(renderer) }
-        activeVideoTrack = null
-        runCatching { peerConnection?.close() }
-        runCatching { peerConnection?.dispose() }
-        peerConnection = null
-        // The audio module belongs to the factory: releasing it after the factory has been disposed
-        // is a native release of a dead object, which kills the process without a Java exception.
-        runCatching { audioDeviceModule?.release() }
-        audioDeviceModule = null
-        runCatching { factory?.dispose() }
-        factory = null
-        runCatching { renderer.release() }
-        runCatching { eglBase.release() }
+        renderer.prepareForRelease()
+        capture.stopStreamRecording()
+        withContext(NonCancellable + mediaDispatcher) {
+            runCatching { channels?.close() }
+            runCatching { chat?.dispose() }
+            runCatching { activeVideoTrack?.removeSink(renderer) }
+            activeVideoTrack = null
+            capture.updateAudioSink(null)
+            activeAudioTrack = null
+            capture.awaitRecordingFinished()
+            runCatching { peerConnection?.close() }
+            runCatching { peerConnection?.dispose() }
+            peerConnection = null
+            // The audio module belongs to the factory: releasing it after the factory has been disposed
+            // is a native release of a dead object, which kills the process without a Java exception.
+            runCatching { audioDeviceModule?.release() }
+            audioDeviceModule = null
+            runCatching { factory?.dispose() }
+            factory = null
+            runCatching { renderer.release() }
+            runCatching { eglBase.release() }
+        }
     }
 
     private val peerObserver = object : PeerConnection.Observer {
@@ -270,22 +321,11 @@ class XCloudWebRtcClient(
         }
 
         override fun onTrack(transceiver: RtpTransceiver?) {
-            val track = transceiver?.receiver?.track()
-            if (!closed.get() && track is VideoTrack && activeVideoTrack == null) {
-                Log.i(TAG, "Attached remote VideoTrack to hardware SurfaceViewRenderer")
-                activeVideoTrack = track
-                track.setEnabled(true)
-                track.addSink(renderer)
-            }
+            attachRemoteTrack(transceiver?.receiver?.track())
         }
 
         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-            val track = receiver?.track()
-            if (!closed.get() && track is VideoTrack && activeVideoTrack == null) {
-                activeVideoTrack = track
-                track.setEnabled(true)
-                track.addSink(renderer)
-            }
+            attachRemoteTrack(receiver?.track())
         }
 
         override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit

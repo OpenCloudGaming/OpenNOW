@@ -119,15 +119,15 @@ internal class StreamSessionReportAccumulator(
             jitterCount += 1
             jitterTotal += value
         }
-        stats.fps?.takeIf { it > 0 }?.let { value ->
+        stats.fps?.takeIf { it >= 0 }?.let { value ->
             fpsCount += 1
             fpsTotal += value
         }
-        stats.receivedFps?.takeIf { it > 0 }?.let { value ->
+        stats.receivedFps?.takeIf { it >= 0 }?.let { value ->
             receivedFpsCount += 1
             receivedFpsTotal += value
         }
-        stats.decodedFps?.takeIf { it > 0 }?.let { value ->
+        stats.decodedFps?.takeIf { it >= 0 }?.let { value ->
             decodedFpsCount += 1
             decodedFpsTotal += value
         }
@@ -587,7 +587,9 @@ internal fun buildSessionRecommendations(
         decoderOverloadDetected ||
         averageDecoderDeficit ||
         (
-            (averageFps != null && averageFps < targetFps * 0.85) &&
+            // Slow playback alone cannot identify a decoder bottleneck when delivery also stalls.
+            (averageReceivedFps == null || averageReceivedFps >= targetFps * 0.85) &&
+                (averageFps != null && averageFps < targetFps * 0.85) &&
                 (averageDecodeMs ?: 0.0) > frameBudgetMs * 0.85
         )
     ) {

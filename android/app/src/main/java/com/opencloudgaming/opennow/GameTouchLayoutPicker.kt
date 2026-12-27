@@ -71,6 +71,7 @@ internal fun GameTouchLayoutPicker(
     checkHudSupport: suspend () -> Boolean = ::isGameTouchHudSupported,
 ) {
     val context = LocalContext.current
+    val shareScope = rememberCoroutineScope()
     var open by rememberSaveable { mutableStateOf(false) }
     var creating by rememberSaveable { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf("") }
@@ -186,13 +187,18 @@ internal fun GameTouchLayoutPicker(
                         }
                         if (selected != null) {
                             if (onAdd != null) TextButton(onClick = {
-                                val code = selected.shareCode()
-                                if (code.length <= MAX_TOUCH_PRESET_CODE) {
+                                shareScope.launch {
+                                    val code = withContext(Dispatchers.Default) { selected.shareCode() }
+                                    if (code.text.length > MAX_TOUCH_PRESET_CODE) {
+                                        Toast.makeText(context, R.string.game_touch_layout_share_too_large, Toast.LENGTH_LONG).show()
+                                        return@launch
+                                    }
+                                    if (code.omittedImages) {
+                                        Toast.makeText(context, R.string.touch_preset_without_images, Toast.LENGTH_LONG).show()
+                                    }
                                     val send = Intent(Intent.ACTION_SEND).setType("text/plain")
-                                        .putExtra(Intent.EXTRA_TEXT, code)
+                                        .putExtra(Intent.EXTRA_TEXT, code.text)
                                     context.startActivity(Intent.createChooser(send, null))
-                                } else {
-                                    Toast.makeText(context, R.string.game_touch_layout_share_too_large, Toast.LENGTH_LONG).show()
                                 }
                             }) {
                                 Text(stringResource(R.string.game_touch_layout_share))

@@ -13,6 +13,17 @@ import org.junit.Test
  */
 class SettingsPersistenceTest {
     @Test
+    fun hidingStreamWarningsIsOptInAndIndependentOfStatsVisibility() {
+        val old = OpenNowJson.decodeFromString<AppSettings>("{}")
+        assertFalse(old.hideStreamWarnings)
+        val saved = old.copy(hideStreamWarnings = true, showStatsOnLaunch = true)
+        val restored = OpenNowJson.decodeFromString<AppSettings>(OpenNowJson.encodeToString(saved))
+            .normalizedForAndroid()
+        assertTrue(restored.hideStreamWarnings)
+        assertTrue(restored.showStatsOnLaunch)
+    }
+
+    @Test
     fun clockAndWifiNameStayOffForExistingSettingsAndPersistIndependently() {
         val old = OpenNowJson.decodeFromString<AppSettings>(
             """{"streamStatsMetrics":{"fps":false,"playtime":true,"connection":false}}""",

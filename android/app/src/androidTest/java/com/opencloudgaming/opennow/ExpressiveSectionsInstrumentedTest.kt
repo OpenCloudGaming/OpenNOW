@@ -530,6 +530,8 @@ class ExpressiveSectionsInstrumentedTest {
         val settings = AppSettings()
         val overlay = androidx.compose.runtime.mutableStateOf<PartnerOverlay?>(null)
         val xbox = androidx.compose.runtime.mutableStateOf(true)
+        val phase = androidx.compose.runtime.mutableStateOf<StreamRecorderPhase?>(null)
+        var screenshots = 0
         var exited = false
         compose.setContent {
             OpenNowTheme(settings, false) {
@@ -539,6 +541,13 @@ class ExpressiveSectionsInstrumentedTest {
                         false, StreamRuntimeStats(fps = 60, pingMs = 28, resolution = "1920x1080"), model,
                         overlay.value, show = { overlay.value = it }, touchVisible = true, setTouchVisible = {},
                         setMuted = {}, openProviderMenu = {}, onExit = { exited = true },
+                        capture = if (xbox.value) StreamCaptureActions(
+                            recordingPhase = phase.value, screenshotEnabled = true, screenshotBusy = false,
+                            onScreenshot = { screenshots++ },
+                            onRecordingToggle = {
+                                phase.value = if (phase.value == null) StreamRecorderPhase.Recording else null
+                            },
+                        ) else null,
                     )
                 }
             }
@@ -553,6 +562,12 @@ class ExpressiveSectionsInstrumentedTest {
         label(R.string.xbox_guide).assertIsDisplayed()
         label(R.string.stream_panel_keyboard).assertDoesNotExist()
         capture("xbox-menu")
+        label(R.string.stream_record_start).assertIsDisplayed().performClick()
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.stream_record_active)).assertExists()
+        label(R.string.stream_screenshot).assertIsDisplayed().performClick()
+        compose.runOnIdle { check(screenshots == 1) }
+        label(R.string.stream_record_stop).performClick()
+        label(R.string.stream_record_start).assertIsDisplayed()
         label(R.string.xbox_screen_fit).performScrollTo()
         label(R.string.xbox_fit_bars).performClick()
         label(R.string.xbox_fit_stretch).assertIsDisplayed()
@@ -576,6 +591,8 @@ class ExpressiveSectionsInstrumentedTest {
         }
         label(R.string.stream_panel_keyboard).assertIsDisplayed()
         label(R.string.xbox_guide).assertDoesNotExist()
+        label(R.string.stream_record_start).assertDoesNotExist()
+        label(R.string.stream_screenshot).assertDoesNotExist()
         val list = compose.onNode(hasScrollToIndexAction())
         list.performScrollToNode(hasText(compose.activity.getString(R.string.stream_panel_steam_menu)))
         label(R.string.stream_panel_steam_menu).assertIsDisplayed()

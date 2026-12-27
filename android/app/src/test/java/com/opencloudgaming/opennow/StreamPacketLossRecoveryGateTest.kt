@@ -6,6 +6,26 @@ import org.junit.Test
 
 class StreamPacketLossRecoveryGateTest {
     @Test
+    fun onlySustainedLossWithIncompleteVideoQualifiesForExtraTime() {
+        val gate = StreamPacketLossRecoveryGate()
+        val blocked = stats(lost = 348, received = 66).copy(receivedFps = 0)
+        gate.observe(blocked, true)
+        assertFalse(gate.lossBlockingFrames)
+        gate.observe(blocked, true)
+        assertTrue(gate.lossBlockingFrames)
+        for (fps in listOf(60, null)) {
+            gate.observe(blocked.copy(receivedFps = fps), true)
+            assertFalse(gate.lossBlockingFrames)
+        }
+        gate.observe(blocked.copy(packetsReceivedDelta = 0), true)
+        assertFalse(gate.lossBlockingFrames)
+        gate.observe(blocked, false)
+        assertFalse(gate.lossBlockingFrames)
+        gate.observe(blocked, true)
+        assertFalse(gate.lossBlockingFrames)
+    }
+
+    @Test
     fun misleadingDisplayedSpikeDoesNotArmRecovery() {
         val gate = StreamPacketLossRecoveryGate(badSamplesBeforeArmed = 2)
         val misleading = stats(lost = 2, received = 141, displayedLoss = 11.221449851042701)

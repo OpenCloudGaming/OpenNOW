@@ -36,9 +36,17 @@ internal fun shouldPreferDirectSdrSurface(
         )
 }
 
+internal fun supportedSurfaceDecoder(base: String, preferred: String, supports: (String) -> Boolean): String? =
+    when {
+        supports(preferred) -> preferred
+        preferred != base && supports(base) -> base
+        else -> null
+    }
+
 internal fun sdrSurfaceDecoderConfiguration(
     codec: VideoCodec,
     approvedDecoderName: String,
+    preferredName: String,
     width: Int,
     height: Int,
     fps: Int,
@@ -48,21 +56,25 @@ internal fun sdrSurfaceDecoderConfiguration(
 ): SurfaceDecoderConfiguration? {
     if (width <= 0 || height <= 0 || fps <= 0) return null
     val mime = codec.mediaMimeType()
-    val name = LowLatencyVideoDecoder.selectStreamCodecName(approvedDecoderName, lowLatency)
-    val supported = runCatching {
-        val info = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { it.name == name }
-            ?: return@runCatching false
+    val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull() ?: return null
+    fun supports(name: String) = runCatching {
+        val info = infos.firstOrNull { it.name == name } ?: return@runCatching false
         !info.isEncoder && CodecProbe.isOpenNowHardwareDecoderAllowed(info) &&
             info.getCapabilitiesForType(mime).videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
     }.getOrDefault(false)
-    if (!supported) return null
+    val name = supportedSurfaceDecoder(approvedDecoderName, preferredName, ::supports) ?: return null
+    val useStandard = if (name == preferredName) {
+        standardLowLatency
+    } else {
+        shouldEnableMediaTekStandardLowLatency(name, fps, supportsStandardLowLatencyDecoder(name, mime))
+    }
     val format = MediaFormat.createVideoFormat(mime, width, height).apply {
         // Stream FPS is not capped to the display rate. 120/240/360 retain their exact hint.
         setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-        if (tunePerformance) LowLatencyVideoDecoder.applyStreamFormat(this, name, fps, lowLatency, standardLowLatency)
+        if (tunePerformance) LowLatencyVideoDecoder.applyStreamFormat(this, name, fps, lowLatency, useStandard)
     }
     return SurfaceDecoderConfiguration(name, format) { decoder ->
-        LowLatencyVideoDecoder.applyStreamParameters({ decoder.setParameters(it) }, lowLatency, standardLowLatency)
+        LowLatencyVideoDecoder.applyStreamParameters({ decoder.setParameters(it) }, lowLatency, useStandard)
     }
 }
 

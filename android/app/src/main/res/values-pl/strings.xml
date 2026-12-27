@@ -1162,6 +1162,8 @@
     <string name="controls_gamepad">Przyciski pada</string>
     <string name="controls_keyboard">Przyciski klawiatury i myszy</string>
     <string name="controls_selected">Wybrane · dotknij, aby dostosować</string>
+    <string name="controls_controller_lock">Blokada kontrolera</string>
+    <string name="controls_controller_lock_hint">Ignoruj stuknięcia i przesunięcia między przyciskami pada, aby gra nie przełączała się na mysz i klawiaturę.</string>
     <string name="controls_gamepad_hint">Dostosuj przyciski i drążki kontrolera</string>
     <string name="controls_keyboard_hint">Dostosuj klawisze, przyciski myszy i drążek WASD</string>
     <string name="controls_use_layout">Użyj tego układu</string>

@@ -63,6 +63,20 @@ class NativeTouchTest {
         assertFalse(limiter.hasPendingMove)
     }
 
+    @Test
+    fun liftingAndReusingAButtonSlotDoesNotSuppressTheNextDrag() {
+        val limiter = NativeTouchMoveLimiter()
+        val held = TouchRecord(0, TouchPhase.MOVE, 200, 150)
+        val drag = listOf(held, TouchRecord(1, TouchPhase.MOVE, 800, 150))
+        val latest = listOf(held, drag.last().copy(x = 810))
+        assertEquals(drag, limiter.offer(drag, 100, 8))
+        assertNull(limiter.offer(latest, 102, 8))
+        assertEquals(latest, limiter.takePendingBeforeEdge())
+        assertNull(limiter.takePendingBeforeEdge())
+        assertEquals(latest, limiter.offer(latest, 105, 8))
+        assertNull(limiter.flush(110))
+    }
+
     // -- Local UI ownership -----------------------------------------------------------------
 
     @Test
@@ -248,16 +262,35 @@ class NativeTouchTest {
     }
 
     @Test
-    fun twoFingersGetDistinctSlotsInOneBatch() {
-        val records = batch(
-            phase = TouchPhase.MOVE,
-            pointers = listOf(
-                TouchPointerSample(pointerId = 1, x = 100f, y = 100f),
-                TouchPointerSample(pointerId = 2, x = 900f, y = 500f),
-            ),
-        )
-        assertEquals(2, records.size)
-        assertEquals(setOf(0, 1), records.map { it.slot }.toSet())
+    fun heldStickSurvivesRepeatedButtonTapsAndPointerReordering() {
+        val slots = TouchSlotAllocator()
+        val stick = TouchPointerSample(7, 100f, 500f)
+        val skill = TouchPointerSample(3, 1020f, 460f)
+        assertEquals(0, batch(slots, TouchPhase.DOWN, listOf(stick)).single().slot)
+        repeat(50) {
+            assertEquals(1, batch(slots, TouchPhase.DOWN, listOf(skill)).single().slot)
+            assertTrue(batch(slots, TouchPhase.DOWN, listOf(skill)).isEmpty())
+            val move = batch(slots, TouchPhase.MOVE, listOf(skill, stick.copy(x = 110f + it)))
+            assertEquals(listOf(1, 0), move.map { it.slot })
+            assertEquals(1, batch(slots, TouchPhase.UP, listOf(skill)).single().slot)
+            assertTrue(batch(slots, TouchPhase.UP, listOf(skill)).isEmpty())
+            assertEquals(0, slots.peek(stick.pointerId))
+        }
+        assertEquals(0, batch(slots, TouchPhase.UP, listOf(stick)).single().slot)
+        assertEquals(0, slots.activeCount)
+    }
+
+    @Test
+    fun aMoveCannotReviveAReleasedFingerAlongsideAHeldStick() {
+        val slots = TouchSlotAllocator()
+        val stick = TouchPointerSample(2, 100f, 500f)
+        val button = TouchPointerSample(8, 900f, 400f)
+        batch(slots, TouchPhase.DOWN, listOf(stick, button))
+        batch(slots, TouchPhase.CANCEL, listOf(button))
+        val move = batch(slots, TouchPhase.MOVE, listOf(button, stick))
+        assertEquals(listOf(0), move.map { it.slot })
+        assertNull(slots.peek(button.pointerId))
+        assertTrue(batch(slots, TouchPhase.UP, listOf(button)).isEmpty())
     }
 
     /**
@@ -267,7 +300,10 @@ class NativeTouchTest {
     @Test
     fun aTouchOutsideThePictureIsDroppedWhilePressed() {
         // 4:3 view onto a 16:9 stream: 90px bars top and bottom, video occupies y 90..630.
+        val slots = TouchSlotAllocator()
+        batch(slots, TouchPhase.DOWN, listOf(TouchPointerSample(1, 480f, 360f)))
         val records = batch(
+            allocator = slots,
             phase = TouchPhase.MOVE,
             pointers = listOf(TouchPointerSample(pointerId = 1, x = 480f, y = 10f)),
             viewWidth = 960,
@@ -304,7 +340,10 @@ class NativeTouchTest {
     @Test
     fun coordinatesAreClampedIntoRange() {
         // Slightly outside, but within the finger's radius, so it survives and clamps.
+        val slots = TouchSlotAllocator()
+        batch(slots, TouchPhase.DOWN, listOf(TouchPointerSample(1, 8f, 360f)))
         val records = batch(
+            allocator = slots,
             phase = TouchPhase.MOVE,
             pointers = listOf(TouchPointerSample(pointerId = 1, x = -2f, y = 360f, radiusX = 40f)),
         )

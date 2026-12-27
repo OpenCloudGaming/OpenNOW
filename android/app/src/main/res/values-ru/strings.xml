@@ -1162,6 +1162,8 @@
     <string name="controls_gamepad">Кнопки геймпада</string>
     <string name="controls_keyboard">Кнопки клавиатуры и мыши</string>
     <string name="controls_selected">Выбрано · нажмите для настройки</string>
+    <string name="controls_controller_lock">Блокировка геймпада</string>
+    <string name="controls_controller_lock_hint">Игнорировать касания и свайпы между кнопками геймпада, чтобы игра не переключалась на мышь и клавиатуру.</string>
     <string name="controls_gamepad_hint">Настроить кнопки и стики контроллера</string>
     <string name="controls_keyboard_hint">Настроить клавиши, кнопки мыши и стик WASD</string>
     <string name="controls_use_layout">Использовать эту раскладку</string>

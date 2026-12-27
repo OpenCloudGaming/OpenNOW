@@ -1,9 +1,29 @@
 package com.opencloudgaming.opennow
 
+import android.os.Build
 import android.view.Window
+import android.view.WindowManager
+import androidx.activity.compose.LocalActivity
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+
+@Composable
+internal fun PreventImeWindowPan() {
+    // On modern edge-to-edge windows the IME inset moves the bar. Suppress Android's
+    // simultaneous focus pan while it animates, then restore the host's original mode.
+    val window = LocalActivity.current?.window
+    if (window != null && Build.VERSION.SDK_INT >= 30) {
+        DisposableEffect(window) {
+            val original = window.attributes.softInputMode
+            val flags = original and WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST.inv()
+            window.setSoftInputMode(flags or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            onDispose { window.setSoftInputMode(original) }
+        }
+    }
+}
 
 /** The window owns visibility; stream input, pointer capture and keep-awake remain independent. */
 internal fun applyOpenNowSystemBars(window: Window, immersive: Boolean) {

@@ -186,7 +186,7 @@ class TouchButtonCustomizationInstrumentedTest {
         val icon = encodeTouchButtonImage(source, IconCrop(64, 64))!!
         source.recycle()
         var appearance by mutableStateOf(
-            TouchButtonAppearance(customIcon = icon, sizeScale = 1.55f, shape = TouchButtonShape.Circle)
+            TouchButtonAppearance(customIcon = icon, fullSizeIcon = false, sizeScale = 1.55f, shape = TouchButtonShape.Circle)
         )
         compose.setContent {
             CompositionLocalProvider(LocalTouchButtonAppearances provides mapOf("A" to appearance)) {
@@ -209,7 +209,11 @@ class TouchButtonCustomizationInstrumentedTest {
         assertTrue((0 until face.width / 8).any {
             face.getPixel(it, face.height / 2) != outlined.getPixel(it, face.height / 2)
         })
-        compose.runOnIdle { appearance = appearance.copy(fullSizeIcon = true) }
+        // An upgraded layout has no size flag. Its image must still cover the face.
+        val legacy = OpenNowJson.decodeFromString<TouchButtonAppearance>(
+            """{"customIcon":"$icon","sizeScale":1.55,"shape":"Circle"}"""
+        )
+        compose.runOnIdle { appearance = legacy }
         face = capture()
         assertTrue(isRed(2, face.height / 2))
         assertFalse(isRed(face.width / 10, face.height / 10))

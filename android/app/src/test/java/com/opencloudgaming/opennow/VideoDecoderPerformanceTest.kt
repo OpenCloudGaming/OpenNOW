@@ -46,6 +46,29 @@ class VideoDecoderPerformanceTest {
     }
 
     @Test
+    fun mediaTekSiblingSelectionRespectsAvailabilityAndUntunedRetry() {
+        for (type in listOf("avc", "hevc", "av1")) {
+            val base = "c2.mtk.$type.decoder"
+            val variant = "$base.lowlatency"
+            assertEquals(variant, selectMediaTekDecoder(base, true) { it })
+            assertEquals(base, selectMediaTekDecoder(base, true) { null })
+            assertEquals(base, selectMediaTekDecoder(base, false) { error("untuned retry") })
+            assertEquals(variant, selectMediaTekDecoder(variant, true) { error("already selected") })
+        }
+        val other = "c2.qti.hevc.decoder"
+        assertEquals(other, selectMediaTekDecoder(other, true) { error("unrelated vendor") })
+    }
+
+    @Test
+    fun surfaceChecksStreamSizeAndRateBeforeCommittingToVariant() {
+        val base = "c2.mtk.hevc.decoder"
+        val variant = "$base.lowlatency"
+        assertEquals(variant, supportedSurfaceDecoder(base, variant) { true })
+        assertEquals(base, supportedSurfaceDecoder(base, variant) { it == base })
+        assertNull(supportedSurfaceDecoder(base, variant) { false })
+    }
+
+    @Test
     fun mediaTekStandardLowLatencyRequiresAdvertisedSupportAtSixtyFps() {
         assertTrue(
             shouldEnableMediaTekStandardLowLatency(

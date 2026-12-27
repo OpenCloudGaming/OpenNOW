@@ -1160,6 +1160,8 @@
     <string name="controls_gamepad">Gamepad-Tasten</string>
     <string name="controls_keyboard">Tastatur- und Maustasten</string>
     <string name="controls_selected">Ausgewählt · zum Anpassen tippen</string>
+    <string name="controls_controller_lock">Controller-Sperre</string>
+    <string name="controls_controller_lock_hint">Tippen und Wischen zwischen den Gamepad-Tasten ignorieren, damit das Spiel nicht zu Maus und Tastatur wechselt.</string>
     <string name="controls_gamepad_hint">Controller-Tasten und Sticks anpassen</string>
     <string name="controls_keyboard_hint">Tastaturtasten, Maustasten und WASD-Stick anpassen</string>
     <string name="controls_use_layout">Dieses Layout verwenden</string>

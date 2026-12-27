@@ -80,6 +80,8 @@ internal class StreamPacketLossRecoveryGate(
     private var consecutiveBadSamples = 0
     private var recoveryArmed = false
     private var remainingCooldownSamples = 0
+    var lossBlockingFrames = false
+        private set
 
     init {
         require(badSamplesBeforeArmed > 0)
@@ -89,12 +91,14 @@ internal class StreamPacketLossRecoveryGate(
     }
 
     fun reset() {
+        lossBlockingFrames = false
         consecutiveBadSamples = 0
         recoveryArmed = false
         remainingCooldownSamples = 0
     }
 
     fun observe(stats: StreamRuntimeStats, recoveryEligible: Boolean): Boolean {
+        lossBlockingFrames = false
         if (!recoveryEligible) {
             consecutiveBadSamples = 0
             recoveryArmed = false
@@ -111,6 +115,7 @@ internal class StreamPacketLossRecoveryGate(
         if (rawLossPct >= lossThresholdPct) {
             consecutiveBadSamples += 1
             if (consecutiveBadSamples >= badSamplesBeforeArmed) recoveryArmed = true
+            lossBlockingFrames = recoveryArmed && received > 0L && stats.receivedFps == 0
             return false
         }
 

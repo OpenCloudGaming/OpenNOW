@@ -10,6 +10,26 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NvstAudioOutputInstrumentedTest {
+    @Test fun burstDrainsDuringIdleTicksWithRecordingTap() {
+        var decodedBytes = 0
+        val output = NvstAudioOutput(lowLatencyGameAudio = true) { decodedBytes += it.remaining() }
+        try {
+            val packets = 6 // 120 ms fills the minimum track plus the bounded queue.
+            repeat(packets) { index ->
+                val silence = byteArrayOf(0xf8.toByte(), 0xff.toByte(), 0xfe.toByte())
+                output.feed(ByteBuffer.wrap(silence), index * 20_000L, muted = true)
+            }
+            val deadline = SystemClock.elapsedRealtime() + 1_000
+            while (SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(5)
+                output.drain()
+            }
+            assertEquals(packets * 960 * 4, decodedBytes)
+        } finally { output.close() }
+        val summary = NativeInputDiagnostics.snapshot().lineSequence().first { it.startsWith("nvst.audio-summary ") }
+        assertTrue(summary, summary.contains("droppedOpusPackets=0 droppedPcmBytes=0 pendingPcmBytes=0 "))
+    }
+
     @Test fun finalOpusPacketDrainsWithoutAnotherNetworkPacketAcrossRestart() {
         repeat(3) {
             var decodedBytes = 0

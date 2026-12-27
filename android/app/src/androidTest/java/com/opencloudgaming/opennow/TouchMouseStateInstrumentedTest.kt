@@ -40,7 +40,6 @@ class TouchMouseStateInstrumentedTest {
             router.attach(client, StreamInputLayout(), output)
             try {
                 router.setTouchMouseEnabled(true)
-                router.setTouchMouseButtonsEnabled(false)
                 router.setMouseDirectClick(DirectClickMode.Off)
                 router.setTouchControllerVisible(true)
                 router.setTouchControllerPassthroughBound("fire", 440, 80, 620, 150)
@@ -87,11 +86,35 @@ class TouchMouseStateInstrumentedTest {
                     assertTrue(output.buttons.isEmpty())
                     output.moves.clear()
                 }
+                assertEquals(0, output.taps)
+
+                // Turning Direct click off keeps ordinary taps at the current cursor.
+                router.setMouseDirectClick(DirectClickMode.FingersOnly)
+                router.setMouseDirectClick(DirectClickMode.Off)
+                send(MotionEvent.ACTION_DOWN, 2000, button)
+                send(MotionEvent.ACTION_UP, 2040, button)
+                assertEquals(0, output.taps)
+                send(MotionEvent.ACTION_DOWN, 2100, aim)
+                send(MotionEvent.ACTION_UP, 2140, aim)
+                assertEquals(1, output.taps)
+                assertTrue(output.moves.isEmpty())
+
+                router.setMouseDirectClick(DirectClickMode.Off, mouseTapToClick = false)
+                for (time in listOf(3000L, 3100L)) {
+                    send(MotionEvent.ACTION_DOWN, time, aim)
+                    send(MotionEvent.ACTION_UP, time + 40, aim)
+                }
+                send(MotionEvent.ACTION_DOWN, 3200, aim)
+                send(MotionEvent.ACTION_MOVE, 3220, 0 to 460f)
+                send(MotionEvent.ACTION_UP, 3240, 0 to 460f)
+                assertEquals(listOf(60 to 0), output.moves)
+                assertEquals(1, output.taps)
+                assertTrue(output.buttons.isEmpty())
             } finally {
+                router.setMouseDirectClick(DirectClickMode.Off)
                 router.setCaptureAllTouch(false)
                 router.setTouchControllerVisible(false)
                 router.setTouchMouseEnabled(false)
-                router.setTouchMouseButtonsEnabled(true)
                 router.detach(client)
                 client.release()
             }
@@ -382,7 +405,7 @@ class TouchMouseStateInstrumentedTest {
         assertTrue(output.buttons.isEmpty())
     }
 
-    @Test fun keyboardMouseTapsAndRepeatedDragsOnlyMoveTheCursor() {
+    @Test fun cursorOnlyTapsAndRepeatedDragsOnlyMoveTheCursor() {
         val output = Output()
         val state = TouchMouseState()
         // A tap followed immediately by a drag used to arm double-tap dragging.
@@ -404,7 +427,7 @@ class TouchMouseStateInstrumentedTest {
         assertEquals(0, output.rightTaps)
     }
 
-    @Test fun keyboardMouseDirectPositioningNeverPressesOrReleasesAButton() {
+    @Test fun cursorOnlyDirectPositioningNeverPressesOrReleasesAButton() {
         val output = Output()
         val state = TouchMouseState()
         state.event(output, MotionEvent.ACTION_DOWN, 1000, direct = true)
@@ -418,7 +441,7 @@ class TouchMouseStateInstrumentedTest {
         assertEquals(0, output.taps)
     }
 
-    @Test fun keyboardMouseTwoFingerScrollKeepsClicksDisabled() {
+    @Test fun cursorOnlyTwoFingerScrollKeepsClicksDisabled() {
         val output = Output()
         val state = TouchMouseState()
         state.event(output, MotionEvent.ACTION_DOWN, 1000)

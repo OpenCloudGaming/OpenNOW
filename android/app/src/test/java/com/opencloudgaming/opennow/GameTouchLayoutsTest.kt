@@ -86,7 +86,7 @@ class GameTouchLayoutsTest {
             it.withGeneratedHud(listOf(GeneratedHudButton("Jump", "space", 0.85f, 0.65f)))
         }
         val shared = edited.gameTouchLayouts.getValue(firstKey).selected!!
-        val imported = importTouchPreset(shared.shareCode())!!
+        val imported = importTouchPreset(shared.shareCode().text)!!
         val settings = edited.addGameTouchLayout(secondKey, imported.name, imported.controls)
         val saved = settings.gameTouchLayouts.getValue(secondKey).selected!!
 

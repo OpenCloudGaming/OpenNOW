@@ -1,9 +1,6 @@
 package com.opencloudgaming.opennow
 
-import android.os.Build
-import android.view.WindowManager
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -277,17 +274,7 @@ internal fun GlassSearchBar(
         onClose()
     }
     BackHandler(onBack = dismiss)
-    // On modern edge-to-edge windows the IME inset moves the bar. Suppress Android's
-    // simultaneous focus pan while it animates, then restore the host's original mode.
-    val window = LocalActivity.current?.window
-    if (window != null && Build.VERSION.SDK_INT >= 30) {
-        DisposableEffect(window) {
-            val original = window.attributes.softInputMode
-            val flags = original and WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST.inv()
-            window.setSoftInputMode(flags or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
-            onDispose { window.setSoftInputMode(original) }
-        }
-    }
+    PreventImeWindowPan()
     Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
         .padding(horizontal = 14.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
         BoxWithConstraints(Modifier.widthIn(max = 520.dp).fillMaxWidth().clip(CircleShape)) {

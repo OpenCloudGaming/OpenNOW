@@ -2882,6 +2882,9 @@
                 "keyboardModeEnabled": {
                     "type": "boolean"
                 },
+                "keyboardSprintLock": {
+                    "type": "boolean"
+                },
                 "keyboardButtons": {
                     "type": "array",
                     "items": {
@@ -3300,6 +3303,15 @@
                             "type": "null"
                         }
                     ]
+                },
+                "opacity": {
+                    "type": "number"
+                },
+                "outlineOpacity": {
+                    "type": "number"
+                },
+                "fullSizeIcon": {
+                    "type": "boolean"
                 }
             },
             "required": [],

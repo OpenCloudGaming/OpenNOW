@@ -5,6 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TouchMouseRoutingTest {
+    @Test fun tapToClickDefaultsOnAndStaysOffAcrossSavedLayoutsAndPresets() {
+        val legacy = OpenNowJson.decodeFromString<AppSettings>("""{"androidTouch":{"mousePad":true}}""")
+        assertTrue(legacy.androidTouch.mouseTapToClick)
+        val settings = legacy.createGameTouchLayout("game", "Aim")
+        val layout = settings.gameTouchLayouts.getValue("game").selected!!
+        val updated = settings.updateTouchLayout("game", layout.id) { it.copy(mouseTapToClick = false) }
+        val restored = OpenNowJson.decodeFromString<AppSettings>(OpenNowJson.encodeToString(updated)).normalizedForAndroid()
+        assertFalse(restored.androidTouch.mouseTapToClick)
+        assertFalse(restored.touchSettingsFor(layout).mouseTapToClick)
+        assertFalse(restored.androidTouch.applyingTouchPreset(newTouchPreset("Other", legacy.androidTouch)).mouseTapToClick)
+    }
+
     @Test fun combinedSlideDirectClickIsOptInAndPersistsWithoutChangingWithLayouts() {
         val legacy = OpenNowJson.decodeFromString<AppSettings>("""{"androidTouch":{"mouseDirectClick":true}}""")
         assertFalse(legacy.androidTouch.experimentalSlideDirectClick)

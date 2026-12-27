@@ -57,6 +57,14 @@ internal class NativeTouchMoveLimiter {
         return snapshot
     }
 
+    // A slot can be reused immediately. Deliver the old snapshot before the edge, but
+    // never use its coordinates or deadline to suppress the next contact's first move.
+    fun takePendingBeforeEdge(): List<TouchRecord>? {
+        val snapshot = pending
+        reset()
+        return snapshot
+    }
+
     fun reset() {
         lastSentAtMs = null
         lastSent = null

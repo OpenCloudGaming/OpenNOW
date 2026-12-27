@@ -1161,6 +1161,8 @@
     <string name="controls_gamepad">Botões do comando</string>
     <string name="controls_keyboard">Botões de teclado e rato</string>
     <string name="controls_selected">Selecionado · toque para personalizar</string>
+    <string name="controls_controller_lock">Bloqueio do comando</string>
+    <string name="controls_controller_lock_hint">Ignorar toques e deslizes entre os botões do comando para que o jogo não mude para o rato e o teclado.</string>
     <string name="controls_gamepad_hint">Personalizar botões e manípulos do comando</string>
     <string name="controls_keyboard_hint">Personalizar teclas, botões do rato e manípulo WASD</string>
     <string name="controls_use_layout">Usar esta disposição</string>

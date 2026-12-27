@@ -734,6 +734,7 @@
     <string name="settings_hide_stream_buttons">Hide stream buttons</string>
     <string name="settings_stream_keyboard_button">On-screen keyboard button</string>
     <string name="settings_stream_keyboard_button_desc">Shows a compact keyboard icon in the stream status bar.</string>
+    <string name="settings_remove_warnings">Remove warnings</string>
     <string name="settings_show_stats">Show status bar by default</string>
     <string name="settings_stats_position">Stats overlay position</string>
     <string name="settings_hide_server_selector">Hide server selector</string>

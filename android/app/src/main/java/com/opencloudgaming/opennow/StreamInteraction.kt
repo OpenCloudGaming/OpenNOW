@@ -365,51 +365,74 @@ internal class StreamLivenessWatchdog(
     private var lastFramesDecoded: Long? = null
     private var lastKeyframeRequestAtMs = Long.MIN_VALUE
     private var keyframeAttempts = 0
+    private var lastBlockedAtMs: Long? = null
+    var waitingForLossRecovery = false
+        private set
+    val recoveringVideo: Boolean get() = keyframeAttempts > 0
     var latestObservationProgressed: Boolean = false
         private set
+
+    private fun clearStall() {
+        lastBlockedAtMs = null
+        waitingForLossRecovery = false
+        lastKeyframeRequestAtMs = Long.MIN_VALUE
+        keyframeAttempts = 0
+    }
 
     fun reset() {
         lastProgressAtMs = null
         lastBytesReceived = null
         lastFramesDecoded = null
-        lastKeyframeRequestAtMs = Long.MIN_VALUE
-        keyframeAttempts = 0
+        clearStall()
         latestObservationProgressed = false
     }
 
     fun markConnected(nowMs: Long) {
         lastProgressAtMs = nowMs
-        lastKeyframeRequestAtMs = Long.MIN_VALUE
-        keyframeAttempts = 0
+        clearStall()
     }
 
-    fun observe(nowMs: Long, bytesReceived: Long?, framesDecoded: Long?, connected: Boolean): StreamLivenessAction {
+    fun observe(
+        nowMs: Long,
+        bytesReceived: Long?,
+        framesDecoded: Long?,
+        connected: Boolean,
+        lossBlockingFrames: Boolean = false,
+    ): StreamLivenessAction {
         latestObservationProgressed = false
         if (!connected) {
             reset()
             return StreamLivenessAction.None
         }
 
+        val bytesAdvancing = bytesReceived != null && (lastBytesReceived?.let { bytesReceived > it } ?: (bytesReceived > 0))
         val progressed = if (framesDecoded != null) {
             lastFramesDecoded?.let { framesDecoded > it } ?: (framesDecoded > 0)
         } else {
-            bytesReceived != null && (lastBytesReceived?.let { bytesReceived > it } ?: (bytesReceived > 0))
+            bytesAdvancing
         }
         if (bytesReceived != null) lastBytesReceived = bytesReceived
         if (framesDecoded != null) lastFramesDecoded = framesDecoded
         if (progressed) {
             latestObservationProgressed = true
             lastProgressAtMs = nowMs
-            lastKeyframeRequestAtMs = Long.MIN_VALUE
-            keyframeAttempts = 0
+            clearStall()
             return StreamLivenessAction.None
         }
 
         val stalledMs = nowMs - (lastProgressAtMs ?: nowMs.also { lastProgressAtMs = it })
-        if (stalledMs >= restartAfterMs) {
+        // A connected peer can deliver fragments but no complete frames. Keep that peer for
+        // at most one extra stall window, allowing a clean keyframe to arrive as loss clears.
+        if (lossBlockingFrames && bytesAdvancing) lastBlockedAtMs = nowMs
+        if (!bytesAdvancing) lastBlockedAtMs = null
+        waitingForLossRecovery = stalledMs < 2 * restartAfterMs &&
+            lastBlockedAtMs?.let { nowMs - it <= 2 * keyframeIntervalMs } == true
+        if (stalledMs >= restartAfterMs && !waitingForLossRecovery) {
             reset()
             return StreamLivenessAction.RestartTransport(stalledMs)
         }
+        // Avoid more large keyframes during the extension until packet delivery improves.
+        if (stalledMs >= restartAfterMs && lossBlockingFrames) return StreamLivenessAction.None
         val keyframeDue = lastKeyframeRequestAtMs == Long.MIN_VALUE ||
             nowMs - lastKeyframeRequestAtMs >= keyframeIntervalMs
         if (stalledMs >= keyframeAfterMs && keyframeDue) {
@@ -538,13 +561,18 @@ internal class FirstVideoFrameWatchdog(
     }
 
     @Synchronized
-    fun shouldRecover(nowMs: Long, bytesReceived: Long?, connected: Boolean): Boolean {
+    fun shouldRecover(
+        nowMs: Long,
+        bytesReceived: Long?,
+        connected: Boolean,
+        waitingForLossRecovery: Boolean = false,
+    ): Boolean {
         if (!connected || rendered || bytesReceived == null || bytesReceived <= 0L) {
             if (!connected) bytesWithoutFrameSinceMs = null
             return false
         }
         val startedAt = bytesWithoutFrameSinceMs ?: nowMs.also { bytesWithoutFrameSinceMs = it }
-        return nowMs - startedAt >= timeoutMs
+        return !waitingForLossRecovery && nowMs - startedAt >= timeoutMs
     }
 }
 
@@ -755,9 +783,17 @@ internal fun buildTouchBatch(
             safeY < -safeRadiusY || safeY > TOUCH_COORDINATE_MAX + safeRadiusY
         if (outside && !lifting) continue
 
-        val slot = (
-            if (lifting) allocator.release(pointer.pointerId) else allocator.acquire(pointer.pointerId)
-            ) ?: continue
+        // A MOVE can include a finger whose DOWN was outside the video or whose contact
+        // was cancelled. Only a new DOWN may start a contact, exactly once per pointer.
+        val slot = when (phase) {
+            TouchPhase.DOWN -> {
+                if (allocator.peek(pointer.pointerId) != null) continue
+                allocator.acquire(pointer.pointerId)
+            }
+            TouchPhase.MOVE -> allocator.peek(pointer.pointerId)
+            TouchPhase.UP, TouchPhase.CANCEL -> allocator.release(pointer.pointerId)
+            else -> null
+        } ?: continue
 
         records += TouchRecord(
             slot = slot,
@@ -1197,8 +1233,7 @@ internal class TouchMouseState {
             val click = doubleTapDirectClick.finish(x, y, event.eventTime)
             if (click) {
                 positionAt(index)?.let { position ->
-                    // K&M overlay buttons own clicks, but a double tap must still position the
-                    // cursor for those buttons, just like ordinary cursor-only Direct click.
+                    // Cursor-only mode still positions the pointer on the second tap.
                     if (clickEnabled) client.sendDirectClickMouseClick(position)
                     else client.sendDirectClickMousePosition(position)
                 }

@@ -1191,6 +1191,8 @@
     <string name="controls_gamepad">Tombol gamepad</string>
     <string name="controls_keyboard">Tombol keyboard dan mouse</string>
     <string name="controls_selected">Dipilih · ketuk untuk menyesuaikan</string>
+    <string name="controls_controller_lock">Kunci kontroler</string>
+    <string name="controls_controller_lock_hint">Abaikan ketukan dan usapan di antara tombol kontroler agar game tidak beralih ke mouse dan keyboard.</string>
     <string name="controls_gamepad_hint">Sesuaikan tombol dan stik kontroler</string>
     <string name="controls_keyboard_hint">Sesuaikan tombol keyboard, mouse, dan stik WASD</string>
     <string name="controls_use_layout">Gunakan tata letak ini</string>

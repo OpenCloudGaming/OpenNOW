@@ -24,7 +24,7 @@ internal data class StreamScreenshotAction(val busy: Boolean, val capture: () ->
 /** Captures on tap, retaining that image while the user chooses the shared capture folder. */
 @Composable
 internal fun rememberStreamScreenshotAction(
-    client: NativeStreamClient,
+    client: StreamCaptureController,
     sessionId: String?,
     streamReady: Boolean,
     gameTitle: String?,

@@ -703,7 +703,7 @@ private fun SettingsContent(
     ) { uri ->
         if (uri != null) {
             if (StreamCaptureDestination.rememberFolder(context, uri)) {
-                viewModel.updateSettings(state.settings.copy(recordingDirectoryUri = uri.toString()))
+                viewModel.setRecordingDirectory(uri.toString())
             } else {
                 Toast.makeText(context, R.string.stream_record_folder_permission_failed, Toast.LENGTH_LONG).show()
             }
@@ -1389,7 +1389,7 @@ private fun SettingsContent(
                     onClick = { viewModel.updateSettings(settings.copy(physicalInput = PhysicalInputSettings())) },
                 )
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.Input, searchQuery, stringResource(R.string.settings_section_pointer_input), "input", "pointer", "mouse", "lock", "grab", "capture", "fullscreen", "sensitivity", "acceleration", "scroll", "controller mouse", "mode", "select", "cursor", "joystick", "gamepad", "native touch", "tap", "stability", "finger", "direct click") {
+    CategorySettingsSection(selectedCategory, SettingsCategory.Input, searchQuery, stringResource(R.string.settings_section_pointer_input), "input", "pointer", "mouse", "lock", "grab", "capture", "fullscreen", "sensitivity", "acceleration", "scroll", "controller mouse", "mode", "select", "cursor", "joystick", "gamepad", "native touch", "tap", "stability", "finger", "direct click", "tap to click") {
                 SettingSwitch(
                     label = stringResource(R.string.settings_mouse_lock),
                     checked = settings.externalMousePointerLock,
@@ -1492,7 +1492,14 @@ private fun SettingsContent(
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    Box(Modifier.padding(start = 24.dp)) {
+                    Column(Modifier.padding(start = 24.dp)) {
+                        SettingSwitch(
+                            label = stringResource(R.string.stream_tap_to_click),
+                            checked = settings.androidTouch.mouseTapToClick,
+                            description = stringResource(R.string.stream_tap_to_click_description),
+                        ) { enabled ->
+                            viewModel.updateSettings(settings.copy(androidTouch = settings.androidTouch.copy(mouseTapToClick = enabled)))
+                        }
                         SettingSwitch(stringResource(R.string.stream_panel_direct_click), settings.androidTouch.mouseDirectClick) { enabled -> viewModel.updateSettings(settings.copy(androidTouch = settings.androidTouch.copy(mouseDirectClick = enabled))) }
                     }
                 }

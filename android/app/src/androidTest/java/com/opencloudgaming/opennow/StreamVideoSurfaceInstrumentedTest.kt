@@ -2,6 +2,9 @@ package com.opencloudgaming.opennow
 
 import android.graphics.Color
 import android.graphics.Bitmap
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
 import android.opengl.EGL14
 import android.view.View
 import androidx.compose.foundation.background
@@ -22,6 +25,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.test.platform.app.InstrumentationRegistry
 import com.opencloudgaming.opennow.xbox.XboxVideoSurface
+import com.opencloudgaming.opennow.xbox.api.XCloudApiClient
+import com.opencloudgaming.opennow.xbox.input.GamepadInputHandler
+import com.opencloudgaming.opennow.xbox.webrtc.XCloudWebRtcClient
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
@@ -232,6 +239,71 @@ class StreamVideoSurfaceInstrumentedTest {
                 createdSurface?.release()
                 egl.release()
             }
+        }
+    }
+
+    @Test fun xboxCapturesVideoBelowOverlaysAndFinalizesRecordingOnExit() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        WebRtcRuntime.ensureInitialized(context)
+        val surface = compose.runOnIdle { StreamVideoSurface(context, hdr = false) }
+        val options = StreamSettings(recordingFps = 30)
+        val client = XCloudWebRtcClient(
+            context, XCloudApiClient(), this, surface, GamepadInputHandler {}, options,
+            isHudEnabled = { false }, onStats = {}, onSessionEnded = { _, _, _ -> },
+        )
+        val capture = client.capture
+        val output = File.createTempFile("xbox-test-", ".mp4", context.cacheDir)
+        try {
+            compose.runOnIdle { client.initRenderer {} }
+            compose.setContent {
+                Box(Modifier.size(200.dp, 120.dp)) {
+                    XboxVideoSurface(surface, XboxScreenFit.Fit)
+                    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Red))
+                }
+            }
+            compose.waitUntil(5_000) { surface.holder.surface.isValid && surface.width > 0 }
+            assertFalse(capture.canStartStreamRecording())
+            submitFrame(surface, 640, 360, white = true)
+            compose.waitForIdle()
+            assertTrue(compose.runOnIdle { capture.startStreamRecording(Uri.fromFile(output), options) })
+            compose.waitUntil(10_000) { capture.recordingPhase.value != StreamRecorderPhase.Starting }
+            assertEquals(capture.recordingError.value, StreamRecorderPhase.Recording, capture.recordingPhase.value)
+            val pcm = ByteBuffer.allocateDirect(480 * 2 * 2)
+            repeat(60) { tick ->
+                if (tick % 3 == 0) submitFrame(surface, 640, 360, white = true)
+                capture.onData(pcm, 16, 48_000, 2, 480, 0L)
+                kotlinx.coroutines.delay(10)
+            }
+            val image = withContext(Dispatchers.Main) { capture.captureStreamScreenshot() }
+            try {
+                val center = image.getPixel(image.width / 2, image.height / 2)
+                assertTrue(Color.green(center) > 200 && Color.blue(center) > 200)
+            } finally {
+                image.recycle()
+            }
+            withContext(Dispatchers.Main) { client.close() }
+            assertFalse(capture.canStartStreamRecording())
+            assertEquals(capture.recordingError.value, StreamRecorderPhase.Finished, capture.recordingPhase.value)
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(output.absolutePath)
+                val formats = (0 until extractor.trackCount).map { index ->
+                    extractor.selectTrack(index)
+                    extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                }
+                assertEquals(setOf("video/avc", "audio/mp4a-latm"), formats.toSet())
+                val tracks = mutableSetOf<Int>()
+                while (extractor.sampleTrackIndex >= 0) {
+                    tracks.add(extractor.sampleTrackIndex)
+                    if (!extractor.advance()) break
+                }
+                assertEquals(2, tracks.size)
+            } finally {
+                extractor.release()
+            }
+        } finally {
+            withContext(Dispatchers.Main) { client.close() }
+            output.delete()
         }
     }
 

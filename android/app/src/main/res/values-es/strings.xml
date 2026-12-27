@@ -1161,6 +1161,8 @@
     <string name="controls_gamepad">Botones del mando</string>
     <string name="controls_keyboard">Botones de teclado y ratón</string>
     <string name="controls_selected">Seleccionado · toca para personalizar</string>
+    <string name="controls_controller_lock">Bloqueo del mando</string>
+    <string name="controls_controller_lock_hint">Ignora los toques y deslizamientos entre los botones del mando para que el juego no cambie a teclado y ratón.</string>
     <string name="controls_gamepad_hint">Personalizar botones y sticks del mando</string>
     <string name="controls_keyboard_hint">Personalizar teclas, botones del ratón y stick WASD</string>
     <string name="controls_use_layout">Usar esta distribución</string>

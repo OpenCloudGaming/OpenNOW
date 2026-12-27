@@ -110,8 +110,11 @@ internal fun OpenNowUiState.withPartnerPresentation(partner: PartnerPresentation
         authSession = null,
         savedAccounts = savedAccounts + listOfNotNull(partner.account),
         page = if (streaming && !minimized) AppPage.Stream else page,
-        settings = partner.configuredStreamSettings?.let {
-            settings.copy(stream = it, streamPreset = StreamPreset.Custom)
+        settings = partner.configuredStreamSettings?.let { configured ->
+            val stream = if (partner.account?.providerCode == XBOX_PROVIDER_CODE) {
+                configured.withRecordingOptionsFrom(settings.stream)
+            } else configured
+            settings.copy(stream = stream, streamPreset = StreamPreset.Custom)
         } ?: settings,
         subscriptionInfo = null,
         accountConnectors = emptyList(),

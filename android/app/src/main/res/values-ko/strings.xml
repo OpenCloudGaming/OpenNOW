@@ -1159,6 +1159,8 @@
     <string name="controls_gamepad">게임패드 버튼</string>
     <string name="controls_keyboard">키보드 및 마우스 버튼</string>
     <string name="controls_selected">선택됨 · 눌러 사용자 지정</string>
+    <string name="controls_controller_lock">컨트롤러 잠금</string>
+    <string name="controls_controller_lock_hint">게임이 마우스와 키보드로 전환되지 않도록 게임패드 버튼 사이의 탭과 스와이프를 무시합니다.</string>
     <string name="controls_gamepad_hint">컨트롤러 버튼 및 스틱 사용자 지정</string>
     <string name="controls_keyboard_hint">키보드 키, 마우스 버튼 및 WASD 스틱 사용자 지정</string>
     <string name="controls_use_layout">이 배치 사용</string>

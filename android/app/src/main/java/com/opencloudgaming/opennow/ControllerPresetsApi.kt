@@ -146,12 +146,4 @@ internal class ControllerPresetsApi(
     }
 }
 
-// The public gallery accepts built-in icons only. Local files retain custom artwork.
-internal fun publicTouchPresetJson(preset: TouchControlPreset): String {
-    val controls = preset.controls
-    return exportTouchPresetJson(preset.copy(controls = controls.copy(
-        buttonAppearances = controls.buttonAppearances.mapValues { it.value.copy(customIcon = null) },
-    )))
-}
-
 internal class InvalidControllerPreset : IOException("Invalid controller preset")

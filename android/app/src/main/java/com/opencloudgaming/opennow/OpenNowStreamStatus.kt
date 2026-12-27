@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -129,6 +128,7 @@ internal fun StreamKeyboardBar(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    PreventImeWindowPan()
     val inputFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -141,10 +141,6 @@ internal fun StreamKeyboardBar(
     }
     Surface(
         modifier = modifier
-            // The stream runs edge-to-edge with the system bars hidden, so adjustResize does not
-            // push this bar up when the IME opens: without imePadding the Android keyboard would
-            // cover the text field and the action buttons below it.
-            .imePadding()
             .fillMaxWidth()
             // The keyboard bar registered no passthrough bounds at all, so on a phone every tap on
             // it — including on the text field — was also forwarded into the game as touch input.
@@ -439,10 +435,10 @@ private fun StreamStatsMetricItems(
     if (metrics.fps) {
         val fps = streamStats.fps
         StreamStatsText(
-            value = "FPS ${fps ?: targetFps}",
+            value = "FPS ${fps ?: NO_STAT_VALUE}",
             modifier = itemModifier,
             quality = fps?.let { StreamQuality.frameRate(it.toDouble(), targetFps) },
-            contentDescription = stringResource(R.string.stream_stats_cd_fps, fps ?: targetFps),
+            contentDescription = fps?.let { stringResource(R.string.stream_stats_cd_fps, it) },
         )
     }
     if (metrics.ping) {

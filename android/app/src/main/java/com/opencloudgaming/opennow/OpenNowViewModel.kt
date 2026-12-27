@@ -3005,11 +3005,15 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    internal fun setRecordingDirectory(folder: String) {
+        settingsStore.update { it.copy(recordingDirectoryUri = folder) }
+    }
+
     /** Recording preferences do not change the selected streaming preset or live transport. */
     fun updateRecordingSettings(transform: (StreamSettings) -> StreamSettings) {
-        if (partner != null) return
+        if (partner?.let { it.providerCode != XBOX_PROVIDER_CODE } == true) return
         settingsStore.update { current ->
-            current.copy(stream = transform(current.stream))
+            current.copy(stream = current.stream.withRecordingOptionsFrom(transform(current.stream)))
         }
     }
 
@@ -4977,6 +4981,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 appendLine("Features: requested=${it.requestedStreamingFeatures?.debugSummary().orEmpty()} finalized=${it.finalizedStreamingFeatures?.debugSummary().orEmpty()}")
             }
             appendLine("Input: keyboard=${snapshot.settings.stream.keyboardLayout} mouseLock=${snapshot.settings.externalMousePointerLock} touchEnabled=${touch.enabled} mousePad=${touch.mousePad} nativeTouch=${touch.nativeTouchMode} aim=${touch.aimMode} gyro=${touch.gyroscopeEnabled}")
+            val appearances = touch.buttonAppearances.values
+            appendLine("Touch layout: source=${if (activeTouchLayout == null) "default" else "game"} " +
+                "customIcons=${appearances.count { it.customIcon != null }} " +
+                "fullSizeIcons=${appearances.count { it.customIcon != null && it.fullSizeIcon }} " +
+                "builtInIcons=${appearances.count { it.icon != null && it.customIcon == null }}")
             appendLine()
             appendLine("[Runtime & CPU — 10-second buckets]")
             appendLine("Latest: ${latest?.debugSummary(now) ?: "No stream samples recorded"}")

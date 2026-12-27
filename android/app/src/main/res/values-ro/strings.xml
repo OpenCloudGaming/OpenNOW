@@ -1161,6 +1161,8 @@
     <string name="controls_gamepad">Butoane de controler</string>
     <string name="controls_keyboard">Butoane de tastatură și mouse</string>
     <string name="controls_selected">Selectat · atinge pentru personalizare</string>
+    <string name="controls_controller_lock">Blocare controler</string>
+    <string name="controls_controller_lock_hint">Ignoră atingerile și glisările dintre butoanele controlerului pentru ca jocul să nu treacă la mouse și tastatură.</string>
     <string name="controls_gamepad_hint">Personalizează butoanele și manetele controlerului</string>
     <string name="controls_keyboard_hint">Personalizează tastele, butoanele mouse-ului și maneta WASD</string>
     <string name="controls_use_layout">Folosește această dispunere</string>

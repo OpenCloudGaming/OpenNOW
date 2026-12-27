@@ -102,7 +102,7 @@ class OnScreenControlsSettingsInstrumentedTest {
 
     @Test fun gameLayoutPickerImportsSharedControlsIntoTheOpenGame() {
         val gameKey = "gfn:open-game"
-        val code = GameTouchLayout("exported", "Shared HUD", AndroidTouchSettings(opacity = 0.5f)).shareCode()
+        val code = GameTouchLayout("exported", "Shared HUD", AndroidTouchSettings(opacity = 0.5f)).shareCode().text
         var settings by mutableStateOf(AppSettings())
         compose.setContent {
             OpenNowTheme(settings, physicalControllerConnected = false) {
@@ -260,6 +260,18 @@ class OnScreenControlsSettingsInstrumentedTest {
         compose.runOnIdle { assertTrue(saves.isEmpty()) }
         compose.onNodeWithText("Save").performClick()
         compose.runOnIdle { assertEquals(0.8f, saves.single().leftStickScale, 0.01f) }
+    }
+
+    @Test fun controllerLockOnlyChangesBackgroundMouseRouting() {
+        val initial = AndroidTouchSettings(mousePad = true, mouseDirectClick = true)
+        var saved = initial
+        show(initial = initial, onChange = { saved = it })
+        compose.onNodeWithText("Gamepad buttons").performClick()
+        val lock = compose.onNodeWithText("Controller lock")
+        lock.performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(initial.copy(mouseWithTouchController = false), saved) }
+        lock.performClick()
+        compose.runOnIdle { assertEquals(initial, saved) }
     }
 
     @Test fun inactiveModePreviewsTheRightLayoutAndScaleCanBeUndone() {
@@ -484,10 +496,10 @@ class OnScreenControlsSettingsInstrumentedTest {
                         statsVisible = false,
                         statusBarDragging = false,
                         receivedBitrateKbps = null,
-                        recordingPhase = null,
-                        screenshotEnabled = !screenshotBusy,
-                        screenshotBusy = screenshotBusy,
-                        onScreenshot = { screenshotBusy = true },
+                        capture = StreamCaptureActions(
+                            recordingPhase = null, screenshotEnabled = !screenshotBusy, screenshotBusy = screenshotBusy,
+                            onScreenshot = { screenshotBusy = true }, onRecordingToggle = {},
+                        ),
                         touchLayoutEditing = false,
                         bugReportSubmission = BugReportSubmissionState(),
                         bugReportVersionCheck = AndroidBugReportVersionCheckState(),
@@ -505,7 +517,6 @@ class OnScreenControlsSettingsInstrumentedTest {
                         onVibrationToggle = { },
                         onTouchLayoutEditingToggle = { },
                         onKeyboardOpen = { },
-                        onRecordingToggle = { },
                         onEsc = { },
                         onEnter = { },
                         onBackspace = { },

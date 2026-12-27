@@ -395,17 +395,6 @@ internal class OpenNowVideoDecoderFactory(
         }
         val exactRequestedFps = requestedFps().coerceAtLeast(1)
         val hardwareDecoderImplementation = hardwareDecoder?.getImplementationName()
-        val standardLowLatencyAdvertised = codec?.let { selectedCodec ->
-            supportsStandardLowLatencyDecoder(
-                codecName = hardwareDecoderImplementation,
-                mimeType = selectedCodec.mediaMimeType(),
-            )
-        } == true
-        val standardLowLatencyEnabled = shouldEnableMediaTekStandardLowLatency(
-            decoderImplementationName = hardwareDecoderImplementation,
-            requestedFps = exactRequestedFps,
-            featureAdvertised = standardLowLatencyAdvertised,
-        )
         val bypassDecoderPerformanceTuning = shouldBypassMediaCodecPerformanceTuning(
             codec = codec,
             decoderImplementationName = hardwareDecoderImplementation,
@@ -424,10 +413,32 @@ internal class OpenNowVideoDecoderFactory(
         )
         val tuningKey = hardwareDecoderImplementation ?: info.name
         val tuningRejected = tuningKey in rejectedDecoderTuning
+        val preferredName = if (codec != null && hardwareDecoderImplementation != null) {
+            selectMediaTekDecoder(hardwareDecoderImplementation, tuneSelectedDecoder && !tuningRejected) { candidate ->
+                runCatching {
+                    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+                        info.name.equals(candidate, ignoreCase = true) && !info.isEncoder &&
+                            CodecProbe.isOpenNowHardwareDecoderAllowed(info) &&
+                            info.supportedTypes.any { it.equals(codec.mediaMimeType(), ignoreCase = true) }
+                    }?.name
+                }.getOrNull()
+            }
+        } else null
+        val standardLowLatencyAdvertised = codec?.let { selectedCodec ->
+            supportsStandardLowLatencyDecoder(
+                codecName = preferredName,
+                mimeType = selectedCodec.mediaMimeType(),
+            )
+        } == true
+        val standardLowLatencyEnabled = shouldEnableMediaTekStandardLowLatency(
+            decoderImplementationName = preferredName,
+            requestedFps = exactRequestedFps,
+            featureAdvertised = standardLowLatencyAdvertised,
+        )
         if (codec != null && hardwareDecoder != null) {
             NativeInputDiagnostics.add(
                 "native MediaCodec decoder selected codec=${codec.name} " +
-                    "implementation=$hardwareDecoderImplementation requestedFps=$exactRequestedFps " +
+                    "implementation=$hardwareDecoderImplementation preferred=$preferredName requestedFps=$exactRequestedFps " +
                     "performanceTuning=${tuneDecoderPerformance && !tuningRejected} lowLatency=${nativeLowLatencyDecoderEnabled && !tuningRejected} " +
                     "standardLowLatencyAdvertised=$standardLowLatencyAdvertised " +
                     "standardLowLatency=${standardLowLatencyEnabled && !tuningRejected} tuningRejected=$tuningRejected " +
@@ -446,6 +457,7 @@ internal class OpenNowVideoDecoderFactory(
                 lowLatencyEnabled = nativeLowLatencyDecoderEnabled && !tuningRejected,
                 standardLowLatencyEnabled = standardLowLatencyEnabled && !tuningRejected,
                 tuningEnabled = !tuningRejected,
+                preferredCodecName = preferredName.takeIf { it != hardwareDecoderImplementation },
             )
             // Recover before either transport abandons a working media connection. WebRTC
             // also reinitializes decoders, so retain the untuned choice across that lifecycle.
@@ -475,7 +487,8 @@ internal class OpenNowVideoDecoderFactory(
         }
         val surfaceDecoder = MediaCodecSurfaceVideoDecoder(exactRequestedFps, decoderSurface,
             hdr = false, presentationMode = surfacePresentationMode) { width, height, rate ->
-            sdrSurfaceDecoderConfiguration(codec, hardwareDecoderImplementation, width, height, rate,
+            sdrSurfaceDecoderConfiguration(codec, hardwareDecoderImplementation,
+                preferredName ?: hardwareDecoderImplementation, width, height, rate,
                 tuneSelectedDecoder && !tuningRejected, nativeLowLatencyDecoderEnabled && !tuningRejected,
                 standardLowLatencyEnabled && !tuningRejected)
         }
@@ -515,7 +528,15 @@ internal fun VideoCodec.mediaMimeType(): String = when (this) {
     VideoCodec.AV1 -> "video/av01"
 }
 
-private fun supportsStandardLowLatencyDecoder(codecName: String?, mimeType: String): Boolean {
+// Prefer the regular Codec2 sibling independently of experimental vendor parameters.
+internal fun selectMediaTekDecoder(base: String, tuning: Boolean, lookup: (String) -> String?): String {
+    if (!tuning || !base.startsWith("c2.mtk.", ignoreCase = true) ||
+        !base.endsWith(".decoder", ignoreCase = true)
+    ) return base
+    return lookup("$base.lowlatency") ?: base
+}
+
+internal fun supportsStandardLowLatencyDecoder(codecName: String?, mimeType: String): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || codecName.isNullOrBlank()) return false
     val cacheKey = "${codecName.lowercase(Locale.US)}|${mimeType.lowercase(Locale.US)}"
     return standardLowLatencySupportCache.getOrPut(cacheKey) {

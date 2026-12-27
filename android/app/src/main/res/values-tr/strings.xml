@@ -1160,6 +1160,8 @@
     <string name="controls_gamepad">Kumanda düğmeleri</string>
     <string name="controls_keyboard">Klavye ve fare düğmeleri</string>
     <string name="controls_selected">Seçili · özelleştirmek için dokun</string>
+    <string name="controls_controller_lock">Kontrolcü kilidi</string>
+    <string name="controls_controller_lock_hint">Oyunun fare ve klavyeye geçmemesi için kontrolcü düğmeleri arasındaki dokunma ve kaydırmaları yok say.</string>
     <string name="controls_gamepad_hint">Kontrolcü düğmelerini ve çubuklarını özelleştir</string>
     <string name="controls_keyboard_hint">Klavye tuşlarını, fare düğmelerini ve WASD çubuğunu özelleştir</string>
     <string name="controls_use_layout">Bu düzeni kullan</string>

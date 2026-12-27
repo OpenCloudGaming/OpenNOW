@@ -45,12 +45,12 @@ internal fun TouchPresetLibrary(
         }
     }
     val canAdd = presets.size < MAX_TOUCH_PRESETS && !importing
-    fun readPreset(read: () -> String?) {
+    fun readPreset(fromFile: Boolean = false, read: () -> String?) {
         importing = true
         scope.launch(Dispatchers.Main.immediate) {
             try {
                 val preset = withContext(Dispatchers.IO) {
-                    runCatching { read()?.let(::importLocalPreset) }.getOrNull()
+                    runCatching { read()?.let { importLocalPreset(it, fromFile) } }.getOrNull()
                 }
                 if (preset == null) Toast.makeText(context, R.string.touch_preset_invalid, Toast.LENGTH_SHORT).show()
                 else pending = preset
@@ -60,16 +60,17 @@ internal fun TouchPresetLibrary(
         }
     }
     val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri?.scheme == "content") readPreset {
+        if (uri?.scheme == "content") readPreset(fromFile = true) {
             context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
-                val buffer = CharArray(MAX_TOUCH_PRESET_CODE + 1)
-                var size = 0
-                while (size < buffer.size) {
-                    val count = reader.read(buffer, size, buffer.size - size)
+                val buffer = CharArray(8192)
+                val text = StringBuilder()
+                while (true) {
+                    val count = reader.read(buffer)
                     if (count <= 0) break
-                    size += count
+                    if (text.length + count > MAX_TOUCH_PRESET_FILE) return@use null
+                    text.append(buffer, 0, count)
                 }
-                String(buffer, 0, size).removePrefix("\uFEFF")
+                text.toString().removePrefix("\uFEFF")
             }
         }
     }
@@ -114,12 +115,17 @@ internal fun SavedTouchPreset(
     val viewport = with(LocalDensity.current) { TouchViewport(window.width / density, window.height / density) }
     var confirm by rememberSaveable { mutableStateOf(false) }
     fun notice(message: Int) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    var preparing by remember(preset.id) { mutableStateOf(false) }
+    var pendingYaml by remember(preset.id) { mutableStateOf<String?>(null) }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/yaml")) { uri ->
+        val prepared = pendingYaml
+        pendingYaml = null
         if (uri?.scheme == "content") scope.launch(Dispatchers.Main.immediate) {
             val ok = withContext(Dispatchers.IO) {
                 runCatching {
-                    val yaml = exportTouchPreset(preset.withSourceViewport(viewport))
-                    require(yaml.length <= MAX_TOUCH_PRESET_CODE)
+                    // Rebuild if Android recreated the activity while the picker was open.
+                    val yaml = prepared ?: exportTouchPreset(preset.withSourceViewport(viewport))
+                    require(yaml.length <= MAX_TOUCH_PRESET_FILE)
                     checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use { it.write(yaml) }
                 }.isSuccess
             }
@@ -134,18 +140,36 @@ internal fun SavedTouchPreset(
             Button(onClick = { onChange(touch.applyingTouchPreset(preset)); notice(R.string.touch_preset_applied) }) {
                 Text(stringResource(R.string.touch_preset_load))
             }
-            OutlinedButton(onClick = {
-                saveFile.launch(preset.name.replace(Regex("[^\\p{L}\\p{N} _-]"), "_") + ".yaml")
+            OutlinedButton(enabled = !preparing && pendingYaml == null, onClick = {
+                preparing = true
+                scope.launch {
+                    val yaml = withContext(Dispatchers.Default) {
+                        runCatching { exportTouchPreset(preset.withSourceViewport(viewport)) }.getOrNull()
+                    }
+                    preparing = false
+                    when {
+                        yaml == null -> notice(R.string.touch_preset_failed)
+                        yaml.length > MAX_TOUCH_PRESET_FILE -> notice(R.string.game_touch_layout_share_too_large)
+                        else -> {
+                            pendingYaml = yaml
+                            saveFile.launch(preset.name.replace(Regex("[^\\p{L}\\p{N} _-]"), "_") + ".yaml")
+                        }
+                    }
+                }
             }) { Text(stringResource(R.string.touch_preset_export_yaml)) }
             OutlinedButton(onClick = {
                 scope.launch(Dispatchers.Main.immediate) {
                     val code = withContext(Dispatchers.Default) {
-                        runCatching { exportTouchPreset(preset.withSourceViewport(viewport)) }.getOrNull()
+                        runCatching { preset.withSourceViewport(viewport).shareText() }.getOrNull()
                     }
                     if (code == null) notice(R.string.touch_preset_failed)
-                    else if (code.length <= MAX_TOUCH_PRESET_CODE) {
-                        clipboard.setText(AnnotatedString(code))
-                        notice(R.string.touch_preset_copy_done)
+                    else if (code.text.length <= MAX_TOUCH_PRESET_CODE) {
+                        val copied = runCatching { clipboard.setText(AnnotatedString(code.text)) }.isSuccess
+                        notice(when {
+                            !copied -> R.string.touch_preset_failed
+                            code.omittedImages -> R.string.touch_preset_without_images
+                            else -> R.string.touch_preset_copy_done
+                        })
                     } else notice(R.string.game_touch_layout_share_too_large)
                 }
             }) { Text(stringResource(R.string.touch_preset_copy)) }

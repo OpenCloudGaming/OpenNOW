@@ -32,6 +32,8 @@ import okio.ByteString.Companion.decodeBase64
 
 internal const val MAX_TOUCH_PRESETS = 40
 internal const val MAX_TOUCH_PRESET_CODE = 384 * 1024
+// Files can carry an icon for every gamepad and keyboard button without going through Binder.
+internal const val MAX_TOUCH_PRESET_FILE = 4 * 1024 * 1024
 
 @Serializable
 data class TouchControlPreset(
@@ -60,9 +62,9 @@ private val presetLoadSettings = LoadSettings.builder()
         .setAllowRecursiveKeys(false)
         .setAllowNonScalarKeys(false)
         .setMaxAliasesForCollections(0)
-        .setCodePointLimit(MAX_TOUCH_PRESET_CODE)
+        .setCodePointLimit(MAX_TOUCH_PRESET_FILE)
         .build()
-private val touchPresetYamlDumper = Dump(
+private val touchPresetDumpSettings =
     DumpSettings.builder()
         .setSchema(JsonSchema())
         .setDefaultFlowStyle(FlowStyle.BLOCK)
@@ -71,8 +73,7 @@ private val touchPresetYamlDumper = Dump(
         .setIndentWithIndicator(true)
         .setSplitLines(false)
         .setWidth(120)
-        .build(),
-)
+        .build()
 
 internal fun AndroidTouchSettings.normalizedPresetControls(): AndroidTouchSettings =
     normalizedTouchControls()
@@ -111,7 +112,7 @@ internal fun exportTouchPreset(preset: TouchControlPreset): String {
         controls = preset.controls.normalizedPresetControls(),
     )
     val yamlValue = touchPresetJson.encodeToJsonElement(shared).toYamlValue()
-    return touchPresetYamlDumper.dumpToString(yamlValue)
+    return Dump(touchPresetDumpSettings).dumpToString(yamlValue)
 }
 
 internal fun exportTouchPresetJson(preset: TouchControlPreset): String = touchPresetJson.encodeToString(
@@ -122,6 +123,30 @@ internal fun exportTouchPresetJson(preset: TouchControlPreset): String = touchPr
         controls = preset.controls.normalizedPresetControls(),
     ),
 )
+
+internal data class TouchShareCode(val text: String, val omittedImages: Boolean)
+
+internal fun TouchControlPreset.shareText(): TouchShareCode {
+    val imageChars = controls.buttonAppearances.values.sumOf { it.customIcon?.length ?: 0 }
+    if (imageChars <= MAX_TOUCH_PRESET_CODE) {
+        val code = exportTouchPresetJson(this)
+        if (code.length <= MAX_TOUCH_PRESET_CODE || imageChars == 0) return TouchShareCode(code, false)
+    }
+    return TouchShareCode(publicTouchPresetJson(this), true)
+}
+
+// The gallery converts JSON to block YAML before enforcing its size limit again.
+// Omit default styling and custom artwork while retaining explicit coordinates and metadata.
+internal fun publicTouchPresetJson(preset: TouchControlPreset): String {
+    val controls = preset.controls.copy(
+        buttonAppearances = preset.controls.buttonAppearances.mapValues { it.value.copy(customIcon = null) },
+    ).normalizedPresetControls()
+    val shared = SharedTouchPreset(name = preset.name, genre = preset.genre, description = preset.description, controls = controls)
+    val document = touchPresetJson.encodeToJsonElement(shared) as JsonObject
+    val fields = document.getValue("controls") as JsonObject
+    val compact = fields + ("buttonAppearances" to Json.encodeToJsonElement(controls.buttonAppearances))
+    return JsonObject(document + ("controls" to JsonObject(compact))).toString()
+}
 
 private val unsafePresetText = Regex("[\\p{Cc}\\u061c\\u200b\\u200e\\u200f\\ufeff\\u202a-\\u202e\\u2066-\\u2069]")
 internal fun String.isSafePresetText(limit: Int): Boolean = length <= limit && !unsafePresetText.containsMatchIn(this)
@@ -146,11 +171,12 @@ private fun readPresetDocument(text: String): SharedTouchPreset {
     return touchPresetJson.decodeFromJsonElement<SharedTouchPreset>(value.toJsonElement())
 }
 
-internal fun importTouchPreset(code: String): TouchControlPreset? = parsePreset(code, community = false)
+internal fun importTouchPreset(code: String, fromFile: Boolean = false): TouchControlPreset? =
+    parsePreset(code, community = false, fromFile = fromFile)
 
 // Run on a worker before exposing local files or pasted layouts to the preview.
-internal fun importLocalPreset(code: String): TouchControlPreset? {
-    val preset = importTouchPreset(code) ?: return null
+internal fun importLocalPreset(code: String, fromFile: Boolean = false): TouchControlPreset? {
+    val preset = importTouchPreset(code, fromFile) ?: return null
     for (appearance in preset.controls.buttonAppearances.values) {
         val image = appearance.customIcon ?: continue
         val bitmap = runCatching { decodeTouchButtonImage(image) }.getOrNull() ?: return null
@@ -161,8 +187,13 @@ internal fun importLocalPreset(code: String): TouchControlPreset? {
 
 internal fun importCommunityPreset(code: String): TouchControlPreset? = parsePreset(code, community = true)
 
-private fun parsePreset(code: String, community: Boolean): TouchControlPreset? {
-    if (code.length > (if (community) 65536 else MAX_TOUCH_PRESET_CODE)) return null
+private fun parsePreset(code: String, community: Boolean, fromFile: Boolean = false): TouchControlPreset? {
+    val limit = when {
+        community -> 65536
+        fromFile -> MAX_TOUCH_PRESET_FILE
+        else -> MAX_TOUCH_PRESET_CODE
+    }
+    if (code.length > limit) return null
     return runCatching {
         val shared = readPresetDocument(code.trim())
         require(shared.format == "opennow-touch" && shared.version == 1)
@@ -183,14 +214,18 @@ private fun parsePreset(code: String, community: Boolean): TouchControlPreset? {
         })
         val allowedKeys = controls.touchButtonAppearanceKeys().toSet()
         require(controls.buttonAppearances.keys.all { it in allowedKeys })
+        var imageCharacters = 0
         for (appearance in controls.buttonAppearances.values) {
             require(appearance.label.isSafePresetText(TOUCH_BUTTON_LABEL_LIMIT))
             require(appearance.icon == null || TouchButtonIcon.entries.any { it.name == appearance.icon })
             appearance.customIcon?.let { image ->
                 require(!community && image.normalizedTouchButtonImage() != null)
                 require(image.decodeBase64()?.base64() == image)
+                imageCharacters += image.length
             }
         }
+        // Only validated image data can use the larger file allowance.
+        require(code.length - imageCharacters <= MAX_TOUCH_PRESET_CODE)
         newTouchPreset(shared.name, controls, shared.genre, shared.description)
     }.getOrNull()
 }

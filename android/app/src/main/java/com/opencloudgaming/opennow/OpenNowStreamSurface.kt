@@ -3,7 +3,6 @@ package com.opencloudgaming.opennow
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -23,7 +22,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,7 +30,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -59,7 +56,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
@@ -84,8 +80,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -94,17 +88,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.Locale
 import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
 import kotlin.math.sqrt
@@ -408,130 +393,10 @@ internal fun StreamScreen(
         }
     }
 
-    val screenshotAction = rememberStreamScreenshotAction(
-        client = client,
-        sessionId = session?.sessionId,
-        streamReady = streamReady,
-        gameTitle = game?.title,
-        folder = state.settings.recordingDirectoryUri,
-        onFolderSelected = { folder ->
-            viewModel.updateSettings(state.settings.copy(recordingDirectoryUri = folder))
-        },
+    val capture = rememberStreamCaptureActions(
+        client.capture, session?.sessionId, streamReady, game?.title, state.settings,
+        onFolderSelected = viewModel::setRecordingDirectory,
     )
-    val recordingPhase by client.recordingPhase.collectAsStateWithLifecycle()
-    val recordingLifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(client, recordingLifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) client.stopPersonalRecordingInBackground()
-        }
-        recordingLifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { recordingLifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-    val currentRecordingSessionId by rememberUpdatedState(session?.sessionId)
-    val currentRecordingStreamReady by rememberUpdatedState(streamReady)
-    var pendingRecordingSessionId by remember(session?.sessionId) { mutableStateOf<String?>(null) }
-    var pendingRecordingFileName by remember(session?.sessionId) { mutableStateOf<String?>(null) }
-    var pendingRecordingSettings by remember(session?.sessionId) { mutableStateOf<StreamSettings?>(null) }
-    var recordingOutputPending by remember(session?.sessionId) { mutableStateOf(false) }
-    val recordingScope = rememberCoroutineScope()
-    fun startRecordingInFolder(folder: String, requestedSessionId: String, fileName: String, options: StreamSettings) {
-        if (recordingOutputPending) return
-        recordingOutputPending = true
-        recordingScope.launch {
-            var createdUri: Uri? = null
-            var started = false
-            try {
-                val uri = withContext(Dispatchers.IO) {
-                    StreamCaptureDestination.createFile(context, folder, fileName).also { createdUri = it }
-                }
-                val sameActiveSession = requestedSessionId == currentRecordingSessionId && currentRecordingStreamReady &&
-                    recordingLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-                started = sameActiveSession && client.startStreamRecording(uri, options)
-                if (sameActiveSession && !started && client.recordingError.value.isNullOrBlank()) {
-                    Toast.makeText(context, R.string.stream_record_unavailable, Toast.LENGTH_LONG).show()
-                }
-            } catch (error: Exception) {
-                if (error !is CancellationException) {
-                    Toast.makeText(context, R.string.stream_record_folder_failed, Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                if (!started) {
-                    withContext(NonCancellable + Dispatchers.IO) {
-                        createdUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-                    }
-                }
-                recordingOutputPending = false
-            }
-        }
-    }
-    LaunchedEffect(client) {
-        client.recordingError.collect { error ->
-            if (!error.isNullOrBlank()) {
-                val message = if (client.recordingPhase.value == StreamRecorderPhase.Interrupted) {
-                    R.string.stream_record_inputs_interrupted
-                } else R.string.stream_record_failed
-                Toast.makeText(context, context.getString(message), Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-    val recordingFolderLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
-    ) { uri ->
-        val requestedSessionId = pendingRecordingSessionId
-        val fileName = pendingRecordingFileName
-        val options = pendingRecordingSettings
-        pendingRecordingSessionId = null
-        pendingRecordingFileName = null
-        pendingRecordingSettings = null
-        if (uri != null && requestedSessionId != null && fileName != null && options != null) {
-            if (StreamCaptureDestination.rememberFolder(context, uri)) {
-                viewModel.updateSettings(state.settings.copy(recordingDirectoryUri = uri.toString()))
-                startRecordingInFolder(uri.toString(), requestedSessionId, fileName, options)
-            } else {
-                Toast.makeText(context, R.string.stream_record_folder_permission_failed, Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    fun continueRecordingStart() {
-        val requestedSessionId = pendingRecordingSessionId ?: return
-        val fileName = pendingRecordingFileName ?: return
-        val options = pendingRecordingSettings ?: return
-        if (requestedSessionId != currentRecordingSessionId || !currentRecordingStreamReady) {
-            pendingRecordingSessionId = null
-            pendingRecordingFileName = null
-            pendingRecordingSettings = null
-            return
-        }
-        val folder = state.settings.recordingDirectoryUri
-        if (folder == null) {
-            if (!StreamCaptureDestination.launchFolderPicker(context, recordingFolderLauncher)) {
-                pendingRecordingSessionId = null
-                pendingRecordingFileName = null
-                pendingRecordingSettings = null
-            }
-        } else {
-            pendingRecordingSessionId = null
-            pendingRecordingFileName = null
-            pendingRecordingSettings = null
-            startRecordingInFolder(folder, requestedSessionId, fileName, options)
-        }
-    }
-    val recordingPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
-    ) {
-        val options = pendingRecordingSettings
-        val allowed = options != null &&
-            (!options.recordingMicrophoneEnabled || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) &&
-            (!options.recordingCameraEnabled || ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
-        if (allowed) continueRecordingStart()
-        else {
-            pendingRecordingSessionId = null
-            pendingRecordingFileName = null
-            pendingRecordingSettings = null
-            Toast.makeText(context, R.string.stream_record_inputs_permission_denied, Toast.LENGTH_LONG).show()
-        }
-    }
 
     val inputLayout = remember(client) { StreamInputLayout() }
     val latestStreamUiState by rememberUpdatedState(state)
@@ -710,7 +575,7 @@ internal fun StreamScreen(
             if (state.settings.sessionCounterEnabled) {
                 val remainingSeconds = sessionRemainingSeconds(smartSessionLimit, sessionStartedAtMs, nowMs)
                 sessionWarningThresholdCrossed(previousRemainingSeconds, remainingSeconds)?.let { thresholdSeconds ->
-                    if (sentSessionWarnings.add(thresholdSeconds)) {
+                    if (!latestStreamUiState.settings.hideStreamWarnings && sentSessionWarnings.add(thresholdSeconds)) {
                         Toast.makeText(
                             context,
                             "${formatSessionWarningThreshold(thresholdSeconds)} left in this session",
@@ -727,10 +592,7 @@ internal fun StreamScreen(
     // Also gated on nativeTouchActive: dispatchTouch would take the native branch first anyway, but
     // leaving two input modes both flagged "enabled" is how they end up fighting later.
     val fingerDirectClickEnabled = touchMouseActive && directClickEnabled
-    LaunchedEffect(touchMouseActive, keyboardModeEnabled, fingerDirectClickEnabled) {
-        // Suppress relative touchpad clicks behind the keyboard overlay. An explicit Direct click
-        // selection still needs to send a mouse press from the stream background.
-        NativeStreamInputRouter.setTouchMouseButtonsEnabled(!keyboardModeEnabled || fingerDirectClickEnabled)
+    LaunchedEffect(touchMouseActive) {
         NativeStreamInputRouter.setTouchMouseEnabled(touchMouseActive)
         client.setTouchMouseEnabled(touchMouseActive)
     }
@@ -740,10 +602,12 @@ internal fun StreamScreen(
     LaunchedEffect(
         directClickMode,
         state.settings.androidTouch.experimentalSlideDirectClick,
+        state.settings.androidTouch.mouseTapToClick,
     ) {
         NativeStreamInputRouter.setMouseDirectClick(
             directClickMode,
             experimentalSlideDirectClick = state.settings.androidTouch.experimentalSlideDirectClick,
+            mouseTapToClick = state.settings.androidTouch.mouseTapToClick,
         )
     }
     val nativeTouchRoutingEnabled = streamReady && touchInputEnabled && nativeTouchActive
@@ -900,8 +764,10 @@ internal fun StreamScreen(
             viewModel.recordActiveStreamMode(activeStreamMode, videoTransportFallbackReason)
         }
     }
-    LaunchedEffect(streamReady, networkWarningGate) {
-        if (!streamReady) {
+    val networkWarningsEnabled = streamReady && !state.settings.hideStreamWarnings
+    LaunchedEffect(networkWarningsEnabled, networkWarningGate) {
+        if (!networkWarningsEnabled) {
+            networkNotice = null
             networkWarningGate.update(null)
             return@LaunchedEffect
         }
@@ -995,18 +861,7 @@ internal fun StreamScreen(
                     )
                 }
             }
-            if (recordingPhase == StreamRecorderPhase.Recording) {
-                val recordingLabel = stringResource(R.string.stream_record_active)
-                Box(
-                    Modifier.align(Alignment.TopEnd)
-                        .displayCutoutPadding()
-                        .padding(8.dp)
-                        .size(10.dp)
-                        .background(Color(0xFFE53935), RoundedCornerShape(50))
-                        .border(1.dp, Color.White, RoundedCornerShape(50))
-                        .semantics { contentDescription = recordingLabel },
-                )
-            }
+            StreamRecordingIndicator(capture.recordingPhase)
             MobileGyroscopeAim(
                 client = client,
                 settings = touchSettings,
@@ -1043,7 +898,8 @@ internal fun StreamScreen(
                 )
             }
             AnimatedVisibility(
-                visible = !initialVideoFrameRendered,
+                visible = !initialVideoFrameRendered ||
+                    (streamState == "Recovering video" && networkWarningsEnabled && !streamOverlayOpen),
                 enter = fadeIn(animationSpec = tween(180)) + scaleIn(initialScale = 0.96f),
                 exit = fadeOut(animationSpec = tween(180)) + scaleOut(targetScale = 0.98f),
                 modifier = Modifier.align(Alignment.Center),
@@ -1169,10 +1025,7 @@ internal fun StreamScreen(
                     statsVisible = statsVisible,
                     statusBarDragging = statusBarDragging,
                     receivedBitrateKbps = streamStats.bitrateKbps,
-                    recordingPhase = recordingPhase,
-                    screenshotEnabled = streamReady && !screenshotAction.busy && !recordingOutputPending && pendingRecordingSessionId == null,
-                    screenshotBusy = screenshotAction.busy,
-                    onScreenshot = screenshotAction.capture,
+                    capture = capture,
                     touchLayoutEditing = touchLayoutEditing,
                     bugReportSubmission = state.bugReportSubmission,
                     bugReportVersionCheck = state.bugReportVersionCheck,
@@ -1209,6 +1062,9 @@ internal fun StreamScreen(
                             microphoneEnabled = !microphoneEnabled
                             client.setMicrophoneEnabled(microphoneEnabled)
                         }
+                    },
+                    onHideWarningsChange = { hide ->
+                        viewModel.updateSettings(state.settings.copy(hideStreamWarnings = hide))
                     },
                     onStatsToggle = {
                         statsVisible = !statsVisible
@@ -1247,37 +1103,6 @@ internal fun StreamScreen(
                         touchLayoutEditing = !touchLayoutEditing
                     },
                     onKeyboardOpen = openStreamKeyboard,
-                    onRecordingToggle = {
-                        when (client.recordingPhase.value) {
-                            StreamRecorderPhase.Recording -> client.stopStreamRecording()
-                            StreamRecorderPhase.Starting, StreamRecorderPhase.Finalizing -> Unit
-                            else -> {
-                                if (screenshotAction.busy || recordingOutputPending || pendingRecordingSessionId != null) {
-                                    Unit
-                                } else if (client.canStartStreamRecording()) {
-                                    session?.sessionId?.let { activeSessionId ->
-                                        val fileName = streamCaptureFileName(game?.title, "mp4")
-                                        val options = state.settings.stream
-                                        if (options.recordingCameraEnabled && !context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
-                                            Toast.makeText(context, R.string.stream_record_camera_unavailable, Toast.LENGTH_LONG).show()
-                                        } else {
-                                            pendingRecordingSessionId = activeSessionId
-                                            pendingRecordingFileName = fileName
-                                            pendingRecordingSettings = options
-                                            val permissions = buildList {
-                                                if (options.recordingMicrophoneEnabled) add(Manifest.permission.RECORD_AUDIO)
-                                                if (options.recordingCameraEnabled) add(Manifest.permission.CAMERA)
-                                            }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
-                                            if (permissions.isEmpty()) continueRecordingStart()
-                                            else recordingPermissionLauncher.launch(permissions.toTypedArray())
-                                        }
-                                    }
-                                } else {
-                                    Toast.makeText(context, context.getString(R.string.stream_record_unavailable), Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                    },
                     onEsc = { client.sendKeyCode(KeyEvent.KEYCODE_ESCAPE) },
                     onEnter = { client.sendKeyCode(KeyEvent.KEYCODE_ENTER) },
                     onBackspace = { client.sendKeyCode(KeyEvent.KEYCODE_DEL) },

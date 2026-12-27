@@ -29,6 +29,7 @@ class LowLatencyVideoDecoder(
     private val lowLatencyEnabled: Boolean,
     private val standardLowLatencyEnabled: Boolean = false,
     private val tuningEnabled: Boolean = true,
+    private val preferredCodecName: String? = null,
 ) : VideoDecoder {
 
     private var patched = false
@@ -90,7 +91,7 @@ class LowLatencyVideoDecoder(
             standardLowLatencyEnabled -> "platform-low-latency"
             else -> "performance"
         }
-        return delegate.implementationName + "+opennow-$suffix"
+        return (preferredCodecName ?: delegate.implementationName) + "+opennow-$suffix"
     }
 
     private fun patchMediaCodecWrapperFactory() {
@@ -121,7 +122,7 @@ class LowLatencyVideoDecoder(
                 originalFactory,
                 object : OpenNowMediaCodecTuning.Tuning {
                     override fun selectCodecName(originalName: String): String =
-                        if (tuningEnabled) selectStreamCodecName(originalName, lowLatencyEnabled) else originalName
+                        preferredCodecName ?: originalName
 
                     override fun configure(codecName: String, format: MediaFormat) {
                         if (allwinnerHevc) {
@@ -197,7 +198,7 @@ class LowLatencyVideoDecoder(
     private fun retainBufferProgress(force: Boolean = false) {
         bufferProgress.report(android.os.SystemClock.elapsedRealtime(), force)?.let { progress ->
             NativeInputDiagnostics.addRetained("codec-buffer-progress",
-                "MediaCodec texture progress decoder=${delegate.implementationName} $progress")
+                "MediaCodec texture progress decoder=${preferredCodecName ?: delegate.implementationName} $progress")
         }
     }
 
@@ -219,9 +220,6 @@ class LowLatencyVideoDecoder(
     companion object {
         private const val TAG = "LowLatencyDecoder"
         private const val OPERATING_RATE = 0x7FFF
-
-        internal fun selectStreamCodecName(originalName: String, lowLatency: Boolean): String =
-            if (lowLatency) getLowLatencyCodecNameIfApplicable(originalName) else originalName
 
         internal fun applyStreamFormat(format: MediaFormat, codecName: String, fps: Int,
             lowLatency: Boolean, standardLowLatency: Boolean) {
@@ -330,32 +328,6 @@ class LowLatencyVideoDecoder(
                     board.contains("mtk") ||
                     board.contains("mediatek") ||
                     manufacturer.contains("mediatek")
-        }
-
-        private fun getLowLatencyCodecNameIfApplicable(codecName: String): String {
-            val normalized = codecName.lowercase(Locale.US)
-            if (normalized.startsWith("c2.mtk.") && normalized.endsWith(".decoder")) {
-                val lowLatencyName = "$codecName.lowlatency"
-                if (isCodecSupported(lowLatencyName)) {
-                    Log.i(TAG, "LowLatencyVideoDecoder: Found MediaTek low latency variant: $lowLatencyName")
-                    return lowLatencyName
-                }
-            }
-            return codecName
-        }
-
-        private fun isCodecSupported(name: String): Boolean {
-            try {
-                val list = android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS)
-                for (info in list.codecInfos) {
-                    if (info.name.equals(name, ignoreCase = true)) {
-                        return true
-                    }
-                }
-            } catch (tr: Throwable) {
-                Log.w(TAG, "Failed to check if codec is supported", tr)
-            }
-            return false
         }
 
         private fun putInt(format: MediaFormat, key: String, value: Int) {

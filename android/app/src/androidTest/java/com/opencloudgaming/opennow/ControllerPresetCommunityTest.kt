@@ -51,6 +51,30 @@ class ControllerPresetCommunityTest {
         assertNull(importLocalPreset(code.replace(icon, icon.take(24))))
     }
 
+    @Test fun searchFiltersCommunityPresetsAndClears() {
+        val response = """{"status":true,"data":[
+            {"id":"${java.util.UUID.randomUUID()}","name":"Arcade","description":"","genre":"custom"},
+            {"id":"${java.util.UUID.randomUUID()}","name":"Drift","description":"Wheel","genre":"racing","author":"Alex"}
+        ]}"""
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).code(200).message("OK").protocol(Protocol.HTTP_1_1)
+                .body(response.toResponseBody()).build()
+        }.build()
+        val api = ControllerPresetsApi(client) { "a".repeat(64) }
+        compose.setContent { MaterialTheme { CommunityTouchPresets(emptyList(), {}, api = api) } }
+        compose.waitUntil(5000) { compose.onAllNodesWithText("Arcade").fetchSemanticsNodes().isNotEmpty() }
+        val field = compose.onNode(hasSetTextAction())
+        for (query in listOf(" RIF ", "alex", "wheel", "racing")) {
+            field.performTextReplacement(query)
+            compose.onNodeWithText("Drift").assertIsDisplayed()
+            compose.onNodeWithText("Arcade").assertDoesNotExist()
+        }
+        field.performTextReplacement("missing")
+        compose.onNodeWithText("No matching presets.").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Clear search").performClick()
+        compose.onNodeWithText("Arcade").assertIsDisplayed()
+    }
+
     @Test fun upvoteUndoAndPreviewBeforeSaving() {
         val id = java.util.UUID.randomUUID().toString()
         val saved = newTouchPreset("Arcade", AndroidTouchSettings().withButtonAppearance("A", TouchButtonAppearance("Jump")))

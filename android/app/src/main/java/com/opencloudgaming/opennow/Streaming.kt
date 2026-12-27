@@ -10,7 +10,6 @@ import android.media.AudioAttributes
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaRecorder
-import android.net.Uri
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Build
@@ -33,7 +32,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -55,7 +53,6 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
-import org.webrtc.AudioTrackSink
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -375,31 +372,11 @@ class NativeStreamClient(
     private var videoTrack: VideoTrack? = null
     // Audio-track JNI and sink ownership stay on nativeLifecycleExecutor, including recording.
     private var audioTrack: AudioTrack? = null
-    private var recordingAudioTrack: AudioTrack? = null
-    // Do not share the monitor held by microphone JNI and runtime stats with UI recording actions.
-    private val recordingLock = Any()
-    @Volatile private var streamRecorder: AndroidStreamRecorder? = null
-    @Volatile private var streamRecorderForShutdown: AndroidStreamRecorder? = null
-    internal val recordingPhase = MutableStateFlow<StreamRecorderPhase?>(null)
-    internal val recordingError = MutableStateFlow<String?>(null)
-    private val recordingAudioSink = object : AudioTrackSink {
-        override fun onData(
-            audioData: ByteBuffer,
-            bitsPerSample: Int,
-            sampleRate: Int,
-            numberOfChannels: Int,
-            numberOfFrames: Int,
-            absoluteCaptureTimestampMs: Long,
-        ) {
-            streamRecorder?.queueAudio(
-                audioData,
-                bitsPerSample,
-                sampleRate,
-                numberOfChannels,
-                SystemClock.elapsedRealtimeNanos(),
-            )
-        }
-    }
+    internal val capture = StreamCaptureController(
+        appContext, eglBase, renderer = { renderer }, sourceSettings = { settings },
+        requestAudioUpdate = ::requestRecordingAudioSinkUpdate,
+    )
+    private val streamRecorder get() = capture.activeRecorder
     private var microphoneSource: AudioSource? = null
     private var microphoneTrack: AudioTrack? = null
     private var microphoneSender: RtpSender? = null
@@ -579,8 +556,8 @@ class NativeStreamClient(
         val inboundRtpId: String,
         val atMs: Double,
         val bytesReceived: Long,
-        val framesReceived: Long,
-        val framesDecoded: Long,
+        val framesReceived: Long?,
+        val framesDecoded: Long?,
         val totalDecodeTime: Double,
         val packetsLost: Long,
         val packetsReceived: Long,
@@ -709,6 +686,7 @@ class NativeStreamClient(
                             // Uplay/provider mode switches can briefly pause decoded-frame stats.
                             // Accept the decoder's new size and give the existing transport a fresh
                             // liveness window instead of interpreting the change as a stream crash.
+                            if (livenessWatchdog.recoveringVideo) emitState("Streaming")
                             livenessWatchdog.markConnected(SystemClock.elapsedRealtime())
                             packetLossRecoveryGate.reset()
                             firstVideoFrameWatchdog.markRendered()
@@ -1037,7 +1015,7 @@ class NativeStreamClient(
     }
 
     fun stop() {
-        stopStreamRecording()
+        capture.stopStreamRecording()
         stopControllerMouseLoop()
         transportGeneration += 1
         reconnectAttempts = 0
@@ -1085,10 +1063,8 @@ class NativeStreamClient(
         inputExecutor.shutdown()
         val activeFactory = factory
         factory = null
-        val recorderToAwait = streamRecorderForShutdown ?: streamRecorder
-        recorderToAwait?.stop()
         enqueueNativeLifecycleOperation("runtime-release") {
-            recorderToAwait?.awaitWorkerFinished()
+            capture.awaitRecordingFinished()
             preparedRenderer?.let { renderer ->
                 runCatching { renderer.release() }
                     .onFailure { error -> recordStreamDiagnostic("renderer release failed error=${error.message.orEmpty()}") }
@@ -1369,7 +1345,7 @@ class NativeStreamClient(
         val pendingMove = synchronized(nativeTouchMoveLock) {
             nativeTouchMoveFlushJob?.cancel()
             nativeTouchMoveFlushJob = null
-            nativeTouchMoveLimiter.flush(SystemClock.elapsedRealtime())
+            nativeTouchMoveLimiter.takePendingBeforeEdge()
         }
         // A failed MOVE must not suppress a lift or cancel. The edge carries its own position.
         pendingMove?.let(::sendNativeTouchBatch)
@@ -2406,95 +2382,6 @@ class NativeStreamClient(
         flushAccumulatedMouseMove(gyroscopeMouseMotionAccumulator, eventTimeMs)
     }
 
-    internal suspend fun captureStreamScreenshot(): android.graphics.Bitmap =
-        checkNotNull(renderer) { "No active video renderer" }.captureScreenshot()
-
-    internal fun canStartStreamRecording(): Boolean {
-        val activeRenderer = renderer
-        val unavailableReason = when {
-            activeRenderer == null -> "no active video renderer"
-            !activeRenderer.supportsDirectRecording -> "active video renderer uses the HDR path"
-            activeRenderer.currentDecodedSize() == null -> "no decoded SDR frame size yet"
-            else -> null
-        }
-        if (unavailableReason != null) NativeInputDiagnostics.add("stream recording unavailable: $unavailableReason")
-        return unavailableReason == null
-    }
-
-    internal fun startStreamRecording(outputUri: Uri, recordingSettings: StreamSettings = settings): Boolean = synchronized(recordingLock) {
-        if (streamRecorder != null) return false
-        if (recordingPhase.value in setOf(StreamRecorderPhase.Starting, StreamRecorderPhase.Recording, StreamRecorderPhase.Finalizing)) return false
-        val activeRenderer = renderer ?: return false
-        if (!canStartStreamRecording()) return false
-        val (width, height) = activeRenderer.currentDecodedSize() ?: return false
-        recordingError.value = null
-        streamRecorderForShutdown = null
-        val sourceFps = settings.fps.coerceAtLeast(1)
-        val recordingFps = (recordingSettings.recordingFps.takeIf { it > 0 } ?: sourceFps.coerceAtMost(60))
-            .coerceAtMost(sourceFps).coerceIn(1, 60)
-        val recorder = try {
-            AndroidStreamRecorder(
-                context = appContext,
-                sharedContext = eglBase.eglBaseContext,
-                outputUri = outputUri,
-                width = width,
-                height = height,
-                fps = recordingFps,
-                bitrateMbps = recordingSettings.recordingBitrateMbps,
-                sharpnessAmount = streamSharpnessShaderStrength(
-                    recordingSettings.recordingSharpeningEnabled,
-                    recordingSettings.recordingSharpeningAmount,
-                ),
-                includeMicrophone = recordingSettings.recordingMicrophoneEnabled,
-                includeCamera = recordingSettings.recordingCameraEnabled,
-                usesSharedMicrophone = recordingSettings.recordingMicrophoneEnabled && settings.microphoneMode != MicrophoneMode.Disabled,
-                microphoneDeviceId = settings.microphoneDeviceId,
-            ) { phase, error ->
-                if (phase == StreamRecorderPhase.Recording && error != null) {
-                    recordStreamDiagnostic("stream recorder notice: $error")
-                } else synchronized(recordingLock) {
-                    recordingPhase.value = phase
-                    recordingError.value = error.takeIf { phase == StreamRecorderPhase.Failed || phase == StreamRecorderPhase.Interrupted }
-                    if (phase == StreamRecorderPhase.Failed || phase == StreamRecorderPhase.Interrupted) {
-                        recordStreamDiagnostic("stream recorder stopped phase=$phase error=${error.orEmpty()}")
-                    }
-                    if (phase == StreamRecorderPhase.Finished || phase == StreamRecorderPhase.Failed || phase == StreamRecorderPhase.Interrupted) {
-                        streamRecorder = null
-                        if (renderer === activeRenderer) activeRenderer.setRecordingSink(null)
-                        requestRecordingAudioSinkUpdate()
-                    }
-                }
-            }
-        } catch (error: Exception) {
-            recordingPhase.value = StreamRecorderPhase.Failed
-            recordingError.value = error.message ?: error.javaClass.simpleName
-            return false
-        }
-        streamRecorder = recorder
-        if (!recorder.start()) {
-            if (streamRecorder === recorder) streamRecorder = null
-            return false
-        }
-        if (recordingPhase.value == StreamRecorderPhase.Failed) return false
-        activeRenderer.setRecordingSink(recorder)
-        requestRecordingAudioSinkUpdate()
-        return true
-    }
-
-    internal fun stopPersonalRecordingInBackground() = synchronized(recordingLock) {
-        if (streamRecorder?.recordsPersonalInputs == true) stopStreamRecording()
-    }
-
-    internal fun stopStreamRecording() = synchronized(recordingLock) {
-        val recorder = streamRecorder ?: return
-        streamRecorderForShutdown = recorder
-        streamRecorder = null
-        renderer?.setRecordingSink(null)
-        requestRecordingAudioSinkUpdate()
-        recordingPhase.value = StreamRecorderPhase.Finalizing
-        recorder.stop()
-    }
-
     private fun requestRecordingAudioSinkUpdate() {
         val generation = transportGeneration
         enqueueNativeLifecycleOperation("recording-audio-sink-update") {
@@ -2505,34 +2392,12 @@ class NativeStreamClient(
 
     /** Runs on nativeLifecycleExecutor; never take the client monitor around blocking JNI. */
     private fun updateRecordingAudioSink() {
-        // Read the current recorder here so a queued start cannot reattach after recording stops.
-        val track = audioTrack
-        val desiredTrack = track.takeIf { streamRecorder != null }
-        if (recordingAudioTrack !== desiredTrack) {
-            detachRecordingAudioSink()
-            if (desiredTrack != null) {
-                desiredTrack.addSink(recordingAudioSink)
-                recordingAudioTrack = desiredTrack
-            }
-        }
-        track?.setEnabled(!audioMuted || streamRecorder != null)
-    }
-
-    /** Runs on nativeLifecycleExecutor, before the owning peer can be disposed. */
-    private fun detachRecordingAudioSink() {
-        val track = recordingAudioTrack ?: return
-        recordingAudioTrack = null
-        runCatching { track.removeSink(recordingAudioSink) }
-            .onFailure { error -> recordStreamDiagnostic("recording audio sink detach failed error=${error.message.orEmpty()}") }
-        track.setEnabled(!audioMuted || streamRecorder != null)
+        capture.updateAudioSink(audioTrack)
+        audioTrack?.setEnabled(!audioMuted || streamRecorder != null)
     }
 
     private fun attachAudio(track: AudioTrack) {
-        val previousTrack = audioTrack
-        if (previousTrack !== track) {
-            detachRecordingAudioSink()
-            audioTrack = track
-        }
+        audioTrack = track
         updateRecordingAudioSink()
     }
 
@@ -2767,11 +2632,9 @@ class NativeStreamClient(
             val closingMicrophone = takeMicrophoneResources()
             val closingPeerConnection = peerConnection
             val closingVideoTrack = videoTrack
-            val closingRecordingAudioTrack = recordingAudioTrack
             peerConnection = null
             videoTrack = null
             audioTrack = null
-            recordingAudioTrack = null
             // Repeat the fast caller-thread detach after all earlier native operations. A callback
             // already running on this executor may have attached a channel just before close was
             // queued; clearing again prevents that stale wrapper from escaping this generation.
@@ -2792,8 +2655,7 @@ class NativeStreamClient(
                 runCatching { closingVideoTrack?.removeSink(closingRenderer) }
                     .onFailure { error -> recordStreamDiagnostic("video sink detach failed error=${error.message.orEmpty()}") }
             }
-            runCatching { closingRecordingAudioTrack?.removeSink(recordingAudioSink) }
-                .onFailure { error -> recordStreamDiagnostic("recording audio sink detach failed error=${error.message.orEmpty()}") }
+            capture.updateAudioSink(null)
             runCatching { disposeMicrophoneResources(closingMicrophone) }
                 .onFailure { error -> recordStreamDiagnostic("microphone release failed error=${error.message.orEmpty()}") }
             runCatching { closingPeerConnection?.close() }
@@ -3866,18 +3728,10 @@ class NativeStreamClient(
         } else {
             null
         }
-        val derivedFps = if (previous != null && framesDecoded != null && elapsedSeconds != null) {
-            ((framesDecoded - previous.framesDecoded).coerceAtLeast(0) / elapsedSeconds).roundToInt()
-        } else {
-            null
-        }
-        val receivedFps = if (previous != null && framesReceived != null && elapsedSeconds != null) {
-            ((framesReceived - previous.framesReceived).coerceAtLeast(0) / elapsedSeconds).roundToInt()
-        } else {
-            null
-        }
+        val derivedFps = streamFrameRate(framesDecoded, previous?.framesDecoded, elapsedSeconds)
+        val receivedFps = streamFrameRate(framesReceived, previous?.framesReceived, elapsedSeconds)
 
-        val decodeMs = if (previous != null && framesDecoded != null && framesDecoded > previous.framesDecoded) {
+        val decodeMs = if (previous?.framesDecoded != null && framesDecoded != null && framesDecoded > previous.framesDecoded) {
             val deltaDecodeTime = totalDecodeTime - previous.totalDecodeTime
             val deltaFrames = framesDecoded - previous.framesDecoded
             if (deltaFrames > 0) {
@@ -3909,8 +3763,8 @@ class NativeStreamClient(
                 inboundRtpId = inboundVideo.id,
                 atMs = timestampMs,
                 bytesReceived = bytesReceived ?: previous?.bytesReceived ?: 0L,
-                framesReceived = framesReceived ?: previous?.framesReceived ?: 0L,
-                framesDecoded = framesDecoded ?: previous?.framesDecoded ?: 0L,
+                framesReceived = framesReceived,
+                framesDecoded = framesDecoded,
                 totalDecodeTime = totalDecodeTime,
                 packetsLost = packetsLost,
                 packetsReceived = packetsReceived,
@@ -3935,11 +3789,11 @@ class NativeStreamClient(
                 bitrateKbps = bitrateKbps,
                 availableIncomingBitrateKbps = availableIncomingBitrateKbps,
                 pingMs = pingMs,
-                fps = explicitFps?.roundToInt()?.takeIf { it > 0 } ?: derivedFps?.takeIf { it > 0 },
+                fps = streamPlaybackFps(explicitFps, derivedFps),
                 gameFps = lastParsedGameFps,
                 dlss = dlssStats?.latest,
-                receivedFps = receivedFps?.takeIf { it > 0 },
-                decodedFps = derivedFps?.takeIf { it > 0 },
+                receivedFps = receivedFps,
+                decodedFps = derivedFps,
                 resolution = resolution,
                 codec = codec,
                 decodeMs = decodeMs,
@@ -3959,21 +3813,30 @@ class NativeStreamClient(
     private fun handleMediaLiveness(snapshot: RuntimeStatsSnapshot) {
         val connected = lastIceState == PeerConnection.IceConnectionState.CONNECTED ||
             lastIceState == PeerConnection.IceConnectionState.COMPLETED
+        val nowMs = SystemClock.elapsedRealtime()
+        // A replacement peer can lose its very first keyframe, before media is stable.
+        val requestPostLossKeyframe = packetLossRecoveryGate.observe(
+            stats = snapshot.stats,
+            recoveryEligible = connected && iceRecoveryJob?.isActive != true && !sessionRecoveryRequested,
+        )
+        val wasRecovering = livenessWatchdog.recoveringVideo
+        val wasWaitingForLoss = livenessWatchdog.waitingForLossRecovery
         val action = livenessWatchdog.observe(
-            SystemClock.elapsedRealtime(),
+            nowMs,
             snapshot.bytesReceived,
             snapshot.framesDecoded,
             connected,
+            lossBlockingFrames = packetLossRecoveryGate.lossBlockingFrames,
         )
         updateTransportRecoveryProgress(livenessWatchdog.latestObservationProgressed)
-        val requestPostLossKeyframe = packetLossRecoveryGate.observe(
-            stats = snapshot.stats,
-            recoveryEligible = connected &&
-                transportHasStableMedia &&
-                iceRecoveryJob?.isActive != true &&
-                !sessionRecoveryRequested,
-        )
-        if (requestPostLossKeyframe && action == StreamLivenessAction.None) {
+        if (wasRecovering && livenessWatchdog.latestObservationProgressed) emitState("Streaming")
+        if (!wasWaitingForLoss && livenessWatchdog.waitingForLossRecovery) {
+            recordStreamDiagnostic("video incomplete during sustained packet loss; waiting for recovery on connected peer")
+        }
+        if (
+            requestPostLossKeyframe && action == StreamLivenessAction.None &&
+            transportHasStableMedia && !livenessWatchdog.waitingForLossRecovery
+        ) {
             signaling?.requestKeyframe(
                 reason = "packet_loss_recovered",
                 backlogFrames = 0,
@@ -4009,7 +3872,9 @@ class NativeStreamClient(
         }
         if (
             rendererSinkLifecycle.isAttachRequested() &&
-            firstVideoFrameWatchdog.shouldRecover(SystemClock.elapsedRealtime(), snapshot.bytesReceived, connected)
+            firstVideoFrameWatchdog.shouldRecover(
+                nowMs, snapshot.bytesReceived, connected, livenessWatchdog.waitingForLossRecovery,
+            )
         ) {
             when (firstFrameRecoveryStep(transportHasStableMedia, reconnectAttempts, selectedProfileRetryApplied)) {
                 FirstFrameRecoveryStep.RetryRequestedProfile -> {
@@ -4058,7 +3923,7 @@ class NativeStreamClient(
                         selectedProfileRetryApplied = selectedProfileRetryApplied,
                     ) &&
                     requestSelectedVideoProfileRetry(
-                        message = "Decoder repeatedly stalled after stable playback; retrying the selected profile",
+                        message = "Video repeatedly stalled after stable playback. Retrying the selected profile.",
                         diagnosticReason = "repeated stable media stall",
                     )
                 ) {
@@ -4067,7 +3932,7 @@ class NativeStreamClient(
                 if (
                     !transportHasStableMedia &&
                     requestSelectedVideoProfileRetry(
-                        message = "Decoder stalled; retrying the selected profile",
+                        message = "Video stalled. Retrying the selected profile.",
                         diagnosticReason = "media stall",
                     )
                 ) {

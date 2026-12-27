@@ -1161,6 +1161,8 @@
     <string name="controls_gamepad">Boutons de manette</string>
     <string name="controls_keyboard">Boutons de clavier et souris</string>
     <string name="controls_selected">Sélectionné · toucher pour personnaliser</string>
+    <string name="controls_controller_lock">Verrouillage de la manette</string>
+    <string name="controls_controller_lock_hint">Ignorer les appuis et les glissements entre les boutons de la manette pour éviter que le jeu passe au clavier et à la souris.</string>
     <string name="controls_gamepad_hint">Personnaliser les boutons et sticks de la manette</string>
     <string name="controls_keyboard_hint">Personnaliser les touches, boutons de souris et stick WASD</string>
     <string name="controls_use_layout">Utiliser cette disposition</string>

@@ -1164,6 +1164,8 @@
     <string name="controls_gamepad">أزرار وحدة التحكم</string>
     <string name="controls_keyboard">أزرار لوحة المفاتيح والفأرة</string>
     <string name="controls_selected">محدد · المس للتخصيص</string>
+    <string name="controls_controller_lock">قفل وحدة التحكم</string>
+    <string name="controls_controller_lock_hint">تجاهل النقرات والسحب بين أزرار وحدة التحكم حتى لا تنتقل اللعبة إلى الماوس ولوحة المفاتيح.</string>
     <string name="controls_gamepad_hint">تخصيص أزرار وعصي وحدة التحكم</string>
     <string name="controls_keyboard_hint">تخصيص المفاتيح وأزرار الفأرة وعصا WASD</string>
     <string name="controls_use_layout">استخدام هذا التخطيط</string>

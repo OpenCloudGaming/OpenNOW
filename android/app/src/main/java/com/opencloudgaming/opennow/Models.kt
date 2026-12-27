@@ -269,6 +269,10 @@ internal fun StreamSettings.withUserStreamOptionsFrom(source: StreamSettings): S
         browserClientMode = source.browserClientMode,
         experimentalDynamicNetworkAdjustment = source.experimentalDynamicNetworkAdjustment,
         experimentalDynamicMinimumBitrateMbps = source.experimentalDynamicMinimumBitrateMbps,
+    ).withRecordingOptionsFrom(source)
+
+internal fun StreamSettings.withRecordingOptionsFrom(source: StreamSettings): StreamSettings =
+    copy(
         recordingBitrateMbps = source.recordingBitrateMbps,
         recordingFps = source.recordingFps,
         recordingSharpeningEnabled = source.recordingSharpeningEnabled,
@@ -513,6 +517,7 @@ data class AndroidTouchSettings(
     val leftOffsetYDp: Float = 0f,
     val rightOffsetXDp: Float = 0f,
     val rightOffsetYDp: Float = 0f,
+    val mouseTapToClick: Boolean = true,
     val mouseDirectClick: Boolean = false,
     val mouseButtonDragEnabled: Boolean = false,
     /** Opt-in: relative slides and completed double taps for absolute clicks. */
@@ -718,6 +723,7 @@ data class AppSettings(
     val streamKeyboardClearConfirmationDisabled: Boolean = false,
     val streamKeyboardButtonPosition: StreamKeyboardButtonPosition = StreamKeyboardButtonPosition(),
     val showAntiAfkIndicator: Boolean = true,
+    val hideStreamWarnings: Boolean = false,
     val showStatsOnLaunch: Boolean = true,
     val streamStatsStyle: StreamStatsStyle = StreamStatsStyle.Compact,
     val streamStatsPosition: StreamStatsPosition = StreamStatsPosition.Right,

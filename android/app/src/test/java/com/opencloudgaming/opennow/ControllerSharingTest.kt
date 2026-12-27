@@ -4,6 +4,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ControllerSharingTest {
+    @Test fun largeLayoutsKeepArtworkInFilesAndBindingsInShareCodes() {
+        val buttons = List(128) { KeyboardOverlayButton("user_" + it.toString().padStart(36, '0'), "letter_f", it) }
+        val icon = "iVBORw0KGgo" + "A".repeat(MAX_ENCODED_ICON_LENGTH - 11)
+        val controls = AndroidTouchSettings(
+            keyboardButtons = buttons,
+            buttonAppearances = buttons.associate { it.appearanceKey() to TouchButtonAppearance("Go", customIcon = icon) },
+            offsets = buttons.associate { "${it.positionKey()}_landscape" to TouchOffset(1f, 2f, TouchViewport(720f, 360f)) },
+        )
+        val preset = newTouchPreset("Large", controls)
+        val json = publicTouchPresetJson(preset)
+        val yaml = exportTouchPreset(preset)
+        assertTrue(yaml.length in (MAX_TOUCH_PRESET_CODE + 1)..MAX_TOUCH_PRESET_FILE)
+        assertNull(importTouchPreset(yaml))
+        val file = checkNotNull(importTouchPreset(yaml, fromFile = true))
+        assertTrue(file.controls == preset.controls)
+        val code = preset.shareText()
+        assertTrue(code.omittedImages)
+        assertEquals(json, code.text)
+        assertFalse(json.contains("customIcon"))
+        assertFalse(json.contains("outlineOpacity"))
+        assertNull(importTouchPreset(json + " ".repeat(MAX_TOUCH_PRESET_CODE), fromFile = true))
+        assertTrue(code.text.length <= MAX_TOUCH_PRESET_CODE)
+        val restored = checkNotNull(importCommunityPreset(json)).controls
+        assertEquals(preset.controls.keyboardButtons, restored.keyboardButtons)
+        assertEquals(preset.controls.offsets, restored.offsets)
+        assertTrue(restored.buttonAppearances.values.all { it == TouchButtonAppearance("Go") })
+    }
+
     @Test fun viewportMetadataSurvivesFileAndPublicTransfers() {
         val source = TouchViewport(900f, 420f)
         val controls = AndroidTouchSettings(
@@ -34,6 +62,9 @@ class ControllerSharingTest {
         assertEquals(tagged, tagged.withSourceViewport(TouchViewport(800f, 360f)))
         assertNull(original.controls.offsets.getValue("face_landscape").viewport)
         val local = checkNotNull(importTouchPreset(exportTouchPreset(tagged)))
+        val code = tagged.shareText()
+        assertFalse(code.omittedImages)
+        assertEquals(local.controls, importTouchPreset(code.text)?.controls)
         val public = checkNotNull(importTouchPreset(publicTouchPresetJson(tagged)))
         assertEquals(icon, local.controls.buttonAppearances.getValue("A").customIcon)
         assertNull(public.controls.buttonAppearances.getValue("A").customIcon)

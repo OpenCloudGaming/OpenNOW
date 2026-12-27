@@ -25,6 +25,7 @@ class ControlAndMessageChannels(
     private val width: Int,
     private val height: Int,
     private val inputHandler: GamepadInputHandler,
+    private val onKeyboard: (String, String?) -> Unit,
     private val analogMinIntervalMs: Long = 8L, // max 125 Hz analog sends, 0ms delay on buttons
     private val rumbleEnabled: Boolean = true,
 ) {
@@ -110,6 +111,8 @@ class ControlAndMessageChannels(
         })
     }
 
+    fun sendKeyboardReply(reply: String) = sendText(messageChannel, reply)
+
     fun requestKeyframe() {
         val payload = JSONObject().apply {
             put("message", "videoKeyframeRequested")
@@ -163,7 +166,7 @@ class ControlAndMessageChannels(
     }
 
     private fun handleMessageJson(raw: String) {
-        runCatching {
+        runCatching<Unit> {
             val json = JSONObject(raw)
             when (json.optString("type")) {
                 "HandshakeAck" -> {
@@ -172,6 +175,12 @@ class ControlAndMessageChannels(
                     authorizeControlAndGamepad()
                     sendSystemConfig()
                     startInputLoop()
+                }
+                "SenderCancel" -> onKeyboard(json.optString("id"), null)
+                "TransactionStart", "Message" -> {
+                    if (json.optString("target") == "/streaming/systemUi/messages/ShowVirtualKeyboard") {
+                        onKeyboard(json.optString("id"), json.optString("content", "{}"))
+                    }
                 }
                 else -> Log.d(TAG, "Message channel: ${json.optString("type")} ${json.optString("target")}")
             }
@@ -209,7 +218,7 @@ class ControlAndMessageChannels(
                 "/streaming/systemUi/configuration",
                 JSONObject().apply {
                     put("version", JSONArray().put(0).put(2).put(0))
-                    put("systemUis", JSONArray())
+                    put("systemUis", JSONArray().put(10)) // ShowVirtualKeyboard
                 },
             ),
         )

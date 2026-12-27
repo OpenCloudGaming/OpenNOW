@@ -280,6 +280,16 @@ internal fun OnScreenControlsSettings(
                                 item { editLayout() }
                                 item {
                                     ControlSection(stringResource(R.string.controls_section_customize)) {
+                                        if (!gamepadOnly) {
+                                            ControlSwitchRow(
+                                                label = stringResource(R.string.controls_controller_lock),
+                                                checked = !touch.mouseWithTouchController,
+                                                onCheckedChange = { locked ->
+                                                    onChange(touch.copy(mouseWithTouchController = !locked))
+                                                },
+                                                description = stringResource(R.string.controls_controller_lock_hint),
+                                            )
+                                        }
                                         TouchButtonAppearanceEditor(touch, onChange)
                                         ControlNavigationRow(stringResource(R.string.settings_touch_visible_controls), onClick = { openPage(TouchSettingsPage.Visibility) })
                                         ControlNavigationRow(stringResource(R.string.settings_touch_extra_buttons), onClick = { openPage(TouchSettingsPage.ExtraButtons) })

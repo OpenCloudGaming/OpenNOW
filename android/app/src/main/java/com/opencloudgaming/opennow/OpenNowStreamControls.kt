@@ -25,6 +25,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -102,6 +104,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -737,6 +740,54 @@ private fun ControlBitrateLiveHint(
 }
 
 @Composable
+internal fun BoxScope.StreamRecordingIndicator(recordingPhase: StreamRecorderPhase?) {
+    if (recordingPhase == StreamRecorderPhase.Recording) {
+        val recordingLabel = stringResource(R.string.stream_record_active)
+        Box(
+            Modifier.align(Alignment.TopEnd)
+                .displayCutoutPadding()
+                .padding(8.dp)
+                .size(10.dp)
+                .background(Color(0xFFE53935), RoundedCornerShape(50))
+                .border(1.dp, Color.White, RoundedCornerShape(50))
+                .semantics { contentDescription = recordingLabel },
+        )
+    }
+}
+
+@Composable
+internal fun StreamCaptureButtons(capture: StreamCaptureActions, onButtonTone: () -> Unit) {
+    val (recordingPhase, screenshotEnabled, screenshotBusy, onScreenshot, onRecordingToggle) = capture
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
+        val recordingBusy = recordingPhase == StreamRecorderPhase.Starting || recordingPhase == StreamRecorderPhase.Finalizing
+        val recordingLabel = when (recordingPhase) {
+            StreamRecorderPhase.Starting -> R.string.stream_record_starting
+            StreamRecorderPhase.Finalizing -> R.string.stream_record_saving
+            StreamRecorderPhase.Recording -> R.string.stream_record_stop
+            else -> R.string.stream_record_start
+        }
+        OutlinedButton(
+            onClick = { onButtonTone(); onRecordingToggle() },
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+            enabled = !recordingBusy && (!screenshotBusy || recordingPhase == StreamRecorderPhase.Recording),
+            modifier = Modifier.weight(1f),
+        ) { Text(stringResource(recordingLabel), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        OutlinedButton(
+            onClick = { onButtonTone(); onScreenshot() },
+            enabled = screenshotEnabled,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                stringResource(if (screenshotBusy) R.string.stream_screenshot_saving else R.string.stream_screenshot),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
 internal fun StreamControlsPanel(
     gameTitle: String,
     status: String?,
@@ -760,10 +811,7 @@ internal fun StreamControlsPanel(
     statsVisible: Boolean,
     statusBarDragging: Boolean,
     receivedBitrateKbps: Int?,
-    recordingPhase: StreamRecorderPhase?,
-    screenshotEnabled: Boolean,
-    screenshotBusy: Boolean,
-    onScreenshot: () -> Unit,
+    capture: StreamCaptureActions,
     touchLayoutEditing: Boolean,
     bugReportSubmission: BugReportSubmissionState,
     bugReportVersionCheck: AndroidBugReportVersionCheckState,
@@ -772,6 +820,7 @@ internal fun StreamControlsPanel(
     onAudioToggle: () -> Unit,
     onMicrophoneToggle: () -> Unit,
     onStatsToggle: () -> Unit,
+    onHideWarningsChange: ((Boolean) -> Unit)? = null,
     onStatusBarDraggingToggle: () -> Unit,
     onStatsStyleCycle: () -> Unit,
     onStatsPositionCycle: () -> Unit,
@@ -781,7 +830,6 @@ internal fun StreamControlsPanel(
     onVibrationToggle: () -> Unit,
     onTouchLayoutEditingToggle: () -> Unit,
     onKeyboardOpen: () -> Unit,
-    onRecordingToggle: () -> Unit,
     onEsc: () -> Unit,
     onEnter: () -> Unit,
     onBackspace: () -> Unit,
@@ -865,6 +913,7 @@ internal fun StreamControlsPanel(
                     statusBarDragging = statusBarDragging,
                     touchControlsVisible = touchControlsVisible,
                     onStatsToggle = onStatsToggle,
+                    onHideWarningsChange = onHideWarningsChange,
                     onStatusBarDraggingToggle = onStatusBarDraggingToggle,
                     onStatsStyleCycle = onStatsStyleCycle,
                     onStatsPositionCycle = onStatsPositionCycle,
@@ -903,33 +952,7 @@ internal fun StreamControlsPanel(
                 StreamControlsPage.Main -> {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
-                        val recordingBusy = recordingPhase == StreamRecorderPhase.Starting || recordingPhase == StreamRecorderPhase.Finalizing
-                        val recordingLabel = when (recordingPhase) {
-                            StreamRecorderPhase.Starting -> R.string.stream_record_starting
-                            StreamRecorderPhase.Finalizing -> R.string.stream_record_saving
-                            StreamRecorderPhase.Recording -> R.string.stream_record_stop
-                            else -> R.string.stream_record_start
-                        }
-                        OutlinedButton(
-                            onClick = { onButtonTone(); onRecordingToggle() },
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
-                            enabled = !recordingBusy,
-                            modifier = Modifier.weight(1f),
-                        ) { Text(stringResource(recordingLabel), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                        OutlinedButton(
-                            onClick = { onButtonTone(); onScreenshot() },
-                            enabled = screenshotEnabled,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                stringResource(if (screenshotBusy) R.string.stream_screenshot_saving else R.string.stream_screenshot),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    StreamCaptureButtons(capture, onButtonTone)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
                         OutlinedButton(
                             onClick = { onButtonTone(); onKeyboardOpen() },
@@ -1081,6 +1104,17 @@ internal fun StreamControlsPanel(
                                 },
                                 value = onOffLabel(settings.androidTouch.mouseWithTouchController),
                                 description = stringResource(R.string.stream_mouse_with_touch_controller_description),
+                                indentLevel = 1,
+                            )
+                            ControlSwitchRow(
+                                label = stringResource(R.string.stream_tap_to_click),
+                                checked = touchSettings.mouseTapToClick,
+                                onCheckedChange = { enabled ->
+                                    onButtonTone()
+                                    onTouchSettingsChange(touchSettings.copy(mouseTapToClick = enabled))
+                                },
+                                value = onOffLabel(touchSettings.mouseTapToClick),
+                                description = stringResource(R.string.stream_tap_to_click_description),
                                 indentLevel = 1,
                             )
                             ControlSwitchRow(
@@ -2687,6 +2721,7 @@ internal fun LazyListScope.statusBarPageItems(
     statusBarDragging: Boolean,
     touchControlsVisible: Boolean,
     onStatsToggle: () -> Unit,
+    onHideWarningsChange: ((Boolean) -> Unit)? = null,
     onStatusBarDraggingToggle: () -> Unit,
     onStatsStyleCycle: () -> Unit,
     onStatsPositionCycle: () -> Unit,
@@ -2706,6 +2741,19 @@ internal fun LazyListScope.statusBarPageItems(
             },
             value = onOffLabel(statsVisible),
         )
+    }
+    if (onHideWarningsChange != null) {
+        item {
+            ControlSwitchRow(
+                label = stringResource(R.string.settings_remove_warnings),
+                checked = settings.hideStreamWarnings,
+                onCheckedChange = {
+                    onButtonTone()
+                    onHideWarningsChange(it)
+                },
+                value = onOffLabel(settings.hideStreamWarnings),
+            )
+        }
     }
     item {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
