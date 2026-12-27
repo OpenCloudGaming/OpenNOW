@@ -202,6 +202,59 @@ jobs:
           path: ${{ runner.temp }}/pc-check/opennow-windows-check.exe
           if-no-files-found: error
 
+  captured-input:
+    name: Captured mouse and keys (${{ matrix.label }})
+    if: *wanted
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: blacksmith-8vcpu-windows-2025
+            arch: x64
+            blood-target: x86_64-pc-windows-msvc
+          - label: windows-arm64
+            os: windows-11-arm
+            arch: arm64
+            blood-target: aarch64-pc-windows-msvc
+    env:
+      BLOOD_CPU: generic
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+        with:
+          windows-arch: ${{ matrix.arch }}
+      - name: Build the Blood library
+        run: |
+          out=$(cygpath -m "$RUNNER_TEMP/blood-library")
+          mkdir -p "$out"
+          cmake -S native/blood/platform/libraries -B "$RUNNER_TEMP/libraries" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/libraries" --config Release --parallel
+          cp "$RUNNER_TEMP"/libraries/lib/*.dll "$out/"
+          cd native/blood
+          blood pkg fetch
+          blood build streamer_ffi --release --emit cdylib --target ${{ matrix.blood-target }} -o "$out/opennow_streamer_ffi.dll"
+      - name: Download the last Rust release
+        run: |
+          name=OpenNOW-Qt-1.0.8-Windows-${{ matrix.arch }}
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/rust.zip" "https://github.com/OpenCloudGaming/OpenNOW/releases/download/v1.0.8/$name.zip"
+          # The ARM64 machine has no unzip.
+          python -m zipfile -e "$RUNNER_TEMP/rust.zip" "$RUNNER_TEMP/rust-release"
+          mv "$RUNNER_TEMP/rust-release/$name/bin" "$RUNNER_TEMP/rust-library"
+      - name: Click and type in a captured session
+        timeout-minutes: 20
+        run: |
+          temp=$(cygpath -m "$RUNNER_TEMP")
+          bash native/blood/streamer_ffi/host/captured_input.sh "$temp/captured-input" "$temp/blood-library/opennow_streamer_ffi.dll" "$temp/rust-library/opennow_streamer_ffi.dll"
+
   compare-core:
     name: Core compared with Rust (${{ matrix.label }})
     if: *wanted
