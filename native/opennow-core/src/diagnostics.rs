@@ -223,7 +223,42 @@ fn redact_trace(value: &str, limit: usize) -> String {
     } else {
         std::borrow::Cow::Borrowed(value)
     };
-    redact(&pattern.replace_all(&normalized, "[redacted]"), limit)
+    let redacted = pattern.replace_all(&normalized, "[redacted]");
+    redact(&redact_ipv4(&redacted), limit)
+}
+
+fn redact_ipv4(value: &str) -> std::borrow::Cow<'_, str> {
+    static IPV4: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = IPV4.get_or_init(|| {
+        regex::Regex::new(
+            r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])",
+        )
+        .unwrap()
+    });
+    let bounded = |c: char| !(c.is_ascii_alphanumeric() || c == '.');
+    let mut result: Option<String> = None;
+    let mut last = 0;
+    for found in pattern.find_iter(value) {
+        if !value[..found.start()]
+            .chars()
+            .next_back()
+            .is_none_or(bounded)
+            || !value[found.end()..].chars().next().is_none_or(bounded)
+        {
+            continue;
+        }
+        let output = result.get_or_insert_with(|| String::with_capacity(value.len()));
+        output.push_str(&value[last..found.start()]);
+        output.push_str("[redacted]");
+        last = found.end();
+    }
+    match result {
+        Some(mut output) => {
+            output.push_str(&value[last..]);
+            std::borrow::Cow::Owned(output)
+        }
+        None => std::borrow::Cow::Borrowed(value),
+    }
 }
 
 pub fn embedded_drop_evidence(params: &Value) -> Value {
@@ -597,7 +632,19 @@ fn redact_snapshot(value: &mut Value) {
     }
 }
 
-fn acceptance_value_is_safe(value: &Value) -> bool {
+pub(crate) fn acceptance_text_is_safe(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    !value.contains('@')
+        && !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && !lower.starts_with("wss://")
+        && !lower.starts_with("/home/")
+        && !lower.starts_with("/users/")
+        && !lower.starts_with("c:\\users\\")
+        && !lower.contains("c:\\\\users\\\\")
+}
+
+pub(crate) fn acceptance_value_is_safe(value: &Value) -> bool {
     match value {
         Value::Object(values) => values.iter().all(|(key, value)| {
             let key = key.to_ascii_lowercase();
@@ -617,17 +664,7 @@ fn acceptance_value_is_safe(value: &Value) -> bool {
                 && acceptance_value_is_safe(value)
         }),
         Value::Array(values) => values.iter().all(acceptance_value_is_safe),
-        Value::String(value) => {
-            let lower = value.to_ascii_lowercase();
-            !value.contains('@')
-                && !lower.starts_with("http://")
-                && !lower.starts_with("https://")
-                && !lower.starts_with("wss://")
-                && !lower.starts_with("/home/")
-                && !lower.starts_with("/users/")
-                && !lower.starts_with("c:\\users\\")
-                && !lower.contains("c:\\\\users\\\\")
-        }
+        Value::String(value) => acceptance_text_is_safe(value),
         _ => true,
     }
 }
@@ -1202,6 +1239,82 @@ mod tests {
             evidence["videoBackends"][0]["codecs"],
             json!([{"codec":"h265","available":true}])
         );
+    }
+
+    #[test]
+    fn trace_redaction_removes_ipv4_addresses_but_keeps_ports_and_fields() {
+        let route = "NVST media route local=192.168.1.6 bundlePort=49006 videoPort=49005 bundlePeer=185.136.69.136:5004 videoPeer=185.136.69.136:5004 unifiedSocket=false";
+        let redacted = redact_trace(route, usize::MAX);
+        assert_eq!(
+            redacted,
+            "NVST media route local=[redacted] bundlePort=49006 videoPort=49005 bundlePeer=[redacted]:5004 videoPeer=[redacted]:5004 unifiedSocket=false"
+        );
+        assert!(!redacted.contains("192.168.1.6"));
+        assert!(!redacted.contains("185.136.69.136"));
+        let udp = "nvst-udp video route peer=185.136.69.136 interface_mtu=1500";
+        let redacted = redact_trace(udp, usize::MAX);
+        assert_eq!(
+            redacted,
+            "nvst-udp video route peer=[redacted] interface_mtu=1500"
+        );
+    }
+
+    #[test]
+    fn trace_redaction_leaves_dotted_versions_and_invalid_octets_untouched() {
+        let versions = "app=1.0.9 api=1.2.363 mesa=26.3.2";
+        assert_eq!(redact_trace(versions, usize::MAX), versions);
+        for value in [
+            "1.2.3",
+            "1.2.3.256",
+            "1.2.3.4.5",
+            "999.1.1.1",
+            "v1.2.3.4",
+            "192.168.1.6.1",
+        ] {
+            assert_eq!(redact_trace(value, usize::MAX), value, "{value}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_export_redacts_ipv4_addresses_in_every_combined_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = DiagnosticsService::new(directory.path()).unwrap();
+        let diagnostics = directory.path().join("diagnostics");
+        let route = "NVST media route local=192.168.1.6 bundlePort=49006 videoPort=49005 bundlePeer=185.136.69.136:5004 videoPeer=185.136.69.136:5004 unifiedSocket=false";
+        let udp = "nvst-udp video route peer=185.136.69.136 interface_mtu=1500";
+        fs::write(diagnostics.join("current.log"), format!("{route}\n")).unwrap();
+        fs::write(diagnostics.join("qt-native.log"), format!("{udp}\n")).unwrap();
+        fs::write(
+            diagnostics.join("native-streamer.log"),
+            format!("{route}\n{udp}\n"),
+        )
+        .unwrap();
+        fs::write(diagnostics.join("core-process.log"), format!("{udp}\n")).unwrap();
+        let exported = service.export().unwrap();
+        let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
+        assert!(text.contains(
+            "undated [core] NVST media route local=[redacted] bundlePort=49006 videoPort=49005 bundlePeer=[redacted]:5004 videoPeer=[redacted]:5004 unifiedSocket=false"
+        ));
+        assert!(
+            text.contains("undated [qt] nvst-udp video route peer=[redacted] interface_mtu=1500")
+        );
+        assert!(
+            text.contains("undated [streamer] NVST media route local=[redacted] bundlePort=49006")
+        );
+        assert!(text.contains(
+            "undated [streamer] nvst-udp video route peer=[redacted] interface_mtu=1500"
+        ));
+        assert!(
+            text.contains(
+                "undated [process] nvst-udp video route peer=[redacted] interface_mtu=1500"
+            )
+        );
+        for address in ["192.168.1.6", "185.136.69.136"] {
+            assert!(
+                !text.contains(address),
+                "{address} leaked into exported log"
+            );
+        }
     }
 
     #[test]

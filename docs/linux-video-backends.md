@@ -72,7 +72,11 @@ library search path. Its AppRun hook checks the host loader cache (`ldconfig -p`
 - Otherwise, the hook prepends the fallback directory to `LD_LIBRARY_PATH`. When
   `LIBVA_DRIVERS_PATH` is unset, it also searches `/usr/lib/dri`, `/usr/lib64/dri`, and
   the matching x64 or ARM64 Debian multiarch directory. It preserves an explicitly set
-  `LIBVA_DRIVERS_PATH`, including an empty value, and never forces a driver name.
+  `LIBVA_DRIVERS_PATH`, including an empty value. Separately, on Intel Ivy Bridge
+  (`0x8086:0x0152`) render nodes only, when `LIBVA_DRIVER_NAME` is unset or empty and
+  `i965_drv_video.so` is present in `LIBVA_DRIVERS_PATH` (when non-empty) or the default
+  libva driver directories, the hook defaults `LIBVA_DRIVER_NAME=i965`. It never overrides
+  an explicitly set driver name.
 
 The bundled DEB inherits this hook and depends on the distribution's libva packages, so
 it always uses the host libva. Flatpak and source builds do not use this hook; Flatpak

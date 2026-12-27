@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::Entry as HashMapEntry};
+use std::collections::{HashMap, HashSet, hash_map::Entry as HashMapEntry};
 use std::io::Cursor;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -419,7 +419,23 @@ struct DmaBufKey {
     inode: u64,
     width: u32,
     height: u32,
+    coded_width: u32,
+    coded_height: u32,
     modifier: u64,
+    luma_offset: usize,
+    luma_pitch: usize,
+    chroma_offset: usize,
+    chroma_pitch: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DmaBufLayoutKey {
+    drm_format: u32,
+    modifier: u64,
+    visible_width: u32,
+    visible_height: u32,
+    coded_width: u32,
+    coded_height: u32,
     luma_offset: usize,
     luma_pitch: usize,
     chroma_offset: usize,
@@ -434,9 +450,10 @@ pub struct ImportedNv12Frame {
     pub luma_view: u64,
     pub chroma_view: u64,
     pub modifier: u64,
-    /// Height the image was created with, which may exceed the visible height
-    /// when the decoder pads the picture. Sampling must be scaled by
-    /// `visible / coded` so the padding rows stay off screen.
+    /// Dimensions the image was created with, which may exceed the visible
+    /// picture when the decoder pads it. Sampling must be scaled by
+    /// `visible / coded` so the padding stays off screen.
+    pub coded_width: u32,
     pub coded_height: u32,
     pub external_queue_family: u32,
     pub render_queue_family: u32,
@@ -493,6 +510,7 @@ pub struct LinuxFrameProducer {
     device: ash::Device,
     render: VulkanRenderDevice,
     imported: HashMap<DmaBufKey, Weak<ImportedNv12Frame>>,
+    reported_dmabuf_layouts: HashSet<DmaBufLayoutKey>,
     renderers: HashMap<GpuTextureFormat, RendererResources>,
     slots: Vec<Option<FrameSlotResources>>,
     generation: u64,
@@ -604,6 +622,7 @@ impl LinuxFrameProducer {
             device,
             render,
             imported: HashMap::new(),
+            reported_dmabuf_layouts: HashSet::new(),
             renderers: HashMap::new(),
             slots: (0..slot_count).map(|_| None).collect(),
             generation: 0,
@@ -815,6 +834,44 @@ impl LinuxFrameProducer {
         let dmabuf = source.dmabuf.as_ref().expect("DMA-BUF checked by caller");
         let (object_index, luma, chroma) = yuv_dmabuf_layout(dmabuf, source.format.pixel_format)?;
         let object = dmabuf.objects[object_index];
+        let (coded_width, coded_height) = dmabuf_coded_size(
+            Some(dmabuf),
+            &luma,
+            &chroma,
+            source.format.width,
+            source.format.height,
+        );
+        let layout = DmaBufLayoutKey {
+            drm_format: dmabuf.layers.first().map_or(0, |layer| layer.format),
+            modifier: object.format_modifier,
+            visible_width: source.format.width,
+            visible_height: source.format.height,
+            coded_width,
+            coded_height,
+            luma_offset: luma.offset,
+            luma_pitch: luma.pitch,
+            chroma_offset: chroma.offset,
+            chroma_pitch: chroma.pitch,
+        };
+        if self.reported_dmabuf_layouts.insert(layout) {
+            opennow_streamer_protocol::log::log_line(
+                "INFO",
+                "dmabuf-import",
+                &format!(
+                    "drm_format=0x{:08x} modifier=0x{:016x} visible_w={} visible_h={} coded_w={} coded_h={} luma_offset={} luma_pitch={} chroma_offset={} chroma_pitch={}",
+                    layout.drm_format,
+                    layout.modifier,
+                    layout.visible_width,
+                    layout.visible_height,
+                    layout.coded_width,
+                    layout.coded_height,
+                    layout.luma_offset,
+                    layout.luma_pitch,
+                    layout.chroma_offset,
+                    layout.chroma_pitch,
+                ),
+            );
+        }
         let (device, inode) = fd_identity(object.fd)?;
         let key = DmaBufKey {
             ten_bit: source.format.pixel_format == PixelFormat::P010,
@@ -822,6 +879,8 @@ impl LinuxFrameProducer {
             inode,
             width: source.format.width,
             height: source.format.height,
+            coded_width,
+            coded_height,
             modifier: object.format_modifier,
             luma_offset: luma.offset,
             luma_pitch: luma.pitch,
@@ -1325,24 +1384,45 @@ impl LinuxFrameProducer {
                 &[renderer.descriptor_sets[slot]],
                 &[],
             );
-            let constants = ConversionConstants {
-                // A DMA-BUF import may be taller than the visible picture when
-                // the decoder pads it; sample only the visible rows.
-                texture_scale: match prepared {
-                    PreparedLinuxFrame::DmaBuf(frame) if frame.coded_height > 0 => [
-                        1.0,
+            // A DMA-BUF import may be larger than the visible picture in both
+            // axes when the decoder pads it; sample only the visible region.
+            let texture_scale = match prepared {
+                PreparedLinuxFrame::DmaBuf(frame)
+                    if frame.coded_width > 0 && frame.coded_height > 0 =>
+                {
+                    [
+                        frame.source.format.width as f32 / frame.coded_width as f32,
                         frame.source.format.height as f32 / frame.coded_height as f32,
-                    ],
-                    _ => [1.0, 1.0],
-                },
-                chroma_offset: crate::StreamFormat {
+                    ]
+                }
+                _ => [1.0, 1.0],
+            };
+            let chroma_offset = match prepared {
+                PreparedLinuxFrame::DmaBuf(frame)
+                    if frame.coded_width > 0 && frame.coded_height > 0 =>
+                {
+                    crate::StreamFormat {
+                        width: frame.coded_width,
+                        height: frame.coded_height,
+                        chroma_location,
+                        ..prepared.source().format
+                    }
+                    .chroma_offset(Some(frame.coded_height))
+                }
+                PreparedLinuxFrame::DmaBuf(frame) => crate::StreamFormat {
                     chroma_location,
                     ..prepared.source().format
                 }
-                .chroma_offset(match prepared {
-                    PreparedLinuxFrame::DmaBuf(frame) => Some(frame.coded_height),
-                    _ => None,
-                }),
+                .chroma_offset(Some(frame.coded_height)),
+                _ => crate::StreamFormat {
+                    chroma_location,
+                    ..prepared.source().format
+                }
+                .chroma_offset(None),
+            };
+            let constants = ConversionConstants {
+                texture_scale,
+                chroma_offset,
                 color_matrix: match color_matrix {
                     crate::ColorMatrix::Bt601 => 0,
                     crate::ColorMatrix::Bt709 => 1,
@@ -2118,6 +2198,27 @@ fn yuv_dmabuf_layout(
     Ok((luma.object_index, luma, chroma))
 }
 
+fn dmabuf_coded_size(
+    dmabuf: Option<&DmaBufFrame>,
+    luma: &DmaBufPlane,
+    chroma: &DmaBufPlane,
+    visible_width: u32,
+    visible_height: u32,
+) -> (u32, u32) {
+    if let Some(dmabuf) = dmabuf
+        && dmabuf.coded_width > 0
+        && dmabuf.coded_height > 0
+        && dmabuf.coded_width >= visible_width
+        && dmabuf.coded_height >= visible_height
+    {
+        return (dmabuf.coded_width, dmabuf.coded_height);
+    }
+    (
+        visible_width,
+        crate::format::nv12_coded_height(luma, chroma, visible_height),
+    )
+}
+
 fn fd_identity(fd: RawFd) -> Result<(u64, u64)> {
     let mut metadata = std::mem::MaybeUninit::<libc::stat>::zeroed();
     if unsafe { libc::fstat(fd, metadata.as_mut_ptr()) } != 0 {
@@ -2166,15 +2267,21 @@ fn import_nv12_dmabuf(
             source,
         );
     }
-    // The image must be created at the buffer's *coded* height, not the visible
-    // one. Drivers are not required to honour the explicit plane offsets below
-    // and may derive the chroma base from the image extent instead; when the
-    // decoder pads the picture (1080 -> 1088) a visible-height extent then puts
-    // the chroma plane `pitch * padding` bytes early, tinting the image with a
-    // vertically displaced copy of its own colour. Deriving the coded height
-    // from the distance between the exporter's own plane offsets keeps both
-    // readings identical.
-    let coded_height = crate::format::nv12_coded_height(&luma, &chroma, source.format.height);
+    // The image must be created at the buffer's *coded* dimensions, not the
+    // visible ones. Drivers are not required to honour the explicit plane
+    // offsets below and may derive the chroma base from the image extent
+    // instead; when the decoder pads the picture (1080 -> 1088) a visible
+    // extent then puts the chroma plane `pitch * padding` bytes early, tinting
+    // the image with a vertically displaced copy of its own colour. VA-API
+    // reports the real surface dimensions, which also hold for Y-tiled
+    // modifiers where the plane-offset gap is not a row count.
+    let (coded_width, coded_height) = dmabuf_coded_size(
+        source.dmabuf.as_deref(),
+        &luma,
+        &chroma,
+        source.format.width,
+        source.format.height,
+    );
     // `size` must be 0 in every plane layout
     // (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267). Passing a
     // real size makes the layout invalid, and a driver may then ignore the
@@ -2202,9 +2309,27 @@ fn import_nv12_dmabuf(
     let mut drm_modifier = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
         .drm_format_modifier(modifier)
         .plane_layouts(&plane_layouts);
+    let view_formats = if p010 {
+        [
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            vk::Format::R10X6_UNORM_PACK16,
+            vk::Format::R10X6G10X6_UNORM_2PACK16,
+        ]
+    } else {
+        [
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            vk::Format::R8_UNORM,
+            vk::Format::R8G8_UNORM,
+        ]
+    };
+    // `MUTABLE_FORMAT` exposes the planes through differently-typed views. The
+    // DMA-BUF import contract guarantees VK_KHR_image_format_list (or Vulkan
+    // 1.2 core), so list the view formats explicitly.
+    let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
     let image_info = vk::ImageCreateInfo::default()
         .push_next(&mut external)
         .push_next(&mut drm_modifier)
+        .push_next(&mut format_list)
         .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
         .image_type(vk::ImageType::TYPE_2D)
         .format(if p010 {
@@ -2213,7 +2338,7 @@ fn import_nv12_dmabuf(
             vk::Format::G8_B8R8_2PLANE_420_UNORM
         })
         .extent(vk::Extent3D {
-            width: source.format.width,
+            width: coded_width,
             height: coded_height,
             depth: 1,
         })
@@ -2327,6 +2452,7 @@ fn import_nv12_dmabuf(
         luma_view: luma_view.as_raw(),
         chroma_view: chroma_view.as_raw(),
         modifier,
+        coded_width,
         coded_height,
         external_queue_family: vk::QUEUE_FAMILY_FOREIGN_EXT,
         render_queue_family,
@@ -2512,8 +2638,13 @@ fn import_p010_planes(
     chroma: DmaBufPlane,
     source: Arc<DecodedVideoFrame>,
 ) -> Result<ImportedNv12Frame> {
-    let coded_height = crate::format::nv12_coded_height(&luma, &chroma, source.format.height);
-    let width = source.format.width;
+    let (coded_width, coded_height) = dmabuf_coded_size(
+        source.dmabuf.as_deref(),
+        &luma,
+        &chroma,
+        source.format.width,
+        source.format.height,
+    );
     let (luma_image, luma_memory) = import_plane_image(
         instance,
         physical_device,
@@ -2523,7 +2654,7 @@ fn import_p010_planes(
         modifier,
         luma,
         vk::Format::R16_UNORM,
-        width,
+        coded_width,
         coded_height,
     )?;
     let (chroma_image, chroma_memory) = match import_plane_image(
@@ -2535,7 +2666,7 @@ fn import_p010_planes(
         modifier,
         chroma,
         vk::Format::R16G16_UNORM,
-        width.div_ceil(2),
+        coded_width.div_ceil(2),
         coded_height.div_ceil(2),
     ) {
         Ok(planes) => planes,
@@ -2586,6 +2717,7 @@ fn import_p010_planes(
         luma_view: luma_view.as_raw(),
         chroma_view: chroma_view.as_raw(),
         modifier,
+        coded_width,
         coded_height,
         external_queue_family: vk::QUEUE_FAMILY_FOREIGN_EXT,
         render_queue_family,
@@ -3906,6 +4038,34 @@ mod tests {
         assert_eq!(
             yuv_dmabuf_layout(&split, PixelFormat::Nv12).unwrap(),
             (0, luma, chroma)
+        );
+    }
+
+    #[test]
+    fn dmabuf_coded_size_prefers_producer_dimensions_and_falls_back_to_plane_gap() {
+        let luma = DmaBufPlane {
+            object_index: 0,
+            offset: 0,
+            pitch: 1920,
+        };
+        let chroma = DmaBufPlane {
+            object_index: 0,
+            offset: 1920 * 1088,
+            pitch: 1920,
+        };
+        assert_eq!(
+            dmabuf_coded_size(None, &luma, &chroma, 1920, 1080),
+            (1920, 1088)
+        );
+        let reported = DmaBufFrame::new(vec![], vec![], Arc::new(())).with_coded_size(1920, 1152);
+        assert_eq!(
+            dmabuf_coded_size(Some(&reported), &luma, &chroma, 1920, 1080),
+            (1920, 1152)
+        );
+        let undersized = DmaBufFrame::new(vec![], vec![], Arc::new(())).with_coded_size(1000, 1080);
+        assert_eq!(
+            dmabuf_coded_size(Some(&undersized), &luma, &chroma, 1920, 1080),
+            (1920, 1088)
         );
     }
 

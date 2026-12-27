@@ -1,0 +1,128 @@
+name: Intel HD Linux AppImage
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - intel-hd-waves-1-4
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intel-hd-appimage-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-x64-appimage:
+    name: Linux x64 AppImage (unsigned)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SDL_VERSION: release-3.2.30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift \
+            /opt/microsoft /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Resolve build version
+        shell: bash
+        run: |
+          version=$(python3 opennow-qt/packaging/nightly_release.py version \
+            --run "$GITHUB_RUN_NUMBER" --attempt "$GITHUB_RUN_ATTEMPT" --channel nightly)
+          echo "OPENNOW_BUILD_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Fast pre-build checks
+        shell: bash
+        run: |
+          sh -n opennow-qt/packaging/opennow-vaapi-hook.sh
+          python3 -m unittest opennow-qt.tests.test_vaapi_launcher -v
+          cargo fmt --manifest-path native/opennow-core/Cargo.toml --check
+          cargo fmt --manifest-path native/opennow-streamer/Cargo.toml \
+            -p opennow-streamer-platform -p opennow-streamer-platform-linux \
+            -p opennow-streamer-core --check
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: linux
+          target: desktop
+          arch: linux_gcc_64
+          modules: qtmultimedia qtshadertools qtwaylandcompositor
+          cache: true
+
+      - name: Check QML syntax
+        shell: bash
+        run: |
+          if [ -x "$QT_ROOT_DIR/bin/qmlformat" ]; then
+            "$QT_ROOT_DIR/bin/qmlformat" opennow-qt/qml/state/ShellStore.qml > /dev/null
+          else
+            echo "qmlformat not available; skipping ShellStore.qml syntax check"
+          fi
+
+      - name: Install Linux media dependencies
+        uses: ./.github/actions/linux-dependencies
+        with:
+          arch: x86_64
+
+      - name: Install packaging tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            fakeroot dpkg-dev zsync patchelf libva2 libva-drm2
+
+      - name: Build and cache SDL3
+        uses: ./.github/actions/sdl3
+        with:
+          version: ${{ env.SDL_VERSION }}
+          target-arch: x64
+          parallel: "4"
+
+      - name: Configure Qt release
+        shell: bash
+        run: |
+          cmake -S opennow-qt -B build/opennow-qt-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENNOW_BUILD_VERSION="$OPENNOW_BUILD_VERSION" \
+            -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY="" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/SDL-install" \
+            -DCMAKE_INSTALL_LIBDIR=lib
+
+      - name: Build Qt release
+        shell: bash
+        run: cmake --build build/opennow-qt-release --config Release --parallel 4
+
+      - name: Test Qt shell
+        shell: bash
+        run: ctest --test-dir build/opennow-qt-release -C Release --output-on-failure --parallel 4 --no-tests=error -LE interactive-desktop
+
+      - name: Create Linux AppImage and bundled DEB and smoke-test
+        uses: ./.github/actions/linux-package
+        with:
+          arch: x86_64
+          channel: nightly
+
+      - name: Upload unsigned package
+        uses: actions/upload-artifact@v4
+        with:
+          name: opennow-qt-linux-x64-unsigned
+          path: |
+            build/qt-packages/*.AppImage
+            build/qt-packages/*.AppImage.zsync
+            build/qt-packages/*.deb
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

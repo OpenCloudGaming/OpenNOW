@@ -111,6 +111,64 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
+    fn begin_session(
+        &mut self,
+        status: &str,
+        message: &str,
+        session_id: Option<String>,
+        transport: &str,
+        executable: Option<PathBuf>,
+        microphone_mode: &str,
+    ) {
+        self.status = status.to_owned();
+        self.message = message.to_owned();
+        self.session_id = session_id;
+        self.process_id = None;
+        self.transport = Some(transport.to_owned());
+        self.executable = executable;
+        self.error_code = None;
+        self.started_at = Some(Instant::now());
+        self.session_started_at_ms = Some(unix_time_millis());
+        self.first_frame_latency_ms = None;
+        self.media_backend = None;
+        self.frames_per_second = None;
+        self.bitrate_mbps = None;
+        self.peak_bitrate_mbps = None;
+        self.backend_fallback_count = 0;
+        self.decoder_error_count = 0;
+        self.output_error_count = 0;
+        self.device_loss_count = 0;
+        self.device_recovery_count = 0;
+        self.queue_drop_count = 0;
+        self.input_ready = false;
+        self.input_unavailable_reason = None;
+        self.input_pause_count = 0;
+        self.input_resume_count = 0;
+        self.surface_update_count = 0;
+        self.fullscreen_toggle_count = 0;
+        self.stats_toggle_count = 0;
+        self.recording_start_count = 0;
+        self.recording_stop_count = 0;
+        match microphone_mode {
+            "voice-activity" => {
+                self.microphone_state = "muted".to_owned();
+                self.microphone_enabled = false;
+                self.microphone_message = None;
+            }
+            "push-to-talk" => {
+                self.microphone_state = "unavailable".to_owned();
+                self.microphone_enabled = false;
+                self.microphone_message =
+                    Some("Push-to-talk is not supported by the native NVST runtime".to_owned());
+            }
+            _ => {
+                self.microphone_state = "disabled".to_owned();
+                self.microphone_enabled = false;
+                self.microphone_message = None;
+            }
+        }
+    }
+
     fn value(&self) -> Value {
         json!({"streamer":{
             "status":self.status,
@@ -161,6 +219,7 @@ impl Snapshot {
             .flatten()
             .filter(|backend| backend["available"].as_bool().unwrap_or(false))
             .filter_map(|backend| backend["backend"].as_str())
+            .filter(|backend| crate::diagnostics::acceptance_text_is_safe(backend))
             .collect::<Vec<_>>();
         json!({
             "schemaVersion": 1,
@@ -726,6 +785,33 @@ impl StreamerService {
             ));
         }
         context["surface"] = Value::Null;
+        {
+            let mut snapshot = self.state.lock().expect("streamer state poisoned");
+            let transport = context["settings"]["transportMode"]
+                .as_str()
+                .unwrap_or("nvst")
+                .to_owned();
+            let session_id = context["session"]["sessionId"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned);
+            let microphone_mode = context["settings"]["microphoneMode"]
+                .as_str()
+                .unwrap_or("disabled");
+            snapshot.begin_session(
+                "starting",
+                "Preparing the embedded native media runtime…",
+                session_id,
+                &transport,
+                None,
+                microphone_mode,
+            );
+            snapshot.capabilities = if params["runtimeCapabilities"].is_object() {
+                params["runtimeCapabilities"].clone()
+            } else {
+                Value::Null
+            };
+        }
         Ok(json!({
             "protocolVersion": STREAMER_PROTOCOL_VERSION,
             "context": context
@@ -775,53 +861,14 @@ impl StreamerService {
         let state = Arc::clone(&self.state);
         {
             let mut snapshot = state.lock().expect("streamer state poisoned");
-            snapshot.status = "starting".to_owned();
-            snapshot.message = "Launching the native NVST media runtime…".to_owned();
-            snapshot.session_id = Some(session_id.clone());
-            snapshot.process_id = None;
-            snapshot.transport = Some("nvst".to_owned());
-            snapshot.executable = Some(executable.clone());
-            snapshot.error_code = None;
-            snapshot.started_at = Some(Instant::now());
-            snapshot.session_started_at_ms = Some(unix_time_millis());
-            snapshot.first_frame_latency_ms = None;
-            snapshot.media_backend = None;
-            snapshot.frames_per_second = None;
-            snapshot.bitrate_mbps = None;
-            snapshot.peak_bitrate_mbps = None;
-            snapshot.backend_fallback_count = 0;
-            snapshot.decoder_error_count = 0;
-            snapshot.output_error_count = 0;
-            snapshot.device_loss_count = 0;
-            snapshot.device_recovery_count = 0;
-            snapshot.queue_drop_count = 0;
-            snapshot.input_ready = false;
-            snapshot.input_unavailable_reason = None;
-            snapshot.input_pause_count = 0;
-            snapshot.input_resume_count = 0;
-            snapshot.surface_update_count = 0;
-            snapshot.fullscreen_toggle_count = 0;
-            snapshot.stats_toggle_count = 0;
-            snapshot.recording_start_count = 0;
-            snapshot.recording_stop_count = 0;
-            match microphone_mode {
-                "voice-activity" => {
-                    snapshot.microphone_state = "muted".to_owned();
-                    snapshot.microphone_enabled = false;
-                    snapshot.microphone_message = None;
-                }
-                "push-to-talk" => {
-                    snapshot.microphone_state = "unavailable".to_owned();
-                    snapshot.microphone_enabled = false;
-                    snapshot.microphone_message =
-                        Some("Push-to-talk is not supported by the native NVST runtime".to_owned());
-                }
-                _ => {
-                    snapshot.microphone_state = "disabled".to_owned();
-                    snapshot.microphone_enabled = false;
-                    snapshot.microphone_message = None;
-                }
-            }
+            snapshot.begin_session(
+                "starting",
+                "Launching the native NVST media runtime…",
+                Some(session_id.clone()),
+                "nvst",
+                Some(executable.clone()),
+                microphone_mode,
+            );
         }
         let join = thread::Builder::new()
             .name("opennow-streamer-coordinator".to_owned())
@@ -858,6 +905,131 @@ impl StreamerService {
             .lock()
             .expect("streamer state poisoned")
             .acceptance_value()
+    }
+
+    /// Applies a normalized telemetry event forwarded by the embedded Qt runtime.
+    /// Strings are bounded and filtered for acceptance safety, unknown event
+    /// types are ignored, and a stopped session never accepts late events.
+    pub fn apply_embedded_event(&self, event: &Value) -> Result<Value, StreamerError> {
+        let Some(object) = event.as_object() else {
+            return Err(invalid("streamer.embedded.event requires an event object"));
+        };
+        let event_type = bounded_event_text(object.get("type"), EMBEDDED_EVENT_TYPE_LIMIT, false)
+            .unwrap_or_default();
+        let event_name = bounded_event_text(object.get("event"), EMBEDDED_EVENT_TYPE_LIMIT, false)
+            .unwrap_or_default();
+        let mut normalized = serde_json::Map::new();
+        normalized.insert("type".to_owned(), json!(event_type));
+        if !event_name.is_empty() {
+            normalized.insert("event".to_owned(), json!(event_name));
+        }
+        match event_type.as_str() {
+            "status" => {
+                if let Some(status) = bounded_event_text(object.get("status"), 32, true) {
+                    normalized.insert("status".to_owned(), json!(status));
+                }
+                if let Some(message) =
+                    bounded_event_text(object.get("message"), EMBEDDED_EVENT_TEXT_LIMIT, false)
+                {
+                    normalized.insert("message".to_owned(), json!(message));
+                }
+                if event_name == "first-frame"
+                    && let Some(backend) = bounded_event_text(object.get("backend"), 64, true)
+                {
+                    normalized.insert("backend".to_owned(), json!(backend));
+                }
+            }
+            "telemetry" => {
+                for key in ["framesPerSecond", "bitrateMbps", "peakBitrateMbps"] {
+                    if let Some(value) = object
+                        .get(key)
+                        .and_then(Value::as_f64)
+                        .filter(|value| value.is_finite())
+                    {
+                        normalized.insert(key.to_owned(), json!(value));
+                    }
+                }
+            }
+            "input-ready" => {}
+            "input-unavailable" => {
+                if let Some(reason) =
+                    bounded_event_text(object.get("reason"), EMBEDDED_EVENT_TEXT_LIMIT, true)
+                {
+                    normalized.insert("reason".to_owned(), json!(reason));
+                }
+            }
+            "microphone-state" => {
+                if let Some(state) = bounded_event_text(object.get("state"), 32, true) {
+                    normalized.insert("state".to_owned(), json!(state));
+                }
+                normalized.insert(
+                    "enabled".to_owned(),
+                    json!(
+                        object
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    ),
+                );
+                if let Some(message) =
+                    bounded_event_text(object.get("message"), EMBEDDED_EVENT_TEXT_LIMIT, false)
+                {
+                    normalized.insert("message".to_owned(), json!(message));
+                }
+            }
+            "error" | "log" => match event_name.as_str() {
+                "backend-fallback" => {}
+                "decoder-error" | "output-error" => {
+                    if let Some(message) =
+                        bounded_event_text(object.get("message"), EMBEDDED_EVENT_TEXT_LIMIT, false)
+                    {
+                        normalized.insert("message".to_owned(), json!(message));
+                    }
+                }
+                "device-state" => {
+                    normalized.insert(
+                        "recovered".to_owned(),
+                        json!(
+                            object
+                                .get("recovered")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        ),
+                    );
+                }
+                "queue-dropped" => {
+                    let Some(count) = object
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .filter(|count| *count > 0)
+                    else {
+                        return Ok(json!({"accepted": false}));
+                    };
+                    normalized.insert("count".to_owned(), json!(count));
+                }
+                _ if event_type == "error" => {
+                    if let Some(message) =
+                        bounded_event_text(object.get("message"), EMBEDDED_EVENT_TEXT_LIMIT, false)
+                    {
+                        normalized.insert("message".to_owned(), json!(message));
+                    }
+                }
+                _ => return Ok(json!({"accepted": false})),
+            },
+            _ => return Ok(json!({"accepted": false})),
+        }
+        let normalized = Value::Object(normalized);
+        let mut snapshot = self.state.lock().expect("streamer state poisoned");
+        if snapshot.status == "stopped" {
+            return Ok(json!({"accepted": false}));
+        }
+        match apply_stream_event_locked(&normalized, &mut snapshot) {
+            Ok(()) => Ok(json!({"accepted": true})),
+            Err(error) => {
+                set_error_locked(&mut snapshot, error.code, error.message.clone());
+                Err(error)
+            }
+        }
     }
 
     pub fn stop(&self, reason: &str) -> Result<Value, StreamerError> {
@@ -1757,14 +1929,42 @@ fn start_child(
     Ok(())
 }
 
-fn handle_nvst_child_event(
+const EMBEDDED_EVENT_TYPE_LIMIT: usize = 64;
+const EMBEDDED_EVENT_TEXT_LIMIT: usize = 240;
+
+fn bounded_event_text(
+    value: Option<&Value>,
+    limit: usize,
+    acceptance_safe: bool,
+) -> Option<String> {
+    let text = value?.as_str()?;
+    let cleaned = text
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let bounded = cleaned.trim().chars().take(limit).collect::<String>();
+    if bounded.is_empty()
+        || (acceptance_safe && !crate::diagnostics::acceptance_text_is_safe(&bounded))
+    {
+        return None;
+    }
+    Some(bounded)
+}
+
+/// Applies telemetry, status, microphone, and terminal-error updates shared by
+/// child stdout events and embedded runtime events. Only error events fail.
+fn apply_stream_event(message: &Value, state: &Arc<Mutex<Snapshot>>) -> Result<(), StreamerError> {
+    let mut snapshot = state.lock().expect("streamer state poisoned");
+    apply_stream_event_locked(message, &mut snapshot)
+}
+
+fn apply_stream_event_locked(
     message: &Value,
-    state: &Arc<Mutex<Snapshot>>,
+    snapshot: &mut Snapshot,
 ) -> Result<(), StreamerError> {
-    apply_child_telemetry(message, state);
+    apply_child_telemetry_locked(message, snapshot);
     match message["type"].as_str().unwrap_or_default() {
         "status" => {
-            let mut snapshot = state.lock().expect("streamer state poisoned");
             if let Some(value) = message["status"].as_str() {
                 snapshot.status = value.to_owned()
             }
@@ -1780,6 +1980,19 @@ fn handle_nvst_child_event(
                 .unwrap_or("Native NVST media error")
                 .to_owned(),
         }),
+        "microphone-state" => {
+            apply_microphone_state_locked(message, snapshot);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn handle_nvst_child_event(
+    message: &Value,
+    state: &Arc<Mutex<Snapshot>>,
+) -> Result<(), StreamerError> {
+    match message["type"].as_str().unwrap_or_default() {
         "overlay-request" => {
             let mut snapshot = state.lock().expect("streamer state poisoned");
             snapshot.overlay_request_generation =
@@ -1829,16 +2042,16 @@ fn handle_nvst_child_event(
             snapshot.shortcut_action = Some(action.to_owned());
             Ok(())
         }
-        "microphone-state" => {
-            apply_microphone_state(message, state);
-            Ok(())
-        }
-        _ => Ok(()),
+        _ => apply_stream_event(message, state),
     }
 }
 
 fn apply_microphone_state(message: &Value, state: &Arc<Mutex<Snapshot>>) {
     let mut snapshot = state.lock().expect("streamer state poisoned");
+    apply_microphone_state_locked(message, &mut snapshot);
+}
+
+fn apply_microphone_state_locked(message: &Value, snapshot: &mut Snapshot) {
     snapshot.microphone_state = message["state"]
         .as_str()
         .unwrap_or("unavailable")
@@ -1849,6 +2062,10 @@ fn apply_microphone_state(message: &Value, state: &Arc<Mutex<Snapshot>>) {
 
 fn apply_child_telemetry(message: &Value, state: &Arc<Mutex<Snapshot>>) {
     let mut snapshot = state.lock().expect("streamer state poisoned");
+    apply_child_telemetry_locked(message, &mut snapshot);
+}
+
+fn apply_child_telemetry_locked(message: &Value, snapshot: &mut Snapshot) {
     match message["type"].as_str().unwrap_or_default() {
         "input-ready" => {
             snapshot.input_ready = true;
@@ -1884,7 +2101,9 @@ fn apply_child_telemetry(message: &Value, state: &Arc<Mutex<Snapshot>>) {
                     .started_at
                     .map(|started| elapsed_millis(started.elapsed()));
             }
-            snapshot.media_backend = message["backend"].as_str().map(ToOwned::to_owned);
+            if let Some(backend) = message["backend"].as_str() {
+                snapshot.media_backend = Some(backend.to_owned());
+            }
         }
         "backend-fallback" => {
             snapshot.backend_fallback_count = snapshot.backend_fallback_count.saturating_add(1);
@@ -2328,6 +2547,10 @@ fn child_error(value: &Value, fallback: &str) -> StreamerError {
 
 fn set_error(state: &Arc<Mutex<Snapshot>>, code: &str, message: String) {
     let mut snapshot = state.lock().expect("streamer state poisoned");
+    set_error_locked(&mut snapshot, code, message);
+}
+
+fn set_error_locked(snapshot: &mut Snapshot, code: &str, message: String) {
     snapshot.status = "error".to_owned();
     snapshot.message = message;
     snapshot.error_code = Some(code.to_owned());
@@ -4408,5 +4631,119 @@ mod tests {
             &json!({"codec":"H264","transportMode":"nvst","resolution":"1920x1080"}),
         );
         assert_eq!(context["settings"]["transportMode"], "nvst");
+    }
+
+    #[test]
+    fn embedded_events_populate_acceptance_snapshot_and_export_after_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let diagnostics = crate::diagnostics::DiagnosticsService::new(directory.path()).unwrap();
+        let service = StreamerService::new();
+        let session = json!({
+            "sessionId":"embedded-seat",
+            "status":2,
+            "transportMode":"nvst",
+            "rtspsEndpoints":["rtsps://203.0.113.20:322/session"],
+            "negotiatedStreamProfile":{"codec":"H264","colorQuality":"8bit_420",
+                "enableHdr":false,"resolution":"1280x720","fps":30}
+        });
+        let settings = json!({"codec":"h264","colorQuality":"8bit_420",
+            "resolution":"1280x720","fps":30,"enableHdr":false,"microphoneMode":"voice-activity"});
+        let capabilities = json!({
+            "protocolVersion":8,
+            "videoBackends":[{
+                "backend":"v4l2","platform":"linux","available":true,
+                "codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]}]
+            }]
+        });
+        service
+            .prepare_embedded(
+                &json!({"session":session,"runtimeCapabilities":capabilities}),
+                &settings,
+            )
+            .unwrap();
+        let prepared = service.status();
+        assert_eq!(prepared["streamer"]["status"], "starting");
+        assert_eq!(prepared["streamer"]["sessionId"], "embedded-seat");
+        assert_eq!(prepared["streamer"]["transport"], "nvst");
+        assert_eq!(prepared["streamer"]["microphoneState"], "muted");
+        assert!(prepared["streamer"]["sessionStartedAtMs"].is_string());
+
+        assert_eq!(
+            service
+                .apply_embedded_event(&json!({
+                    "type":"status","event":"first-frame","backend":"v4l2",
+                    "status":"streaming","message":"v4l2 presented the first NVST video frame"
+                }))
+                .unwrap()["accepted"],
+            true
+        );
+        service
+            .apply_embedded_event(&json!({
+                "type":"telemetry","framesPerSecond":59.8,"bitrateMbps":42.5,"peakBitrateMbps":51.0
+            }))
+            .unwrap();
+        service
+            .apply_embedded_event(&json!({
+                "type":"log","event":"backend-fallback","fromBackend":"v4l2","toBackend":"ffmpeg"
+            }))
+            .unwrap();
+        service
+            .apply_embedded_event(&json!({
+                "type":"log","event":"queue-dropped","media":"video","count":2
+            }))
+            .unwrap();
+        assert_eq!(
+            service
+                .apply_embedded_event(&json!({"type":"unknown","message":"ignored"}))
+                .unwrap()["accepted"],
+            false
+        );
+        assert_eq!(
+            service
+                .apply_embedded_event(&json!({
+                    "type":"status","status":"streaming","message":"x".repeat(1000)
+                }))
+                .unwrap()["accepted"],
+            true
+        );
+        let message_length = service.status()["streamer"]["message"]
+            .as_str()
+            .map(|text| text.chars().count())
+            .unwrap_or_default();
+        assert!(message_length <= EMBEDDED_EVENT_TEXT_LIMIT);
+
+        service.stop("session stopped").unwrap();
+        let snapshot = service.acceptance_snapshot();
+        assert_eq!(snapshot["status"], "stopped");
+        assert_eq!(snapshot["mediaBackend"], "v4l2");
+        assert!(snapshot["firstFrameLatencyMs"].is_number());
+        assert_eq!(snapshot["framesPerSecond"], 59.8);
+        assert_eq!(snapshot["backendFallbackCount"], 1);
+        assert_eq!(snapshot["queueDropCount"], 2);
+        assert_eq!(snapshot["availableVideoBackends"], json!(["v4l2"]));
+        assert!(crate::diagnostics::acceptance_value_is_safe(&snapshot));
+        assert_eq!(
+            service
+                .apply_embedded_event(&json!({"type":"telemetry","framesPerSecond":1.0}))
+                .unwrap()["accepted"],
+            false
+        );
+
+        let exported = diagnostics
+            .export_with_runtime(Some(&json!({"streamer": snapshot})))
+            .unwrap();
+        let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
+        let snapshot_json = text
+            .split_once("Structured runtime snapshot\n---------------------------\n")
+            .map(|(_, json)| json.trim())
+            .expect("exported runtime snapshot");
+        let parsed: Value = serde_json::from_str(snapshot_json).unwrap();
+        assert_eq!(parsed["streamer"]["mediaBackend"], "v4l2");
+        assert!(parsed["streamer"]["firstFrameLatencyMs"].is_number());
+        assert_eq!(parsed["streamer"]["framesPerSecond"], 59.8);
+        assert_eq!(
+            parsed["streamer"]["availableVideoBackends"],
+            json!(["v4l2"])
+        );
     }
 }
