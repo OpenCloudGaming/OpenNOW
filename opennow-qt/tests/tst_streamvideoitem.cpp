@@ -547,6 +547,7 @@ private slots:
             }
             QString center(QWindow *, const QRect &) override { return {}; }
             QString setHidden(bool value) override { state.hidden = value; return {}; }
+            QString moveTo(const QPoint &) override { return {}; }
             QString startMotion(QWindow *, std::function<void(QPointF)> callback) override
             { state.motion = std::move(callback); return {}; }
             void stopMotion() override { state.motion = {}; }
@@ -824,6 +825,7 @@ private slots:
             QString associate(bool value) override { state.associated = value; return {}; }
             QString center(QWindow *, const QRect &) override { return {}; }
             QString setHidden(bool value) override { state.hideCount += value ? 1 : -1; return {}; }
+            QString moveTo(const QPoint &) override { return {}; }
             QString startMotion(QWindow *, std::function<void(QPointF)> callback) override
             { state.motion = std::move(callback); return {}; }
             void stopMotion() override { state.motion = {}; }
@@ -891,6 +893,44 @@ private slots:
         QVERIFY(pointer.associated);
         QCOMPARE(pointer.hideCount, 0);
         QCOMPARE(item.cursor().shape(), Qt::IBeamCursor);
+    }
+
+    void macCursorReturnsToTheServerPositionThroughNativeOperations()
+    {
+        QList<QPoint> moves;
+        class Operations final : public MacPointerCapture::NativeOperations {
+        public:
+            explicit Operations(QList<QPoint> &moves) : moves(moves) {}
+            QString associate(bool) override { return {}; }
+            QString center(QWindow *, const QRect &) override { return {}; }
+            QString setHidden(bool) override { return {}; }
+            QString moveTo(const QPoint &position) override { moves.append(position); return {}; }
+            QString startMotion(QWindow *, std::function<void(QPointF)>) override { return {}; }
+            void stopMotion() override {}
+            QList<QPoint> &moves;
+        };
+        CursorSession session;
+        QVERIFY(session.start());
+        StreamVideoItem item(
+            std::make_unique<MacPointerCapture>(std::make_unique<Operations>(moves)),
+            true, session.window.contentItem());
+        item.setRenderCallback({});
+        item.setSize(session.window.size());
+        item.forceActiveFocus();
+        QTRY_VERIFY(item.captureActive());
+        QVERIFY(item.m_macPointer->locked());
+        const auto before = QCursor::pos();
+        item.applyRemoteCursor(QByteArray::fromHex("0001000000000000800080"));
+        QVERIFY(!item.m_macPointer->locked());
+        const auto position = StreamVideoItem::mapRemoteCursorPosition(
+            QPoint(32768, 32768), item.videoSize(), QSizeF(item.width(), item.height()));
+        QCOMPARE(moves, QList<QPoint>{item.mapToGlobal(position).toPoint()});
+        QCOMPARE(QCursor::pos(), before);
+        item.applyRemoteCursor(QByteArray::fromHex("0002000000000000400040"));
+        QCOMPARE(moves.size(), 1);
+        item.applyRemoteCursor(QByteArray::fromHex("0000000000000000000000"));
+        QVERIFY(item.m_macPointer->locked());
+        QCOMPARE(moves.size(), 1);
     }
 
     void relativeMouseDefaultIsUpdatedForAnExistingStreamItem()
@@ -970,6 +1010,7 @@ private slots:
             QString associate(bool value) override { state.associated = value; return {}; }
             QString center(QWindow *, const QRect &) override { return {}; }
             QString setHidden(bool value) override { state.hideCount += value ? 1 : -1; return {}; }
+            QString moveTo(const QPoint &) override { return {}; }
             QString startMotion(QWindow *, std::function<void(QPointF)> callback) override
             { state.motion = std::move(callback); return {}; }
             void stopMotion() override { state.motion = {}; }

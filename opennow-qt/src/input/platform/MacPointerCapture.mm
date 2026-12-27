@@ -47,6 +47,13 @@ public:
         return {};
     }
 
+    QString moveTo(const QPoint &globalPosition) override
+    {
+        const auto error = cgError("CGWarpMouseCursorPosition",
+            CGWarpMouseCursorPosition(CGPointMake(globalPosition.x(), globalPosition.y())));
+        return error.isEmpty() ? associate(true) : error;
+    }
+
     QString startMotion(QWindow *window, std::function<void(QPointF)> callback) override
     {
         stopMotion();

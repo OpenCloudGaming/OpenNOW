@@ -200,6 +200,14 @@ void MacPointerCapture::release()
     if (wasLocked || d->error != previousError) emit stateChanged();
 }
 
+void MacPointerCapture::moveTo(const QPoint &globalPosition)
+{
+    Q_ASSERT(QThread::currentThread() == qApp->thread());
+    if (!d->operations || d->locked) return;
+    const auto error = d->operations->moveTo(globalPosition);
+    if (!error.isEmpty()) qWarning("macOS pointer position: %s", qPrintable(error));
+}
+
 void MacPointerCapture::motion(const QPointF &delta)
 {
     Q_ASSERT(QThread::currentThread() == qApp->thread());
