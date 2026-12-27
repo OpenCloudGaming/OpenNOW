@@ -26,6 +26,8 @@ pub shareable extern service Native {
     fn win_name(socket: u64, @ptr mut address: [u8], mut length: i32) -> i32 = "getsockname";
     @target(os: "windows")
     fn win_close(socket: u64) -> i32 = "closesocket";
+    @target(os: "windows")
+    fn win_tcp_info(socket: u64, code: u32, mut version: u32, version_size: u32, @ptr mut info: [u8], info_size: u32, mut returned: u32, overlapped: u64, completion: u64) -> i32 = "WSAIoctl";
 }
 
 /// `name` is what [[known_vpn_adapter]] reads.
@@ -232,6 +234,26 @@ priv fn windows_routed_address(peer: std.sys.SocketAddr) -> std.sys.IpAddr needs
     let v6: [u8; 16] = [0; 16]
     for i in 0..16 { v6[i] = local[8 + i] }
     .V6(std.sys.Ipv6Addr.from_octets(v6))
+}
+
+const SIO_TCP_INFO: u32 = 0xd800_0027
+
+/// The smoothed TCP round trip of a connection whose peer has acknowledged everything sent.
+// ponytail: Windows only; Linux and macOS have TCP_INFO too if their seats show no ping.
+pub fn tcp_round_trip(connection: std.os.BorrowedFd) -> Option<std.time.Duration> needs { Native } {
+    if !(std.os.target() is .Windows) { return .None }
+    match std.os.with_win32_socket(connection, { socket => windows_tcp_round_trip(socket) }) { .Some(found) => found, .None => .None }
+}
+
+priv fn windows_tcp_round_trip(socket: u64) -> Option<std.time.Duration> needs { Native } {
+    // `TCP_INFO_v0`: RttUs is at 20 and BytesInFlight at 28.
+    let info = Vec.filled<u8>(88, 0)
+    let version: u32 = 0
+    let returned: u32 = 0
+    if Native.win_tcp_info(socket, SIO_TCP_INFO, mut version, 4, mut info, 88, mut returned, 0, 0) != 0 { return .None }
+    let round_trip = std.bytes.load_u32_le(info, 20)
+    if round_trip == 0 || std.bytes.load_u32_le(info, 28) != 0 { return .None }
+    .Some(std.time.nanos(round_trip.to_u64() * 1000))
 }
 
 fn interface_and_mtu(peer: std.sys.IpAddr) -> RouteInterface needs { Native, std.os.Libc } fails { UdpError } {

@@ -47,7 +47,7 @@ mod webrtc;
 
 use microphone::MicrophoneController;
 
-use nvst_rtsp::{ActiveNvstRtspSession, prepare_owned_nvst};
+use nvst_rtsp::{ActiveNvstRtspSession, NvstControlPing, prepare_owned_nvst};
 use queue_drops::QueueDropReports;
 use telemetry::{MouseInputTimings, TELEMETRY_INTERVAL, media_telemetry};
 
@@ -187,6 +187,7 @@ struct ActiveNvstResources {
     bundle: NvstUdpReceiverControl,
     mjolnir: Option<NvstUdpReceiverControl>,
     feedback: SharedNvstFeedback,
+    control_ping: NvstControlPing,
     media: Option<MediaControl>,
 }
 
@@ -195,7 +196,10 @@ impl NvstSessionResources for ActiveNvstResources {
         self.feedback.haptics.take()
     }
     fn ping_ms(&self) -> Option<f64> {
-        self.feedback.ping_ms(Instant::now())
+        let now = Instant::now();
+        self.feedback
+            .ping_ms(now)
+            .or_else(|| self.control_ping.ping_ms(now))
     }
     fn network_metrics(&self) -> Option<(f64, f64)> {
         self.feedback.recent_network_metrics(Instant::now())
@@ -1115,6 +1119,10 @@ impl Engine {
                 bundle: bundle_control,
                 mjolnir: mjolnir_control,
                 feedback,
+                control_ping: prepared_nvst
+                    .as_ref()
+                    .map(|prepared| prepared.control_ping.clone())
+                    .unwrap_or_default(),
                 media: self.media_session.as_ref().map(MediaSession::control),
             });
             nvst_events = Some(event_receiver);
@@ -4876,6 +4884,7 @@ mod tests {
             bundle: transport.control(),
             mjolnir: None,
             feedback,
+            control_ping: NvstControlPing::default(),
             media: None,
         };
         let (sender, receiver) = std::sync::mpsc::channel();

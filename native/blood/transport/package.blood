@@ -18,6 +18,7 @@ Package {
             "connect"
             "getsockname"
             "closesocket"
+            "WSAIoctl"
             "GetBestInterfaceEx"
             "GetIpInterfaceEntry"
             "GetIfEntry2"

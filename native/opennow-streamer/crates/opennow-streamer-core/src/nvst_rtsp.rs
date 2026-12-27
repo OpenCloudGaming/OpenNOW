@@ -11,7 +11,7 @@ use opennow_streamer_protocol::SessionContext;
 use opennow_streamer_transport::nvst::{
     MAX_CONTROL_REPORT_BYTES, MAX_NVST_VIDEO_PEER_PORTS, MIN_CONTROL_REPORT_BYTES,
 };
-use opennow_streamer_transport::{ReservedNvstBundle, nvst_video_packet_size};
+use opennow_streamer_transport::{ReservedNvstBundle, nvst_video_packet_size, tcp_round_trip};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::{HeaderValue, Uri};
@@ -38,7 +38,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SETUP_PEER_RETRY_ROUNDS: u32 = 3;
 const SETUP_PEER_RETRY_DELAY: Duration = Duration::from_secs(3);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
-#[cfg(test)]
 const CONTROL_PING_EXPIRY: Duration = Duration::from_secs(5);
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_REQUEST_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -325,13 +324,12 @@ impl VideoQosOffers {
 }
 
 #[derive(Clone, Default)]
-struct NvstControlPing {
+pub(crate) struct NvstControlPing {
     sample: Arc<Mutex<Option<(Instant, Duration)>>>,
 }
 
 impl NvstControlPing {
-    #[cfg(test)]
-    fn ping_ms(&self, now: Instant) -> Option<f64> {
+    pub(crate) fn ping_ms(&self, now: Instant) -> Option<f64> {
         let mut sample = self.sample.lock().ok()?;
         let (received_at, elapsed) = (*sample)?;
         if now.checked_duration_since(received_at)? >= CONTROL_PING_EXPIRY {
@@ -911,7 +909,7 @@ fn rtsp_io_error(error: &tungstenite::Error) -> NvstRtspError {
 }
 
 pub struct PreparedNvstRtspSession {
-    control_ping: NvstControlPing,
+    pub(crate) control_ping: NvstControlPing,
     client: Option<RtspClient>,
     target: String,
     common_headers: Vec<(&'static str, String)>,
@@ -1027,6 +1025,7 @@ impl ActiveNvstRtspSession {
                 let mut last_ping = Instant::now();
                 let mut outstanding: Option<(u64, Instant)> = None;
                 let mut ping_sequence = 0u64;
+                let mut answers_pings = false;
                 loop {
                     if receiver.try_recv().is_ok() {
                         control_ping.clear();
@@ -1039,6 +1038,15 @@ impl ActiveNvstRtspSession {
                     }) {
                         outstanding = None;
                         control_ping.clear();
+                        // Alliance seats leave pings unanswered, but their TCP stack still
+                        // acknowledges each one.
+                        if !answers_pings
+                            && let Some(sent_at) = tcp_stream(&client.socket)
+                                .and_then(tcp_round_trip)
+                                .and_then(|elapsed| now.checked_sub(elapsed))
+                        {
+                            control_ping.record(sent_at, now);
+                        }
                     }
                     if outstanding.is_none() && now.duration_since(last_ping) >= KEEPALIVE_INTERVAL
                     {
@@ -1067,6 +1075,7 @@ impl ActiveNvstRtspSession {
                             if let Some((sequence, sent_at)) = outstanding {
                                 if bytes.as_ref() == sequence.to_be_bytes() {
                                     outstanding = None;
+                                    answers_pings = true;
                                     control_ping.record(sent_at, Instant::now());
                                 }
                             }
@@ -1337,11 +1346,13 @@ fn prepare_on_endpoint(
         "INFO",
         "rtsps",
         &format!(
-            "bundle-route source={} unified_socket={described_unified_socket} server_bundle_port={} bundle_port_usage={} rtc_video_on_native_bundle={} connection_usages=[{}]",
+            "bundle-route source={} unified_socket={described_unified_socket} server_bundle_port={} bundle_port_usage={} rtc_video_on_native_bundle={} nack_offer={}/v{} connection_usages=[{}]",
             bundle_endpoint.map_or("setup", |endpoint| endpoint.source),
             sdp_attribute(&describe.body, "general.serverBundlePort").unwrap_or_default(),
             sdp_attribute(&describe.body, "general.clientBundlePortUsage").unwrap_or_default(),
             sdp_attribute(&describe.body, "general.rtcVideoOnNativeBundle").unwrap_or_default(),
+            sdp_attribute(&describe.body, "video[0].enableRtpNack").unwrap_or_default(),
+            sdp_attribute(&describe.body, "video[0].rtpNackVersion").unwrap_or_default(),
             connection_usage_summary(context),
         ),
     );
@@ -2572,17 +2583,18 @@ fn random_runtime_key() -> Result<(String, u32), NvstRtspError> {
     ))
 }
 
+fn tcp_stream(socket: &WebSocket<MaybeTlsStream<TcpStream>>) -> Option<&TcpStream> {
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => Some(stream),
+        MaybeTlsStream::Rustls(stream) => Some(stream.get_ref()),
+        _ => None,
+    }
+}
+
 fn set_io_timeout(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>, timeout: Duration) {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => {
-            let _ = stream.set_read_timeout(Some(timeout));
-            let _ = stream.set_write_timeout(Some(timeout));
-        }
-        MaybeTlsStream::Rustls(stream) => {
-            let _ = stream.get_mut().set_read_timeout(Some(timeout));
-            let _ = stream.get_mut().set_write_timeout(Some(timeout));
-        }
-        _ => {}
+    if let Some(stream) = tcp_stream(socket) {
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
     }
 }
 

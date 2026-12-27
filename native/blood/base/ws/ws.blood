@@ -115,6 +115,9 @@ pub fn Socket.over(move stream: base.net.Stream, client: bool, options: Options,
     }
 }
 
+/// See [[base.net.Stream.descriptor]].
+pub fn Socket.descriptor(s: Socket) -> std.os.BorrowedFd from { s } { s.stream.descriptor() }
+
 /// Closes the connection at once. Call [[Socket.close]] first to say goodbye.
 pub fn Socket.release(move s: Socket) needs { base.net.Online } {
     let Socket { stream, .. } = move s

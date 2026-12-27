@@ -240,7 +240,7 @@ priv fn negotiate_handoff(
     write_notes(notes)
     notes = Notes.new()
     let source = match bundle { .Some(b) => b.source.clone(), .None => "setup" }
-    protocol.log.log_line("INFO", "rtsps", "bundle-route source=$source unified_socket=$described_unified server_bundle_port=${sdp_attribute(offer, "general.serverBundlePort") ?? ""} bundle_port_usage=${sdp_attribute(offer, "general.clientBundlePortUsage") ?? ""} rtc_video_on_native_bundle=${sdp_attribute(offer, "general.rtcVideoOnNativeBundle") ?? ""} connection_usages=[${connection_usage_summary(context.session)}]")
+    protocol.log.log_line("INFO", "rtsps", "bundle-route source=$source unified_socket=$described_unified server_bundle_port=${sdp_attribute(offer, "general.serverBundlePort") ?? ""} bundle_port_usage=${sdp_attribute(offer, "general.clientBundlePortUsage") ?? ""} rtc_video_on_native_bundle=${sdp_attribute(offer, "general.rtcVideoOnNativeBundle") ?? ""} nack_offer=${sdp_attribute(offer, "video[0].enableRtpNack") ?? ""}/v${sdp_attribute(offer, "video[0].rtpNackVersion") ?? ""} connection_usages=[${connection_usage_summary(context.session)}]")
     let setup = client.setup_video(video_control, target, setup_headers, if described_unified { local.client_port } else { local.mjolnir_port }, fallback_peer(bundle))?
 
     let separate: Option<SeparateEndpoints> = if setup.bundle_fallback && !described_unified { separate_endpoints(context.session, offer) } else { .None }

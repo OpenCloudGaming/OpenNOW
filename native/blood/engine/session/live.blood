@@ -7,6 +7,8 @@ pub linear struct LiveSession {
     /// Set when the server sends the video to a socket of its own.
     pub mjolnir: Option<transport.NvstUdpReceiverControl>
     pub feedback: transport.SharedNvstFeedback
+    /// Times the control connection, for seats whose media sockets answer no ping.
+    pub control_ping: Option<engine.rtsp.NvstControlPing>
     pub media: Option<platform.MediaControl>
     pub runtime: Option<platform.MediaRuntime>
     /// Set by the loop when it ends the session itself. The decoder is stopped right after the loop: Blood lets
@@ -16,17 +18,19 @@ pub linear struct LiveSession {
 
 pub fn LiveSession.new(
     move bundle: transport.NvstUdpReceiverControl, move mjolnir: Option<transport.NvstUdpReceiverControl>, move feedback: transport.SharedNvstFeedback,
+    move control_ping: Option<engine.rtsp.NvstControlPing>,
     move media: Option<platform.MediaControl>, move runtime: Option<platform.MediaRuntime>,
 ) -> LiveSession {
-    LiveSession { bundle: move bundle, mjolnir: move mjolnir, feedback: move feedback, media: move media, runtime: move runtime, ended: Shared.new_atomic<bool>(false) }
+    LiveSession { bundle: move bundle, mjolnir: move mjolnir, feedback: move feedback, control_ping: move control_ping, media: move media, runtime: move runtime, ended: Shared.new_atomic<bool>(false) }
 }
 
 pub fn LiveSession.release(move l: LiveSession) needs { platform.MediaHost } {
-    let LiveSession { bundle, mjolnir, feedback, media, runtime, ended } = move l
+    let LiveSession { bundle, mjolnir, feedback, control_ping, media, runtime, ended } = move l
     Shared.release_atomic(move ended)
     bundle.release()
     match move mjolnir { .Some(control) => control.release(), .None => () }
     feedback.release()
+    match move control_ping { .Some(ping) => ping.release(), .None => () }
     match move media { .Some(control) => control.release(), .None => () }
     match move runtime { .Some(r) => r.release(), .None => () }
 }
@@ -42,7 +46,11 @@ priv fn refusal(e: transport.TransportError) -> InputRefused { if e == .InputNot
 
 layer SessionLink.Live(live: LiveSession): SessionLink needs { protocol.log.LogSink } {
     fn take_rumble() -> transport.PendingRumble { live.feedback.with({ mut f => f.haptics.take() }) }
-    fn ping_ms() -> Option<f64> { live.feedback.with({ mut f => f.ping_ms(std.perf.now_ns()) }) }
+    fn ping_ms() -> Option<f64> {
+        let media = live.feedback.with({ mut f => f.ping_ms(std.perf.now_ns()) })
+        if media.is_some() { return media }
+        if live.control_ping is .Some(ping) { ping.ping_ms(std.time.Instant { ns: std.perf.now_ns() }) } else { .None }
+    }
     fn network_metrics() -> Option<transport.NetworkMetrics> { live.feedback.with({ mut f => f.recent_network_metrics(std.perf.now_ns()) }) }
     fn socket_receive_bytes() -> Option<u64> { .Some(live.feedback.with({ mut f => f.socket_receive_bytes() })) }
     fn frame_stage_timings() -> Option<transport.FrameStageTimings> {

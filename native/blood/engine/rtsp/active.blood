@@ -30,6 +30,10 @@ fn NvstControlPing.record(p: NvstControlPing, sent_at: std.time.Instant, receive
     std.sync.Shared.with_mutex(p.sample) { mut sample => sample = found }
 }
 
+fn NvstControlPing.record_elapsed(p: NvstControlPing, elapsed: std.time.Duration, received_at: std.time.Instant) {
+    std.sync.Shared.with_mutex(p.sample) { mut sample => sample = .Some(PingSample { received_at, elapsed }) }
+}
+
 /// The round trip of the newest answered ping, in milliseconds, while it is still fresh.
 pub fn NvstControlPing.ping_ms(p: NvstControlPing, now: std.time.Instant) -> Option<f64> {
     std.sync.Shared.with_mutex(p.sample) { mut sample =>
@@ -88,15 +92,16 @@ priv fn end_keepalive(move k: Keepalive) needs { base.net.Online } {
     std.sync.Shared.release_atomic(move stopping)
 }
 
-priv fn keep_alive(move k: Keepalive) needs { base.net.Online } {
+priv fn keep_alive(move k: Keepalive) needs { base.net.Online, transport.Native } {
     k.run()
     end_keepalive(move k)
 }
 
-priv fn Keepalive.run(mut k: Keepalive) needs { base.net.Online } {
+priv fn Keepalive.run(mut k: Keepalive) needs { base.net.Online, transport.Native } {
     let last_ping = engine.time.now()
     let outstanding: Option<(u64, std.time.Instant)> = .None
     let sequence: u64 = 0
+    let answers_pings = false
     loop {
         if is_set(k.stopping) {
             k.ping.clear()
@@ -108,6 +113,10 @@ priv fn Keepalive.run(mut k: Keepalive) needs { base.net.Online } {
             if engine.time.since(sent_at, now) >= KEEPALIVE_INTERVAL {
                 outstanding = .None
                 k.ping.clear()
+                // Alliance seats leave pings unanswered, but their TCP stack still acknowledges each one.
+                if !answers_pings {
+                    if transport.tcp_round_trip(k.client.socket.descriptor()) is .Some(elapsed) { k.ping.record_elapsed(elapsed, now) }
+                }
             }
         }
         if outstanding.is_none() && engine.time.since(last_ping, now) >= KEEPALIVE_INTERVAL {
@@ -122,6 +131,7 @@ priv fn Keepalive.run(mut k: Keepalive) needs { base.net.Online } {
             .Ok(.Pong(data)) => if outstanding is .Some((expected, sent_at)) {
                 if data == ping_payload(expected) {
                     outstanding = .None
+                    answers_pings = true
                     k.ping.record(sent_at, engine.time.now())
                 }
             }

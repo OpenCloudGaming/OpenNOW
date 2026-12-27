@@ -1,3 +1,36 @@
+/// The smoothed TCP round trip of a connection whose peer has acknowledged everything sent.
+// ponytail: Windows only; Linux and macOS have TCP_INFO too if their seats show no ping.
+#[cfg(windows)]
+pub fn tcp_round_trip(stream: &std::net::TcpStream) -> Option<std::time::Duration> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_TCP_INFO, TCP_INFO_v0, WSAIoctl};
+
+    let version = 0_u32;
+    let mut info = TCP_INFO_v0::default();
+    let mut returned = 0_u32;
+    // SAFETY: the socket is live, and both buffers outlive this synchronous ioctl.
+    let result = unsafe {
+        WSAIoctl(
+            stream.as_raw_socket() as _,
+            SIO_TCP_INFO,
+            (&raw const version).cast(),
+            size_of_val(&version) as u32,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    (result == 0 && info.BytesInFlight == 0 && info.RttUs > 0)
+        .then(|| std::time::Duration::from_micros(info.RttUs.into()))
+}
+
+#[cfg(not(windows))]
+pub fn tcp_round_trip(_: &std::net::TcpStream) -> Option<std::time::Duration> {
+    None
+}
+
 fn known_vpn_adapter(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [

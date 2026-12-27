@@ -169,6 +169,23 @@ test "a missed ping clears the time, a late answer is ignored and the session go
     }
 }
 
+fn never_answers(mut l: Live) -> str needs { base.net.Online } fails { base.net.Error } {
+    let _ = l.next_ping()?
+    let out = "${l.milliseconds().is_none()}"
+    let _ = l.next_ping()?
+    out.push(" ${l.milliseconds().is_some()} ${(l.milliseconds() ?? 0.0) < 1000.0}")
+    out
+}
+
+test "a seat that never answers pings is timed by TCP where the system reports it" {
+    provide { Bench } {
+        let l = live()?
+        let seen = try never_answers(mut l)
+        let (_, _, left) = l.finish()
+        assert seen? == "true ${std.os.target() is .Windows} true" && left.is_none()
+    }
+}
+
 test "ending a session says goodbye at once, without TEARDOWN, with a ping unanswered" {
     provide { Bench } {
         let l = live()?
