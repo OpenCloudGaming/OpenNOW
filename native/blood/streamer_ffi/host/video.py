@@ -57,11 +57,16 @@ class Video:
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.bind((host, 0))
         self.port = self.socket.getsockname()[1]
-        self.client = None
         self.pinged = threading.Event()
-        self.sequence, self.stream_index, self.frame = 10, 1, 1
+        self.begin()
         self.cipher, self.salt = AESGCM(session_key(0, 32)), session_key(2, 12)
         threading.Thread(target=self.listen, daemon=True).start()
+
+    def begin(self):
+        """Forgets the client of an earlier session."""
+        self.client = None
+        self.pinged.clear()
+        self.sequence, self.stream_index, self.frame = 10, 1, 1
 
     def listen(self):
         while True:
