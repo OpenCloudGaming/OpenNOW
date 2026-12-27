@@ -108,6 +108,53 @@ test "a frame is acquired, drawn once and let go of" {
     } }
 }
 
+/// More than the places in Blood's table of handles.
+priv const MANY_HANDLES: u64 = 70_000
+
+test "frames do not run out in a long session" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.Unsafe } { provide { Bench } {
+        let r = Rig.new()
+        defer r.release()
+        let h = r.handle
+        let producer = platform_linux.LinuxGpuFrameProducer.new(3)?
+        defer producer.release()
+        assert c_set_graphics_context(h, r.put(context())) == 0
+        let (token, info) = (r.memory.put_u64s([0]), r.put(FrameInfo {}))
+        for i in 0..MANY_HANDLES {
+            r.show(producer, i + 1)?
+            let acquired = c_acquire_latest_frame(h, token, info)
+            if acquired != 0 { std.sys.Stdio.eprintln("frame $i: status $acquired") }
+            assert acquired == 0
+            assert c_release_frame(at<u64>(token)) == 0
+        }
+        assert c_scene_graph_shutdown(h) == 0
+    } }
+}
+
+priv linear struct Held { id: u64 }
+
+priv fn close_held(raw: u64) -> Option<u64> {
+    let .Some(held) = close<Held>(raw) else { return .None }
+    let Held { id } = move held
+    .Some(id)
+}
+
+test "a closed handle gives its place back" {
+    for i in 0..MANY_HANDLES {
+        let raw: u64 = match move std.hot.try_box_new_shared<Held>(Held { id: i }) {
+            .Ok(raw) => raw
+            .Err(refused) => {
+                let Held { .. } = move refused
+                0
+            }
+        }
+        assert raw != 0
+        assert close_held(raw) == .Some(i)
+        assert close_held(raw) == .None
+    }
+}
+
 test "a frame carries what its sender said, unless that is in doubt" {
     if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host, std.Unsafe } { provide { Bench } {
