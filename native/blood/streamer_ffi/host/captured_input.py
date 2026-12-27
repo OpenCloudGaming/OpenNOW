@@ -193,7 +193,6 @@ class StreamWindow:
             self.on_its_thread(take)
             # Windows may open its own windows on a new CI machine, which take the focus a moment later.
             if all(there() and not time.sleep(0.1) for _ in range(10)):
-                TAKEN_BY.clear()
                 return
             # Near the left edge, which the Start menu leaves free. A click beside that menu closes it.
             user32.SetCursorPos(left + 50, top + 50)
@@ -268,6 +267,7 @@ def play(shell, peer):
     left, top = window.AT[0] + 100, window.AT[1] + 100
     user32.SetCursorPos(left, top)
     window.focus(window.stream)
+    TAKEN_BY.clear()
     check.fresh()
 
     def tap(button):
