@@ -49,8 +49,12 @@ def used():
         return handles.value, None, memory.private / 2**20
     if sys.platform == "darwin":
         listed = subprocess.run(["ps", "-M", "-o", "rss=", "-p", str(os.getpid())], stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
-        memory = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())], stdout=subprocess.PIPE, text=True, check=True).stdout
-        return len(os.listdir("/dev/fd")), len([line for line in listed if line.strip()]), int(memory) / 2**10
+        # The resident size also counts pages that were freed and that macOS has not taken back yet, so it grows without a leak.
+        class Usage(ctypes.Structure):
+            _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(f"_{i}", ctypes.c_uint64) for i in range(7)] + [("footprint", ctypes.c_uint64)] + [(f"_{i}", ctypes.c_uint64) for i in range(7, 9)]
+        usage = Usage()
+        assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 0, ctypes.byref(usage)) == 0
+        return len(os.listdir("/dev/fd")), len([line for line in listed if line.strip()]), usage.footprint / 2**20
     status = open("/proc/self/status").read()
     return len(os.listdir("/proc/self/fd")), int(re.search(r"Threads:\s+(\d+)", status)[1]), int(re.search(r"VmRSS:\s+(\d+)", status)[1]) / 2**10
 
