@@ -195,7 +195,8 @@ pub fn RtcSctp.available(s: RtcSctp) -> u64 {
     webrtc.since(MAX_BUFFERED_ACROSS_STREAMS, total)
 }
 
-/// Queues one message. Returns its length.
+/// Queues one message. Returns its length. A lifetime starts at the time of the last input or timeout, so a
+/// caller that slept handles its timeouts first.
 pub fn RtcSctp.write(mut s: RtcSctp, id: u16, binary: bool, buf: [u8]) -> u64 fails { SctpError } {
     if s.state != .Established || s.is_closing() || s.is_closed() { fail .WriteBeforeEstablished }
     if !s.is_open(id) { fail .WriteBeforeEstablished }
@@ -204,7 +205,7 @@ pub fn RtcSctp.write(mut s: RtcSctp, id: u16, binary: bool, buf: [u8]) -> u64 fa
     } else {
         if buf.is_empty() { .StringEmpty } else { .String }
     }
-    s.assoc[0].write_stream(id, buf, ppi) catch { e => fail .Proto("$e") }
+    s.assoc[0].write_stream(s.last_now, id, buf, ppi) catch { e => fail .Proto("$e") }
 }
 
 /// Bytes of the stream that the peer has not acknowledged.
@@ -400,7 +401,7 @@ priv fn open_entry(mut s: RtcSctp, i: u64) -> Step {
             if !configure_reliability(mut s, i) { return close_entry(mut s, i) }
             if !in_band { return open_event(mut s, i) }
             let open = match s.entries[i].config { .Some(c) => DcepOpen.from_config(c), .None => DcepOpen {} }
-            if (try s.assoc[0].write_stream(id, open.write(), .Dcep)).is_err() { return close_entry(mut s, i) }
+            if (try s.assoc[0].write_stream(s.last_now, id, open.write(), .Dcep)).is_err() { return close_entry(mut s, i) }
             s.entries[i].state = .AwaitDcepAck
             .Again
         }
@@ -431,7 +432,7 @@ priv fn handle_dcep(mut s: RtcSctp, i: u64, data: Vec<u8>) -> Step {
             }
             if s.entries[i].config.is_none() { s.entries[i].config = .Some(open.to_config()) }
             if !configure_reliability(mut s, i) { return .Nothing }
-            if (try s.assoc[0].write_stream(s.entries[i].id, dcep_ack(), .Dcep)).is_err() { return close_entry(mut s, i) }
+            if (try s.assoc[0].write_stream(s.last_now, s.entries[i].id, dcep_ack(), .Dcep)).is_err() { return close_entry(mut s, i) }
             s.entries[i].state = .Open
             .Event(.Open { id: s.entries[i].id, label: open.label.clone() })
         }

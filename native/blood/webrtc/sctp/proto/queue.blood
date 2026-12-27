@@ -1,7 +1,8 @@
 /// The three queues of DATA chunks: waiting to be sent, sent but not acknowledged, and received TSNs.
 namespace webrtc.sctp.proto
 
-/// Chunks that have no TSN yet. Unordered messages go first, but a message is never interleaved.
+/// Chunks that have no TSN yet. The message written first goes first, and of two written at once the
+/// unordered one. A message is never interleaved.
 pub struct PendingQueue {
     priv unordered: std.VecDeque<DataChunk>
     priv ordered: std.VecDeque<DataChunk>
@@ -19,7 +20,9 @@ pub fn PendingQueue.push(mut q: PendingQueue, move c: DataChunk) {
 }
 
 priv fn takes_unordered(q: PendingQueue) -> bool {
-    if q.selected { q.unordered_is_selected } else { !q.unordered.is_empty() }
+    if q.selected { return q.unordered_is_selected }
+    let .Some(u) = q.unordered.front() else { return false }
+    match q.ordered.front() { .Some(o) => u.written <= o.written, .None => true }
 }
 
 /// The payload length of the chunk that [[PendingQueue.pop]] takes next.
@@ -46,6 +49,22 @@ pub fn PendingQueue.drop_rest(mut q: PendingQueue) -> u64 {
             .Some(c) => { dropped += c.user_data.len() }
             .None => { q.selected = false }
         }
+    }
+    dropped
+}
+
+/// The first unordered message, if none of it was taken yet.
+pub fn PendingQueue.next_unordered(q: PendingQueue) -> Option<view DataChunk> {
+    let .Some(c) = q.unordered.front() else { return .None }
+    if c.beginning_fragment { .Some(c) } else { .None }
+}
+
+/// Drops the message [[PendingQueue.next_unordered]] tells of. Returns its payload bytes.
+pub fn PendingQueue.drop_unordered(mut q: PendingQueue) -> u64 {
+    let dropped: u64 = 0
+    while q.unordered.pop_front() is .Some(c) {
+        dropped += c.user_data.len()
+        if c.ending_fragment { break }
     }
     dropped
 }
@@ -108,6 +127,19 @@ pub fn InflightQueue.pop(mut q: InflightQueue, tsn: u32) -> Option<DataChunk> {
 /// Marks the chunk at `i` as received and frees its payload. Returns how many bytes that was.
 pub fn InflightQueue.mark_as_acked(mut q: InflightQueue, i: u64) -> u64 {
     q.items[i].acked = true
+    q.free_payload(i)
+}
+
+/// Gives up the chunk at `i` and frees its payload. Returns how many bytes that was.
+pub fn InflightQueue.abandon(mut q: InflightQueue, i: u64) -> u64 {
+    q.items[i].marked_abandoned = true
+    q.items[i].all_inflight = true
+    q.items[i].since = .None
+    q.free_payload(i)
+}
+
+/// The chunk at `i` is neither sent again nor counted as in flight.
+priv fn InflightQueue.free_payload(mut q: InflightQueue, i: u64) -> u64 {
     q.items[i].retransmit = false
     let n = q.items[i].user_data.len()
     q.n_bytes -= n

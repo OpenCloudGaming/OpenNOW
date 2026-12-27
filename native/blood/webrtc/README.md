@@ -59,6 +59,11 @@ packet cuts it off.
   channel gets `ChannelClose`, and new channels can be opened.
 - A channel with a limit of N retransmissions gets N, not N - 1.
 - A message past its lifetime is not sent again, and a message is given up with all its fragments.
+- The lifetime starts when the application writes the message, not when it is first sent. An unordered message
+  that waits longer than that is never sent. One in flight is given up once its lifetime is over and an answer
+  is overdue; it then takes no more room in the congestion window or the send buffer.
+- The message written first is sent first, also when it is ordered and later ones are not. Rust sends every
+  waiting unordered message before the ordered ones, so mouse movement held up the keys.
 - An empty message is sent as one zero byte and no longer blocks an ordered channel. An empty message that
   a Rust peer writes is still lost, but the messages after it arrive.
 

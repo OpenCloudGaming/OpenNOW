@@ -5,6 +5,8 @@ use super::*;
 
 #[path = "live.rs"]
 pub mod live;
+#[path = "upload.rs"]
+pub mod upload;
 
 use std::fmt::Write as _;
 use std::hint::black_box;

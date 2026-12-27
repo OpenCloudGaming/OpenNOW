@@ -67,6 +67,17 @@ is allowed to make.
 `peer.py` takes the same arguments and compares the WebRTC session: 1,500 offers a seed, most of them
 damaged, and eighteen kinds of whole session.
 
+`upload.py` plays five minutes of mouse and keys on links that lose uploads, in simulated time, and prints how
+much input arrived and how late:
+
+```sh
+transport/parity/upload.py rust=transport/parity/target/release/transport-parity blood=/tmp/transport-parity
+```
+
+Here Blood is meant to do better than Rust, whose `sctp-proto` 0.10.3 holds input up for seconds after an
+outage (`webrtc/README.md` says why). A test in `upload.blood` plays a short version and fails when input is
+dropped or held up.
+
 `.github/workflows/blood.yml` runs the tests and one seed of each comparison on Linux, Windows and
 macOS. Route and VPN detection are not compared.
 

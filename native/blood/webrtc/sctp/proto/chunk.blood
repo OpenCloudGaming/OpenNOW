@@ -67,6 +67,8 @@ pub struct DataChunk {
     pub user_data: Vec<u8> = []
     pub acked: bool = false
     pub miss_indicator: u32 = 0
+    /// When the application wrote it, which starts its lifetime.
+    pub written: u64 = 0
     /// When it was first sent.
     pub since: Option<u64> = .None
     pub nsent: u32 = 0

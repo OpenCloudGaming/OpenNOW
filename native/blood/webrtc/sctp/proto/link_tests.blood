@@ -81,7 +81,7 @@ priv fn connected_over(id: u16, latency: u64) -> Link fails { ProtoError } {
     l.latency = latency
     l.sides[CLIENT].a.open_stream(id)?
     let hello: [u8] = "Hello"
-    let _ = l.sides[CLIENT].a.write_stream(id, hello, .Dcep)?
+    let _ = l.sides[CLIENT].a.write_stream(l.now, id, hello, .Dcep)?
     settle(mut l)
     assert l.sides[SERVER].a.poll() == .Some(.Readable(id))
     match l.sides[SERVER].a.read_stream(id)? {
@@ -101,7 +101,7 @@ priv fn numbered(n: u32, len: u64) -> Vec<u8> {
 }
 
 priv fn write_numbered(mut l: Link, id: u16, n: u32, len: u64) fails { ProtoError } {
-    assert l.sides[CLIENT].a.write_stream(id, numbered(n, len), .Binary)? == len
+    assert l.sides[CLIENT].a.write_stream(l.now, id, numbered(n, len), .Binary)? == len
 }
 
 /// Sends what the client has to send, and loses it.
@@ -268,6 +268,58 @@ test "a lost message past its lifetime is not sent again" {
     }
 }
 
+test "messages that waited past their lifetime are not sent and hold nothing up" {
+    let l = connected(3)?
+    l.sides[CLIENT].a.set_reliability(3, true, .Timed, 300)?
+    l.sides[CLIENT].a.open_stream(5)?
+    // More than the congestion window lets out, so some are lost and the others wait.
+    for i in 0u32..20 { write_numbered(mut l, 3, i, 1000)? }
+    let first = l.sides[CLIENT].a.my_next_tsn
+    lose(mut l)
+    let sent = l.sides[CLIENT].a.my_next_tsn.wrapping_sub(first)
+    assert sent > 0 && sent < 20
+    write_numbered(mut l, 5, 0, 1000)?
+    l.now += std.num.max(301, l.sides[CLIENT].a.rto.patience()) * MS
+    write_numbered(mut l, 3, 20, 1000)?
+    let since = l.now
+    drive(mut l, CLIENT)
+    drive(mut l, SERVER)
+    // The lost ones no longer fill the window, and only messages that still count got a number.
+    assert l.sides[CLIENT].a.my_next_tsn == first.wrapping_add(sent + 2)
+    assert read_numbered(mut l, 3, 1000)? == .Some(20) && read_numbered(mut l, 5, 1000)? == .Some(0)
+    assert l.now == since && buffered(l, CLIENT) == 2000
+    settle(mut l)
+    assert read_numbered(mut l, 3, 1000)?.is_none() && caught_up(l) && buffered(l, CLIENT) == 0
+}
+
+test "the message that opens a channel has no lifetime" {
+    let l = connected(3)?
+    l.sides[CLIENT].a.open_stream(5)?
+    l.sides[CLIENT].a.set_reliability(5, true, .Timed, 300)?
+    let hello: [u8] = "Hello"
+    let _ = l.sides[CLIENT].a.write_stream(l.now, 5, hello, .Dcep)?
+    lose(mut l)
+    l.now += 500 * MS
+    drive(mut l, CLIENT)
+    settle(mut l)
+    assert l.sides[SERVER].a.read_stream(5)?.is_some() && caught_up(l)
+}
+
+test "an answer that comes after the lifetime still counts" {
+    let l = connected(3)?
+    l.sides[CLIENT].a.set_reliability(3, true, .Timed, 300)?
+    l.latency = 200 * MS
+    let window = l.sides[CLIENT].a.cwnd
+    // More than the window holds is always waiting, so every message is old when it is sent.
+    for _ in 0u32..400 {
+        write_numbered(mut l, 3, 0, 1000)?
+        l.now += 10 * MS
+        for side in [CLIENT, SERVER] { drive(mut l, side) }
+        while read_numbered(mut l, 3, 1000)?.is_some() {}
+    }
+    assert l.sides[CLIENT].a.cwnd > 4 * window
+}
+
 test "a message that lost one fragment is given up whole" {
     for unordered in [false, true] {
         let l = connected(3)?
@@ -310,7 +362,7 @@ test "three later packets bring back a lost one until its lifetime is over" {
 test "an empty message does not block the ones after it" {
     let l = connected(3)?
     write_numbered(mut l, 3, 0, 10)?
-    assert l.sides[CLIENT].a.write_stream(3, [], .BinaryEmpty)? == 0
+    assert l.sides[CLIENT].a.write_stream(l.now, 3, [], .BinaryEmpty)? == 0
     write_numbered(mut l, 3, 1, 10)?
     settle(mut l)
     assert read_numbered(mut l, 3, 10)? == .Some(0)
