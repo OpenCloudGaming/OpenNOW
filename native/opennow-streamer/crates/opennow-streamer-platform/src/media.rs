@@ -1560,7 +1560,7 @@ impl MediaSession {
     fn spawn_embedded_macos(
         output: Arc<OutputBuffers>,
         feedback: Sender<MediaFeedback>,
-        _host_commands: Sender<HostCommand>,
+        runtime_commands: Sender<HostCommand>,
         stream: MediaStreamConfig,
         audio_device: &opennow_streamer_protocol::AudioOutputDevice,
         frames: crate::GraphicsFramePublisher,
@@ -1704,7 +1704,10 @@ impl MediaSession {
                                     .to_owned(),
                             ));
                         }
-                        HostCommand::Cursor(_) => {}
+                        // Only the runtime host can deliver cursor updates to the client.
+                        HostCommand::Cursor(update) => {
+                            let _ = runtime_commands.send(HostCommand::Cursor(update));
+                        }
                     }
                 }
             })
@@ -5998,6 +6001,39 @@ mod tests {
             embedded_d3d11: None,
             embedded_frames: None,
             host_commands,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn embedded_macos_session_forwards_cursor_updates_to_the_runtime_host() {
+        use std::time::Duration;
+
+        let (_graphics, frames) = crate::RenderThreadGraphics::new(|| {});
+        let (feedback, _feedback) = std::sync::mpsc::channel();
+        let (commands, host) = std::sync::mpsc::channel();
+        let session = MediaSession::spawn_embedded(
+            Arc::new(OutputBuffers::new()),
+            feedback,
+            commands,
+            MediaSessionConfig {
+                stream: MediaStreamConfig::default(),
+                audio_device: &opennow_streamer_protocol::AudioOutputDevice::default(),
+            },
+            frames,
+        )
+        .unwrap();
+        // A visible arrow, then the hidden cursor that starts pointer lock.
+        for bytes in [vec![0, 1, 0, 0, 0, 0, 0], vec![0; 7]] {
+            session
+                .control()
+                .update_cursor("session".to_owned(), bytes.clone());
+            let HostCommand::Cursor(update) = host.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected a cursor update");
+            };
+            assert_eq!(update.start_id, "session");
+            assert_eq!(update.bytes, bytes);
         }
     }
 
