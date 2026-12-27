@@ -33,6 +33,7 @@ Package {
             "RegisterClassW"
             "RegisterRawInputDevices"
             "SendInput"
+            "SetCursorPos"
             "SetFocus"
             "SetForegroundWindow"
             "SetLastError"
