@@ -47,7 +47,7 @@ fi
 
 rm -rf "$work/source"
 cp -r "$blood_root" "$work/source"
-python3 "$here/add_faults.py" "$work/source/streamer_ffi/streamer.blood"
+python3 "$here/add_faults.py" "$work/source"
 (build "$work/source" "$work/faulty")
 link "$work/faulty"
 echo "--- faults"

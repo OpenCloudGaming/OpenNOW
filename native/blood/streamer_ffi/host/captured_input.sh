@@ -19,11 +19,8 @@ CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker CARGO_TARGET_AARCH64_PC_WINDO
 python -m pip install --quiet cryptography
 
 export MSYS_NO_PATHCONV=1
-new_key=(-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes)
-openssl req -x509 "${new_key[@]}" -days 2 -subj "/CN=Stand-in seat authority" -keyout authority.key -out authority.pem
-openssl req "${new_key[@]}" -subj "/CN=127.0.0.1" -keyout seat.key -out seat.csr
-echo "subjectAltName=IP:127.0.0.1" >seat.txt
-openssl x509 -req -in seat.csr -CA authority.pem -CAkey authority.key -CAcreateserial -days 2 -extfile seat.txt -out seat.pem
+source "$here/certificates.sh"
+make_certificates
 certutil -addstore -f Root authority.pem
 
 # GitHub's ARM64 machines start with Windows' first-run questions over the whole screen, which keep the focus.
