@@ -37,7 +37,7 @@ class GraphicsContext(ctypes.Structure):
 
 
 def used():
-    """The process's handles, threads and memory in MB."""
+    """The process's handles, threads and memory in MB. None is a number that this system does not give."""
     if sys.platform == "win32":
         class Memory(ctypes.Structure):
             _fields_ = [("size", ctypes.c_uint32), ("faults", ctypes.c_uint32)] + [(f"_{i}", ctypes.c_size_t) for i in range(8)] + [("private", ctypes.c_size_t)]
@@ -45,8 +45,8 @@ def used():
         kernel32.GetCurrentProcess.restype = ctypes.c_void_p
         process, handles, memory = ctypes.c_void_p(kernel32.GetCurrentProcess()), ctypes.c_uint32(), Memory(ctypes.sizeof(Memory))
         assert kernel32.GetProcessHandleCount(process, ctypes.byref(handles)) and kernel32.K32GetProcessMemoryInfo(process, ctypes.byref(memory), memory.size)
-        # A thread is a handle here, and is counted among them.
-        return handles.value, 0, memory.private / 2**20
+        # A thread is a handle here, so the handles count the threads as well.
+        return handles.value, None, memory.private / 2**20
     if sys.platform == "darwin":
         listed = subprocess.run(["ps", "-M", "-o", "rss=", "-p", str(os.getpid())], stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
         memory = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())], stdout=subprocess.PIPE, text=True, check=True).stdout
@@ -94,6 +94,8 @@ class Soak:
     def compare(self, what, *seen):
         for at, (name, most) in enumerate(MOST.items()):
             values = [usage[at] for usage in seen]
+            if None in values:
+                continue
             self.expect(min(new - old for old, new in zip(values, values[1:])) <= most, f"{what}: {name} {', then '.join(f'{v:.0f}' for v in values)}")
 
     def count_places(self, what):
