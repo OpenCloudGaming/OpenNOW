@@ -150,21 +150,11 @@ struct BundleEndpoint<'a> {
 /// CloudMatch BUNDLE connection (usage 17) wins over the VIDEO one (usage 2), which
 /// alliance seats publish as a separate NAT mapping.
 fn bundle_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
-    context
-        .session
-        .connection_info
-        .iter()
-        .flatten()
-        .find_map(|connection| {
-            let ip = connection.ip.as_deref()?;
-            (connection.usage == 17
-                && (1..=65535).contains(&connection.port)
-                && ip.parse::<IpAddr>().is_ok())
-            .then_some(BundleEndpoint {
-                ip,
-                port: connection.port,
-                source: "cloudmatch-bundle",
-            })
+    cloudmatch_endpoint(context, CLOUDMATCH_BUNDLE_USAGE)
+        .map(|(ip, port)| BundleEndpoint {
+            ip,
+            port: u32::from(port),
+            source: "cloudmatch-bundle",
         })
         .or_else(|| {
             context
@@ -177,6 +167,56 @@ fn bundle_endpoint(context: &SessionContext) -> Option<BundleEndpoint<'_>> {
                     source: "cloudmatch-media",
                 })
         })
+}
+
+const CLOUDMATCH_PROTOCOL_TCP: u32 = 1;
+const CLOUDMATCH_CONTROL_USAGE: u32 = 1;
+const CLOUDMATCH_VIDEO_USAGE: u32 = 2;
+const CLOUDMATCH_AUDIO_USAGE: u32 = 3;
+const CLOUDMATCH_BUNDLE_USAGE: u32 = 17;
+
+fn cloudmatch_endpoint(context: &SessionContext, usage: u32) -> Option<(&str, u16)> {
+    context
+        .session
+        .connection_info
+        .iter()
+        .flatten()
+        .find_map(|connection| {
+            let ip = connection.ip.as_deref()?;
+            let port = u16::try_from(connection.port)
+                .ok()
+                .filter(|port| *port != 0)?;
+            (connection.usage == usage
+                && connection.protocol != Some(CLOUDMATCH_PROTOCOL_TCP)
+                && ip.parse::<IpAddr>().is_ok())
+            .then_some((ip, port))
+        })
+}
+
+struct SeparateEndpoints<'a> {
+    video: (&'a str, u16),
+    bundle: (&'a str, u16),
+}
+
+/// The peers of a seat that names none in SETUP but maps its ports one by one in
+/// CloudMatch, as YES does. The official client then uses a socket for each, and
+/// sends DTLS on the bundle port at once: no ICE runs there. Which port carries the
+/// bundle is the offer's `clientBundlePortUsage`, in NVST's own numbering, and its
+/// default 0 is the UDP control port, not CloudMatch's BUNDLE one.
+fn separate_endpoints<'a>(
+    context: &'a SessionContext,
+    describe: &str,
+) -> Option<SeparateEndpoints<'a>> {
+    let usage = match sdp_attribute(describe, "general.clientBundlePortUsage").as_deref() {
+        None | Some("" | "0") => CLOUDMATCH_CONTROL_USAGE,
+        Some("1") => CLOUDMATCH_VIDEO_USAGE,
+        Some("2") => CLOUDMATCH_AUDIO_USAGE,
+        Some("7") => CLOUDMATCH_BUNDLE_USAGE,
+        Some(_) => return None,
+    };
+    let bundle = cloudmatch_endpoint(context, usage)?;
+    let video = cloudmatch_endpoint(context, CLOUDMATCH_VIDEO_USAGE)?;
+    (video != bundle).then_some(SeparateEndpoints { video, bundle })
 }
 
 fn connection_usage_summary(context: &SessionContext) -> String {
@@ -1297,9 +1337,10 @@ fn prepare_on_endpoint(
         "INFO",
         "rtsps",
         &format!(
-            "bundle-route source={} unified_socket={described_unified_socket} server_bundle_port={} rtc_video_on_native_bundle={} connection_usages=[{}]",
+            "bundle-route source={} unified_socket={described_unified_socket} server_bundle_port={} bundle_port_usage={} rtc_video_on_native_bundle={} connection_usages=[{}]",
             bundle_endpoint.map_or("setup", |endpoint| endpoint.source),
             sdp_attribute(&describe.body, "general.serverBundlePort").unwrap_or_default(),
+            sdp_attribute(&describe.body, "general.clientBundlePortUsage").unwrap_or_default(),
             sdp_attribute(&describe.body, "general.rtcVideoOnNativeBundle").unwrap_or_default(),
             connection_usage_summary(context),
         ),
@@ -1329,8 +1370,12 @@ fn prepare_on_endpoint(
         },
         bundle_video_peer,
     )?;
-    let (bundle_peer_ip, bundle_peer_port) = bundle_endpoint
-        .map(|endpoint| (endpoint.ip, endpoint.port))
+    let separate = separate_endpoints(context, &describe.body)
+        .filter(|_| bundle_fallback && !described_unified_socket);
+    let (bundle_peer_ip, bundle_peer_port) = separate
+        .as_ref()
+        .map(|endpoints| (endpoints.bundle.0, u32::from(endpoints.bundle.1)))
+        .or_else(|| bundle_endpoint.map(|endpoint| (endpoint.ip, endpoint.port)))
         .unwrap_or((&video_peer_ip, u32::from(video_peer_port)));
     let bundle_peer_port = u16::try_from(bundle_peer_port)
         .ok()
@@ -1344,8 +1389,15 @@ fn prepare_on_endpoint(
         .map_err(|_| {
             NvstRtspError::new("invalid-media-peer", "NVST media peer is not an IP address")
         })?;
-    let unified_socket = described_unified_socket || bundle_fallback;
-    let (video_peer_ip, video_peer_port, video_peer_port_end) = if unified_socket {
+    let bundle_ice = separate.is_none();
+    let unified_socket = described_unified_socket || (bundle_fallback && bundle_ice);
+    let (video_peer_ip, video_peer_port, video_peer_port_end) = if let Some(SeparateEndpoints {
+        video: (ip, port),
+        ..
+    }) = separate
+    {
+        (ip.to_owned(), port, port)
+    } else if unified_socket {
         (
             bundle_peer.ip().to_string(),
             bundle_peer.port(),
@@ -1380,7 +1432,7 @@ fn prepare_on_endpoint(
         "INFO",
         "transport",
         &format!(
-            "NVST media route local={local_address} bundlePort={client_port} videoPort={video_local_port} bundlePeer={bundle_peer} videoPeer={video_peer_ip}:{video_peer_port} unifiedSocket={unified_socket}"
+            "NVST media route local={local_address} bundlePort={client_port} videoPort={video_local_port} bundlePeer={bundle_peer} videoPeer={video_peer_ip}:{video_peer_port} unifiedSocket={unified_socket} bundleIce={bundle_ice}"
         ),
     );
     let setup_ping_payload = header_value(&setup, "x-nv-ping-payload").map(ToOwned::to_owned);
@@ -1429,6 +1481,7 @@ fn prepare_on_endpoint(
         "packetSize":video_packet_size,
         "mjolnirUdpPort":(!unified_socket).then_some(mjolnir_port),
         "unifiedSocket":unified_socket,
+        "bundleIce":bundle_ice,
         "videoPeerIp":video_peer_ip,
         "videoPeerPort":video_peer_port,
         "videoPeerPortEnd":video_peer_port_end,
@@ -1468,7 +1521,7 @@ fn prepare_on_endpoint(
         "INFO",
         "nvst-handoff",
         &format!(
-            "video_local_port={video_local_port} bundle_local_port={client_port} video_peer_port={video_peer_port} video_peer_port_end={video_peer_port_end} bundle_peer_port={} same_peer_host={} unified_socket={unified_socket} ping_version={ping_version} ping_bytes={} legacy_ping_payload={} srtp_profile={srtp_profile} rtcp_on_sctp={rtcp_on_sctp} sockets_retained=true reachability=unverified video_startup_timeout_ms={VIDEO_STARTUP_TIMEOUT_MS} video_idle_timeout_ms={VIDEO_TIMEOUT_MS}",
+            "video_local_port={video_local_port} bundle_local_port={client_port} video_peer_port={video_peer_port} video_peer_port_end={video_peer_port_end} bundle_peer_port={} same_peer_host={} unified_socket={unified_socket} bundle_ice={bundle_ice} ping_version={ping_version} ping_bytes={} legacy_ping_payload={} srtp_profile={srtp_profile} rtcp_on_sctp={rtcp_on_sctp} sockets_retained=true reachability=unverified video_startup_timeout_ms={VIDEO_STARTUP_TIMEOUT_MS} video_idle_timeout_ms={VIDEO_TIMEOUT_MS}",
             bundle_peer.port(),
             bundle_peer.ip().to_string() == video_peer_ip,
             ping_payload.len(),
@@ -2908,6 +2961,40 @@ mod tests {
 
         context.session.media_connection_info = None;
         assert!(bundle_endpoint(&context).is_none());
+    }
+
+    #[test]
+    fn separate_endpoints_take_the_bundle_from_the_offered_port_usage() {
+        // The connection list of a YES seat.
+        let mut context = context();
+        context.session.connection_info = Some(
+            serde_json::from_value(json!([
+                {"ip":"203.0.113.2","port":322,"usage":14,"protocol":1},
+                {"ip":"203.0.113.2","port":13897,"usage":2,"protocol":2},
+                {"ip":"203.0.113.2","port":11231,"usage":17,"protocol":2},
+                {"ip":"203.0.113.2","port":12924,"usage":3,"protocol":2},
+                {"ip":"203.0.113.2","port":13900,"usage":1,"protocol":1},
+                {"ip":"203.0.113.2","port":13944,"usage":1,"protocol":2},
+                {"ip":"203.0.113.2","port":16972,"usage":13,"protocol":2}
+            ]))
+            .unwrap(),
+        );
+        let ports = |usage: &str| {
+            let describe = if usage.is_empty() {
+                String::new()
+            } else {
+                format!("a=x-nv-general.clientBundlePortUsage:{usage}\r\n")
+            };
+            separate_endpoints(&context, &describe).map(|found| (found.video.1, found.bundle.1))
+        };
+        assert_eq!(ports(""), Some((13897, 13944)), "UDP control by default");
+        assert_eq!(ports("0"), Some((13897, 13944)));
+        assert_eq!(ports("2"), Some((13897, 12924)));
+        assert_eq!(ports("7"), Some((13897, 11231)));
+        assert_eq!(ports("1"), None, "one shared port is a unified socket");
+        assert_eq!(ports("99"), None);
+        context.session.connection_info = None;
+        assert!(separate_endpoints(&context, "").is_none());
     }
 
     fn context() -> SessionContext {

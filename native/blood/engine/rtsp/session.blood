@@ -101,17 +101,48 @@ priv struct BundleEndpoint { ip: str, port: u32, source: str }
 /// The ICE and DTLS peer. CloudMatch's BUNDLE connection (usage 17) wins over the VIDEO one (usage 2),
 /// which alliance seats publish as a separate NAT mapping.
 fn bundle_endpoint(session: protocol.Session) -> Option<BundleEndpoint> {
-    if session.connection_info is .Some(list) {
-        for i in 0..list.len() {
-            let c = list[i]
-            let ip = (c.ip ?? "").clone()
-            if c.usage == 17 && c.port >= 1 && c.port <= 65535 && is_ip(ip) {
-                return .Some(BundleEndpoint { ip, port: c.port, source: "cloudmatch-bundle" })
-            }
-        }
+    if cloudmatch_endpoint(session, CLOUDMATCH_BUNDLE_USAGE) is .Some(p) {
+        return .Some(BundleEndpoint { ip: p.ip.clone(), port: p.port.to_u32(), source: "cloudmatch-bundle" })
     }
     let .Some(media) = session.media_connection_info else { return .None }
     .Some(BundleEndpoint { ip: media.ip.clone(), port: media.port, source: "cloudmatch-media" })
+}
+
+const CLOUDMATCH_PROTOCOL_TCP: u32 = 1
+const CLOUDMATCH_CONTROL_USAGE: u32 = 1
+const CLOUDMATCH_VIDEO_USAGE: u32 = 2
+const CLOUDMATCH_AUDIO_USAGE: u32 = 3
+const CLOUDMATCH_BUNDLE_USAGE: u32 = 17
+
+priv fn cloudmatch_endpoint(session: protocol.Session, usage: u32) -> Option<VideoPeer> {
+    let .Some(list) = session.connection_info else { return .None }
+    for i in 0..list.len() {
+        let c = list[i]
+        let ip = (c.ip ?? "").clone()
+        if c.usage == usage && c.protocol != .Some(CLOUDMATCH_PROTOCOL_TCP) && c.port >= 1 && c.port <= 65535 && is_ip(ip) {
+            return .Some(VideoPeer { ip, port: c.port.to_u16(), port_end: c.port.to_u16() })
+        }
+    }
+    .None
+}
+
+priv struct SeparateEndpoints { video: VideoPeer, bundle: VideoPeer }
+
+/// The peers of a seat that names none in SETUP but maps its ports one by one in CloudMatch, as YES does.
+/// The official client then uses a socket for each, and sends DTLS on the bundle port at once: no ICE runs
+/// there. Which port carries the bundle is the offer's `clientBundlePortUsage`, in NVST's own numbering, and
+/// its default 0 is the UDP control port, not CloudMatch's BUNDLE one.
+fn separate_endpoints(session: protocol.Session, offer: str) -> Option<SeparateEndpoints> {
+    let usage = match sdp_attribute(offer, "general.clientBundlePortUsage") ?? "" {
+        "" | "0" => CLOUDMATCH_CONTROL_USAGE
+        "1" => CLOUDMATCH_VIDEO_USAGE
+        "2" => CLOUDMATCH_AUDIO_USAGE
+        "7" => CLOUDMATCH_BUNDLE_USAGE
+        _ => return .None
+    }
+    let .Some(bundle) = cloudmatch_endpoint(session, usage) else { return .None }
+    let .Some(video) = cloudmatch_endpoint(session, CLOUDMATCH_VIDEO_USAGE) else { return .None }
+    if video == bundle { .None } else { .Some(SeparateEndpoints { video, bundle }) }
 }
 
 fn connection_usage_summary(session: protocol.Session) -> str {
@@ -209,21 +240,23 @@ priv fn negotiate_handoff(
     write_notes(notes)
     notes = Notes.new()
     let source = match bundle { .Some(b) => b.source.clone(), .None => "setup" }
-    protocol.log.log_line("INFO", "rtsps", "bundle-route source=$source unified_socket=$described_unified server_bundle_port=${sdp_attribute(offer, "general.serverBundlePort") ?? ""} rtc_video_on_native_bundle=${sdp_attribute(offer, "general.rtcVideoOnNativeBundle") ?? ""} connection_usages=[${connection_usage_summary(context.session)}]")
+    protocol.log.log_line("INFO", "rtsps", "bundle-route source=$source unified_socket=$described_unified server_bundle_port=${sdp_attribute(offer, "general.serverBundlePort") ?? ""} bundle_port_usage=${sdp_attribute(offer, "general.clientBundlePortUsage") ?? ""} rtc_video_on_native_bundle=${sdp_attribute(offer, "general.rtcVideoOnNativeBundle") ?? ""} connection_usages=[${connection_usage_summary(context.session)}]")
     let setup = client.setup_video(video_control, target, setup_headers, if described_unified { local.client_port } else { local.mjolnir_port }, fallback_peer(bundle))?
 
-    let bundle_ip = match bundle { .Some(b) => b.ip.clone(), .None => setup.peer.ip.clone() }
-    let bundle_port = match bundle { .Some(b) => b.port, .None => setup.peer.port.to_u32() }
+    let separate: Option<SeparateEndpoints> = if setup.bundle_fallback && !described_unified { separate_endpoints(context.session, offer) } else { .None }
+    let bundle_ip = if separate is .Some(own) { own.bundle.ip.clone() } else { match bundle { .Some(b) => b.ip.clone(), .None => setup.peer.ip.clone() } }
+    let bundle_port = if separate is .Some(own) { own.bundle.port.to_u32() } else { match bundle { .Some(b) => b.port, .None => setup.peer.port.to_u32() } }
     if bundle_port == 0 || bundle_port > 65535 { fail NvstRtspError.new("invalid-media-peer", "NVST media peer port is invalid") }
     let bundle_peer = std.sys.SocketAddr.parse_ip(bundle_ip, bundle_port.to_u16()) catch {
         _ => fail NvstRtspError.new("invalid-media-peer", "NVST media peer is not an IP address")
     }
     let bundle_peer_ip = std.sys.SocketAddr.ip(bundle_peer).text()
-    let unified = described_unified || setup.bundle_fallback
-    let video = if unified { VideoPeer { ip: bundle_peer_ip.clone(), port: bundle_port.to_u16(), port_end: bundle_port.to_u16() } } else { setup.peer.clone() }
+    let bundle_ice = separate.is_none()
+    let unified = described_unified || (setup.bundle_fallback && bundle_ice)
+    let video = if separate is .Some(own) { own.video.clone() } else if unified { VideoPeer { ip: bundle_peer_ip.clone(), port: bundle_port.to_u16(), port_end: bundle_port.to_u16() } } else { setup.peer.clone() }
     let video_local_port = if unified { local.client_port } else { local.mjolnir_port }
     let way = route(bundle_peer, video.ip)?
-    protocol.log.log_line("INFO", "transport", "NVST media route local=${way.local_address} bundlePort=${local.client_port} videoPort=$video_local_port bundlePeer=${bundle_peer.text()} videoPeer=${video.ip}:${video.port} unifiedSocket=$unified")
+    protocol.log.log_line("INFO", "transport", "NVST media route local=${way.local_address} bundlePort=${local.client_port} videoPort=$video_local_port bundlePeer=${bundle_peer.text()} videoPeer=${video.ip}:${video.port} unifiedSocket=$unified bundleIce=$bundle_ice")
 
     let setup_payload = setup.response.header("x-nv-ping-payload")
     let ping_version = engine.text.parse_u8(setup.response.header("x-nv-ping") ?? "") ?? described_ping_version
@@ -258,6 +291,7 @@ priv fn negotiate_handoff(
     out.set_u64("packetSize", way.video_packet_size)
     out.set("mjolnirUdpPort", if unified { std.json.Value.Null } else { std.json.Value.from_u64(local.mjolnir_port.to_u64()) })
     out.set_bool("unifiedSocket", unified)
+    out.set_bool("bundleIce", bundle_ice)
     out.set_str("videoPeerIp", video.ip)
     out.set_u64("videoPeerPort", video.port.to_u64())
     out.set_u64("videoPeerPortEnd", video.port_end.to_u64())
@@ -290,7 +324,7 @@ priv fn negotiate_handoff(
     notes = Notes.new()
 
     // Only the shape of the transport is logged, never SDP, media keys or ICE credentials.
-    protocol.log.log_line("INFO", "nvst-handoff", "video_local_port=$video_local_port bundle_local_port=${local.client_port} video_peer_port=${video.port} video_peer_port_end=${video.port_end} bundle_peer_port=$bundle_port same_peer_host=${bundle_peer_ip == video.ip} unified_socket=$unified ping_version=$ping_version ping_bytes=${ping_payload.len()} legacy_ping_payload=${ping_payload == "PING"} srtp_profile=$srtp_profile rtcp_on_sctp=$rtcp_on_sctp sockets_retained=true reachability=unverified video_startup_timeout_ms=${video_startup_timeout_ms()} video_idle_timeout_ms=$VIDEO_TIMEOUT_MS")
+    protocol.log.log_line("INFO", "nvst-handoff", "video_local_port=$video_local_port bundle_local_port=${local.client_port} video_peer_port=${video.port} video_peer_port_end=${video.port_end} bundle_peer_port=$bundle_port same_peer_host=${bundle_peer_ip == video.ip} unified_socket=$unified bundle_ice=$bundle_ice ping_version=$ping_version ping_bytes=${ping_payload.len()} legacy_ping_payload=${ping_payload == "PING"} srtp_profile=$srtp_profile rtcp_on_sctp=$rtcp_on_sctp sockets_retained=true reachability=unverified video_startup_timeout_ms=${video_startup_timeout_ms()} video_idle_timeout_ms=$VIDEO_TIMEOUT_MS")
 
     let body = build_announce(announced, AnnounceParams {
         key: key.key_hex.clone(), key_id: key.key_id, port: local.client_port, address: way.local_address.clone()

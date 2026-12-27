@@ -1,13 +1,16 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::Candidate;
 use crate::IceCreds;
 use crate::Rtc;
 use crate::RtcError;
+use crate::SendAddr;
 use crate::channel::ChannelId;
 use crate::crypto::Fingerprint;
 use crate::crypto::dtls::ProtocolVersion;
 use crate::media::{Media, MediaKind};
+use crate::net::Protocol;
 use crate::rtp_::MidRid;
 use crate::rtp_::{Mid, Rid, Ssrc};
 use crate::sctp::{ChannelConfig, SctpInitData};
@@ -75,6 +78,17 @@ impl<'a> DirectApi<'a> {
     /// Sets the remote ICE credentials.
     pub fn set_remote_ice_credentials(&mut self, remote_ice_credentials: IceCreds) {
         self.rtc.ice.set_remote_credentials(remote_ice_credentials);
+    }
+
+    /// Sends to a peer whose address is already known, without waiting for ICE.
+    ///
+    /// Do not add ICE candidates as well: a nominated pair would replace this address.
+    pub fn set_fixed_peer(&mut self, source: SocketAddr, destination: SocketAddr) {
+        self.rtc.send_addr = Some(SendAddr {
+            proto: Protocol::Udp,
+            source,
+            destination,
+        });
     }
 
     /// Invalidate a candidate and remove it from the connection.
