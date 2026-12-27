@@ -72,13 +72,45 @@ test "the structures have the sizes Windows expects" {
     assert std.mem.size_of<WindowMessage>() == 48
 }
 
+/// The bytes `GetRawInputData` writes for a mouse on 64-bit Windows: a 24-byte header, then `RAWMOUSE`, whose
+/// button union starts at a multiple of four and so leaves two unused bytes behind `usFlags`.
+priv fn windows_bytes(flags: u16, button_flags: u16, button_data: u16, x: u32, y: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(48, 0)
+    bytes.put_u32_le(4, 48)
+    bytes.put_u64_le(8, 0x1111_2222_3333_4444)
+    bytes.put_u64_le(16, 1)
+    bytes.put_u16_le(24, flags)
+    bytes.put_u16_le(26, 0xa5a5)
+    bytes.put_u16_le(28, button_flags)
+    bytes.put_u16_le(30, button_data)
+    bytes.put_u32_le(32, 0xb6b6_b6b6)
+    bytes.put_u32_le(36, x)
+    bytes.put_u32_le(40, y)
+    bytes.put_u32_le(44, 0xc7c7_c7c7)
+    bytes
+}
+
+priv extern service RawInputBytes {
+    fn load(mut to: RawInput, @ptr from: [u8], bytes: u64) -> u64 = "memcpy";
+}
+
+test "every field is read from where Windows writes it" {
+    provide { std.Unsafe } { provide { RawInputBytes } {
+        let raw = RawInput {}
+        let _ = RawInputBytes.load(mut raw, windows_bytes(0x0102, 0x0403, 0xff88, 0xffff_fff9, 12), 48)
+        assert raw.kind == 0 && raw.bytes == 48 && raw.device == 0x1111_2222_3333_4444 && raw.w == 1
+        assert raw.flags == 0x0102 && raw.button_flags == 0x0403 && raw.button_data == 0xff88
+        assert raw.raw_buttons == 0xb6b6_b6b6 && raw.x == -7 && raw.y == 12 && raw.extra == 0xc7c7_c7c7
+    } }
+}
+
 /// `INPUT` for a mouse. Its union starts at a multiple of eight.
 @repr(C) @derive(Copy)
 priv struct MouseInput {
     kind: u32 = 0
     padding: u32 = 0
-    x: i32
-    y: i32
+    x: i32 = 0
+    y: i32 = 0
     data: u32 = 0
     flags: u32
     time: u32 = 0
@@ -86,13 +118,45 @@ priv struct MouseInput {
 }
 
 @target(os: "windows")
-priv shareable extern service SendInputCall {
+priv shareable extern service TestWindowCalls {
     fn send(count: u32, input: MouseInput, bytes: i32) -> u32 = "SendInput";
+    fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn set_cursor(x: i32, y: i32) -> i32 = "SetCursorPos";
 }
 
-test "Windows delivers a moved mouse to the reader, which stops when asked" {
+priv fn inject(flags: u32, data: u32 = 0, x: i32 = 0, y: i32 = 0) needs { TestWindowCalls } {
+    assert TestWindowCalls.send(1, MouseInput { flags, data, x, y }, 40) == 1
+}
+
+/// The next input within two seconds.
+priv fn next_input(queue: CapturedInputQueue) -> Option<CapturedInput> needs { std.sys.Clock } {
+    for _ in 0..200 {
+        let input = queue.take()
+        if input.is_some() { return input }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+/// Whether nothing arrives for a while.
+priv fn stays_empty(queue: CapturedInputQueue) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(200))
+    queue.take() == .None
+}
+
+/// How `SendInput` presses and releases each button, and the stream's number for it.
+priv const INJECTED: [(u32, u32, u32, u8); 5] = [(0x02, 0x04, 0, 1), (0x20, 0x40, 0, 2), (0x08, 0x10, 0, 3), (0x80, 0x100, 1, 4), (0x80, 0x100, 2, 5)]
+
+test "Windows delivers movement, buttons and wheel to the reader, which stops when asked" {
     if !(std.os.target() is .Windows) { return }
-    provide { std.Unsafe } { provide { RawInputHost, SendInputCall } {
+    provide { std.Unsafe } { provide { RawInputHost, TestWindowCalls } {
+        // The clicks must not land on whatever else is on the desktop.
+        let name = platform_windows.win.wide("BUTTON")
+        let window = RawInputCalls.create_window(0x88, name, name, 0x9000_0000, 100, 100, 200, 200, 0, 0, RawInputCalls.module(0), 0)
+        assert window != 0
+        defer { let _ = RawInputCalls.destroy_window(window) }
+        let _ = TestWindowCalls.set_cursor(200, 200)
+        let _ = TestWindowCalls.set_foreground(window)
         let queue = CapturedInputQueue.new()
         defer queue.release()
         let controller = WindowsRawInputController.start(RawInputCalls.foreground_window(), queue.share())?
@@ -101,14 +165,55 @@ test "Windows delivers a moved mouse to the reader, which stops when asked" {
         assert settings.speed >= 1 && settings.speed <= 20
         controller.set_capture(true, true)
         std.sys.Clock.sleep(std.time.millis(100))
-        controller.set_foreground_owner(RawInputCalls.foreground_window())
-        assert SendInputCall.send(1, MouseInput { x: 9, y: 4, flags: 1 }, 40) == 1
-        let moved: Option<CapturedInput> = .None
-        for _ in 0..200 {
-            moved = queue.take()
-            if moved.is_some() { break }
-            std.sys.Clock.sleep(std.time.millis(10))
+        let ours = RawInputCalls.foreground_window()
+        controller.set_foreground_owner(ours)
+
+        inject(0x01, 0, 9, 4)
+        assert next_input(queue) == .Some(.MouseMove { delta_x: 9, delta_y: 4 })
+        for (down, _, data, button) in INJECTED {
+            inject(down, data)
+            assert next_input(queue) == .Some(.MouseButton { button, pressed: true })
         }
-        assert moved == .Some(.MouseMove { delta_x: 9, delta_y: 4 })
+        // All five are held while the wheel turns.
+        for (flags, delta) in [(0x800u32, 120i16), (0x800u32, -120i16), (0x1000u32, 120i16), (0x1000u32, -120i16)] {
+            inject(flags, if delta > 0 { 120 } else { 0xffff_ff88 })
+            let turned: CapturedInput = if flags == 0x800 { .MouseWheel { delta_x: 0, delta_y: delta } } else { .MouseWheel { delta_x: delta, delta_y: 0 } }
+            assert next_input(queue) == .Some(turned)
+        }
+        for (_, up, data, button) in INJECTED {
+            inject(up, data)
+            assert next_input(queue) == .Some(.MouseButton { button, pressed: false })
+        }
+
+        // Behind another window a press is not ours, but the release of a button we sent is.
+        inject(0x02)
+        assert next_input(queue) == .Some(.MouseButton { button: 1, pressed: true })
+        controller.set_foreground_owner(ours + 1)
+        inject(0x08)
+        inject(0x04)
+        assert next_input(queue) == .Some(.MouseButton { button: 1, pressed: false })
+        inject(0x10)
+        controller.set_foreground_owner(ours)
+        assert stays_empty(queue)
+
+        // Leaving capture lets go, and what happens outside it stays outside.
+        inject(0x02)
+        inject(0x08)
+        assert next_input(queue) == .Some(.MouseButton { button: 1, pressed: true })
+        assert next_input(queue) == .Some(.MouseButton { button: 3, pressed: true })
+        controller.set_capture(false, true)
+        assert next_input(queue) == .Some(.MouseButton { button: 1, pressed: false })
+        assert next_input(queue) == .Some(.MouseButton { button: 3, pressed: false })
+        inject(0x04)
+        inject(0x10)
+        inject(0x02)
+        inject(0x04)
+        assert stays_empty(queue)
+        controller.set_capture(true, true)
+        std.sys.Clock.sleep(std.time.millis(100))
+        inject(0x02)
+        inject(0x04)
+        assert next_input(queue) == .Some(.MouseButton { button: 1, pressed: true })
+        assert next_input(queue) == .Some(.MouseButton { button: 1, pressed: false })
     } }
 }
