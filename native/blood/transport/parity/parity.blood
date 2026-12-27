@@ -9,6 +9,7 @@
 ///     transport-parity connect FILE   be the client of `src/live.rs`
 ///     transport-parity offers FILE    print the answer to every WebRTC offer and candidate
 ///     transport-parity peer FILE      be the client of `src/peer.rs`
+///     transport-parity upload HZ LOSS OUTAGE ROUND_TRIP SECONDS SEED   play on a link that loses uploads, see `upload.py`
 namespace transport.parity
 
 @target(os: "windows")
@@ -363,6 +364,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             match args[0] { "peer" => connect_peer(args[1]), "offers" => offers(args[1]), _ => connect(args[1]) }
         }
     }
+    if args.len() == 7 && args[0] == "upload" { return provide { webrtc.Native } { play_upload(args[1..]) } }
     provide { base.crypto.Native, protocol.log.LogSink } { run(args) }
 }
 

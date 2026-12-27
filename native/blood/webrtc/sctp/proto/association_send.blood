@@ -7,6 +7,7 @@ pub fn Association.poll_transmit(mut a: Association, now: u64) -> Option<std.Vec
     write_control(mut a, now, mut out)
     match a.state {
         .Established => {
+            give_up_expired(mut a, now)
             write_retransmits(mut a, now, mut out)
             write_data(mut a, now, mut out)
             write_resets(mut a, now, mut out)
@@ -96,35 +97,61 @@ priv fn is_spent(a: Association, i: u64, now: u64) -> bool {
     match a.streams.items[s].reliability {
         .Reliable => false,
         .Rexmit => a.inflight.items[i].nsent > limit,
-        .Timed => match a.inflight.items[i].since { .Some(since) => elapsed_ms(since, now).to_u32() >= limit, .None => false },
+        .Timed => elapsed_ms(a.inflight.items[i].written, now) >= limit.to_u64(),
     }
 }
 
-/// Marks a chunk that was just sent for the last time.
+/// Marks a chunk that was just sent for the last time. One with a lifetime waits for [[give_up_expired]].
 priv fn mark_if_spent(mut a: Association, i: u64, now: u64) {
-    if is_spent(a, i, now) { a.inflight.items[i].marked_abandoned = true }
+    if lifetime(a, a.inflight.items[i]).is_none() && is_spent(a, i, now) { a.inflight.items[i].marked_abandoned = true }
 }
 
 /// Gives up the whole message that a chunk in flight belongs to (RFC 3758 section 3.5, A3), also
-/// the fragments that were not sent yet. Its round trips say nothing any more. Only an established
-/// association can tell the peer to skip it.
+/// the fragments that were not sent yet. It counts as acknowledged from here on (A2), so other data can
+/// take its place. Its round trips say nothing any more. Only an established association can tell the peer
+/// to skip it.
 priv fn abandon_message(mut a: Association, i: u64) {
     let from = i
     while from > a.inflight.head && !a.inflight.items[from].beginning_fragment { from -= 1 }
     let to = i
     while to + 1 < a.inflight.items.len() && !a.inflight.items[to].ending_fragment { to += 1 }
-    if !a.inflight.items[to].ending_fragment {
-        let id = a.inflight.items[i].stream_identifier
-        let dropped = a.pending.drop_rest()
-        if a.streams.find(id) is .Some(s) {
-            if a.streams.items[s].on_released(dropped) { a.events.push(.BufferedAmountLow(id)) }
-        }
+    let dropped = if a.inflight.items[to].ending_fragment { 0 } else { a.pending.drop_rest() }
+    for x in from..to + 1 { dropped += a.inflight.abandon(x) }
+    release_buffer(mut a, a.inflight.items[i].stream_identifier, dropped)
+}
+
+priv fn release_buffer(mut a: Association, id: u16, bytes: u64) {
+    if a.streams.find(id) is .Some(s) { if a.streams.items[s].on_released(bytes) { a.events.push(.BufferedAmountLow(id)) } }
+}
+
+/// The lifetime in milliseconds of a message that has one.
+priv fn lifetime(a: Association, c: DataChunk) -> Option<u64> {
+    if c.payload_type == .Dcep { return .None }
+    let .Some(s) = a.streams.find(c.stream_identifier) else { return .None }
+    if a.streams.items[s].reliability == .Timed { .Some(a.streams.items[s].reliability_value.to_u64()) } else { .None }
+}
+
+/// Gives up every message whose lifetime is over, before anything is sent (RFC 3758 section 4.1). One that
+/// is still waiting gets no TSN, so the peer never hears of it. An ordered one has its sequence number
+/// already and is therefore sent, once.
+priv fn give_up_expired(mut a: Association, now: u64) {
+    if !a.use_forward_tsn { return }
+    while a.pending.next_unordered() is .Some(c) {
+        let id = c.stream_identifier
+        let .Some(limit) = lifetime(a, c) else { break }
+        // A lifetime of zero still allows one transmission.
+        if elapsed_ms(c.written, now) <= limit { break }
+        release_buffer(mut a, id, a.pending.drop_unordered())
     }
-    for x in from..to + 1 {
-        a.inflight.items[x].marked_abandoned = true
-        a.inflight.items[x].all_inflight = true
-        a.inflight.items[x].retransmit = false
-        a.inflight.items[x].since = .None
+    let patience = a.rto.patience()
+    for i in a.inflight.head..a.inflight.items.len() {
+        let .Some(since) = a.inflight.items[i].since else { continue }
+        let age = elapsed_ms(since, now)
+        // Every later one was sent later.
+        if age < patience { break }
+        if a.inflight.items[i].acked || a.inflight.items[i].abandoned() { continue }
+        let .Some(limit) = lifetime(a, a.inflight.items[i]) else { continue }
+        if age >= limit { abandon_message(mut a, i) }
     }
 }
 
