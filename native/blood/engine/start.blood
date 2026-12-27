@@ -194,7 +194,7 @@ priv fn Engine.run_session(
     }
 
     let gate: Option<std.sync.Sink<()>> = .None
-    let result = try e.connect(id, context, config, prepared.is_some(), mut gate)
+    let result = try e.connect(id, context, config, prepared, mut gate)
     let feedback = match move result {
         .Ok(found) => move found
         .Err(why) => {
@@ -264,10 +264,11 @@ fn Engine.open_media(mut e: Engine, id: str, context: protocol.SessionContext, d
     }
 }
 
-/// Starts the receive threads and the event loop. With `gated`, `gate` gets the sink that lets the control
+/// Starts the receive threads and the event loop. With `prepared`, `gate` gets the sink that lets the control
 /// connection talk to the server.
 priv fn Engine.connect(
-    mut e: Engine, id: str, context: protocol.SessionContext, config: transport.NvstVideoConfig, gated: bool, mut gate: Option<std.sync.Sink<()>>,
+    mut e: Engine, id: str, context: protocol.SessionContext, config: transport.NvstVideoConfig, prepared: Option<engine.rtsp.PreparedNvstRtspSession>,
+    mut gate: Option<std.sync.Sink<()>>,
 ) -> transport.SharedNvstFeedback needs { Host, std.sys.Env } fails { Refused } {
     if e.consumer.is_none() {
         e.stop_media_resources()
@@ -275,7 +276,7 @@ priv fn Engine.connect(
     }
     let events = std.sync.Channel.unbounded<transport.NvstReceiveEvent>()
     let feedback = config.new_feedback(e.presentation.share())
-    if (try e.open_receivers(id, config, feedback, events, gated, mut gate)) is .Err(why) {
+    if (try e.open_receivers(id, config, feedback, events, prepared.is_some(), mut gate)) is .Err(why) {
         std.sync.Channel.release(move events)
         feedback.release()
         e.transports.stop_receivers()
@@ -297,7 +298,8 @@ priv fn Engine.connect(
     }
     let stream = media_stream_config(context)
     feedback.activate_presentation(generation, stream.fps, stream.cloud_gsync, std.os.target() is .Windows)
-    if !e.spawn_loop(id, generation, feedback, move events) {
+    let control_ping: Option<engine.rtsp.NvstControlPing> = match prepared { .Some(p) => .Some(p.ping.share()), .None => .None }
+    if !e.spawn_loop(id, generation, feedback, move control_ping, move events) {
         feedback.release()
         e.presentation.deactivate()
         e.transports.stop_receivers()
@@ -383,14 +385,18 @@ priv fn Engine.open_receivers(
 }
 
 /// Takes `events` whether or not the system gives a thread.
-priv fn Engine.spawn_loop(mut e: Engine, id: str, generation: u64, feedback: transport.SharedNvstFeedback, move events: std.sync.Channel<transport.NvstReceiveEvent>) -> bool needs { Host, std.sys.Env } {
+priv fn Engine.spawn_loop(
+    mut e: Engine, id: str, generation: u64, feedback: transport.SharedNvstFeedback, move control_ping: Option<engine.rtsp.NvstControlPing>,
+    move events: std.sync.Channel<transport.NvstReceiveEvent>,
+) -> bool needs { Host, std.sys.Env } {
     let .Some(bundle) = e.transports.bundle else {
         std.sync.Channel.release(move events)
+        match move control_ping { .Some(ping) => ping.release(), .None => () }
         return false
     }
     let mjolnir: Option<transport.NvstUdpReceiverControl> = match e.transports.mjolnir { .Some(session) => .Some(session.control()), .None => .None }
     let runtime: Option<platform.MediaRuntime> = match e.runtime { .Some(found) => .Some(found.share()), .None => .None }
-    let live = engine.session.LiveSession.new(bundle.control(), move mjolnir, feedback.share(), e.control(), move runtime)
+    let live = engine.session.LiveSession.new(bundle.control(), move mjolnir, feedback.share(), move control_ping, e.control(), move runtime)
     let captured: Option<platform.CapturedInputQueue> = match e.media { .Some(session) => .Some(session.captured_input()), .None => .None }
     let feedback_channel = std.mem.replace(mut e.media_feedback, .None)
     let inputs = engine.session.SessionEvents.new(id, move events, move feedback_channel, move captured, engine.session.InputTuning.from_env())

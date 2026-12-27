@@ -1,7 +1,7 @@
 /// A connected client and seat, for the RTSPS tests.
 namespace engine.rtsp
 
-bundle Bench = { base.net.Live, base.tls.Issuer, protocol.log.LogSink, std.sys.Threads.Live, std.tasks.PoolTasks }
+bundle Bench = { base.net.Live, base.tls.Issuer, protocol.log.LogSink, transport.Native, std.sys.Threads.Live, std.tasks.PoolTasks }
 
 linear struct Pair { client: RtspClient, peer: Peer }
 

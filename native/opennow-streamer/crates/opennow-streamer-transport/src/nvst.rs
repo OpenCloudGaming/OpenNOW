@@ -650,6 +650,7 @@ pub struct NvstFeedbackState {
     pub(crate) frame_invalidation: FrameInvalidationFeedback,
     pending_nacks: Mutex<BTreeMap<u64, PendingNack>>,
     nack_overflows: AtomicU64,
+    nacks_sent: AtomicU64,
     last_sender_frame: AtomicU32,
     completed_frame_bytes: AtomicU64,
     pending_frame_acks: Mutex<VecDeque<CompletedFrameFeedback>>,
@@ -684,6 +685,7 @@ impl Default for NvstFeedbackState {
             frame_invalidation: FrameInvalidationFeedback::default(),
             pending_nacks: Mutex::new(BTreeMap::new()),
             nack_overflows: AtomicU64::new(0),
+            nacks_sent: AtomicU64::new(0),
             last_sender_frame: AtomicU32::new(0),
             completed_frame_bytes: AtomicU64::new(0),
             pending_frame_acks: Mutex::new(VecDeque::new()),
@@ -1440,6 +1442,9 @@ pub struct NvstVideoConfig {
     /// GFN unified-socket mode: Mjolnir video SRTP shares the ICE/DTLS bundle socket
     /// instead of a dedicated video socket, so the bundle demuxes raw video RTP.
     unified_socket: bool,
+    /// False when the seat expects DTLS as the first datagram on the bundle port and
+    /// never answers STUN there. The bundle then sends no ICE checks and no NATT pings.
+    bundle_ice: bool,
     codec: NvstVideoCodec,
     audio_track: Option<NvstAudioTrack>,
     microphone_available: bool,
@@ -1485,6 +1490,7 @@ impl fmt::Debug for NvstVideoConfig {
             .field("hid_device_mask", &self.hid_device_mask)
             .field("mjolnir_udp_port", &self.mjolnir_udp_port)
             .field("unified_socket", &self.unified_socket)
+            .field("bundle_ice", &self.bundle_ice)
             .field("codec", &self.codec)
             .field("audio_track", &self.audio_track)
             .field("expected_payload_type", &self.expected_payload_type)
@@ -1788,6 +1794,7 @@ impl NvstVideoConfig {
                 field: "unifiedSocket",
             });
         }
+        let bundle_ice = optional_bool(object, "bundleIce")?.unwrap_or(true);
         let hid_device_mask = optional_u32(object, "hidDeviceMask")?.unwrap_or(0);
         let stun_credentials = if ping_version == Some(6) || remote_dtls_fingerprint.is_some() {
             Some(NvstStunCredentials {
@@ -1878,6 +1885,7 @@ impl NvstVideoConfig {
             max_control_report_bytes,
             mjolnir_udp_port,
             unified_socket,
+            bundle_ice,
             hid_device_mask,
             codec,
             audio_track,
@@ -3128,6 +3136,9 @@ fn send_pending_nack(
         channels.send_rtcp(rtc, &build_rtcp_nack(sender_ssrc, media_ssrc, first, last))
     };
     if admitted {
+        feedback
+            .nacks_sent
+            .fetch_add(last - first + 1, Ordering::Relaxed);
         let format = if mjolnir {
             "private-v2"
         } else {
@@ -4865,14 +4876,12 @@ impl NvstVideoReceiver {
             .poll_backstop(now, RFI_BACKSTOP_TIMEOUT, &self.config.feedback);
         self.authenticated_packets += 1;
         let sequence = u32::try_from(packet.index & 0xffff_ffff).unwrap_or(u32::MAX);
-        let reordered =
-            self.authenticated_packets > 1 && sequence <= self.highest_sequence_received;
         self.highest_sequence_received = self.highest_sequence_received.max(sequence);
         let retransmitted = self.config.feedback.resolve_nack(packet.index);
         if retransmitted {
             self.recovered_retransmissions += 1;
         }
-        let video = (!retransmitted && !reordered)
+        let video = (!retransmitted)
             .then(|| packet.header.payload(&packet.plaintext).ok())
             .flatten()
             .and_then(|payload| NvVideoPacket::parse(&packet.header, payload).ok())
@@ -5101,7 +5110,7 @@ impl NvstVideoReceiver {
     /// depend on when buffered log lines happen to flush.
     pub fn stats_line(&self, origin: Instant) -> String {
         format!(
-            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackRecovered={} nackPending={} nackOverflow={} gaps={} {} ssrc={:?}",
+            "elapsed={:.1}s auth={} fec={} fecRecovered={} frames={} replay={} stale={} nackSent={} nackRecovered={} nackPending={} nackOverflow={} gaps={} {} ssrc={:?}",
             origin.elapsed().as_secs_f64(),
             self.authenticated_packets,
             self.fec_packets,
@@ -5109,6 +5118,7 @@ impl NvstVideoReceiver {
             self.frames_emitted,
             self.replay_rejections,
             self.stale_packets,
+            self.config.feedback.nacks_sent.load(Ordering::Relaxed),
             self.recovered_retransmissions,
             self.config
                 .feedback
@@ -6478,12 +6488,19 @@ fn prepare_nvst_webrtc_bundle(
         .map_err(NvstUdpReceiverError::Configure)?;
     let bundle_peer = config.bundle_peer();
     let physical_local = routed_host_addr(Some(bundle_peer), local_addr);
-    let local_candidate = Candidate::host(logical_ice_addr(physical_local, 1), "udp")
-        .map_err(|error| NvstUdpReceiverError::WebrtcBundle(error.to_string()))?;
-    let remote_candidate = Candidate::host(logical_ice_addr(bundle_peer, 2), "udp")
-        .map_err(|error| NvstUdpReceiverError::WebrtcBundle(error.to_string()))?;
-    rtc.add_local_candidate(local_candidate);
-    rtc.add_remote_candidate(remote_candidate);
+    let logical_local = logical_ice_addr(physical_local, 1);
+    let logical_remote = logical_ice_addr(bundle_peer, 2);
+    if config.bundle_ice {
+        let local_candidate = Candidate::host(logical_local, "udp")
+            .map_err(|error| NvstUdpReceiverError::WebrtcBundle(error.to_string()))?;
+        let remote_candidate = Candidate::host(logical_remote, "udp")
+            .map_err(|error| NvstUdpReceiverError::WebrtcBundle(error.to_string()))?;
+        rtc.add_local_candidate(local_candidate);
+        rtc.add_remote_candidate(remote_candidate);
+    } else {
+        rtc.direct_api()
+            .set_fixed_peer(logical_local, logical_remote);
+    }
     {
         let mut api = rtc.direct_api();
         api.set_ice_controlling(true);
@@ -6507,9 +6524,10 @@ fn prepare_nvst_webrtc_bundle(
             .map_err(|error| NvstUdpReceiverError::WebrtcBundle(error.to_string()))?;
     }
     eprintln!(
-        "NVST control/audio bundle armed (local={}, peer={}, remoteFingerprintBytes={})",
+        "NVST control/audio bundle armed (local={}, peer={}, ice={}, remoteFingerprintBytes={})",
         physical_local,
         bundle_peer,
+        config.bundle_ice,
         fingerprint.len()
     );
     Ok(rtc)
@@ -7614,7 +7632,10 @@ fn run_nvst_webrtc_bundle(
         &config,
         ping_payload.as_bytes(),
     );
-    let stun_credentials = config.stun_credentials.clone();
+    let stun_credentials = config
+        .stun_credentials
+        .clone()
+        .filter(|_| config.bundle_ice);
     let feedback = config.feedback();
     let audio_track = config.audio_track().cloned();
     // With a dedicated Mjolnir video socket the bundle only carries
@@ -14836,7 +14857,7 @@ mod tests {
         ));
     }
 
-    fn play_gate_loopback(accept_play: bool) {
+    fn play_gate_loopback(accept_play: bool, ice: bool) {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server
             .set_read_timeout(Some(Duration::from_millis(10)))
@@ -14849,11 +14870,16 @@ mod tests {
         let client_identity = nvst_local_bundle_identity(&mut client_rtc);
         let server_identity = nvst_local_bundle_identity(&mut server_rtc);
         let credentials = stun_credentials();
-        server_rtc
-            .add_local_candidate(Candidate::host(logical_ice_addr(server_addr, 2), "udp").unwrap());
-        server_rtc.add_remote_candidate(
-            Candidate::host(logical_ice_addr(client_addr, 1), "udp").unwrap(),
-        );
+        let logical_server = logical_ice_addr(server_addr, 2);
+        let logical_client = logical_ice_addr(client_addr, 1);
+        if ice {
+            server_rtc.add_local_candidate(Candidate::host(logical_server, "udp").unwrap());
+            server_rtc.add_remote_candidate(Candidate::host(logical_client, "udp").unwrap());
+        } else {
+            server_rtc
+                .direct_api()
+                .set_fixed_peer(logical_server, logical_client);
+        }
         {
             let mut api = server_rtc.direct_api();
             api.set_ice_controlling(false);
@@ -14873,6 +14899,7 @@ mod tests {
         let mut config = config();
         config.client_udp_port = client_addr.port();
         config.video_peer = server_addr;
+        config.bundle_ice = ice;
         config.remote_dtls_fingerprint = Some(server_identity.dtls_fingerprint);
         config.stun_credentials = Some(credentials);
         let feedback = config.feedback();
@@ -14900,6 +14927,7 @@ mod tests {
             let now = Instant::now();
             if let Ok((length, source)) = server.recv_from(&mut packet) {
                 assert_eq!(source, client_addr);
+                assert!(ice || !looks_like_stun(&packet[..length]));
                 if !looks_like_stun(&packet[..length])
                     || find_stun_attribute(&packet[..length], STUN_ATTR_PRIORITY).is_some()
                 {
@@ -14959,6 +14987,7 @@ mod tests {
         while Instant::now() < until {
             let now = Instant::now();
             if let Ok((length, _)) = server.recv_from(&mut packet) {
+                assert!(ice || !looks_like_stun(&packet[..length]));
                 if !looks_like_stun(&packet[..length]) && !looks_like_dtls(&packet[..length]) {
                     server_rtc
                         .handle_input(Input::Receive(
@@ -15062,12 +15091,17 @@ mod tests {
 
     #[test]
     fn delayed_play_gates_sctp_application_messages_and_input_activation() {
-        play_gate_loopback(true);
+        play_gate_loopback(true, true);
+    }
+
+    #[test]
+    fn bundle_without_ice_starts_with_dtls_and_never_sends_stun() {
+        play_gate_loopback(true, false);
     }
 
     #[test]
     fn failed_play_closes_the_gate_without_input_activation() {
-        play_gate_loopback(false);
+        play_gate_loopback(false, true);
     }
 
     #[test]

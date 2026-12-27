@@ -27,6 +27,7 @@ pub mod webrtc;
 
 pub use frame_stage_timing::{FrameStageTimings, StageSummary};
 pub use nvst_haptics::{NvstControllerRumble, NvstHaptics};
+pub use nvst_network::tcp_round_trip;
 pub use nvst_recovery_policy::NvstRecoveryPolicy;
 pub use nvst_server_control::{NvstServerTermination, NvstSessionTimer};
 

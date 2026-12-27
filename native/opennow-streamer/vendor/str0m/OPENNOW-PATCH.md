@@ -49,6 +49,13 @@ accepts but cannot verify. This check is OpenNOW's own. Upstream fixed the verif
 `5a083231e7c182406bcfa0b30900b1b70433bb85`, first released in `is` 0.12.0, which str0m 0.23 cannot
 use. The ICE messages str0m acts on always carry another attribute before it.
 
+### Peers without ICE
+
+`src/change/direct.rs` adds `DirectApi::set_fixed_peer`. str0m sends DTLS only after ICE has chosen
+an address, but some GeForce NOW alliance seats never answer ICE on the bundle port and expect the
+DTLS ClientHello as the first datagram. This is OpenNOW's own and must be carried over to any newer
+str0m.
+
 ## Verification
 
 - `late_packet_in_front_of_waiting_frame` fails on unpatched 0.23.0
@@ -65,8 +72,11 @@ use. The ICE messages str0m acts on always carry another attribute before it.
   `malformed_ice_error_response_is_dropped_without_ending_the_session` require a connected session
   to keep delivering video.
 
+- `opennow-streamer-transport`'s `bundle_without_ice_starts_with_dtls_and_never_sends_stun` needs
+  `set_fixed_peer`.
+
 ## Removal
 
 Delete this directory and its `[patch.crates-io]` entry when the workspace moves to
-str0m 0.25.0 or later, which contains these fixes and depends on `is` 0.12. Keep the transport
-regression tests.
+str0m 0.25.0 or later, which contains these fixes and depends on `is` 0.12, and has another way
+to send without ICE. Keep the transport regression tests.

@@ -178,8 +178,9 @@ priv fn BundleLoop.stopped(b: BundleLoop, w: ReceiverWorker, move cause: NvstSto
 }
 
 /// Keeps the server's route to this socket open. Until DTLS is up, three ICE checks go first, as the
-/// official client sends them.
+/// official client sends them. A server that takes DTLS alone here gets none of this.
 priv fn BundleLoop.send_pings(mut b: BundleLoop, w: ReceiverWorker, now: u64, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } fails { BundleEnd } {
+    if !w.config.bundle_ice { return }
     let interval = if b.dtls_ready { PING_INTERVAL_AFTER_CONNECTION_NS } else { PING_INTERVAL_BEFORE_CONNECTION_NS }
     if webrtc.since(now, b.last_ping) < interval { return }
     let .Some(credentials) = w.config.stun_credentials else { return }

@@ -246,6 +246,8 @@ linear struct ConnectedSession {
     messages: Vec<Vec<u8>> = []
     packets: Vec<webrtc.rtp.RtpPacket> = []
     events: Vec<NvstReceiveEvent> = []
+    /// STUN datagrams of any kind that reached the server.
+    stun: u64 = 0
 }
 
 /// Starts a session whose server has `rtc`. Messages wait for `play` when there is one.
@@ -261,6 +263,7 @@ priv fn ConnectedSession.start(adjust: |NvstVideoConfig| -> NvstVideoConfig, mov
         fail NvstUdpReceiverError.Closed
     }
     let settings = adjust(usual)
+    let ice = settings.bundle_ice
     let made: Option<webrtc.Rtc> = try create_nvst_bundle_rtc()
     let own: Option<webrtc.Rtc> = try create_nvst_bundle_rtc()
     let server_address = server.address()
@@ -270,7 +273,7 @@ priv fn ConnectedSession.start(adjust: |NvstVideoConfig| -> NvstVideoConfig, mov
     match (move made, move started) {
         (.Some(rtc), .Ok(live)) => {
             let c = ConnectedSession { live: move live, rtc: move rtc }
-            let joined: Option<()> = try c.join(server_address, fingerprint)
+            let joined: Option<()> = try c.join(server_address, fingerprint, ice)
             assert joined.is_some()
             move c
         }
@@ -281,10 +284,12 @@ priv fn ConnectedSession.start(adjust: |NvstVideoConfig| -> NvstVideoConfig, mov
 }
 
 /// Gives the server what the handoff would have told it.
-priv fn ConnectedSession.join(mut c: ConnectedSession, server: std.sys.SocketAddr, fingerprint: Option<webrtc.crypto.Fingerprint>) needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError } {
+priv fn ConnectedSession.join(mut c: ConnectedSession, server: std.sys.SocketAddr, fingerprint: Option<webrtc.crypto.Fingerprint>, ice: bool) needs { webrtc.Native } fails { webrtc.RtcError, webrtc.IceError } {
     let credentials = stun_credentials()
-    let _ = c.rtc.add_local_candidate(webrtc.Candidate.host(logical_ice_addr(server, 2), .Udp)?)
-    c.rtc.add_remote_candidate(webrtc.Candidate.host(logical_ice_addr(c.live.client, 1), .Udp)?)
+    if ice {
+        let _ = c.rtc.add_local_candidate(webrtc.Candidate.host(logical_ice_addr(server, 2), .Udp)?)
+        c.rtc.add_remote_candidate(webrtc.Candidate.host(logical_ice_addr(c.live.client, 1), .Udp)?)
+    } else { c.rtc.set_fixed_peer(logical_ice_addr(server, 2), logical_ice_addr(c.live.client, 1)) }
     c.rtc.set_ice_controlling(false)
     c.rtc.set_local_ice_credentials(webrtc.IceCreds { ufrag: credentials.remote_username_fragment.clone(), pass: credentials.remote_password.clone() })
     c.rtc.set_remote_ice_credentials(webrtc.IceCreds { ufrag: credentials.local_username_fragment.clone(), pass: credentials.local_password.clone() })
@@ -304,6 +309,7 @@ priv fn ConnectedSession.serve(mut c: ConnectedSession) needs { Live } fails { w
     let source = c.live.server.next(2 * NS_PER_MS)
     let now = std.perf.now_ns()
     let datagram = c.live.server.datagram.view_of()
+    if source is .Some(_) && looks_like_stun(datagram) { c.stun += 1 }
     // Our own pings carry no priority; only the connection's checks are for the peer's connection.
     if source is .Some(_) && (!looks_like_stun(datagram) || find_stun_attribute(datagram, STUN_ATTR_PRIORITY).is_some()) {
         c.rtc.handle_receive(now, webrtc.net.Receive { proto: .Udp, source: logical_ice_addr(client, 1), destination: logical_ice_addr(c.live.server.address(), 2), contents: datagram.to_vec() })?
@@ -424,6 +430,20 @@ test "nothing is sent and no input is taken until the server has been told to pl
                 assert !c.input_ready() && !c.saw(.InputReady { version: 2 }) && c.messages.is_empty()
             }
         }
+    }
+}
+
+test "a bundle without ICE starts with DTLS and never sends STUN" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let c = ConnectedSession.start({ settings =>
+            let own = settings.clone()
+            own.bundle_ice = false
+            own
+        }, .None)?
+        defer c.stop()
+        assert c.serve_until(5 * webrtc.NS_PER_SEC, { s => s.input_ready() })?
+        assert !c.serve_until(250 * NS_PER_MS, { _ => false })?
+        assert c.stun == 0
     }
 }
 

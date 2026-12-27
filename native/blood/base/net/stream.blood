@@ -8,6 +8,9 @@ pub fn Stream.remote_addr(s: Stream) -> std.sys.SocketAddr { s.remote }
 /// The local port, which together with the remote address identifies this connection.
 pub fn Stream.local_port(s: Stream) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(s.fd) ?? 0 }
 
+/// The descriptor, for system calls this package does not wrap. It stays the stream's own.
+pub fn Stream.descriptor(s: Stream) -> std.os.BorrowedFd from { s } { s.fd.borrow() }
+
 /// The negotiated protocol, or an empty text without TLS.
 pub fn Stream.tls_version(s: Stream) -> str needs { base.tls.Native } {
     match s.tls { .Some(c) => c.version(), .None => "" }

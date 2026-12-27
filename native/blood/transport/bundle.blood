@@ -107,10 +107,14 @@ fn prepare_nvst_webrtc_bundle(mut rtc: webrtc.Rtc, bound: std.sys.SocketAddr, co
     let .Some(credentials) = config.stun_credentials else { fail .WebrtcBundle("DTLS bundle requires local and remote ICE credentials") }
     let peer = config.bundle_peer()
     let physical_local = routed_host_addr(peer, bound)
-    let local = webrtc.Candidate.host(logical_ice_addr(physical_local, 1), .Udp) catch { e => fail .WebrtcBundle("$e") }
-    let remote = webrtc.Candidate.host(logical_ice_addr(peer, 2), .Udp) catch { e => fail .WebrtcBundle("$e") }
-    let _ = rtc.add_local_candidate(move local)
-    rtc.add_remote_candidate(move remote)
+    let logical_local = logical_ice_addr(physical_local, 1)
+    let logical_remote = logical_ice_addr(peer, 2)
+    if config.bundle_ice {
+        let local = webrtc.Candidate.host(logical_local, .Udp) catch { e => fail .WebrtcBundle("$e") }
+        let remote = webrtc.Candidate.host(logical_remote, .Udp) catch { e => fail .WebrtcBundle("$e") }
+        let _ = rtc.add_local_candidate(move local)
+        rtc.add_remote_candidate(move remote)
+    } else { rtc.set_fixed_peer(logical_local, logical_remote) }
     rtc.set_ice_controlling(true)
     rtc.set_local_ice_credentials(webrtc.IceCreds { ufrag: credentials.local_username_fragment.clone(), pass: credentials.local_password.clone() })
     rtc.set_remote_ice_credentials(webrtc.IceCreds { ufrag: credentials.remote_username_fragment.clone(), pass: credentials.remote_password.clone() })
@@ -121,7 +125,7 @@ fn prepare_nvst_webrtc_bundle(mut rtc: webrtc.Rtc, bound: std.sys.SocketAddr, co
         rtc.declare_stream_tx(MICROPHONE_SSRC, .None, microphone_mid(), .None)
     }
     rtc.start_dtls(true) catch { e => fail .WebrtcBundle("$e") }
-    protocol.log.LogSink.stderr("NVST control/audio bundle armed (local=$physical_local, peer=$peer, remoteFingerprintBytes=${fingerprint.len()})")
+    protocol.log.LogSink.stderr("NVST control/audio bundle armed (local=$physical_local, peer=$peer, ice=${config.bundle_ice}, remoteFingerprintBytes=${fingerprint.len()})")
 }
 
 const MICROPHONE_SSRC: webrtc.rtp.Ssrc = webrtc.rtp.Ssrc { value: 1 }

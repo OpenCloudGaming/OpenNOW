@@ -328,6 +328,9 @@ pub fn Rtc.accepts(r: Rtc, packet: webrtc.net.Receive) -> bool needs { Native } 
 /// False when the candidate was already there or is not usable.
 pub fn Rtc.add_local_candidate(mut r: Rtc, move c: Candidate) -> bool { r.ice.add_local_candidate(move c).is_some() }
 pub fn Rtc.add_remote_candidate(mut r: Rtc, move c: Candidate) { r.ice.add_remote_candidate(move c) }
+/// Sends to a peer whose address is already known, without waiting for ICE. A pair that ICE chooses
+/// replaces it, so give such a connection no candidates.
+pub fn Rtc.set_fixed_peer(mut r: Rtc, source: std.sys.SocketAddr, destination: std.sys.SocketAddr) { r.send_addr = .Some(SendAddr { proto: .Udp, source, destination }) }
 pub fn Rtc.set_ice_controlling(mut r: Rtc, controlling: bool) { r.ice.set_controlling(controlling) }
 pub fn Rtc.local_ice_credentials(r: Rtc) -> IceCreds { r.ice.local_credentials().to_owned() }
 pub fn Rtc.set_local_ice_credentials(mut r: Rtc, move creds: IceCreds) { r.ice.set_local_credentials(move creds) }

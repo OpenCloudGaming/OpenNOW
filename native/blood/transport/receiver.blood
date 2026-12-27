@@ -355,7 +355,6 @@ priv fn VideoMedia.receive(mut r: VideoMedia, feedback: SharedNvstFeedback, mut 
     r.last_authenticated_packet = .Some(now)
     r.authenticated_packets += 1
     let sequence = (packet.index & 0xffff_ffff).to_u32()
-    let reordered = r.authenticated_packets > 1 && sequence <= r.highest_sequence_received
     r.highest_sequence_received = std.num.max(r.highest_sequence_received, sequence)
 
     feedback.with({ mut f =>
@@ -367,7 +366,7 @@ priv fn VideoMedia.receive(mut r: VideoMedia, feedback: SharedNvstFeedback, mut 
         r.frame_invalidation.poll_backstop(now, RFI_BACKSTOP_TIMEOUT_NS, mut f)
         let retransmitted = f.resolve_nack(packet.index)
         if retransmitted { r.recovered_retransmissions += 1 }
-        let arrival: Option<VideoPacketArrival> = if retransmitted || reordered { .None } else { packet_arrival(packet, sequence) }
+        let arrival: Option<VideoPacketArrival> = if retransmitted { .None } else { packet_arrival(packet, sequence) }
         f.publish_stream_packet(ssrc, r.highest_sequence_received, packet.header.timestamp, now, arrival)
     })
 
@@ -536,7 +535,7 @@ pub fn NvstVideoReceiver.poll_receiver_report(mut r: NvstVideoReceiver, now: u64
 
 /// `elapsed` runs from the start of the stream, because buffered log lines are written late.
 pub fn NvstVideoReceiver.stats_line(r: NvstVideoReceiver, elapsed: u64) -> str {
-    let feedback = r.feedback.with({ mut f => "nackPending=${f.pending_nacks.len()} nackOverflow=${f.nack_overflows} gaps=${r.media.packet_gap_recoveries} ${f.frame_invalidation.stats()}" })
+    let feedback = r.feedback.with({ mut f => "nackSent=${f.nacks_sent} nackRecovered=${r.media.recovered_retransmissions} nackPending=${f.pending_nacks.len()} nackOverflow=${f.nack_overflows} gaps=${r.media.packet_gap_recoveries} ${f.frame_invalidation.stats()}" })
     let ssrc = if r.media.bound_ssrc is .Some(n) { "Some($n)" } else { "None" }
-    "elapsed=${std.text.fmt_f64_fixed_ties_even(secs_f64(elapsed), 1)}s auth=${r.media.authenticated_packets} fec=${r.media.fec_packets} fecRecovered=${r.media.fec_repaired_packets} frames=${r.media.frames_emitted} replay=${r.media.replay_rejections} stale=${r.media.stale_packets} nackRecovered=${r.media.recovered_retransmissions} $feedback ssrc=$ssrc"
+    "elapsed=${std.text.fmt_f64_fixed_ties_even(secs_f64(elapsed), 1)}s auth=${r.media.authenticated_packets} fec=${r.media.fec_packets} fecRecovered=${r.media.fec_repaired_packets} frames=${r.media.frames_emitted} replay=${r.media.replay_rejections} stale=${r.media.stale_packets} $feedback ssrc=$ssrc"
 }
