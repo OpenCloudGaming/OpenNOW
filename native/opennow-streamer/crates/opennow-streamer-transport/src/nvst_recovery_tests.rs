@@ -1162,3 +1162,51 @@ fn a_stalled_block_requests_every_run_it_needs_at_once() {
     }
     assert_eq!(push(16).later_nacks, [(9, 10)]);
 }
+
+#[test]
+fn a_sent_nack_does_not_authorize_an_unauthenticated_fec_shard() {
+    let ms = Duration::from_millis;
+    let mut stream = TypedStream::new();
+    stream.receiver.config.expected_payload_type = None;
+    assert_eq!(stream.fec_frame(1, 2, ms(0)), [(1, true, true)]);
+    stream.damaged_fec_frame(2, ms(1));
+    assert!(stream.fec_frame(3, 1, ms(2)).is_empty());
+    let (mut local, _remote, channels, _) = super::budget_tests::connect_bundle_pair();
+    assert!(send_pending_nack(
+        &stream.feedback,
+        stream.origin + ms(3),
+        &mut local,
+        channels,
+        true,
+        1,
+        0x11223344
+    ));
+
+    // Match the requested slot and the host's retransmission payload type.
+    let [_, mut reply] = typed_fec_frame(2, 1, 0x41);
+    reply[1] = 106;
+    reply.resize(stream.receiver.fec_reorder.shard_len, 0);
+    let authenticated = stream.receiver.authenticated_packets;
+    let last_authenticated = stream.receiver.last_authenticated_packet;
+    let events = stream
+        .receiver
+        .process_datagram(peer(), &reply, stream.origin + ms(10));
+    assert!(matches!(
+        events.as_slice(),
+        [NvstReceiveEvent::Dropped(
+            NvstDropReason::AuthenticationFailed
+        )]
+    ));
+    assert_eq!(stream.receiver.recovered_retransmissions, 0);
+    assert_eq!(stream.receiver.authenticated_packets, authenticated);
+    assert_eq!(stream.receiver.last_authenticated_packet, last_authenticated);
+    assert!(stream.feedback.pending_nacks.lock().unwrap().contains_key(&7));
+
+    // Protect the same shard with SRTP. It must still repair the gap.
+    assert_eq!(
+        stream.frames(reply, ms(11)),
+        [(2, false, true), (3, false, true)]
+    );
+    assert_eq!(stream.receiver.recovered_retransmissions, 1);
+    assert!(stream.feedback.pending_nacks.lock().unwrap().is_empty());
+}
