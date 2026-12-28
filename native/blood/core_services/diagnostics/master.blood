@@ -1,0 +1,251 @@
+/// Merges the logs of every process into `master.log`, in time order.
+namespace core_services.diagnostics
+
+// The producers rotate their own logs. This guard is above all normal per-file
+// rotation limits and bounds reads if a legacy or external writer leaves a huge file.
+const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024
+const ANCHOR_BYTES: u64 = 32
+const HEADER: str = "OpenNOW combined diagnostics · UTC epoch milliseconds\n"
+const WRITE_BYTES: u64 = 64 * 1024
+
+@derive(Copy)
+priv struct SourceLog {
+    name: view str
+    area: view str
+    archived: bool
+}
+
+/// Older logs come before the ones that replaced them.
+priv fn source_logs() -> [SourceLog; 9] {
+    [
+        SourceLog { name: "previous.log", area: "core", archived: true },
+        SourceLog { name: "current.log", area: "core", archived: false },
+        SourceLog { name: "qt-native.log.previous", area: "qt", archived: true },
+        SourceLog { name: "qt-native.log", area: "qt", archived: false },
+        SourceLog { name: "native-streamer.log.previous", area: "streamer", archived: true },
+        SourceLog { name: "native-streamer.previous.log", area: "streamer", archived: true },
+        SourceLog { name: "native-streamer.log", area: "streamer", archived: false },
+        SourceLog { name: "core-process.log.previous", area: "process", archived: true },
+        SourceLog { name: "core-process.log", area: "process", archived: false },
+    ]
+}
+
+@derive(Copy, Eq)
+priv struct Stamp {
+    bytes: u64
+    modified: i64
+}
+
+priv fn stamp_of(fd: std.os.Fd) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_fd(fd)?
+    Stamp { bytes: stat.len, modified: stat.modified.ns }
+}
+
+@derive(Eq)
+priv struct OutputStamp {
+    metadata: Stamp
+    tail: Vec<u8>
+}
+
+/// `.None` when the file is missing, unreadable or no longer starts with the header.
+priv fn output_stamp(path: str) -> Option<OutputStamp> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let metadata = stamp_of(fd)?
+        // A same-size edit can share our last write's timestamp on Linux.
+        // Validate the header and the end of the generated log with fixed-size reads.
+        if metadata.bytes < HEADER.len() { return .None }
+        let header = std.sys.Fs.read_exact_at(fd, 0, HEADER.len())?
+        if header.view_of() != std.bytes.of_str(HEADER).view_of() { return .None }
+        let tail = std.sys.Fs.read_exact_at(fd, metadata.bytes - ANCHOR_BYTES, ANCHOR_BYTES)?
+        .Some(OutputStamp { metadata, tail })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// How far a source has been merged. `anchor` holds the last merged bytes, to notice a replaced file.
+priv struct Cursor {
+    stamp: Option<Stamp> = .None
+    offset: u64 = 0
+    timestamp: Option<i64> = .None
+    anchor: Vec<u8> = []
+}
+
+priv struct Trace {
+    timestamp: Option<i64>
+    area: str
+    detail: str
+}
+
+/// An open source log; `file` is `.None` when it does not exist.
+priv struct Source {
+    file: Option<std.os.Fd>
+    stamp: Option<Stamp>
+}
+
+priv fn open_source(path: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Ok(fd) => {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            let stamp = stamp_of(fd)?
+            Source { file: .Some(move fd), stamp: .Some(stamp) }
+        }
+        .Err(error) => {
+            if error.kind is .NotFound { return Source { file: .None, stamp: .None } }
+            fail error
+        }
+    }
+}
+
+priv fn close_source(move source: Source) needs { std.sys.Fs } {
+    let Source { file, stamp: _ } = move source
+    match move file {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+/// Whether the bytes merged so far are still the start of this source.
+priv fn Source.can_continue(s: Source, archived: bool, cursor: Cursor) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.stamp == cursor.stamp { return true }
+    let .Some(now) = s.stamp else { return false }
+    let .Some(before) = cursor.stamp else { return false }
+    if archived || now.bytes <= before.bytes || now.bytes > MAX_SOURCE_BYTES { return false }
+    let length = cursor.anchor.len()
+    if length == 0 { return true }
+    let anchor = std.bytes.Bytes.new()
+    if s.file is .Some(fd) { let _ = std.sys.Fs.read_at(fd, cursor.offset - length, length, mut anchor)? }
+    anchor.view_of() == cursor.anchor.view_of()
+}
+
+/// Appends every complete line after `cursor` to `traces` and returns the new cursor.
+priv fn Source.read(s: Source, area: str, cursor: Cursor, mut redactor: Redactor, mut traces: Vec<Trace>) -> Cursor
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = Cursor { stamp: cursor.stamp, offset: cursor.offset, timestamp: cursor.timestamp, anchor: cursor.anchor.clone() }
+    if s.stamp == cursor.stamp { return next }
+    let .Some(fd) = s.file else { return Cursor {} }
+    let .Some(stamp) = s.stamp else { return Cursor {} }
+    let cut = stamp.bytes > MAX_SOURCE_BYTES
+    // One byte early, so that a cut on a line boundary keeps the whole next line.
+    let start = if cut { stamp.bytes - MAX_SOURCE_BYTES - 1 } else { cursor.offset }
+    let bytes = std.bytes.Bytes.with_capacity(stamp.bytes - start)
+    let _ = std.sys.Fs.read_at(fd, start, stamp.bytes - start, mut bytes)?
+    let content: [u8] = bytes.view_of()
+    let at: u64 = 0
+    if cut {
+        at = match std.bytes.find_byte_opt(content, '\n') { .Some(newline) => newline + 1, .None => content.len }
+        traces.push(Trace {
+            timestamp: .None
+            area: area.clone()
+            detail: "[older entries omitted after reaching the $MAX_SOURCE_BYTES-byte source limit]"
+        })
+    }
+    // A line without its newline is read again once the writer finishes it.
+    while std.bytes.find_byte_opt(content[at..], '\n') is .Some(length) {
+        let end = at + length + 1
+        let text = std.text.from_utf8_lossy(content[at..end])
+        traces.push(next.trace(text, area, mut redactor))
+        next.anchor = content[end - std.num.min(end - at, ANCHOR_BYTES)..end].to_vec()
+        at = end
+    }
+    next.offset = start + at
+    next.stamp = .Some(stamp)
+    next
+}
+
+/// Reads one line; a line without its own timestamp takes the one before it.
+priv fn Cursor.trace(mut c: Cursor, line: str, area: str, mut redactor: Redactor) -> Trace {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == '\n' || line.byte(end - 1) == '\r') { end -= 1 }
+    let detail: view str = line[0..end]
+    if std.bytes.find_byte_opt(detail, ' ') is .Some(space) {
+        if trace_timestamp(detail[0..space]) is .Some(timestamp) {
+            c.timestamp = .Some(timestamp)
+            detail = detail[space + 1..]
+        }
+    }
+    Trace { timestamp: c.timestamp, area: area.clone(), detail: redactor.redact_trace(detail, std.u64.MAX) }
+}
+
+/// What `master.log` holds, so that a refresh appends when nothing before the new lines changed.
+pub struct MasterLog {
+    priv cursors: Vec<Cursor> = []
+    priv output: Option<OutputStamp> = .None
+    priv latest_timestamp: Option<i64> = .None
+}
+
+/// Undated lines come first, as `None` does in Rust.
+priv fn order_key(timestamp: Option<i64>) -> (bool, i64) {
+    match timestamp { .Some(at) => (true, at), .None => (false, 0) }
+}
+
+priv fn write_traces(path: str, append: bool, traces: Vec<Trace>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, if append { .Append } else { .Truncate })?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    if !append { out.push_str(HEADER) }
+    for trace in traces {
+        match trace.timestamp { .Some(at) => out.push_i64(at), .None => out.push_str("undated") }
+        out.push_str(" [")
+        out.push_str(trace.area)
+        out.push_str("] ")
+        out.push_str(trace.detail)
+        out.push_byte('\n')
+        if out.len() >= WRITE_BYTES {
+            std.sys.Fs.write_all(fd, out.view_of())?
+            out.clear()
+        }
+    }
+    std.sys.Fs.write_all(fd, out.view_of())?
+}
+
+/// Brings `master.log` up to date and returns its path.
+pub fn MasterLog.refresh(mut m: MasterLog, directory: str, mut redactor: Redactor) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = core_services.files.join(directory, "master.log")
+    let output = output_stamp(path)
+    let logs = source_logs()
+    let sources = Vec.new_linear<Source>()
+    defer Vec.drain_with(move sources) { move source => close_source(move source) }
+    for log in logs { sources.push_linear(open_source(core_services.files.join(directory, log.name))?) }
+    let append = output.is_some() && output == m.output && m.cursors.len() == sources.len()
+    if append {
+        for i in 0..sources.len() {
+            if !sources[i].can_continue(logs[i].archived, m.cursors[i])? {
+                append = false
+                break
+            }
+        }
+    }
+    let traces: Vec<Trace> = []
+    let cursors: Vec<Cursor> = []
+    if append {
+        for i in 0..sources.len() {
+            cursors.push(sources[i].read(logs[i].area, m.cursors[i], mut redactor, mut traces)?)
+        }
+        // A late trace or wall-clock correction can precede an existing row.
+        let latest = order_key(m.latest_timestamp)
+        for trace in traces { if order_key(trace.timestamp) < latest { append = false } }
+    }
+    if !append {
+        traces.clear()
+        cursors.clear()
+        for i in 0..sources.len() {
+            cursors.push(sources[i].read(logs[i].area, Cursor {}, mut redactor, mut traces)?)
+        }
+    }
+    traces.sort_by_key { trace => order_key(trace.timestamp) }
+    if !append || !traces.is_empty() {
+        if append {
+            write_traces(path, true, traces)?
+        } else {
+            let temporary = "$path.tmp"
+            write_traces(temporary, false, traces)?
+            std.sys.Fs.rename(temporary, path)?
+        }
+        m.output = output_stamp(path)
+        m.latest_timestamp = if traces.is_empty() { .None } else { traces[traces.len() - 1].timestamp }
+    }
+    m.cursors = move cursors
+    path
+}

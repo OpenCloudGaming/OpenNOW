@@ -1,0 +1,235 @@
+namespace webrtc.sdp
+
+pub fn MediaType.is_media(t: MediaType) -> bool { t is .Audio | .Video }
+pub fn MediaType.is_channel(t: MediaType) -> bool { t is .Application }
+pub fn MediaType.from_kind(k: webrtc.media.MediaKind) -> MediaType { match k { .Audio => .Audio, .Video => .Video } }
+
+pub fn MediaAttribute.is_direction(a: MediaAttribute) -> bool { a is .RecvOnly | .SendRecv | .SendOnly | .Inactive }
+
+pub fn MediaAttribute.from_direction(d: webrtc.media.Direction) -> MediaAttribute {
+    match d { .SendOnly => .SendOnly, .RecvOnly => .RecvOnly, .SendRecv => .SendRecv, .Inactive => .Inactive }
+}
+
+/// The section's `a=mid`; parsing refuses a section without one.
+pub fn MediaLine.mid(l: MediaLine) -> webrtc.media.Mid {
+    for a in l.attrs { if a is .Mid(m) { return m } }
+    assert false
+    webrtc.media.Mid.from_str("")
+}
+
+pub fn MediaLine.sctp_init(l: MediaLine) -> Option<str> {
+    for a in l.attrs { if a is .SctpInit(v) { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn MediaLine.msid(l: MediaLine) -> Option<Msid> {
+    for a in l.attrs { if a is .Msid(m) { return .Some(m.clone()) } }
+    .None
+}
+
+/// Inactive when the section does not say.
+pub fn MediaLine.direction(l: MediaLine) -> webrtc.media.Direction {
+    for a in l.attrs {
+        match a {
+            .SendRecv => return .SendRecv
+            .SendOnly => return .SendOnly
+            .RecvOnly => return .RecvOnly
+            .Inactive => return .Inactive
+            _ => ()
+        }
+    }
+    .Inactive
+}
+
+/// Replaces the direction attribute, which must be there.
+pub fn MediaLine.set_direction(mut l: MediaLine, d: webrtc.media.Direction) {
+    for i in 0..l.attrs.len() {
+        if l.attrs[i].is_direction() {
+            l.attrs[i] = MediaAttribute.from_direction(d)
+            return
+        }
+    }
+    assert false
+}
+
+/// The codecs of the section, with their `a=fmtp`, `a=rtcp-fb` and retransmission payload types.
+pub fn MediaLine.rtp_params(l: MediaLine) -> Vec<webrtc.format.PayloadParams> {
+    let maps: Vec<(webrtc.media.Pt, RtpMap)> = []
+    for a in l.attrs { if a is .RtpMap { pt, value } { maps.push((pt, value)) } }
+    for pt in l.pts {
+        if maps.find_index({ m => m.0 == pt }).is_none() {
+            if webrtc.format.CodecSpec.from_static_pt(pt) is .Some(spec) { maps.push((pt, RtpMap.from_spec(spec))) }
+        }
+    }
+    let out: Vec<webrtc.format.PayloadParams> = []
+    for m in maps {
+        if !m.1.codec.is_audio() && !m.1.codec.is_video() { continue }
+        let p = webrtc.format.PayloadParams.new(m.0, .None, m.1.to_spec())
+        for a in l.attrs {
+            match a {
+                .Fmtp { pt, values } => {
+                    for v in values {
+                        if pt == p.pt { p.spec.format.set_param(v) }
+                        if v is .Apt(main) {
+                            if main == p.pt && maps.find_index({ r => r.0 == pt && r.1.codec is .Rtx }) is .Some(_) { p.resend = .Some(pt) }
+                        }
+                    }
+                }
+                .RtcpFb { pt, value } => {
+                    if pt == p.pt {
+                        match value {
+                            "goog-remb" => { p.fb_remb = true }
+                            "transport-cc" => { p.fb_transport_cc = true }
+                            "ccm fir" => { p.fb_fir = true }
+                            "nack" => { p.fb_nack = true }
+                            "nack pli" => { p.fb_pli = true }
+                            _ => ()
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// What is wrong with the section, if anything.
+pub fn MediaLine.check_consistent(l: MediaLine) -> Option<str> {
+    let mids: u64 = 0
+    let setups: u64 = 0
+    let directions: u64 = 0
+    for a in l.attrs {
+        if a is .Mid(_) { mids += 1 }
+        if a is .Setup(_) { setups += 1 }
+        if a.is_direction() { directions += 1 }
+    }
+    if mids == 0 { return .Some("Media is missing a=mid: ${l.typ} ${l.proto}") }
+    if mids > 1 { return .Some("Media has more than one a=mid: ${l.typ} ${l.proto}") }
+    let mid = l.mid()
+    if setups > 1 { return .Some("Expected 0 or 1 a=setup: line for mid: ${mid}") }
+    if l.proto is .Srtp {
+        if directions != 1 {
+            return .Some("Expected exactly one of a=sendrecv, a=sendonly, a=recvonly, a=inactive for mid: ${mid}")
+        }
+        if l.pts.is_empty() { return .Some("Expected at least one PT for mid: ${mid}") }
+    }
+    for p in l.pts {
+        let count: u64 = 0
+        for a in l.attrs { if a is .RtpMap { pt, .. } { if pt == p { count += 1 } } }
+        if count == 0 && webrtc.format.CodecSpec.from_static_pt(p).is_none() { return .Some("Missing a=rtp_map:${p} for mid: ${mid}") }
+        if count > 1 { return .Some("More than one a=rtp_map:${p} for mid: ${mid}") }
+    }
+    .None
+}
+
+pub fn MediaLine.setup(l: MediaLine) -> Option<Setup> {
+    for a in l.attrs { if a is .Setup(v) { return .Some(v) } }
+    .None
+}
+
+pub fn MediaLine.ice_creds(l: MediaLine) -> Option<webrtc.IceCreds> {
+    let ufrag: Option<str> = .None
+    let pass: Option<str> = .None
+    for a in l.attrs {
+        match a {
+            .IceUfrag(v) => { if ufrag.is_none() { ufrag = .Some(v.clone()) } }
+            .IcePwd(v) => { if pass.is_none() { pass = .Some(v.clone()) } }
+            _ => ()
+        }
+    }
+    creds(move ufrag, move pass)
+}
+
+pub fn MediaLine.fingerprint(l: MediaLine) -> Option<webrtc.crypto.Fingerprint> {
+    for a in l.attrs { if a is .Fingerprint(v) { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn MediaLine.ice_candidates(l: MediaLine) -> Vec<webrtc.Candidate> {
+    let out: Vec<webrtc.Candidate> = []
+    for a in l.attrs { if a is .Candidate(c) { out.push(c.clone()) } }
+    out
+}
+
+pub fn MediaLine.end_of_candidates(l: MediaLine) -> bool {
+    for a in l.attrs { if a is .EndOfCandidates { return true } }
+    false
+}
+
+pub fn MediaLine.extmaps(l: MediaLine) -> Vec<(u8, webrtc.rtp.Extension)> {
+    let out: Vec<(u8, webrtc.rtp.Extension)> = []
+    for a in l.attrs { if a is .ExtMap { id, ext } { out.push((id, ext.clone())) } }
+    out
+}
+
+/// The rids of the `a=rid` lines.
+pub fn MediaLine.rids(l: MediaLine) -> Vec<webrtc.media.Rid> {
+    let out: Vec<webrtc.media.Rid> = []
+    for a in l.attrs { if a is .Rid { id, .. } { out.push(webrtc.media.Rid.from_str(id.id)) } }
+    out
+}
+
+/// The last `a=simulcast`.
+pub fn MediaLine.simulcast(l: MediaLine) -> Option<Simulcast> {
+    let i = l.attrs.len()
+    while i > 0 {
+        i -= 1
+        if l.attrs[i] is .Simulcast(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// The place of `ssrc` in `v`, added when it is new.
+priv fn by_ssrc(mut v: Vec<SsrcInfo>, ssrc: webrtc.rtp.Ssrc) -> u64 {
+    if v.find_index({ i => i.ssrc == ssrc }) is .Some(at) { return at }
+    v.push(SsrcInfo { ssrc })
+    v.len() - 1
+}
+
+priv fn msid_part(s: str) -> Option<str> {
+    let part = webrtc.format.trim(s)
+    if part == "-" { .None } else { .Some(part) }
+}
+
+/// What `a=ssrc` and `a=ssrc-group:FID` say about each SSRC, in the order they first appear.
+pub fn MediaLine.ssrc_info(l: MediaLine) -> Vec<SsrcInfo> {
+    let v: Vec<SsrcInfo> = []
+    for a in l.attrs {
+        if a is .Ssrc { ssrc, attr, value } {
+            let at = by_ssrc(mut v, ssrc)
+            if attr.eq_ignore_ascii_case("cname") { v[at].cname = .Some(value.clone()) }
+            if attr.eq_ignore_ascii_case("msid") {
+                let parts = value.split(" ")
+                v[at].stream_id = msid_part(parts[0])
+                if parts.len() > 1 { v[at].track_id = msid_part(parts[1]) }
+            }
+        }
+    }
+    for a in l.attrs {
+        if a is .SsrcGroup { semantics, ssrcs } {
+            if semantics.eq_ignore_ascii_case("fid") && ssrcs.len() == 2 {
+                let at = by_ssrc(mut v, ssrcs[1])
+                v[at].repairs = .Some(ssrcs[0])
+            }
+        }
+    }
+    v
+}
+
+pub fn MediaLine.max_message_size(l: MediaLine) -> Option<u64> {
+    for a in l.attrs { if a is .MaxMessageSize(n) { return .Some(n) } }
+    .None
+}
+
+/// G722 is 16 kHz whatever the line says, and one channel is the same as none.
+pub fn RtpMap.to_spec(m: RtpMap) -> webrtc.format.CodecSpec {
+    if m.codec is .G722 {
+        let channels: Option<u8> = if m.channels == .Some(1) { .None } else { m.channels }
+        return webrtc.format.CodecSpec { codec: m.codec, clock_rate: webrtc.media.Frequency.SIXTEEN_KHZ, channels }
+    }
+    webrtc.format.CodecSpec { codec: m.codec, clock_rate: m.clock_rate, channels: m.channels }
+}
+
+pub fn RtpMap.from_spec(s: webrtc.format.CodecSpec) -> RtpMap { RtpMap { codec: s.codec, clock_rate: s.rtp_clock_rate(), channels: s.channels } }

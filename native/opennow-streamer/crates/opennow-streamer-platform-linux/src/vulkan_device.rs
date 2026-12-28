@@ -207,6 +207,26 @@ pub(crate) fn physical_device_allowed(device_type: ash::vk::PhysicalDeviceType) 
         )
 }
 
+/// Fetches a queue of a device that FFmpeg may have created. FFmpeg creates its queues with
+/// flags when the driver offers VK_KHR_internally_synchronized_queues, and `vkGetDeviceQueue`
+/// returns null for those. The bundled FFmpeg is patched not to, a system FFmpeg is not.
+#[cfg(feature = "vulkan")]
+pub(crate) fn device_queue(
+    device: &ash::Device,
+    family: u32,
+    index: u32,
+) -> Result<ash::vk::Queue> {
+    use ash::vk::Handle as _;
+    let queue = unsafe { device.get_device_queue(family, index) };
+    if queue.is_null() {
+        return Err(Error::unavailable(
+            Subsystem::Vulkan,
+            format!("the Vulkan driver returned no queue for family {family} index {index}"),
+        ));
+    }
+    Ok(queue)
+}
+
 #[cfg(all(feature = "vulkan", any(feature = "ffmpeg", test)))]
 fn has_video_decode_queue(queue_families: &[ash::vk::QueueFamilyProperties]) -> bool {
     queue_families.iter().any(|family| {
@@ -588,7 +608,7 @@ mod implementation {
                 .map(|family| (family.idx, family.num, family.flags, family.video_caps))
                 .collect::<Vec<_>>()
         );
-        let queue = unsafe { logical.get_device_queue(family, reserved) };
+        let queue = device_queue(&logical, family, reserved)?;
         let extensions = if vulkan.nb_enabled_dev_extensions > 0 {
             unsafe {
                 std::slice::from_raw_parts(
@@ -1110,6 +1130,61 @@ mod tests {
         assert!(!super::has_video_decode_queue(&[]));
         assert!(!super::has_video_decode_queue(&[graphics]));
         assert!(super::has_video_decode_queue(&[graphics, decode]));
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_null_device_queue_is_unavailable() {
+        use ash::vk::{self, Handle as _};
+        unsafe extern "system" fn flagged_family_has_no_queue(
+            _: vk::Device,
+            family: u32,
+            index: u32,
+            queue: *mut vk::Queue,
+        ) {
+            let handle = if family == 1 {
+                0
+            } else {
+                0x10 + u64::from(index)
+            };
+            unsafe { *queue = vk::Queue::from_raw(handle) };
+        }
+        let device = unsafe {
+            ash::Device::load_with(
+                |name| {
+                    if name == c"vkGetDeviceQueue" {
+                        flagged_family_has_no_queue as *const () as *const _
+                    } else {
+                        std::ptr::null()
+                    }
+                },
+                vk::Device::null(),
+            )
+        };
+        assert_eq!(device_queue(&device, 0, 3).unwrap().as_raw(), 0x13);
+        assert!(matches!(
+            device_queue(&device, 1, 0),
+            Err(Error::Unavailable {
+                subsystem: Subsystem::Vulkan,
+                ..
+            })
+        ));
+    }
+
+    #[cfg(all(feature = "ffmpeg-bundled", feature = "vulkan"))]
+    #[test]
+    fn bundled_ffmpeg_creates_queues_that_vk_get_device_queue_can_fetch() {
+        use ffmpeg_next::ffi;
+        let mut count = 0;
+        let names = unsafe { ffi::av_vk_get_optional_device_extensions(&mut count) };
+        assert!(!names.is_null());
+        let extensions = unsafe { std::slice::from_raw_parts(names, count as usize) }
+            .iter()
+            .map(|name| unsafe { std::ffi::CStr::from_ptr(*name) })
+            .collect::<Vec<_>>();
+        assert!(extensions.contains(&c"VK_KHR_video_decode_queue"));
+        assert!(!extensions.contains(&c"VK_KHR_internally_synchronized_queues"));
+        unsafe { ffi::av_free(names.cast()) };
     }
 
     #[cfg(feature = "vulkan")]

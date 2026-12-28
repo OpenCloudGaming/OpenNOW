@@ -1,0 +1,184 @@
+/// Log lines that explain a failed connection without naming addresses, credentials or payloads.
+/// Members are pushed in the order `serde_json` sorts them.
+namespace transport.peer
+
+struct PacketCounts { stun: u64 = 0, dtls: u64 = 0, rtp: u64 = 0, other: u64 = 0 }
+
+fn PacketCounts.record(mut c: PacketCounts, bytes: [u8]) {
+    if bytes.is_empty() { c.other += 1; return }
+    let first = bytes[0]
+    if first <= 3 && bytes.len() >= 8 && std.bytes.load_u32_be(bytes, 4) == 0x2112_a442 { c.stun += 1 }
+    else if first >= 20 && first <= 63 { c.dtls += 1 }
+    else if first >= 128 && first <= 191 { c.rtp += 1 }
+    else { c.other += 1 }
+}
+
+fn PacketCounts.to_value(c: PacketCounts) -> std.json.Value {
+    let out = std.json.object()
+    out.push("dtls", number(c.dtls))
+    out.push("other", number(c.other))
+    out.push("rtp", number(c.rtp))
+    out.push("stun", number(c.stun))
+    out.finish()
+}
+
+struct VideoAssembly {
+    frames: u64 = 0
+    keyframes: u64 = 0
+    discontinuities: u64 = 0
+    delivered: u64 = 0
+    awaiting_reference: u64 = 0
+    consumer_full: u64 = 0
+    keyframe_requests: u64 = 0
+}
+
+fn VideoAssembly.assembled(mut v: VideoAssembly, keyframe: bool, contiguous: bool) {
+    v.frames += 1
+    if keyframe { v.keyframes += 1 }
+    if !contiguous { v.discontinuities += 1 }
+}
+
+fn VideoAssembly.to_value(v: VideoAssembly) -> std.json.Value {
+    let out = std.json.object()
+    out.push("awaitingReference", number(v.awaiting_reference))
+    out.push("consumerFull", number(v.consumer_full))
+    out.push("delivered", number(v.delivered))
+    out.push("discontinuities", number(v.discontinuities))
+    out.push("frames", number(v.frames))
+    out.push("keyframeRequests", number(v.keyframe_requests))
+    out.push("keyframes", number(v.keyframes))
+    out.finish()
+}
+
+struct Traffic {
+    transmitted: PacketCounts = PacketCounts {}
+    received: PacketCounts = PacketCounts {}
+    routed: PacketCounts = PacketCounts {}
+    video: VideoAssembly = VideoAssembly {}
+    send_errors: u64 = 0
+    tx_to_known_peer: u64 = 0
+    rx_from_known_peer: u64 = 0
+    last_tx_port: Option<u16> = .None
+    last_rx_port: Option<u16> = .None
+}
+
+fn Traffic.to_value(t: Traffic) -> std.json.Value {
+    let out = std.json.object()
+    out.push("last_rx_port", port_number(t.last_rx_port))
+    out.push("last_tx_port", port_number(t.last_tx_port))
+    out.push("received", t.received.to_value())
+    out.push("routed", t.routed.to_value())
+    out.push("rx_from_known_peer", number(t.rx_from_known_peer))
+    out.push("send_errors", number(t.send_errors))
+    out.push("transmitted", t.transmitted.to_value())
+    out.push("tx_to_known_peer", number(t.tx_to_known_peer))
+    out.push("video", t.video.to_value())
+    out.finish()
+}
+
+fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+fn boolean(value: bool) -> std.json.Value { .Bool { value } }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+priv fn port_number(port: Option<u16>) -> std.json.Value { if port is .Some(n) { number(n.to_u64()) } else { .Null } }
+
+fn address_class(ip: std.sys.IpAddr) -> str {
+    let o = transport.address_octets(ip)
+    if o.len() == 4 {
+        if std.bytes.load_u32_be(o, 0) == 0 { return "unspecified" }
+        if o[0] == 127 { return "loopback" }
+        if o[0] >= 224 && o[0] <= 239 { return "multicast" }
+        if o[0] == 10 || (o[0] == 172 && o[1] & 0xf0 == 16) || (o[0] == 192 && o[1] == 168) { return "private" }
+        if o[0] == 169 && o[1] == 254 { return "link-local" }
+        return "public"
+    }
+    if transport.is_unspecified_or_loopback(ip) { return if o[15] == 0 { "unspecified" } else { "loopback" } }
+    if o[0] == 0xff { return "multicast" }
+    if o[0] & 0xfe == 0xfc { return "private" }
+    if o[0] == 0xfe && o[1] & 0xc0 == 0x80 { return "link-local" }
+    "public"
+}
+
+priv fn part(parts: Vec<str>, at: u64) -> str { if at < parts.len() { parts[at].clone() } else { "" } }
+
+fn candidate_summary(raw: str, parsed: Option<webrtc.Candidate>) -> str {
+    let parts = std.text.split_whitespace(raw)
+    let advertised: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(part(parts, 4))
+    let port: Option<u16> = (try std.num.parse_u16(part(parts, 5))).ok()
+    let out = std.json.object()
+    out.push("accepted", boolean(parsed.is_some()))
+    out.push("advertisedClass", text(if advertised is .Some(ip) { address_class(ip) } else { "hostname" }))
+    out.push("advertisedPort", port_number(port))
+    out.push("kind", text(match part(parts, 7) { "host" => "host", "srflx" => "srflx", "prflx" => "prflx", "relay" => "relay", _ => "other" }))
+    out.push("protocol", text(match std.text.ascii_lower_str(part(parts, 2)) { "udp" => "udp", "tcp" => "tcp", _ => "other" }))
+    out.push("selectedClass", if parsed is .Some(candidate) { text(address_class(candidate.addr.ip())) } else { .Null })
+    out.push("selectedPort", if parsed is .Some(candidate) { number(candidate.addr.port().to_u64()) } else { .Null })
+    std.json.encode(out.finish())
+}
+
+/// What follows `prefix` on the first sixteen lines that start with it.
+priv fn values(sdp: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(sdp) {
+        if out.len() == 16 { break }
+        if line.starts_with(prefix) { out.push(after(line, prefix.len())) }
+    }
+    out
+}
+
+fn after(line: str, from: u64) -> str {
+    let rest: view str = line[from..line.len()]
+    "$rest"
+}
+
+priv fn lengths(values: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for v in values { out.push(number(v.len())) }
+    list(out)
+}
+
+priv fn variants(values: Vec<str>) -> u64 {
+    let seen: Vec<str> = []
+    for v in values { if !seen.contains(v) { seen.push(v.clone()) } }
+    seen.len()
+}
+
+priv fn rtcp_feedback(sdp: str, kind: str) -> u64 {
+    let count: u64 = 0
+    for line in std.text.lines(sdp) {
+        if !line.starts_with("a=rtcp-fb:") { continue }
+        let space = std.text.find(line, " ") catch { std.NotFound {} => continue }
+        if std.text.trim_view(after(line, space + 1)) == kind { count += 1 }
+    }
+    count
+}
+
+fn sdp_summary(sdp: str) -> str {
+    let ufrags = values(sdp, "a=ice-ufrag:")
+    let passwords = values(sdp, "a=ice-pwd:")
+    let roles: Vec<std.json.Value> = []
+    for role in values(sdp, "a=setup:") { roles.push(text(match role { "active" => "active", "passive" => "passive", "actpass" => "actpass", _ => "other" })) }
+    let bundle: std.json.Value = .Null
+    let candidates: u64 = 0
+    let lite = false
+    let rtx: u64 = 0
+    for line in std.text.lines(sdp) {
+        if line == "a=ice-lite" { lite = true }
+        if bundle is .Null && line.starts_with("a=group:BUNDLE ") { bundle = number(std.text.split_whitespace(after(line, 15)).len()) }
+        if line.starts_with("a=candidate:") { candidates += 1 }
+        if line.starts_with("a=fmtp:") && line.contains("apt=") { rtx += 1 }
+    }
+    let out = std.json.object()
+    out.push("bundleSize", bundle)
+    out.push("candidateCount", number(candidates))
+    out.push("iceLite", boolean(lite))
+    out.push("nackFeedback", number(rtcp_feedback(sdp, "nack")))
+    out.push("passwordLengths", lengths(passwords))
+    out.push("passwordVariants", number(variants(passwords)))
+    out.push("pliFeedback", number(rtcp_feedback(sdp, "nack pli")))
+    out.push("rtxPayloads", number(rtx))
+    out.push("setupRoles", list(roles))
+    out.push("ufragLengths", lengths(ufrags))
+    out.push("ufragVariants", number(variants(ufrags)))
+    std.json.encode(out.finish())
+}

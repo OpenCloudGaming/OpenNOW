@@ -1,0 +1,82 @@
+/// Starts a session over WebRTC, for servers without NVST. From `start_webrtc` in `webrtc/mod.rs`.
+namespace engine
+
+fn Engine.stop_webrtc(mut e: Engine) { match move std.mem.replace(mut e.webrtc, .None) { .Some(session) => session.stop(), .None => () } }
+
+/// A frame rate of null in the accepted profile means the profile has none.
+priv fn drop_null_fps(mut session: protocol.Session) {
+    for i in 0..session.extra.items.len() {
+        if session.extra.items[i].key != "negotiatedStreamProfile" { continue }
+        if session.extra.items[i].value.get_view("fps") is .Some(.Null) {
+            session.extra.items[i].value = engine.json.without(session.extra.items[i].value, "fps")
+        }
+    }
+}
+
+/// The codec to agree on, when the settings and the accepted profile name one WebRTC can carry.
+priv fn webrtc_codec(context: protocol.SessionContext, stream: platform.MediaStreamConfig) -> Option<transport.peer.NegotiatedVideoCodec> {
+    if stream.hdr { return .None }
+    let color = chosen_text(context, "colorQuality") ?? "8bit_420"
+    match std.text.ascii_upper_str(chosen_text(context, "codec") ?? "H264") {
+        "H264" => if color == "8bit_420" && stream.codec == .H264 && stream.color_quality == .EightBit420 { .Some(.H264) } else { .None }
+        "H265" | "HEVC" => if stream.codec != .H265 { .None } else if color == "8bit_420" && stream.color_quality == .EightBit420 { .Some(.H265Main) }
+            else if color == "10bit_420" && stream.color_quality == .TenBit420 { .Some(.H265Main10) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether the size and frame rate asked for are the ones the stream will have.
+priv fn runs_as_asked(context: protocol.SessionContext, stream: platform.MediaStreamConfig) -> bool {
+    if chosen_text(context, "resolution") is .Some(resolution) {
+        let .Some((width, height)) = engine.text.split_once_either(resolution, 'x', 'X') else { return false }
+        if engine.text.parse_u32(width) != .Some(stream.width) || engine.text.parse_u32(height) != .Some(stream.height) { return false }
+    }
+    let accepted: Option<view std.json.Value> = match accepted_profile(context) { .Some(profile) => profile.get_view("fps"), .None => .None }
+    let fps = if accepted.is_some() { accepted } else { context.settings.get_view("fps") }
+    match fps { .Some(value) => value.as_u64() == .Some(stream.fps.to_u64()), .None => true }
+}
+
+fn Engine.start_webrtc(mut e: Engine, id: str, move context: protocol.SessionContext, device: protocol.AudioOutputDevice) -> std.json.Value needs { Host, std.sys.Env } fails { Refused } {
+    drop_null_fps(mut context.session)
+    let stream = media_stream_config(context)
+    let codec = webrtc_codec(context, stream) ?? fail refused(id, "webrtc-profile-unsupported", "WebRTC requires H264 8-bit or H265 8/10-bit 4:2:0 SDR")
+    if !runs_as_asked(context, stream) {
+        fail refused(id, "webrtc-profile-unsupported", "WebRTC resolution and frame rate must match the supported native stream configuration")
+    }
+    if (try engine.webrtc.signed_in_url(context.session, "validation", e.loopback_signaling)) is .Err(why) { fail refused(id, why.code, why.message) }
+    if context.nvst_video.is_some() { fail refused(id, "webrtc-context-invalid", "A WebRTC context cannot contain an NVST handoff") }
+    e.stop_webrtc()
+    e.transports.stop_receivers()
+    e.transports.release_reservation()
+    e.stop_media_resources()
+    e.open_media(id, context, device, stream)?
+    let consumer = match e.consumer {
+        .Some(feeding) => feeding.frames.share()
+        .None => fail refused(id, "media-consumer-unavailable", "WebRTC requires an in-process encoded media consumer")
+    }
+    let generation = e.lifecycle.with({ mut current =>
+        current.generation = current.generation.wrapping_add(1)
+        current.context = .Some(context.clone())
+        current.state = .Connected
+        current.generation
+    })
+    let replay_enabled = e.media.is_some() && protocol.ReplayBufferConfig.from_settings(context.settings).enabled
+    let captured: Option<platform.CapturedInputQueue> = match e.media { .Some(session) => .Some(session.captured_input()), .None => .None }
+    let runtime: Option<platform.MediaRuntime> = match e.runtime { .Some(found) => .Some(found.share()), .None => .None }
+    let supplies = engine.webrtc.Supplies.new(move consumer, std.mem.replace(mut e.media_feedback, .None), move captured, e.control(), move runtime)
+    let scope = engine.session.SessionScope.new(e.events.share(), e.lifecycle.share(), generation)
+    let plan = engine.webrtc.Plan { start_id: id.clone(), context: move context, stream, codec, tuning: engine.session.InputTuning.from_env(), loopback: e.loopback_signaling }
+    match move engine.webrtc.OwnedSession.start(plan, move scope, move supplies) {
+        .Ok(session) => match move std.mem.replace(mut e.webrtc, .Some(move session)) { .Some(old) => old.stop(), .None => () }
+        .Err(why) => {
+            let _ = e.stop("WebRTC worker startup failed")
+            fail refused(id, "media-worker-failed", why)
+        }
+    }
+    let capabilities = engine.json.Object.new()
+    for (key, value) in [("supportsInput", true), ("supportsAudioDecode", true), ("supportsAudioOutput", true), ("supportsMicrophone", false)] { capabilities.set_bool(key, value) }
+    let reply = protocol.response(id, "ok")
+    reply = engine.json.with_member(move reply, "transport", engine.json.text("webrtc"))
+    reply = engine.json.with_member(move reply, "replayEnabled", engine.json.boolean(replay_enabled))
+    engine.json.with_member(move reply, "capabilities", capabilities.finish())
+}

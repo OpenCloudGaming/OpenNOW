@@ -29,7 +29,7 @@ QtObject {
     function run(host) {
         ShellStore.authRestorePending = false
         ShellStore.authSession = {user: {userId: "library-error-fixture"}, provider: {idpId: "library-error-provider"}}
-        ShellStore.settings = Object.assign({}, ShellStore.settings, {automaticBugReports: "disabled", enableHdr: false})
+        ShellStore.settings = Object.assign({}, ShellStore.settings, {enableHdr: false})
         ShellStore.catalogGames = []
         ShellStore.catalogSource = "account-library"
         ShellStore.catalogRequestId = "library-error-request"

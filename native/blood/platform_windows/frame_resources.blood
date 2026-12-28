@@ -1,0 +1,437 @@
+namespace platform_windows
+
+/// Qt's scene graph never has more frames in flight than this.
+const MAX_FRAME_SLOTS: u32 = 8
+
+/// Borrowed addresses of the `ID3D11Device` and immediate `ID3D11DeviceContext` Qt renders with. The
+/// producer takes its own references.
+@derive(Copy, Eq, Show)
+pub struct AdoptedD3d11Context { pub device: u64, pub immediate_context: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum D3d11TextureFormat { Rgba8, Rgb10A2 }
+
+@derive(Copy, Eq, Show)
+pub enum D3d11ColorSpace { Sdr709, Pq2020, Hlg2020 }
+
+/// A converted frame, ready for Qt to sample. The producer owns the texture.
+@derive(Copy, Eq, Show)
+pub struct D3d11RecordedFrame {
+    pub texture: u64
+    pub texture_format: D3d11TextureFormat
+    pub color_space: D3d11ColorSpace
+    pub width: u32
+    pub height: u32
+    pub frame_slot: u32
+    pub generation: u64
+    pub presentation_time_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct AdapterError { pub message: str }
+
+/// The adapter behind the `ID3D11Device` at address `device`.
+pub fn d3d11_adapter_luid(device: u64) -> WindowsAdapterLuid needs { Host } fails { AdapterError } {
+    if device == 0 { fail AdapterError { message: "Qt supplied a null D3D11 device" } }
+    let owned = win.Com.borrow_from<win.ID3D11Device>(device) catch { e => fail AdapterError { message: e.text() } }
+    defer win.Com.release(move owned)
+    let desc = describe_adapter(owned) catch { win.WinError { message } => fail AdapterError { message } }
+    let .Some(luid) = WindowsAdapterLuid.new(win.luid_value(desc.luid_low, desc.luid_high)) else {
+        fail AdapterError { message: "Qt D3D11 device reported a zero adapter LUID" }
+    }
+    luid
+}
+
+fn describe_adapter(device: win.Com<win.ID3D11Device>) -> win.AdapterDesc needs { Host } fails { win.WinError } {
+    let dxgi = win.Com.query<win.ID3D11Device, win.IDXGIDevice>(device, win.IID_IDXGIDEVICE) catch {
+        e => fail e.at("Qt D3D11 DXGI device")
+    }
+    defer win.Com.release(move dxgi)
+    let adapter = win.device_adapter(dxgi) catch { e => fail e.at("Qt D3D11 adapter") }
+    defer win.Com.release(move adapter)
+    win.adapter_desc(adapter) catch { e => fail e.at("Qt D3D11 adapter description") }
+}
+
+/// The render target Qt samples for one of its frame slots.
+linear struct FrameSlot {
+    index: u32
+    texture: win.Com<win.ID3D11Texture2D>
+    output_view: win.Com<win.ID3D11VideoProcessorOutputView>
+}
+
+linear struct InputView {
+    /// The address of the decoder's texture, only compared.
+    texture: u64
+    slice: u32
+    view: win.Com<win.ID3D11VideoProcessorInputView>
+}
+
+/// The sizes and formats a video processor was made for.
+@derive(Copy, Eq, Show)
+struct Conversion {
+    input_width: u32
+    input_height: u32
+    input_format: u32
+    output_width: u32
+    output_height: u32
+    output_format: u32
+}
+
+linear struct Processor {
+    conversion: Conversion
+    enumerator: win.Com<win.ID3D11VideoProcessorEnumerator>
+    processor: win.Com<win.ID3D11VideoProcessor>
+    input_views: Vec<InputView>
+    /// Made on first use. Qt usually visits few of the eight, and a 4K texture is large.
+    slots: Vec<FrameSlot>
+}
+
+fn release_input_views(move views: Vec<InputView>) needs { Host } {
+    Vec.drain_with(move views) { move entry =>
+        let InputView { view, .. } = move entry
+        win.Com.release(move view)
+    }
+}
+
+fn Processor.release(move p: Processor) needs { Host } {
+    let Processor { enumerator, processor, input_views, slots, .. } = move p
+    release_input_views(move input_views)
+    Vec.drain_with(move slots) { move slot =>
+        let FrameSlot { texture, output_view, .. } = move slot
+        win.Com.release(move output_view)
+        win.Com.release(move texture)
+    }
+    win.Com.release(move processor)
+    win.Com.release(move enumerator)
+}
+
+/// Qt's device, the Media Foundation device manager for it, and whatever converts decoded surfaces to
+/// RGB on it.
+linear struct AdoptedResources {
+    priv device: win.Com<win.ID3D11Device>
+    priv context: win.Com<win.ID3D11DeviceContext>
+    priv video_device: win.Com<win.ID3D11VideoDevice>
+    priv video_context: win.Com<win.ID3D11VideoContext>
+    priv color_context: win.Com<win.ID3D11VideoContext1>
+    priv manager: win.Com<win.IMFDXGIDeviceManager>
+    priv format: VideoFormat
+    priv generation: u64
+    priv processor: Option<Processor>
+    priv y410: Option<Y410Converter>
+}
+
+fn AdoptedResources.new(media: win.MediaFoundation, adopted: AdoptedD3d11Context, format: VideoFormat)
+    -> AdoptedResources needs { Host } fails { win.WinError } {
+    if adopted.device == 0 || adopted.immediate_context == 0 {
+        fail win.WinError { message: "Qt supplied a null D3D11 device or immediate context" }
+    }
+    let device = win.Com.borrow_from<win.ID3D11Device>(adopted.device) catch { e => fail e.plain() }
+    errdefer win.Com.release(move device)
+    let context = win.Com.borrow_from<win.ID3D11DeviceContext>(adopted.immediate_context) catch { e => fail e.plain() }
+    errdefer win.Com.release(move context)
+    let owner = win.context_device(context) catch { e => fail e.at("ID3D11DeviceContext::GetDevice") }
+    defer win.Com.release(move owner)
+    if !same_object(device, owner)? {
+        fail win.WinError { message: "Qt D3D11 immediate context does not belong to the adopted device" }
+    }
+    enable_multithread_protection(context)?
+    let video_device = win.Com.query<win.ID3D11Device, win.ID3D11VideoDevice>(device, win.IID_ID3D11VIDEODEVICE) catch {
+        e => fail e.at("Qt D3D11 device has no video interface")
+    }
+    errdefer win.Com.release(move video_device)
+    let video_context = win.Com.query<win.ID3D11DeviceContext, win.ID3D11VideoContext>(context, win.IID_ID3D11VIDEOCONTEXT) catch {
+        e => fail e.at("Qt immediate context has no video interface")
+    }
+    errdefer win.Com.release(move video_context)
+    let color_context = win.Com.query<win.ID3D11VideoContext, win.ID3D11VideoContext1>(video_context, win.IID_ID3D11VIDEOCONTEXT1) catch {
+        e => fail e.at("Qt D3D11 context cannot configure explicit color spaces")
+    }
+    errdefer win.Com.release(move color_context)
+    let (manager, token) = media.device_manager() catch { e => fail e.at("MFCreateDXGIDeviceManager") }
+    errdefer win.Com.release(move manager)
+    win.reset_device(manager, device, token) catch { e => fail e.at("IMFDXGIDeviceManager::ResetDevice") }
+    AdoptedResources {
+        device, context, video_device, video_context, color_context, manager, format
+        generation: 0, processor: .None, y410: .None
+    }
+}
+
+fn AdoptedResources.release(move r: AdoptedResources) needs { Host } {
+    r.drop_converters()
+    let AdoptedResources { device, context, video_device, video_context, color_context, manager, processor, y410, .. } = move r
+    if move processor is .Some(p) { Processor.release(move p) }
+    if move y410 is .Some(c) { Y410Converter.release(move c) }
+    win.Com.release(move manager)
+    win.Com.release(move color_context)
+    win.Com.release(move video_context)
+    win.Com.release(move video_device)
+    win.Com.release(move context)
+    win.Com.release(move device)
+}
+
+fn AdoptedResources.drop_converters(mut r: AdoptedResources) needs { Host } {
+    if r.processor.take() is .Some(p) { Processor.release(move p) }
+    if r.y410.take() is .Some(c) { Y410Converter.release(move c) }
+}
+
+fn AdoptedResources.set_processor(mut r: AdoptedResources, move processor: Processor) needs { Host } {
+    if std.mem.replace(mut r.processor, .Some(move processor)) is .Some(old) { Processor.release(move old) }
+}
+
+fn AdoptedResources.set_y410(mut r: AdoptedResources, move converter: Y410Converter) needs { Host } {
+    if std.mem.replace(mut r.y410, .Some(move converter)) is .Some(old) { Y410Converter.release(move old) }
+}
+
+/// The adapter Qt renders on, which the decoder must use too.
+fn AdoptedResources.adapter_luid(r: AdoptedResources) -> u64 needs { Host } fails { win.WinError } {
+    let desc = describe_adapter(r.device)?
+    video_log("Qt decoder adapter name=${win.text_of(desc.description[..])} vendor=${hex4(desc.vendor)} device=${hex4(desc.device)} dedicated_video_mb=${desc.dedicated_video_memory / (1024 * 1024)}")
+    win.luid_value(desc.luid_low, desc.luid_high)
+}
+
+/// At least four hexadecimal digits.
+fn hex4(value: u32) -> str {
+    let digits: u32 = 4
+    while digits < 8 && value >> (digits * 4) != 0 { digits += 1 }
+    let text = ""
+    for i in 0..digits { text.push("0123456789abcdef"[((value >> ((digits - 1 - i) * 4)) & 15).to_u64()..][..1]) }
+    text
+}
+
+fn AdoptedResources.reconfigure(mut r: AdoptedResources, format: VideoFormat) needs { Host } {
+    if r.format == format { return }
+    r.format = format
+    r.drop_converters()
+}
+
+/// Forgets the views of a decoder that is gone.
+fn AdoptedResources.reset_decoder_views(mut r: AdoptedResources) needs { Host } {
+    if r.processor.take() is .Some(p) {
+        release_input_views(std.mem.take(mut p.input_views))
+        r.set_processor(move p)
+    }
+}
+
+fn AdoptedResources.validate_adopted_context(r: AdoptedResources, adopted: AdoptedD3d11Context)
+    needs { Host } fails { win.WinError } {
+    if adopted.device == 0 || adopted.immediate_context == 0 {
+        fail win.WinError { message: "cannot adopt a null COM interface" }
+    }
+    let device = win.Com.borrow_from<win.ID3D11Device>(adopted.device) catch { e => fail e.plain() }
+    defer win.Com.release(move device)
+    let context = win.Com.borrow_from<win.ID3D11DeviceContext>(adopted.immediate_context) catch { e => fail e.plain() }
+    defer win.Com.release(move context)
+    if !same_object(device, r.device)? || !same_object(context, r.context)? {
+        fail win.WinError { message: "D3D11 frame belongs to an older Qt graphics context" }
+    }
+}
+
+fn same_object<A, B>(a: win.Com<A>, b: win.Com<B>) -> bool needs { Host } fails { win.WinError } {
+    let left = a.identity() catch { e => fail e.plain() }
+    let right = b.identity() catch { e => fail e.plain() }
+    left == right
+}
+
+/// Media Foundation uses the device from its own threads while Qt records and presents. Without this
+/// protection NVIDIA's driver can deadlock one thread acquiring a decoder buffer and the other in Present.
+fn enable_multithread_protection(context: win.Com<win.ID3D11DeviceContext>) needs { Host } fails { win.WinError } {
+    let lock = win.Com.query<win.ID3D11DeviceContext, win.ID3D10Multithread>(context, win.IID_ID3D10MULTITHREAD) catch {
+        e => fail e.at("Qt D3D11 context has no multithread interface")
+    }
+    defer win.Com.release(move lock)
+    let _ = win.set_multithread_protected(lock, true)
+    if !win.multithread_protected(lock) {
+        fail win.WinError { message: "Qt D3D11 context rejected multithread protection" }
+    }
+}
+
+/// Converts `frame` to RGB in the texture for `frame_slot`.
+fn AdoptedResources.record(mut r: AdoptedResources, frame_slot: u32, frame: DecodedVideoFrame) -> D3d11RecordedFrame
+    needs { Host } fails { win.WinError } {
+    if frame_slot >= MAX_FRAME_SLOTS { fail win.WinError { message: "invalid D3D11 frame slot $frame_slot" } }
+    let input = win.texture_desc(frame.texture)
+    let .Some(pixel_format) = pixel_format_from_dxgi(input.format) else {
+        fail win.WinError { message: "Media Foundation returned unsupported D3D11 texture format ${input.format}" }
+    }
+    if pixel_format != frame.format.pixel_format {
+        fail win.WinError {
+            message: "decoder texture format $pixel_format does not match media format ${frame.format.pixel_format}",
+        }
+    }
+    frame.aperture.validate_extent(input.width, input.height) catch { ApertureError { message } => fail win.WinError { message } }
+    let slice = decoder_array_slice(frame.subresource, input.mip_levels, input.array_size)?
+    r.reconfigure(frame.format)
+    let texture = if pixel_format == .Y410 {
+        r.record_y410(frame_slot, frame)?
+    } else {
+        r.record_processor(frame_slot, frame, input, slice)?
+    }
+    r.generation = std.num.max(r.generation.wrapping_add(1), 1)
+    D3d11RecordedFrame {
+        texture
+        texture_format: if output_dxgi_format(frame.format) == win.DXGI_FORMAT_R10G10B10A2_UNORM { .Rgb10A2 } else { .Rgba8 }
+        color_space: if frame.format.transfer_function == .Sdr { .Sdr709 } else { .Pq2020 }
+        width: frame.aperture.width
+        height: frame.aperture.height
+        frame_slot
+        generation: r.generation
+        presentation_time_ns: frame.presentation_time_ns()
+    }
+}
+
+fn DecodedVideoFrame.presentation_time_ns(f: DecodedVideoFrame) -> u64 {
+    if f.timestamp_100ns <= 0 { 0 } else { f.timestamp_100ns.to_u64().saturating_mul(100) }
+}
+
+fn AdoptedResources.record_y410(mut r: AdoptedResources, frame_slot: u32, frame: DecodedVideoFrame) -> u64
+    needs { Host } fails { win.WinError } {
+    let converter = match r.y410.take() {
+        .Some(ready) => move ready
+        .None => Y410Converter.new(r.device, frame.format)?
+    }
+    let recorded = try converter.record(r.device, r.context, frame_slot, frame)
+    r.set_y410(move converter)
+    recorded?
+}
+
+fn AdoptedResources.record_processor(
+    mut r: AdoptedResources, frame_slot: u32, frame: DecodedVideoFrame, input: win.Texture2dDesc, slice: u32,
+) -> u64 needs { Host } fails { win.WinError } {
+    let processor = r.take_processor(Conversion {
+        input_width: input.width, input_height: input.height, input_format: input.format
+        output_width: frame.aperture.width, output_height: frame.aperture.height
+        output_format: output_dxgi_format(r.format)
+    })?
+    let recorded = try processor.blit(r.device, r.video_device, r.video_context, frame_slot, frame, slice)
+    r.set_processor(move processor)
+    recorded?
+}
+
+/// The processor for `conversion`: the current one when it fits, or a new one.
+fn AdoptedResources.take_processor(mut r: AdoptedResources, conversion: Conversion) -> Processor
+    needs { Host } fails { win.WinError } {
+    if r.processor.take() is .Some(ready) {
+        if ready.conversion == conversion { return move ready }
+        Processor.release(move ready)
+    }
+    let input_space = input_color_space(r.format)?
+    let output_space = output_color_space(r.format.transfer_function)
+    let desc = win.VideoContentDesc {
+        frame_format: win.D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+        input_rate_numerator: r.format.frame_rate_numerator, input_rate_denominator: r.format.frame_rate_denominator
+        input_width: conversion.input_width, input_height: conversion.input_height
+        output_rate_numerator: r.format.frame_rate_numerator, output_rate_denominator: r.format.frame_rate_denominator
+        output_width: conversion.output_width, output_height: conversion.output_height
+        usage: win.D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+    }
+    let enumerator = win.create_processor_enumerator(r.video_device, desc) catch {
+        e => fail e.at("CreateVideoProcessorEnumerator")
+    }
+    errdefer win.Com.release(move enumerator)
+    validate_conversion(enumerator, conversion.input_format, input_space, conversion.output_format, output_space)?
+    let processor = win.create_video_processor(r.video_device, enumerator, 0) catch { e => fail e.at("CreateVideoProcessor") }
+    win.set_stream_color_space(r.color_context, processor, 0, input_space)
+    win.set_output_color_space(r.color_context, processor, output_space)
+    // Drivers may add contrast and brightness effects, which distort SDR gamma and blow out highlights.
+    win.set_stream_auto_processing(r.video_context, processor, 0, false)
+    Processor {
+        conversion, enumerator, processor
+        input_views: Vec.new_linear<InputView>(), slots: Vec.new_linear<FrameSlot>()
+    }
+}
+
+fn Processor.blit(
+    mut p: Processor, device: win.Com<win.ID3D11Device>, video_device: win.Com<win.ID3D11VideoDevice>,
+    context: win.Com<win.ID3D11VideoContext>, frame_slot: u32, frame: DecodedVideoFrame, slice: u32,
+) -> u64 needs { Host } fails { win.WinError } {
+    let view_at = p.input_view_position(video_device, frame.texture, slice)?
+    let slot_at = p.slot_position(device, video_device, frame_slot)?
+    let area = frame.aperture
+    let source = win.Rect {
+        left: area.x.to_i32(), top: area.y.to_i32()
+        right: (area.x + area.width).to_i32(), bottom: (area.y + area.height).to_i32()
+    }
+    let target = win.Rect { right: p.conversion.output_width.to_i32(), bottom: p.conversion.output_height.to_i32() }
+    win.set_stream_frame_format(context, p.processor, 0, win.D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE)
+    win.set_stream_source_rect(context, p.processor, 0, true, source)
+    win.set_stream_dest_rect(context, p.processor, 0, true, target)
+    win.set_output_target_rect(context, p.processor, true, target)
+    let slot = p.slots.view_linear()[slot_at]
+    let stream = win.VideoProcessorStream { enable: 1, input_surface: p.input_views.view_linear()[view_at].view.raw() }
+    win.video_processor_blt(context, p.processor, slot.output_view, 0, 1, stream) catch { e => fail e.at("VideoProcessorBlt") }
+    slot.texture.raw()
+}
+
+fn Processor.input_view_position(
+    mut p: Processor, device: win.Com<win.ID3D11VideoDevice>, texture: win.Com<win.ID3D11Texture2D>, slice: u32,
+) -> u64 needs { Host } fails { win.WinError } {
+    for i in 0..p.input_views.len() {
+        let entry = p.input_views.view_linear()[i]
+        if entry.texture == texture.raw() && entry.slice == slice { return i }
+    }
+    let desc = win.InputViewDesc { dimension: win.D3D11_VPIV_DIMENSION_TEXTURE2D, array_slice: slice }
+    let view = win.create_input_view(device, texture, p.enumerator, desc) catch {
+        e => fail e.at("CreateVideoProcessorInputView")
+    }
+    p.input_views.push(InputView { texture: texture.raw(), slice, view })
+    p.input_views.len() - 1
+}
+
+fn Processor.slot_position(
+    mut p: Processor, device: win.Com<win.ID3D11Device>, video_device: win.Com<win.ID3D11VideoDevice>, frame_slot: u32,
+) -> u64 needs { Host } fails { win.WinError } {
+    for i in 0..p.slots.len() { if p.slots.view_linear()[i].index == frame_slot { return i } }
+    let desc = frame_slot_description(p.conversion.output_width, p.conversion.output_height, p.conversion.output_format)
+    let texture = win.create_texture_2d(device, desc, 0) catch { e => fail e.at("CreateTexture2D frame slot") }
+    errdefer win.Com.release(move texture)
+    let view_desc = win.OutputViewDesc { dimension: win.D3D11_VPOV_DIMENSION_TEXTURE2D }
+    let output_view = win.create_output_view(video_device, texture, p.enumerator, view_desc) catch {
+        e => fail e.at("CreateVideoProcessorOutputView")
+    }
+    p.slots.push(FrameSlot { index: frame_slot, texture, output_view })
+    p.slots.len() - 1
+}
+
+/// A default-heap texture Qt can sample and Windows can render to.
+fn frame_slot_description(width: u32, height: u32, format: u32) -> win.Texture2dDesc {
+    win.Texture2dDesc {
+        width, height, format, usage: win.D3D11_USAGE_DEFAULT
+        bind_flags: win.D3D11_BIND_SHADER_RESOURCE | win.D3D11_BIND_RENDER_TARGET
+    }
+}
+
+fn decoder_array_slice(subresource: u32, mip_levels: u32, array_size: u32) -> u32 fails { win.WinError } {
+    let mips = std.num.max(mip_levels, 1)
+    let slices = std.num.max(array_size, 1)
+    if subresource.to_u64() >= mips.to_u64() * slices.to_u64() {
+        fail win.WinError {
+            message: "decoder subresource $subresource exceeds texture layout ($mips mips, $slices slices)",
+        }
+    }
+    subresource / mips
+}
+
+fn validate_conversion(
+    enumerator: win.Com<win.ID3D11VideoProcessorEnumerator>, input: u32, input_space: u32, output: u32, output_space: u32,
+) needs { Host } fails { win.WinError } {
+    let reads = win.check_processor_format(enumerator, input) catch { e => fail e.at("query decoder video-processor input") }
+    if reads & win.D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT == 0 {
+        fail win.WinError { message: "D3D11 video processor does not support input format $input" }
+    }
+    let writes = win.check_processor_format(enumerator, output) catch { e => fail e.at("query RGB video-processor output") }
+    if writes & win.D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT == 0 {
+        fail win.WinError { message: "D3D11 video processor does not support output format $output" }
+    }
+    let explicit = win.Com.query<win.ID3D11VideoProcessorEnumerator, win.ID3D11VideoProcessorEnumerator1>(enumerator, win.IID_ID3D11VIDEOPROCESSORENUMERATOR1) catch {
+        e => fail e.at("D3D11 cannot validate explicit color conversion")
+    }
+    defer win.Com.release(move explicit)
+    let supported = win.check_format_conversion(explicit, input, input_space, output, output_space) catch {
+        e => fail e.at("query D3D11 embedded conversion")
+    }
+    if !supported {
+        fail win.WinError {
+            message: "D3D11 driver rejects embedded video conversion $input (color space $input_space) -> $output (color space $output_space)",
+        }
+    }
+}

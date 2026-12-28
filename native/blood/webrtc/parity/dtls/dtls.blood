@@ -1,0 +1,55 @@
+/// The Blood end of `run.py`: a DTLS handshake with dimpl, the library str0m uses, then echo.
+/// Arguments: `client|server`, own port, peer port.
+namespace webrtc.parity.dtls
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, webrtc.Native } {
+    try { connect(args)?; 0 } catch {
+        webrtc.crypto.DtlsError.Crypto(text) => { std.sys.Stdio.eprintln(text); 1 }
+        webrtc.crypto.DtlsError.Closed => { std.sys.Stdio.eprintln("closed"); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("io $path $kind"); 2 }
+        std.Malformed { .. } => 3
+    }
+}
+
+priv fn connect(args: Vec<str>) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, webrtc.Native } fails { webrtc.crypto.DtlsError, std.sys.IoError, std.Malformed } {
+    let own = std.sys.SocketAddr.parse("127.0.0.1:${args[1]}")?
+    let peer = std.sys.SocketAddr.parse("127.0.0.1:${args[2]}")?
+    let socket = std.sys.bind_udp(own)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    echo(socket, peer, args[0] == "client")?
+}
+
+priv fn echo(socket: std.os.Fd, peer: std.sys.SocketAddr, active: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, webrtc.Native } fails { webrtc.crypto.DtlsError, std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let dtls = webrtc.Dtls.new(1150)?
+    defer dtls.free()
+    say("local ${dtls.local_fingerprint()}")?
+    dtls.start(active, started)?
+    let packet = std.bytes.Bytes.new()
+    let echoed: u64 = 0
+    loop {
+        let now = std.perf.now_ns()
+        if webrtc.since(now, started) > 60 * webrtc.NS_PER_SEC { say("gave up")?; return }
+        if dtls.poll_timeout(now) is .Some(at) { if at <= now { dtls.handle_timeout(now)? } }
+        while dtls.poll_event() is .Some(e) {
+            match e {
+                .PeerFingerprint(digest) => { say("remote ${webrtc.crypto.Fingerprint { hash_func: "sha-256", bytes: digest[..].to_vec() }}")? }
+                .KeyingMaterial { material, profile } => { say("keys ${webrtc.crypto.Fingerprint { hash_func: "$profile", bytes: base.crypto.sha256(material)[..].to_vec() }}")? }
+                .Connected => { say("connected")? }
+                .ApplicationData(data) => {
+                    let _ = dtls.send(data)?
+                    echoed += 1
+                }
+                .CloseNotify => { say("closed after some echoes: ${echoed > 0}")? }
+            }
+        }
+        while dtls.poll_packet() is .Some(p) { let _ = std.sys.Net.send_to(socket, peer, p)? }
+        if dtls.is_closed() { return }
+        packet.clear()
+        let got = try { std.sys.Net.recv_from(socket, mut packet, 2048)?.len } catch { std.sys.IoError { .. } => 0 }
+        if got > 0 { dtls.handle_receive(packet.view_of())? } else { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }

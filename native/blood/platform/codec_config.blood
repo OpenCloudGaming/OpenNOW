@@ -1,0 +1,391 @@
+/// Turns the codecs' stream forms into what Matroska stores: one configuration record per track, and
+/// packets whose units carry their length instead of a start code.
+namespace platform
+
+/// Why a recording or a clip could not be written.
+pub struct RecordingError {
+    pub message: str
+    /// How the source ended, when that is the reason nothing could be saved.
+    pub completion: Option<protocol.RecordingCompletion> = .None
+}
+
+impl std.Show for RecordingError {
+    fn show(e: Self, mut out: str) { out.push(e.message) }
+}
+
+struct Repacked {
+    /// Empty when the parameter sets are missing.
+    config: Vec<u8>
+    packet: Vec<u8>
+}
+
+priv fn push_unique(mut units: Vec<Vec<u8>>, unit: [u8]) {
+    for known in units { if known == unit { return } }
+    units.push(unit.to_vec())
+}
+
+priv fn push_with_length(mut packet: Vec<u8>, unit: [u8]) {
+    packet.push_u32_be(unit.len.to_u32())
+    packet.push_bytes(unit)
+}
+
+fn h264_kind(header: u8) -> u8 { header & 0x1f }
+
+fn h265_kind(header: u8) -> u8 { (header >> 1) & 0x3f }
+
+fn repack_h264(data: [u8]) -> Repacked {
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    let packet: Vec<u8> = Vec.with_capacity(data.len)
+    for nal in nal_units(data) {
+        if nal.from == nal.to { continue }
+        let unit = data[nal.from..nal.to]
+        match h264_kind(unit[0]) {
+            7 => push_unique(mut sps, unit)
+            8 => push_unique(mut pps, unit)
+            _ => push_with_length(mut packet, unit)
+        }
+    }
+    Repacked { config: avc_record(sps, pps), packet }
+}
+
+priv fn avc_record(sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>>) -> Vec<u8> {
+    if sps.is_empty() || sps[0].len() < 4 { return [] }
+    let sps_count = std.num.min(sps.len(), 31)
+    let pps_count = std.num.min(pps.len(), 255)
+    let out: Vec<u8> = [1, sps[0][1], sps[0][2], sps[0][3], 0xff, 0xe0 | sps_count.to_u8()]
+    for at in 0..sps_count { push_short_unit(mut out, sps[at]) }
+    out.push(pps_count.to_u8())
+    for at in 0..pps_count { push_short_unit(mut out, pps[at]) }
+    out
+}
+
+priv fn push_short_unit(mut out: Vec<u8>, unit: [u8]) {
+    out.push_u16_be((unit.len & 0xffff).to_u16())
+    out.push_bytes(unit)
+}
+
+fn repack_h265(data: [u8]) -> Repacked fails { RecordingError } {
+    let vps: Vec<Vec<u8>> = []
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    let packet: Vec<u8> = Vec.with_capacity(data.len)
+    for nal in nal_units(data) {
+        if nal.to - nal.from < 2 { continue }
+        let unit = data[nal.from..nal.to]
+        match h265_kind(unit[0]) {
+            32 => push_unique(mut vps, unit)
+            33 => push_unique(mut sps, unit)
+            34 => push_unique(mut pps, unit)
+            _ => push_with_length(mut packet, unit)
+        }
+    }
+    if sps.is_empty() || pps.is_empty() { return Repacked { config: [], packet } }
+    let profile = read_hevc_sps(sps[0])?
+    Repacked { config: hevc_record(profile, vps, sps, pps)?, packet }
+}
+
+@derive(Copy, Eq, Show)
+struct HevcProfile {
+    /// Profile space, tier and profile, as the SPS and the record both store them.
+    profile: u8
+    compatibility: u32
+    constraints: u64
+    level: u8
+    max_sub_layers_minus_one: u8
+    temporal_id_nested: bool
+    chroma_format: u8
+    luma_depth_minus_eight: u8
+    chroma_depth_minus_eight: u8
+}
+
+priv fn hevc_record(p: HevcProfile, vps: Vec<Vec<u8>>, sps: Vec<Vec<u8>>, pps: Vec<Vec<u8>>) -> Vec<u8> fails { RecordingError } {
+    let out: Vec<u8> = [1, p.profile]
+    out.push_u32_be(p.compatibility)
+    for shift in [40u64, 32, 24, 16, 8, 0] { out.push(((p.constraints >> shift) & 0xff).to_u8()) }
+    out.push(p.level)
+    out.push_u16_be(0xf000)
+    out.push(0xfc)
+    out.push(0xfc | (p.chroma_format & 0x03))
+    out.push(0xf8 | (p.luma_depth_minus_eight & 0x07))
+    out.push(0xf8 | (p.chroma_depth_minus_eight & 0x07))
+    out.push_u16_be(0)
+    let nested: u8 = if p.temporal_id_nested { 0x04 } else { 0 }
+    out.push((((p.max_sub_layers_minus_one + 1) & 0x07) << 3) | nested | 0x03)
+    out.push(if vps.is_empty() { 2 } else { 3 })
+    push_parameter_sets(mut out, 32, vps)?
+    push_parameter_sets(mut out, 33, sps)?
+    push_parameter_sets(mut out, 34, pps)?
+    out
+}
+
+priv fn push_parameter_sets(mut out: Vec<u8>, kind: u8, units: Vec<Vec<u8>>) fails { RecordingError } {
+    if units.is_empty() { return }
+    if units.len() > 0xffff { fail RecordingError { message: "too many HEVC parameter sets" } }
+    out.push(0x80 | kind)
+    out.push_u16_be(units.len().to_u16())
+    for unit in units {
+        if unit.len() > 0xffff { fail RecordingError { message: "HEVC parameter set is too large" } }
+        push_short_unit(mut out, unit)
+    }
+}
+
+fn read_hevc_sps(nal: [u8]) -> HevcProfile fails { RecordingError } {
+    if nal.len < 4 { fail RecordingError { message: "HEVC SPS is truncated" } }
+    let bits = BitReader { bytes: without_emulation_prevention(nal[2..]) }
+    hevc_profile(mut bits)? ?? fail RecordingError { message: "HEVC SPS bitstream is truncated" }
+}
+
+priv fn sps_value(mut bits: BitReader) -> u64 fails { RecordingError } {
+    let from = bits.bit
+    let value = bits.golomb()
+    if value.is_none() {
+        bits.bit = from
+        if bits.read(32) is .Some(0) { fail RecordingError { message: "HEVC SPS Exp-Golomb value is too large" } }
+        fail RecordingError { message: "HEVC SPS bitstream is truncated" }
+    }
+    value ?? 0
+}
+
+priv fn sps_byte(mut bits: BitReader, what: str) -> u8 fails { RecordingError } {
+    let value = sps_value(mut bits)?
+    if value > 255 { fail RecordingError { message: "invalid HEVC $what" } }
+    value.to_u8()
+}
+
+priv fn hevc_profile(mut bits: BitReader) -> Option<HevcProfile> fails { RecordingError } {
+    let _ = bits.read(4)?
+    let sub_layers = bits.read(3)?
+    let temporal_id_nested = bits.flag()?
+    let profile = bits.read(8)?.to_u8()
+    let compatibility = bits.read(32)?.to_u32()
+    let constraints = bits.read(48)?
+    let level = bits.read(8)?.to_u8()
+    let skipped: u64 = 0
+    for _ in 0..sub_layers {
+        if bits.flag()? { skipped += 88 }
+        if bits.flag()? { skipped += 8 }
+    }
+    if sub_layers > 0 { skipped += (8 - sub_layers) * 2 }
+    if !bits.skip(skipped) { return .None }
+    let _ = sps_value(mut bits)?
+    let chroma_format = sps_byte(mut bits, "chroma format")?
+    if chroma_format == 3 && bits.flag().is_none() { return .None }
+    let _ = sps_value(mut bits)?
+    let _ = sps_value(mut bits)?
+    let window = bits.flag()
+    if window.is_none() { return .None }
+    if window ?? false { for _ in 0..4 { let _ = sps_value(mut bits)? } }
+    let luma_depth_minus_eight = sps_byte(mut bits, "luma bit depth")?
+    let chroma_depth_minus_eight = sps_byte(mut bits, "chroma bit depth")?
+    .Some(HevcProfile {
+        profile, compatibility, constraints, level, max_sub_layers_minus_one: sub_layers.to_u8(), temporal_id_nested, chroma_format
+        luma_depth_minus_eight, chroma_depth_minus_eight
+    })
+}
+
+priv const OBU_SEQUENCE_HEADER: u8 = 1
+priv const OBU_FRAME_HEADER: u8 = 3
+priv const OBU_TILE_GROUP: u8 = 4
+priv const OBU_FRAME: u8 = 6
+
+/// One AV1 unit, as offsets into its temporal unit.
+@derive(Copy)
+priv struct Obu {
+    kind: u8
+    start: u64
+    /// Its payload.
+    from: u64
+    to: u64
+}
+
+/// Reads the unit at `start`, which must be a valid header with a size that fits.
+priv fn read_obu(data: [u8], start: u64) -> Obu fails { RecordingError } {
+    let header = data[start]
+    if header & 0x80 != 0 { fail RecordingError { message: "invalid AV1 OBU header: obu_forbidden_bit is not 0" } }
+    let at = start + if header & 0x04 != 0 { 2u64 } else { 1 }
+    let truncated = at > data.len
+    let size: u64 = 0
+    if header & 0x02 != 0 {
+        for index in 0..8 {
+            if at >= data.len {
+                truncated = true
+                break
+            }
+            let byte = data[at]
+            at += 1
+            size |= (byte & 0x7f).to_u64() << (index * 7)
+            if byte & 0x80 == 0 { break }
+        }
+    }
+    if truncated { fail RecordingError { message: "invalid AV1 OBU header: failed to fill whole buffer" } }
+    if header & 0x02 == 0 { fail RecordingError { message: "AV1 sequence-header OBU must carry an explicit size" } }
+    if size > data.len - at { fail RecordingError { message: "AV1 OBU payload is truncated" } }
+    Obu { kind: (header >> 3) & 0x0f, start, from: at, to: at + size }
+}
+
+/// The AV1 configuration record, from the first sequence header in a keyframe.
+fn av1_codec_private(temporal_unit: [u8]) -> Vec<u8> fails { RecordingError } {
+    let at: u64 = 0
+    while at < temporal_unit.len {
+        let obu = read_obu(temporal_unit, at)?
+        at = obu.to
+        if obu.kind != OBU_SEQUENCE_HEADER { continue }
+        let bits = BitReader { bytes: temporal_unit[obu.from..obu.to].to_vec() }
+        let .Some(described) = read_sequence_header(mut bits)? else {
+            fail RecordingError { message: "invalid AV1 sequence header: failed to fill whole buffer" }
+        }
+        let config: Vec<u8> = [0x81, described[0], described[1], 0]
+        config.push_bytes(temporal_unit[obu.start..obu.to])
+        return config
+    }
+    fail RecordingError { message: "AV1 recording keyframe did not include a sequence-header OBU" }
+}
+
+/// The record's second and third byte: the profile, level, tier and color format of a sequence header.
+priv fn read_sequence_header(mut bits: BitReader) -> Option<[u8; 2]> fails { RecordingError } {
+    let start = bits.read(5)
+    if start is .Some(first) && first & 0x03 == 1 {
+        fail RecordingError { message: "invalid AV1 sequence header: reduced_still_picture_header is true but still_picture is false" }
+    }
+    describe_sequence(mut bits, (start ?? return .None))
+}
+
+priv fn describe_sequence(mut bits: BitReader, start: u64) -> Option<[u8; 2]> {
+    let profile = (start >> 2).to_u8()
+    let reduced = start & 1 == 1
+    let level: u8 = 0
+    let tier = false
+    if reduced {
+        level = bits.read(5)?.to_u8()
+    } else {
+        let delay_bits: u64 = 0
+        if bits.flag()? {
+            let _ = bits.read(64)?
+            if bits.flag()? {
+                let zeroes = bits.leading_zeroes(std.u64.MAX)?
+                if zeroes < 32 { let _ = bits.read(zeroes)? }
+            }
+            if bits.flag()? {
+                delay_bits = bits.read(5)? + 1
+                let _ = bits.read(42)?
+            }
+        }
+        let display_delay = bits.flag()?
+        let points = bits.read(5)? + 1
+        for point in 0..points {
+            let _ = bits.read(12)?
+            let point_level = bits.read(5)?.to_u8()
+            let point_tier = if point_level > 7 { bits.flag()? } else { false }
+            if point == 0 {
+                level = point_level
+                tier = point_tier
+            }
+            if delay_bits > 0 && bits.flag()? {
+                let _ = bits.read(delay_bits)?
+                let _ = bits.read(delay_bits + 1)?
+            }
+            if display_delay && bits.flag()? { let _ = bits.read(4)? }
+        }
+    }
+    let width_bits = bits.read(4)? + 1
+    let height_bits = bits.read(4)? + 1
+    let _ = bits.read(width_bits + height_bits)?
+    if !reduced && bits.flag()? { let _ = bits.read(7)? }
+    let _ = bits.read(3)?
+    if !reduced {
+        let _ = bits.read(4)?
+        let order_hint = bits.flag()?
+        if order_hint { let _ = bits.read(2)? }
+        let screen_content = bits.flag()?
+        if !screen_content { screen_content = bits.flag()? }
+        if screen_content && !bits.flag()? { let _ = bits.flag()? }
+        if order_hint { let _ = bits.read(3)? }
+    }
+    let _ = bits.read(3)?
+    let color = describe_color(mut bits, profile)?
+    let _ = bits.flag()?
+    .Some([(profile << 5) | (level & 0x1f), (if tier { 0x80u8 } else { 0 }) | color])
+}
+
+/// Depth, monochrome, subsampling and chroma position, as the record's third byte stores them.
+priv fn describe_color(mut bits: BitReader, profile: u8) -> Option<u8> {
+    let high_depth = bits.flag()?
+    let twelve_bit = high_depth && profile == 2 && bits.flag()?
+    let monochrome = profile != 1 && bits.flag()?
+    let described = bits.flag()?
+    let srgb = described && bits.read(24)? == 0x01_0d_00
+    let subsampled_x = true
+    let subsampled_y = true
+    let position: u8 = 0
+    if monochrome {
+        let _ = bits.flag()?
+    } else {
+        if srgb {
+            subsampled_x = false
+            subsampled_y = false
+        } else {
+            let _ = bits.flag()?
+            if profile == 1 {
+                subsampled_x = false
+                subsampled_y = false
+            } else if profile != 0 {
+                if twelve_bit { subsampled_x = bits.flag()? }
+                subsampled_y = twelve_bit && subsampled_x && bits.flag()?
+            }
+        }
+        if subsampled_x && subsampled_y { position = bits.read(2)?.to_u8() }
+        let _ = bits.flag()?
+    }
+    let out: u8 = position
+    if high_depth { out |= 0x40 }
+    if twelve_bit { out |= 0x20 }
+    if monochrome { out |= 0x10 }
+    if subsampled_x { out |= 0x08 }
+    if subsampled_y { out |= 0x04 }
+    .Some(out)
+}
+
+/// Whether a keyframe can start a file: it holds a picture and, for H.264 and H.265, every parameter set.
+fn has_video_picture(data: [u8], codec: MediaVideoCodec) -> bool {
+    if codec is .Av1 { return has_av1_picture(data) }
+    let picture = false
+    let vps = false
+    let sps = false
+    let pps = false
+    for nal in nal_units(data) {
+        let len = nal.to - nal.from
+        if len < 2 { continue }
+        let header = data[nal.from]
+        if codec is .H264 {
+            match h264_kind(header) {
+                5 => { picture = true }
+                7 => { sps = sps || len >= 4 }
+                8 => { pps = true }
+                _ => {}
+            }
+            vps = true
+        } else if len > 2 {
+            let kind = h265_kind(header)
+            if kind >= 16 && kind <= 21 { picture = true }
+            if kind == 32 { vps = true }
+            if kind == 33 { sps = true }
+            if kind == 34 { pps = true }
+        }
+    }
+    picture && vps && sps && pps
+}
+
+priv fn has_av1_picture(data: [u8]) -> bool {
+    let header = false
+    let tiles = false
+    let at: u64 = 0
+    while at < data.len {
+        let .Ok(obu) = try read_obu(data, at) else { return false }
+        at = obu.to
+        if obu.from == obu.to { continue }
+        if obu.kind == OBU_FRAME || obu.kind == OBU_FRAME_HEADER { header = true }
+        if obu.kind == OBU_FRAME || obu.kind == OBU_TILE_GROUP { tiles = true }
+    }
+    header && tiles
+}

@@ -1,0 +1,79 @@
+/// Rumble from the server: the newest command for each of four controllers, until the shell takes them.
+namespace transport
+
+pub const HAPTIC_COMMAND_CODE: u16 = 0x010b
+
+@derive(Copy, Eq, Show)
+pub struct NvstControllerRumble {
+    pub controller_id: u8
+    pub low_frequency: u16
+    pub high_frequency: u16
+    pub duration_ms: u32
+    pub source_incarnation: Option<u64>
+}
+
+/// What [[NvstHaptics.take]] returns: a command per controller, and how many older ones they replaced.
+@derive(Copy, Eq)
+pub struct PendingRumble {
+    pub commands: [Option<NvstControllerRumble>; 4] = [.None; 4]
+    pub coalesced: u64 = 0
+}
+
+/// Owned by the feedback state, whose lock guards it.
+pub struct NvstHaptics { pending: PendingRumble = PendingRumble {} }
+
+pub fn NvstHaptics.receive(mut h: NvstHaptics, bytes: [u8]) {
+    let at: u64 = 0
+    while bytes.len() - at >= 4 {
+        let code = std.bytes.load_u16_le(bytes, at)
+        let end = at + 4 + std.bytes.load_u16_le(bytes, at + 2).to_u64()
+        if end > bytes.len() { return }
+        if code == HAPTIC_COMMAND_CODE && end - at >= 8 { h.receive_payload(bytes[at + 4..end]) }
+        at = end
+    }
+}
+
+priv fn NvstHaptics.receive_payload(mut h: NvstHaptics, payload: [u8]) {
+    let kind = std.bytes.load_u16_le(payload, 0)
+    if kind != 1 && kind != 2 { return }
+    let size: u64 = if kind == 1 { 6 } else { 8 }
+    let end = 4 + std.num.min(std.bytes.load_u16_le(payload, 2).to_u64(), payload.len() - 4)
+    let at: u64 = 4
+    while end - at >= size {
+        let controller_id = std.bytes.load_u16_le(payload, at)
+        if controller_id < 4 {
+            let duration = if kind == 2 { std.bytes.load_u16_le(payload, at + 6) } else { 0 }
+            h.store(NvstControllerRumble {
+                controller_id: controller_id.to_u8()
+                low_frequency: std.bytes.load_u16_le(payload, at + 2)
+                high_frequency: std.bytes.load_u16_le(payload, at + 4)
+                duration_ms: if duration == 0 { 1000 } else { duration.to_u32() }
+                source_incarnation: .None
+            })
+        }
+        at += size
+    }
+}
+
+pub fn NvstHaptics.take(mut h: NvstHaptics) -> PendingRumble {
+    let pending = h.pending
+    h.pending = PendingRumble {}
+    pending
+}
+
+/// Rumble a Sony pad was sent as its own output report.
+fn NvstHaptics.store_sony(mut h: NvstHaptics, rumble: hid.SonyRumble) {
+    h.store(NvstControllerRumble {
+        controller_id: rumble.slot
+        low_frequency: rumble.low_frequency
+        high_frequency: rumble.high_frequency
+        duration_ms: 0
+        source_incarnation: .Some(rumble.incarnation)
+    })
+}
+
+priv fn NvstHaptics.store(mut h: NvstHaptics, rumble: NvstControllerRumble) {
+    let slot = rumble.controller_id.to_u64()
+    if h.pending.commands[slot] is .Some(_) { h.pending.coalesced = h.pending.coalesced.saturating_add(1) }
+    h.pending.commands[slot] = .Some(rumble)
+}

@@ -1,0 +1,87 @@
+namespace core_app.update_apply
+
+priv const MAX_COPY_ENTRIES: u64 = 100_000
+
+@derive(Copy, Eq)
+enum CopyPolicy {
+    Bundle
+    UserData
+}
+
+/// What one update may still copy, shared by every directory it preserves.
+struct CopyBudget {
+    remaining_entries: u64
+    remaining_bytes: u64
+}
+
+fn CopyBudget.new() -> CopyBudget {
+    CopyBudget { remaining_entries: MAX_COPY_ENTRIES, remaining_bytes: MAX_EXPANDED_BYTES }
+}
+
+fn CopyBudget.consume_entry(mut budget: CopyBudget) fails { core_app.Failure } {
+    if budget.remaining_entries == 0 { fail core_app.Failure.new("Preserved data exceeds its aggregate entry limit") }
+    budget.remaining_entries -= 1
+}
+
+fn CopyBudget.copy_file(mut budget: CopyBudget, source: str, destination: str, policy: CopyPolicy) needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    let limit = std.num.min<u64>(budget.remaining_bytes, MAXIMUM_UPDATE_BYTES)
+    budget.remaining_bytes -= copy_synced_bounded(source, destination, limit, policy)?
+}
+
+/// Copies a directory whose links all stay inside it. A failed copy is removed again.
+priv fn copy_tree(source: str, destination: str, mut budget: CopyBudget, policy: CopyPolicy) needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    budget.consume_entry()?
+    let root = canonical(source)?
+    create_copied_directory(destination, policy)?
+    errdefer remove_quietly(destination)
+    let pending: Vec<(str, str)> = [(root.clone(), destination.clone())]
+    let links: Vec<Link> = []
+    let directories: Vec<(str, str)> = []
+    while (try pending.pop()) is .Ok(next) {
+        let (from, to) = next
+        for name in directory_names(from)? {
+            budget.consume_entry()?
+            let entry = join(from, name)
+            let path = join(to, name)
+            let stat = std.sys.Fs.lstat(entry) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+            match stat.kind {
+                .Symlink => {
+                    if !is_within(canonical(entry)?, root) { fail core_app.Failure.new("Application bundle symlink escapes its root") }
+                    let target = std.sys.Fs.read_link(entry) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+                    if is_absolute(target) { fail core_app.Failure.new("Application bundle contains an absolute symlink") }
+                    links.push(Link { path, target })
+                }
+                .Dir => {
+                    create_copied_directory(path, policy)?
+                    pending.push((entry, path))
+                }
+                .File => {
+                    budget.copy_file(entry, path, policy)?
+                    if policy == .Bundle && !(std.os.target() is .Windows) {
+                        set_mode(path, if stat.mode & 0o111 != 0 { 0o755 } else { 0o644 })?
+                    }
+                }
+                .Other => fail core_app.Failure.new("Application bundle contains a special file")
+            }
+        }
+        if policy == .UserData { directories.push((from, to)) }
+    }
+    if std.os.target() is .Windows && !links.is_empty() { fail core_app.Failure.new("Bundle symlinks require macOS or Unix") }
+    for link in links {
+        std.sys.Fs.symlink(link.target, link.path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    }
+    while (try directories.pop()) is .Ok(pair) { preserve_permissions(pair.0, pair.1)? }
+}
+
+priv fn create_copied_directory(path: str, policy: CopyPolicy) needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    if policy == .UserData { create_private_directory(path)? } else { create_dir(path)? }
+}
+
+/// The names in a directory. `std` cannot reach a name that is not UTF-8, so one is refused, not skipped.
+priv fn directory_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { core_app.Failure } {
+    let listing = std.sys.Fs.list_lossless(path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    if !listing.invalid.is_empty() { fail core_app.Failure.new("Cannot copy a file name that is not valid Unicode in $path") }
+    let out: Vec<str> = []
+    for entry in listing.entries { out.push(entry.name.clone()) }
+    out
+}

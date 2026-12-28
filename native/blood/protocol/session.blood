@@ -1,0 +1,268 @@
+/// The session document the core prepares for the streamer. Members this version does not know are
+/// kept in `extra` and written back, so an older streamer cannot lose what a newer core sent.
+namespace protocol
+
+@derive(Eq, Show)
+pub struct SessionContext {
+    pub session: Session
+    pub settings: std.json.Value
+    pub shortcuts: std.json.Value
+    pub nvst_video: Option<std.json.Value>
+    pub extra: Members
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    pub session_id: str
+    pub sub_session_id: Option<str>
+    pub server_ip: str
+    pub media_connection_info: Option<MediaConnectionInfo>
+    pub connection_info: Option<Vec<ConnectionInfo>>
+    pub extra: Members
+}
+
+@derive(Eq, Show)
+pub struct ConnectionInfo {
+    pub ip: Option<str>
+    pub port: u32
+    pub usage: u32
+    pub protocol: Option<u32>
+    pub app_level_protocol: Option<u32>
+    pub resource_path: Option<str>
+    pub extra: Members
+}
+
+@derive(Eq, Show)
+pub struct MediaConnectionInfo {
+    pub ip: str
+    pub port: u32
+    pub usage: Option<u32>
+    pub extra: Members
+}
+
+@derive(Eq, Show)
+pub struct Member {
+    pub key: str
+    pub value: std.json.Value
+}
+
+/// The members of one object that no field took, in key order.
+@derive(Eq, Show)
+pub struct Members { pub items: Vec<Member> = [] }
+
+pub fn Members.get(m: Members, key: str) -> Option<view std.json.Value> {
+    for i in 0..m.items.len() {
+        if m.items[i].key == key { return .Some(m.items[i].value) }
+    }
+    .None
+}
+
+/// Takes named members out of an object; what is left becomes `extra`.
+priv struct Reader { priv members: Vec<Member> }
+
+priv fn reader(move v: std.json.Value) -> Reader fails { std.json.Bad } {
+    match move v {
+        .Object { keys, values } => {
+            let members: Vec<Member> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() {
+                members.push(Member {
+                    key: std.mem.replace(mut keys[i], "")
+                    value: std.mem.replace(mut values[i], .Null)
+                })
+            }
+            Reader { members }
+        }
+        _ => fail bad(.None, "an object", .Other)
+    }
+}
+
+priv fn bad(field: Option<str>, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at: 0, field: field.clone(), expected: expected.clone(), found }
+}
+
+priv fn take(mut r: Reader, key: str) -> Option<std.json.Value> {
+    for i in 0..r.members.len() {
+        if r.members[i].key == key {
+            let member: Option<Member> = try r.members.remove(i)
+            return match move member {
+                .Some(m) => .Some(m.value)
+                .None => .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn need(mut r: Reader, key: str) -> std.json.Value fails { std.json.Bad } {
+    match move take(mut r, key) {
+        .Some(v) => v
+        .None => fail bad(.Some(key.clone()), "a value", .Missing)
+    }
+}
+
+/// `null` reads as absent, as it does for a Rust `Option`.
+priv fn take_present(mut r: Reader, key: str) -> Option<std.json.Value> {
+    match move take(mut r, key) {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+priv fn text_of(key: str, v: std.json.Value) -> str fails { std.json.Bad } {
+    match v {
+        .Str(text) => text.clone()
+        _ => fail bad(.Some(key.clone()), "str", .Other)
+    }
+}
+
+priv fn u32_of(key: str, v: std.json.Value) -> u32 fails { std.json.Bad } {
+    let n = v.as_u64() ?? std.u64.MAX
+    if n > 0xffff_ffff { fail bad(.Some(key.clone()), "u32", .Other) }
+    n.to_u32()
+}
+
+priv fn take_text(mut r: Reader, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(v) = take_present(mut r, key) else { return .None }
+    .Some(text_of(key, v)?)
+}
+
+priv fn take_u32(mut r: Reader, key: str) -> Option<u32> fails { std.json.Bad } {
+    let .Some(v) = take_present(mut r, key) else { return .None }
+    .Some(u32_of(key, v)?)
+}
+
+priv fn need_text(mut r: Reader, key: str) -> str fails { std.json.Bad } { text_of(key, need(mut r, key)?)? }
+
+priv fn need_u32(mut r: Reader, key: str) -> u32 fails { std.json.Bad } { u32_of(key, need(mut r, key)?)? }
+
+pub fn SessionContext.parse(bytes: [u8]) -> SessionContext fails { std.json.Bad } {
+    SessionContext.from_value(parse_value(bytes)?)?
+}
+
+/// `v` must be in the form [[parse_value]] gives, as [[Command.parse]] leaves `context`.
+pub fn SessionContext.from_value(move v: std.json.Value) -> SessionContext fails { std.json.Bad } {
+    let r = reader(move v)?
+    let session = session_from(need(mut r, "session")?)?
+    let settings = need(mut r, "settings")?
+    let shortcuts = need(mut r, "shortcuts")?
+    let nvst_video = take_present(mut r, "nvstVideo")
+    SessionContext { session, settings, shortcuts, nvst_video, extra: Members { items: r.members } }
+}
+
+priv fn session_from(move v: std.json.Value) -> Session fails { std.json.Bad } {
+    let r = reader(move v)?
+    let session_id = need_text(mut r, "sessionId")?
+    let sub_session_id = take_text(mut r, "subSessionId")?
+    let server_ip = need_text(mut r, "serverIp")?
+    let media_connection_info: Option<MediaConnectionInfo> = match move take_present(mut r, "mediaConnectionInfo") {
+        .Some(info) => .Some(media_from(move info)?)
+        .None => .None
+    }
+    let connection_info: Option<Vec<ConnectionInfo>> = match move take_present(mut r, "connectionInfo") {
+        .Some(list) => .Some(connections_from(move list)?)
+        .None => .None
+    }
+    Session {
+        session_id
+        sub_session_id
+        server_ip
+        media_connection_info
+        connection_info
+        extra: Members { items: r.members }
+    }
+}
+
+priv fn media_from(move v: std.json.Value) -> MediaConnectionInfo fails { std.json.Bad } {
+    let r = reader(move v)?
+    let ip = need_text(mut r, "ip")?
+    let port = need_u32(mut r, "port")?
+    let usage = take_u32(mut r, "usage")?
+    MediaConnectionInfo { ip, port, usage, extra: Members { items: r.members } }
+}
+
+priv fn connections_from(move v: std.json.Value) -> Vec<ConnectionInfo> fails { std.json.Bad } {
+    match move v {
+        .List { items } => {
+            let out: Vec<ConnectionInfo> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(connection_from(std.mem.replace(mut items[i], .Null))?)
+            }
+            out
+        }
+        _ => fail bad(.Some("connectionInfo"), "a list", .Other)
+    }
+}
+
+priv fn connection_from(move v: std.json.Value) -> ConnectionInfo fails { std.json.Bad } {
+    let r = reader(move v)?
+    let ip = take_text(mut r, "ip")?
+    let port = need_u32(mut r, "port")?
+    let usage = need_u32(mut r, "usage")?
+    let protocol = take_u32(mut r, "protocol")?
+    let app_level_protocol = take_u32(mut r, "appLevelProtocol")?
+    let resource_path = take_text(mut r, "resourcePath")?
+    ConnectionInfo {
+        ip
+        port
+        usage
+        protocol
+        app_level_protocol
+        resource_path
+        extra: Members { items: r.members }
+    }
+}
+
+priv fn put_text(mut out: std.json.ObjectBuilder, key: str, text: Option<str>) {
+    if text is .Some(value) { out.push(key, .Str(value.clone())) }
+}
+
+priv fn put_u32(mut out: std.json.ObjectBuilder, key: str, n: Option<u32>) {
+    if n is .Some(value) { out.push(key, std.json.Value.from_u64(value.to_u64())) }
+}
+
+priv fn finish(move out: std.json.ObjectBuilder, extra: Members) -> std.json.Value {
+    for i in 0..extra.items.len() { out.push(extra.items[i].key, extra.items[i].value) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn SessionContext.to_value(c: SessionContext) -> std.json.Value {
+    let out = std.json.object()
+    out.push("session", c.session.to_value())
+    out.push("settings", c.settings)
+    out.push("shortcuts", c.shortcuts)
+    if c.nvst_video is .Some(video) { out.push("nvstVideo", video) }
+    finish(move out, c.extra)
+}
+
+pub fn Session.to_value(s: Session) -> std.json.Value {
+    let out = std.json.object()
+    out.push("sessionId", .Str(s.session_id.clone()))
+    put_text(mut out, "subSessionId", s.sub_session_id)
+    out.push("serverIp", .Str(s.server_ip.clone()))
+    if s.media_connection_info is .Some(info) { out.push("mediaConnectionInfo", info.to_value()) }
+    if s.connection_info is .Some(list) {
+        let items: buf<std.json.Value> = std.buf.new()
+        for i in 0..list.len() { items.push(list[i].to_value()) }
+        out.push("connectionInfo", .List { items })
+    }
+    finish(move out, s.extra)
+}
+
+pub fn MediaConnectionInfo.to_value(m: MediaConnectionInfo) -> std.json.Value {
+    let out = std.json.object()
+    out.push("ip", .Str(m.ip.clone()))
+    out.push("port", std.json.Value.from_u64(m.port.to_u64()))
+    put_u32(mut out, "usage", m.usage)
+    finish(move out, m.extra)
+}
+
+pub fn ConnectionInfo.to_value(c: ConnectionInfo) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "ip", c.ip)
+    out.push("port", std.json.Value.from_u64(c.port.to_u64()))
+    out.push("usage", std.json.Value.from_u64(c.usage.to_u64()))
+    put_u32(mut out, "protocol", c.protocol)
+    put_u32(mut out, "appLevelProtocol", c.app_level_protocol)
+    put_text(mut out, "resourcePath", c.resource_path)
+    finish(move out, c.extra)
+}

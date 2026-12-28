@@ -1,0 +1,60 @@
+/// The H.264 parameter sets a stream sent last, for a decoder that starts again in the middle of it.
+namespace platform
+
+priv const PARAMETER_SET_LIMIT: u64 = 64 * 1024
+
+priv struct ParameterSet {
+    kind: u8
+    id: u8
+    unit: Vec<u8>
+}
+
+/// Sorted by kind, then id, so sequence sets come before the picture sets that need them.
+struct H264ParameterSets { sets: Vec<ParameterSet> = [] }
+
+@derive(Eq, Show)
+struct BadParameterSet { message: str }
+
+/// Remembers every parameter set in an access unit, or none when one of them is invalid.
+fn H264ParameterSets.retain(mut p: H264ParameterSets, access_unit: [u8]) fails { BadParameterSet } {
+    let updates: Vec<ParameterSet> = []
+    for nal in nal_units(access_unit) {
+        if nal.from == nal.next { continue }
+        let kind = h264_kind(access_unit[nal.from])
+        if kind != 7 && kind != 8 { continue }
+        if nal.next - nal.start > PARAMETER_SET_LIMIT { fail BadParameterSet { message: "H.264 parameter set exceeds 64 KiB" } }
+        let id = parameter_set_id(kind, access_unit[nal.from + 1..nal.next]) ?? fail BadParameterSet { message: "invalid H.264 parameter-set identifier" }
+        updates.push(ParameterSet { kind, id, unit: access_unit[nal.start..nal.next].to_vec() })
+    }
+    for at in 0..updates.len() { p.store(updates[at].clone()) }
+}
+
+priv fn H264ParameterSets.store(mut p: H264ParameterSets, move set: ParameterSet) {
+    for at in 0..p.sets.len() {
+        let known = p.sets[at]
+        if known.kind == set.kind && known.id == set.id {
+            p.sets[at] = move set
+            return
+        }
+        if (known.kind, known.id) > (set.kind, set.id) {
+            let _ = try p.sets.insert(at, move set)
+            return
+        }
+    }
+    p.sets.push(move set)
+}
+
+fn H264ParameterSets.replay(p: H264ParameterSets) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for set in p.sets { out.push_bytes(set.unit) }
+    out
+}
+
+fn parameter_set_id(kind: u8, payload: [u8]) -> Option<u8> {
+    let bits = BitReader { bytes: without_emulation_prevention(payload) }
+    if kind == 7 && !bits.skip(24) { return .None }
+    let zeroes = bits.leading_zeroes(8)?
+    let id = (1u64 << zeroes) - 1 + bits.read(zeroes)?
+    if id > 255 || (kind == 7 && id > 31) { return .None }
+    .Some(id.to_u8())
+}

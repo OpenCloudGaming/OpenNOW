@@ -1,0 +1,378 @@
+/// The standalone renderer: decoded surfaces to a flip-model swap chain in a Win32 window.
+namespace platform_windows
+
+/// The video processor for one pair of sizes, and its views.
+linear struct PresentProcessor {
+    input: (u32, u32)
+    output: (u32, u32)
+    enumerator: win.Com<win.ID3D11VideoProcessorEnumerator>
+    processor: win.Com<win.ID3D11VideoProcessor>
+    input_views: Vec<InputView>
+    output_view: win.Com<win.ID3D11VideoProcessorOutputView>
+}
+
+fn PresentProcessor.release(move p: PresentProcessor) needs { Host } {
+    let PresentProcessor { enumerator, processor, input_views, output_view, .. } = move p
+    release_input_views(move input_views)
+    win.Com.release(move output_view)
+    win.Com.release(move processor)
+    win.Com.release(move enumerator)
+}
+
+linear struct SwapChain {
+    chain: win.Com<win.IDXGISwapChain1>
+    /// Signalled once when the next frame may be drawn. A wait that succeeds uses the signal up.
+    ready: u64
+    flags: u32
+    allow_tearing: bool
+}
+
+fn SwapChain.release(move s: SwapChain) needs { Host } {
+    let SwapChain { chain, ready, .. } = move s
+    let _ = win.Kernel.close_handle(ready)
+    win.Com.release(move chain)
+}
+
+linear struct Presenter {
+    device: PresentDevice
+    window: RenderWindow
+    swap_chain: SwapChain
+    processor: Option<PresentProcessor>
+    has_presented: bool = false
+    format: VideoFormat
+    swap_size: (u32, u32)
+    swap_format: u32
+    ten_bit_output: bool = true
+}
+
+fn Presenter.new(
+    media: win.MediaFoundation, api: WindowsGraphicsApi, luid: Option<WindowsAdapterLuid>, target: SurfaceTarget,
+    format: VideoFormat,
+) -> Presenter needs { Host } fails { win.WinError } {
+    let presenter = Presenter.open(media, api, luid, target, format)?
+    errdefer Presenter.release(move presenter)
+    presenter.ensure_processor((format.width, format.height))?
+    presenter
+}
+
+/// Everything but the video processor.
+fn Presenter.open(
+    media: win.MediaFoundation, api: WindowsGraphicsApi, luid: Option<WindowsAdapterLuid>, target: SurfaceTarget,
+    format: VideoFormat,
+) -> Presenter needs { Host } fails { win.WinError } {
+    validate_standalone_color(format)?
+    let device = PresentDevice.new(media, api, luid)?
+    errdefer PresentDevice.release(move device)
+    let swap_format = swap_chain_format(format, true)
+    let (window, swap_chain, swap_size) = open_window(device.device, target, swap_format)?
+    protocol.log.LogSink.stderr("Windows presenter configured swapchain=${swap_size.0}x${swap_size.1} format=$swap_format bitDepth=${format.pixel_format.bit_depth()}")
+    Presenter { device, window, swap_chain, processor: .None, format, swap_size, swap_format }
+}
+
+/// A window for `target`, its swap chain and its size.
+fn open_window(device: win.Com<win.ID3D11Device>, target: SurfaceTarget, format: u32)
+    -> (RenderWindow, SwapChain, (u32, u32)) needs { Host } fails { win.WinError } {
+    let window = RenderWindow.new(target)?
+    errdefer RenderWindow.release(move window)
+    let size = window.client_size()?
+    let swap_chain = SwapChain.new(device, window.handle, size, format)?
+    (window, swap_chain, size)
+}
+
+/// A hidden 64x64 window at 1080p60, to learn what this machine can do.
+fn Presenter.probe(media: win.MediaFoundation, api: WindowsGraphicsApi, luid: Option<WindowsAdapterLuid>)
+    -> Presenter needs { Host } fails { win.WinError } {
+    let format = VideoFormat {
+        codec: .H264, width: 1920, height: 1080, frame_rate_numerator: 60, frame_rate_denominator: 1
+        average_bitrate: 10_000_000, pixel_format: .Nv12, chroma_format: .Cs420, chroma_siting: .Left
+        full_range: false, transfer_function: .Sdr, color_primaries: .Bt709, color_matrix: .Bt709
+    }
+    let window = OwnedWindow { parent: .None, bounds: Bounds { x: 0, y: 0, width: 64, height: 64 }, visible: false }
+    Presenter.new(media, api, luid, .Owned { window }, format)?
+}
+
+fn Presenter.release(move p: Presenter) needs { Host } {
+    let Presenter { device, window, swap_chain, processor, .. } = move p
+    if move processor is .Some(old) { PresentProcessor.release(move old) }
+    SwapChain.release(move swap_chain)
+    RenderWindow.release(move window)
+    PresentDevice.release(move device)
+}
+
+fn Presenter.decoder_target(p: Presenter) -> DecoderTarget needs { Host } fails { win.WinError } {
+    DecoderTarget { manager: p.device.manager.raw(), adapter_luid: p.device.adapter_luid()? }
+}
+
+fn Presenter.drop_processor(mut p: Presenter) needs { Host } {
+    if p.processor.take() is .Some(old) { PresentProcessor.release(move old) }
+}
+
+fn Presenter.set_processor(mut p: Presenter, move processor: PresentProcessor) needs { Host } {
+    if std.mem.replace(mut p.processor, .Some(move processor)) is .Some(old) { PresentProcessor.release(move old) }
+}
+
+fn Presenter.set_surface(mut p: Presenter, target: SurfaceTarget, format: VideoFormat)
+    needs { Host } fails { win.WinError } {
+    validate_standalone_color(format)?
+    if p.window.can_update(target) {
+        p.window.update(target)?
+        if p.format != format { p.drop_processor() }
+        p.format = format
+        p.resize_if_needed()?
+        p.ensure_processor((format.width, format.height))?
+        return
+    }
+    let swap_format = swap_chain_format(format, p.ten_bit_output)
+    let (window, swap_chain, size) = open_window(p.device.device, target, swap_format)?
+    p.drop_processor()
+    // The old swap chain goes before the window it draws in.
+    SwapChain.release(std.mem.replace(mut p.swap_chain, move swap_chain))
+    RenderWindow.release(std.mem.replace(mut p.window, move window))
+    p.has_presented = false
+    p.swap_size = size
+    p.swap_format = swap_format
+    p.format = format
+    p.ensure_processor((format.width, format.height))?
+}
+
+fn Presenter.reconfigure(mut p: Presenter, format: VideoFormat) needs { Host } fails { win.WinError } {
+    validate_standalone_color(format)?
+    p.format = format
+    p.drop_processor()
+    p.resize_if_needed()?
+    p.ensure_processor((format.width, format.height))?
+}
+
+/// Whether the display can take a frame. Ask only with a frame at hand, because yes uses the signal up
+/// and only a present brings the next one.
+fn Presenter.is_ready(p: Presenter) -> bool needs { Host } fails { win.WinError } {
+    if !p.has_presented { return true }
+    let result = win.Kernel.wait(p.swap_chain.ready, 0)
+    if result == win.WAIT_OBJECT_0 { return true }
+    if result == win.WAIT_TIMEOUT { return false }
+    fail win.WinError {
+        message: if result == win.WAIT_FAILED {
+            "DXGI frame-latency wait failed: ${win.Kernel.last_error()}"
+        } else {
+            "unexpected DXGI frame-latency wait result: $result"
+        }
+    }
+}
+
+fn Presenter.present(mut p: Presenter, texture: win.Com<win.ID3D11Texture2D>, subresource: u32)
+    needs { Host } fails { win.WinError } {
+    let desc = win.texture_desc(texture)
+    p.adopt_surface_format(desc.format)?
+    p.resize_if_needed()?
+    p.ensure_processor((desc.width, desc.height))?
+    let .Some(processor) = p.processor.take() else { fail win.WinError { message: "video processor is unavailable" } }
+    let drawn = try processor.blit(p.device.video_device, p.device.video_context, texture, subresource)
+    p.set_processor(move processor)
+    if drawn is .Err(e) { fail e.plain() }
+    if p.device.d3d12 is .Some(_) { win.flush(p.device.context) }
+    let flags = if p.swap_chain.allow_tearing { win.DXGI_PRESENT_ALLOW_TEARING } else { 0 }
+    win.swap_chain_present(p.swap_chain.chain, 0, flags) catch { e => fail e.plain() }
+    p.has_presented = true
+}
+
+fn PresentProcessor.blit(
+    mut r: PresentProcessor, device: win.Com<win.ID3D11VideoDevice>, context: win.Com<win.ID3D11VideoContext>,
+    texture: win.Com<win.ID3D11Texture2D>, slice: u32,
+) needs { Host } fails { win.ComError } {
+    let at = r.input_view_position(device, texture, slice)?
+    let source = win.Rect { right: r.input.0.to_i32(), bottom: r.input.1.to_i32() }
+    let whole = win.Rect { right: r.output.0.to_i32(), bottom: r.output.1.to_i32() }
+    let picture = fit_rect(r.input.0, r.input.1, r.output.0, r.output.1)
+    win.set_stream_frame_format(context, r.processor, 0, win.D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE)
+    win.set_stream_source_rect(context, r.processor, 0, true, source)
+    win.set_stream_dest_rect(context, r.processor, 0, true, picture)
+    win.set_output_target_rect(context, r.processor, true, whole)
+    let stream = win.VideoProcessorStream { enable: 1, input_surface: r.input_views.view_linear()[at].view.raw() }
+    win.video_processor_blt(context, r.processor, r.output_view, 0, 1, stream)?
+}
+
+fn PresentProcessor.input_view_position(
+    mut r: PresentProcessor, device: win.Com<win.ID3D11VideoDevice>, texture: win.Com<win.ID3D11Texture2D>, slice: u32,
+) -> u64 needs { Host } fails { win.ComError } {
+    for i in 0..r.input_views.len() {
+        let entry = r.input_views.view_linear()[i]
+        if entry.texture == texture.raw() && entry.slice == slice { return i }
+    }
+    let desc = win.InputViewDesc { dimension: win.D3D11_VPIV_DIMENSION_TEXTURE2D, array_slice: slice }
+    let view = win.create_input_view(device, texture, r.enumerator, desc)?
+    r.input_views.push(InputView { texture: texture.raw(), slice, view })
+    r.input_views.len() - 1
+}
+
+/// The decoder's textures are the truth when its media type said something else.
+fn Presenter.adopt_surface_format(mut p: Presenter, format: u32) needs { Host } fails { win.WinError } {
+    let .Some(pixel_format) = pixel_format_from_dxgi(format) else {
+        fail win.WinError { message: "Media Foundation returned unsupported D3D11 texture format $format" }
+    }
+    if pixel_format == p.format.pixel_format { return }
+    protocol.log.LogSink.stderr("Windows presenter corrected decoder metadata ${p.format.pixel_format} to live texture $pixel_format (DXGI format=$format)")
+    p.format.pixel_format = pixel_format
+    p.format.chroma_format = chroma_format(pixel_format)
+    p.drop_processor()
+}
+
+fn Presenter.resize_if_needed(mut p: Presenter) needs { Host } fails { win.WinError } {
+    let size = p.window.client_size()?
+    let format = swap_chain_format(p.format, p.ten_bit_output)
+    if size != p.swap_size || format != p.swap_format { p.resize_swap_chain(size, format)? }
+}
+
+fn Presenter.resize_swap_chain(mut p: Presenter, size: (u32, u32), format: u32) needs { Host } fails { win.WinError } {
+    // Windows refuses to resize while a view of the back buffer is alive.
+    p.drop_processor()
+    win.resize_buffers(p.swap_chain.chain, 2, size.0, size.1, format, p.swap_chain.flags) catch { e => fail e.plain() }
+    p.swap_size = size
+    p.swap_format = format
+    set_sdr_color_space(p.swap_chain.chain) catch { e => fail e.plain() }
+    protocol.log.LogSink.stderr("Windows presenter resized swapchain=${size.0}x${size.1} format=$format bitDepth=${p.format.pixel_format.bit_depth()}")
+}
+
+/// Makes the processor for frames of size `input`, unless the current one fits.
+fn Presenter.ensure_processor(mut p: Presenter, input: (u32, u32)) needs { Host } fails { win.WinError } {
+    if p.processor is .Some(current) { if current.input == input && current.output == p.swap_size { return } }
+    let color_space = input_color_space(p.format)?
+    let enumerator = p.conversion_enumerator(input)?
+    errdefer win.Com.release(move enumerator)
+    if (try validate_present_conversion(enumerator, p.format, color_space, p.swap_format)) is .Err(e) {
+        if p.swap_format != win.DXGI_FORMAT_R10G10B10A2_UNORM { fail e }
+        // Many drivers decode P010 and scan out 10-bit, but cannot convert one to the other: the blit
+        // succeeds and paints black. Keep the 10-bit surface and let the processor dither it to 8 bits.
+        p.ten_bit_output = false
+        protocol.log.LogSink.stderr("Windows presenter falling back from 10-bit scan-out to 8-bit SDR: ${e.message}")
+        let size = p.swap_size
+        p.resize_swap_chain(size, win.DXGI_FORMAT_R8G8B8A8_UNORM)?
+        validate_present_conversion(enumerator, p.format, color_space, p.swap_format)?
+    }
+    let device = p.device.video_device
+    let processor = win.create_video_processor(device, enumerator, 0) catch { e => fail e.plain() }
+    errdefer win.Com.release(move processor)
+    if p.device.color_context is .Some(context) {
+        win.set_stream_color_space(context, processor, 0, color_space)
+        win.set_output_color_space(context, processor, win.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+        win.set_stream_auto_processing(p.device.video_context, processor, 0, false)
+    }
+    let output_view = back_buffer_view(device, p.swap_chain.chain, enumerator) catch { e => fail e.plain() }
+    p.set_processor(PresentProcessor {
+        input, output: p.swap_size, enumerator, processor, input_views: Vec.new_linear<InputView>(), output_view
+    })
+    protocol.log.LogSink.stderr("Windows video processor conversion input=${decoder_surface_format(p.format.pixel_format)} output=${p.swap_format} range=${if p.format.full_range { "full" } else { "limited" }}")
+}
+
+fn Presenter.conversion_enumerator(p: Presenter, input: (u32, u32)) -> win.Com<win.ID3D11VideoProcessorEnumerator>
+    needs { Host } fails { win.WinError } {
+    let desc = win.VideoContentDesc {
+        frame_format: win.D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+        input_rate_numerator: p.format.frame_rate_numerator, input_rate_denominator: p.format.frame_rate_denominator
+        input_width: input.0, input_height: input.1
+        output_rate_numerator: p.format.frame_rate_numerator, output_rate_denominator: p.format.frame_rate_denominator
+        output_width: p.swap_size.0, output_height: p.swap_size.1, usage: win.D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+    }
+    win.create_processor_enumerator(p.device.video_device, desc) catch { e => fail e.plain() }
+}
+
+fn back_buffer_view(
+    device: win.Com<win.ID3D11VideoDevice>, chain: win.Com<win.IDXGISwapChain1>,
+    enumerator: win.Com<win.ID3D11VideoProcessorEnumerator>,
+) -> win.Com<win.ID3D11VideoProcessorOutputView> needs { Host } fails { win.ComError } {
+    let buffer = win.swap_chain_buffer(chain, 0)?
+    defer win.Com.release(move buffer)
+    win.create_output_view(device, buffer, enumerator, win.OutputViewDesc { dimension: win.D3D11_VPOV_DIMENSION_TEXTURE2D })?
+}
+
+fn SwapChain.new(device: win.Com<win.ID3D11Device>, window: u64, size: (u32, u32), format: u32) -> SwapChain
+    needs { Host } fails { win.WinError } {
+    SwapChain.open(device, window, size, format) catch { e => fail e.plain() }
+}
+
+fn SwapChain.open(device: win.Com<win.ID3D11Device>, window: u64, size: (u32, u32), format: u32) -> SwapChain
+    needs { Host } fails { win.ComError } {
+    let dxgi = win.Com.query<win.ID3D11Device, win.IDXGIDevice>(device, win.IID_IDXGIDEVICE)?
+    defer win.Com.release(move dxgi)
+    let adapter = win.device_adapter(dxgi)?
+    defer win.Com.release(move adapter)
+    let factory = win.adapter_parent(adapter)?
+    defer win.Com.release(move factory)
+    let allow_tearing = supports_tearing(factory)
+    // SetMaximumFrameLatency needs a waitable swap chain, and ResizeBuffers must keep these flags.
+    let flags = win.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        | if allow_tearing { win.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { 0 }
+    let desc = win.SwapChainDesc1 {
+        width: size.0, height: size.1, format, buffer_usage: win.DXGI_USAGE_RENDER_TARGET_OUTPUT, buffer_count: 2
+        scaling: win.DXGI_SCALING_STRETCH, swap_effect: win.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+        alpha_mode: win.DXGI_ALPHA_MODE_IGNORE, flags
+    }
+    let chain = win.create_swap_chain_for_hwnd(factory, device, window, desc, 0, 0)?
+    errdefer win.Com.release(move chain)
+    let _ = try win.make_window_association(factory, window, win.DXGI_MWA_NO_ALT_ENTER)
+    let paced = win.Com.query<win.IDXGISwapChain1, win.IDXGISwapChain2>(chain, win.IID_IDXGISWAPCHAIN2)?
+    defer win.Com.release(move paced)
+    win.set_maximum_frame_latency(paced, 1)?
+    let ready = win.frame_latency_waitable(paced)
+    if ready == 0 { fail win.ComError { code: win.E_POINTER } }
+    errdefer { let _ = win.Kernel.close_handle(ready) }
+    set_sdr_color_space(chain)?
+    SwapChain { chain, ready, flags, allow_tearing }
+}
+
+fn set_sdr_color_space(chain: win.Com<win.IDXGISwapChain1>) needs { Host } fails { win.ComError } {
+    let colored = win.Com.query<win.IDXGISwapChain1, win.IDXGISwapChain3>(chain, win.IID_IDXGISWAPCHAIN3)?
+    defer win.Com.release(move colored)
+    win.set_color_space(colored, win.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)?
+}
+
+fn supports_tearing(factory: win.Com<win.IDXGIFactory2>) -> bool needs { Host } {
+    match try win.Com.query<win.IDXGIFactory2, win.IDXGIFactory5>(factory, win.IID_IDXGIFACTORY5) {
+        .Ok(newer) => {
+            let supported: u32 = 0
+            let asked = try win.factory_feature_support(newer, win.DXGI_FEATURE_PRESENT_ALLOW_TEARING, mut supported, 4)
+            win.Com.release(move newer)
+            asked is .Ok(_) && supported != 0
+        }
+        .Err(_) => false
+    }
+}
+
+fn validate_standalone_color(format: VideoFormat) fails { win.WinError } {
+    if format.transfer_function != .Sdr {
+        fail win.WinError {
+            message: "HDR requires the embedded Qt HDR presenter; the standalone Windows swapchain is SDR-only",
+        }
+    }
+    let _ = input_color_space(format)?
+}
+
+/// The formats NVIDIA's Windows client uses: R8G8B8A8, or R10G10B10A2 for 10-bit scan-out.
+fn swap_chain_format(format: VideoFormat, ten_bit_output: bool) -> u32 {
+    if format.pixel_format.bit_depth() > 8 && ten_bit_output {
+        win.DXGI_FORMAT_R10G10B10A2_UNORM
+    } else {
+        win.DXGI_FORMAT_R8G8B8A8_UNORM
+    }
+}
+
+/// Unlike the embedded path, this accepts a driver that cannot answer the explicit color question.
+fn validate_present_conversion(
+    enumerator: win.Com<win.ID3D11VideoProcessorEnumerator>, format: VideoFormat, color_space: u32, output: u32,
+) needs { Host } fails { win.WinError } {
+    let support = win.check_processor_format(enumerator, output) catch { e => fail e.at("query output format $output") }
+    if support & win.D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT == 0 {
+        fail win.WinError { message: "D3D11 video processor does not support output format $output" }
+    }
+    match try win.Com.query<win.ID3D11VideoProcessorEnumerator, win.ID3D11VideoProcessorEnumerator1>(enumerator, win.IID_ID3D11VIDEOPROCESSORENUMERATOR1) {
+        .Ok(explicit) => {
+            defer win.Com.release(move explicit)
+            let input = decoder_surface_format(format.pixel_format)
+            let space = win.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            let supported = win.check_format_conversion(explicit, input, color_space, output, space) catch {
+                e => fail e.at("query D3D11 conversion $input -> $output")
+            }
+            if !supported { fail win.WinError { message: "D3D11 driver rejects video conversion $input -> $output" } }
+        }
+        .Err(_) => {}
+    }
+}

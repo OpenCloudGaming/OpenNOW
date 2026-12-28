@@ -1,0 +1,178 @@
+/// One local and one remote candidate, and the connectivity checks between them.
+namespace webrtc.ice
+
+/// A pair with a request from the peer this recent is alive whatever its own checks say.
+priv const RECENT_BINDING_REQUEST: u64 = 15 * webrtc.NS_PER_SEC
+
+@derive(Copy, Eq, Show)
+pub enum CheckState { Waiting, InProgress, Succeeded }
+
+@derive(Copy, Eq, Show)
+pub enum NominationState {
+    None
+    /// To be sent with the next binding request.
+    Nominated
+    /// Sent, without a response yet.
+    Attempt
+    Success
+}
+
+@derive(Copy)
+pub struct BindingAttempt {
+    pub trans_id: TransId
+    pub request_sent: u64
+    pub response_recv: Option<u64>
+    pub nominated: bool
+    /// The role this side had, which a late 487 is judged by.
+    pub controlling: bool
+}
+
+pub struct CandidatePair {
+    /// Unique within one agent, and kept when the pair moves in the list.
+    pub id: u64
+    pub local_idx: u64
+    pub remote_idx: u64
+    pub prio: u64
+    pub state: CheckState = .Waiting
+    /// The newest attempts, oldest first; never more than `max_retransmits`.
+    pub attempts: Vec<BindingAttempt>
+    pub next_attempt: Option<u64> = .None
+    pub remote_binding_requests: u64 = 0
+    pub remote_binding_request_time: Option<u64> = .None
+    pub nomination: NominationState = .None
+    pub responses_received: u64 = 0
+    pub total_round_trip_time: u64 = 0
+}
+
+pub fn CandidatePair.new(id: u64, local_idx: u64, remote_idx: u64, prio: u64) -> CandidatePair {
+    CandidatePair { id, local_idx, remote_idx, prio, attempts: Vec.with_capacity(DEFAULT_MAX_RETRANSMITS + 1) }
+}
+
+/// RFC 8445 section 6.1.2.3.
+@overflow(wrap)
+pub fn pair_prio(controlling: bool, remote: u32, local: u32) -> u64 {
+    let g = (if controlling { local } else { remote }).to_u64()
+    let d = (if controlling { remote } else { local }).to_u64()
+    (std.num.min(g, d) << 32) + 2 * std.num.max(g, d) + (if g > d { 1 } else { 0 })
+}
+
+pub fn CandidatePair.is_nominated(p: CandidatePair) -> bool { !(p.nomination is .None) }
+
+pub fn CandidatePair.nominate(mut p: CandidatePair, force_success: bool) {
+    assert p.nomination is .None
+    p.nomination = if force_success { .Success } else { .Nominated }
+}
+
+pub fn CandidatePair.increase_remote_binding_requests(mut p: CandidatePair, now: u64) {
+    p.remote_binding_requests += 1
+    p.remote_binding_request_time = .Some(now)
+}
+
+/// An ICE-lite agent sends no checks, so only the peer's requests keep a pair alive.
+pub fn CandidatePair.is_ice_lite_alive(p: CandidatePair, now: u64) -> bool {
+    match p.remote_binding_request_time {
+        .Some(t) => webrtc.since(now, t) < RECENT_BINDING_REQUEST,
+        .None => true,
+    }
+}
+
+/// Carries the nomination of a pair this one replaces.
+pub fn CandidatePair.copy_nomination(mut p: CandidatePair, other: CandidatePair) {
+    p.nomination = match other.nomination {
+        // The outstanding request belongs to the old pair, so this one has to ask again.
+        .Attempt => .Nominated,
+        n => n,
+    }
+}
+
+/// Records a new check and answers the id to send it with.
+pub fn CandidatePair.new_attempt(mut p: CandidatePair, now: u64, timing: StunTiming, controlling: bool, mut rng: webrtc.Rng) -> TransId {
+    p.next_attempt = .None
+    if p.nomination is .Nominated { p.nomination = .Attempt }
+    let trans_id = TransId.new(mut rng)
+    p.attempts.push(BindingAttempt { trans_id, request_sent: now, response_recv: .None, nominated: p.is_nominated(), controlling })
+    while p.attempts.len() > timing.max_retransmits { let _ = try p.attempts.remove(0) }
+    if p.state is .Waiting { p.state = .InProgress }
+    trans_id
+}
+
+pub fn CandidatePair.binding_attempt(p: CandidatePair, id: TransId) -> Option<BindingAttempt> {
+    for a in p.attempts { if a.trans_id == id { return .Some(a) } }
+    .None
+}
+
+pub fn CandidatePair.record_binding_response(mut p: CandidatePair, now: u64, id: TransId) {
+    p.next_attempt = .None
+    let nominated = false
+    for a in mut p.attempts {
+        if a.trans_id == id {
+            a.response_recv = .Some(now)
+            nominated = a.nominated
+            p.total_round_trip_time += webrtc.since(now, a.request_sent)
+            break
+        }
+    }
+    p.responses_received += 1
+    if nominated && p.nomination is .Attempt { p.nomination = .Success }
+    if p.state is .InProgress { p.state = .Succeeded }
+}
+
+pub fn CandidatePair.last_attempt_time(p: CandidatePair) -> Option<u64> {
+    let n = p.attempts.len()
+    if n == 0 { .None } else { .Some(p.attempts[n - 1].request_sent) }
+}
+
+pub fn CandidatePair.last_successful_rtt(p: CandidatePair) -> Option<u64> {
+    let i = p.attempts.len()
+    while i > 0 {
+        i -= 1
+        if p.attempts[i].response_recv is .Some(at) { return .Some(webrtc.since(at, p.attempts[i].request_sent)) }
+    }
+    .None
+}
+
+/// How many of the newest attempts have no response, and when the first of those was sent.
+priv fn CandidatePair.unanswered(p: CandidatePair) -> (u64, u64) {
+    let count: u64 = 0
+    let since: u64 = 0
+    let i = p.attempts.len()
+    while i > 0 && p.attempts[i - 1].response_recv.is_none() {
+        i -= 1
+        count += 1
+        since = p.attempts[i].request_sent
+    }
+    (count, since)
+}
+
+/// When the next check is due. The answer is kept until something changes it.
+pub fn CandidatePair.next_binding_attempt(mut p: CandidatePair, now: u64, timing: StunTiming) -> u64 {
+    if p.next_attempt is .Some(at) { return at }
+    let next = if p.nomination is .Nominated {
+        // Ahead of every other pair.
+        webrtc.since(now, 60 * webrtc.NS_PER_SEC)
+    } else {
+        match p.last_attempt_time() {
+            .Some(last) => {
+                let (count, since) = p.unanswered()
+                // Backing off starts when an answer is overdue by more than half the longest wait.
+                let overdue = count > 0 && webrtc.since(now, since) > timing.max_rto / 2
+                webrtc.after(last, timing.resend_delay(if overdue { count } else { p.attempts.len() }))
+            }
+            .None => now,
+        }
+    }
+    let at = std.num.min(next, webrtc.after(now, timing.max_rto))
+    p.next_attempt = .Some(at)
+    at
+}
+
+/// False when the peer has stopped answering.
+pub fn CandidatePair.is_still_possible(p: CandidatePair, now: u64, timing: StunTiming) -> bool {
+    if p.remote_binding_request_time is .Some(t) {
+        if webrtc.since(now, t) < RECENT_BINDING_REQUEST { return true }
+    }
+    let (unanswered, _) = p.unanswered()
+    if p.attempts.len() < timing.max_retransmits || unanswered < timing.max_retransmits { return true }
+    let .Some(last) = p.last_attempt_time() else { return true }
+    now < webrtc.after(last, timing.last_resend_delay())
+}

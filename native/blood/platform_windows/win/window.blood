@@ -1,0 +1,70 @@
+namespace platform_windows.win
+
+/// `WNDCLASSW`. The addresses only have to live until the class is registered.
+@repr(C)
+pub struct WindowClass {
+    pub style: u32 = 0
+    pub procedure: u64 = 0
+    pub class_extra: i32 = 0
+    pub window_extra: i32 = 0
+    pub instance: u64 = 0
+    pub icon: u64 = 0
+    pub cursor: u64 = 0
+    pub background: u64 = 0
+    pub menu: u64 = 0
+    pub name: u64 = 0
+}
+
+/// `MSG`.
+@derive(Copy) @repr(C)
+pub struct WindowMessage {
+    pub window: u64 = 0
+    pub message: u32 = 0
+    pub w: u64 = 0
+    pub l: i64 = 0
+    pub time: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+@target(os: "windows")
+pub shareable extern service User {
+    fn register_class(class: WindowClass) -> u16 = "RegisterClassW";
+    fn create_window(
+        extended: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, width: i32, height: i32,
+        parent: u64, menu: u64, instance: u64, param: u64,
+    ) -> u64 = "CreateWindowExW";
+    fn destroy_window(window: u64) -> i32 = "DestroyWindow";
+    fn is_window(window: u64) -> i32 = "IsWindow";
+    fn client_rect(window: u64, mut rect: Rect) -> i32 = "GetClientRect";
+    fn set_window_position(window: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn peek_message(mut message: WindowMessage, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn translate_message(message: WindowMessage) -> i32 = "TranslateMessage";
+    fn dispatch_message(message: WindowMessage) -> i64 = "DispatchMessageW";
+    fn send_message(window: u64, message: u32, w: u64, l: i64) -> i64 = "SendMessageW";
+}
+
+@target(os: "windows")
+pub shareable extern service DefaultProcedure {
+    fn default_procedure(window: u64, message: u32, w: u64, l: i64) -> i64 = "DefWindowProcW";
+}
+
+pub shareable extern service Procedures {
+    @c_symbol("on_windows_stream_window")
+    fn stream_window() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+/// The procedure of the stream window: clicks go to the window below, and a click never activates it.
+@target(os: "windows")
+@c_fn("on_windows_stream_window")
+pub fn stream_window(window: u64, message: u32, w: u64, l: i64) -> i64 {
+    if stream_window_answer(message) is .Some(answer) { return answer }
+    provide { DefaultProcedure } { DefaultProcedure.default_procedure(window, message, w, l) }
+}
+
+/// What the stream window answers itself, or None for a message Windows handles.
+pub fn stream_window_answer(message: u32) -> Option<i64> {
+    if message == WM_NCHITTEST { return .Some(HTTRANSPARENT.to_i32().to_i64()) }
+    if message == WM_MOUSEACTIVATE { return .Some(MA_NOACTIVATE.to_i64()) }
+    .None
+}

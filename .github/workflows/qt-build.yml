@@ -210,11 +210,9 @@ jobs:
           Write-Host "Using Windows ARM64 compiler: $($compiler.FullName)"
           Write-Host "Using Windows ARM64 linker: $linker"
 
-      - name: Setup Windows build tools
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+      - uses: ./.github/actions/setup-blood
         with:
-          arch: ${{ matrix.label == 'windows-arm64' && 'amd64_arm64' || 'x64' }}
+          windows-arch: ${{ matrix.label == 'windows-arm64' && 'amd64_arm64' || 'x64' }}
 
       - name: Bound Windows Rust compilation
         if: runner.os == 'Windows'

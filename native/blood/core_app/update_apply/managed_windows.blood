@@ -1,0 +1,75 @@
+/// What Windows Installer has registered. Updates never run it, but older installations came from it.
+namespace core_app.update_apply
+
+priv const STABLE_FAMILY: str = "{6E81F7AE-B19D-4E87-A94A-2B2F01EBF762}"
+priv const NIGHTLY_FAMILY: str = "{9661F4F8-656C-4B64-9035-01B04F4822B1}"
+priv const SUPPORTER_FAMILY: str = "{B3AF8A40-5F44-445A-AD99-CECE00593601}"
+priv const NO_MORE_ITEMS: u32 = 259
+priv const PROPERTY_UNITS: u64 = 32_768
+
+/// Whether Windows Installer owns the installation at `target`.
+priv fn windows_managed(target: str) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    for family in [STABLE_FAMILY, NIGHTLY_FAMILY, SUPPORTER_FAMILY] {
+        if is_installed_at(target, family)? { return true }
+    }
+    false
+}
+
+priv fn is_installed_at(target: str, family: str) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return false }
+    for index in 0..256u32 {
+        let product: Vec<u16> = Vec.filled(39, 0)
+        let status = Sys.related_product(wide(family), 0, index, mut product)
+        if status == NO_MORE_ITEMS { return false }
+        if status != 0 { fail core_app.Failure.new("Cannot enumerate registered MSI products") }
+        let location = registered(text_of_wide(product, 38)?, "InstallLocation")?
+        if location.is_empty() {
+            fail core_app.Failure.new("An OpenNOW MSI registration has no installation location; repair it before updating")
+        }
+        let installed = canonical(location) catch { _ =>
+            fail core_app.Failure.new("An OpenNOW MSI registration points to an unavailable installation; repair it before updating")
+        }
+        if same_path(installed, target) { return true }
+    }
+    fail core_app.Failure.new("Too many registered MSI products")
+}
+
+priv fn registered(product: str, property: str) -> str needs { Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { fail core_app.Failure.new("MSI updates require Windows") }
+    let value: Vec<u16> = Vec.filled(PROPERTY_UNITS, 0)
+    let length = PROPERTY_UNITS.to_u32()
+    if Sys.product_property(wide(product), wide(property), mut value, mut length) != 0 {
+        fail core_app.Failure.new("Cannot read registered MSI installation identity")
+    }
+    text_of_wide(value, length.to_u64())?
+}
+
+/// Refuses unless exactly this product is registered at `target`.
+priv fn verify_msi(identity: Identity, target: str) needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    if registered(identity.package, "VersionString")? != identity.version {
+        fail core_app.Failure.new("Windows Installer registration does not confirm the installed version")
+    }
+    if !same_path(canonical(registered(identity.package, "InstallLocation")?)?, target) {
+        fail core_app.Failure.new("Windows Installer registered an unexpected installation location")
+    }
+}
+
+priv const TELEMETRY_ID: i32 = 64
+priv const THIS_PROCESS: u64 = std.u64.MAX
+
+/// A number Windows raises with every boot.
+priv fn windows_boot_id() -> str needs { std.sys.Process, Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return "" }
+    let nothing: Vec<u64> = [0]
+    let size: u32 = 0
+    let _ = Sys.query_process(THIS_PROCESS, TELEMETRY_ID, mut nothing, 0, mut size)
+    if size < 64 || size > 1024 * 1024 { fail core_app.Failure.new("Windows did not provide bounded process telemetry.") }
+    let units = (size.to_u64() + 7) / 8
+    let info: Vec<u64> = Vec.filled(units, 0)
+    let status = Sys.query_process(THIS_PROCESS, TELEMETRY_ID, mut info, units.to_u32() * 8, mut size)
+    let header = (info[0] & 0xffff_ffff).to_u32()
+    if status < 0 || size < 64 || header < 64 || header > size || info[0] >> 32 != std.sys.Process.pid().to_u64() {
+        fail core_app.Failure.new("Windows did not provide a valid boot sequence number.")
+    }
+    "windows-boot-sequence:${info[7] >> 32}"
+}

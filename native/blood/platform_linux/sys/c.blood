@@ -1,0 +1,286 @@
+/// The C library calls the Linux backend makes directly, and helpers for reading and writing C memory.
+namespace platform_linux.sys
+
+pub const O_RDWR: i32 = 2
+pub const O_RDONLY: i32 = 0
+pub const O_NONBLOCK: i32 = 2048
+pub const O_CLOEXEC: i32 = 524288
+pub const F_DUPFD_CLOEXEC: i32 = 1030
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const MAP_SHARED: i32 = 1
+pub const MAP_FAILED: u64 = std.u64.MAX
+pub const SEEK_SET: i32 = 0
+pub const SEEK_CUR: i32 = 1
+pub const SEEK_END: i32 = 2
+pub const POLLIN: i16 = 1
+pub const POLLPRI: i16 = 2
+pub const POLLOUT: i16 = 4
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+pub const POLLNVAL: i16 = 32
+pub const RTLD_NOW: i32 = 2
+pub const RTLD_LOCAL: i32 = 0
+
+@repr(C) @derive(Copy)
+pub struct PollFd {
+    pub fd: i32 = -1
+    pub events: i16 = 0
+    pub revents: i16 = 0
+}
+
+/// Every address is a `u64`. `ioctl` and `fcntl` are variadic in C; one pointer-sized argument
+/// travels the same way as a named one on x86-64 and aarch64 Linux. `platform` copies memory through
+/// this service on every system, so it is not marked as Linux-only.
+pub shareable extern service C {
+    fn malloc(bytes: u64) -> u64 = "malloc";
+    fn calloc(count: u64, bytes: u64) -> u64 = "calloc";
+    fn free(address: u64) = "free";
+    fn copy(to: u64, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn load_i32(mut to: i32, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn load_u32(mut to: u32, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn load_u64(mut to: u64, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_i32(to: u64, @ptr from: [i32], bytes: u64) -> u64 = "memcpy";
+    fn store_u32(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy";
+    fn store_u64(to: u64, @ptr from: [u64], bytes: u64) -> u64 = "memcpy";
+    fn store_f32(to: u64, @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
+    fn load_i32_all(@ptr mut to: [i32], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn load_u32_all(@ptr mut to: [u32], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn load_u64_all(@ptr mut to: [u64], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn copy_in(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn strlen(text: u64) -> u64 = "strlen";
+    fn errno_address() -> u64 = "__errno_location";
+    fn strerror_r(code: i32, buffer: u64, bytes: u64) -> u64 = "strerror_r";
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv";
+    fn open(path: u64, flags: i32, mode: u32) -> i32 = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn fstat(fd: i32, buffer: u64) -> i32 = "fstat";
+    fn dup(fd: i32) -> i32 = "dup";
+    fn fcntl(fd: i32, command: i32, value: i64) -> i32 = "fcntl";
+    fn ioctl(fd: i32, request: u64, argument: u64) -> i32 = "ioctl";
+    fn mmap(address: u64, bytes: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    fn munmap(address: u64, bytes: u64) -> i32 = "munmap";
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek";
+    fn poll(@ptr mut fds: [PollFd], count: u64, timeout_ms: i32) -> i32 = "poll";
+    fn read(fd: i32, buffer: u64, bytes: u64) -> i64 = "read";
+    fn write(fd: i32, @ptr buffer: [u8], bytes: u64) -> i64 = "write";
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlopen_path(name: u64, flags: i32) -> u64 = "dlopen";
+    fn dladdr(address: u64, info: u64) -> i32 = "dladdr";
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlclose(library: u64) -> i32 = "dlclose";
+    fn dlerror() -> u64 = "dlerror";
+}
+
+/// The value C left in `errno`. Read it before any other call.
+pub fn errno() -> i32 needs { C } {
+    load_i32(C.errno_address())
+}
+
+/// `message (os error N)`, the text Rust's `io::Error` prints for the same code.
+pub fn errno_text(code: i32) -> str needs { C } {
+    let buffer = C.calloc(1, 256)
+    let text = c_string(C.strerror_r(code, buffer, 255))
+    C.free(buffer)
+    "$text (os error $code)"
+}
+
+pub fn load_i32(address: u64) -> i32 needs { C } {
+    let out: i32 = 0
+    let _ = C.load_i32(mut out, address, 4)
+    out
+}
+
+/// Copies `count` elements that start at `address`; a null address gives an empty list.
+pub fn load_i32_all(address: u64, count: u64) -> Vec<i32> needs { C } {
+    let out: Vec<i32> = Vec.filled<i32>(if address == 0 { 0 } else { count }, 0)
+    if out.len() > 0 { let _ = C.load_i32_all(mut out.view_of_mut(), address, count * 4) }
+    out
+}
+
+pub fn load_u32(address: u64) -> u32 needs { C } {
+    let out: u32 = 0
+    let _ = C.load_u32(mut out, address, 4)
+    out
+}
+
+/// Copies `count` elements that start at `address`; a null address gives an empty list.
+pub fn load_u32_all(address: u64, count: u64) -> Vec<u32> needs { C } {
+    let out: Vec<u32> = Vec.filled<u32>(if address == 0 { 0 } else { count }, 0)
+    if out.len() > 0 { let _ = C.load_u32_all(mut out.view_of_mut(), address, count * 4) }
+    out
+}
+
+pub fn load_u64(address: u64) -> u64 needs { C } {
+    let out: u64 = 0
+    let _ = C.load_u64(mut out, address, 8)
+    out
+}
+
+/// Copies `count` elements that start at `address`; a null address gives an empty list.
+pub fn load_u64_all(address: u64, count: u64) -> Vec<u64> needs { C } {
+    let out: Vec<u64> = Vec.filled<u64>(if address == 0 { 0 } else { count }, 0)
+    if out.len() > 0 { let _ = C.load_u64_all(mut out.view_of_mut(), address, count * 8) }
+    out
+}
+
+pub fn store_i32(address: u64, value: i32) needs { C } { let _ = C.store_i32(address, [value], 4) }
+pub fn store_u32(address: u64, value: u32) needs { C } { let _ = C.store_u32(address, [value], 4) }
+pub fn store_u64(address: u64, value: u64) needs { C } { let _ = C.store_u64(address, [value], 8) }
+
+/// Copies `bytes` bytes that start at `address`.
+pub fn load_bytes(address: u64, bytes: u64) -> Vec<u8> needs { C } {
+    let out: Vec<u8> = Vec.filled<u8>(bytes, 0)
+    if address != 0 && bytes != 0 { let _ = C.copy_out(mut out.view_of_mut(), address, bytes) }
+    out
+}
+
+/// The NUL-terminated text at `address`, with invalid UTF-8 replaced; empty for null.
+pub fn c_string(address: u64) -> str needs { C } {
+    if address == 0 { return "" }
+    std.text.from_utf8_lossy(load_bytes(address, C.strlen(address)))
+}
+
+/// The environment variable `name`, or `.None` when it is unset or not UTF-8.
+pub fn env(name: std.ffi.CStr) -> Option<str> needs { C } {
+    let address = C.getenv(name)
+    if address == 0 { return .None }
+    (try std.bytes.to_str(load_bytes(address, C.strlen(address)))).ok()
+}
+
+/// Writes one line to standard error, as Rust's `eprintln!` does.
+pub fn log(line: str) needs { C } {
+    let bytes = std.bytes.of_str("$line\n")
+    let _ = C.write(2, bytes, bytes.len())
+}
+
+/// Loads the first library in `names` that opens. `.Err` carries what the loader said last.
+pub fn open_library(names: [std.ffi.CStr]) -> Result<u64, str> needs { C } {
+    for name in names {
+        let library = C.dlopen(name, RTLD_NOW | RTLD_LOCAL)
+        if library != 0 { return .Ok(library) }
+    }
+    .Err(loader_error())
+}
+
+/// Why the last library or symbol did not load.
+pub fn loader_error() -> str needs { C } {
+    let message = C.dlerror()
+    if message == 0 { return "" }
+    // Blood's first allocation calls `dlsym`, which frees this text. Copy it with C first.
+    let bytes = C.strlen(message) + 1
+    let kept = C.malloc(bytes)
+    let _ = C.copy(kept, message, bytes)
+    let text = c_string(kept)
+    C.free(kept)
+    text
+}
+
+/// The address of `name` in `library`, or 0.
+pub fn symbol(library: u64, name: std.ffi.CStr) -> u64 needs { C } {
+    C.dlsym(library, name)
+}
+
+/// Temporary C memory for one call: structs that point at each other, arrays and strings. Every
+/// address stays valid until `release` or `reset`.
+pub linear struct Scratch {
+    priv blocks: Vec<u64>
+    priv used: u64
+}
+
+priv const SCRATCH_BLOCK: u64 = 16384
+
+pub fn Scratch.new() -> Scratch { Scratch { blocks: [], used: 0 } }
+
+/// Room for `bytes` zeroed bytes, aligned to 16.
+pub fn Scratch.reserve(mut s: Scratch, bytes: u64) -> u64 needs { C } {
+    let size = (bytes + 15) / 16 * 16
+    if size > SCRATCH_BLOCK {
+        let own = C.calloc(1, size)
+        assert own != 0
+        s.blocks.push(own)
+        s.blocks.push(own)
+        s.used = SCRATCH_BLOCK
+        return own
+    }
+    if s.blocks.is_empty() || s.used + size > SCRATCH_BLOCK {
+        let block = C.calloc(1, SCRATCH_BLOCK)
+        assert block != 0
+        s.blocks.push(block)
+        s.used = 0
+    }
+    let address = s.blocks[s.blocks.len() - 1] + s.used
+    s.used += size
+    address
+}
+
+/// Stores `values` as a C array and returns its address, or 0 for none.
+pub fn Scratch.put_i32s(mut s: Scratch, values: [i32]) -> u64 needs { C } {
+    if values.len() == 0 { return 0 }
+    let address = s.reserve(values.len() * 4)
+    let _ = C.store_i32(address, values, values.len() * 4)
+    address
+}
+
+/// Stores `values` as a C array and returns its address, or 0 for none.
+pub fn Scratch.put_u32s(mut s: Scratch, values: [u32]) -> u64 needs { C } {
+    if values.len() == 0 { return 0 }
+    let address = s.reserve(values.len() * 4)
+    let _ = C.store_u32(address, values, values.len() * 4)
+    address
+}
+
+/// Stores `values` as a C array and returns its address, or 0 for none.
+pub fn Scratch.put_u64s(mut s: Scratch, values: [u64]) -> u64 needs { C } {
+    if values.len() == 0 { return 0 }
+    let address = s.reserve(values.len() * 8)
+    let _ = C.store_u64(address, values, values.len() * 8)
+    address
+}
+
+/// Stores `values` as a C array and returns its address, or 0 for none.
+pub fn Scratch.put_f32s(mut s: Scratch, values: [f32]) -> u64 needs { C } {
+    if values.len() == 0 { return 0 }
+    let address = s.reserve(values.len() * 4)
+    let _ = C.store_f32(address, values, values.len() * 4)
+    address
+}
+
+/// Stores `text` with a NUL after it and returns its address.
+pub fn Scratch.put_str(mut s: Scratch, text: str) -> u64 needs { C } {
+    let bytes = std.bytes.of_str(text)
+    let address = s.reserve(bytes.len() + 1)
+    if bytes.len() > 0 { let _ = C.copy_in(address, bytes, bytes.len()) }
+    address
+}
+
+/// Stores each string and an array of their addresses, and returns the array's address.
+pub fn Scratch.put_strs(mut s: Scratch, texts: [str]) -> u64 needs { C } {
+    let addresses: Vec<u64> = []
+    for text in texts { addresses.push(s.put_str(text)) }
+    s.put_u64s(addresses)
+}
+
+pub fn Scratch.release(move s: Scratch) needs { C } {
+    let Scratch { blocks, used: _ } = move s
+    let previous: u64 = 0
+    for block in blocks {
+        if block != previous { C.free(block) }
+        previous = block
+    }
+}
+
+/// Calls through addresses that native code or a `@c_fn` handed over.
+pub shareable extern service Callback {
+    @indirect fn release(fp: u64, context: u64);
+    /// FFmpeg's `lock_queue` and `unlock_queue`.
+    @indirect fn queue(fp: u64, context: u64, family: u32, index: u32);
+}
+
+/// `value` in lowercase hexadecimal, zero-padded to at least `width` digits.
+pub fn hex(value: u64, width: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(value, width, .Lower)
+    std.text.from_utf8_lossy(out)
+}

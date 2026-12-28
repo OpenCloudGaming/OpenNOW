@@ -29,7 +29,7 @@ private slots:
     void configuredPqWithHeadroom()
     {
         auto value = hdrDescription();
-        for (double white : {80.0, 203.0, 500.0}) {
+        for (double white : {80.0, 203.0, 500.0, 501.0, 600.0, 999.0}) {
             value.white = white;
             const auto state = WaylandHdrOutput::stateForDescription(value);
             QVERIFY(state.supported);
@@ -71,12 +71,37 @@ private slots:
         }
     }
 
-    void sdrAndIccAreNotHdrEvidence()
+    void kwinGammaDescriptionWithHeadroom()
     {
         auto value = hdrDescription();
         value.pq = false;
-        QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
-        value = hdrDescription();
+        value.gamma22 = true;
+        value.minimum = value.targetMinimum = 0;
+        value.maximum = value.targetMaximum = 700;
+        value.white = 600;
+        const auto state = WaylandHdrOutput::stateForDescription(value);
+        QVERIFY(state.supported);
+        QVERIFY(state.targetLuminanceProvided);
+        QCOMPARE(state.whiteNits, 600.0f);
+        QCOMPARE(state.targetMaximumNits, 700.0f);
+
+        auto sdrWithTarget = value;
+        sdrWithTarget.maximum = value.white;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+        sdrWithTarget.maximum = sdrWithTarget.targetMaximum = 600;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+        sdrWithTarget.maximum = 700;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+
+        auto sdrWithoutTarget = value;
+        sdrWithoutTarget.targetLuminance = false;
+        sdrWithoutTarget.maximum = 600;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithoutTarget).supported);
+    }
+
+    void powerAndIccAreNotHdrEvidence()
+    {
+        auto value = hdrDescription();
         value.power = true;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         value = hdrDescription();
@@ -105,11 +130,14 @@ private slots:
                 QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
             }
         }
-        for (double white : {0.0, 79.0, 501.0}) {
+        for (double white : {0.0, 79.0, 1000.0, 1001.0}) {
             auto value = hdrDescription();
             value.white = white;
             QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         }
+        auto atPqLimit = hdrDescription();
+        atPqLimit.white = atPqLimit.maximum = atPqLimit.targetMaximum = 10000.0;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(atPqLimit).supported);
         auto value = hdrDescription();
         value.targetMaximum = 10001;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);

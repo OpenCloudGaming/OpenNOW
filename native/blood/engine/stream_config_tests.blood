@@ -1,0 +1,39 @@
+namespace engine
+
+/// The stream chosen for this accepted profile (none when empty) and these settings.
+priv fn chosen(profile: str, settings: str) -> str fails { std.json.Bad } {
+    let accepted = if profile.is_empty() { "" } else { ",\"negotiatedStreamProfile\":$profile" }
+    let context = protocol.SessionContext.parse("{\"session\":{\"sessionId\":\"test\",\"serverIp\":\"127.0.0.1\"$accepted},\"settings\":$settings,\"shortcuts\":{}}")?
+    let c = media_stream_config(context)
+    assert c.shortcuts == platform.StreamShortcutBindings.new()
+    "${c.codec.label()} ${c.color_quality.protocol_name()} hdr=${c.hdr} ${c.width}x${c.height}@${c.fps} ${c.bitrate_bps} vrr=${c.cloud_gsync}"
+}
+
+const DEFAULT: str = "h264 8bit_420 hdr=false 1920x1080@60 75000000 vrr=false"
+
+test "the stream follows what CloudMatch accepted, then the settings, within bounds" {
+    assert chosen(r#"{"enableCloudGsync":true}"#, r#"{"codec":"H264","resolution":"2560x1440","fps":120,"maxBitrateMbps":75,"enableCloudGsync":true}"#)? == "h264 8bit_420 hdr=false 2560x1440@120 75000000 vrr=true"
+    assert chosen(r#"{"codec":"AV1","fps":400,"colorQuality":"10bit_444"}"#, r#"{"codec":"H264","resolution":"1920x1080","fps":360,"maxBitrateMbps":0.22}"#)? == "av1 10bit_420 hdr=false 1920x1080@360 220000 vrr=false"
+    assert chosen(r#"{"resolution":"3840x2160"}"#, r#"{"resolution":"1920x1080"}"#)? == "h264 8bit_420 hdr=false 3840x2160@60 75000000 vrr=false"
+    for settings in ["{}", r#"{"resolution":"invalid"}"#, r#"{"resolution":"8192x1080","fps":-1,"maxBitrateMbps":"x"}"#] { assert chosen("", settings)? == DEFAULT }
+    // A present fps that is no number does not fall back to the setting.
+    assert chosen(r#"{"fps":null}"#, r#"{"fps":120}"#)? == DEFAULT
+}
+
+test "variable rate needs the setting and CloudMatch's consent" {
+    assert !chosen(r#"{"enableCloudGsync":false}"#, r#"{"enableCloudGsync":true}"#)?.ends_with("vrr=true")
+    assert chosen(r#"{"enableCloudGsync":true}"#, r#"{"enableCloudGsync":false,"nativeCloudGsyncMode":"forced"}"#)?.ends_with("vrr=true")
+    assert !chosen(r#"{"enableCloudGsync":true}"#, r#"{"enableCloudGsync":true,"nativeCloudGsyncMode":"disabled"}"#)?.ends_with("vrr=true")
+}
+
+test "color and HDR come from the accepted profile" {
+    let local = r#"{"enableHdr":true,"colorQuality":"8bit_420"}"#
+    for (profile, expected) in [
+        (r#"{"codec":"H265","colorQuality":"8bit_420"}"#, "h265 8bit_420 hdr=false"),
+        (r#"{"codec":"H265","colorQuality":"8bit_444"}"#, "h265 8bit_444 hdr=false"),
+        (r#"{"codec":"H265","colorQuality":"10bit_420","enableHdr":true}"#, "h265 10bit_420 hdr=true"),
+        (r#"{"codec":"HEVC","colorQuality":"10bit_444","enableHdr":true}"#, "h265 10bit_444 hdr=true"),
+        (r#"{"codec":"H265","colorQuality":"10bit_420","enableHdr":null}"#, "h265 10bit_420 hdr=false"),
+        (r#"{"codec":"H264","colorQuality":"10bit_420"}"#, "h264 8bit_420 hdr=false"),
+    ] { assert chosen(profile, local)?.starts_with(expected) }
+}

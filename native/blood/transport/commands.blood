@@ -1,0 +1,195 @@
+/// What the shell asks of the receive worker, waiting in one bounded queue. Under pressure pointer
+/// movement makes room for keys and buttons; when even that is not enough the session stops, since a
+/// lost release would leave a key held.
+namespace transport
+
+pub const COMMAND_MESSAGES: u64 = 256
+pub const COMMAND_BYTES: u64 = 65_536
+pub const COMMANDS_PER_ITERATION: u64 = 32
+
+/// Told `true` once the input was sent or dropped as movement, `false` when it cannot be.
+pub linear struct InputReply { pub sink: std.sync.Sink<bool> }
+
+pub fn InputReply.answer(move r: InputReply, delivered: bool) {
+    let InputReply { sink } = move r
+    let _ = sink.try_send(delivered)
+    sink.release()
+}
+
+pub linear enum UdpReceiverCommand {
+    SendText { text: protocol.text_input.UnicodeText, timestamp_us: u64 }
+    Pause
+    Resume
+    Recover
+    SendInput { bytes: Vec<u8>, reply: Option<InputReply> }
+    Stop { cause: NvstStopCause }
+}
+
+pub fn UdpReceiverCommand.release(move c: UdpReceiverCommand) {
+    match move c {
+        .SendText { text, .. } => text.release()
+        .SendInput { reply, .. } => { if move reply is .Some(waiting) { waiting.answer(false) } }
+        .Pause | .Resume | .Recover | .Stop { .. } => {}
+    }
+}
+
+linear struct QueuedCommand { command: UdpReceiverCommand, bytes: u64, motion: bool }
+
+linear struct Mailbox {
+    pending: Vec<QueuedCommand>
+    bytes: u64
+    stop: Option<NvstStopCause>
+    closed: bool
+    dropped_motion: u64
+    senders: u64
+}
+
+priv fn Mailbox.clear(mut m: Mailbox) {
+    let pending = std.mem.replace(mut m.pending, Vec.new_linear<QueuedCommand>())
+    pending.drain_with { move queued =>
+        let QueuedCommand { command, .. } = move queued
+        command.release()
+    }
+    m.bytes = 0
+}
+
+priv fn Mailbox.stop(mut m: Mailbox, move cause: NvstStopCause) {
+    m.stop = .Some(move cause)
+    m.closed = true
+    m.clear()
+}
+
+priv fn Mailbox.drop_motion(mut m: Mailbox, move command: UdpReceiverCommand) needs { protocol.log.LogSink } {
+    match move command {
+        .SendInput { reply, .. } => { if move reply is .Some(waiting) { waiting.answer(true) } }
+        other => other.release()
+    }
+    m.dropped_motion = m.dropped_motion.saturating_add(1)
+    if m.dropped_motion % 1024 == 1 {
+        protocol.log.log_async("WARN", "nvst-input", "admission dropped_motion=${m.dropped_motion} pending_messages=${m.pending.len()} pending_bytes=${m.bytes}")
+    }
+}
+
+pub linear struct CommandSender {
+    mailbox: Shared<std.sync.Mutex<Mailbox>>
+    /// Ends the receive thread's wait, so that a command need not sit until its next look.
+    waker: Option<std.sys.Waker>
+}
+pub linear struct CommandReceiver { mailbox: Shared<std.sync.Mutex<Mailbox>> }
+
+pub fn command_queue() -> (CommandSender, CommandReceiver) { waking_command_queue(.None) }
+
+fn waking_command_queue(move waker: Option<std.sys.Waker>) -> (CommandSender, CommandReceiver) {
+    let mailbox = Shared.new_mutex(Mailbox { pending: Vec.new_linear<QueuedCommand>(), bytes: 0, stop: .None, closed: false, dropped_motion: 0, senders: 1 })
+    let receiver = CommandReceiver { mailbox: mailbox.share() }
+    (CommandSender { mailbox: move mailbox, waker: move waker }, move receiver)
+}
+
+priv fn release_mailbox(move m: Shared<std.sync.Mutex<Mailbox>>) {
+    Shared.release_mutex_with(move m) { move mailbox =>
+        let Mailbox { pending, .. } = move mailbox
+        pending.drain_with { move queued =>
+            let QueuedCommand { command, .. } = move queued
+            command.release()
+        }
+    }
+}
+
+pub fn CommandSender.share(s: CommandSender) -> CommandSender {
+    Shared.with_mutex(s.mailbox) { mut m => m.senders += 1 }
+    CommandSender { mailbox: s.mailbox.share(), waker: share_waker(s.waker) }
+}
+
+fn share_waker(waker: Option<std.sys.Waker>) -> Option<std.sys.Waker> {
+    match waker { .Some(w) => .Some(w.share()), .None => .None }
+}
+
+/// Makes the receive thread look at what it has to do now.
+fn CommandSender.wake(s: CommandSender) { if s.waker is .Some(w) { w.wake() } }
+
+pub fn CommandSender.release(move s: CommandSender) {
+    let CommandSender { mailbox, waker } = move s
+    Shared.with_mutex(mailbox) { mut m => m.senders -= 1 }
+    release_mailbox(move mailbox)
+    if move waker is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+pub fn CommandSender.send(s: CommandSender, move command: UdpReceiverCommand) needs { protocol.log.LogSink } fails { TransportError } {
+    let bytes: u64 = 0
+    let motion = false
+    if command is .SendText { text, .. } { bytes = text.len() }
+    if command is .SendInput { bytes: packet, .. } {
+        bytes = packet.len()
+        motion = bytes <= COMMAND_BYTES && input_is_motion(packet)
+    }
+    let accepted = Shared.with_mutex(s.mailbox) { mut m => m.admit(move command, bytes, motion) }
+    s.wake()
+    if !accepted { fail .Closed }
+}
+
+priv fn Mailbox.admit(mut m: Mailbox, move command: UdpReceiverCommand, bytes: u64, motion: bool) -> bool needs { protocol.log.LogSink } {
+    if m.closed {
+        command.release()
+        return false
+    }
+    if command is .Stop { cause } {
+        m.stop(cause.clone())
+        command.release()
+        return true
+    }
+    while m.pending.len() >= COMMAND_MESSAGES || m.bytes + bytes > COMMAND_BYTES {
+        if motion {
+            m.drop_motion(move command)
+            return true
+        }
+        if m.pending.find_index(is_motion) is .Some(at) && move m.pending.try_remove(at) is .Some(evicted) {
+            let QueuedCommand { command: older, bytes: freed, .. } = move evicted
+            m.bytes -= freed
+            m.drop_motion(move older)
+            continue
+        }
+        if !(command is .SendText { .. }) { m.stop(.InputDeliveryFailed) }
+        command.release()
+        return false
+    }
+    m.bytes += bytes
+    m.pending.push_linear(QueuedCommand { command: move command, bytes, motion })
+    true
+}
+
+priv fn is_motion(queued: QueuedCommand) -> bool { queued.motion }
+
+pub linear enum Received {
+    Command { command: UdpReceiverCommand }
+    Empty
+    /// Nothing is waiting and nothing more can come.
+    Disconnected
+}
+
+pub fn CommandReceiver.try_recv(r: CommandReceiver) -> Received {
+    Shared.with_mutex(r.mailbox) { mut m =>
+        if move m.stop.take() is .Some(cause) {
+            Received.Command { command: .Stop { cause: move cause } }
+        } else if move m.pending.try_remove(0) is .Some(queued) {
+            let QueuedCommand { command, bytes, .. } = move queued
+            m.bytes -= bytes
+            Received.Command { command: move command }
+        } else if m.closed || m.senders == 0 {
+            Received.Disconnected
+        } else {
+            Received.Empty
+        }
+    }
+}
+
+pub fn CommandReceiver.release(move r: CommandReceiver) {
+    let CommandReceiver { mailbox } = move r
+    Shared.with_mutex(mailbox) { mut m =>
+        m.closed = true
+        m.clear()
+    }
+    release_mailbox(move mailbox)
+}

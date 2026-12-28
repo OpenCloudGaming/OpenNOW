@@ -1,0 +1,392 @@
+namespace hid
+
+priv const T_DEVICE: [u8; 56] = [
+    0x05, 0x01, 0x09, 0x04, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x05, 0x01,
+    0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04, 0x95, 0x01, 0x81,
+    0x42, 0x75, 0x04, 0x95, 0x01, 0x81, 0x03, 0xc0
+]
+
+priv fn t_device(slot: u8, incarnation: u64) -> GenericDevice {
+    GenericDevice { slot, incarnation, vendor: 0x044f, product: 0x0402, revision: 0x0100, interfaces: [GenericInterface { number: 2, descriptor: T_DEVICE.to_vec() }] }
+}
+
+/// A device whose descriptor could not be read.
+priv fn t_opaque_device(slot: u8, incarnation: u64) -> GenericDevice {
+    GenericDevice { interfaces: [GenericInterface { number: 2, descriptor: [] }], ..t_device(slot, incarnation) }
+}
+
+priv fn t_report(slot: u8, incarnation: u64) -> GenericReport {
+    GenericReport { slot, incarnation, interface: 2, operation: 0, error: false, bytes: [0xff, 0xa5, 0xb3] }
+}
+
+priv fn t_attach(mut s: GenericSession, devices: [GenericDevice], server_id: u8) -> u8 needs { std.sys.Stdio } {
+    let outgoing = s.reconcile(devices, true)
+    let request_id = t_attach_id(outgoing[0])
+    s.sent(outgoing[0])
+    s.handle_response(request_id, 1, 0, server_id)
+    request_id
+}
+
+/// The request ID of an attach, or 0 for anything else.
+priv fn t_attach_id(entry: GenericOutbound) -> u8 { if entry is .Attach { request_id, .. } { request_id } else { 0 } }
+
+priv fn t_released_bytes(entry: GenericOutbound) -> Vec<u8> { if entry is .Report { bytes, release: true, .. } { bytes.clone() } else { [] } }
+
+priv fn t_goes_to(entry: Option<GenericOutbound>, id: u8) -> bool { entry is .Some(.Report { device_id, .. }) && device_id == id }
+
+priv fn t_is_detach(entries: [GenericOutbound], id: u8) -> bool { entries.len() == 1 && entries[0] == .Detach(id) }
+
+priv fn t_output_incarnation(s: GenericSession, device_id: u8) -> u64 { if s.output(device_id, 2, 0, [1]) is .Some(output) { output.incarnation } else { 0 } }
+
+test "admission requires a sent attach and verified response" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let outgoing = session.reconcile([t_device(0, 1)], true)
+        assert session.report(t_report(0, 1)).is_none()
+        session.handle_response(10, 1, 0, 20)
+        assert session.report(t_report(0, 1)).is_none()
+        session.sent(outgoing[0])
+        session.handle_response(10, 1, 0, 20)
+        assert t_goes_to(session.report(t_report(0, 1)), 20)
+        session.handle_response(10, 1, 1, 255)
+        assert session.report(t_report(0, 1)).is_some()
+    }
+}
+
+test "control one admits regardless of the opaque response dword" {
+    provide { std.sys.Stdio.Null } {
+        for opaque in [0u32, 0xfu32, std.u32.MAX] {
+            let session = GenericSession.new(1)
+            let outgoing = session.reconcile([t_device(0, 1)], true)
+            session.sent(outgoing[0])
+            session.handle_response(10, 1, opaque, 20)
+            assert t_goes_to(session.report(t_report(0, 1)), 20)
+        }
+    }
+}
+
+test "pause releases only forwarded reports and resume uses next poll" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 21)
+        let .Some(outgoing) = session.report(t_report(0, 1)) else {
+            assert false
+            return
+        }
+        assert session.set_capture(false).is_empty()
+        assert session.set_capture(true).is_empty()
+        session.sent(outgoing)
+        let release = session.set_capture(false)
+        assert t_released_bytes(release[0]) == [0, 0xa5, 0xb8]
+        assert session.report(t_report(0, 1)).is_none()
+        session.sent(release[0])
+        assert session.set_capture(true).is_empty()
+        let resumed = session.report(t_report(0, 1))
+        assert resumed is .Some(.Report { release: false, .. })
+    }
+}
+
+test "release tracks each forwarded report id and interface separately" {
+    provide { std.sys.Stdio.Null } {
+        let fields = T_DEVICE[6..55]
+        let numbered: Vec<u8> = T_DEVICE[..6].to_vec()
+        for id in [1u8, 2u8] {
+            numbered.push(0x85)
+            numbered.push(id)
+            for byte in fields { numbered.push(byte) }
+        }
+        numbered.push(0xc0)
+        let source = GenericDevice {
+            interfaces: [GenericInterface { number: 2, descriptor: numbered.clone() }, GenericInterface { number: 3, descriptor: numbered }], ..t_device(0, 1)
+        }
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [source], 22)
+        let inputs: Vec<(u8, Vec<u8>)> = [(3, [1, 0xbb, 0x33, 0x53]), (2, [2, 0xaa, 0x22, 0x43]), (2, [1, 0xff, 0x11, 0x33])]
+        for input in inputs {
+            let .Some(outgoing) = session.report(GenericReport { interface: input.0, bytes: input.1.clone(), ..t_report(0, 1) }) else {
+                assert false
+                return
+            }
+            session.sent(outgoing)
+        }
+        let released = session.set_capture(false)
+        assert released.len() == 3
+        assert t_released_bytes(released[0]) == [1, 0, 0x11, 0x38]
+        assert t_released_bytes(released[1]) == [2, 0, 0x22, 0x48]
+        assert t_released_bytes(released[2]) == [1, 0, 0x33, 0x58]
+        assert released[2] is .Report { interface: 3, .. }
+    }
+}
+
+test "descriptor mismatched report is forwarded but release detaches" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 22)
+        let .Some(outgoing) = session.report(GenericReport { bytes: [1], ..t_report(0, 1) }) else {
+            assert false
+            return
+        }
+        session.sent(outgoing)
+        assert t_is_detach(session.set_capture(false), 22)
+    }
+}
+
+test "invalid descriptor passes through then detaches and reattaches" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_opaque_device(0, 1)], 21)
+        let .Some(outgoing) = session.report(t_report(0, 1)) else {
+            assert false
+            return
+        }
+        session.sent(outgoing)
+        let paused = session.set_capture(false)
+        assert t_is_detach(paused, 21)
+        session.sent(paused[0])
+        let resumed = session.set_capture(true)
+        assert t_attach_id(resumed[0]) == 11
+        assert session.report(t_report(0, 1)).is_none()
+        session.sent(resumed[0])
+        session.handle_response(10, 1, 0, 22)
+        assert session.report(t_report(0, 1)).is_none()
+        session.handle_response(11, 1, 0, 22)
+        assert session.report(t_report(0, 1)).is_some()
+    }
+}
+
+test "fallback resume may reuse server id for the same source incarnation" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_opaque_device(0, 1)], 22)
+        let paused = session.set_capture(false)
+        assert t_is_detach(paused, 22)
+        assert session.set_capture(true).is_empty()
+        session.sent(paused[0])
+        let resumed = session.reconcile([t_opaque_device(0, 1)], true)
+        session.sent(resumed[0])
+        session.handle_response(11, 1, 0xf, 22)
+        assert session.report(t_report(0, 1)).is_some()
+        assert t_output_incarnation(session, 22) == 1
+    }
+}
+
+test "removal releases before detach and old incarnations do not resurrect" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 21)
+        let .Some(outgoing) = session.report(t_report(0, 1)) else {
+            assert false
+            return
+        }
+        session.sent(outgoing)
+        let retired = session.reconcile([t_device(0, 2)], true)
+        assert !t_released_bytes(retired[0]).is_empty()
+        assert retired[1] == .Detach(21)
+        assert t_attach_id(retired[2]) == 11
+        session.sent(retired[2])
+        session.handle_response(10, 1, 0, 30)
+        assert session.report(t_report(0, 1)).is_none()
+        assert session.report(t_report(0, 2)).is_none()
+        session.handle_response(11, 1, 0, 22)
+        assert session.report(t_report(0, 2)).is_some()
+        assert t_is_detach(session.retire_all(), 22)
+        assert session.report(t_report(0, 2)).is_none()
+        let restarted = GenericSession.new(1)
+        assert t_attach(mut restarted, [t_device(0, 2)], 22) == 10
+    }
+}
+
+test "late response to retired pending attach only schedules cleanup" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let outgoing = session.reconcile([t_device(0, 1)], true)
+        session.sent(outgoing[0])
+        let none: Vec<GenericDevice> = []
+        assert session.reconcile(none, false).is_empty()
+        session.handle_response(10, 1, 0, 22)
+        assert t_is_detach(session.reconcile(none, false), 22)
+        assert session.report(t_report(0, 1)).is_none()
+    }
+}
+
+test "retired server ids cannot route stale output to a replacement" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 22)
+        let outgoing = session.reconcile([t_device(0, 2)], true)
+        session.sent(outgoing[1])
+        session.handle_response(11, 1, 0, 22)
+        assert t_output_incarnation(session, 22) == 0
+        assert session.report(t_report(0, 2)).is_none()
+        assert t_is_detach(session.reconcile([t_device(0, 2)], true), 22)
+    }
+}
+
+test "queued detach then fresh attach allows assigned id reuse on reconnect" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 10)
+        let .Some(stale_output) = session.output(10, 2, 0, [1]) else {
+            assert false
+            return
+        }
+        let outgoing = session.reconcile([t_device(0, 2)], true)
+        assert outgoing[0] == .Detach(10)
+        assert t_attach_id(outgoing[1]) == 11
+        assert t_output_incarnation(session, 10) == 0
+        session.sent(outgoing[0])
+        assert t_output_incarnation(session, 10) == 0
+        session.sent(outgoing[1])
+        assert t_output_incarnation(session, 10) == 0
+        session.handle_response(11, 1, 0xf, 10)
+        assert t_output_incarnation(session, 10) == 2
+        assert session.report(t_report(0, 1)).is_none()
+        assert session.report(t_report(0, 2)).is_some()
+        let runtime = GenericRuntime.new()
+        let replaced = try runtime.replace_inventory([t_device(0, 2)])
+        runtime.bind_session(1)
+        runtime.set_capture(true)
+        let pushed = try runtime.push_output(stale_output)
+        GenericRuntime.release(move runtime)
+        assert replaced.is_ok()
+        assert pushed is .Err(GenericError.StaleSource)
+    }
+}
+
+test "deferred pending cleanup cannot detach a newly admitted replacement" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let first = session.reconcile([t_device(0, 1)], true)
+        session.sent(first[0])
+        let second = session.reconcile([t_device(0, 2)], true)
+        session.sent(second[0])
+        session.handle_response(10, 1, 0, 22)
+        session.handle_response(11, 1, 0, 22)
+        assert session.report(t_report(0, 2)).is_none()
+        let cleanup = session.reconcile([t_device(0, 2)], true)
+        assert t_is_detach(cleanup, 22)
+        assert session.reconcile([t_device(0, 2)], true).is_empty()
+        session.sent(cleanup[0])
+        let retry = session.reconcile([t_device(0, 2)], true)
+        assert t_attach_id(retry[0]) == 12
+        session.sent(retry[0])
+        assert t_output_incarnation(session, 22) == 0
+        session.handle_response(11, 1, 0, 22)
+        assert t_output_incarnation(session, 22) == 0
+        session.handle_response(12, 1, 0xf, 22)
+        assert t_output_incarnation(session, 22) == 2
+        assert session.reconcile([t_device(0, 2)], true).is_empty()
+    }
+}
+
+test "acknowledgement for attach queued before cleanup requires a fresh retry" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let first = session.reconcile([t_device(0, 1)], true)
+        session.sent(first[0])
+        let second = session.reconcile([t_device(0, 2)], true)
+        session.sent(second[0])
+        session.handle_response(10, 1, 0, 22)
+        let cleanup = session.reconcile([t_device(0, 2)], true)
+        assert t_is_detach(cleanup, 22)
+        session.sent(cleanup[0])
+        session.handle_response(11, 1, 0, 22)
+        assert t_output_incarnation(session, 22) == 0
+        let retry = session.reconcile([t_device(0, 2)], true)
+        assert retry.len() == 1
+        assert t_attach_id(retry[0]) == 12
+        session.sent(retry[0])
+        session.handle_response(12, 1, 0, 22)
+        assert t_output_incarnation(session, 22) == 2
+        assert session.reconcile([t_device(0, 2)], true).is_empty()
+    }
+}
+
+test "refusal invalid ids and duplicate server ids are fail closed" {
+    provide { std.sys.Stdio.Null } {
+        let answers: Vec<(u8, u8)> = [(0, 22), (1, 9), (1, 255)]
+        for answer in answers {
+            let session = GenericSession.new(1)
+            let outgoing = session.reconcile([t_device(0, 1)], true)
+            session.sent(outgoing[0])
+            session.handle_response(10, answer.0, 0, answer.1)
+            assert session.report(t_report(0, 1)).is_none()
+            session.handle_response(10, 1, 0, 22)
+            assert session.reconcile([t_device(0, 1)], true).is_empty()
+            assert session.report(t_report(0, 1)).is_none()
+        }
+        let session = GenericSession.new(1)
+        let outgoing = session.reconcile([t_device(0, 1), t_device(1, 2)], true)
+        for entry in outgoing { session.sent(entry) }
+        session.handle_response(10, 1, 0, 22)
+        session.handle_response(11, 1, 0, 22)
+        assert session.report(t_report(0, 1)).is_some()
+        assert session.report(t_report(1, 2)).is_none()
+    }
+}
+
+test "request ids never reuse and exhaust at 254" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(0)
+        for incarnation in 1u64..=245 {
+            let outgoing = session.reconcile([t_device(0, incarnation)], true)
+            assert t_attach_id(outgoing[0]).to_u64() == incarnation + 9
+            session.sent(outgoing[0])
+            session.handle_response((incarnation + 9).to_u8(), 0, 0, 255)
+        }
+        assert session.reconcile([t_device(0, 246)], true).is_empty()
+        assert session.report(t_report(0, 246)).is_none()
+    }
+}
+
+test "fault is sticky until inventory incarnation changes" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 22)
+        let .Some(outgoing) = session.report(t_report(0, 1)) else {
+            assert false
+            return
+        }
+        session.sent(outgoing)
+        assert session.fault(0, 99).is_empty()
+        let fault = session.fault(0, 1)
+        assert !t_released_bytes(fault[0]).is_empty()
+        assert fault[1] == .Detach(22)
+        assert session.reconcile([t_device(0, 1)], true).is_empty()
+        assert session.report(t_report(0, 1)).is_none()
+        assert t_attach_id(session.reconcile([t_device(0, 2)], true)[0]) == 11
+    }
+}
+
+test "outputs require admission capture interface and valid get length" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 7)], 22)
+        for operation in [0u8, 1u8, 2u8, 3u8, 4u8] {
+            let bytes: Vec<u8> = if operation == 2 || operation == 3 { [0, 0, 1] } else { [0, 1] }
+            let output = session.output(22, 2, operation, bytes)
+            assert output is .Some(found) && found.incarnation == 7
+        }
+        let bad: Vec<Vec<u8>> = [[], [0, 0], [0, 0, 0], [0, 1, 1]]
+        for bytes in bad { assert session.output(22, 2, 2, bytes).is_none() }
+        assert session.output(22, 2, 5, [1]).is_none()
+        assert session.output(22, 3, 0, [1]).is_none()
+        assert session.output(23, 2, 0, [1]).is_none()
+        assert session.output(22, 2, 0, t_filled(0, 257)).is_none()
+        let _ = session.set_capture(false)
+        assert session.output(22, 2, 0, [1]).is_none()
+    }
+}
+
+test "empty error control replies pass through without becoming release state" {
+    provide { std.sys.Stdio.Null } {
+        let session = GenericSession.new(1)
+        let _ = t_attach(mut session, [t_device(0, 1)], 22)
+        for operation in [0u8, 1u8, 2u8, 3u8, 4u8, 5u8] {
+            let outgoing = session.report(GenericReport { operation, error: true, bytes: [], ..t_report(0, 1) })
+            assert outgoing.is_some() == (operation >= 1 && operation <= 4)
+            if outgoing is .Some(sent) { session.sent(sent) }
+        }
+        assert session.set_capture(false).is_empty()
+    }
+}

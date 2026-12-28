@@ -1,0 +1,181 @@
+namespace protocol
+
+priv fn json(text: str) -> std.json.Value { parse_value(text) ?? .Str("test JSON does not parse") }
+
+priv fn encoded_codec(codec: CodecCapability) -> std.json.Value { json(std.json.encode(codec)) }
+
+priv fn h265() -> CodecCapability {
+    CodecCapability {
+        codec: "h265"
+        available: true
+        color_qualities: .None
+        hdr_color_qualities: .None
+        hdr_supported: .None
+        max_decode_dimensions: .None
+        reason: .None
+    }
+}
+
+priv fn parses(text: str) -> bool { (try Command.parse(text)).is_ok() }
+
+test "graphics adapter index serializes codec profiles without an empty reason" {
+    let decoding = GraphicsAdapterCapability {
+        name: "Intel(R) HD Graphics 620"
+        active: false
+        codecs: ["h264", "h265"]
+        h265_main10: true
+        reason: .None
+    }
+    assert std.json.encode(decoding) == r#"{"name":"Intel(R) HD Graphics 620","active":false,"codecs":["h264","h265"],"h265Main10":true}"#
+    let discrete = GraphicsAdapterCapability {
+        name: "NVIDIA GeForce MX110"
+        active: true
+        codecs: []
+        h265_main10: false
+        reason: .Some("no supported hardware decoder profile")
+    }
+    assert std.json.encode(discrete) == r#"{"name":"NVIDIA GeForce MX110","active":true,"codecs":[],"h265Main10":false,"reason":"no supported hardware decoder profile"}"#
+}
+
+test "exact HDR profiles serialize independently of SDR formats" {
+    let codec = h265()
+    codec.color_qualities = .Some(["10bit_420", "10bit_444"])
+    codec.hdr_color_qualities = .Some(["10bit_420"])
+    codec.hdr_supported = .Some(true)
+    assert std.json.encode(codec) == r#"{"codec":"h265","available":true,"colorQualities":["10bit_420","10bit_444"],"hdrColorQualities":["10bit_420"],"hdrSupported":true}"#
+    codec.hdr_color_qualities = .Some([])
+    assert encoded_codec(codec).get_view("hdrColorQualities") is .Some(list) && list.is_array() && list.len() == 0
+    codec.hdr_color_qualities = .None
+    assert encoded_codec(codec).get_view("hdrColorQualities") is .None
+    assert encoded_codec(codec).get_view("maxDecodeDimensions") is .None
+    codec.max_decode_dimensions = .Some(DecodeDimensions { width: 4096, height: 2304 })
+    assert encoded_codec(codec).get_view("maxDecodeDimensions") is .Some(size) && size.encode() == r#"{"height":2304,"width":4096}"#
+}
+
+test "HDR capabilities distinguish unknown, supported and unsupported" {
+    let codec = h265()
+    assert encoded_codec(codec).get_view("hdrSupported") is .None
+    for supported in [false, true] {
+        codec.hdr_supported = .Some(supported)
+        let value = encoded_codec(codec)
+        assert value.get_view("hdrSupported") is .Some(field) && field.as_bool() == .Some(supported)
+        assert value.get_view("colorQualities") is .None
+    }
+}
+
+test "recovery stop is an explicit boolean and defaults to a user stop" {
+    let stop = Command.parse(r#"{"id":"stop","type":"stop"}"#)?
+    assert !stop.recovery
+    let recovery = Command.parse(r#"{"id":"stop","type":"stop","recovery":true}"#)?
+    assert recovery.recovery
+    assert !parses(r#"{"id":"stop","type":"stop","recovery":"true"}"#)
+}
+
+test "audio mute command accepts only boolean states" {
+    let on = Command.parse(r#"{"id":"mute","type":"setAudioMuted","muted":true}"#)?
+    assert on.muted == .Some(true)
+    let off = Command.parse(r#"{"id":"mute","type":"setAudioMuted","muted":false}"#)?
+    assert off.muted == .Some(false)
+    for muted in ["\"true\"", "1", "{}", "[]"] {
+        assert !parses("{\"id\":\"mute\",\"type\":\"setAudioMuted\",\"muted\":$muted}")
+    }
+}
+
+test "replay settings are opt-in and bounded, and commands are additive" {
+    let defaults = ReplayBufferConfig.from_settings(json("{}"))
+    assert defaults == ReplayBufferConfig { enabled: false, duration_secs: 30, memory_bytes: 256 * 1024 * 1024 }
+    for enabled in ["false", "\"true\"", "1", "null"] {
+        assert !ReplayBufferConfig.from_settings(json("{\"replayBufferEnabled\":$enabled}")).enabled
+    }
+    for (given, seconds, memory) in [("-1", 15u64, 64u64), ("5", 15, 64), ("100", 100, 100), ("999", 120, 512), ("18446744073709551615", 120, 512), ("60.0", 30, 256)] {
+        let config = ReplayBufferConfig.from_settings(json("{\"replayBufferEnabled\":true,\"replayBufferSeconds\":$given,\"replayBufferMemoryMiB\":$given}"))
+        assert config == ReplayBufferConfig { enabled: true, duration_secs: seconds, memory_bytes: memory * 1024 * 1024 }
+    }
+    let save = Command.parse(r#"{"id":"clip-1","type":"clip-save","outputPath":"/clips/game.mkv"}"#)?
+    assert save.output_path == .Some("/clips/game.mkv")
+    let stop = Command.parse(r#"{"id":"stop-1","type":"replay-stop"}"#)?
+    assert stop.kind == "replay-stop"
+}
+
+test "audio output device defaults and preserves exact names" {
+    for settings in ["{}", r#"{"audioOutputDevice":""}"#] {
+        assert AudioOutputDevice.from_settings(json(settings))?.device_name() is .None
+    }
+    let selected = AudioOutputDevice.from_settings(json(r#"{"audioOutputDevice":" USB Speakers — 音声 "}"#))?
+    assert selected.device_name() is .Some(name) && name == " USB Speakers — 音声 "
+}
+
+test "audio output device rejects invalid names and types" {
+    for value in ["null", "1", "true", "[]", "{}", r#""a\u0000b""#] {
+        assert (try AudioOutputDevice.from_settings(json("{\"audioOutputDevice\":$value}"))).is_err()
+    }
+    let name = ""
+    for _ in 0..512u64 { name.push("é") }
+    assert (try AudioOutputDevice.new(name)).is_ok()
+    name.push("é")
+    assert (try AudioOutputDevice.new(name)).is_err()
+}
+
+test "forward-compatible commands parse" {
+    let command = Command.parse(r#"{"id":"1","type":"start","context":{"session":{"sessionId":"session"}},"futureField":true}"#)?
+    assert command.kind == "start" && command.context is .Some(_)
+}
+
+test "a surface takes its defaults field by field" {
+    let command = Command.parse(r#"{"id":"1","type":"surface","surface":{"rect":{"x":-1,"y":2,"width":3,"height":4}}}"#)?
+    let .Some(surface) = command.surface else { fail std.json.Bad { at: 0, field: .None, expected: "surface", found: .Missing } }
+    assert surface.rect == .Some(RenderSurfaceRect { x: -1, y: 2, width: 3, height: 4 })
+    assert surface.device_scale_factor == 1.0 && !surface.visible && surface.window_handle is .None
+}
+
+test "messages carry sorted members and leave out an absent id" {
+    assert error(.None, "invalid-command", "bad JSON").encode() == r#"{"code":"invalid-command","message":"bad JSON","type":"error"}"#
+    assert error(.Some("7"), "c", "m").encode() == r#"{"code":"c","id":"7","message":"m","type":"error"}"#
+    assert response("1", "ok").encode() == r#"{"id":"1","type":"ok"}"#
+    assert event("log", json(r#"{"z":1,"a":2,"type":"other"}"#)).encode() == r#"{"a":2,"type":"log","z":1}"#
+    assert event("log", .Null).encode() == r#"{"type":"log"}"#
+}
+
+test "recording completion is tagged by kind" {
+    let cut: RecordingCompletion = .Cut { reason: .QueueOverflow }
+    assert std.json.encode(cut) == r#"{"kind":"cut","reason":"queue-overflow"}"#
+    assert std.json.encode(RecordingCompletion.Complete) == r#"{"kind":"complete"}"#
+    assert std.json.decode<RecordingCompletion>(r#"{"reason":"interrupted","kind":"cut"}"#)? == .Cut { reason: .Interrupted }
+}
+
+test "values read as serde_json reads them" {
+    assert parse_value(r#"{"b":1,"a":[1.50,-0,1e2],"b":{"d":2,"c":3}}"#)?.encode() == r#"{"a":[1.5,-0.0,100.0],"b":{"c":3,"d":2}}"#
+    assert (try parse_value("[1e400]")).is_err()
+    assert (try parse_value("[1] x")).is_err()
+}
+
+test "half a surrogate pair is refused as serde_json refuses it" {
+    for text in [r#"["\ud800"]"#, r#"["\uDFFF"]"#, r#"["\ud800x"]"#, r#"["\ud800\n"]"#, r#"["\ud800\u0041"]"#, r#"["\ud800\ud800\udc00"]"#, r#"["\udc00\ud800"]"#, r#"{"\ud800":1}"#, r#"{"a":"\ud800","a":1}"#] {
+        assert (try parse_value(text)).is_err()
+        assert (try Command.parse(std.bytes.of_str("{\"id\":\"1\",\"type\":\"start\",\"context\":$text}"))).is_err()
+    }
+    assert (try Command.parse(r#"{"id":"\ud800","type":"start"}"#)).is_err()
+    assert parse_value(r#"["\ud83e\uddab\uD83E\uDDAB","\\ud800","\ud7ff\ue000"]"#)?.encode() == "[\"🦫🦫\",\"\\\\ud800\",\"\u{d7ff}\u{e000}\"]"
+}
+
+test "session context round-trips required and forward-compatible fields" {
+    let fixture = json(r#"{"session":{"sessionId":"synthetic-session","subSessionId":"synthetic-subsession","serverIp":"127-0-0-1.synthetic.invalid","iceServers":[],"mediaConnectionInfo":{"ip":"198.51.100.20","port":18784,"usage":17,"futureEndpointField":true},"connectionInfo":[{"ip":"198.51.100.10","port":443,"usage":14,"protocol":1,"resourcePath":"/nvst/"},{"ip":"198.51.100.20","port":48322,"usage":16,"protocol":1,"appLevelProtocol":6,"resourcePath":"rtsps://198.51.100.20:48322/session","futureConnectionField":true}],"futureSessionField":"preserved"},"settings":{"codec":"H264","fps":60},"shortcuts":{"stopStream":"Ctrl+Shift+Q"},"futureContextField":42}"#)
+    let context = SessionContext.from_value(fixture.clone())?
+    assert context.session.session_id == "synthetic-session"
+    assert context.extra.get("futureContextField") is .Some(v) && v.as_u64() == .Some(42)
+    assert canonical(context.to_value())? == fixture
+}
+
+test "session context refuses missing and mistyped members" {
+    for text in [
+        "[]"
+        r#"{"session":{},"settings":{},"shortcuts":{}}"#
+        r#"{"session":{"sessionId":"a","serverIp":"b"},"settings":{}}"#
+        r#"{"session":{"sessionId":1,"serverIp":"b"},"settings":{},"shortcuts":{}}"#
+        r#"{"session":{"sessionId":"a","serverIp":"b","connectionInfo":[{"port":4294967296,"usage":1}]},"settings":{},"shortcuts":{}}"#
+        r#"{"session":{"sessionId":"a","serverIp":"b","mediaConnectionInfo":{"port":1}},"settings":{},"shortcuts":{}}"#
+    ] {
+        assert (try SessionContext.parse(text)).is_err()
+    }
+    assert (try SessionContext.parse(r#"{"session":{"sessionId":"a","serverIp":"b","subSessionId":null},"settings":null,"shortcuts":[]}"#)).is_ok()
+}

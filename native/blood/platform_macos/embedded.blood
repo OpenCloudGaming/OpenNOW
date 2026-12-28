@@ -1,0 +1,613 @@
+/// Embedded output: converts decoded frames inside Qt's own Metal command buffer.
+namespace platform_macos
+
+pub const MAX_RETAINED_FRAME_SLOTS: u32 = 8
+
+priv const EMBEDDED_SHADERS: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertexOut {
+    float4 position [[position]];
+    float2 texcoord;
+};
+
+struct ConversionParameters {
+    float sample_scale;
+    float luma_offset;
+    float luma_scale;
+    float chroma_offset;
+    float chroma_scale;
+    float red_cr;
+    float green_cb;
+    float green_cr;
+    float blue_cb;
+};
+
+vertex VertexOut embedded_video_vertex(uint vertex_id [[vertex_id]]) {
+    const float2 positions[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    const float2 texcoords[3] = { float2(0.0, 1.0), float2(2.0, 1.0), float2(0.0, -1.0) };
+    VertexOut out;
+    out.position = float4(positions[vertex_id], 0.0, 1.0);
+    out.texcoord = texcoords[vertex_id];
+    return out;
+}
+
+float3 embedded_video_rgb(
+    texture2d<float> luma,
+    texture2d<float> chroma,
+    float2 uv,
+    constant ConversionParameters &parameters) {
+    constexpr sampler linear_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float y = luma.sample(linear_sampler, uv).r * parameters.sample_scale;
+    float2 cbcr = chroma.sample(linear_sampler, uv).rg * parameters.sample_scale;
+    y = (y - parameters.luma_offset) * parameters.luma_scale;
+    cbcr = (cbcr - parameters.chroma_offset) * parameters.chroma_scale;
+    float3 rgb = float3(
+        y + parameters.red_cr * cbcr.y,
+        y + parameters.green_cb * cbcr.x + parameters.green_cr * cbcr.y,
+        y + parameters.blue_cb * cbcr.x);
+    return saturate(rgb);
+}
+
+fragment float4 embedded_video_fragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> luma [[texture(0)]],
+    texture2d<float> chroma [[texture(1)]],
+    constant ConversionParameters &parameters [[buffer(0)]],
+    constant float2 &controls [[buffer(1)]]) {
+    float3 center = embedded_video_rgb(luma, chroma, in.texcoord, parameters);
+    if (controls.x == 0.0 && controls.y == 0.0) {
+        return float4(center, 1.0);
+    }
+    float2 texel = max(1.0 / float2(luma.get_width(), luma.get_height()), float2(1.0 / 8192.0));
+    float3 blur = (
+        embedded_video_rgb(luma, chroma, in.texcoord + float2(texel.x, 0.0), parameters) +
+        embedded_video_rgb(luma, chroma, in.texcoord - float2(texel.x, 0.0), parameters) +
+        embedded_video_rgb(luma, chroma, in.texcoord + float2(0.0, texel.y), parameters) +
+        embedded_video_rgb(luma, chroma, in.texcoord - float2(0.0, texel.y), parameters)) * 0.25;
+    float3 denoised = mix(center, blur, clamp(controls.y, 0.0, 1.0));
+    return float4(clamp(denoised + (denoised - blur) * controls.x, float3(0.0), float3(1.0)), 1.0);
+}
+"#
+
+@derive(Copy, Eq)
+pub enum BiPlanarFormat { Nv12Video, Nv12Full, P010Video, P010Full, P410Video, P410Full }
+
+pub fn BiPlanarFormat.from_pixel_format(pixel_format: u32) -> Option<BiPlanarFormat> {
+    if pixel_format == PIXEL_FORMAT_420V { return .Some(.Nv12Video) }
+    if pixel_format == PIXEL_FORMAT_420F { return .Some(.Nv12Full) }
+    if pixel_format == PIXEL_FORMAT_X420 { return .Some(.P010Video) }
+    if pixel_format == PIXEL_FORMAT_XF20 { return .Some(.P010Full) }
+    if pixel_format == PIXEL_FORMAT_X444 { return .Some(.P410Video) }
+    if pixel_format == PIXEL_FORMAT_XF44 { return .Some(.P410Full) }
+    .None
+}
+
+pub fn BiPlanarFormat.bit_depth(f: BiPlanarFormat) -> VideoBitDepth {
+    match f { .Nv12Video | .Nv12Full => .Eight, _ => .Ten }
+}
+
+/// Metal pixel formats of the luma and chroma planes.
+pub fn BiPlanarFormat.plane_formats(f: BiPlanarFormat) -> (u64, u64) {
+    if f.bit_depth() == .Eight { (PIXEL_R8, PIXEL_RG8) } else { (PIXEL_R16, PIXEL_RG16) }
+}
+
+pub fn BiPlanarFormat.output_format(f: BiPlanarFormat) -> MetalFrameFormat {
+    if f.bit_depth() == .Eight { .Rgba8Unorm } else { .Rgb10a2Unorm }
+}
+
+pub fn BiPlanarFormat.parameters(f: BiPlanarFormat, color_space: VideoColorSpace) -> ConversionParameters {
+    ConversionParameters.new(f.bit_depth(), f == .Nv12Full || f == .P010Full || f == .P410Full, color_space)
+}
+
+pub fn BiPlanarFormat.chroma_divisor(f: BiPlanarFormat) -> u64 {
+    match f { .P410Video | .P410Full => 1, _ => 2 }
+}
+
+pub fn MetalFrameFormat.pixel_format(f: MetalFrameFormat) -> u64 {
+    match f { .Rgba8Unorm => PIXEL_RGBA8, .Rgb10a2Unorm => PIXEL_RGB10A2, .Rgba16Float => PIXEL_RGBA16_FLOAT }
+}
+
+pub fn MetalFrameFormat.pipeline_index(f: MetalFrameFormat) -> u64 {
+    match f { .Rgba8Unorm => 0, .Rgb10a2Unorm => 1, .Rgba16Float => 2 }
+}
+
+pub fn MetalFrameFormat.name(f: MetalFrameFormat) -> str {
+    match f { .Rgba8Unorm => "Rgba8Unorm", .Rgb10a2Unorm => "Rgb10a2Unorm", .Rgba16Float => "Rgba16Float" }
+}
+
+pub fn VideoColorSpace.name(c: VideoColorSpace) -> str { match c { .Bt601 => "Bt601", .Bt709 => "Bt709", .Bt2020 => "Bt2020" } }
+pub fn VideoTransfer.name(t: VideoTransfer) -> str { match t { .Sdr => "Sdr", .Pq => "Pq" } }
+
+pub shareable extern service ColorKeys {
+    fn attachment(buffer: Ref, key: Ref, mode: Option<std.ffi.Ptr<u32>>) -> Option<Ref> = "CVBufferGetAttachment";
+    fn string_length(string: Ref) -> i64 = "CFStringGetLength";
+    fn string_bytes(string: Ref, move range: CfRange, encoding: u32, loss: u8, external: u8, @ptr mut bytes: [u8], capacity: i64, mut used: i64) -> i64 = "CFStringGetBytes";
+    @c_symbol("kCVImageBufferYCbCrMatrixKey") fn matrix() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferYCbCrMatrix_ITU_R_601_4") fn matrix_601() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferYCbCrMatrix_ITU_R_709_2") fn matrix_709() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferYCbCrMatrix_ITU_R_2020") fn matrix_2020() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferTransferFunctionKey") fn transfer() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferTransferFunction_ITU_R_709_2") fn transfer_709() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferTransferFunction_sRGB") fn transfer_srgb() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ") fn transfer_pq() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferColorPrimariesKey") fn primaries() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferColorPrimaries_ITU_R_709_2") fn primaries_709() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferColorPrimaries_ITU_R_2020") fn primaries_2020() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferColorPrimaries_EBU_3213") fn primaries_ebu() -> std.ffi.Ptr<Ref>;
+    @c_symbol("kCVImageBufferColorPrimaries_SMPTE_C") fn primaries_smpte_c() -> std.ffi.Ptr<Ref>;
+}
+
+/// A CoreFoundation string's text, or `.None` when it is longer than `limit` UTF-8 bytes.
+pub fn string_text(string: Ref, limit: u64) -> Option<str> needs { ColorKeys } {
+    let length = ColorKeys.string_length(string)
+    let bytes: Vec<u8> = Vec.filled(limit, 0)
+    let used: i64 = 0
+    let converted = ColorKeys.string_bytes(string, CfRange { location: 0, length }, 0x0800_0100, 0, 0, mut bytes, limit.to_i64(), mut used)
+    if converted != length || used < 0 { return .None }
+    (try std.text.from_utf8_slice(bytes[0..used.to_u64()])).ok()
+}
+
+priv fn is_constant(value: Ref, symbol: std.ffi.Ptr<Ref>) -> bool needs { Cf } { Cf.equal(value, constant(symbol)) != 0 }
+
+pub fn frame_color_space(frame: DecodedFrame) -> VideoColorSpace needs { Cf, ColorKeys } fails { BackendError } {
+    let .Some(matrix) = ColorKeys.attachment(frame.image, constant(ColorKeys.matrix()), .None) else { return frame.color_space }
+    if Cf.type_of(matrix) != Cf.string_type() { fail .Metal("VideoToolbox returned an invalid YCbCr matrix attachment") }
+    if is_constant(matrix, ColorKeys.matrix_601()) { return .Bt601 }
+    if is_constant(matrix, ColorKeys.matrix_709()) { return .Bt709 }
+    if is_constant(matrix, ColorKeys.matrix_2020()) { return .Bt2020 }
+    fail .Metal("unsupported VideoToolbox YCbCr matrix: ${string_text(matrix, 256) ?? "unreadable"}")
+}
+
+/// The transfer function to show this frame with. The frame's own metadata wins over what the
+/// session negotiated, but never turns an SDR session into HDR.
+pub fn validate_frame_color(frame: DecodedFrame, matrix: VideoColorSpace) -> VideoTransfer needs { Cf, ColorKeys } fails { BackendError } {
+    let transfer = frame.transfer
+    if ColorKeys.attachment(frame.image, constant(ColorKeys.transfer()), .None) is .Some(value) {
+        if is_constant(value, ColorKeys.transfer_pq()) {
+            transfer = .Pq
+        } else if is_constant(value, ColorKeys.transfer_709()) || is_constant(value, ColorKeys.transfer_srgb()) {
+            transfer = .Sdr
+        } else {
+            fail .Metal("VideoToolbox returned an unsupported transfer function")
+        }
+    }
+    let pq = transfer == .Pq
+    if pq && frame.transfer != .Pq { fail .Metal("VideoToolbox returned PQ HDR for a session that did not negotiate HDR") }
+    if (matrix == .Bt2020) != pq {
+        fail .Metal("only BT.2020 PQ HDR and BT.601/709 SDR are supported: negotiated=${frame.color_space.name()}/${frame.transfer.name()}, matrix=${matrix.name()}, transfer=${transfer.name()}")
+    }
+    if ColorKeys.attachment(frame.image, constant(ColorKeys.primaries()), .None) is .Some(value) {
+        let valid = if pq {
+            is_constant(value, ColorKeys.primaries_2020())
+        } else {
+            is_constant(value, ColorKeys.primaries_709()) || is_constant(value, ColorKeys.primaries_ebu()) || is_constant(value, ColorKeys.primaries_smpte_c())
+        }
+        if !valid { fail .Metal("VideoToolbox color primaries conflict with the frame transfer function") }
+    } else if transfer != frame.transfer {
+        fail .Metal("VideoToolbox changed the frame transfer function without explicit color primaries")
+    }
+    transfer
+}
+
+/// Live Metal objects of Qt's current QRhi frame. The command buffer must be open for encoding.
+@derive(Copy, Eq)
+pub struct AdoptedMetalContext {
+    pub device: u64
+    pub command_buffer: u64
+    pub upscale_width: u32
+    pub upscale_height: u32
+    pub upscale_sharpness: u32
+    pub upscale_denoise: u32
+}
+
+@derive(Copy, Eq)
+pub struct MetalRecordedFrame {
+    pub texture: u64
+    pub format: MetalFrameFormat
+    pub color_space: VideoColorSpace
+    pub transfer: VideoTransfer
+    pub width: u32
+    pub height: u32
+    pub frame_slot: u32
+    pub generation: u64
+    pub presentation_time_ns: u64
+}
+
+/// Hands the newest decoded frame to Qt's render thread. A handle: release each share.
+pub linear struct EmbeddedFrameProducer {
+    priv mailbox: LatestMailbox<DecodedFrame>
+    priv state: Shared<Mutex<Option<MetalState>>>
+    priv sequence: Shared<Atomic<u64>>
+    priv telemetry: Telemetry
+}
+
+pub fn EmbeddedFrameProducer.new(move mailbox: LatestMailbox<DecodedFrame>, move telemetry: Telemetry) -> EmbeddedFrameProducer {
+    EmbeddedFrameProducer { mailbox: move mailbox, state: Shared.new_mutex(.None), sequence: Shared.new_atomic(0), telemetry: move telemetry }
+}
+
+pub fn EmbeddedFrameProducer.share(p: EmbeddedFrameProducer) -> EmbeddedFrameProducer {
+    EmbeddedFrameProducer { mailbox: p.mailbox.share(), state: p.state.share(), sequence: p.sequence.share(), telemetry: p.telemetry.share() }
+}
+
+pub fn EmbeddedFrameProducer.acquire_latest(p: EmbeddedFrameProducer) -> Option<MetalFrame> {
+    let .Some(frame) = p.mailbox.take() else { return .None }
+    let sequence = p.sequence.with { value => value.fetch_add(1, .AcqRel) } + 1
+    .Some(MetalFrame { frame, state: p.state.share(), telemetry: p.telemetry.share(), sequence })
+}
+
+/// Releases device-bound caches after Qt has invalidated and drained its scene graph.
+pub fn EmbeddedFrameProducer.release_graphics_resources(p: EmbeddedFrameProducer) needs { Cf, Metal } {
+    let old: Option<MetalState> = .None
+    p.state.with_mutex { mut held => std.mem.swap(mut held, mut old) }
+    if old is .Some(state) { MetalState.release(state) }
+}
+
+pub fn EmbeddedFrameProducer.release(move p: EmbeddedFrameProducer) needs { Cf, Metal } {
+    let EmbeddedFrameProducer { mailbox, state, sequence, telemetry } = move p
+    if LatestMailbox.release(move mailbox) is .Some(frame) { DecodedFrame.release(move frame) }
+    release_state(move state)
+    Shared.release_atomic(move sequence)
+    Telemetry.release(move telemetry)
+}
+
+priv fn release_state(move state: Shared<Mutex<Option<MetalState>>>) needs { Cf, Metal } {
+    let left: Option<MetalState> = .None
+    Shared.release_mutex_with(move state) { move last => std.mem.swap(mut left, mut last) }
+    if left is .Some(old) { MetalState.release(old) }
+}
+
+pub linear struct MetalFrame {
+    priv frame: DecodedFrame
+    priv state: Shared<Mutex<Option<MetalState>>>
+    priv telemetry: Telemetry
+    priv sequence: u64
+}
+
+pub fn MetalFrame.width(f: MetalFrame) -> u32 { f.frame.width }
+pub fn MetalFrame.height(f: MetalFrame) -> u32 { f.frame.height }
+pub fn MetalFrame.sequence(f: MetalFrame) -> u64 { f.sequence }
+
+pub fn MetalFrame.presentation_time_ns(f: MetalFrame) -> u64 {
+    if f.frame.timestamp_100ns <= 0 { return 0 }
+    let units = f.frame.timestamp_100ns.to_u64()
+    if units > std.u64.MAX / 100 { std.u64.MAX } else { units * 100 }
+}
+
+fn clamp_u32(value: u64, fallback: u32) -> u32 { if value > 0xffff_ffff { fallback } else { value.to_u32() } }
+
+pub fn MetalFrame.release(move f: MetalFrame) needs { Cf, Metal } {
+    let MetalFrame { frame, state, telemetry, sequence: _ } = move f
+    DecodedFrame.release(move frame)
+    release_state(move state)
+    Telemetry.release(move telemetry)
+}
+
+pub fn validate_frame_slot(frame_slot: u32) fails { BackendError } {
+    if frame_slot >= MAX_RETAINED_FRAME_SLOTS { fail .Metal("Metal frame slot $frame_slot exceeds the eight-slot limit") }
+}
+
+/// Records IOSurface plane sampling and YUV-to-RGB conversion into a retained slot texture.
+/// Creates no command queue and neither commits nor waits. Call it before Qt begins the render
+/// pass that samples the texture, and reuse a slot only once Qt has retired its earlier GPU work.
+pub fn MetalFrame.record(f: MetalFrame, adopted: AdoptedMetalContext, frame_slot: u32) -> MetalRecordedFrame needs { Cf, Media, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Stdio } fails { BackendError } {
+    if adopted.device == 0 || adopted.command_buffer == 0 { fail .Metal("Qt supplied a null Metal device or command buffer") }
+    validate_frame_slot(frame_slot)?
+    let device = Ref { raw: adopted.device }
+    let outcome: Result<MetalRecordedFrame, BackendError> = f.state.with_mutex { mut held => try record_held(mut held, f, device, adopted, frame_slot) }
+    let recorded = outcome?
+    f.telemetry.counters.with { c => count(c.video_metal_submitted, 1) }
+    MetalRecordedFrame { presentation_time_ns: f.presentation_time_ns(), ..recorded }
+}
+
+/// Records with the state of Qt's current device, replacing one made for an earlier device.
+priv fn record_held(mut held: Option<MetalState>, f: MetalFrame, device: Ref, adopted: AdoptedMetalContext, frame_slot: u32) -> MetalRecordedFrame needs { Cf, Media, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Stdio } fails { BackendError } {
+    let current: Option<MetalState> = .None
+    std.mem.swap(mut held, mut current)
+    let state = match move current {
+        .Some(found) => if found.device == device {
+            move found
+        } else {
+            MetalState.release(move found)
+            MetalState.new(device, f.telemetry)?
+        }
+        .None => MetalState.new(device, f.telemetry)?
+    }
+    let recorded: Result<MetalRecordedFrame, BackendError> = try state.record(f.frame, Ref { raw: adopted.command_buffer }, frame_slot, adopted)
+    held = .Some(move state)
+    recorded?
+}
+
+/// The texture the conversion renders into for one frame slot, and the scaler built for it.
+@derive(Copy)
+priv struct FrameSlot {
+    output: Option<Ref> = .None
+    scaler: Option<SpatialSlot> = .None
+}
+
+/// `resources` is `.None` when MetalFX refused this configuration, so it is not asked again.
+@derive(Copy)
+priv struct SpatialSlot {
+    config: SpatialConfig
+    resources: Option<SpatialResources>
+}
+
+/// What completion handlers report into. The state and every recorded frame count as `users`, and
+/// the last one out frees it, so a frame the GPU finishes after the state is gone still counts.
+priv linear struct FrameContext {
+    users: Atomic<u64>
+    telemetry: Telemetry
+    scaling_failed: Atomic<bool>
+}
+
+/// Everything bound to one Metal device. Released and rebuilt when Qt recreates its device.
+pub struct MetalState {
+    priv device: Ref
+    priv library: Ref
+    priv cache: Ref
+    priv context: u64
+    priv pipelines: [Option<Ref>; 3]
+    priv slots: [FrameSlot; 8]
+    priv spatial_supported: Option<bool>
+    priv spatial_initialization_reported: bool
+    priv generation: u64
+}
+
+pub fn MetalState.new(device: Ref, telemetry: Telemetry) -> MetalState needs { Cf, Metal } fails { BackendError } {
+    let library = make_library(device, EMBEDDED_SHADERS)?
+    errdefer Cf.release(library)
+    let cache = make_texture_cache(device)?
+    errdefer Cf.release(cache)
+    let context = match move std.hot.try_box_new_shared<FrameContext>(FrameContext { users: Atomic.new(1), telemetry: telemetry.share(), scaling_failed: Atomic.new(false) }) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            FrameContext.release(move refused)
+            fail .Metal("failed to allocate the Metal completion context")
+        }
+    }
+    let _ = Cf.retain(device)
+    MetalState {
+        device
+        library
+        cache
+        context
+        pipelines: [.None, .None, .None]
+        slots: [FrameSlot {}; 8]
+        spatial_supported: .None
+        spatial_initialization_reported: false
+        generation: 0
+    }
+}
+
+priv fn FrameContext.release(move c: FrameContext) {
+    let FrameContext { users: _, telemetry, scaling_failed: _ } = move c
+    Telemetry.release(move telemetry)
+}
+
+priv fn leave_context(handle: u64) {
+    let last = with_context<FrameContext, bool>(handle) { c => c.users.fetch_sub(1, .AcqRel) == 1 }
+    if last != .Some(true) { return }
+    match move std.hot.try_box_into_inner<FrameContext>(handle) {
+        .Some(context) => FrameContext.release(move context)
+        .None => ()
+    }
+}
+
+pub fn MetalState.release(move s: MetalState) needs { Cf, Metal } {
+    for slot in s.slots {
+        if slot.output is .Some(texture) { Cf.release(texture) }
+        if slot.scaler is .Some(scaler) { scaler.release() }
+    }
+    for pipeline in s.pipelines { if pipeline is .Some(made) { Cf.release(made) } }
+    Metal.cache_flush(s.cache, 0)
+    Cf.release(s.cache)
+    Cf.release(s.library)
+    Cf.release(s.device)
+    leave_context(s.context)
+}
+
+priv fn SpatialSlot.release(s: SpatialSlot) needs { Cf } {
+    if s.resources is .Some(resources) { resources.release() }
+}
+
+fn MetalState.record(mut s: MetalState, frame: DecodedFrame, command: Ref, frame_slot: u32, adopted: AdoptedMetalContext) -> MetalRecordedFrame needs { Cf, Media, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Stdio } fails { BackendError } {
+    let image = frame.image
+    if Media.plane_count(image) != 2 { fail .Metal("VideoToolbox returned a non-bi-planar pixel buffer") }
+    if Media.surface(image).is_none() { fail .Metal("VideoToolbox returned a pixel buffer without IOSurface backing") }
+    let .Some(format) = BiPlanarFormat.from_pixel_format(Media.pixel_format(image)) else { fail .Metal("VideoToolbox returned neither NV12, P010 nor P410") }
+    let matrix = frame_color_space(frame)?
+    let transfer = validate_frame_color(frame, matrix)?
+    let output_format: MetalFrameFormat = if transfer == .Pq { .Rgba16Float } else { format.output_format() }
+    let pipeline = s.pipeline(output_format)?
+    let width = Media.plane_width(image, 0)
+    let height = Media.plane_height(image, 0)
+    let chroma_width = Media.plane_width(image, 1)
+    let chroma_height = Media.plane_height(image, 1)
+    let divisor = format.chroma_divisor()
+    if width == 0 || height == 0 || chroma_width != half_up(width, divisor) || chroma_height != half_up(height, divisor) {
+        fail .Metal("VideoToolbox returned invalid chroma plane geometry")
+    }
+    let (luma_format, chroma_format) = format.plane_formats()
+    let luma_plane = make_plane_texture(s.cache, image, luma_format, width, height, 0)?
+    defer Cf.release(luma_plane)
+    let chroma_plane = make_plane_texture(s.cache, image, chroma_format, chroma_width, chroma_height, 1)?
+    defer Cf.release(chroma_plane)
+    let .Some(luma) = Metal.cv_texture(luma_plane) else { fail .Metal("failed to get Metal luma texture") }
+    let .Some(chroma) = Metal.cv_texture(chroma_plane) else { fail .Metal("failed to get Metal chroma texture") }
+
+    let spatial = s.spatial_resources(frame_slot, SpatialConfig.new(width, height, adopted.upscale_width, adopted.upscale_height, output_format))
+    let output = if spatial is .Some(resources) { resources.input } else { s.output_texture(frame_slot, output_format, width, height)? }
+    let controls = if spatial.is_some() { SpatialControls.new(adopted.upscale_sharpness, adopted.upscale_denoise) } else { SpatialControls.new(0, 0) }
+
+    let held: Vec<Ref> = [image, luma_plane, chroma_plane, luma, chroma, output]
+    if spatial is .Some(resources) {
+        held.push(resources.scaler)
+        held.push(resources.output)
+    }
+    let resources_in_use = hold_for(command, held)?
+
+    let .Some(pass) = Metal.pass_descriptor(Metal.pass_descriptor_class()) else { fail .Metal("failed to create embedded Metal render pass") }
+    let attachment = first_attachment(pass)?
+    Metal.set_texture(attachment, output)
+    Metal.set_load_action(attachment, LOAD_DONT_CARE)
+    Metal.set_store_action(attachment, STORE)
+    let .Some(encoder) = Metal.render_encoder(command, pass) else { fail .Metal("failed to create embedded Metal encoder") }
+    Metal.set_pipeline(encoder, pipeline)
+    Metal.set_fragment_texture(encoder, luma, 0)
+    Metal.set_fragment_texture(encoder, chroma, 1)
+    Metal.set_conversion(encoder, format.parameters(matrix), 36, 0)
+    Metal.set_controls(encoder, controls, 8, 1)
+    Metal.set_viewport(encoder, MtlViewport { x: 0.0, y: 0.0, width: width.to_f64(), height: height.to_f64() })
+    Metal.draw(encoder, TRIANGLE, 0, 3)
+    Metal.end_encoding(encoder)
+
+    let shown = output
+    if spatial is .Some(resources) {
+        if resources.encode(command) {
+            shown = resources.output
+        } else {
+            let _ = with_context<FrameContext, ()>(s.context) { c => c.scaling_failed.store(true, .Release) }
+            std.sys.Stdio.eprintln("MetalFX encoding failed; using normal conversion until graphics recreation")
+        }
+    }
+    let context = s.context
+    let scaling = spatial.is_some()
+    let done = Metal.block { finished =>
+        frame_finished(finished, resources_in_use, context, scaling)
+        leave_context(context)
+    }
+    let _ = with_context<FrameContext, ()>(context) { c => let _ = c.users.fetch_add(1, .AcqRel) }
+    Metal.on_completed(command, done)
+    objc.block_release(move done)
+    s.generation = std.u64.wrapping_add(s.generation, 1)
+    MetalRecordedFrame {
+        texture: shown.raw
+        format: output_format
+        color_space: matrix
+        transfer
+        width: clamp_u32(Metal.width(shown), 0xffff_ffff)
+        height: clamp_u32(Metal.height(shown), 0xffff_ffff)
+        frame_slot
+        generation: s.generation
+        presentation_time_ns: 0
+    }
+}
+
+priv fn half_up(value: u64, divisor: u64) -> u64 requires divisor > 0 { value / divisor + value % divisor }
+
+/// Runs on a Metal thread once the GPU has finished with, or given up on, one command buffer.
+priv fn frame_finished(command: Ref, resources_in_use: Ref, context: u64, scaling: bool) needs { Metal, std.sys.Stdio } {
+    Metal.list_clear(resources_in_use)
+    if Metal.status(command) == COMMAND_COMPLETED {
+        let _ = with_context<FrameContext, ()>(context) { c =>
+            c.telemetry.counters.with { counters => count(counters.video_metal_completed, 1) }
+            c.telemetry.failures.metal_succeeded()
+        }
+        return
+    }
+    let message = error_text(Metal.error(command), "Qt Metal command buffer failed without an error description")
+    let first = with_context<FrameContext, bool>(context) { c =>
+        c.telemetry.counters.with { counters => count(counters.video_present_errors, 1) }
+        if scaling {
+            !c.scaling_failed.swap(true, .AcqRel)
+        } else {
+            let _ = c.telemetry.failures.metal_failed(message)
+            false
+        }
+    }
+    if first == .Some(true) { std.sys.Stdio.eprintln("Qt command buffer failed with MetalFX enabled; disabling optional scaling: $message") }
+}
+
+/// The slot's own render target, kept while its size and format still fit.
+fn MetalState.output_texture(mut s: MetalState, frame_slot: u32, format: MetalFrameFormat, width: u64, height: u64) -> Ref needs { Cf, Metal } fails { BackendError } {
+    let slot = frame_slot.to_u64()
+    if s.slots[slot].output is .Some(texture) {
+        if Metal.width(texture) == width && Metal.height(texture) == height && Metal.pixel_format(texture) == format.pixel_format() { return texture }
+        s.slots[slot].output = .None
+        Cf.release(texture)
+    }
+    let .Some(texture) = make_texture(s.device, format.pixel_format(), width, height, USAGE_RENDER_TARGET | USAGE_SHADER_READ, STORAGE_PRIVATE) else {
+        fail .Metal("failed to create embedded ${format.name()} texture")
+    }
+    s.slots[slot].output = .Some(texture)
+    texture
+}
+
+/// `.None` means show this frame without scaling.
+fn MetalState.spatial_resources(mut s: MetalState, frame_slot: u32, wanted: Option<SpatialConfig>) -> Option<SpatialResources> needs { Cf, MetalFx, ObjcHost, std.sys.Stdio } {
+    let slot = frame_slot.to_u64()
+    let failed = with_context<FrameContext, bool>(s.context) { c => c.scaling_failed.load(.Acquire) } ?? true
+    let .Some(config) = wanted else {
+        s.drop_scaler(slot)
+        return .None
+    }
+    if failed {
+        s.drop_scaler(slot)
+        return .None
+    }
+    let supported = match s.spatial_supported {
+        .Some(known) => known
+        .None => {
+            let found = spatial_supported(s.device)
+            if !found { std.sys.Stdio.eprintln("MetalFX spatial scaling unavailable for this OS/device; using normal conversion") }
+            s.spatial_supported = .Some(found)
+            found
+        }
+    }
+    if !supported { return .None }
+    if s.slots[slot].scaler is .Some(held) {
+        if held.config == config { return held.resources }
+        s.drop_scaler(slot)
+    }
+    let resources = SpatialResources.new(s.device, config)
+    s.slots[slot].scaler = .Some(SpatialSlot { config, resources })
+    if resources.is_none() && !s.spatial_initialization_reported {
+        s.spatial_initialization_reported = true
+        std.sys.Stdio.eprintln("MetalFX spatial resources unavailable for ${config.input_width}x${config.input_height} to ${config.output_width}x${config.output_height} ${config.format.name()}; using normal conversion")
+    }
+    resources
+}
+
+fn MetalState.drop_scaler(mut s: MetalState, slot: u64) needs { Cf } {
+    if s.slots[slot].scaler is .Some(held) {
+        s.slots[slot].scaler = .None
+        held.release()
+    }
+}
+
+fn MetalState.pipeline(mut s: MetalState, format: MetalFrameFormat) -> Ref needs { Cf, Metal } fails { BackendError } {
+    let index = format.pipeline_index()
+    if s.pipelines[index] is .Some(made) { return made }
+    let made = make_pipeline(s.device, s.library, "embedded_video_vertex", "embedded_video_fragment", format.pixel_format()) catch {
+        error => match error {
+            .Metal(message) => fail .Metal("failed to create ${format.name()} pipeline: $message")
+            _ => fail error
+        }
+    }
+    s.pipelines[index] = .Some(made)
+    made
+}
+
+/// Whether this Mac can import a decoded frame into Metal and render it. Takes the frame.
+pub fn probe_frame_import(move frame: DecodedFrame) -> bool needs { Cf, Media, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Stdio } fails { BackendError } {
+    defer DecodedFrame.release(move frame)
+    let .Some(device) = Metal.system_device() else { return false }
+    defer Cf.release(device)
+    let .Some(queue) = Metal.new_queue(device) else { return false }
+    defer Cf.release(queue)
+    let telemetry = Telemetry.new()
+    defer Telemetry.release(move telemetry)
+    let recorded: Result<bool, BackendError> = objc.with_autorelease_pool() { try probe_record(device, queue, frame, telemetry) }
+    recorded?
+}
+
+priv fn probe_record(device: Ref, queue: Ref, frame: DecodedFrame, telemetry: Telemetry) -> bool needs { Cf, Media, Metal, ColorKeys, MetalFx, ObjcHost, std.sys.Stdio } fails { BackendError } {
+    let .Some(command) = Metal.command_buffer(queue) else { return false }
+    let state = MetalState.new(device, telemetry)?
+    defer MetalState.release(move state)
+    let _ = state.record(frame, command, 0, AdoptedMetalContext { device: device.raw, command_buffer: command.raw, upscale_width: 0, upscale_height: 0, upscale_sharpness: 0, upscale_denoise: 0 })?
+    Metal.commit(command)
+    Metal.wait(command)
+    Metal.status(command) == COMMAND_COMPLETED
+}

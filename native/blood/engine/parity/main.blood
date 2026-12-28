@@ -1,0 +1,9 @@
+/// Answers the cases on standard input: `loop` or `rtsp` names the kind.
+namespace engine.parity
+
+pub fn main() fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "loop" { engine.parity.session_loop.run()? } else { engine.parity.rtsp.run()? }
+    } }
+}

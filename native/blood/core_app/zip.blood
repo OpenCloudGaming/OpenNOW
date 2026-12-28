@@ -1,0 +1,381 @@
+/// Reads ZIP archives by the rules of the Rust crate `zip` 9.0.5, which the updater shipped with: the
+/// last usable end record wins, data before the archive shifts every offset, the last of two entries
+/// with one name wins, and the central directory is trusted over the local headers.
+namespace core_app.zip
+
+pub struct Entry {
+    pub name: Vec<u8>
+    pub size: u64
+    /// The Unix file type and permissions, when the archive records them.
+    pub mode: Option<u32>
+    priv encrypted: bool
+    priv method: u16
+    priv crc: u32
+    priv compressed: u64
+    priv header_start: u64
+}
+
+priv const LOCAL_HEADER: u32 = 0x0403_4b50
+priv const CENTRAL_HEADER: u32 = 0x0201_4b50
+priv const END: u32 = 0x0605_4b50
+priv const END64: u32 = 0x0606_4b50
+priv const LOCATOR64: u32 = 0x0706_4b50
+priv const MAX32: u64 = 0xffff_ffff
+/// How far from the end of the file an end record is looked for.
+priv const END_SEARCH: u64 = 65_572
+priv const WINDOW: u64 = 1024
+
+priv fn invalid(message: str) -> core_app.Failure { core_app.Failure.new("invalid Zip archive: $message") }
+
+priv fn unsupported(message: str) -> core_app.Failure { core_app.Failure.new("unsupported Zip archive: $message") }
+
+priv fn too_short() -> core_app.Failure { core_app.Failure.new("i/o error: failed to fill whole buffer") }
+
+priv fn u16_at(data: [u8], at: u64) -> u64 { std.bytes.load_u16_le(data, at).to_u64() }
+
+priv fn u32_at(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+
+priv fn signature_at(data: [u8], at: u64, signature: u32) -> bool {
+    at <= data.len() && data.len() - at >= 4 && std.bytes.load_u32_le(data, at) == signature
+}
+
+/// Walks the end record signatures from the back of the file in overlapping windows.
+priv struct EndFinder {
+    cursor: u64
+    found: Option<u64>
+    low: u64
+    high: u64
+}
+
+priv fn EndFinder.next(mut finder: EndFinder, data: [u8]) -> Option<u64> {
+    loop {
+        if finder.cursor < finder.low || finder.cursor >= finder.high { return .None }
+        let limit = finder.found ?? std.num.min<u64>(finder.cursor + WINDOW, finder.high)
+        let at = limit
+        while at >= finder.cursor + 4 {
+            at -= 1
+            if signature_at(data, at - 3, END) {
+                finder.found = .Some(at - 3)
+                return .Some(at - 3)
+            }
+        }
+        finder.found = .None
+        if finder.cursor == finder.low {
+            finder.low = finder.high
+            return .None
+        }
+        let back = if finder.cursor + 3 > WINDOW { finder.cursor + 3 - WINDOW } else { 0 }
+        finder.cursor = std.num.max<u64>(back, finder.low)
+        continue
+    }
+}
+
+priv struct Directory {
+    archive_offset: u64
+    offset: u64
+    count: u64
+    count_here: u64
+    disk: u64
+    directory_disk: u64
+}
+
+/// The next end record that describes a directory, with the ZIP64 record it points to.
+priv fn next_directory(data: [u8], mut finder: EndFinder) -> Directory fails { core_app.Failure } {
+    let problem: Option<core_app.Failure> = .None
+    while finder.next(data) is .Some(end) {
+        if data.len() - end < 22 {
+            if problem is .None { problem = .Some(invalid("Unexpected end of zip::format::blocks::Zip32CDEBlock")) }
+            continue
+        }
+        if data.len() - end - 22 < u16_at(data, end + 20) {
+            if problem is .None { problem = .Some(invalid("EOCD comment exceeds file boundary")) }
+            continue
+        }
+        let files = u16_at(data, end + 10)
+        let offset = u32_at(data, end + 16)
+        let zip64 = files == 0xffff || u32_at(data, end + 12) == MAX32 || offset == MAX32
+        if zip64 && end >= 20 && signature_at(data, end - 20, LOCATOR64) {
+            match try directory64(data, end - 20) {
+                .Ok(directory) => return directory
+                .Err(e) => problem = .Some(e)
+            }
+            continue
+        }
+        if files == 0 && offset <= end || files != 0 && offset < end {
+            let start: Option<u64> = if files == 0 { .Some(end) } else { find_forward(data, offset, end, CENTRAL_HEADER) }
+            if start is .Some(at) {
+                return Directory {
+                    archive_offset: at - offset
+                    offset
+                    count: u16_at(data, end + 8)
+                    count_here: 0
+                    disk: u16_at(data, end + 4)
+                    directory_disk: u16_at(data, end + 6)
+                }
+            }
+            problem = .Some(invalid("No CDFH found"))
+        } else {
+            problem = .Some(invalid("Invalid CDFH offset in EOCD"))
+        }
+    }
+    fail problem ?? invalid("Could not find EOCD")
+}
+
+priv fn directory64(data: [u8], locator: u64) -> Directory fails { core_app.Failure } {
+    let disk = u32_at(data, locator + 4)
+    let wanted = std.bytes.load_u64_le(data, locator + 8)
+    if wanted >= locator { fail invalid("Invalid EOCD64 Locator CD offset") }
+    if u32_at(data, locator + 16) > 1 { fail invalid("Multi-disk ZIP files are not supported") }
+    let from = wanted
+    let seen = false
+    while find_forward(data, from, locator, END64) is .Some(at) {
+        seen = true
+        from = at + 4
+        if data.len() - at < 56 { continue }
+        let record = std.bytes.load_u64_le(data, at + 4)
+        if record < 40 || locator - at < 52 || record != locator - at - 12 || u32_at(data, at + 20) != disk { continue }
+        let count = std.bytes.load_u64_le(data, at + 32)
+        let offset = std.bytes.load_u64_le(data, at + 48)
+        if offset > at || count > (at - offset) / 46 { continue }
+        return Directory {
+            archive_offset: at - wanted
+            offset
+            count
+            count_here: std.bytes.load_u64_le(data, at + 24)
+            disk: u32_at(data, at + 16)
+            directory_disk: disk
+        }
+    }
+    fail invalid(if seen { "Invalid EOCD64: inconsistent number of files" } else { "Could not find EOCD64" })
+}
+
+priv fn find_forward(data: [u8], start: u64, end: u64, signature: u32) -> Option<u64> {
+    let at = start
+    while at + 4 <= end {
+        if std.bytes.load_u32_le(data, at) == signature { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The headers read so far from one directory start. End records that name the same start share it, so a
+/// later one goes on where an earlier one stopped.
+priv struct Chain {
+    start: u64
+    headers: Vec<u64>
+    next: u64
+    problem: Option<core_app.Failure>
+}
+
+/// The entries in directory order. Nothing they contain is read yet.
+pub fn read_directory(data: [u8]) -> Vec<Entry> fails { core_app.Failure } {
+    let low = if data.len() > END_SEARCH { data.len() - END_SEARCH } else { 0 }
+    let first = if data.len() > WINDOW { data.len() - WINDOW } else { 0 }
+    let finder = EndFinder { cursor: std.num.max<u64>(first, low), found: .None, low, high: data.len() }
+    let chains: Vec<Chain> = []
+    let problem: Option<core_app.Failure> = .None
+    loop {
+        let directory = next_directory(data, mut finder) catch { e => fail problem ?? e }
+        match move (try read_entries(data, directory, mut chains)) {
+            .Ok(entries) => return entries
+            .Err(e) => problem = .Some(e)
+        }
+        continue
+    }
+}
+
+priv fn read_entries(data: [u8], directory: Directory, mut chains: Vec<Chain>) -> Vec<Entry> fails { core_app.Failure } {
+    if directory.count_here > directory.count {
+        fail invalid("ZIP64 footer indicates more files on this disk than in the whole archive")
+    }
+    if directory.disk != directory.directory_disk { fail unsupported("Support for multi-disk files is not implemented") }
+    let start = directory.offset + directory.archive_offset
+    let index = chains.find_index { chain => chain.start == start } ?? chains.len()
+    if index == chains.len() { chains.push(Chain { start, headers: [], next: start, problem: .None }) }
+    read_headers(data, mut chains[index], directory.count)?
+    let entries: Vec<Entry> = []
+    let places: std.Map<Vec<u8>, u64> = std.Map.new()
+    let all = std.mem.replace(mut chains[index].headers, [])
+    chains[index].headers = all[directory.count..].to_vec()
+    for header in all[0..directory.count] {
+        let entry = read_entry(data, header) catch { e => {
+            chains[index].problem = .Some(e.clone())
+            chains[index].next = header
+            fail e
+        } }
+        if entry.header_start > std.u64.MAX - directory.archive_offset { fail invalid("Archive header is too large") }
+        entry.header_start += directory.archive_offset
+        match places.get_view(entry.name) {
+            .Some(place) => entries[place.clone()] = move entry
+            .None => {
+                places.insert(entry.name.clone(), entries.len())
+                entries.push(move entry)
+            }
+        }
+    }
+    entries
+}
+
+priv fn read_headers(data: [u8], mut chain: Chain, count: u64) fails { core_app.Failure } {
+    if chain.headers.len() >= count { return }
+    if chain.problem is .Some(e) { fail e.clone() }
+    while chain.headers.len() < count {
+        let at = chain.next
+        let short = at > data.len() || data.len() - at < 46
+        if short || !signature_at(data, at, CENTRAL_HEADER) {
+            let e = invalid(if short { "Unexpected end of zip::format::blocks::ZipCentralEntryBlock" } else { "Invalid Central Directory header" })
+            chain.problem = .Some(e.clone())
+            fail e
+        }
+        chain.next = at + 46 + u16_at(data, at + 28) + u16_at(data, at + 30) + u16_at(data, at + 32)
+        chain.headers.push(at)
+    }
+}
+
+priv fn read_entry(data: [u8], at: u64) -> Entry fails { core_app.Failure } {
+    let name_end = at + 46 + u16_at(data, at + 28)
+    let extra_end = name_end + u16_at(data, at + 30)
+    if extra_end + u16_at(data, at + 32) > data.len() { fail invalid("Variable-length field extends beyond file boundary") }
+    let entry = Entry {
+        name: data[at + 46..name_end].to_vec()
+        size: u32_at(data, at + 24)
+        mode: unix_mode(data[at + 5], std.bytes.load_u32_le(data, at + 38))
+        encrypted: data[at + 8] & 1 != 0
+        method: std.bytes.load_u16_le(data, at + 10)
+        crc: std.bytes.load_u32_le(data, at + 16)
+        compressed: u32_at(data, at + 20)
+        header_start: u32_at(data, at + 42)
+    }
+    read_extra(data[name_end..extra_end], mut entry)?
+    entry
+}
+
+priv fn unix_mode(system: u8, attributes: u32) -> Option<u32> {
+    if attributes == 0 { return .None }
+    let mode = (attributes >> 16) & 0o170777
+    if system == 3 { return .Some(mode) }
+    if system != 0 { return if attributes >> 16 == 0 { .None } else { .Some(mode) } }
+    let dos: u32 = if attributes & 0x10 != 0 { 0o040775 } else { 0o100664 }
+    .Some(if attributes & 1 != 0 { dos & 0o177555 } else { dos })
+}
+
+priv fn read_extra(extra: [u8], mut entry: Entry) fails { core_app.Failure } {
+    let large_size = entry.size == MAX32
+    let large_compressed = entry.compressed == MAX32
+    let large_offset = entry.header_start == MAX32
+    let size = entry.size
+    let compressed = entry.compressed
+    let name_crc = std.hash.crc32(entry.name)
+    let at: u64 = 0
+    while extra.len() - at >= 2 {
+        let id = u16_at(extra, at)
+        if extra.len() - at < 4 {
+            match id {
+                0x0001 | 0x000a | 0x5455 | 0x6375 | 0x7075 | 0x9901 | 0xa11e => ()
+                _ => return
+            }
+            let shown = "Extra field 0x"
+            shown.push_hex_u64_upper(id, 4)
+            fail invalid("$shown header truncated")
+        }
+        let length = u16_at(extra, at + 2)
+        at += 4
+        let left = extra.len() - at
+        match id {
+            0x0001 => {
+                let field = extra[at..at + std.num.min<u64>(length, left)]
+                let read: u64 = 0
+                if large_size || large_compressed {
+                    entry.size = if large_size { next_u64(field, mut read)? } else { size }
+                    entry.compressed = if large_compressed { next_u64(field, mut read)? } else { compressed }
+                }
+                if large_offset { entry.header_start = next_u64(field, mut read)? }
+                at += field.len()
+            }
+            0x000a => {
+                if length != 32 { fail unsupported("NTFS extra field has an unsupported length") }
+                if left < 6 { fail too_short() }
+                if u16_at(extra, at + 4) != 1 { fail unsupported("NTFS extra field has an unsupported attribute tag") }
+                if left < 8 { fail too_short() }
+                if u16_at(extra, at + 6) != 24 { fail unsupported("NTFS extra field has an unsupported attribute size") }
+                if left < 32 { fail too_short() }
+                at += 32
+            }
+            0x5455 => {
+                if length == 0 { fail invalid("Extended timestamp field is empty") }
+                if left == 0 || length >= 5 && left < 5 { fail too_short() }
+                if left < length { fail invalid("unexpected EOF in central header of Extended Timestamp extra field") }
+                at += length
+            }
+            0x6375 | 0x7075 => {
+                if left < 5 { fail too_short() }
+                if length < 5 { fail invalid("Unicode extra field is too small") }
+                if left < length { fail too_short() }
+                let text = extra[at + 5..at + length]
+                if id == 0x7075 && std.bytes.load_u32_le(extra, at + 1) == name_crc && (try std.bytes.to_str(text)).is_ok() {
+                    entry.name = text.to_vec()
+                }
+                at += length
+            }
+            _ => {
+                if left < length { fail invalid("Extra field content truncated") }
+                at += length
+            }
+        }
+    }
+}
+
+priv fn next_u64(field: [u8], mut at: u64) -> u64 fails { core_app.Failure } {
+    if field.len() - at < 8 { fail invalid("ZIP64 extra field truncated") }
+    at += 8
+    std.bytes.load_u64_le(field, at - 8)
+}
+
+/// The entry's name, read as code page 437 when it is not UTF-8.
+pub fn Entry.name_text(entry: Entry) -> str {
+    if (try std.bytes.to_str(entry.name)) is .Ok(name) { return name }
+    let high: Vec<std.text.Char> = []
+    for c in CP437.chars() { high.push(c) }
+    let out = ""
+    for byte in entry.name { out.push_char(if byte < 0x80 { std.text.Char(byte.to_u32()) } else { high[(byte - 0x80).to_u64()] }) }
+    out
+}
+
+pub fn Entry.is_directory(entry: Entry) -> bool {
+    let length = entry.name.len()
+    length > 0 && (entry.name[length - 1] == '/' || entry.name[length - 1] == '\\')
+}
+
+/// The entry's stored bytes, after the checks that need no decoding.
+pub fn Entry.open(entry: Entry, data: [u8]) -> [u8] from { data } fails { core_app.Failure } {
+    let at = entry.header_start
+    if at > std.i64.MAX.to_u64() { fail core_app.Failure.new("i/o error: Invalid argument (os error 22)") }
+    if at > data.len() || data.len() - at < 30 { fail invalid("Unexpected end of zip::format::blocks::ZipLocalEntryBlock") }
+    if !signature_at(data, at, LOCAL_HEADER) { fail invalid("Invalid local file header") }
+    if entry.encrypted { fail unsupported("Password required to decrypt file") }
+    if entry.method != 0 && entry.method != 8 { fail core_app.Failure.new("compression method not supported: ${entry.method}") }
+    let start = std.num.min<u64>(at + 30 + u16_at(data, at + 26) + u16_at(data, at + 28), data.len())
+    data[start..start + std.num.min<u64>(entry.compressed, data.len() - start)]
+}
+
+/// The decoded bytes of what [[Entry.open]] returned. They may be fewer than `entry.size`, never more.
+pub fn Entry.decode(entry: Entry, stored: [u8]) -> Vec<u8> fails { core_app.Failure } {
+    let limit = if entry.size == std.u64.MAX { entry.size } else { entry.size + 1 }
+    let out: Vec<u8> = []
+    if entry.method == 0 {
+        out = stored[0..std.num.min<u64>(stored.len(), limit)].to_vec()
+    } else {
+        let guess = std.num.min<u64>(limit, stored.len() * 4 + 4096)
+        let options = std.compress.deflate.Options { max_out: limit, max_blocks: std.u64.MAX, size_hint: guess }
+        let result = std.compress.deflate.inflate_prefix_into(stored, options, std.compress.deflate.WINDOW, mut out) catch { e =>
+            fail core_app.Failure.new("corrupt deflate stream")
+        }
+        if result is .NeedInput { .. } && out.len() <= entry.size { fail core_app.Failure.new("incomplete deflate stream") }
+    }
+    if out.len() > entry.size { fail core_app.Failure.new("File is larger than its declared uncompressed size") }
+    if std.hash.crc32(out) != entry.crc { fail core_app.Failure.new("Invalid checksum") }
+    out
+}
+
+/// Code page 437 from 0x80 up.
+priv const CP437: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"

@@ -1,0 +1,89 @@
+namespace protocol.log
+
+priv fn summary(text: str) -> str { message_summary(protocol.parse_value(text) ?? .Null) }
+
+test "summaries exclude payloads and untrusted messages" {
+    let s = summary(r#"{"id":"native-12","type":"error","code":"nvst-rtsp-timeout","message":"secret https://private.example","context":{"token":"credential"},"phase":"https://private.example","width":1920}"#)
+    assert s == "id=native-12 type=error code=nvst-rtsp-timeout width=1920"
+}
+
+test "queue drop summaries include only safe units and numeric counts" {
+    assert summary(r#"{"type":"log","event":"queue-dropped","media":"audio-output","unit":"samples","count":96000,"sampleRate":48000,"channels":2,"message":"private payload","context":{"token":"credential"}}"#) == "type=log event=queue-dropped media=audio-output unit=samples count=96000 sampleRate=48000 channels=2"
+    assert summary(r#"{"media":"https://private.example","unit":"invalid\nunit","count":"credential","sampleRate":-1,"channels":{"token":"secret"}}"#) == ""
+}
+
+test "telemetry summaries preserve typed pipeline progress" {
+    assert summary(r#"{"type":"telemetry","decodeProgressStage":"keyframe-pending","transportFrameProgressStalled":false,"frameStageTimings":{"assembledFramesTotal":900,"admittedFramesTotal":897,"queuedAckFramesTotal":896,"undeliveredFramesTotal":1,"pendingDeliveries":2,"unmatchedDeliveries":1,"unmatchedAdmissions":3,"url":"x"},"decodeTimings":{"epoch":2,"submissionsTotal":850,"outputsTotal":820,"outputCallsTotal":800,"inFlight":30,"unmatchedOutputs":1,"unmatchedSubmissions":2}}"#) == "type=telemetry decodeProgressStage=keyframe-pending transportFrameProgressStalled=false decodeTimings.epoch=2 decodeTimings.submissionsTotal=850 decodeTimings.outputsTotal=820 decodeTimings.outputCallsTotal=800 decodeTimings.inFlight=30 decodeTimings.unmatchedOutputs=1 decodeTimings.unmatchedSubmissions=2 frameStageTimings.assembledFramesTotal=900 frameStageTimings.admittedFramesTotal=897 frameStageTimings.queuedAckFramesTotal=896 frameStageTimings.undeliveredFramesTotal=1 frameStageTimings.pendingDeliveries=2 frameStageTimings.unmatchedDeliveries=1 frameStageTimings.unmatchedAdmissions=3"
+}
+
+test "keyframe summaries map only exact known reasons to codes" {
+    assert summary(r#"{"type":"log","event":"keyframe-request","reason":"embedded Linux decoder queue overflow","message":"private payload","sessionId":"secret"}"#) == "type=log event=keyframe-request reasonCode=decoder-queue-overflow"
+    for reason in ["credential", "/home/private/file", r"embedded Linux decoder queue overflow\nsecret", "embedded Linux decoder queue overflow secret"] {
+        assert summary("{\"type\":\"log\",\"event\":\"keyframe-request\",\"reason\":\"$reason\",\"reasonCode\":\"credential\"}") == "type=log event=keyframe-request"
+    }
+    assert !summary(r#"{"type":"error","event":"keyframe-request","reason":"embedded Linux decoder queue overflow"}"#).contains("reasonCode=")
+}
+
+test "pipeline summaries reject untrusted types and nested payloads" {
+    for invalid in [r#""credential""#, r#""123""#, "-1", "1.5", "null", "[1]", r#"{"token":"secret"}"#] {
+        assert summary("{\"type\":\"telemetry\",\"decodeProgressStage\":$invalid,\"transportFrameProgressStalled\":$invalid,\"frameStageTimings\":{\"pendingDeliveries\":$invalid},\"decodeTimings\":{\"epoch\":$invalid}}") == "type=telemetry"
+        assert summary("{\"type\":\"telemetry\",\"frameStageTimings\":$invalid,\"decodeTimings\":$invalid}") == "type=telemetry"
+    }
+    assert summary(r#"{"type":"log","decodeProgressStage":"tracking","transportFrameProgressStalled":true,"decodeTimings":{"inFlight":1}}"#) == "type=log"
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+// The sink is process-wide and tests run at once, so everything that opens it is one test.
+test "the file sink appends, rotates, throttles and queues" {
+    provide { std.sys.Host, LogSink } {
+        let dir = std.r#test.TempDir.with_prefix("opennow-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("logs/deep/streamer.log")?
+        LogSink.reset()
+        log_line("INFO", "engine", "nowhere")
+        log_throttled("noop-key", "WARN", "decode", "nowhere")
+        assert log_file_path() is .None
+        assert (try set_log_file("  ")).is_err()
+
+        set_log_file(" $path ")?
+        assert log_file_path() == .Some(path.clone())
+        log_line("INFO", "engine", "hello\r\nthere")
+        assert read(path).contains(" INFO engine hello  there\n")
+
+        for _ in 0..THROTTLE_EVERY * 2 + 10 { log_throttled("unit-test-key", "WARN", "decode", "boom") }
+        let body = read(path)
+        assert body.lines().len() == 4
+        assert body.contains("boom (repeat #1200)")
+
+        let long = ""
+        for _ in 0..2100u64 { long.push("é") }
+        for _ in 0..520u64 { log_line("INFO", "test", long) }
+        let left = Stage.begin("test.incomplete")
+        Stage.end(move left)
+        let done = Stage.begin("test.complete")
+        done.complete()
+        Stage.end(move done)
+        let rotated = read(path)
+        assert rotated.len() <= 2 * 1024 * 1024
+        assert read("$path.previous").contains("boom")
+        assert rotated.contains("WARN stage test.incomplete incomplete elapsed_ms=")
+        assert rotated.contains("INFO stage test.complete complete elapsed_ms=")
+
+        log_async("INFO", "transport", "inbound=0 frames=0")
+        let waited: u64 = 0
+        while !read(path).contains("INFO transport inbound=0 frames=0\n") && waited < 400 {
+            std.time.sleep(std.time.millis(5))
+            waited += 1
+        }
+        assert waited < 400
+
+        let big: Vec<u8> = Vec.filled(2 * 1024 * 1024 + 8, 'x')
+        let old = dir.join("old.log")?
+        std.sys.Fs.write(old, big)?
+        set_log_file(old)?
+        assert read("$old.previous").len() == 2 * 1024 * 1024 + 8
+        assert read(old).is_empty()
+        LogSink.reset()
+    }
+}

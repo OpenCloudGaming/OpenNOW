@@ -1,0 +1,59 @@
+/// File operations shared by settings, credentials and device identity.
+namespace core_app.files
+
+pub fn is_not_found(e: std.sys.IoError) -> bool { e.kind == .NotFound }
+
+/// Rust's `Path::exists`: follows links, and any error reads as absent.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// Everything left in `fd`, or `None` once it holds more than `limit` bytes.
+pub fn read_to_limit(fd: std.os.Fd, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Fs.read_some(fd, mut out)? == 0 { break .Some(move out) }
+        if out.len() > limit { break .None }
+        continue
+    }
+}
+
+/// Reads a file through links, or `None` when it holds more than `limit` bytes.
+pub fn read_bounded(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    read_to_limit(fd, limit)?
+}
+
+/// `File::sync_all`.
+pub fn sync_all(fd: std.os.Fd) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Makes a rename in `dir` survive a power cut. Windows has no directory handle to flush, as in Rust.
+pub fn sync_dir(dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.os.windows() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+}
+
+/// Replaces the contents of `path`, creating it with `mode`, and flushes it. The mode of an
+/// existing file is left alone.
+pub fn write_synced(path: str, mode: u32, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    sync_all(fd)?
+}
+
+/// `Path::parent`, with Rust's empty path for a bare name; `None` for a root or an empty path.
+pub fn parent(path: str) -> Option<str> { parent_in(std.path.host_flavor(), path) }
+
+fn parent_in(flavor: std.path.PathFlavor, path: str) -> Option<str> { (try std.path.parent_in(flavor, path)).ok() }
+
+/// `Path::join` for a relative child.
+pub fn join(dir: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), dir, child) }
+
+/// `fs::remove_file`. `Fs.remove` alone would also remove an empty directory.
+pub fn remove_file(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(path)?.kind == .Dir { fail std.sys.IoError { path: path.clone(), kind: .IsDir } }
+    std.sys.Fs.remove(path)?
+}

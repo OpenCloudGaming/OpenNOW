@@ -1,0 +1,128 @@
+/// AppKit and QuartzCore entry points for windows, views and the presentation layer.
+namespace platform_macos
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CgPoint { pub x: f64, pub y: f64 }
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CgRect { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+pub shareable extern service AppKit {
+    fn on_main_thread() -> i32 = "pthread_main_np";
+    fn parent_process() -> i32 = "getppid";
+    @c_symbol("NSDefaultRunLoopMode") fn default_mode() -> std.ffi.Ptr<Ref>;
+
+    @objc_class("NSApplication") fn application_class() -> Ref;
+    @objc("sharedApplication") fn application(class: Ref) -> Option<Ref>;
+    @objc("setActivationPolicy:") fn set_activation_policy(application: Ref, policy: i64) -> u8;
+    @objc("finishLaunching") fn finish_launching(application: Ref);
+    @objc("activateIgnoringOtherApps:") fn activate(application: Ref, ignoring_others: u8);
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(application: Ref, mask: u64, until: Option<Ref>, mode: Ref, dequeue: u8) -> Option<Ref>;
+    @objc("sendEvent:") fn send_event(application: Ref, event: Ref);
+    @objc("updateWindows") fn update_windows(application: Ref);
+
+    @objc_class("NSWorkspace") fn workspace_class() -> Ref;
+    @objc("sharedWorkspace") fn workspace(class: Ref) -> Option<Ref>;
+    @objc("frontmostApplication") fn frontmost(workspace: Ref) -> Option<Ref>;
+    @objc("processIdentifier") fn process_id(application: Ref) -> i32;
+
+    @objc_class("NSScreen") fn screen_class() -> Ref;
+    @objc("screens") fn screens(class: Ref) -> Option<Ref>;
+    @objc("firstObject") fn first(array: Ref) -> Option<Ref>;
+    @objc("frame") fn frame(object: Ref) -> CgRect;
+
+    @objc_class("NSPanel") fn panel_class() -> Ref;
+    @objc_class("NSColor") fn color_class() -> Ref;
+    @objc("blackColor") fn black(class: Ref) -> Option<Ref>;
+    @objc("alloc") fn alloc(class: Ref) -> Option<Ref>;
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(window: Ref, move content: CgRect, style: u64, backing: u64, deferred: u8) -> Option<Ref>;
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(window: Ref, released: u8);
+    @objc("setBecomesKeyOnlyIfNeeded:") fn set_key_only_if_needed(panel: Ref, only: u8);
+    @objc("setHidesOnDeactivate:") fn set_hides_on_deactivate(window: Ref, hides: u8);
+    @objc("setLevel:") fn set_level(window: Ref, level: i64);
+    @objc("setCollectionBehavior:") fn set_collection_behavior(window: Ref, behavior: u64);
+    @objc("setIgnoresMouseEvents:") fn set_ignores_mouse(window: Ref, ignores: u8);
+    @objc("setAcceptsMouseMovedEvents:") fn set_accepts_mouse_moved(window: Ref, accepts: u8);
+    @objc("setHasShadow:") fn set_shadow(window: Ref, shadow: u8);
+    @objc("setOpaque:") fn set_opaque(window: Ref, opaque: u8);
+    @objc("setBackgroundColor:") fn set_background(window: Ref, color: Option<Ref>);
+    @objc("contentView") fn content_view(window: Ref) -> Option<Ref>;
+    @objc("orderFrontRegardless") fn order_front(window: Ref);
+    @objc("orderOut:") fn order_out(window: Ref, sender: Option<Ref>);
+    @objc("setFrame:display:") fn set_window_frame(window: Ref, move frame: CgRect, display: u8);
+    @objc("backingScaleFactor") fn backing_scale(window: Ref) -> f64;
+    @objc("close") fn close(window: Ref);
+
+    @objc_class("NSView") fn view_class() -> Ref;
+    @objc("initWithFrame:") fn init_view(view: Ref, move frame: CgRect) -> Option<Ref>;
+    @objc("window") fn window_of(view: Ref) -> Option<Ref>;
+    @objc("bounds") fn bounds(view: Ref) -> CgRect;
+    @objc("isFlipped") fn is_flipped(view: Ref) -> u8;
+    @objc("setFrame:") fn set_frame(object: Ref, move frame: CgRect);
+    @objc("setHidden:") fn set_hidden(view: Ref, hidden: u8);
+    @objc("wantsLayer") fn wants_layer(view: Ref) -> u8;
+    @objc("setWantsLayer:") fn set_wants_layer(view: Ref, wants: u8);
+    @objc("layer") fn layer(view: Ref) -> Option<Ref>;
+    @objc("setLayer:") fn set_layer(view: Ref, layer: Option<Ref>);
+    @objc("addSubview:") fn add_subview(parent: Ref, child: Ref);
+    @objc("removeFromSuperview") fn remove_from_superview(view: Ref);
+    @objc("isKindOfClass:") fn is_kind(object: Ref, class: Ref) -> u8;
+
+    @objc_class("CAMetalLayer") fn metal_layer_class() -> Ref;
+    @objc("setContentsScale:") fn set_contents_scale(layer: Ref, scale: f64);
+    @objc("setDevice:") fn set_device(layer: Ref, device: Ref);
+    @objc("setFramebufferOnly:") fn set_framebuffer_only(layer: Ref, only: u8);
+    @objc("setMaximumDrawableCount:") fn set_drawable_count(layer: Ref, count: u64);
+    @objc("setPresentsWithTransaction:") fn set_presents_with_transaction(layer: Ref, presents: u8);
+    @objc("setDisplaySyncEnabled:") fn set_display_sync(layer: Ref, enabled: u8);
+    @objc("setAllowsNextDrawableTimeout:") fn set_drawable_timeout(layer: Ref, allowed: u8);
+    @objc("nextDrawable") fn next_drawable(layer: Ref) -> Option<Ref>;
+    @objc("texture") fn drawable_texture(drawable: Ref) -> Option<Ref>;
+    @objc("presentedTime") fn presented_time(drawable: Ref) -> f64;
+    @objc("addPresentedHandler:") fn on_presented(drawable: Ref, block: objc.ObjcBlock<fn(Ref) -> ()>);
+    @objc("presentDrawable:") fn present(command: Ref, drawable: Ref);
+    @objc_block("repeatable") fn block(f: Ref -> ()) -> objc.ObjcBlock<fn(Ref) -> ()>;
+
+    fn new_class(parent: Ref, name: std.ffi.CStr, extra: u64) -> Option<Ref> = "objc_allocateClassPair";
+    fn add_hit_test(class: Ref, selector: Ref, body: std.ffi.CFn<fn(Ref, Ref, move CgPoint) -> Option<Ref>>, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    fn add_refusal(class: Ref, selector: Ref, body: std.ffi.CFn<fn(Ref, Ref) -> u8>, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    fn register_class(class: Ref) = "objc_registerClassPair";
+    @c_symbol("opennow_blood_macos_hit_test") fn hit_test_body() -> std.ffi.CFn<fn(Ref, Ref, move CgPoint) -> Option<Ref>>;
+    @c_symbol("opennow_blood_macos_refuse") fn refuse_body() -> std.ffi.CFn<fn(Ref, Ref) -> u8>;
+}
+
+pub fn require_main_thread() needs { AppKit } fails { BackendError } {
+    if AppKit.on_main_thread() == 0 { fail .MainThreadRequired }
+}
+
+const POLICY_REGULAR: i64 = 0
+const POLICY_ACCESSORY: i64 = 1
+priv const ANY_EVENT: u64 = 0xffff_ffff_ffff_ffff
+
+/// Drains pending AppKit events and window-server work. The streamer's main thread runs its own
+/// loop instead of `NSApplication.run`, so windows make progress only when this is called.
+pub fn pump_app_events() needs { Host } {
+    if AppKit.on_main_thread() == 0 { return }
+    objc.with_autorelease_pool() {
+        if AppKit.application(AppKit.application_class()) is .Some(application) {
+            let mode = constant(AppKit.default_mode())
+            while AppKit.next_event(application, ANY_EVENT, .None, mode, 1) is .Some(event) { AppKit.send_event(application, event) }
+            AppKit.update_windows(application)
+        }
+    }
+}
+
+/// Makes the stream window's process a regular application. LaunchServices starts it in the
+/// background for the protocol handshake; it takes the menu bar and input only once media shows.
+pub fn activate_stream_application() needs { Host } {
+    if AppKit.on_main_thread() == 0 { return }
+    objc.with_autorelease_pool() {
+        if AppKit.application(AppKit.application_class()) is .Some(application) {
+            let _ = AppKit.set_activation_policy(application, POLICY_REGULAR)
+            AppKit.finish_launching(application)
+            AppKit.activate(application, 1)
+        }
+    }
+}

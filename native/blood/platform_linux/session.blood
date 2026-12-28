@@ -1,0 +1,520 @@
+/// A running Linux session: its video and audio workers, its queues and what it reports.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub enum DecoderBackend { MediaCodec, Vulkan, Cuda, VaApi, V4l2, Ffmpeg }
+
+pub fn DecoderBackend.embedded_presentation_error(b: DecoderBackend) -> Option<str> {
+    if b != .Vulkan { return .None }
+    .Some("embedded Vulkan requires a shared device with an isolated Qt graphics queue; an independent device cannot be presented by this stream view")
+}
+
+@derive(Copy, Eq, Show)
+pub enum DecoderPreference {
+    MediaCodecOnly, Automatic, HardwareOnly, VulkanOnly, CudaOnly, VaApiThenV4l2, V4l2ThenVaApi, VaApiOnly, V4l2Only, SoftwareOnly
+}
+
+@derive(Copy, Eq, Show)
+pub enum LifecycleState { Starting, Running, Reconfiguring, Stopping, Stopped, Failed }
+
+fn LifecycleState.can_transition_to(s: LifecycleState, next: LifecycleState) -> bool {
+    if s == next { return true }
+    match s {
+        .Starting => next is .Running | .Failed | .Stopping,
+        .Running => next is .Reconfiguring | .Stopping | .Failed,
+        .Reconfiguring => next is .Running | .Stopping | .Failed,
+        .Stopping => next is .Stopped | .Failed,
+        .Failed => next is .Stopping,
+        .Stopped => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PushOutcome { Queued, DroppedOldest, Paused, AudioDisabled }
+
+@derive(Eq, Show)
+pub enum BackendEvent {
+    StateChanged { state: LifecycleState }
+    DecoderSelected { backend: DecoderBackend }
+    DecoderChanged { from: DecoderBackend, to: DecoderBackend, reason: str }
+    AudioSelected { backend: AudioBackend }
+    AudioDecodeError { message: str, consecutive: u32 }
+    AudioOutputError { backend: AudioBackend, message: str }
+    AudioOutputRecovered { from: AudioBackend, to: AudioBackend }
+    AudioUnavailable { backend: AudioBackend, reason: str, rejected: u64 }
+    FormatChanged { format: StreamFormat }
+    NeedKeyframe
+    QueueOverflow { media: str, count: u64 }
+    DeviceLost { subsystem: Subsystem, reason: str }
+    Error { message: str }
+}
+
+/// Queues `event`, dropping the oldest one when nobody reads them.
+fn emit(events: BoundedQueue<BackendEvent>, move event: BackendEvent) {
+    let _ = events.push_latest(move event) { move _ => () }
+}
+
+pub struct SessionConfig {
+    pub codec: VideoCodec
+    pub stream_format: StreamFormat
+    pub decoder_preference: DecoderPreference
+    pub embedded_presentation: bool
+    pub v4l2_device: Option<str>
+    pub mediacodec_socket: Option<str>
+    pub encoded_queue_depth: u64
+    pub decoded_queue_depth: u64
+    pub audio: Option<AudioConfig>
+    /// Only `parity/crash` and tests set it.
+    fault: Option<DecoderFault> = .None
+}
+
+pub fn SessionConfig.new(stream_format: StreamFormat) -> SessionConfig {
+    SessionConfig {
+        codec: .H264
+        stream_format
+        decoder_preference: .Automatic
+        embedded_presentation: false
+        v4l2_device: .None
+        mediacodec_socket: .None
+        // Hardware decoders stop consuming for a moment while the driver retires a large frame or
+        // reallocates surfaces. Four frames is too small for a 120 Hz stream and turns a harmless burst
+        // into a decoder reset, so this absorbs about two frame batches before asking for a keyframe.
+        encoded_queue_depth: 32
+        decoded_queue_depth: 3
+        audio: .Some(AudioConfig.default())
+    }
+}
+
+fn SessionConfig.validate(c: SessionConfig) fails { Error } {
+    if HARDWARE_ONLY && c.decoder_preference == .SoftwareOnly {
+        fail Error.unavailable(.Session, "hardware-only build forbids software video decoding")
+    }
+    c.stream_format.validate()?
+    if c.encoded_queue_depth == 0 || c.encoded_queue_depth > 64 {
+        fail Error.invalid("encoded video queue depth must be between 1 and 64")
+    }
+    if c.decoded_queue_depth == 0 || c.decoded_queue_depth > 16 {
+        fail Error.invalid("decoded video queue depth must be between 1 and 16")
+    }
+    if c.audio is .Some(audio) { audio.validate()? }
+}
+
+enum VideoCommand {
+    Decode { frame: EncodedVideoFrame, generation: u64, reset: bool }
+    Reconfigure { format: StreamFormat, generation: u64 }
+}
+
+/// Moves to `next` and reports it, when the lifecycle allows that step.
+fn transition_state(state: Shared<Mutex<LifecycleState>>, next: LifecycleState, events: BoundedQueue<BackendEvent>) {
+    state.with_mutex { mut current =>
+        if current != next && current.can_transition_to(next) {
+            current = next
+            emit(events, .StateChanged { state: next })
+        }
+    }
+}
+
+/// What the session and its video worker both hold.
+linear struct VideoLink {
+    state: Shared<Mutex<LifecycleState>>
+    commands: BoundedQueue<VideoCommand>
+    decoded: BoundedQueue<DecodedVideoFrame>
+    events: BoundedQueue<BackendEvent>
+    timings: DecodeTimingProbe
+}
+
+priv fn VideoLink.share(l: VideoLink) -> VideoLink {
+    VideoLink {
+        state: l.state.share()
+        commands: l.commands.share()
+        decoded: l.decoded.share()
+        events: l.events.share()
+        timings: l.timings.share()
+    }
+}
+
+fn VideoLink.release(move l: VideoLink) needs { Host } {
+    let VideoLink { state, commands, decoded, events, timings } = move l
+    state.release_mutex()
+    commands.release() { move _ => () }
+    decoded.release() { move frame => frame.release() }
+    events.release() { move _ => () }
+    timings.release()
+}
+
+fn VideoLink.emit(l: VideoLink, move event: BackendEvent) { emit(l.events, move event) }
+fn VideoLink.transition(l: VideoLink, next: LifecycleState) { transition_state(l.state, next, l.events) }
+priv fn VideoLink.current(l: VideoLink) -> LifecycleState { l.state.with_mutex { mut s => s } }
+fn VideoLink.clear_decoded(l: VideoLink) needs { Host } { l.decoded.clear() { move frame => frame.release() } }
+
+/// Records and queues decoded frames for the presenter, dropping the oldest when it falls behind.
+fn VideoLink.publish(l: VideoLink, move frames: Vec<DecodedVideoFrame>) needs { Host } {
+    Vec.drain_with(move frames) { move frame =>
+        l.timings.record_output(frame.timestamp_us)
+        if l.decoded.push_latest(move frame, { move stale => stale.release() }) == .DroppedOldest {
+            l.emit(.QueueOverflow { media: "decoded-video", count: 1 })
+        }
+    }
+}
+
+priv linear struct SessionAudio {
+    packets: BoundedQueue<AudioPacket>
+    unavailable: Shared<std.sync.Atomic<bool>>
+    worker: std.sys.Thread<()>
+}
+
+priv fn SessionAudio.stop(move a: SessionAudio) {
+    let SessionAudio { packets, unavailable, worker } = move a
+    packets.close() { move _ => () }
+    std.sys.Thread.join(move worker)
+    packets.release() { move _ => () }
+    unavailable.release_atomic()
+}
+
+pub linear struct LinuxSession {
+    priv config: SessionConfig
+    priv video: VideoLink
+    priv audio: Option<SessionAudio>
+    priv video_generation: std.sync.Atomic<u64>
+    priv video_needs_keyframe: std.sync.Atomic<bool>
+    priv paused: std.sync.Atomic<bool>
+    /// Held while a video command is queued, so a generation and its frame go in together.
+    priv submitting: Mutex<()>
+    /// Returns the error the decoder failed to close with, if any.
+    priv video_worker: std.sys.Thread<Option<Error>>
+}
+
+pub fn LinuxSession.start(move config: SessionConfig, move vulkan_device: Option<SharedVulkanDevice>, move audio_muted: Option<Shared<std.sync.Atomic<bool>>>) -> LinuxSession needs { Host } fails { Error } {
+    start_session(move config, move vulkan_device, move audio_muted, .None)?
+}
+
+/// The channel gets a message when a frame or an event becomes available. It closes when the session ends.
+pub fn LinuxSession.start_with_output_notifications(move config: SessionConfig, move vulkan_device: Option<SharedVulkanDevice>, move audio_muted: Option<Shared<std.sync.Atomic<bool>>>) -> (LinuxSession, std.sync.Channel<()>) needs { Host } fails { Error } {
+    let output = std.sync.Channel.new<()>(1)
+    match try start_session(move config, move vulkan_device, move audio_muted, .Some(output.sink())) {
+        .Ok(session) => (move session, move output),
+        .Err(e) => {
+            output.release()
+            fail e
+        },
+    }
+}
+
+const WORKER_START_NS: u64 = 3_000_000_000
+const WORKER_STOP_NS: u64 = 3_000_000_000
+
+priv linear struct AbandonedWorker { worker: std.sys.Thread<Option<Error>> }
+priv const ABANDONED: std.hot.BoxKey<AbandonedWorker> = std.hot.box_key<AbandonedWorker>()
+
+/// Joins a video worker whose command queue is closed. One that is still busy after `limit` ns is stuck in its
+/// decoder and left behind: it holds shares of all it uses, and ends by itself if the decoder ever returns.
+priv fn end_video_worker(move worker: std.sys.Thread<Option<Error>>, limit: u64) -> Option<Error> needs { Host } {
+    let deadline = std.sys.Clock.now() + limit
+    while !worker.is_finished() {
+        if std.sys.Clock.now() >= deadline {
+            sys.log("The Linux video decoder is stuck, so its thread is left behind")
+            match move std.hot.try_box_new_shared_with_key<AbandonedWorker>(AbandonedWorker { worker: move worker }, ABANDONED) {
+                .Ok(_) => return .Some(Error.backend(.Session, "the video decoder did not stop in time")),
+                .Err(refused) => {
+                    let AbandonedWorker { worker: kept } = move refused
+                    return std.sys.Thread.join(move kept)
+                },
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.sys.Thread.join(move worker)
+}
+
+/// What a worker reported while starting, or `silent` when it said nothing in time.
+priv fn await_worker(move started: std.sync.Channel<Option<Error>>, move died: Error, move silent: Error) -> Option<Error> {
+    let outcome = started.recv_timeout(WORKER_START_NS)
+    started.release()
+    match outcome {
+        .Ok(failure) => failure.clone(),
+        .Err(.Closed) => .Some(died),
+        .Err(.Timeout) => .Some(silent),
+    }
+}
+
+priv fn spawn_error(e: std.sys.IoError) -> Error needs { sys.C } {
+    Error.io(.Session, if e.kind is .Other { code } { code } else { std.os.EAGAIN })
+}
+
+priv fn start_session(
+    move config: SessionConfig, move vulkan_device: Option<SharedVulkanDevice>,
+    move audio_muted: Option<Shared<std.sync.Atomic<bool>>>, move ready: Option<std.sync.Sink<()>>,
+) -> LinuxSession needs { Host } fails { Error } {
+    if (try config.validate()) is .Err(e) {
+        if move vulkan_device is .Some(device) { device.release() }
+        if move audio_muted is .Some(muted) { muted.release_atomic() }
+        if move ready is .Some(sink) { sink.release() }
+        fail e
+    }
+    let frames_ready: Option<std.sync.Sink<()>> = if ready is .Some(sink) { .Some(sink.share()) } else { .None }
+    let link = VideoLink {
+        state: Shared.new_mutex(LifecycleState.Starting)
+        commands: BoundedQueue.new<VideoCommand>(config.encoded_queue_depth)
+        decoded: BoundedQueue.with_output_notification<DecodedVideoFrame>(config.decoded_queue_depth, move frames_ready)
+        events: BoundedQueue.with_output_notification<BackendEvent>(64, move ready)
+        timings: DecodeTimingProbe.new()
+    }
+    let worker = match try start_video(config, move vulkan_device, link) {
+        .Ok(worker) => worker,
+        .Err(e) => {
+            if move audio_muted is .Some(muted) { muted.release_atomic() }
+            link.release()
+            fail e
+        },
+    }
+    let audio = match try start_audio(config.audio, move audio_muted, link.events) {
+        .Ok(audio) => audio,
+        .Err(e) => {
+            link.commands.close() { move _ => () }
+            let _ = end_video_worker(move worker, WORKER_STOP_NS)
+            link.release()
+            fail e
+        },
+    }
+    LinuxSession {
+        config, video: move link, audio: move audio
+        video_generation: std.sync.Atomic.new(0)
+        video_needs_keyframe: std.sync.Atomic.new(false)
+        paused: std.sync.Atomic.new(false)
+        submitting: Mutex.new(())
+        video_worker: move worker
+    }
+}
+
+linear struct VideoStart {
+    config: SessionConfig
+    vulkan_device: Option<SharedVulkanDevice>
+    link: VideoLink
+    started: std.sync.Sink<Option<Error>>
+}
+
+priv fn VideoStart.release(move s: VideoStart) needs { Host } {
+    let VideoStart { vulkan_device, link, started, .. } = move s
+    if move vulkan_device is .Some(device) { device.release() }
+    link.release()
+    started.release()
+}
+
+priv fn start_video(config: SessionConfig, move vulkan_device: Option<SharedVulkanDevice>, link: VideoLink) -> std.sys.Thread<Option<Error>> needs { Host } fails { Error } {
+    let started = std.sync.Channel.new<Option<Error>>(1)
+    let start = VideoStart { config: config.clone(), vulkan_device: move vulkan_device, link: link.share(), started: started.sink() }
+    let options = std.sys.Thread.Options { name: .Some("opennow-linux-video") }
+    let spawned = std.sys.Thread.spawn<VideoStart, Option<Error>>(move start, options) { move s => run_video_worker(move s) }
+    let worker = match move spawned {
+        .Ok(worker) => worker,
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            started.release()
+            fail spawn_error(error)
+        },
+    }
+    let silent = Error.backend(.Session, "video worker startup timed out and was cancelled")
+    if await_worker(move started, .WorkerPanic { worker: "video startup" }, silent.clone()) is .Some(e) {
+        link.commands.close() { move _ => () }
+        // One that said nothing has had its time.
+        let _ = end_video_worker(move worker, if e == silent { 0 } else { WORKER_STOP_NS })
+        fail e
+    }
+    worker
+}
+
+priv linear struct AudioStart {
+    config: AudioConfig
+    muted: Option<Shared<std.sync.Atomic<bool>>>
+    packets: BoundedQueue<AudioPacket>
+    events: BoundedQueue<BackendEvent>
+    unavailable: Shared<std.sync.Atomic<bool>>
+    started: std.sync.Sink<Option<Error>>
+}
+
+priv fn AudioStart.release(move s: AudioStart) {
+    let AudioStart { muted, packets, events, unavailable, started, .. } = move s
+    if move muted is .Some(flag) { flag.release_atomic() }
+    packets.release() { move _ => () }
+    events.release() { move _ => () }
+    unavailable.release_atomic()
+    started.release()
+}
+
+priv fn AudioStart.run(move s: AudioStart) needs { Host } {
+    let AudioStart { config, muted, packets, events, unavailable, started } = move s
+    run_audio_worker(move config, move muted, move packets, move events, move unavailable, move started)
+}
+
+priv fn start_audio(config: Option<AudioConfig>, move muted: Option<Shared<std.sync.Atomic<bool>>>, events: BoundedQueue<BackendEvent>) -> Option<SessionAudio> needs { Host } fails { Error } {
+    let .Some(settings) = config else {
+        if move muted is .Some(flag) { flag.release_atomic() }
+        return .None
+    }
+    let packets = BoundedQueue.new<AudioPacket>(settings.queue_depth)
+    let unavailable = Shared.new_atomic<bool>(false)
+    let started = std.sync.Channel.new<Option<Error>>(1)
+    let start = AudioStart {
+        config: settings.clone(), muted: move muted, packets: packets.share(), events: events.share()
+        unavailable: unavailable.share(), started: started.sink()
+    }
+    let options = std.sys.Thread.Options { name: .Some("opennow-linux-audio") }
+    let spawned = std.sys.Thread.spawn<AudioStart, ()>(move start, options) { move s => s.run() }
+    let worker = match move spawned {
+        .Ok(worker) => worker,
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            started.release()
+            packets.release() { move _ => () }
+            unavailable.release_atomic()
+            fail spawn_error(error)
+        },
+    }
+    let link = SessionAudio { packets: move packets, unavailable: move unavailable, worker: move worker }
+    let silent = Error.backend(.Session, "audio worker startup timed out")
+    if await_worker(move started, silent.clone(), move silent) is .Some(e) {
+        link.stop()
+        fail e
+    }
+    .Some(move link)
+}
+
+pub fn LinuxSession.state(s: LinuxSession) -> LifecycleState { s.video.current() }
+pub fn LinuxSession.config(s: LinuxSession) -> SessionConfig { s.config.clone() }
+pub fn LinuxSession.decode_timings(s: LinuxSession) -> DecodeTimings needs { Host } { s.video.timings.snapshot() }
+
+priv fn LinuxSession.require_running(s: LinuxSession) fails { Error } {
+    if s.state() != .Running { fail Error.NotRunning }
+    // A worker that ends normally leaves `Running` first. `decoder_guard` contains a decoder that traps, but
+    // after a trap in the worker's own code the session would keep taking frames it never shows.
+    if s.video_worker.is_finished() {
+        s.video.emit(.Error { message: Error.WorkerPanic { worker: "video" }.message() })
+        s.video.transition(.Failed)
+        fail Error.NotRunning
+    }
+}
+
+pub fn LinuxSession.submit_video(s: LinuxSession, move frame: EncodedVideoFrame) -> PushOutcome needs { Host } fails { Error } {
+    frame.validate()?
+    s.require_running()?
+    if s.paused.load(.Acquire) { return .Paused }
+    let submitted = s.submitting.with { mut _ =>
+        try queue_video_command(s.video.commands, s.video.events, s.video_generation, s.video_needs_keyframe, move frame)
+    }
+    submitted?
+}
+
+pub fn LinuxSession.submit_audio(s: LinuxSession, move packet: AudioPacket) -> PushOutcome needs { Host } fails { Error } {
+    packet.validate()?
+    if s.state() != .Running { fail Error.NotRunning }
+    if s.audio is .Some(audio) {
+        if audio.unavailable.with({ flag => flag.load(.Acquire) }) { return .AudioDisabled }
+        if s.paused.load(.Acquire) { return .Paused }
+        return submit_audio_packet(audio.packets, audio.unavailable, s.video.events, move packet)?
+    }
+    if s.paused.load(.Acquire) { return .Paused }
+    fail Error.unavailable(.Session, "audio is disabled for this session")
+}
+
+/// Drops what is queued and reopens the decoder for `format`.
+pub fn LinuxSession.reconfigure(s: LinuxSession, format: StreamFormat) needs { Host } fails { Error } {
+    format.validate()?
+    s.require_running()?
+    let pushed = s.submitting.with { mut _ =>
+        s.video_needs_keyframe.store(true, .Release)
+        let generation = s.video_generation.fetch_add(1, .AcqRel) + 1
+        s.video.commands.replace(.Reconfigure { format, generation }) { move _ => () }
+    }
+    if pushed == .Closed { fail Error.QueueClosed }
+}
+
+pub fn LinuxSession.set_paused(s: LinuxSession, paused: bool) needs { Host } fails { Error } {
+    s.require_running()?
+    if s.paused.swap(paused, .AcqRel) == paused { return }
+    s.video.commands.clear() { move _ => () }
+    s.video.clear_decoded()
+    if s.audio is .Some(audio) { audio.packets.clear() { move _ => () } }
+    if !paused { s.reconfigure(s.config.stream_format)? }
+}
+
+pub fn LinuxSession.try_recv_frame(s: LinuxSession) -> Option<DecodedVideoFrame> needs { Host } { s.video.decoded.try_pop() }
+
+/// The newest decoded frame and how many older ones were dropped for it.
+pub fn LinuxSession.try_recv_latest_frame(s: LinuxSession) -> Option<(DecodedVideoFrame, u64)> needs { Host } {
+    s.video.decoded.try_pop_latest() { move stale => stale.release() }
+}
+
+pub fn LinuxSession.recv_frame_timeout(s: LinuxSession, timeout: std.time.Duration) -> Option<DecodedVideoFrame> needs { Host } {
+    s.video.decoded.pop_timeout(std.num.max(timeout.ns, 0).to_u64())
+}
+
+pub fn LinuxSession.try_recv_event(s: LinuxSession) -> Option<BackendEvent> needs { Host } { s.video.events.try_pop() }
+pub fn LinuxSession.notify_output(s: LinuxSession) { s.video.decoded.notify_output() }
+
+/// Ends both workers and fails with the first thing that went wrong while they closed. Waits at most
+/// `WORKER_STOP_NS` for a stuck video decoder.
+pub fn LinuxSession.stop(move s: LinuxSession) needs { Host } fails { Error } {
+    let LinuxSession { video, audio, video_generation, video_needs_keyframe, paused, submitting, video_worker, .. } = move s
+    video.transition(.Stopping)
+    video.commands.close() { move _ => () }
+    // Joining a video worker that trapped raises its trap here, so the audio worker goes first.
+    if move audio is .Some(link) { link.stop() }
+    let failure = end_video_worker(move video_worker, WORKER_STOP_NS)
+    video.decoded.close() { move frame => frame.release() }
+    if video.current() == .Failed { video.transition(.Stopping) }
+    video.transition(.Stopped)
+    video.release()
+    let _ = std.sync.Atomic.into_inner(move video_generation)
+    let _ = std.sync.Atomic.into_inner(move video_needs_keyframe)
+    let _ = std.sync.Atomic.into_inner(move paused)
+    Mutex.into_inner(move submitting)
+    if failure is .Some(e) { fail e }
+}
+
+/// Queues `frame`, or keeps the queue decodable when it is full.
+///
+/// Once an access unit is dropped, later inter-frames cannot be decoded. They must not fill the queue
+/// or push out the recovery keyframe. The first keyframe replaces all queued decode work, never control
+/// commands, and starts a new decoder generation.
+fn queue_video_command(
+    commands: BoundedQueue<VideoCommand>, events: BoundedQueue<BackendEvent>, generation: std.sync.Atomic<u64>,
+    needs_keyframe: std.sync.Atomic<bool>, move frame: EncodedVideoFrame,
+) -> PushOutcome fails { Error } {
+    if needs_keyframe.load(.Acquire) {
+        if !frame.keyframe { return .DroppedOldest }
+        return queue_recovery(commands, generation, needs_keyframe, move frame)?
+    }
+    let keyframe: Option<EncodedVideoFrame> = if frame.keyframe { .Some(frame.clone()) } else { .None }
+    match commands.push(.Decode { frame, generation: generation.load(.Acquire), reset: false }, { move _ => () }) {
+        .Added | .DroppedOldest => return .Queued,
+        .Closed => fail Error.QueueClosed,
+        .Full => {},
+    }
+    emit(events, .QueueOverflow { media: "video", count: 1 })
+    needs_keyframe.store(true, .Release)
+    match keyframe {
+        // A keyframe that arrives as the queue overflows recovers at once.
+        .Some(recovery) => queue_recovery(commands, generation, needs_keyframe, recovery.clone())?,
+        // The frames already queued are contiguous, so keeping them beats reopening the decoder on an
+        // inter-frame it cannot decode.
+        .None => {
+            emit(events, .NeedKeyframe)
+            .DroppedOldest
+        },
+    }
+}
+
+/// Replaces queued decode work with `keyframe`. `Queued` tells the caller it can stop asking for one.
+priv fn queue_recovery(commands: BoundedQueue<VideoCommand>, generation: std.sync.Atomic<u64>, needs_keyframe: std.sync.Atomic<bool>, move keyframe: EncodedVideoFrame) -> PushOutcome fails { Error } {
+    let next = generation.fetch_add(1, .AcqRel) + 1
+    match commands.replace_where(.Decode { frame: keyframe, generation: next, reset: true }, { queued => queued is .Decode { .. } }, { move _ => () }) {
+        .Added | .DroppedOldest => {
+            needs_keyframe.store(false, .Release)
+            .Queued
+        },
+        .Full => .DroppedOldest,
+        .Closed => fail Error.QueueClosed,
+    }
+}

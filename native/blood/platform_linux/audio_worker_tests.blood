@@ -1,0 +1,493 @@
+namespace platform_linux
+
+priv const SILENT_OPUS: u8 = 0x08
+
+priv fn opus_packet(rtp_timestamp: u32) -> AudioPacket {
+    AudioPacket { data: [SILENT_OPUS], rtp_timestamp, clock_rate_hz: 48_000, ssrc: 7 }
+}
+
+priv fn malformed_packet(rtp_timestamp: u32) -> AudioPacket {
+    AudioPacket { data: Vec.filled<u8>(40, 0xff), rtp_timestamp, clock_rate_hz: 48_000, ssrc: 7 }
+}
+
+priv fn alsa_config(device: str, preference: AudioBackendPreference) -> AudioConfig {
+    AudioConfig { alsa_device: device.clone(), preference, ..AudioConfig.default() }
+}
+
+/// False, after saying so, on a machine without libopus.
+priv fn has_opus() -> bool needs { Host } {
+    match move try OpusDecoder.open(AudioConfig.default()) {
+        .Ok(decoder) => {
+            decoder.release()
+            true
+        },
+        .Err(e) => {
+            sys.log("SKIPPED an audio worker test: $e")
+            false
+        },
+    }
+}
+
+/// The handles a session keeps, and the thread using the others.
+priv linear struct RunningWorker {
+    packets: BoundedQueue<AudioPacket>
+    events: BoundedQueue<BackendEvent>
+    unavailable: Shared<std.sync.Atomic<bool>>
+    /// `.None` when the thread did not start.
+    thread: Option<std.sys.Thread<bool>>
+}
+
+/// The outputs a scripted worker opens, one after another. `.None` is an attempt that fails.
+priv linear struct SinkPlan { scripts: Vec<Option<Shared<Mutex<SinkScript>>>>, opened: Shared<std.sync.Atomic<u64>> }
+
+priv linear struct WorkerStart { link: AudioLink, startup: std.sync.Sink<Option<Error>>, plan: Option<SinkPlan> }
+
+priv fn work(move start: WorkerStart) -> bool needs { Host } {
+    let WorkerStart { link, startup, plan } = move start
+    match move plan {
+        .None => {
+            let AudioLink { config, muted, packets, events, unavailable } = move link
+            run_audio_worker(move config, .Some(move muted), move packets, move events, move unavailable, move startup)
+        },
+        .Some(sinks) => {
+            run_audio_link(move link, move startup) { _, _ => sinks.open() }
+            sinks.release()
+        },
+    }
+    true
+}
+
+priv fn SinkPlan.open(p: SinkPlan) -> Result<AudioSink, Error> {
+    let index = p.opened.with { count => count.fetch_add(1, .AcqRel) }
+    assert index < p.scripts.len_linear()
+    if p.scripts[index] is .Some(script) {
+        return .Ok(.Scripted { backend: .PipeWire, script: script.share() })
+    }
+    .Err(Error.unavailable(.PipeWire, "output temporarily unavailable"))
+}
+
+priv fn SinkPlan.release(move p: SinkPlan) {
+    let SinkPlan { scripts, opened } = move p
+    Vec.drain_with(move scripts) { move script => if move script is .Some(kept) { kept.release_mutex() } }
+    opened.release_atomic()
+}
+
+priv fn start_worker(config: AudioConfig, move plan: Option<SinkPlan>) -> RunningWorker needs { Host } {
+    let packets = BoundedQueue.new<AudioPacket>(64)
+    let events = BoundedQueue.new<BackendEvent>(512)
+    let unavailable = Shared.new_atomic<bool>(false)
+    let startup = std.sync.Channel.new<Option<Error>>(1)
+    let link = AudioLink {
+        config: config.clone()
+        muted: Shared.new_atomic<bool>(false)
+        packets: packets.share()
+        events: events.share()
+        unavailable: unavailable.share()
+    }
+    let spawned = std.sys.Thread.spawn<WorkerStart, bool>(WorkerStart { link: move link, startup: startup.sink(), plan: move plan }) { move s => work(move s) }
+    let thread: Option<std.sys.Thread<bool>> = match move spawned {
+        .Ok(started) => .Some(move started),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            packets.close({ move _ => () })
+            let _ = work(move arg)
+            .None
+        },
+    }
+    assert thread is .Some(_)
+    assert startup.recv_timeout(3_000_000_000) is .Ok(.None)
+    startup.release()
+    RunningWorker { packets: move packets, events: move events, unavailable: move unavailable, thread: move thread }
+}
+
+priv fn RunningWorker.push(w: RunningWorker, move packet: AudioPacket) {
+    let _ = w.packets.push(move packet) { move _ => () }
+}
+
+priv fn RunningWorker.has_ended(w: RunningWorker) -> bool {
+    if w.thread is .Some(thread) { thread.is_finished() } else { true }
+}
+
+/// Closes the queue and waits for the thread.
+priv fn RunningWorker.finish(move w: RunningWorker) {
+    let RunningWorker { packets, events, unavailable, thread } = move w
+    packets.close({ move _ => () })
+    if move thread is .Some(running) { let _ = std.sys.Thread.join(move running) }
+    packets.release({ move _ => () })
+    events.release({ move _ => () })
+    unavailable.release_atomic()
+}
+
+priv fn drain(events: BoundedQueue<BackendEvent>) -> Vec<BackendEvent> {
+    let seen: Vec<BackendEvent> = []
+    while events.try_pop() is .Some(event) { seen.push(move event) }
+    seen
+}
+
+/// Every event up to the first one `wanted` accepts, and the ones already queued behind it.
+priv fn events_until(events: BoundedQueue<BackendEvent>, timeout_ms: u64, wanted: BackendEvent -> bool) -> Vec<BackendEvent> needs { Host } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let seen: Vec<BackendEvent> = []
+    while std.sys.Clock.now() < deadline {
+        if events.wait_pop(5_000_000) is .Item(event) {
+            let found = wanted(event)
+            seen.push(move event)
+            if found { break }
+        }
+    }
+    seen.append_move(drain(events))
+    seen
+}
+
+priv fn is_flagged(flag: Shared<std.sync.Atomic<bool>>) -> bool { flag.with { f => f.load(.Acquire) } }
+
+test "terminal audio state is observed across queue closure" {
+    let events = BoundedQueue.new<BackendEvent>(8)
+    let packets = BoundedQueue.new<AudioPacket>(4)
+    let unavailable = Shared.new_atomic<bool>(false)
+    packets.close({ move _ => () })
+    assert (try submit_audio_packet(packets, unavailable, events, opus_packet(0))).err() == .Some(.QueueClosed)
+    unavailable.with { u => u.store(true, .Release) }
+    assert (try submit_audio_packet(packets, unavailable, events, opus_packet(0))).ok() == .Some(.AudioDisabled)
+    assert drain(events).is_empty()
+    packets.release({ move _ => () })
+    let open_queue = BoundedQueue.new<AudioPacket>(1)
+    assert (try submit_audio_packet(open_queue, unavailable, events, opus_packet(0))).ok() == .Some(.AudioDisabled)
+    unavailable.with { u => u.store(false, .Release) }
+    assert (try submit_audio_packet(open_queue, unavailable, events, opus_packet(0))).ok() == .Some(.Queued)
+    assert (try submit_audio_packet(open_queue, unavailable, events, opus_packet(960))).ok() == .Some(.DroppedOldest)
+    assert drain(events) == [BackendEvent.QueueOverflow { media: "audio", count: 1 }]
+    open_queue.release({ move _ => () })
+    events.release({ move _ => () })
+    unavailable.release_atomic()
+}
+
+priv linear struct Closing { packets: BoundedQueue<AudioPacket>, unavailable: Shared<std.sync.Atomic<bool>> }
+
+priv fn close_audio(move c: Closing) -> bool {
+    let Closing { packets, unavailable } = move c
+    unavailable.with { u => u.store(true, .Release) }
+    packets.close({ move _ => () })
+    packets.release({ move _ => () })
+    unavailable.release_atomic()
+    true
+}
+
+test "concurrent audio submission never reports a queue error" {
+    provide { std.Unsafe } { provide { Host } {
+        let packets = BoundedQueue.new<AudioPacket>(8)
+        let events = BoundedQueue.new<BackendEvent>(64)
+        let unavailable = Shared.new_atomic<bool>(false)
+        let spawned = std.sys.Thread.spawn<Closing, bool>(Closing { packets: packets.share(), unavailable: unavailable.share() }) { move c => close_audio(move c) }
+        let attempts: u64 = 0
+        let refused: u64 = 0
+        while !packets.is_closed() && attempts < 100_000 {
+            if (try submit_audio_packet(packets, unavailable, events, opus_packet(0))).is_err() { refused += 1 }
+            attempts += 1
+        }
+        match move spawned {
+            .Ok(thread) => { let _ = std.sys.Thread.join(move thread) },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let _ = close_audio(move arg)
+            },
+        }
+        for _ in 0..8 {
+            assert (try submit_audio_packet(packets, unavailable, events, opus_packet(0))).ok() == .Some(.AudioDisabled)
+        }
+        assert refused == 0
+        packets.release({ move _ => () })
+        events.release({ move _ => () })
+        unavailable.release_atomic()
+    } }
+}
+
+test "the recovery policy bounds decoder rebuilds and gives up" {
+    let recovery = AudioRecovery {}
+    for reset in 1u32..=3 {
+        for consecutive in 1u32..8 {
+            let skipped = recovery.record_rejection()
+            assert skipped == .Skip
+            assert recovery.consecutive_rejections == consecutive
+        }
+        let action = recovery.record_rejection()
+        if reset == 3 {
+            assert action == .GiveUp
+        } else {
+            assert action == .ResetDecoder
+            recovery.record_reset()
+            assert recovery.consecutive_rejections == 0 && recovery.resets == reset
+        }
+    }
+    assert recovery.rejections == 24 && recovery.resets == AUDIO_DECODER_RESET_LIMIT
+    recovery.record_decoded()
+    assert recovery.consecutive_rejections == 0
+}
+
+test "malformed Opus does not fail the shared session" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() || !has_opus() { return }
+        let worker = start_worker(alsa_config("opennow_test_output", .AlsaOnly), .None)
+        worker.push(opus_packet(0))
+        worker.push(AudioPacket { data: [0x0c], rtp_timestamp: 960, clock_rate_hz: 48_000, ssrc: 7 })
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert drain(worker.events) == [BackendEvent.AudioSelected { backend: .Alsa }]
+        worker.push(malformed_packet(1920))
+        assert events_until(worker.events, 3_000, { event => event is .AudioDecodeError { .. } }) == [BackendEvent.AudioDecodeError { message: "Opus operation failed: corrupted stream", consecutive: 1 }]
+        assert !worker.packets.is_closed() && !is_flagged(worker.unavailable)
+        worker.push(opus_packet(2880))
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert drain(worker.events).is_empty()
+        assert !worker.packets.is_closed()
+        worker.finish()
+    } }
+}
+
+test "continuous Opus rejections disable audio only" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() || !has_opus() { return }
+        let worker = start_worker(alsa_config("opennow_test_output", .AlsaOnly), .None)
+        for index in 0u32..24 { worker.push(malformed_packet(index * 960)) }
+        let seen = events_until(worker.events, 5_000, { event => event is .AudioUnavailable { .. } })
+        let expected: Vec<BackendEvent> = [.AudioSelected { backend: .Alsa }]
+        for index in 0u32..24 { expected.push(.AudioDecodeError { message: "Opus operation failed: corrupted stream", consecutive: index % 8 + 1 }) }
+        expected.push(.AudioUnavailable { backend: .Alsa, reason: "the audio decoder rejected 24 packets", rejected: 24 })
+        assert seen == expected
+        assert worker.packets.is_closed() && is_flagged(worker.unavailable)
+        worker.finish()
+    } }
+}
+
+/// Feeds up to 64 packets until audio gives up, and returns every event.
+priv fn drive_until_unavailable(worker: RunningWorker) -> Vec<BackendEvent> needs { Host } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let seen: Vec<BackendEvent> = []
+    let pushed: u32 = 0
+    while std.sys.Clock.now() < deadline {
+        seen.append_move(drain(worker.events))
+        if seen.any({ event => event is .AudioUnavailable { .. } }) { break }
+        if pushed < 64 {
+            worker.push(opus_packet(pushed * 960))
+            pushed += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    seen.append_move(drain(worker.events))
+    seen
+}
+
+test "a failing audio output disables audio only" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() || !has_opus() { return }
+        let worker = start_worker(alsa_config("opennow_test_failing_output", .AlsaOnly), .None)
+        assert drive_until_unavailable(worker) == [
+            BackendEvent.AudioSelected { backend: .Alsa },
+            BackendEvent.AudioOutputError { backend: .Alsa, message: "Alsa device was lost: Input/output error" },
+            BackendEvent.AudioOutputError { backend: .Alsa, message: "Session is unavailable: audio preference forbids fallback" },
+            BackendEvent.AudioUnavailable { backend: .Alsa, reason: "audio output was lost and could not be replaced: Alsa device was lost: Input/output error", rejected: 0 },
+        ]
+        assert worker.packets.is_closed() && is_flagged(worker.unavailable)
+        worker.finish()
+    } }
+}
+
+test "a fixed audio output never falls back and stays isolated" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() || !has_opus() { return }
+        let worker = start_worker(AudioConfig { output_device: "alsa:opennow_test_failing_output", ..AudioConfig.default() }, .None)
+        let seen = drive_until_unavailable(worker)
+        assert seen.any({ event => event == BackendEvent.AudioOutputError { backend: .Alsa, message: "Session is unavailable: Fixed audio output device forbids fallback" } })
+        assert seen[0] == .AudioSelected { backend: .Alsa }
+        assert !seen.view_of()[1..seen.len()].any({ event => event is .AudioSelected { .. } })
+        assert worker.packets.is_closed() && is_flagged(worker.unavailable)
+        worker.finish()
+    } }
+}
+
+test "a worker that cannot open its output says why, once" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() || !has_opus() { return }
+        let startup = std.sync.Channel.new<Option<Error>>(1)
+        run_audio_worker(alsa_config("opennow_test_missing_output", .AlsaOnly), .None, BoundedQueue.new<AudioPacket>(4), BoundedQueue.new<BackendEvent>(4), Shared.new_atomic<bool>(false), startup.sink())
+        assert startup.recv_timeout(0) == .Ok(.Some(Error.unavailable(.Session, "no requested audio backend opened: Alsa is unavailable: No such file or directory")))
+        assert startup.try_recv() == .Err(.Closed)
+        startup.release()
+        let rate = std.sync.Channel.new<Option<Error>>(1)
+        run_audio_worker(AudioConfig { sample_rate: 44_100, ..AudioConfig.default() }, .None, BoundedQueue.new<AudioPacket>(4), BoundedQueue.new<BackendEvent>(4), Shared.new_atomic<bool>(false), rate.sink())
+        assert rate.recv_timeout(0) == .Ok(.Some(Error.invalid("Opus sample rate 44100 is unsupported")))
+        rate.release()
+    } }
+}
+
+priv fn stalled() -> Result<AudioWriteStatus, Error> {
+    .Err(.OutputStalled { subsystem: .PipeWire, reason: "simulated output timeout" })
+}
+
+priv fn script(move outcome: Result<AudioWriteStatus, Error>) -> Shared<Mutex<SinkScript>> { Shared.new_mutex(SinkScript { outcome }) }
+
+/// Waits up to three seconds for `done` to accept the script, feeding packets meanwhile.
+priv fn wait_for_script(worker: RunningWorker, watched: Shared<Mutex<SinkScript>>, mut timestamp: u32, done: SinkScript -> bool) -> bool needs { Host } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let _ = worker.packets.push_latest(opus_packet(timestamp)) { move _ => () }
+        timestamp += 960
+        std.sys.Clock.sleep(std.time.millis(10))
+        if watched.with_mutex({ mut s => done(s) }) { return true }
+    }
+    false
+}
+
+test "the worker reopens after a stall without confirming trimmed PCM" {
+    provide { std.Unsafe } { provide { Host } {
+        if !has_opus() { return }
+        let first = script(stalled())
+        let second = script(.Ok(.Trimmed))
+        let scripts = Vec.new_linear<Option<Shared<Mutex<SinkScript>>>>()
+        scripts.push_linear(.Some(first.share()))
+        scripts.push_linear(.None)
+        scripts.push_linear(.Some(second.share()))
+        let worker = start_worker(alsa_config("unused", .PipeWireOnly), .Some(SinkPlan { scripts: move scripts, opened: Shared.new_atomic<u64>(0) }))
+        let timestamp: u32 = 0
+        assert wait_for_script(worker, second, mut timestamp, { s => s.writes >= 2 })
+        assert first.with_mutex { mut s => s.releases } == 1
+        let before = drain(worker.events)
+        assert !before.any({ event => event is .AudioOutputRecovered { .. } | .AudioUnavailable { .. } })
+        assert before.contains(BackendEvent.AudioOutputError { backend: .PipeWire, message: "PipeWire is unavailable: output temporarily unavailable" })
+
+        let writes = second.with_mutex { mut s =>
+            s.outcome = .Ok(.Accepted)
+            s.writes
+        }
+        assert wait_for_script(worker, second, mut timestamp, { s => s.writes > writes })
+        assert events_until(worker.events, 1_000, { event => event is .AudioOutputRecovered { .. } }).contains(BackendEvent.AudioOutputRecovered { from: .PipeWire, to: .PipeWire })
+        assert !is_flagged(worker.unavailable)
+        worker.finish()
+        assert second.with_mutex { mut s => s.releases } == 1
+        first.release_mutex()
+        second.release_mutex()
+    } }
+}
+
+test "shutdown cancels the stall backoff without disabling audio" {
+    provide { std.Unsafe } { provide { Host } {
+        if !has_opus() { return }
+        let only = script(stalled())
+        let scripts = Vec.new_linear<Option<Shared<Mutex<SinkScript>>>>()
+        scripts.push_linear(.Some(only.share()))
+        let opened = Shared.new_atomic<u64>(0)
+        let worker = start_worker(alsa_config("unused", .PipeWireOnly), .Some(SinkPlan { scripts: move scripts, opened: opened.share() }))
+        let timestamp: u32 = 0
+        assert wait_for_script(worker, only, mut timestamp, { s => s.releases == 1 })
+        worker.packets.close({ move _ => () })
+        let deadline = std.sys.Clock.now() + 250_000_000
+        while !worker.has_ended() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(2)) }
+        assert worker.has_ended()
+        assert opened.with { count => count.load(.Acquire) } == 1
+        assert !is_flagged(worker.unavailable)
+        assert !drain(worker.events).any({ event => event is .AudioOutputRecovered { .. } | .AudioUnavailable { .. } })
+        worker.finish()
+        opened.release_atomic()
+        only.release_mutex()
+    } }
+}
+
+test "the reopen budget needs sustained accepted PCM to reset" {
+    let retry = AudioOutputRetry {}
+    let millisecond: u64 = 1_000_000
+    let now: u64 = 1_000 * millisecond
+    for delay in [500u64, 1000u64, 2000u64, 4000u64, 4000u64, 4000u64] {
+        let next = retry.next_delay_ns()
+        assert next == .Some(delay * millisecond)
+        now += delay * millisecond
+        for _ in 0..70 {
+            retry.record_accepted(now)
+            now += 100 * millisecond
+        }
+        now += 30_000 * millisecond
+        retry.record_accepted(now)
+    }
+    let exhausted = retry.next_delay_ns()
+    assert exhausted is .None
+    for _ in 0..=100 {
+        retry.record_accepted(now)
+        now += 100 * millisecond
+    }
+    let restored = retry.next_delay_ns()
+    assert restored == .Some(500 * millisecond)
+}
+
+/// What `AudioOutput.write` returned, the events it raised and the backend it ended on.
+priv struct WriteOutcome { failure: Option<AudioWriteError>, events: Vec<BackendEvent>, backend: AudioBackend }
+
+/// Writes `times` buffers to an output that starts on `watched`.
+priv fn write_scripted(watched: Shared<Mutex<SinkScript>>, config: AudioConfig, times: u64) -> WriteOutcome needs { Host } {
+    let events = BoundedQueue.new<BackendEvent>(64)
+    let muted = Shared.new_atomic<bool>(false)
+    let output = AudioOutput.new(.Scripted { backend: .PipeWire, script: watched.share() })
+    let pcm = Vec.filled<f32>(1_920, 0.0)
+    let failure: Option<AudioWriteError> = .None
+    for _ in 0..times {
+        let written = try output.write(config, muted, events, pcm, { => false })
+        if written is .Err(e) { failure = .Some(e.clone()) }
+    }
+    let backend = output.backend
+    output.release()
+    muted.release_atomic()
+    let seen = drain(events)
+    events.release({ move _ => () })
+    WriteOutcome { failure, events: seen, backend }
+}
+
+test "an output restart is bounded and reports only accepted output" {
+    provide { std.Unsafe } { provide { Host } {
+        let config = AudioConfig { output_device: "pipewire:fixed-output", ..AudioConfig.default() }
+        let lost = Error.DeviceLost { subsystem: .PipeWire, reason: "stalled child" }
+        for accepts in [true, false] {
+            let after: Result<AudioWriteStatus, Error> = if accepts { .Ok(.Accepted) } else { .Err(lost.clone()) }
+            let restarting = Shared.new_mutex(SinkScript { outcome: .Err(lost.clone()), after_restart: .Some(after) })
+            let result = write_scripted(restarting, config, 1)
+            assert result.failure is .None == accepts
+            assert restarting.with_mutex { mut s => (s.restarts, s.writes, s.releases) } == (1, 2, 1)
+            let first = BackendEvent.AudioOutputError { backend: .PipeWire, message: "PipeWire device was lost: stalled child" }
+            assert result.events[0] == first
+            assert result.events.contains(BackendEvent.AudioOutputRecovered { from: .PipeWire, to: .PipeWire }) == accepts
+            restarting.release_mutex()
+        }
+    } }
+}
+
+priv fn rejecting() -> Shared<Mutex<SinkScript>> { script(.Err(Error.backend(.Alsa, "test sink rejected PCM"))) }
+
+test "recovery is reported once, when the replacement accepts output" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() { return }
+        for _ in 0..2 {
+            let lost = rejecting()
+            let result = write_scripted(lost, alsa_config("opennow_test_output", .PipeWireThenAlsa), 2)
+            assert result.failure is .None && result.backend == .Alsa
+            assert result.events == [
+                BackendEvent.AudioOutputError { backend: .PipeWire, message: "Alsa operation failed: test sink rejected PCM" },
+                BackendEvent.AudioSelected { backend: .Alsa },
+                BackendEvent.AudioOutputRecovered { from: .PipeWire, to: .Alsa },
+            ]
+            assert lost.with_mutex { mut s => (s.writes, s.releases) } == (1, 1)
+            lost.release_mutex()
+        }
+    } }
+}
+
+test "output loss without an accepting replacement reports no recovery" {
+    provide { std.Unsafe } { provide { Host, AudioTestC } {
+        if !use_test_alsa_config() { return }
+        let fixed = AudioConfig { output_device: "alsa:opennow_test_output", ..alsa_config("opennow_test_output", .PipeWireThenAlsa) }
+        for config in [fixed, alsa_config("opennow_test_missing_output", .PipeWireThenAlsa)] {
+            let lost = rejecting()
+            let result = write_scripted(lost, config, 1)
+            assert result.failure == .Some(.Failed { backend: .PipeWire, reason: "Alsa operation failed: test sink rejected PCM", stalled: false })
+            assert result.backend == .PipeWire && result.events.len() == 2
+            assert result.events.all({ event => event is .AudioOutputError { backend: .PipeWire, .. } })
+            assert lost.with_mutex { mut s => s.releases } == 1
+            lost.release_mutex()
+        }
+    } }
+}

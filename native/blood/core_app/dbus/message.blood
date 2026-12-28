@@ -1,0 +1,253 @@
+/// The parts of the D-Bus wire format that desktop service calls use. Messages are written
+/// little-endian and read in either order.
+namespace core_app.dbus
+
+/// The largest message the D-Bus specification allows.
+const MAX_MESSAGE: u64 = 128 * 1024 * 1024
+/// The fixed part of a header, up to and including the length of its field array.
+const FIXED: u64 = 16
+
+const CALL: u8 = 1
+const REPLY: u8 = 2
+const FAILURE: u8 = 3
+const SIGNAL: u8 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No bus answers, or the connection ended.
+    Unavailable
+    /// The bus sent something that is not a valid message, or not the expected type.
+    Malformed
+    /// The call was answered with an error.
+    Refused
+    TimedOut
+}
+
+/// Values in D-Bus form. Start a struct or a dictionary entry with [[Writer.structure]].
+pub struct Writer { priv out: std.bytes.Bytes }
+
+/// An array being written.
+@derive(Copy)
+pub struct ArrayMark { priv length_at: u64, priv start: u64 }
+
+pub fn Writer.new() -> Writer { Writer { out: std.bytes.Bytes.new() } }
+
+priv fn Writer.pad(mut w: Writer, to: u64) { while w.out.len() % to != 0 { w.out.push_byte(0) } }
+
+pub fn Writer.structure(mut w: Writer) { w.pad(8) }
+
+pub fn Writer.uint(mut w: Writer, value: u32) {
+    w.pad(4)
+    w.out.push_u32_le(value)
+}
+
+pub fn Writer.boolean(mut w: Writer, value: bool) { w.uint(if value { 1 } else { 0 }) }
+
+/// A string or an object path.
+pub fn Writer.text(mut w: Writer, value: str) {
+    w.uint(value.len().to_u32())
+    w.out.push_str(value)
+    w.out.push_byte(0)
+}
+
+/// A signature, as a variant holds before its value.
+pub fn Writer.signature(mut w: Writer, value: str) {
+    w.out.push_byte(value.len().to_u8())
+    w.out.push_str(value)
+    w.out.push_byte(0)
+}
+
+pub fn Writer.bytes(mut w: Writer, value: [u8]) {
+    w.uint(value.len().to_u32())
+    w.out.push_bytes(value)
+}
+
+/// Starts an array whose items align to `align` bytes.
+pub fn Writer.begin_array(mut w: Writer, align: u64) -> ArrayMark {
+    w.uint(0)
+    let length_at = w.out.len() - 4
+    w.pad(align)
+    ArrayMark { length_at, start: w.out.len() }
+}
+
+pub fn Writer.end_array(mut w: Writer, array: ArrayMark) {
+    w.out.put_u32_le(array.length_at, (w.out.len() - array.start).to_u32())
+}
+
+/// Reads values back. Every read fails `Malformed` past the end.
+pub struct Reader {
+    priv data: std.bytes.Bytes
+    priv at: u64
+    priv big_endian: bool
+}
+
+priv fn Reader.skip_to(mut r: Reader, align: u64) -> () fails { Error } {
+    while r.at % align != 0 {
+        if r.at >= r.data.len() { fail .Malformed }
+        r.at += 1
+    }
+}
+
+/// Moves past `count` bytes and returns where they began.
+priv fn Reader.take(mut r: Reader, count: u64) -> u64 fails { Error } {
+    if count > r.data.len() - r.at { fail .Malformed }
+    let from = r.at
+    r.at += count
+    from
+}
+
+pub fn Reader.structure(mut r: Reader) -> () fails { Error } { r.skip_to(8)? }
+
+pub fn Reader.byte(mut r: Reader) -> u8 fails { Error } {
+    let at = r.take(1)?
+    r.data.byte(at)
+}
+
+pub fn Reader.uint(mut r: Reader) -> u32 fails { Error } {
+    r.skip_to(4)?
+    let at = r.take(4)?
+    uint_at(r.data, at, r.big_endian)
+}
+
+pub fn Reader.boolean(mut r: Reader) -> bool fails { Error } { r.uint()? != 0 }
+
+pub fn Reader.text(mut r: Reader) -> str fails { Error } {
+    let len = r.uint()?.to_u64()
+    r.terminated(len)?
+}
+
+pub fn Reader.signature(mut r: Reader) -> str fails { Error } {
+    let len = r.byte()?.to_u64()
+    r.terminated(len)?
+}
+
+priv fn Reader.terminated(mut r: Reader, len: u64) -> str fails { Error } {
+    let from = r.take(len)?
+    if r.byte()? != 0 { fail .Malformed }
+    r.data.to_str_range(from, from + len) catch { std.Malformed { .. } => fail .Malformed }
+}
+
+pub fn Reader.bytes(mut r: Reader) -> Vec<u8> fails { Error } {
+    let len = r.uint()?.to_u64()
+    let from = r.take(len)?
+    std.slice.to_vec(r.data.view_range(from, from + len))
+}
+
+/// Where an array of items aligned to `align` bytes ends; read items until [[Reader.position]] gets there.
+pub fn Reader.begin_array(mut r: Reader, align: u64) -> u64 fails { Error } {
+    let len = r.uint()?.to_u64()
+    r.skip_to(align)?
+    if len > r.data.len() - r.at { fail .Malformed }
+    r.at + len
+}
+
+pub fn Reader.position(r: Reader) -> u64 { r.at }
+
+/// An array of strings or object paths.
+pub fn Reader.texts(mut r: Reader) -> Vec<str> fails { Error } {
+    let end = r.begin_array(4)?
+    let out: Vec<str> = []
+    while r.at < end { out.push(r.text()?) }
+    if r.at != end { fail .Malformed }
+    out
+}
+
+/// Fails `Malformed` unless the variant here holds a `signature` value; read that value next.
+pub fn Reader.variant(mut r: Reader, signature: str) -> () fails { Error } {
+    if r.signature()? != signature { fail .Malformed }
+}
+
+priv fn uint_at(data: std.bytes.Bytes, at: u64, big_endian: bool) -> u32 {
+    let n: u32 = 0
+    for i in 0u64..4u64 {
+        let index = if big_endian { i } else { 3 - i }
+        n = (n << 8) | data.byte(at + index).to_u32()
+    }
+    n
+}
+
+/// One message from the bus.
+pub struct Message {
+    pub kind: u8
+    pub reply_to: Option<u32>
+    pub sender: str = ""
+    pub path: str = ""
+    pub interface: str = ""
+    pub member: str = ""
+    pub signature: str = ""
+    pub body: Reader
+}
+
+/// A method call, ready to send.
+priv fn encode_call(serial: u32, destination: str, path: str, interface: str, member: str, signature: str, body: Writer) -> std.bytes.Bytes {
+    let w = Writer.new()
+    w.out.push_byte('l')
+    w.out.push_byte(CALL)
+    w.out.push_byte(0)
+    w.out.push_byte(1)
+    w.uint(body.out.len().to_u32())
+    w.uint(serial)
+    let fields = w.begin_array(8)
+    w.field(1, "o", path)
+    w.field(2, "s", interface)
+    w.field(3, "s", member)
+    w.field(6, "s", destination)
+    if signature != "" {
+        w.structure()
+        w.out.push_byte(8)
+        w.signature("g")
+        w.signature(signature)
+    }
+    w.end_array(fields)
+    w.pad(8)
+    w.out.push_bytes(body.out)
+    w.out
+}
+
+priv fn Writer.field(mut w: Writer, code: u8, signature: str, value: str) {
+    w.structure()
+    w.out.push_byte(code)
+    w.signature(signature)
+    w.text(value)
+}
+
+/// The full length of the message at the start of `data`, or `None` until its fixed part is there.
+priv fn message_length(data: std.bytes.Bytes) -> Option<u64> fails { Error } {
+    if data.len() < FIXED { return .None }
+    let order = data.byte(0)
+    if (order != 'l' && order != 'B') || data.byte(3) != 1 { fail .Malformed }
+    let big = order == 'B'
+    let fields = uint_at(data, 12, big).to_u64()
+    let total = (FIXED + fields + 7) / 8 * 8 + uint_at(data, 4, big).to_u64()
+    if total > MAX_MESSAGE { fail .Malformed }
+    .Some(total)
+}
+
+/// Reads one whole message of [[message_length]] bytes.
+priv fn decode(data: [u8]) -> Message fails { Error } {
+    let r = Reader { data: std.bytes.Bytes.from_vec(std.slice.to_vec(data)), at: 12, big_endian: data[0] == 'B' }
+    let m = Message { kind: data[1], reply_to: .None, body: Reader { data: std.bytes.Bytes.new(), at: 0, big_endian: r.big_endian } }
+    let end = r.begin_array(8)?
+    while r.at < end {
+        r.structure()?
+        let code = r.byte()?
+        let signature = r.signature()?
+        if signature == "s" || signature == "o" {
+            let value = r.text()?
+            if code == 1 { m.path = value }
+            else if code == 2 { m.interface = value }
+            else if code == 3 { m.member = value }
+            else if code == 7 { m.sender = value }
+        } else if signature == "g" {
+            let value = r.signature()?
+            if code == 8 { m.signature = value }
+        } else if signature == "u" {
+            let value = r.uint()?
+            if code == 5 { m.reply_to = .Some(value) }
+        } else { fail .Malformed }
+    }
+    if r.at != end { fail .Malformed }
+    r.structure()?
+    m.body.data.push_bytes(data[r.at..data.len()])
+    m
+}

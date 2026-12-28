@@ -1,0 +1,1329 @@
+/// Shows decoded NV12 pictures in a native window through a Vulkan swapchain.
+namespace platform_linux
+
+// The official Linux client uses FIFO and lets its render worker wait for the swapchain; input stays
+// responsive because XInput2 runs on another thread. The timeouts are finite so teardown and
+// reconfiguration failures end, not so that ordinary FIFO back-pressure drops a frame.
+priv const PRESENT_WAIT_NS: u64 = 1_000_000_000
+priv const ACQUIRE_WAIT_NS: u64 = 50_000_000
+priv const DRM_FORMAT_NV12: u32 = 0x3231564e
+priv const DRM_FORMAT_R8: u32 = 0x20203852
+priv const DRM_FORMAT_GR88: u32 = 0x38385247
+priv const MAX_IMPORTED_DMABUF_IMAGES: u64 = 32
+
+/// A window the caller owns. The handles must outlive every presenter made from them, and Xlib
+/// threading must be on when other threads use the display. A Wayland surface is used only on the
+/// thread that owns it. The presenter never closes either.
+@derive(Copy, Eq, Show)
+pub enum NativeSurface {
+    X11 { display: u64, window: u64, screen: i32 }
+    Wayland { display: u64, surface: u64 }
+}
+
+priv fn NativeSurface.extensions(s: NativeSurface) -> Vec<str> {
+    match s {
+        .X11 { .. } => [vk.KHR_SURFACE_EXTENSION_NAME, vk.KHR_XLIB_SURFACE_EXTENSION_NAME],
+        .Wayland { .. } => [vk.KHR_SURFACE_EXTENSION_NAME, vk.KHR_WAYLAND_SURFACE_EXTENSION_NAME],
+    }
+}
+
+priv fn NativeSurface.create(s: NativeSurface, instance: vk.Instance) -> u64 needs { Host } fails { vk.Failure } {
+    match s {
+        .X11 { display, window, .. } =>
+            instance.create_xlib_surface_khr(vk.XlibSurfaceCreateInfoKHR { dpy: display, window })?,
+        .Wayland { display, surface } =>
+            instance.create_wayland_surface_khr(vk.WaylandSurfaceCreateInfoKHR { display, surface })?,
+    }
+}
+
+priv fn vk_error(operation: str, code: i32) -> Error {
+    let reason = "$operation: ${vk.result_name(code)}"
+    if code == vk.ERROR_DEVICE_LOST { return .DeviceLost { subsystem: .Vulkan, reason } }
+    .Backend { subsystem: .Vulkan, reason }
+}
+
+/// The value of a Vulkan call, or its failure named after `operation`.
+priv fn done<T>(operation: str, move result: Result<T, vk.Failure>) -> T fails { Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(failure) => fail vk_error(operation, failure.code),
+    }
+}
+
+/// A bound image and the view that samples it.
+@derive(Copy)
+struct GpuImage { image: u64, memory: u64, view: u64 }
+
+@derive(Copy)
+struct Nv12Images { width: u32, height: u32, luma: GpuImage, chroma: GpuImage, initialized: bool }
+
+@derive(Copy, Eq)
+struct DmaBufKey {
+    device: u64
+    inode: u64
+    width: u32
+    height: u32
+    modifier: u64
+    luma: DmaBufPlane
+    chroma: DmaBufPlane
+}
+
+@derive(Copy)
+struct ImportedDmaBufImage {
+    key: DmaBufKey
+    image: u64
+    memory: u64
+    luma_view: u64
+    chroma_view: u64
+    /// The height the image was created with, taller than the picture when the decoder pads it.
+    /// Sampling is scaled by visible over coded so the padding stays off screen.
+    coded_height: u32
+}
+
+struct DirectVulkanViews { images: Vec<u64>, luma: u64, chroma: u64 }
+
+struct Swapchain {
+    handle: u64 = 0
+    format: vk.SurfaceFormatKHR = vk.SurfaceFormatKHR {}
+    extent: vk.Extent2D
+    images: Vec<u64> = []
+    views: Vec<u64> = []
+    framebuffers: Vec<u64> = []
+    render_finished: Vec<u64> = []
+    render_pass: u64 = 0
+    descriptor_set_layout: u64 = 0
+    pipeline_layout: u64 = 0
+    pipeline: u64 = 0
+    descriptor_pool: u64 = 0
+    descriptor_set: u64 = 0
+    sampler: u64 = 0
+}
+
+@derive(Copy)
+struct Commands { pool: u64 = 0, buffer: u64 = 0, image_available: u64 = 0, in_flight: u64 = 0 }
+
+@derive(Copy)
+struct Staging { buffer: u64 = 0, memory: u64 = 0, capacity: u64 = 0, mapped: u64 = 0 }
+
+/// Used from one thread at a time.
+pub linear struct VulkanPresenter {
+    priv instance: vk.Instance
+    priv surface: u64
+    priv physical_device: u64
+    priv device: vk.Device
+    /// False when the device belongs to the Vulkan Video decoder.
+    priv owns_device: bool
+    priv queue: u64
+    priv queue_family: u32
+    priv swapchain: Swapchain
+    priv nv12: Option<Nv12Images>
+    priv dmabuf_import_supported: bool
+    priv dmabuf_import_reported: bool
+    priv imported: Vec<ImportedDmaBufImage>
+    priv direct_views: Vec<DirectVulkanViews>
+    /// Keeps the decoder's device alive while this presenter exists.
+    priv shared_device: FrameOwner
+    /// Shares the queue with the decoder, which submits from its own thread.
+    priv queue_lock: QueueLock
+    priv in_flight_dmabuf: FrameOwner
+    priv in_flight_vulkan: FrameOwner
+    priv commands: Commands
+    priv staging: Staging
+    priv needs_reconfigure: bool
+}
+
+pub fn VulkanPresenter.new(target: NativeSurface, width: u32, height: u32) -> VulkanPresenter needs { Host } fails { Error } {
+    validate_presentation_extent(width, height)?
+    let entry = load_vulkan()?
+    let s = sys.Scratch.new()
+    defer s.release()
+    let name = s.put_str("OpenNOW")
+    let application = vk.ApplicationInfo {
+        p_application_name: name, application_version: 4096, p_engine_name: name, engine_version: 4096
+        api_version: vk.API_VERSION_1_1
+    }.put(mut s)
+    let extensions = target.extensions()
+    let info = vk.InstanceCreateInfo {
+        p_application_info: application
+        enabled_extension_count: extensions.len().to_u32()
+        pp_enabled_extension_names: s.put_strs(extensions)
+    }
+    let instance = done("create instance", try entry.create_instance(info))?
+    match try open_own_device(instance, target, width, height) {
+        .Ok(presenter) => presenter,
+        .Err(e) => {
+            instance.destroy_instance()
+            fail e
+        },
+    }
+}
+
+/// Presents pictures from a Vulkan Video decoder on that decoder's own device.
+pub fn VulkanPresenter.new_for_vulkan_video(target: NativeSurface, width: u32, height: u32, frame: DecodedVideoFrame) -> VulkanPresenter needs { Host } fails { Error } {
+    validate_presentation_extent(width, height)?
+    let .Some(shared) = frame.vulkan else { fail Error.invalid("frame has no Vulkan images") }
+    let instance = load_vulkan()?.instance(shared.instance)
+    let surface = done("create native surface", try target.create(instance))?
+    match try select_shared_queue(instance, surface, shared) {
+        .Ok(family) => {
+            let device = instance.device(shared.device)
+            let presenter = open_presenter(instance, surface, shared.physical_device, device, family, shared.queue_lock, false, width, height)?
+            std.mem.replace(mut presenter.shared_device, shared.owner.share()).release()
+            presenter
+        },
+        .Err(e) => {
+            instance.destroy_surface_khr(surface)
+            fail e
+        },
+    }
+}
+
+priv fn load_vulkan() -> vk.Entry needs { Host } fails { Error } {
+    match vk.Entry.load() {
+        .Ok(entry) => entry,
+        .Err(reason) => fail Error.unavailable(.Vulkan, reason.clone()),
+    }
+}
+
+priv fn dmabuf_extensions() -> Vec<str> {
+    [
+        "VK_KHR_external_memory",
+        vk.KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        vk.EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        vk.EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        // V4L2 or VA-API owns an imported DMA-BUF, not another Vulkan device, so ownership moves to and
+        // from VK_QUEUE_FAMILY_FOREIGN_EXT, which this extension defines. Without it the import has no
+        // legal way to take ownership.
+        vk.EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+    ]
+}
+
+priv fn open_own_device(instance: vk.Instance, target: NativeSurface, width: u32, height: u32) -> VulkanPresenter needs { Host } fails { Error } {
+    let surface = done("create native surface", try target.create(instance))?
+    let (physical_device, family) = match try select_device(instance, surface) {
+        .Ok(selected) => selected,
+        .Err(e) => {
+            instance.destroy_surface_khr(surface)
+            fail e
+        },
+    }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let extensions: Vec<str> = [vk.KHR_SWAPCHAIN_EXTENSION_NAME]
+    if supports_device_extensions(instance, physical_device, dmabuf_extensions()) { extensions.append_move(dmabuf_extensions()) }
+    let queue = vk.DeviceQueueCreateInfo { queue_family_index: family, queue_count: 1, p_queue_priorities: s.put_f32s([1.0]) }
+    let info = vk.DeviceCreateInfo {
+        queue_create_info_count: 1
+        p_queue_create_infos: queue.put(mut s)
+        enabled_extension_count: extensions.len().to_u32()
+        pp_enabled_extension_names: s.put_strs(extensions)
+    }
+    match try instance.create_device(physical_device, info) {
+        .Ok(handle) => open_presenter(instance, surface, physical_device, instance.device(handle), family, QueueLock {}, true, width, height)?,
+        .Err(failure) => {
+            instance.destroy_surface_khr(surface)
+            fail vk_error("create logical device", failure.code)
+        },
+    }
+}
+
+/// Takes the surface, and the device when `owns_device`, and frees them if it fails. The caller keeps
+/// the instance until this succeeds.
+priv fn open_presenter(
+    instance: vk.Instance, surface: u64, physical_device: u64, move device: vk.Device, queue_family: u32,
+    queue_lock: QueueLock, owns_device: bool, width: u32, height: u32,
+) -> VulkanPresenter needs { Host } fails { Error } {
+    let commands = match try create_commands(device, queue_family) {
+        .Ok(commands) => commands,
+        .Err(e) => {
+            if owns_device { device.destroy_device() }
+            instance.destroy_surface_khr(surface)
+            fail e
+        },
+    }
+    let queue = device.get_device_queue(queue_family, 0)
+    let presenter = VulkanPresenter {
+        instance: instance.clone(), surface, physical_device, device: move device, owns_device, queue, queue_family
+        swapchain: Swapchain { extent: vk.Extent2D { width, height } }
+        nv12: .None
+        dmabuf_import_supported: supports_device_extensions(instance, physical_device, dmabuf_extensions())
+        dmabuf_import_reported: false
+        imported: []
+        direct_views: []
+        shared_device: .Nothing
+        queue_lock
+        in_flight_dmabuf: .Nothing
+        in_flight_vulkan: .Nothing
+        commands
+        staging: Staging {}
+        needs_reconfigure: false
+    }
+    match try presenter.create_swapchain(width, height) {
+        .Ok(_) => presenter,
+        .Err(e) => {
+            let _ = presenter.close()
+            fail e
+        },
+    }
+}
+
+pub fn VulkanPresenter.extent(p: VulkanPresenter) -> (u32, u32) { (p.swapchain.extent.width, p.swapchain.extent.height) }
+
+pub fn VulkanPresenter.matches_vulkan_video_device(p: VulkanPresenter, frame: DecodedVideoFrame) -> bool {
+    if frame.vulkan is .Some(vulkan) { p.device.handle == vulkan.device } else { false }
+}
+
+pub fn VulkanPresenter.reconfigure(mut p: VulkanPresenter, width: u32, height: u32) needs { Host } fails { Error } {
+    validate_presentation_extent(width, height)?
+    p.needs_reconfigure = true
+    done("wait before swapchain rebuild", try p.wait_idle())?
+    p.destroy_swapchain()
+    p.create_swapchain(width, height)?
+    destroy_commands(p.device, p.commands)
+    p.commands = Commands {}
+    p.commands = create_commands(p.device, p.queue_family)?
+    p.needs_reconfigure = false
+}
+
+/// Waits until the GPU is done with everything this presenter submitted. All of it is on one queue, and
+/// waiting for the whole device would need the decoder to stop using its other queues.
+priv fn VulkanPresenter.wait_idle(p: VulkanPresenter) needs { Host } fails { vk.Failure } {
+    let lock = p.queue_lock
+    if lock.lock != 0 { sys.Callback.queue(lock.lock, lock.context, p.queue_family, 0) }
+    let waited = try p.device.queue_wait_idle(p.queue)
+    if lock.unlock != 0 { sys.Callback.queue(lock.unlock, lock.context, p.queue_family, 0) }
+    waited?
+}
+
+/// Where the shader reads this frame from.
+@derive(Copy)
+enum Source {
+    Upload { luma_len: u64 }
+    Imported { image: u64, coded_height: u32 }
+    /// The images can be larger than the picture.
+    Direct { width: u32, height: u32 }
+}
+
+/// Presents one frame. Returns `false` when the compositor has no swapchain image right now, which is
+/// normal while a window is hidden or rearranged and must not end the session.
+pub fn VulkanPresenter.present(mut p: VulkanPresenter, frame: DecodedVideoFrame) -> bool needs { Host } fails { Error } {
+    frame.validate()?
+    validate_standalone_color(frame.format)?
+    let gpu = frame.vulkan is .Some(_) || frame.dmabuf is .Some(_)
+    if frame.format.pixel_format != .Nv12 || (!gpu && frame.planes.len() != 2) {
+        fail Error.invalid("GPU presentation requires two-plane NV12, received ${debug_name(frame.format.pixel_format)}")
+    }
+    if p.needs_reconfigure {
+        fail Error.backend(.Vulkan, "presentation synchronization is invalid; call VulkanPresenter::reconfigure")
+    }
+    match p.device.wait_for_fences([p.commands.in_flight], 1, PRESENT_WAIT_NS) {
+        vk.SUCCESS => {},
+        vk.TIMEOUT | vk.NOT_READY => return false,
+        code => fail vk_error("wait for presentation", code),
+    }
+    // The previous submission no longer reads its decoder surface.
+    p.drop_in_flight()
+
+    let source = p.prepare(frame)?
+    let (acquired, index) = p.device.acquire_next_image_khr(p.swapchain.handle, ACQUIRE_WAIT_NS, p.commands.image_available, 0)
+    match acquired {
+        vk.SUCCESS | vk.SUBOPTIMAL_KHR => {},
+        vk.TIMEOUT | vk.NOT_READY => return false,
+        vk.ERROR_OUT_OF_DATE_KHR => {
+            p.needs_reconfigure = true
+            fail Error.backend(.Vulkan, "surface is out of date; call VulkanPresenter::reconfigure")
+        },
+        code => fail vk_error("acquire swapchain image", code),
+    }
+    // From here a failure leaves the acquired image or a semaphore pending, so only `present` finishing
+    // clears this.
+    p.needs_reconfigure = true
+    if index.to_u64() >= p.swapchain.framebuffers.len() || index.to_u64() >= p.swapchain.render_finished.len() {
+        fail Error.backend(.Vulkan, "Vulkan returned an invalid swapchain image index")
+    }
+    p.record(frame, source, index.to_u64())?
+    p.submit(frame, index.to_u64())?
+    p.queue_present(frame, index)?
+    if acquired == vk.SUBOPTIMAL_KHR {
+        fail Error.backend(.Vulkan, "surface is suboptimal; call VulkanPresenter::reconfigure")
+    }
+    p.needs_reconfigure = false
+    true
+}
+
+priv fn VulkanPresenter.drop_in_flight(mut p: VulkanPresenter) needs { Host } {
+    std.mem.replace(mut p.in_flight_dmabuf, .Nothing).release()
+    std.mem.replace(mut p.in_flight_vulkan, .Nothing).release()
+}
+
+/// Uploads the picture or finds the views of its GPU images, and points the shader at it.
+priv fn VulkanPresenter.prepare(mut p: VulkanPresenter, frame: DecodedVideoFrame) -> Source needs { Host } fails { Error } {
+    if frame.vulkan is .Some(vulkan) {
+        if p.device.handle != vulkan.device {
+            fail Error.backend(.Vulkan, "presenter and Vulkan Video decoder do not share a device")
+        }
+        let (luma, chroma) = p.ensure_direct_views(vulkan)?
+        p.update_descriptors(luma, chroma)
+        return .Direct { width: vulkan.images[0].width, height: vulkan.images[0].height }
+    }
+    if frame.dmabuf is .Some(dmabuf) {
+        if !p.dmabuf_import_supported {
+            fail Error.unavailable(.Vulkan, "Vulkan device lacks DMA-BUF/modifier import extensions")
+        }
+        let imported = p.ensure_imported(dmabuf, frame.format.width, frame.format.height)?
+        p.update_descriptors(imported.luma_view, imported.chroma_view)
+        return .Imported { image: imported.image, coded_height: imported.coded_height }
+    }
+    let width = frame.format.width.to_u64()
+    let height = frame.format.height.to_u64()
+    let luma_len = width * height
+    p.ensure_nv12_images(frame.format.width, frame.format.height)?
+    p.ensure_staging(luma_len + luma_len / 2)?
+    copy_plane_rows(frame.planes[0], p.staging.mapped, width, height)
+    copy_plane_rows(frame.planes[1], p.staging.mapped + luma_len, width, height / 2)
+    .Upload { luma_len }
+}
+
+priv fn VulkanPresenter.image_barriers(p: VulkanPresenter, from: u32, to: u32, barriers: [vk.ImageMemoryBarrier]) needs { Host } {
+    p.device.cmd_pipeline_barrier(p.commands.buffer, from, to, 0, [], [], barriers)
+}
+
+/// The queue family a decoder image is taken from and given back to, or IGNORED when it stays here.
+priv fn VulkanPresenter.producer_family(p: VulkanPresenter, image: VulkanImage) -> u32 {
+    if image.queue_family == p.queue_family { vk.QUEUE_FAMILY_IGNORED } else { image.queue_family }
+}
+
+/// `p.queue_family`, or IGNORED when nothing changes hands. A transfer names both sides or neither.
+priv fn VulkanPresenter.own_family(p: VulkanPresenter, other: u32) -> u32 {
+    if other == vk.QUEUE_FAMILY_IGNORED { other } else { p.queue_family }
+}
+
+priv fn VulkanPresenter.record(mut p: VulkanPresenter, frame: DecodedVideoFrame, source: Source, index: u64) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let command = p.commands.buffer
+    done("reset presentation command buffer", try p.device.reset_command_buffer(command, 0))?
+    let begin = vk.CommandBufferBeginInfo { flags: vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+    done("begin presentation command buffer", try p.device.begin_command_buffer(command, begin))?
+    p.record_acquire(frame, source)?
+
+    let area = vk.Rect2D { extent: p.swapchain.extent }
+    let clear = s.put_f32s([0.0, 0.0, 0.0, 1.0])
+    p.device.cmd_begin_render_pass(command, vk.RenderPassBeginInfo {
+        render_pass: p.swapchain.render_pass, framebuffer: p.swapchain.framebuffers[index]
+        render_area: area, clear_value_count: 1, p_clear_values: clear
+    }, vk.SUBPASS_CONTENTS_INLINE)
+    p.device.cmd_set_viewport(command, 0, [vk.Viewport {
+        width: area.extent.width.to_f32(), height: area.extent.height.to_f32(), max_depth: 1.0
+    }])
+    p.device.cmd_set_scissor(command, 0, [area])
+    p.device.cmd_bind_pipeline(command, vk.PIPELINE_BIND_POINT_GRAPHICS, p.swapchain.pipeline)
+    p.device.cmd_bind_descriptor_sets(command, vk.PIPELINE_BIND_POINT_GRAPHICS, p.swapchain.pipeline_layout, 0, [p.swapchain.descriptor_set], [])
+    let coded: Option<u32> = match source {
+        .Imported { coded_height, .. } => .Some(coded_height),
+        .Direct { height, .. } => .Some(height),
+        .Upload { .. } => .None,
+    }
+    let constants = presenter_constants(frame.format, p.swapchain.extent, coded)
+    if source is .Direct { width, .. } { constants.crop_columns(frame.format.width, width) }
+    p.device.cmd_push_constants(command, p.swapchain.pipeline_layout, vk.SHADER_STAGE_FRAGMENT_BIT, 0,
+        std.mem.size_of<PresenterConstants>().to_u32(), constants.put(mut s))
+    p.device.cmd_draw(command, 3, 1, 0, 0)
+    p.device.cmd_end_render_pass(command)
+
+    p.record_release(frame, source)
+    done("end presentation command buffer", try p.device.end_command_buffer(command))?
+}
+
+/// Makes the source readable by the fragment shader, taking GPU images from their producer.
+priv fn VulkanPresenter.record_acquire(mut p: VulkanPresenter, frame: DecodedVideoFrame, source: Source) needs { Host } fails { Error } {
+    match source {
+        .Direct { .. } => {
+            let .Some(vulkan) = frame.vulkan else { return }
+            let barriers: Vec<vk.ImageMemoryBarrier> = []
+            for image in vulkan.images {
+                let family = p.producer_family(image)
+                barriers.push(vk.ImageMemoryBarrier {
+                    old_layout: image.layout, new_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    src_queue_family_index: family, dst_queue_family_index: p.own_family(family)
+                    src_access_mask: vk.ACCESS_MEMORY_WRITE_BIT, dst_access_mask: vk.ACCESS_SHADER_READ_BIT
+                    image: image.image, subresource_range: color_range()
+                })
+            }
+            p.image_barriers(vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, barriers)
+        },
+        // The producer is V4L2 or VA-API, so ownership comes from the foreign family. EXTERNAL would
+        // promise a release from another Vulkan device that never happens and leave the contents undefined.
+        .Imported { image, .. } => p.image_barriers(vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, [
+            vk.ImageMemoryBarrier {
+                old_layout: vk.IMAGE_LAYOUT_GENERAL, new_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                src_queue_family_index: vk.QUEUE_FAMILY_FOREIGN_EXT, dst_queue_family_index: p.queue_family
+                src_access_mask: vk.ACCESS_MEMORY_WRITE_BIT, dst_access_mask: vk.ACCESS_SHADER_READ_BIT
+                image, subresource_range: color_range()
+            },
+        ]),
+        .Upload { luma_len } => p.record_upload(luma_len)?,
+    }
+}
+
+priv fn VulkanPresenter.record_upload(p: VulkanPresenter, luma_len: u64) needs { Host } fails { Error } {
+    let .Some(nv12) = p.nv12 else { fail Error.backend(.Vulkan, "NV12 GPU images are unavailable") }
+    let planes = [nv12.luma.image, nv12.chroma.image]
+    let sampled = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    let writable = vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    p.image_barriers(if nv12.initialized { vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT } else { vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT },
+        vk.PIPELINE_STAGE_TRANSFER_BIT,
+        [vk.ImageMemoryBarrier {
+            old_layout: if nv12.initialized { sampled } else { vk.IMAGE_LAYOUT_UNDEFINED }, new_layout: writable
+            src_queue_family_index: vk.QUEUE_FAMILY_IGNORED, dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+            src_access_mask: if nv12.initialized { vk.ACCESS_SHADER_READ_BIT } else { 0u32 }
+            dst_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, image: plane, subresource_range: color_range()
+        } for plane in planes])
+    let layers = vk.ImageSubresourceLayers { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, layer_count: 1 }
+    p.device.cmd_copy_buffer_to_image(p.commands.buffer, p.staging.buffer, nv12.luma.image, writable, [vk.BufferImageCopy {
+        image_subresource: layers, image_extent: vk.Extent3D { width: nv12.width, height: nv12.height, depth: 1 }
+    }])
+    p.device.cmd_copy_buffer_to_image(p.commands.buffer, p.staging.buffer, nv12.chroma.image, writable, [vk.BufferImageCopy {
+        buffer_offset: luma_len, image_subresource: layers
+        image_extent: vk.Extent3D { width: nv12.width / 2, height: nv12.height / 2, depth: 1 }
+    }])
+    p.image_barriers(vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, [vk.ImageMemoryBarrier {
+        old_layout: writable, new_layout: sampled
+        src_queue_family_index: vk.QUEUE_FAMILY_IGNORED, dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+        src_access_mask: vk.ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: vk.ACCESS_SHADER_READ_BIT
+        image: plane, subresource_range: color_range()
+    } for plane in planes])
+}
+
+/// Gives GPU images back to their producer in the layout it left them in.
+priv fn VulkanPresenter.record_release(mut p: VulkanPresenter, frame: DecodedVideoFrame, source: Source) needs { Host } {
+    match source {
+        .Direct { .. } => {
+            let .Some(vulkan) = frame.vulkan else { return }
+            let barriers: Vec<vk.ImageMemoryBarrier> = []
+            for image in vulkan.images {
+                let family = p.producer_family(image)
+                barriers.push(vk.ImageMemoryBarrier {
+                    old_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_layout: image.layout
+                    src_queue_family_index: p.own_family(family), dst_queue_family_index: family
+                    src_access_mask: vk.ACCESS_SHADER_READ_BIT, dst_access_mask: vk.ACCESS_MEMORY_READ_BIT
+                    image: image.image, subresource_range: color_range()
+                })
+            }
+            p.image_barriers(vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, barriers)
+        },
+        .Imported { image, .. } => p.image_barriers(vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, [
+            vk.ImageMemoryBarrier {
+                old_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_layout: vk.IMAGE_LAYOUT_GENERAL
+                src_queue_family_index: p.queue_family, dst_queue_family_index: vk.QUEUE_FAMILY_FOREIGN_EXT
+                src_access_mask: vk.ACCESS_SHADER_READ_BIT
+                dst_access_mask: vk.ACCESS_MEMORY_READ_BIT | vk.ACCESS_MEMORY_WRITE_BIT
+                image, subresource_range: color_range()
+            },
+        ]),
+        .Upload(_) => {
+            if p.nv12 is .Some(nv12) { p.nv12 = .Some(Nv12Images { initialized: true, ..nv12 }) }
+        },
+    }
+}
+
+/// Submits the recorded commands and keeps the frame's GPU memory until their fence signals.
+priv fn VulkanPresenter.submit(mut p: VulkanPresenter, frame: DecodedVideoFrame, index: u64) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let semaphores: Vec<u64> = [p.commands.image_available]
+    let stages: Vec<u32> = [vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT]
+    let values: Vec<u64> = [0]
+    let next: u64 = 0
+    if frame.vulkan is .Some(vulkan) {
+        for image in vulkan.images {
+            if image.semaphore != 0 {
+                semaphores.push(image.semaphore)
+                stages.push(vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+                values.push(image.semaphore_value)
+            }
+        }
+        next = vk.TimelineSemaphoreSubmitInfo {
+            wait_semaphore_value_count: values.len().to_u32(), p_wait_semaphore_values: s.put_u64s(values)
+            signal_semaphore_value_count: 1, p_signal_semaphore_values: s.put_u64s([0])
+        }.put(mut s)
+    }
+    let info = vk.SubmitInfo {
+        p_next: next
+        wait_semaphore_count: semaphores.len().to_u32()
+        p_wait_semaphores: s.put_u64s(semaphores)
+        p_wait_dst_stage_mask: s.put_u32s(stages)
+        command_buffer_count: 1
+        p_command_buffers: s.put_u64s([p.commands.buffer])
+        signal_semaphore_count: 1
+        p_signal_semaphores: s.put_u64s([p.swapchain.render_finished[index]])
+    }
+    done("reset presentation fence", try p.device.reset_fences([p.commands.in_flight]))?
+    if frame.vulkan is .Some(vulkan) { vulkan.lock_presentation_queue(p.queue_family) }
+    let submitted = try p.device.queue_submit(p.queue, [info], p.commands.in_flight)
+    if frame.vulkan is .Some(vulkan) { vulkan.unlock_presentation_queue(p.queue_family) }
+    done("submit presentation command buffer", move submitted)?
+
+    if frame.dmabuf is .Some(dmabuf) { std.mem.replace(mut p.in_flight_dmabuf, dmabuf.owner.share()).release() }
+    if frame.vulkan is .Some(vulkan) { std.mem.replace(mut p.in_flight_vulkan, vulkan.owner.share()).release() }
+}
+
+priv fn VulkanPresenter.queue_present(p: VulkanPresenter, frame: DecodedVideoFrame, index: u32) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let info = vk.PresentInfoKHR {
+        wait_semaphore_count: 1, p_wait_semaphores: s.put_u64s([p.swapchain.render_finished[index.to_u64()]])
+        swapchain_count: 1, p_swapchains: s.put_u64s([p.swapchain.handle]), p_image_indices: s.put_u32s([index])
+    }
+    if frame.vulkan is .Some(vulkan) { vulkan.lock_presentation_queue(p.queue_family) }
+    let code = p.device.queue_present_khr(p.queue, info)
+    if frame.vulkan is .Some(vulkan) { vulkan.unlock_presentation_queue(p.queue_family) }
+    match code {
+        vk.SUCCESS => {},
+        vk.SUBOPTIMAL_KHR | vk.ERROR_OUT_OF_DATE_KHR =>
+            fail Error.backend(.Vulkan, "surface changed; call VulkanPresenter::reconfigure"),
+        _ => fail vk_error("present swapchain image", code),
+    }
+}
+
+priv fn VulkanPresenter.create_swapchain(mut p: VulkanPresenter, width: u32, height: u32) needs { Host } fails { Error } {
+    let capabilities = done("query surface capabilities", try p.instance.get_physical_device_surface_capabilities_khr(p.physical_device, p.surface))?
+    if capabilities.supported_usage_flags & vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT == 0 {
+        fail Error.unavailable(.Vulkan, "surface swapchain images do not support color-attachment usage")
+    }
+    let formats = done("query surface formats", try p.instance.surface_formats(p.physical_device, p.surface))?
+    let modes = done("query surface present modes", try p.instance.surface_present_modes(p.physical_device, p.surface))?
+    let mode = choose_present_mode(modes)
+    p.swapchain.format = choose_surface_format(formats)?
+    p.swapchain.extent = choose_extent(capabilities, width, height)
+    validate_presentation_extent(p.swapchain.extent.width, p.swapchain.extent.height)?
+    let count = std.u32.saturating_add(capabilities.min_image_count, 1)
+    if capabilities.max_image_count > 0 { count = std.num.min(count, capabilities.max_image_count) }
+    p.swapchain.handle = done("create swapchain", try p.device.create_swapchain_khr(vk.SwapchainCreateInfoKHR {
+        surface: p.surface
+        min_image_count: count
+        image_format: p.swapchain.format.format
+        image_color_space: p.swapchain.format.color_space
+        image_extent: p.swapchain.extent
+        image_array_layers: 1
+        image_usage: vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        image_sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+        pre_transform: capabilities.current_transform
+        composite_alpha: choose_composite_alpha(capabilities.supported_composite_alpha)
+        present_mode: mode
+        clipped: 1
+    }))?
+    p.swapchain.images = done("get swapchain images", try p.device.swapchain_images(p.swapchain.handle))?
+    sys.log("Vulkan presenter configured: mode=${present_mode_name(mode)} images=${p.swapchain.images.len()} extent=${p.swapchain.extent.width}x${p.swapchain.extent.height}")
+    for _ in 0..p.swapchain.images.len() {
+        p.swapchain.render_finished.push(done("create per-image render semaphore", try p.device.create_semaphore(vk.SemaphoreCreateInfo {}))?)
+    }
+    p.create_render_resources()?
+}
+
+/// Every handle goes into `p` as soon as it exists, so `destroy_swapchain` frees a partial result.
+priv fn VulkanPresenter.create_render_resources(mut p: VulkanPresenter) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    p.swapchain.render_pass = create_render_pass(p.device, p.swapchain.format.format)?
+
+    let bindings: Vec<vk.DescriptorSetLayoutBinding> = [vk.DescriptorSetLayoutBinding {
+        binding, descriptor_type: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1
+        stage_flags: vk.SHADER_STAGE_FRAGMENT_BIT
+    } for binding in [0u32, 1]]
+    p.swapchain.descriptor_set_layout = done("create NV12 descriptor layout", try p.device.create_descriptor_set_layout(vk.DescriptorSetLayoutCreateInfo {
+        binding_count: 2, p_bindings: vk.DescriptorSetLayoutBinding.put_all(bindings, mut s)
+    }))?
+    let layouts = s.put_u64s([p.swapchain.descriptor_set_layout])
+    let push_range = vk.PushConstantRange {
+        stage_flags: vk.SHADER_STAGE_FRAGMENT_BIT, size: std.mem.size_of<PresenterConstants>().to_u32()
+    }.put(mut s)
+    p.swapchain.pipeline_layout = done("create NV12 pipeline layout", try p.device.create_pipeline_layout(vk.PipelineLayoutCreateInfo {
+        set_layout_count: 1, p_set_layouts: layouts, push_constant_range_count: 1, p_push_constant_ranges: push_range
+    }))?
+    p.swapchain.pipeline = create_pipeline(p.device, p.swapchain.pipeline_layout, p.swapchain.render_pass)?
+    p.swapchain.sampler = done("create NV12 sampler", try p.device.create_sampler(vk.SamplerCreateInfo {
+        mag_filter: vk.FILTER_LINEAR, min_filter: vk.FILTER_LINEAR, mipmap_mode: vk.SAMPLER_MIPMAP_MODE_NEAREST
+        address_mode_u: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, address_mode_v: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        address_mode_w: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    }))?
+    let sizes = vk.DescriptorPoolSize { kind: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 2 }.put(mut s)
+    p.swapchain.descriptor_pool = done("create NV12 descriptor pool", try p.device.create_descriptor_pool(vk.DescriptorPoolCreateInfo {
+        max_sets: 1, pool_size_count: 1, p_pool_sizes: sizes
+    }))?
+    let sets = s.put_u64s([0])
+    done("allocate NV12 descriptor sets", try p.device.allocate_descriptor_sets(vk.DescriptorSetAllocateInfo {
+        descriptor_pool: p.swapchain.descriptor_pool, descriptor_set_count: 1, p_set_layouts: layouts
+    }, sets))?
+    p.swapchain.descriptor_set = sys.load_u64(sets)
+
+    for image in p.swapchain.images {
+        let view = done("create swapchain image view", try p.device.create_image_view(vk.ImageViewCreateInfo {
+            image, view_type: vk.IMAGE_VIEW_TYPE_2D, format: p.swapchain.format.format, subresource_range: color_range()
+        }))?
+        p.swapchain.views.push(view)
+        p.swapchain.framebuffers.push(done("create swapchain framebuffer", try p.device.create_framebuffer(vk.FramebufferCreateInfo {
+            render_pass: p.swapchain.render_pass, attachment_count: 1, p_attachments: s.put_u64s([view])
+            width: p.swapchain.extent.width, height: p.swapchain.extent.height, layers: 1
+        }))?)
+    }
+    if p.nv12 is .Some(nv12) { p.update_descriptors(nv12.luma.view, nv12.chroma.view) }
+}
+
+priv fn create_render_pass(device: vk.Device, format: i32) -> u64 needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let attachment = vk.AttachmentDescription {
+        format, samples: vk.SAMPLE_COUNT_1_BIT
+        load_op: vk.ATTACHMENT_LOAD_OP_CLEAR, store_op: vk.ATTACHMENT_STORE_OP_STORE
+        stencil_load_op: vk.ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: vk.ATTACHMENT_STORE_OP_DONT_CARE
+        initial_layout: vk.IMAGE_LAYOUT_UNDEFINED, final_layout: vk.IMAGE_LAYOUT_PRESENT_SRC_KHR
+    }.put(mut s)
+    let color = vk.AttachmentReference { attachment: 0, layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }.put(mut s)
+    let subpass = vk.SubpassDescription {
+        pipeline_bind_point: vk.PIPELINE_BIND_POINT_GRAPHICS, color_attachment_count: 1, p_color_attachments: color
+    }.put(mut s)
+    let dependency = vk.SubpassDependency {
+        src_subpass: vk.SUBPASS_EXTERNAL, dst_subpass: 0
+        src_stage_mask: vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+        dst_stage_mask: vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+        dst_access_mask: vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+    }.put(mut s)
+    done("create NV12 render pass", try device.create_render_pass(vk.RenderPassCreateInfo {
+        attachment_count: 1, p_attachments: attachment, subpass_count: 1, p_subpasses: subpass
+        dependency_count: 1, p_dependencies: dependency
+    }))?
+}
+
+priv fn create_shader(device: vk.Device, operation: str, words: [u32], mut s: sys.Scratch) -> u64 needs { Host } fails { Error } {
+    done(operation, try device.create_shader_module(vk.ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: s.put_u32s(words) }))?
+}
+
+priv fn create_pipeline(device: vk.Device, layout: u64, render_pass: u64) -> u64 needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let vertex = create_shader(device, "create NV12 vertex shader", shaders.NV12_VERT, mut s)?
+    defer device.destroy_shader_module(vertex)
+    let fragment = create_shader(device, "create NV12 fragment shader", shaders.NV12_FRAG, mut s)?
+    defer device.destroy_shader_module(fragment)
+    let main = s.put_str("main")
+    let stages = vk.PipelineShaderStageCreateInfo.put_all([
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_VERTEX_BIT, module: vertex, p_name: main },
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_FRAGMENT_BIT, module: fragment, p_name: main },
+    ], mut s)
+    let blend = vk.PipelineColorBlendAttachmentState { color_write_mask: vk.COLOR_COMPONENT_RGBA }.put(mut s)
+    let info = vk.GraphicsPipelineCreateInfo {
+        stage_count: 2
+        p_stages: stages
+        p_vertex_input_state: vk.PipelineVertexInputStateCreateInfo {}.put(mut s)
+        p_input_assembly_state: vk.PipelineInputAssemblyStateCreateInfo { topology: vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST }.put(mut s)
+        p_viewport_state: vk.PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 }.put(mut s)
+        p_rasterization_state: vk.PipelineRasterizationStateCreateInfo {
+            polygon_mode: vk.POLYGON_MODE_FILL, cull_mode: vk.CULL_MODE_NONE
+            front_face: vk.FRONT_FACE_COUNTER_CLOCKWISE, line_width: 1.0
+        }.put(mut s)
+        p_multisample_state: vk.PipelineMultisampleStateCreateInfo { rasterization_samples: vk.SAMPLE_COUNT_1_BIT }.put(mut s)
+        p_color_blend_state: vk.PipelineColorBlendStateCreateInfo { attachment_count: 1, p_attachments: blend }.put(mut s)
+        p_dynamic_state: vk.PipelineDynamicStateCreateInfo {
+            dynamic_state_count: 2, p_dynamic_states: s.put_i32s([vk.DYNAMIC_STATE_VIEWPORT, vk.DYNAMIC_STATE_SCISSOR])
+        }.put(mut s)
+        layout, render_pass, subpass: 0
+    }
+    let out = s.put_u64s([0])
+    done("create NV12 graphics pipeline", try device.create_graphics_pipelines(0, [info], out))?
+    sys.load_u64(out)
+}
+
+priv fn VulkanPresenter.update_descriptors(p: VulkanPresenter, luma_view: u64, chroma_view: u64) needs { Host } {
+    if p.swapchain.descriptor_set == 0 { return }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let writes: Vec<vk.WriteDescriptorSet> = []
+    for binding in [(0u32, luma_view), (1, chroma_view)] {
+        let image = vk.DescriptorImageInfo {
+            sampler: p.swapchain.sampler, image_view: binding.1, image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        }.put(mut s)
+        writes.push(vk.WriteDescriptorSet {
+            dst_set: p.swapchain.descriptor_set, dst_binding: binding.0, descriptor_count: 1
+            descriptor_type: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, p_image_info: image
+        })
+    }
+    p.device.update_descriptor_sets(writes, [])
+}
+
+priv fn VulkanPresenter.ensure_nv12_images(mut p: VulkanPresenter, width: u32, height: u32) needs { Host } fails { Error } {
+    if p.nv12 is .Some(nv12) { if nv12.width == width && nv12.height == height { return } }
+    p.destroy_nv12_images()
+    let memory = p.instance.get_physical_device_memory_properties(p.physical_device)
+    let luma = create_sampled_image(p.device, memory, width, height, vk.FORMAT_R8_UNORM)?
+    let chroma = match try create_sampled_image(p.device, memory, width / 2, height / 2, vk.FORMAT_R8G8_UNORM) {
+        .Ok(image) => image,
+        .Err(e) => {
+            luma.destroy(p.device)
+            fail e
+        },
+    }
+    p.nv12 = .Some(Nv12Images { width, height, luma, chroma, initialized: false })
+    p.update_descriptors(luma.view, chroma.view)
+}
+
+priv fn VulkanPresenter.destroy_nv12_images(mut p: VulkanPresenter) needs { Host } {
+    if p.nv12 is .Some(nv12) {
+        nv12.chroma.destroy(p.device)
+        nv12.luma.destroy(p.device)
+    }
+    p.nv12 = .None
+}
+
+priv fn VulkanPresenter.ensure_direct_views(mut p: VulkanPresenter, frame: VulkanVideoFrame) -> (u64, u64) needs { Host } fails { Error } {
+    let key: Vec<u64> = [image.image for image in frame.images]
+    for known in p.direct_views { if known.images == key { return (known.luma, known.chroma) } }
+    if p.direct_views.len() >= MAX_IMPORTED_DMABUF_IMAGES { p.destroy_direct_views() }
+    let color = vk.IMAGE_ASPECT_COLOR_BIT
+    let first = frame.images[0]
+    let (luma, chroma) = if frame.images.len() == 1 {
+        create_plane_views(p.device,
+            (first.image, vk.FORMAT_R8_UNORM, vk.IMAGE_ASPECT_PLANE_0_BIT), (first.image, vk.FORMAT_R8G8_UNORM, vk.IMAGE_ASPECT_PLANE_1_BIT))?
+    } else {
+        let second = frame.images[1]
+        create_plane_views(p.device, (first.image, first.format, color), (second.image, second.format, color))?
+    }
+    p.direct_views.push(DirectVulkanViews { images: move key, luma, chroma })
+    (luma, chroma)
+}
+
+priv fn VulkanPresenter.destroy_direct_views(mut p: VulkanPresenter) needs { Host } {
+    for views in p.direct_views {
+        p.device.destroy_image_view(views.chroma)
+        p.device.destroy_image_view(views.luma)
+    }
+    p.direct_views = []
+}
+
+priv fn VulkanPresenter.ensure_imported(mut p: VulkanPresenter, frame: DmaBufFrame, width: u32, height: u32) -> ImportedDmaBufImage needs { Host } fails { Error } {
+    let (luma, chroma) = nv12_dmabuf_layout(frame.layers)?
+    let object = frame.objects[luma.object_index]
+    let (device, inode) = fd_identity(object.fd)?
+    let key = DmaBufKey { device, inode, width, height, modifier: object.format_modifier, luma, chroma }
+    for known in p.imported { if known.key == key { return known } }
+    if p.imported.len() >= MAX_IMPORTED_DMABUF_IMAGES { p.destroy_imported() }
+    let memory = p.instance.get_physical_device_memory_properties(p.physical_device)
+    let imported = import_nv12_dmabuf(p.device, memory, object, key)?
+    p.imported.push(imported)
+    if !p.dmabuf_import_reported {
+        sys.log("Vulkan presentation zero-copy enabled: DRM PRIME NV12 DMA-BUF import (modifier 0x${sys.hex(object.format_modifier, 1)})")
+        p.dmabuf_import_reported = true
+    }
+    imported
+}
+
+priv fn VulkanPresenter.destroy_imported(mut p: VulkanPresenter) needs { Host } {
+    for imported in p.imported {
+        p.device.destroy_image_view(imported.chroma_view)
+        p.device.destroy_image_view(imported.luma_view)
+        p.device.destroy_image(imported.image)
+        p.device.free_memory(imported.memory)
+    }
+    p.imported = []
+}
+
+priv fn VulkanPresenter.ensure_staging(mut p: VulkanPresenter, required: u64) needs { Host } fails { Error } {
+    if required <= p.staging.capacity { return }
+    done("wait before staging resize", try p.wait_idle())?
+    p.destroy_staging()
+    let buffer = done("create staging buffer", try p.device.create_buffer(vk.BufferCreateInfo {
+        size: required, usage: vk.BUFFER_USAGE_TRANSFER_SRC_BIT, sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+    }))?
+    p.staging.buffer = buffer
+    match try p.bind_staging() {
+        .Ok(_) => {},
+        .Err(e) => {
+            p.destroy_staging()
+            fail e
+        },
+    }
+}
+
+/// Gives the new staging buffer mapped memory. The caller frees a partial result.
+priv fn VulkanPresenter.bind_staging(mut p: VulkanPresenter) needs { Host } fails { Error } {
+    let requirements = p.device.get_buffer_memory_requirements(p.staging.buffer)
+    let memory_type = find_memory_type(p.instance.get_physical_device_memory_properties(p.physical_device),
+        requirements.memory_type_bits, vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT)?
+    p.staging.memory = done("allocate staging memory", try p.device.allocate_memory(vk.MemoryAllocateInfo {
+        allocation_size: requirements.size, memory_type_index: memory_type
+    }))?
+    done("bind staging memory", try p.device.bind_buffer_memory(p.staging.buffer, p.staging.memory, 0))?
+    p.staging.mapped = done("map staging memory", try p.device.map_memory(p.staging.memory, 0, requirements.size, 0))?
+    p.staging.capacity = requirements.size
+}
+
+priv fn VulkanPresenter.destroy_staging(mut p: VulkanPresenter) needs { Host } {
+    if p.staging.mapped != 0 { p.device.unmap_memory(p.staging.memory) }
+    if p.staging.buffer != 0 { p.device.destroy_buffer(p.staging.buffer) }
+    if p.staging.memory != 0 { p.device.free_memory(p.staging.memory) }
+    p.staging = Staging {}
+}
+
+/// Vulkan ignores a null handle in every destroy call.
+priv fn VulkanPresenter.destroy_swapchain(mut p: VulkanPresenter) needs { Host } {
+    for framebuffer in p.swapchain.framebuffers { p.device.destroy_framebuffer(framebuffer) }
+    for view in p.swapchain.views { p.device.destroy_image_view(view) }
+    p.device.destroy_pipeline(p.swapchain.pipeline)
+    p.device.destroy_pipeline_layout(p.swapchain.pipeline_layout)
+    p.device.destroy_descriptor_pool(p.swapchain.descriptor_pool)
+    p.device.destroy_descriptor_set_layout(p.swapchain.descriptor_set_layout)
+    p.device.destroy_sampler(p.swapchain.sampler)
+    p.device.destroy_render_pass(p.swapchain.render_pass)
+    for semaphore in p.swapchain.render_finished { p.device.destroy_semaphore(semaphore) }
+    if p.swapchain.handle != 0 { p.device.destroy_swapchain_khr(p.swapchain.handle) }
+    p.swapchain = Swapchain { extent: p.swapchain.extent }
+}
+
+pub fn VulkanPresenter.release(move p: VulkanPresenter) needs { Host } {
+    let owns_device = p.owns_device
+    let instance = p.close()
+    if owns_device { instance.destroy_instance() }
+}
+
+/// Frees everything but the instance, which it returns.
+priv fn VulkanPresenter.close(move p: VulkanPresenter) -> vk.Instance needs { Host } {
+    let _ = try p.wait_idle()
+    p.drop_in_flight()
+    p.destroy_swapchain()
+    p.destroy_direct_views()
+    p.destroy_imported()
+    p.destroy_nv12_images()
+    p.destroy_staging()
+    destroy_commands(p.device, p.commands)
+    let VulkanPresenter { instance, surface, device, owns_device, shared_device, in_flight_dmabuf, in_flight_vulkan, .. } = move p
+    in_flight_dmabuf.release()
+    in_flight_vulkan.release()
+    if owns_device { device.destroy_device() }
+    instance.destroy_surface_khr(surface)
+    // The decoder's device may go with its last frame, so this comes after every use of it.
+    shared_device.release()
+    instance
+}
+
+/// The fragment shader's push constants, laid out as in `nv12.frag`.
+@repr(C) @derive(Copy)
+pub struct PresenterConstants {
+    /// Letterbox scale about the center of the window. The shader paints outside the picture black.
+    pub texture_scale: [f32; 2] = [0.0, 0.0]
+    /// Crop about the origin, applied after the letterbox, so rows a decoder padded on to the bottom of
+    /// its buffer are never sampled. One for a source without padding.
+    pub coded_scale: [f32; 2] = [0.0, 0.0]
+    pub color_matrix: u32 = 0
+    pub full_range: u32 = 0
+    pub chroma_offset: [f32; 2] = [0.0, 0.0]
+    /// The middle of the last visible texel of each plane, where sampling stops.
+    pub last_luma: [f32; 2] = [0.0, 0.0]
+    pub last_chroma: [f32; 2] = [0.0, 0.0]
+}
+
+fn presenter_constants(format: StreamFormat, extent: vk.Extent2D, coded_height: Option<u32>) -> PresenterConstants {
+    let (_, _, width, height) = aspect_fit_extent(format.width, format.height, extent.width, extent.height)
+    let coded = coded_height ?? format.height
+    PresenterConstants {
+        texture_scale: [
+            extent.width.to_f32() / std.num.max(width, 1).to_f32(),
+            extent.height.to_f32() / std.num.max(height, 1).to_f32(),
+        ]
+        coded_scale: [1.0, if coded > format.height && format.height > 0 { format.height.to_f32() / coded.to_f32() } else { 1.0 }]
+        color_matrix: match format.color_matrix { .Bt601 => 0u32, .Bt709 => 1, .Bt2020 => 2 }
+        full_range: if format.color_range == .Full { 1u32 } else { 0 }
+        chroma_offset: format.chroma_offset(coded_height)
+        last_luma: [last_texel(format.width, format.width), last_texel(format.height, coded)]
+        last_chroma: [last_texel(format.width / 2, format.width / 2), last_texel(format.height / 2, (coded + 1) / 2)]
+    }
+}
+
+/// Leaves out the columns of an image `coded` wide past its first `visible`.
+priv fn PresenterConstants.crop_columns(mut c: PresenterConstants, visible: u32, coded: u32) {
+    if coded <= visible { return }
+    let share = visible.to_f32() / coded.to_f32()
+    c.coded_scale[0] = share
+    c.chroma_offset[0] = c.chroma_offset[0] * share
+    c.last_luma[0] = last_texel(visible, coded)
+    c.last_chroma[0] = last_texel(visible / 2, coded / 2)
+}
+
+/// Copies `rows` rows of `row_bytes`, dropping the plane's padding.
+priv fn copy_plane_rows(plane: FramePlane, to: u64, row_bytes: u64, rows: u64) needs { sys.C } {
+    if row_bytes == 0 || rows == 0 { return }
+    if plane.stride == row_bytes {
+        let _ = sys.C.copy_in(to, plane.data, row_bytes * rows)
+        return
+    }
+    for row in 0..rows {
+        let _ = sys.C.copy_in(to + row * row_bytes, plane.data[row * plane.stride..(row * plane.stride + row_bytes)], row_bytes)
+    }
+}
+
+fn nv12_dmabuf_layout(layers: [DmaBufLayer]) -> (DmaBufPlane, DmaBufPlane) fails { Error } {
+    let planes: Option<(DmaBufPlane, DmaBufPlane)> = if layers.len() == 1 && layers[0].format == DRM_FORMAT_NV12 && layers[0].planes.len() >= 2 {
+        .Some((layers[0].planes[0], layers[0].planes[1]))
+    } else if layers.len() >= 2 && layers[0].format == DRM_FORMAT_R8 && layers[1].format == DRM_FORMAT_GR88
+        && !layers[0].planes.is_empty() && !layers[1].planes.is_empty() {
+        .Some((layers[0].planes[0], layers[1].planes[0]))
+    } else {
+        .None
+    }
+    let .Some(pair) = planes else {
+        let shapes: Vec<str> = ["0x${sys.hex(layer.format.to_u64(), 8)}/${layer.planes.len()}" for layer in layers]
+        fail Error.unavailable(.Vulkan, "unsupported DMA-BUF NV12 layout (${layers.len()} layers: ${std.text.join(shapes, ", ")})")
+    }
+    if pair.0.object_index != pair.1.object_index {
+        fail Error.unavailable(.Vulkan, "disjoint multi-object NV12 DMA-BUF import is not supported")
+    }
+    pair
+}
+
+/// The device and inode behind a descriptor, which stay the same when the decoder reuses a buffer.
+priv fn fd_identity(fd: i32) -> (u64, u64) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    // `st_dev` and `st_ino` open `struct stat` as two 64-bit fields on every target we build for.
+    let stat = s.reserve(256)
+    if sys.C.fstat(fd, stat) != 0 {
+        fail Error.backend(.Vulkan, "fstat on DMA-BUF failed: ${sys.errno_text(sys.errno())}")
+    }
+    (sys.load_u64(stat), sys.load_u64(stat + 8))
+}
+
+priv fn import_nv12_dmabuf(device: vk.Device, memory: vk.PhysicalDeviceMemoryProperties, object: DmaBufObject, key: DmaBufKey) -> ImportedDmaBufImage needs { Host } fails { Error } {
+    if key.luma.offset >= object.size || key.chroma.offset >= object.size {
+        fail Error.invalid("DMA-BUF plane offset exceeds its object size")
+    }
+    let s = sys.Scratch.new()
+    defer s.release()
+    // The image has the buffer's coded height. A driver that finds the chroma base from the image
+    // extent instead of the layout below would otherwise read it `pitch * padding` bytes early.
+    let coded_height = nv12_coded_height(key.luma, key.chroma, key.height)
+    // VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267: every `size` must be 0.
+    let layouts = vk.SubresourceLayout.put_all([
+        vk.SubresourceLayout { offset: key.luma.offset, row_pitch: key.luma.pitch },
+        vk.SubresourceLayout { offset: key.chroma.offset, row_pitch: key.chroma.pitch },
+    ], mut s)
+    let external = vk.ExternalMemoryImageCreateInfo { handle_types: vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT }.put(mut s)
+    let modifier = vk.ImageDrmFormatModifierExplicitCreateInfoEXT {
+        p_next: external, drm_format_modifier: key.modifier, drm_format_modifier_plane_count: 2, p_plane_layouts: layouts
+    }.put(mut s)
+    let image = done("create DMA-BUF NV12 image", try device.create_image(vk.ImageCreateInfo {
+        p_next: modifier
+        flags: vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT
+        image_type: vk.IMAGE_TYPE_2D
+        format: vk.FORMAT_G8_B8R8_2PLANE_420_UNORM
+        extent: vk.Extent3D { width: key.width, height: coded_height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        tiling: vk.IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+        usage: vk.IMAGE_USAGE_SAMPLED_BIT
+        sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+        initial_layout: vk.IMAGE_LAYOUT_UNDEFINED
+    }))?
+    let bound = match try bind_dmabuf(device, memory, object, image) {
+        .Ok(bound) => bound,
+        .Err(e) => {
+            device.destroy_image(image)
+            fail e
+        },
+    }
+    match try create_plane_views(device, (image, vk.FORMAT_R8_UNORM, vk.IMAGE_ASPECT_PLANE_0_BIT), (image, vk.FORMAT_R8G8_UNORM, vk.IMAGE_ASPECT_PLANE_1_BIT)) {
+        .Ok(views) => ImportedDmaBufImage { key, image, memory: bound, luma_view: views.0, chroma_view: views.1, coded_height },
+        .Err(e) => {
+            device.destroy_image(image)
+            device.free_memory(bound)
+            fail e
+        },
+    }
+}
+
+/// Imports a duplicate of the object's descriptor as the image's memory. Vulkan owns the duplicate
+/// once the allocation succeeds.
+priv fn bind_dmabuf(device: vk.Device, memory: vk.PhysicalDeviceMemoryProperties, object: DmaBufObject, image: u64) -> u64 needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let requirements = device.get_image_memory_requirements(image)
+    let handle_type = vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+    let properties = done("query DMA-BUF memory properties", try device.get_memory_fd_properties_khr(handle_type, object.fd))?
+    let memory_type = find_memory_type(memory, requirements.memory_type_bits & properties.memory_type_bits, 0)?
+    let fd = sys.C.fcntl(object.fd, sys.F_DUPFD_CLOEXEC, 0)
+    if fd < 0 { fail Error.backend(.Vulkan, "duplicate DMA-BUF failed: ${sys.errno_text(sys.errno())}") }
+    let dedicated = vk.MemoryDedicatedAllocateInfo { image }.put(mut s)
+    let import = vk.ImportMemoryFdInfoKHR { p_next: dedicated, handle_type, fd }.put(mut s)
+    let allocated = match try device.allocate_memory(vk.MemoryAllocateInfo {
+        p_next: import, allocation_size: std.num.max(requirements.size, object.size), memory_type_index: memory_type
+    }) {
+        .Ok(allocated) => allocated,
+        .Err(failure) => {
+            let _ = sys.C.close(fd)
+            fail vk_error("import DMA-BUF memory", failure.code)
+        },
+    }
+    match try device.bind_image_memory(image, allocated, 0) {
+        .Ok(_) => allocated,
+        .Err(failure) => {
+            device.free_memory(allocated)
+            fail vk_error("bind DMA-BUF image memory", failure.code)
+        },
+    }
+}
+
+/// Views of (image, format, aspect) for luma and chroma.
+priv fn create_plane_views(device: vk.Device, luma: (u64, i32, u32), chroma: (u64, i32, u32)) -> (u64, u64) needs { Host } fails { Error } {
+    let first = create_plane_view(device, luma)?
+    match try create_plane_view(device, chroma) {
+        .Ok(second) => (first, second),
+        .Err(e) => {
+            device.destroy_image_view(first)
+            fail e
+        },
+    }
+}
+
+priv fn create_plane_view(device: vk.Device, plane: (u64, i32, u32)) -> u64 needs { Host } fails { Error } {
+    done("create DMA-BUF plane image view", try device.create_image_view(vk.ImageViewCreateInfo {
+        image: plane.0, view_type: vk.IMAGE_VIEW_TYPE_2D, format: plane.1
+        subresource_range: vk.ImageSubresourceRange { aspect_mask: plane.2, level_count: 1, layer_count: 1 }
+    }))?
+}
+
+priv fn create_sampled_image(device: vk.Device, properties: vk.PhysicalDeviceMemoryProperties, width: u32, height: u32, format: i32) -> GpuImage needs { Host } fails { Error } {
+    let out = GpuImage { image: 0, memory: 0, view: 0 }
+    out.image = done("create NV12 plane image", try device.create_image(vk.ImageCreateInfo {
+        image_type: vk.IMAGE_TYPE_2D
+        format
+        extent: vk.Extent3D { width, height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        tiling: vk.IMAGE_TILING_OPTIMAL
+        usage: vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+        sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+        initial_layout: vk.IMAGE_LAYOUT_UNDEFINED
+    }))?
+    match try fill_sampled_image(device, properties, format, mut out) {
+        .Ok(_) => out,
+        .Err(e) => {
+            out.destroy(device)
+            fail e
+        },
+    }
+}
+
+priv fn fill_sampled_image(device: vk.Device, properties: vk.PhysicalDeviceMemoryProperties, format: i32, mut out: GpuImage) needs { Host } fails { Error } {
+    let requirements = device.get_image_memory_requirements(out.image)
+    let memory_type = find_memory_type(properties, requirements.memory_type_bits, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?
+    out.memory = done("allocate NV12 plane memory", try device.allocate_memory(vk.MemoryAllocateInfo {
+        allocation_size: requirements.size, memory_type_index: memory_type
+    }))?
+    done("bind NV12 plane memory", try device.bind_image_memory(out.image, out.memory, 0))?
+    out.view = done("create NV12 plane view", try device.create_image_view(vk.ImageViewCreateInfo {
+        image: out.image, view_type: vk.IMAGE_VIEW_TYPE_2D, format, subresource_range: color_range()
+    }))?
+}
+
+fn GpuImage.destroy(i: GpuImage, device: vk.Device) needs { Host } {
+    device.destroy_image_view(i.view)
+    device.destroy_image(i.image)
+    device.free_memory(i.memory)
+}
+
+priv fn create_commands(device: vk.Device, queue_family: u32) -> Commands needs { Host } fails { Error } {
+    let out = Commands {}
+    match try fill_commands(device, queue_family, mut out) {
+        .Ok(_) => out,
+        .Err(e) => {
+            destroy_commands(device, out)
+            fail e
+        },
+    }
+}
+
+priv fn fill_commands(device: vk.Device, queue_family: u32, mut out: Commands) needs { Host } fails { Error } {
+    out.pool = done("create command pool", try device.create_command_pool(vk.CommandPoolCreateInfo {
+        queue_family_index: queue_family, flags: vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+    }))?
+    out.buffer = done("allocate command buffer", try device.allocate_command_buffer(out.pool))?
+    out.image_available = done("create acquire semaphore", try device.create_semaphore(vk.SemaphoreCreateInfo {}))?
+    out.in_flight = done("create presentation fence", try device.create_fence(vk.FenceCreateInfo { flags: vk.FENCE_CREATE_SIGNALED_BIT }))?
+}
+
+priv fn destroy_commands(device: vk.Device, commands: Commands) needs { Host } {
+    device.destroy_fence(commands.in_flight)
+    device.destroy_semaphore(commands.image_available)
+    device.destroy_command_pool(commands.pool)
+}
+
+/// The window systems this machine's Vulkan can present to and a line describing it, or why not.
+pub fn probe_vulkan() -> Result<(Vec<str>, str), str> needs { Host } {
+    let entry = match vk.Entry.load() { .Ok(entry) => entry, .Err(reason) => return .Err(reason.clone()) }
+    let extensions = match try entry.enumerate_instance_extension_names() {
+        .Ok(names) => names,
+        .Err(failure) => return .Err(vk.result_text(failure.code)),
+    }
+    if !extensions.contains(vk.KHR_SURFACE_EXTENSION_NAME) { return .Err("Vulkan loader lacks VK_KHR_surface") }
+    let systems: Vec<str> = []
+    let enabled: Vec<str> = [vk.KHR_SURFACE_EXTENSION_NAME]
+    for system in [("x11", vk.KHR_XLIB_SURFACE_EXTENSION_NAME), ("wayland", vk.KHR_WAYLAND_SURFACE_EXTENSION_NAME)] {
+        if extensions.contains(system.1) {
+            systems.push(system.0.clone())
+            enabled.push(system.1.clone())
+        }
+    }
+    if systems.is_empty() { return .Err("Vulkan loader has neither Xlib nor Wayland WSI") }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let info = vk.InstanceCreateInfo { enabled_extension_count: enabled.len().to_u32(), pp_enabled_extension_names: s.put_strs(enabled) }
+    let instance = match try entry.create_instance(info) {
+        .Ok(instance) => instance,
+        .Err(failure) => return .Err(vk.result_text(failure.code)),
+    }
+    defer instance.destroy_instance()
+    let devices = match try instance.physical_devices() {
+        .Ok(devices) => devices,
+        .Err(failure) => return .Err(vk.result_text(failure.code)),
+    }
+    let usable: u64 = 0
+    for device in devices { if can_present(instance, device) { usable += 1 } }
+    if usable == 0 { return .Err("Vulkan found no graphics device with VK_KHR_swapchain") }
+    let detail = "$usable Vulkan physical device(s), ${std.text.join(systems, " and ")} WSI"
+    .Ok((move systems, detail))
+}
+
+priv fn can_present(instance: vk.Instance, device: u64) -> bool needs { Host } {
+    if !physical_device_allowed(instance.get_physical_device_properties(device).device_type) { return false }
+    if !supports_device_extensions(instance, device, [vk.KHR_SWAPCHAIN_EXTENSION_NAME]) { return false }
+    instance.queue_families(device).view_of().any({ family => family.queue_flags & vk.QUEUE_GRAPHICS_BIT != 0 })
+}
+
+/// The best-scored device with a queue that can draw to `surface`, and that queue's family.
+priv fn select_device(instance: vk.Instance, surface: u64) -> (u64, u32) needs { Host } fails { Error } {
+    let ranked: Vec<(u64, i64)> = []
+    let devices = done("enumerate physical devices", try instance.physical_devices())?
+    for i in 0..devices.len() {
+        let properties = instance.get_physical_device_properties(devices[i])
+        if physical_device_allowed(properties.device_type) {
+            ranked.push((devices[i], score_physical_device(i, properties, instance.queue_families(devices[i]))))
+        }
+    }
+    ranked.sort_by_key({ candidate => -candidate.1 })
+    for candidate in ranked {
+        let device = candidate.0
+        let extensions = done("enumerate device extensions", try instance.device_extension_names(device))?
+        if !extensions.contains(vk.KHR_SWAPCHAIN_EXTENSION_NAME) { continue }
+        let families = instance.queue_families(device)
+        for i in 0..families.len() {
+            if families[i].queue_flags & vk.QUEUE_GRAPHICS_BIT == 0 { continue }
+            let present = done("query queue presentation support", try instance.get_physical_device_surface_support_khr(device, i.to_u32(), surface))?
+            if present != 0 { return (device, i.to_u32()) }
+        }
+    }
+    fail Error.unavailable(.Vulkan, "no graphics queue can present to the supplied native surface")
+}
+
+/// A queue family FFmpeg enabled on its device that can draw to `surface`.
+priv fn select_shared_queue(instance: vk.Instance, surface: u64, shared: VulkanVideoFrame) -> u32 needs { Host } fails { Error } {
+    if !physical_device_allowed(instance.get_physical_device_properties(shared.physical_device).device_type) {
+        fail Error.unavailable(.Vulkan, "hardware-only build forbids software Vulkan devices")
+    }
+    let families = instance.queue_families(shared.physical_device)
+    for family in shared.queue_families {
+        if family.to_u64() >= families.len() { continue }
+        if families[family.to_u64()].queue_flags & vk.QUEUE_GRAPHICS_BIT == 0 { continue }
+        let present = done("query shared queue presentation support", try instance.get_physical_device_surface_support_khr(shared.physical_device, family, surface))?
+        if present != 0 { return family }
+    }
+    fail Error.unavailable(.Vulkan, "FFmpeg Vulkan device has no enabled graphics queue that can present this surface")
+}
+
+/// Whether `device` has every extension in `required`. A failed query counts as no.
+priv fn supports_device_extensions(instance: vk.Instance, device: u64, required: [str]) -> bool needs { Host } {
+    match try instance.device_extension_names(device) {
+        .Ok(names) => required.all({ name => names.contains(name) }),
+        .Err(_) => false,
+    }
+}
+
+fn choose_surface_format(formats: [vk.SurfaceFormatKHR]) -> vk.SurfaceFormatKHR fails { Error } {
+    for desired in [vk.FORMAT_B8G8R8A8_UNORM, vk.FORMAT_B8G8R8A8_SRGB, vk.FORMAT_R8G8B8A8_UNORM, vk.FORMAT_R8G8B8A8_SRGB] {
+        for format in formats { if format.format == desired { return format } }
+    }
+    fail Error.unavailable(.Vulkan, "surface has no 8-bit BGRA or RGBA transfer-destination format")
+}
+
+fn choose_extent(capabilities: vk.SurfaceCapabilitiesKHR, width: u32, height: u32) -> vk.Extent2D {
+    if capabilities.current_extent.width != std.u32.MAX { return capabilities.current_extent }
+    let low = capabilities.min_image_extent
+    let high = capabilities.max_image_extent
+    vk.Extent2D { width: std.num.clamp(width, low.width, high.width), height: std.num.clamp(height, low.height, high.height) }
+}
+
+fn choose_composite_alpha(supported: u32) -> u32 {
+    for mode in [
+        vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR, vk.COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+        vk.COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR, vk.COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+    ] {
+        if supported & mode != 0 { return mode }
+    }
+    vk.COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+}
+
+/// FIFO first, as in the official Linux client. Stale frames are skipped before submission, so the
+/// window system gets at most one frame per refresh and MAILBOX has no backlog to hide.
+fn choose_present_mode(supported: [i32]) -> i32 {
+    for mode in [vk.PRESENT_MODE_FIFO_KHR, vk.PRESENT_MODE_MAILBOX_KHR, vk.PRESENT_MODE_IMMEDIATE_KHR] {
+        if supported.any({ m => m == mode }) { return mode }
+    }
+    if supported.len() > 0 { supported[0] } else { vk.PRESENT_MODE_FIFO_KHR }
+}
+
+priv fn present_mode_name(mode: i32) -> str {
+    match mode {
+        vk.PRESENT_MODE_IMMEDIATE_KHR => "IMMEDIATE",
+        vk.PRESENT_MODE_MAILBOX_KHR => "MAILBOX",
+        vk.PRESENT_MODE_FIFO_KHR => "FIFO",
+        3 => "FIFO_RELAXED",
+        1000111000 => "SHARED_DEMAND_REFRESH",
+        1000111001 => "SHARED_CONTINUOUS_REFRESH",
+        _ => "$mode",
+    }
+}
+
+priv fn find_memory_type(properties: vk.PhysicalDeviceMemoryProperties, type_bits: u32, required: u32) -> u32 fails { Error } {
+    for index in 0..properties.memory_type_count {
+        if type_bits & (1u32 << index) != 0 && properties.memory_types[index.to_u64()].property_flags & required == required { return index }
+    }
+    fail Error.unavailable(.Vulkan, "no coherent host-visible memory for the presentation staging buffer")
+}
+
+priv fn color_range() -> vk.ImageSubresourceRange {
+    vk.ImageSubresourceRange { aspect_mask: vk.IMAGE_ASPECT_COLOR_BIT, level_count: 1, layer_count: 1 }
+}
+
+/// The largest centered (x, y, width, height) inside the target that keeps the source's shape.
+fn aspect_fit_extent(source_width: u32, source_height: u32, target_width: u32, target_height: u32) -> (u32, u32, u32, u32) {
+    let horizontal = target_width.to_f64() / source_width.to_f64()
+    let vertical = target_height.to_f64() / source_height.to_f64()
+    let scale = if horizontal < vertical { horizontal } else { vertical }
+    let width = fitted(source_width, scale, target_width)
+    let height = fitted(source_height, scale, target_height)
+    ((target_width - width) / 2, (target_height - height) / 2, width, height)
+}
+
+priv fn fitted(source: u32, scale: f64, limit: u32) -> u32 {
+    std.num.clamp(std.f64.floor(source.to_f64() * scale + 0.5).to_u32(), 1, limit)
+}
+
+fn validate_standalone_color(format: StreamFormat) fails { Error } {
+    if format.color_transfer != .Sdr || format.color_primaries != .Bt709 {
+        fail Error.unavailable(.Vulkan, "standalone Vulkan presentation supports only SDR BT.709; use the HDR-capable embedded presenter")
+    }
+}
+
+priv fn validate_presentation_extent(width: u32, height: u32) fails { Error } {
+    if width == 0 || height == 0 { fail Error.invalid("presentation extent must be non-zero") }
+    if width > 16_384 || height > 16_384 { fail Error.invalid("presentation extent exceeds the backend limit") }
+}

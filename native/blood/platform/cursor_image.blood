@@ -1,0 +1,120 @@
+/// The picture of a cursor the server draws itself.
+namespace platform
+
+priv const MAX_CURSOR_EXTENT: u32 = 256
+priv const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+/// Straight RGBA, row by row from the top.
+@derive(Eq, Show)
+struct CursorPicture { width: u32, height: u32, pixels: Vec<u8>, hotspot_x: i32, hotspot_y: i32 }
+
+fn CustomCursor.picture(c: CustomCursor) -> CursorPicture fails { MediaError } {
+    let file = std.enc.base64_decode_vec(c.image_base64, .Standard) catch { _ => fail MediaError { message: "cursor image base64 is invalid" } }
+    let source = decode_cursor_file(file)?
+    if source.w == 0 || source.h == 0 || source.w > MAX_CURSOR_EXTENT || source.h > MAX_CURSOR_EXTENT {
+        fail MediaError { message: "cursor image dimensions are outside 1..=$MAX_CURSOR_EXTENT: ${source.w}x${source.h}" }
+    }
+    let width = scaled(source.w, c.scale)
+    let height = scaled(source.h, c.scale)
+    let pixels = if width == source.w && height == source.h { source.pixels.clone() } else { resize(source, width, height) catch { e => fail MediaError { message: "cursor image scaling failed: $e" } } }
+    CursorPicture { width, height, pixels, hotspot_x: hotspot(c.hotspot_x, c.scale, width), hotspot_y: hotspot(c.hotspot_y, c.scale, height) }
+}
+
+/// Scales colour and transparency apart, as Rust does. `image.resample` would weigh each colour by its
+/// transparency.
+priv fn resize(source: image.Image, width: u32, height: u32) -> Vec<u8> fails { image.Error } {
+    let colour: Vec<u8> = source.pixels.clone()
+    let alpha: Vec<u8> = Vec.filled(source.pixels.len(), 255u8)
+    let at = 3u64
+    while at < colour.len() {
+        alpha[at - 3] = colour[at]
+        colour[at] = 255
+        at += 4
+    }
+    let out = image.resample(image.Image { w: source.w, h: source.h, pixels: colour }, width, height, .Bilinear)?.pixels.clone()
+    let scaled_alpha = image.resample(image.Image { w: source.w, h: source.h, pixels: alpha }, width, height, .Bilinear)?
+    at = 3
+    while at < out.len() {
+        out[at] = scaled_alpha.pixels[at - 3]
+        at += 4
+    }
+    out
+}
+
+priv fn scaled(extent: u32, scale: f32) -> u32 { std.num.clamp((extent.to_f32() / scale).round(), 1.0, MAX_CURSOR_EXTENT.to_f32()).to_u32() }
+
+priv fn hotspot(at: u8, scale: f32, extent: u32) -> i32 { std.num.clamp((at.to_f32() / scale).round(), 0.0, (extent - 1).to_f32()).to_i32() }
+
+/// PNG, BMP or ICO, which are the files Rust reads.
+priv fn decode_cursor_file(file: [u8]) -> image.Image fails { MediaError } {
+    let png = file.len() >= 8 && file[..8] == PNG_SIGNATURE
+    if png || file.len() >= 2 && file[0] == 0x42 && file[1] == 0x4d { return decode_plain(file)? }
+    if file.len() >= 6 && file[..4] == [0u8, 0, 1, 0] { return decode_icon(file)? }
+    fail MediaError { message: "cursor image format is unknown" }
+}
+
+priv fn decode_plain(file: [u8]) -> image.Image fails { MediaError } {
+    image.decode(file, image.Caps.default()) catch { e => fail MediaError { message: "cursor image decode failed: $e" } }
+}
+
+priv fn bad_icon(why: str) -> MediaError { MediaError { message: "cursor image decode failed: $why" } }
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 fails { MediaError } {
+    if at + 4 > bytes.len() { fail bad_icon("the icon is cut short") }
+    bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24
+}
+
+/// The icon's deepest picture, and the largest of those.
+priv fn decode_icon(file: [u8]) -> image.Image fails { MediaError } {
+    let count = u32_at(file, 2)? >> 16
+    let best: Option<(u32, u32, u64)> = .None
+    for index in 0..count.to_u64() {
+        let at = 6 + index * 16
+        let shape = u32_at(file, at)?
+        let depth = u32_at(file, at + 4)? >> 16
+        let area = side(shape & 0xff) * side(shape >> 8 & 0xff)
+        // Of equals, the last one wins.
+        if best is .Some((known_depth, known_area, _)) { if (depth, area) < (known_depth, known_area) { continue } }
+        best = .Some((depth, area, at))
+    }
+    let .Some((_, area, entry)) = best else { fail bad_icon("the icon has no picture") }
+    let from = u32_at(file, entry + 12)?.to_u64()
+    let to = from + u32_at(file, entry + 8)?.to_u64()
+    if to > file.len() || from + 8 > to { fail bad_icon("the icon is cut short") }
+    let found = if file[from..from + 8] == PNG_SIGNATURE { decode_plain(file[from..to])? } else { decode_icon_bitmap(file[from..to])? }
+    if found.w * found.h != area { fail bad_icon("the icon's sizes disagree") }
+    found
+}
+
+/// An icon writes 256 as 0.
+priv fn side(value: u32) -> u32 { if value == 0 { 256 } else { value } }
+
+/// A bitmap without its file header: BGRA rows from the bottom, then one bit per pixel that hides it.
+priv fn decode_icon_bitmap(dib: [u8]) -> image.Image fails { MediaError } {
+    let header = u32_at(dib, 0)?.to_u64()
+    let width = u32_at(dib, 4)?
+    // It counts the rows of the mask too.
+    let height = u32_at(dib, 8)? / 2
+    if header < 40 || width == 0 || height == 0 || width > MAX_CURSOR_EXTENT || height > MAX_CURSOR_EXTENT { fail bad_icon("the icon's bitmap header is invalid") }
+    if u32_at(dib, 12)? >> 16 != 32 || u32_at(dib, 16)? != 0 { fail bad_icon("the icon's bitmap has no alpha channel") }
+    let across = width.to_u64()
+    let rows = height.to_u64()
+    let mask_at = header + across * rows * 4
+    let mask_row = (across + 31) / 32 * 4
+    if mask_at > dib.len() { fail bad_icon("the icon is cut short") }
+    let masked = mask_at + mask_row * rows <= dib.len()
+    if !masked && mask_at != dib.len() { fail bad_icon("the icon's mask has the wrong size") }
+    let pixels: Vec<u8> = Vec.with_capacity(across * rows * 4)
+    for y in 0..rows {
+        let row = rows - 1 - y
+        for x in 0..across {
+            let at = header + (row * across + x) * 4
+            let hidden = masked && dib[mask_at + row * mask_row + x / 8] & (0x80u8 >> (x % 8).to_u8()) != 0
+            pixels.push(dib[at + 2])
+            pixels.push(dib[at + 1])
+            pixels.push(dib[at])
+            pixels.push(if hidden { 0 } else { dib[at + 3] })
+        }
+    }
+    image.Image { w: width, h: height, pixels }
+}

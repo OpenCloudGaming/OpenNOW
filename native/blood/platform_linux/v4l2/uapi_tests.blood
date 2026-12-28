@@ -1,0 +1,49 @@
+namespace platform_linux.v4l2
+
+test "kernel structs have the size their ioctl numbers carry" {
+    let sizes: Vec<(u64, u64)> = [
+        (VIDIOC_QUERYCAP, std.mem.size_of<Capability>()),
+        (VIDIOC_ENUM_FMT, std.mem.size_of<FormatDescription>()),
+        (VIDIOC_G_FMT, FORMAT_BYTES),
+        (VIDIOC_S_FMT, FORMAT_BYTES),
+        (VIDIOC_REQBUFS, std.mem.size_of<RequestBuffers>()),
+        (VIDIOC_QUERYBUF, std.mem.size_of<Buffer>()),
+        (VIDIOC_QBUF, std.mem.size_of<Buffer>()),
+        (VIDIOC_DQBUF, std.mem.size_of<Buffer>()),
+        (VIDIOC_STREAMON, 4),
+        (VIDIOC_STREAMOFF, 4),
+        (VIDIOC_ENUM_FRAMESIZES, std.mem.size_of<FrameSizeEnum>()),
+        (VIDIOC_DQEVENT, std.mem.size_of<Event>()),
+        (VIDIOC_SUBSCRIBE_EVENT, std.mem.size_of<EventSubscription>()),
+        (VIDIOC_G_SELECTION, std.mem.size_of<Selection>()),
+        (VIDIOC_DECODER_CMD, std.mem.size_of<DecoderCommand>()),
+        (MEDIA_IOC_G_TOPOLOGY, std.mem.size_of<MediaTopology>()),
+        (MEDIA_IOC_REQUEST_ALLOC, 4),
+    ]
+    for entry in sizes { assert (entry.0 >> 16) & 0x3fff == entry.1 }
+    assert std.mem.size_of<PixFormat>() == 48
+    assert std.mem.size_of<PixFormatMplane>() == 192
+    assert std.mem.size_of<Plane>() == 64
+    assert std.mem.size_of<MediaInterface>() == 112
+}
+
+test "fields land at the offsets the kernel reads" {
+    provide { platform_linux.sys.C, Memory } {
+        let s = platform_linux.sys.Scratch.new()
+        let pixel = PixFormat { flags: 1, quantization: 2 }.put(mut s)
+        assert platform_linux.sys.load_u32(pixel + 32) == 1 && platform_linux.sys.load_u32(pixel + 40) == 2
+        let mplane = PixFormatMplane { num_planes: 3, quantization: 4 }.put(mut s)
+        assert platform_linux.sys.load_bytes(mplane + 180, 4) == [3u8, 0, 0, 4]
+        let plane = Plane { m: 5, data_offset: 6 }.put(mut s)
+        assert platform_linux.sys.load_u64(plane + 8) == 5 && platform_linux.sys.load_u32(plane + 16) == 6
+        let buffer = Buffer { seconds: 7, m: 8, length: 9 }.put(mut s)
+        assert platform_linux.sys.load_u64(buffer + 24) == 7 && platform_linux.sys.load_u64(buffer + 64) == 8 && platform_linux.sys.load_u32(buffer + 72) == 9
+        let event = Event { changes: 10, seconds: 11 }.put(mut s)
+        assert platform_linux.sys.load_u32(event + 8) == 10 && platform_linux.sys.load_u64(event + 80) == 11
+        let topology = MediaTopology { ptr_interfaces: 12 }.put(mut s)
+        assert platform_linux.sys.load_u64(topology + 32) == 12
+        let interface = MediaInterface { major: 13, minor: 14 }.put(mut s)
+        assert platform_linux.sys.load_u32(interface + 48) == 13 && platform_linux.sys.load_u32(interface + 52) == 14
+        s.release()
+    }
+}

@@ -1,0 +1,30 @@
+namespace webrtc.packet
+
+/// Why a payload could not be split or joined, mirroring `str0m::error::PacketError`.
+@derive(Copy, Eq)
+pub enum PacketError {
+    ErrShortPacket
+    ErrPayloadTooLarge
+    ErrH265CorruptedPacket
+    ErrInvalidH265PacketType
+    ErrH265PACIPHESTooLong
+    StapASizeLargerThanBuffer { size: u64, buffer: u64 }
+    NaluTypeIsNotHandled(u8)
+    /// The codec negotiates but has no packetizer here. Rust supports more codecs than OpenNOW enables.
+    UnsupportedCodec(webrtc.format.Codec)
+}
+
+impl std.Show for PacketError {
+    fn show(x: PacketError, mut s: str) {
+        match x {
+            .ErrShortPacket => { s.push("Packet is too short") }
+            .ErrPayloadTooLarge => { s.push("Payload exceeds the MTU") }
+            .ErrH265CorruptedPacket => { s.push("H265 corrupted packet") }
+            .ErrInvalidH265PacketType => { s.push("H265 invalid packet type") }
+            .ErrH265PACIPHESTooLong => { s.push("H265 PACI PHES field exceeds maximum size of 31 bytes") }
+            .StapASizeLargerThanBuffer { size, buffer } => { s.push("H264 StapA size larger than buffer: ${size} > ${buffer}") }
+            .NaluTypeIsNotHandled(t) => { s.push("H264 NALU type is not handled: ${t}") }
+            .UnsupportedCodec(c) => { s.push("${c} has no packetizer in this build") }
+        }
+    }
+}

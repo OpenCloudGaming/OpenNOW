@@ -1,0 +1,172 @@
+/// Login providers: how discovery names them and which endpoint serves their members.
+namespace core_gfn.gfn
+
+/// Alliance `prod.*` discovery endpoints are geo-steered: outside the partner's footprint they have
+/// no DNS answer at all. An entry maps such a name to a regional endpoint that is reachable from
+/// anywhere, used only while the advertised host does not resolve.
+priv struct ProviderFallback {
+    idp_id: str
+    stale_host: str
+    fallback_url: str
+}
+
+/// Verified live in September 2026: server NPA-DIG-SCL-01, region "LATAM West", 1080p60 H.264.
+const PROVIDER_FALLBACKS: [ProviderFallback; 1] = [
+    ProviderFallback {
+        idp_id: "IsvVBA3Aj8KZ7gwwuRUhB6-tOF2o2F1wncD-XjYv100"
+        stale_host: "prod.dig.geforcenow.nvidiagrid.net"
+        fallback_url: "https://latam-west.dig.geforcenow.nvidiagrid.net/"
+    },
+]
+
+pub fn is_alliance_provider(code: str) -> bool { code != "NVIDIA" }
+
+/// The one place a provider code becomes the name shown to people. bro.game's discovery label is
+/// not the brand its members know.
+pub fn provider_display_name(code: str, discovered: Option<str>) -> Option<str> {
+    if code == "BPC" { return .Some("bro.game") }
+    let .Some(label) = discovered else { return .None }
+    let name = core_services.text.trim(label)
+    if name.is_empty() { .None } else { .Some(name.to_owned()) }
+}
+
+/// The provider's streaming URL, or its regional fallback when `resolves` refuses the host.
+pub fn effective_provider_url_with(provider: LoginProvider, resolves: (str) -> bool) -> str {
+    let raw = core_services.text.trim(provider.streaming_service_url).to_owned()
+    for entry in PROVIDER_FALLBACKS {
+        if provider.idp_id != entry.idp_id { continue }
+        let .Ok(url) = try std.url.parse(raw) else { continue }
+        if url.host.eq_ignore_ascii_case(entry.stale_host) && !resolves(url.host) { return entry.fallback_url.clone() }
+    }
+    raw
+}
+
+pub fn effective_provider_url(provider: LoginProvider) -> str needs { std.sys.Dns, std.sys.Stdio } {
+    let url = effective_provider_url_with(provider, { host => !(std.sys.Dns.resolve(host) ?? []).is_empty() })
+    if url != core_services.text.trim(provider.streaming_service_url) {
+        std.sys.Stdio.eprintln("provider: ${provider.code} discovery endpoint is unreachable; using fallback $url")
+    }
+    url
+}
+
+pub fn provider_streaming_base(provider: LoginProvider) -> std.url.Url needs { std.sys.Dns, std.sys.Stdio } fails { ServiceError } {
+    core_gfn.cloudmatch.trusted_cloudmatch_base(effective_provider_url(provider))?
+}
+
+/// The providers of a discovery answer, by priority, before the trust check on their URLs. Their
+/// URLs are as advertised: call `normalized` on each.
+priv fn advertised_providers(payload: core_app.json.Value) -> Vec<LoginProvider> {
+    let entries = payload.index("gfnServiceInfo").index("gfnServiceEndpoints")
+    let providers: Vec<LoginProvider> = []
+    for i in 0..(if entries.is_array() { entries.len() } else { 0 }) {
+        let entry = entries.index_at(i)
+        let .Some(code) = entry.index("loginProviderCode").as_str() else { continue }
+        let .Some(idp_id) = entry.index("idpId").as_str() else { continue }
+        let .Some(url) = entry.index("streamingServiceUrl").as_str() else { continue }
+        let label: Option<str> = match entry.index("loginProviderDisplayName").as_str() { .Some(text) => .Some(text.to_owned()), .None => .None }
+        let .Some(display_name) = provider_display_name(code, label) else { continue }
+        providers.push(LoginProvider {
+            idp_id: idp_id.to_owned()
+            code: code.to_owned()
+            display_name
+            streaming_service_url: url.to_owned()
+            priority: entry.index("loginProviderPriority").as_i64() ?? 0
+        })
+    }
+    providers.sort_by { a, b => a.priority.cmp(b.priority) }
+    providers
+}
+
+priv fn normalized(move provider: LoginProvider, move url: str) -> LoginProvider {
+    if !url.ends_with("/") { url.push("/") }
+    provider.streaming_service_url = move url
+    provider
+}
+
+pub fn parse_providers(payload: core_app.json.Value) -> Vec<LoginProvider> needs { std.sys.Dns, std.sys.Stdio } {
+    let providers: Vec<LoginProvider> = []
+    for provider in advertised_providers(payload) { providers.push(normalized(provider.clone(), effective_provider_url(provider))) }
+    providers
+}
+
+/// The identity provider discovery names as its default, if it is one of `providers`.
+pub fn default_provider(payload: core_app.json.Value, providers: Vec<LoginProvider>) -> Option<str> {
+    let info = payload.index("gfnServiceInfo")
+    let .Some(wanted) = info.index("defaultProvider").as_str() else { return .None }
+    let entries = info.index("gfnServiceEndpoints")
+    for i in 0..(if entries.is_array() { entries.len() } else { 0 }) {
+        let entry = entries.index_at(i)
+        if !entry.index("loginProvider").is_str(wanted) && !entry.index("loginProviderCode").is_str(wanted) { continue }
+        let .Some(id) = entry.index("idpId").as_str() else { return .None }
+        for provider in providers { if provider.idp_id == id { return .Some(id.to_owned()) } }
+        return .None
+    }
+    .None
+}
+
+/// The regions a server-info answer lists by name, each with a trusted URL.
+pub fn provider_region_entries(payload: core_app.json.Value) -> Vec<core_app.json.Value> {
+    let metadata = payload.index("metaData")
+    let count = if metadata.is_array() { metadata.len() } else { 0 }
+    let names: Vec<str> = []
+    for i in 0..count {
+        let entry = metadata.index_at(i)
+        if !entry.index("key").is_str("gfn-regions") { continue }
+        for part in entry.index("value").str_or("").split(",") {
+            let name = core_services.text.trim(part)
+            if !name.is_empty() { names.push(name.to_owned()) }
+        }
+        break
+    }
+    let found: Vec<(str, str)> = []
+    for i in 0..count {
+        let entry = metadata.index_at(i)
+        let .Some(name) = entry.index("key").as_str() else { continue }
+        let .Some(raw) = entry.index("value").as_str() else { continue }
+        if !names.contains(name) { continue }
+        let .Ok(url) = try core_gfn.cloudmatch.trusted_cloudmatch_base(raw) else { continue }
+        found.push((name.to_owned(), url.text.clone()))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let regions: Vec<core_app.json.Value> = []
+    for named in found {
+        regions.push(core_app.json.Object.new()
+            .with("name", core_app.json.string(named.0))
+            .with("url", core_app.json.string(named.1))
+            .into_value())
+    }
+    regions
+}
+
+/// The VPC a successful server-info answer names.
+pub fn verified_vpc(payload: core_app.json.Value) -> str fails { ServiceError } {
+    let status = payload.index("requestStatus")
+    let code: Option<view core_app.json.Value> = match status.get() { .Some(found) => found.get("statusCode"), .None => .None }
+    if code.is_some() && number_value(status.index("statusCode")) != .Some(1.0) {
+        fail ServiceError.new("invalid_upstream_response", "Provider server info reported an unsuccessful status")
+    }
+    let id = status.index("serverId").str_or("")
+    if core_services.text.trim(id).is_empty() || id.len() > 256 {
+        fail ServiceError.new("invalid_upstream_response", "Provider server info did not include a verified VPC")
+    }
+    id
+}
+
+/// A number, or text holding one.
+pub fn number_value(value: core_app.json.Ref) -> Option<f64> {
+    if value.as_f64() is .Some(number) { return .Some(number) }
+    match value.as_str() { .Some(text) => parse_f64(core_services.text.trim(text)), .None => .None }
+}
+
+/// `str::parse::<f64>`.
+priv fn parse_f64(text: str) -> Option<f64> { (try std.num.parse_f64(text)).ok() }
+
+/// Alliance endpoints usually have no DNS answer outside the partner's own network, so such a
+/// failure explains itself.
+pub fn server_info_error(provider: LoginProvider, move error: ServiceError, dns_failed: bool) -> ServiceError {
+    if provider.idp_id == DEFAULT_IDP_ID || !dns_failed { return error }
+    let label = core_services.text.trim(provider.display_name)
+    let name = if label.is_empty() { core_services.text.trim(provider.code) } else { label }
+    error.message = "$name can only be reached from inside its home country and network. Turn off any VPN, proxy or custom DNS (such as 1.1.1.1 or 8.8.8.8) and try again. Details: ${error.message}"
+    error
+}

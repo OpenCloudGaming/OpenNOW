@@ -1,0 +1,70 @@
+namespace core_app.network_test
+
+priv fn response(protocol: u64) -> core_app.json.Value {
+    core_app.json.literal(r#"{"requestStatus":{"requestId":"req-1","serverId":"zone-1","statusCode":"200"},"netTestSession":{"sessionId":"nt-42","serverId":"srv-9","connectionInfo":[{"ip":"192.0.2.44","port":49100,"appLevelProtocol":PROTOCOL}],"netTestThresholds":{"recommendedBandwidthMBPS":50.0,"requiredBandwidthMBPS":25.0,"recommendedLatencyMS":40.0,"requiredLatencyMS":80.0,"recommendedPacketLossPct":1.0,"requiredPacketLossPct":3.0}}}"#.replace("PROTOCOL", "$protocol"))
+}
+
+priv fn with_session(member: str, move value: core_app.json.Value) -> core_app.json.Value {
+    let payload = response(5)
+    assert payload.update("netTestSession") { mut session => session.set(member, value.clone()) }
+    payload
+}
+
+priv fn with_connection(connection: str) -> core_app.json.Value {
+    with_session("connectionInfo", core_app.json.literal(connection))
+}
+
+test "printing a session never shows its key" {
+    let session = parse_allocation(with_session("hmacKey", core_app.json.string("super-secret-key-material")))?
+    assert session.hmac_key == .Some(std.bytes.of_str("super-secret-key-material"))
+    let shown = "$session"
+    assert !shown.contains("super-secret-key-material")
+    assert shown.contains("[redacted]")
+}
+
+test "non literal addresses and oversized ids are rejected" {
+    assert (try parse_allocation(with_connection(r#"[{"ip":"net-test.example.com","port":49100,"appLevelProtocol":5}]"#))).is_err()
+    let long = ""
+    for _ in 0..257u64 { long.push("n") }
+    assert (try parse_allocation(with_session("sessionId", core_app.json.string(long)))).is_err()
+}
+
+test "unusable session keys are rejected" {
+    let keys: Vec<core_app.json.Value> = [core_app.json.string(""), core_app.json.u64(7), core_app.json.string("nul\0byte")]
+    for key in keys { assert (try parse_allocation(with_session("hmacKey", key.clone()))).is_err() }
+    assert parse_allocation(with_session("hmacKey", .Null))?.hmac_key is .None
+}
+
+test "the allocation body matches the recovered schema" {
+    let body = allocation_body("GFN-PC", DisplayProfile { width: 1920, height: 1080, fps: 60 })
+    let data = body.index("netTestRequestData")
+    assert data.index("clientPlatformName").is_str("GFN-PC")
+    let profile = data.index("netTestProfile")
+    assert profile.index("widthInPixels").as_u64() == .Some(1920)
+    assert profile.index("heightInPixels").as_u64() == .Some(1080)
+    assert profile.index("framesPerSecond").as_u64() == .Some(60)
+}
+
+test "an allocation response is parsed with its thresholds" {
+    let session = parse_allocation(response(5))?
+    assert session.session_id == "nt-42" && session.server_id == "srv-9"
+    assert session.address == std.sys.IpAddr.parse("192.0.2.44")?
+    assert session.port == 49100
+    assert session.secure
+    assert session.thresholds.bandwidth_limit_mbps == 25.0
+    assert session.thresholds.latency_limit_ms == 80.0
+    assert session.thresholds.packet_loss_limit_pct == 3.0
+    assert !parse_allocation(response(4))?.secure
+}
+
+test "malformed allocation responses are rejected" {
+    assert (try parse_allocation(core_app.json.empty_object())).is_err()
+    assert (try parse_allocation(with_connection(r#"[{"ip":"192.0.2.44","appLevelProtocol":5}]"#))).is_err()
+    assert (try parse_allocation(with_session("sessionId", core_app.json.string("")))).is_err()
+}
+
+test "an allocation requires https away from loopback" {
+    assert (try nettest_url(std.url.parse("http://example.test")?)).is_err()
+    assert (try nettest_url(std.url.parse("http://127.0.0.1:1")?)).is_ok()
+    assert nettest_url(std.url.parse("https://example.test")?)?.text == "https://example.test/v2/nettestsession"
+}

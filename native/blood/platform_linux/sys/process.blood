@@ -1,0 +1,251 @@
+/// Child processes with one pipe, started and reaped the way Rust's `std::process` does it.
+namespace platform_linux.sys
+
+pub const O_WRONLY: i32 = 1
+pub const EINTR: i32 = 4
+pub const EAGAIN: i32 = 11
+pub const F_GETFL: i32 = 3
+pub const F_SETFL: i32 = 4
+pub const SIGKILL: i32 = 9
+priv const SIGPIPE_BIT: u64 = 4096
+priv const SIG_BLOCK: i32 = 0
+priv const WNOHANG: i32 = 1
+priv const SPAWN_SETSIGDEF: i16 = 4
+priv const SPAWN_SETSIGMASK: i16 = 8
+/// More than `posix_spawn_file_actions_t` or `posix_spawnattr_t` takes in glibc and musl.
+priv const SPAWN_OBJECT_BYTES: u64 = 512
+priv const SIGNAL_SET_BYTES: u64 = 128
+priv const FIONREAD: u64 = 0x541B
+priv const AT_FDCWD: i32 = -100
+priv const STATX_TYPE_AND_MODE: u32 = 3
+priv const STATX_BYTES: u64 = 256
+priv const STATX_MODE_AT: u64 = 28
+
+@target(os: "linux")
+pub shareable extern service Process {
+    fn pipe2(fds: u64, flags: i32) -> i32 = "pipe2";
+    fn actions_init(actions: u64) -> i32 = "posix_spawn_file_actions_init";
+    fn actions_destroy(actions: u64) -> i32 = "posix_spawn_file_actions_destroy";
+    fn actions_dup(actions: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2";
+    fn actions_open(actions: u64, fd: i32, path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen";
+    fn attributes_init(attributes: u64) -> i32 = "posix_spawnattr_init";
+    fn attributes_destroy(attributes: u64) -> i32 = "posix_spawnattr_destroy";
+    fn attributes_flags(attributes: u64, flags: i16) -> i32 = "posix_spawnattr_setflags";
+    fn attributes_signal_mask(attributes: u64, set: u64) -> i32 = "posix_spawnattr_setsigmask";
+    fn attributes_signal_default(attributes: u64, set: u64) -> i32 = "posix_spawnattr_setsigdefault";
+    fn spawn(mut pid: i32, program: u64, actions: u64, attributes: u64, argv: u64, environment: u64) -> i32 = "posix_spawnp";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid";
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    fn thread_signal_mask(how: i32, set: u64, previous: u64) -> i32 = "pthread_sigmask";
+    fn queued(fd: i32, request: u64, mut bytes: i32) -> i32 = "ioctl";
+    fn copy_f32(@ptr mut to: [u8], @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
+    fn statx(directory: i32, path: u64, flags: i32, mask: u32, out: u64) -> i32 = "statx";
+}
+
+/// A program, looked up in `PATH` unless it holds a slash, and its arguments.
+@derive(Eq)
+pub struct Command { pub program: Vec<u8>, pub args: Vec<str> }
+
+/// Which standard stream of the child is a pipe to this process. The others are `/dev/null`.
+@derive(Copy, Eq)
+pub enum Piped { Input, Output }
+
+/// What `waitpid` reported.
+@derive(Copy, Eq)
+pub struct ExitStatus { pub raw: i32 }
+
+pub fn ExitStatus.success(s: ExitStatus) -> bool { s.raw == 0 }
+
+/// The text of Rust's `ExitStatus`, such as `exit status: 1` or `signal: 9 (SIGKILL)`.
+pub fn ExitStatus.message(s: ExitStatus) -> str {
+    let raw = s.raw
+    let signal = raw & 0x7f
+    if signal == 0 { return "exit status: ${(raw >> 8) & 0xff}" }
+    if raw & 0xff == 0x7f { return "stopped (not terminated) by signal: ${named((raw >> 8) & 0xff)}" }
+    if raw == 0xffff { return "continued (WIFCONTINUED)" }
+    if signal == 0x7f { return "unrecognized wait status: $raw 0x${hex(raw.to_u32().to_u64(), 1)}" }
+    if raw & 0x80 != 0 { "signal: ${named(signal)} (core dumped)" } else { "signal: ${named(signal)}" }
+}
+
+impl std.Show for ExitStatus {
+    fn show(s: ExitStatus, mut out: str) { out.push(s.message()) }
+}
+
+priv const SIGNAL_NAMES: [str; 32] = [
+    "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS",
+    "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM",
+    "SIGSTKFLT", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG",
+    "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+]
+
+priv fn named(signal: i32) -> str {
+    if signal < 1 || signal > 31 { return "$signal" }
+    "$signal (${SIGNAL_NAMES[signal.to_u64()]})"
+}
+
+/// A running or finished child. `release` kills it if it still runs, and reaps it.
+pub linear struct Child {
+    pub pid: i32
+    /// This process's end of the pipe.
+    pub pipe: i32
+    priv exit: Option<ExitStatus>
+}
+
+priv fn put_bytes(bytes: [u8], mut s: Scratch) -> u64 needs { C } {
+    let address = s.reserve(bytes.len() + 1)
+    if bytes.len() > 0 { let _ = C.copy_in(address, bytes, bytes.len()) }
+    address
+}
+
+/// Starts `command` with this process's environment. `.Err` carries `errno`.
+pub fn Command.spawn(command: Command, piped: Piped) -> Result<Child, i32> needs { C, Process } {
+    let s = Scratch.new()
+    defer s.release()
+    let ends = s.reserve(8)
+    if Process.pipe2(ends, O_CLOEXEC) < 0 { return .Err(errno()) }
+    let (read_end, write_end) = (load_i32(ends), load_i32(ends + 4))
+    let (mine, theirs) = if piped == .Input { (write_end, read_end) } else { (read_end, write_end) }
+    let (code, pid) = start(command, piped, theirs, mut s)
+    let _ = C.close(theirs)
+    if code != 0 {
+        let _ = C.close(mine)
+        return .Err(code)
+    }
+    .Ok(Child { pid, pipe: mine, exit: .None })
+}
+
+/// The `posix_spawnp` result and the new process id.
+priv fn start(command: Command, piped: Piped, end: i32, mut s: Scratch) -> (i32, i32) needs { C, Process } {
+    let argv: Vec<u64> = [put_bytes(command.program, mut s)]
+    for arg in command.args { argv.push(s.put_str(arg)) }
+    argv.push(0)
+    let argv_address = s.put_u64s(argv)
+
+    let actions = s.reserve(SPAWN_OBJECT_BYTES)
+    let failed = Process.actions_init(actions)
+    if failed != 0 { return (failed, 0) }
+    defer { let _ = Process.actions_destroy(actions) }
+    let attributes = s.reserve(SPAWN_OBJECT_BYTES)
+    failed = Process.attributes_init(attributes)
+    if failed != 0 { return (failed, 0) }
+    defer { let _ = Process.attributes_destroy(attributes) }
+
+    for fd in [0i32, 1i32, 2i32] {
+        let is_pipe = fd == (if piped == .Input { 0i32 } else { 1i32 })
+        failed = if is_pipe { Process.actions_dup(actions, end, fd) }
+            else { Process.actions_open(actions, fd, c"/dev/null", if fd == 0 { O_RDONLY } else { O_WRONLY }, 0) }
+        if failed != 0 { return (failed, 0) }
+    }
+    let nothing_blocked = s.reserve(SIGNAL_SET_BYTES)
+    let default_signals = s.reserve(SIGNAL_SET_BYTES)
+    store_u64(default_signals, SIGPIPE_BIT)
+    failed = Process.attributes_signal_mask(attributes, nothing_blocked)
+    if failed == 0 { failed = Process.attributes_signal_default(attributes, default_signals) }
+    if failed == 0 { failed = Process.attributes_flags(attributes, SPAWN_SETSIGDEF | SPAWN_SETSIGMASK) }
+    if failed != 0 { return (failed, 0) }
+
+    let pid: i32 = 0
+    let environment = load_u64(C.dlsym(0, c"environ"))
+    failed = Process.spawn(mut pid, load_u64(argv_address), actions, attributes, argv_address, environment)
+    (failed, pid)
+}
+
+priv fn Child.wait_with(mut c: Child, options: i32) -> Result<Option<ExitStatus>, i32> needs { C, Process } {
+    if c.exit is .Some(_) { return .Ok(c.exit) }
+    let raw: i32 = 0
+    let reaped = Process.waitpid(c.pid, mut raw, options)
+    while reaped < 0 {
+        let code = errno()
+        if code != EINTR { return .Err(code) }
+        reaped = Process.waitpid(c.pid, mut raw, options)
+    }
+    if reaped != 0 { c.exit = .Some(ExitStatus { raw }) }
+    .Ok(c.exit)
+}
+
+/// How the child ended, or `.None` while it runs. `.Err` carries `errno`.
+pub fn Child.try_wait(mut c: Child) -> Result<Option<ExitStatus>, i32> needs { C, Process } {
+    c.wait_with(WNOHANG)
+}
+
+/// Ends the child, waits for it and closes the pipe.
+pub fn Child.release(move c: Child) needs { C, Process } {
+    if c.exit is .None { let _ = Process.kill(c.pid, SIGKILL) }
+    let _ = c.wait_with(0)
+    let Child { pipe, .. } = move c
+    let _ = C.close(pipe)
+}
+
+/// Makes reads and writes on `fd` return instead of waiting, and says whether that worked.
+pub fn set_nonblocking(fd: i32) -> bool needs { C } {
+    let flags = C.fcntl(fd, F_GETFL, 0)
+    flags >= 0 && C.fcntl(fd, F_SETFL, (flags | O_NONBLOCK).to_i64()) >= 0
+}
+
+/// `write` to a pipe whose reader may be gone. That fails with `EPIPE`; the calling thread has
+/// `SIGPIPE` blocked from then on, because its default is to end the whole process.
+pub fn write_pipe(fd: i32, bytes: [u8]) -> i64 needs { C, Process } {
+    let s = Scratch.new()
+    defer s.release()
+    let set = s.reserve(SIGNAL_SET_BYTES)
+    store_u64(set, SIGPIPE_BIT)
+    let _ = Process.thread_signal_mask(SIG_BLOCK, set, 0)
+    C.write(fd, bytes, bytes.len())
+}
+
+/// How many bytes wait in the pipe `fd` belongs to. `.Err` carries `errno`.
+pub fn queued_bytes(fd: i32) -> Result<u64, i32> needs { C, Process } {
+    let bytes: i32 = 0
+    if Process.queued(fd, FIONREAD, mut bytes) < 0 { return .Err(errno()) }
+    .Ok(bytes.to_u64())
+}
+
+priv fn file_mode(path: [u8]) -> Option<u32> needs { C, Process } {
+    let s = Scratch.new()
+    defer s.release()
+    let out = s.reserve(STATX_BYTES)
+    if Process.statx(AT_FDCWD, put_bytes(path, mut s), 0, STATX_TYPE_AND_MODE, out) != 0 { return .None }
+    .Some(load_u32(out + STATX_MODE_AT) & 0xffff)
+}
+
+pub fn path_exists(path: [u8]) -> bool needs { C, Process } { file_mode(path) is .Some(_) }
+
+pub fn is_regular_file(path: [u8]) -> bool needs { C, Process } {
+    if file_mode(path) is .Some(mode) { mode & 0xf000 == 0x8000 } else { false }
+}
+
+/// The bytes of environment variable `name`, or `.None` when it is unset.
+pub fn env_bytes(name: std.ffi.CStr) -> Option<Vec<u8>> needs { C } {
+    let address = C.getenv(name)
+    if address == 0 { return .None }
+    .Some(load_bytes(address, C.strlen(address)))
+}
+
+/// `name` inside `directory`, as Rust's `Path::join` writes it.
+pub fn join_path(directory: [u8], name: str) -> Vec<u8> {
+    let path = directory.to_vec()
+    if path.len() > 0 && path[path.len() - 1] != '/' { path.push('/') }
+    for byte in std.bytes.of_str(name) { path.push(byte) }
+    path
+}
+
+/// The first regular file called `name` in a `PATH` directory.
+pub fn find_in_path(name: str) -> Option<Vec<u8>> needs { C, Process } {
+    let .Some(directories) = env_bytes(c"PATH") else { return .None }
+    let start: u64 = 0
+    for i in 0..directories.len() + 1 {
+        if i < directories.len() && directories[i] != ':' { continue }
+        let candidate = join_path(directories.view_of()[start..i], name)
+        if is_regular_file(candidate) { return .Some(move candidate) }
+        start = i + 1
+    }
+    .None
+}
+
+/// The bytes of `values` as they sit in memory.
+pub fn f32_bytes(values: [f32]) -> Vec<u8> needs { C, Process } {
+    let count = values.len() * 4
+    let bytes = Vec.filled<u8>(count, 0)
+    if count > 0 { let _ = Process.copy_f32(mut bytes.view_of_mut(), values, count) }
+    bytes
+}

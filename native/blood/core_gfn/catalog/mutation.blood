@@ -1,0 +1,163 @@
+/// Library and favorite updates and the favorites panel, from `gfn/catalog_actions.rs`: the pure
+/// parts, without the requests.
+namespace core_gfn.gfn.catalog_actions
+
+const MAX_FAVORITES: u64 = 1000
+pub const MUTATION_BUDGET: u64 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum Mutation {
+    AddFavorite
+    RemoveFavorite
+    AddOwned
+    RemoveOwned
+    SelectOwned
+}
+
+pub fn Mutation.parse(method: str) -> Mutation fails { core_gfn.gfn.ServiceError } {
+    match method {
+        "catalog.favorites.add" => .AddFavorite
+        "catalog.favorites.remove" => .RemoveFavorite
+        "catalog.ownership.add" => .AddOwned
+        "catalog.ownership.remove" => .RemoveOwned
+        "catalog.ownership.select" => .SelectOwned
+        _ => fail core_gfn.gfn.ServiceError.invalid("Unknown catalog mutation")
+    }
+}
+
+pub fn Mutation.root(mutation: Mutation) -> str {
+    match mutation {
+        .AddFavorite => "addFavoriteApp"
+        .RemoveFavorite => "removeFavoriteApp"
+        .AddOwned => "addOwnedVariant"
+        .RemoveOwned => "removeOwnedVariant"
+        .SelectOwned => "selectOwnedVariant"
+    }
+}
+
+pub fn Mutation.favorite(mutation: Mutation) -> bool { mutation is .AddFavorite | .RemoveFavorite }
+
+/// Whether a freshly read game shows the update.
+pub fn Mutation.confirmed(mutation: Mutation, game: core_app.json.Value, variant_id: str) -> bool {
+    if mutation.favorite() { return game.index("favorited").as_bool() == .Some(mutation == .AddFavorite) }
+    let .Some(variant) = selected_variant(game, variant_id) else { return false }
+    match mutation {
+        .RemoveOwned => variant.index("libraryStatus").is_str("NOT_OWNED")
+        .SelectOwned => variant.index("librarySelected").is_true() && is_owned(variant)
+        _ => is_owned(variant)
+    }
+}
+
+pub fn Mutation.query(mutation: Mutation) -> str {
+    let root = mutation.root()
+    let operation = "${std.text.ascii_upper_str(root[0..1].clone())}${root[1..].clone()}"
+    let variable = if mutation.favorite() { "appId" } else { "cmsId" }
+    let argument = if mutation.favorite() { "appId" } else { "variantId" }
+    "mutation $operation($$$variable: String!, $$locale: String!) { $root(language: $$locale, $argument: $$$variable) { app { id } } }"
+}
+
+pub fn Mutation.variables(mutation: Mutation, app_id: str, variant_id: str) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with(if mutation.favorite() { "appId" } else { "cmsId" }, core_app.json.string(if mutation.favorite() { app_id } else { variant_id }))
+        .with("locale", core_app.json.string("en_US"))
+        .into_value()
+}
+
+/// What an answered mutation says: why it is unconfirmed, if it is, and the safe parts of its
+/// GraphQL errors.
+pub struct MutationAnswer {
+    pub code: Option<str>
+    pub graphql: Vec<core_app.json.Value>
+}
+
+/// `body` is `None` when it could not be read or is over `MUTATION_BUDGET`.
+pub fn mutation_answer(status: u16, body: Option<view [u8]>, root: str, app_id: str) -> MutationAnswer {
+    let payload: Option<core_app.json.Value> = match body { .Some(bytes) => (try core_app.json.parse(bytes)).ok(), .None => .None }
+    let graphql: Vec<core_app.json.Value> = []
+    let code: Option<str> = .None
+    if payload is .Some(document) {
+        let errors = document.index("errors")
+        if errors.is_array() {
+            for i in 0..std.num.min(errors.len(), 8) { graphql.push(safe_error(errors.index_at(i))) }
+        }
+        if !errors.is_null() && (!errors.is_array() || errors.len() > 0) { code = .Some("graphql_error") }
+        else if !document.index("data").index(root).index("app").index("id").is_str(app_id) { code = .Some("mutation_identity_mismatch") }
+    } else { code = .Some("invalid_upstream_response") }
+    if status < 200 || status > 299 { code = .Some(if status == 401 { "http_unauthorized" } else { "upstream_error" }) }
+    MutationAnswer { code: move code, graphql: move graphql }
+}
+
+/// The code and path of a GraphQL error. Its message may hold private text and is dropped.
+priv fn safe_error(error: core_app.json.Ref) -> core_app.json.Value {
+    let path: core_app.json.Value = .Null
+    let steps = error.index("path")
+    if steps.is_array() {
+        let safe: Vec<core_app.json.Value> = []
+        for i in 0..std.num.min(steps.len(), 8) { if is_safe_name(steps.index_at(i)) { safe.push(steps.index_at(i).to_value()) } }
+        path = core_app.json.array(move safe)
+    }
+    let code = error.index("extensions").index("code")
+    core_app.json.Object.new()
+        .with("code", if is_safe_name(code) { code.to_value() } else { .Null })
+        .with("path", move path)
+        .into_value()
+}
+
+priv fn is_safe_name(value: core_app.json.Ref) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    if text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let named = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '.' || b == '-'
+        if !named { return false }
+    }
+    true
+}
+
+pub fn favorites_query() -> str {
+    let named = core_gfn.gfn.catalog.STORE_PANELS_QUERY.replace("GetStorePanels", "GetGameSection")
+    named.replace("      title\n      items", "      title\n      seeMoreInfo { filterTileId title filterIds minTiles sortOrderId }\n      items")
+}
+
+pub struct Favorites {
+    pub games: Vec<core_app.json.Value>
+    pub sections: Vec<core_app.json.Value>
+}
+
+/// The games and section titles of the favorites panels. One unusable entry refuses the answer.
+pub fn parse_favorites(payload: core_app.json.Value) -> Favorites fails { core_gfn.gfn.ServiceError } {
+    let panels = payload.index("data").index("panels")
+    if !panels.is_array() { fail core_gfn.gfn.ServiceError.invalid("Favorites panels were not returned") }
+    let found = Favorites { games: [], sections: [] }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for p in 0..panels.len() {
+        if !panels.index_at(p).index("name").is_str("FAVORITES") {
+            fail core_gfn.gfn.ServiceError.invalid("The returned panel is not the requested favorites panel")
+        }
+        let sections = panels.index_at(p).index("sections")
+        if !sections.is_array() { fail core_gfn.gfn.ServiceError.invalid("Favorites sections were not returned") }
+        for s in 0..sections.len() {
+            let section = sections.index_at(s)
+            found.sections.push(core_app.json.Object.new()
+                .with("id", section.index("id").to_value())
+                .with("seeMoreInfo", section.index("seeMoreInfo").to_value())
+                .with("title", section.index("title").to_value())
+                .into_value())
+            let items = section.index("items")
+            if !items.is_array() { fail core_gfn.gfn.ServiceError.invalid("Favorites items were not returned") }
+            for i in 0..items.len() {
+                if !items.index_at(i).index("__typename").is_str("GameItem") { continue }
+                let mapped: Option<core_app.json.Value> = match items.index_at(i).index("app").get() {
+                    .Some(app) => core_gfn.gfn.catalog.app_to_game(app)
+                    .None => .None
+                }
+                match move mapped {
+                    .Some(game) => if seen.insert(game.index("id").str_or("")) { found.games.push(move game) }
+                    .None => fail core_gfn.gfn.ServiceError.invalid("A favorites game could not be parsed")
+                }
+                if found.games.len() > MAX_FAVORITES { fail core_gfn.gfn.ServiceError.invalid("Favorites exceed the bounded panel budget") }
+            }
+        }
+    }
+    found
+}

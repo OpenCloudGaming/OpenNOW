@@ -3,6 +3,7 @@
 #include "SdlJoystickTestSession.h"
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QKeyEvent>
 #include <QScopeGuard>
@@ -17,6 +18,10 @@ public:
     int leftPresses = 0;
     int repeatedLeftPresses = 0;
     int releases = 0;
+    QElapsedTimer heldFor;
+    qint64 firstRepeatMs = -1;
+
+    int freshPresses() const { return leftPresses - repeatedLeftPresses; }
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override
@@ -28,7 +33,8 @@ protected:
                 if (event->type() == QEvent::KeyRelease) ++releases;
                 else {
                     ++leftPresses;
-                    if (key->isAutoRepeat()) ++repeatedLeftPresses;
+                    if (key->isAutoRepeat() && ++repeatedLeftPresses == 1 && heldFor.isValid())
+                        firstRepeatMs = heldFor.elapsed();
                 }
             }
         }
@@ -125,18 +131,18 @@ private slots:
         QTRY_COMPARE(input.controllerCount(), 1);
         auto *joystick = SDL_GetJoystickFromID(id);
         QVERIFY(joystick);
+        sink.heldFor.start();
         QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, true));
-        QTRY_COMPARE(sink.leftPresses, 1);
-        QTest::qWait(150);
-        QCOMPARE(sink.repeatedLeftPresses, 0);
-        QTRY_VERIFY_WITH_TIMEOUT(sink.repeatedLeftPresses >= 2, 900);
+        QTRY_VERIFY(sink.repeatedLeftPresses >= 2);
+        QCOMPARE(sink.freshPresses(), 1);
+        QVERIFY2(sink.firstRepeatMs >= 250, qPrintable(QString::number(sink.firstRepeatMs)));
         QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, false));
         QTest::qWait(50);
         auto count = sink.leftPresses;
         QTest::qWait(300);
         QCOMPARE(sink.leftPresses, count);
         QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, true));
-        QTRY_COMPARE(sink.leftPresses, count + 1);
+        QTRY_COMPARE(sink.freshPresses(), 2);
         input.setInputSuspended(true);
         count = sink.leftPresses;
         QTest::qWait(400);
@@ -152,7 +158,7 @@ private slots:
         QTest::qWait(30);
         QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, true));
         pollTimer->start();
-        QTRY_COMPARE(sink.leftPresses, count + 1);
+        QTRY_COMPARE(sink.freshPresses(), 3);
         input.setShellCaptureEnabled(false);
         count = sink.leftPresses;
         QTest::qWait(400);
@@ -524,7 +530,7 @@ private slots:
         QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, -15'000));
         SDL_UpdateJoysticks();
         QTest::qWait(100);
-        QCOMPARE(sink.leftPresses, 1);
+        QCOMPARE(sink.freshPresses(), 1);
 
         // A held direction starts repeat after the 280ms delay.
         QTRY_VERIFY_WITH_TIMEOUT(sink.repeatedLeftPresses >= 1, 1'000);
@@ -534,10 +540,10 @@ private slots:
         QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, -11'000));
         SDL_UpdateJoysticks();
         QTest::qWait(30);
-        const auto beforeSecondPress = sink.leftPresses;
+        const auto beforeSecondPress = sink.freshPresses();
         QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, -19'000));
         SDL_UpdateJoysticks();
-        QTRY_COMPARE_WITH_TIMEOUT(sink.leftPresses, beforeSecondPress + 1, 1'000);
+        QTRY_COMPARE_WITH_TIMEOUT(sink.freshPresses(), beforeSecondPress + 1, 1'000);
 
         QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, 0));
         sink.trackedKey = Qt::Key_Return;

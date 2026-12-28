@@ -1,0 +1,19 @@
+/// Port of opennow-streamer-ffi: the C ABI Qt links.
+Package {
+    name: "streamer_ffi"
+    deps: [
+        Dep { name: "base", allow_ffi: true }
+        Dep { name: "engine", allow_ffi: true }
+        Dep { name: "hid", allow_ffi: true }
+        Dep { name: "platform", allow_ffi: true }
+        Dep { name: "platform_linux", allow_ffi: true }
+        Dep { name: "platform_windows", allow_ffi: true }
+        Dep { name: "protocol", allow_ffi: true }
+        Dep { name: "streamer", allow_ffi: true }
+        Dep { name: "transport", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["@indirect", "opennow_*"]
+        common: Link { c_sources: ["guard.c"] }
+    }
+}

@@ -1252,7 +1252,9 @@ void StreamVideoItem::applyRemoteCursor(const QByteArray &bytes)
         && m_captureActive && !m_relativeMouse && !WaylandPointerCapture::isWayland()) {
         const auto local = mapRemoteCursorPosition(
             *metadata.normalizedPosition, m_videoSize, QSizeF(width(), height()));
-        QCursor::setPos(mapToGlobal(local).toPoint());
+        const auto target = mapToGlobal(local).toPoint();
+        if (m_usesMacPointerCapture) m_macPointer->moveTo(target);
+        else QCursor::setPos(target);
         m_lastMousePosition = local;
     }
 

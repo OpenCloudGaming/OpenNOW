@@ -1,0 +1,5 @@
+Package {
+    name: "reach"
+    entry: "reach.main"
+    ffi: Ffi { symbols: ["reach_*"] }
+}

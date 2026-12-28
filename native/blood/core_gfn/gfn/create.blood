@@ -1,0 +1,75 @@
+/// Starting a game: the checks before a session is allocated, and the allocation.
+namespace core_gfn.gfn
+
+/// Allocates a session for the variant `params` name, after reading the game again to see that it can
+/// be launched. `resolve_profile` turns the settings into ones this machine can stream. The shell then
+/// settles the session with [[GfnService.finish_session_create]].
+pub fn GfnService.create_session(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value, resolve_profile: (core_app.json.Value) -> Result<core_app.json.Value, ServiceError>) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let admission = s.cloudmatch.admit_create()?
+    defer core_gfn.cloudmatch.CreateAdmission.release(move admission)
+    let app_id = params.index("catalogAppId").str_or("")
+    let variant_id = params.index("variantId").str_or("")
+    if !params.index("appId").is_str(variant_id) { fail ServiceError.invalid("The launch ID must match the selected variant") }
+    let _ = s.accounts.providers()?
+    let intent = s.accounts.authenticated(.ServiceId, false)?
+    if params.index("scope").to_value() != account_scope(intent.session, intent.generation) { fail stale("This launch belongs to a different account context.") }
+    let permit = s.admit_catalog_action(intent.session, app_id)?
+    defer s.finish_catalog_action(move permit)
+    let store_launch = core_gfn.gfn.store_launch.store_launch_intent(params)?
+    let asked = core_app.json.Object.new()
+        .with("appId", core_app.json.string(app_id))
+        .with("variantId", core_app.json.string(variant_id))
+        .with("storeLaunch", core_app.json.bool(store_launch))
+        .into_value()
+    let inspection = s.catalog_launch_inspect(asked, settings)?
+    let decision = inspection.index("decision")
+    if !decision.index("status").is_str("ready") { fail ServiceError.new("launch_not_ready", decision.index("message").str_or("The selected store version cannot be launched")) }
+    let _ = s.accounts.providers()?
+    with_session_lock(s, { mut routing =>
+        let current = try launch_view(s, params, inspection)
+        match move current {
+            .Ok(view) => match move (try launch_request(s, view, params, settings, inspection, variant_id, store_launch, resolve_profile)) {
+                .Ok(request) => try allocate(s, admission, view, request, mut routing)
+                .Err(e) => Result<core_app.json.Value, ServiceError>.Err(e)
+            }
+            .Err(e) => Result<core_app.json.Value, ServiceError>.Err(e)
+        }
+    })?
+}
+
+/// The signed-in account, as long as nothing `inspection` was based on has changed since.
+priv fn launch_view(s: GfnService, params: core_app.json.Value, inspection: core_app.json.Value) -> AccountView needs { ServiceWork } fails { ServiceError } {
+    let view = session_view(s)?
+    let scope = inspection.index("scope").to_value()
+    let unchanged = scope == params.index("scope").to_value() && scope == account_scope(view.session, view.generation)
+        && inspection.index("catalogRevision").as_u64() == .Some(s.catalog_revision.load(.Acquire))
+    if !unchanged { fail stale("The launch context changed. Try again.") }
+    if !running(s).is_null() { fail ServiceError.new("session_update_busy", "End the active session before starting another game") }
+    view
+}
+
+/// What to allocate, with which settings.
+priv struct LaunchRequest {
+    params: core_app.json.Value
+    settings: core_app.json.Value
+}
+
+priv fn launch_request(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value, inspection: core_app.json.Value, variant_id: str, store_launch: bool, resolve_profile: (core_app.json.Value) -> Result<core_app.json.Value, ServiceError>) -> LaunchRequest needs { ServiceWork } fails { ServiceError } {
+    let game = inspection.index("game").to_value()
+    let .Some(variant) = core_gfn.gfn.catalog_actions.selected_variant(game, variant_id) else { fail ServiceError.new("launch_not_ready", "The selected store version cannot be launched") }
+    let wanted = if store_launch { settings.clone() } else { core_gfn.cloudmatch.catalog_hdr_settings(settings, params.index("runtimeCapabilities").to_value(), variant) }
+    let profile = match move resolve_profile(wanted) { .Ok(value) => value, .Err(e) => fail e }
+    let (routed, effective) = scoped_session_route(s, params, profile, view.session)?
+    routed.set("accountLinked", variant.index("inLibrary").to_value())
+    routed.set("supportsInGameSettingsPersistence", variant.index("supportsInGameSettingsPersistence").to_value())
+    routed.set("title", game.index("title").to_value())
+    LaunchRequest { params: routed, settings: effective }
+}
+
+/// Allocates the session. Whenever one is left running, even after an error, `view` becomes its owner.
+priv fn allocate(s: GfnService, admission: core_gfn.cloudmatch.CreateAdmission, view: AccountView, request: LaunchRequest, mut routing: SessionRouting) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let created = try admission.create(request.params, request.settings, view.session, s.accounts.device_id())
+    let active = running(s)
+    if !active.is_null() { routing.active_owner = .Some(capture_owner(view.session, view.generation, active, .Some(view.generation))?) }
+    scoped_result(created?, view.session, view.generation)
+}

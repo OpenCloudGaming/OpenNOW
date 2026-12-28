@@ -1,0 +1,61 @@
+/// What travels through the media pipeline, and the choices a stream is set up with.
+namespace platform
+
+@derive(Copy, Eq, Show)
+pub enum MediaVideoCodec { H264, H265, Av1 }
+
+pub fn MediaVideoCodec.label(c: MediaVideoCodec) -> str { match c { .H264 => "h264", .H265 => "h265", .Av1 => "av1" } }
+
+@derive(Copy, Eq, Show)
+pub enum MediaColorQuality { EightBit420, EightBit444, TenBit420, TenBit444 }
+
+pub fn MediaColorQuality.protocol_name(q: MediaColorQuality) -> str {
+    match q { .EightBit420 => "8bit_420", .EightBit444 => "8bit_444", .TenBit420 => "10bit_420", .TenBit444 => "10bit_444" }
+}
+
+pub fn MediaColorQuality.bit_depth(q: MediaColorQuality) -> u8 { match q { .EightBit420 | .EightBit444 => 8, .TenBit420 | .TenBit444 => 10 } }
+
+pub fn MediaColorQuality.is_444(q: MediaColorQuality) -> bool { q is .EightBit444 | .TenBit444 }
+
+@derive(Eq)
+pub struct MediaStreamConfig {
+    pub codec: MediaVideoCodec = .H264
+    /// The color class CloudMatch accepted, asked for again during NVST setup.
+    pub color_quality: MediaColorQuality = .EightBit420
+    pub hdr: bool = false
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub fps: u32 = 60
+    pub bitrate_bps: u32 = 75_000_000
+    /// CloudMatch accepted Cloud G-SYNC and this machine can present at a variable rate.
+    pub cloud_gsync: bool = false
+    pub shortcuts: StreamShortcutBindings
+}
+
+pub fn MediaStreamConfig.new() -> MediaStreamConfig { MediaStreamConfig { shortcuts: StreamShortcutBindings.new() } }
+
+@derive(Eq, Show)
+pub enum MediaCodec {
+    H264
+    H265
+    Av1
+    Opus { channels: u8 }
+    Unsupported(str)
+}
+
+/// One compressed access unit or audio packet, with the numbers its sender gave it.
+@derive(Eq)
+pub struct EncodedFrame {
+    pub mid: str
+    pub codec: MediaCodec
+    pub data: Vec<u8>
+    /// The sender's NVST video frame index, which feedback has to quote.
+    pub frame_index: Option<u32>
+    pub timestamp: u64
+    pub clock_rate_hz: u32
+    pub keyframe: bool
+    pub contiguous: bool
+    pub ssrc: Option<u32>
+}
+
+pub fn EncodedFrame.is_audio(f: EncodedFrame) -> bool { f.codec is .Opus(_) }

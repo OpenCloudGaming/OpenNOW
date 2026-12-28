@@ -1,0 +1,10 @@
+namespace core_app.credential_vault
+
+/// Opens the vault as another system does: `PARITY_STORE` is `local`, `encrypted` or unset.
+pub fn open_for_parity(data_dir: str) -> CredentialVault needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("PARITY_STORE") {
+        .Some("local") => open_vault(data_dir, .LocalOnly)
+        .Some("encrypted") => open_vault(data_dir, .Encrypted)
+        _ => CredentialVault.new(data_dir)
+    }
+}

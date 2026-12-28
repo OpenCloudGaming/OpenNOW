@@ -1,0 +1,313 @@
+/// Formats, compressed input and decoded frames.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec { H264, H265, Av1 }
+
+pub fn VideoCodec.label(c: VideoCodec) -> str {
+    match c { .H264 => "h264", .H265 => "h265", .Av1 => "av1" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PixelFormat { Nv12, P010, Nv24, P410, I420, Bgra8, Rgba8 }
+
+pub fn PixelFormat.is_ten_bit(f: PixelFormat) -> bool { f is .P010 | .P410 }
+pub fn PixelFormat.is_444(f: PixelFormat) -> bool { f is .Nv24 | .P410 }
+
+@derive(Copy, Eq, Show)
+pub enum ColorRange { Limited, Full }
+
+@derive(Copy, Eq, Show)
+pub enum ColorMatrix { Bt601, Bt709, Bt2020 }
+
+@derive(Copy, Eq, Show)
+pub enum ColorTransfer { Sdr, Pq, Hlg }
+
+@derive(Copy, Eq, Show)
+pub enum ColorPrimaries { Bt709, Bt2020 }
+
+@derive(Copy, Eq, Show)
+pub enum ChromaLocation { Left, Center, TopLeft }
+
+@derive(Copy, Eq, Show)
+pub struct StreamFormat {
+    pub width: u32
+    pub height: u32
+    pub pixel_format: PixelFormat
+    pub color_range: ColorRange
+    pub color_matrix: ColorMatrix
+    pub color_transfer: ColorTransfer
+    pub color_primaries: ColorPrimaries
+    pub chroma_location: ChromaLocation
+}
+
+/// How far, in normalized texture coordinates, chroma sampling moves from the center of a texel.
+/// `coded_height` is the padded height of the texture, when it is known.
+pub fn StreamFormat.chroma_offset(f: StreamFormat, coded_height: Option<u32>) -> [f32; 2] {
+    if f.pixel_format.is_444() { return [0.0, 0.0] }
+    let rows = std.num.max(std.num.max(coded_height ?? f.height, f.height), 1)
+    let x: f32 = 0.5 / std.num.max(f.width, 1).to_f32()
+    let y: f32 = 0.5 / rows.to_f32()
+    match f.chroma_location {
+        .Left => [x, 0.0],
+        .Center => [0.0, 0.0],
+        .TopLeft => [x, y],
+    }
+}
+
+/// The middle of the last visible chroma row, in normalized texture coordinates.
+fn StreamFormat.last_chroma_row(f: StreamFormat, coded_height: Option<u32>) -> f32 {
+    let coded = coded_height ?? f.height
+    if f.pixel_format.is_444() { last_texel(f.height, coded) } else { last_texel(f.height / 2, (coded + 1) / 2) }
+}
+
+/// The middle of texel `visible` of the `coded` ones in a row or column, in normalized texture coordinates.
+fn last_texel(visible: u32, coded: u32) -> f32 {
+    (visible.to_f32() - 0.5) / std.num.max(std.num.max(visible, coded), 1).to_f32()
+}
+
+pub fn StreamFormat.video_default(width: u32, height: u32) -> StreamFormat fails { Error } {
+    let format = StreamFormat {
+        width, height
+        pixel_format: .Nv12
+        color_range: .Limited
+        color_matrix: .Bt709
+        color_transfer: .Sdr
+        color_primaries: .Bt709
+        chroma_location: .Left
+    }
+    format.validate()?
+    format
+}
+
+pub fn StreamFormat.h264_default(width: u32, height: u32) -> StreamFormat fails { Error } {
+    StreamFormat.video_default(width, height)?
+}
+
+pub fn StreamFormat.validate(f: StreamFormat) fails { Error } {
+    if f.color_transfer != .Sdr && !f.pixel_format.is_ten_bit() {
+        fail Error.invalid("HDR requires actual P010 or P410 decode output")
+    }
+    if f.width == 0 || f.height == 0 { fail Error.invalid("video dimensions must be non-zero") }
+    if f.width > 16_384 || f.height > 16_384 { fail Error.invalid("video dimensions exceed the Linux backend limit") }
+    if f.pixel_format is .Nv12 | .P010 | .I420 {
+        if f.width % 2 != 0 || f.height % 2 != 0 { fail Error.invalid("4:2:0 video dimensions must be even") }
+    }
+}
+
+pub const MAX_ACCESS_UNIT: u64 = 16 * 1024 * 1024
+
+pub struct EncodedVideoFrame { pub data: Vec<u8>, pub timestamp_us: u64, pub keyframe: bool }
+
+pub fn EncodedVideoFrame.new(move data: Vec<u8>, timestamp_us: u64, keyframe: bool) -> EncodedVideoFrame fails { Error } {
+    let frame = EncodedVideoFrame { data, timestamp_us, keyframe }
+    frame.validate()?
+    frame
+}
+
+pub fn EncodedVideoFrame.validate(f: EncodedVideoFrame) fails { Error } {
+    if f.data.is_empty() { fail Error.invalid("video access unit is empty") }
+    if f.data.len() > MAX_ACCESS_UNIT { fail Error.invalid("video access unit exceeds 16 MiB") }
+}
+
+pub struct FramePlane { pub data: Vec<u8>, pub stride: u64, pub rows: u64 }
+
+pub fn FramePlane.validate(p: FramePlane, minimum_row_bytes: u64) fails { Error } {
+    if p.stride < minimum_row_bytes {
+        fail Error.invalid("plane stride ${p.stride} is less than the required $minimum_row_bytes")
+    }
+    if p.rows != 0 && p.stride > std.u64.MAX / p.rows { fail Error.invalid("plane size overflow") }
+    let required = p.stride * p.rows
+    if p.data.len() < required { fail Error.invalid("plane has ${p.data.len()} bytes but requires $required") }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DmaBufObject { pub fd: i32, pub size: u64, pub format_modifier: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct DmaBufPlane { pub object_index: u64, pub offset: u64, pub pitch: u64 }
+
+@derive(Eq, Show)
+pub struct DmaBufLayer { pub format: u32, pub planes: Vec<DmaBufPlane> }
+
+/// Number of luma rows an NV12/P010 DMA-BUF is coded at, which may exceed the visible height when the
+/// decoder pads the picture: the Apple AVD block emits 1088 rows for a 1080p stream, putting the
+/// chroma plane at `pitch * 1088`.
+///
+/// Both offsets are relative to the same object, so the row count is the distance between them over
+/// the luma pitch. Dividing `chroma.offset` alone would be too large whenever the luma plane does not
+/// start at 0, which the importers accept.
+///
+/// A layout that is not a cleanly padded pair gives the visible height: a zero pitch, chroma in
+/// another object or not after luma, a gap that is not whole rows, or fewer rows than are visible.
+pub fn nv12_coded_height(luma: DmaBufPlane, chroma: DmaBufPlane, visible_height: u32) -> u32 {
+    if luma.pitch == 0 || luma.object_index != chroma.object_index { return visible_height }
+    if chroma.offset <= luma.offset { return visible_height }
+    let gap = chroma.offset - luma.offset
+    if gap % luma.pitch != 0 { return visible_height }
+    let rows = gap / luma.pitch
+    if rows < visible_height.to_u64() || rows > std.u32.MAX.to_u64() { return visible_height }
+    rows.to_u32()
+}
+
+/// A decoded hardware frame exported through DRM PRIME. `owner` keeps the decoder's frame, and so
+/// the file descriptors, until the Vulkan submission that samples them has finished.
+pub linear struct DmaBufFrame {
+    pub objects: Vec<DmaBufObject>
+    pub layers: Vec<DmaBufLayer>
+    pub owner: FrameOwner
+}
+
+pub fn DmaBufFrame.validate(f: DmaBufFrame) fails { Error } {
+    if f.objects.is_empty() || f.layers.is_empty() { fail Error.invalid("DMA-BUF frame has no objects or layers") }
+    for object in f.objects {
+        if object.fd < 0 || object.size == 0 { fail Error.invalid("DMA-BUF frame has an invalid object") }
+    }
+    for layer in f.layers {
+        if layer.planes.is_empty() { fail Error.invalid("DMA-BUF frame has an invalid layer") }
+        for plane in layer.planes {
+            if plane.object_index >= f.objects.len() || plane.pitch == 0 {
+                fail Error.invalid("DMA-BUF frame has an invalid layer")
+            }
+        }
+    }
+}
+
+pub fn DmaBufFrame.release(move f: DmaBufFrame) needs { Host } {
+    let DmaBufFrame { owner, .. } = move f
+    owner.release()
+}
+
+@derive(Copy, Eq, Show)
+pub struct VulkanImage {
+    pub image: u64
+    pub format: i32
+    pub width: u32
+    pub height: u32
+    pub layout: i32
+    pub access: u64
+    pub semaphore: u64
+    pub semaphore_value: u64
+    pub queue_family: u32
+}
+
+/// FFmpeg's `lock_queue` and `unlock_queue` with the device context they take.
+@derive(Copy, Eq, Show)
+pub struct QueueLock { pub context: u64 = 0, pub lock: u64 = 0, pub unlock: u64 = 0 }
+
+/// A Vulkan Video output surface on the decoder's own Vulkan device. The presenter adopts this
+/// device and samples these image handles directly.
+pub linear struct VulkanVideoFrame {
+    pub instance: u64
+    pub physical_device: u64
+    pub device: u64
+    pub queue_families: Vec<u32>
+    pub image_usage: u32
+    pub image_flags: u32
+    pub images: Vec<VulkanImage>
+    pub queue_lock: QueueLock
+    /// The images are finished GPU copies: a fence covering every write has completed, and nothing
+    /// writes them again until the last owner is released. Their timeline semaphore still has to be
+    /// waited on for visibility on Qt's queue.
+    pub completed_gpu_copy: bool = false
+    /// `owner` is an 8-bit SDR `AVFrame` that `download_nv12` can fetch.
+    pub cpu_nv12_fallback: bool = false
+    pub owner: FrameOwner
+}
+
+pub fn VulkanVideoFrame.validate(f: VulkanVideoFrame) fails { Error } {
+    let missing_image = f.images.view_of().any({ image => image.image == 0 })
+    if f.instance == 0 || f.physical_device == 0 || f.device == 0 || f.images.is_empty()
+        || f.images.len() > 2 || f.queue_families.is_empty() || missing_image {
+        fail Error.invalid("Vulkan Video frame has invalid device or image handles")
+    }
+}
+
+pub fn VulkanVideoFrame.lock_presentation_queue(f: VulkanVideoFrame, family: u32) needs { sys.Callback } {
+    if f.queue_lock.lock != 0 { sys.Callback.queue(f.queue_lock.lock, f.queue_lock.context, family, 0) }
+}
+
+pub fn VulkanVideoFrame.unlock_presentation_queue(f: VulkanVideoFrame, family: u32) needs { sys.Callback } {
+    if f.queue_lock.unlock != 0 { sys.Callback.queue(f.queue_lock.unlock, f.queue_lock.context, family, 0) }
+}
+
+pub fn VulkanVideoFrame.release(move f: VulkanVideoFrame) needs { Host } {
+    let VulkanVideoFrame { owner, .. } = move f
+    owner.release()
+}
+
+/// One decoded picture: CPU planes, a DMA-BUF, Vulkan images, or the last two together.
+pub linear struct DecodedVideoFrame {
+    pub format: StreamFormat
+    pub planes: Vec<FramePlane>
+    pub dmabuf: Option<DmaBufFrame>
+    pub vulkan: Option<VulkanVideoFrame>
+    pub timestamp_us: u64
+    /// Where the memory of `planes` goes on release.
+    pool: Option<PlanePool> = .None
+}
+
+/// A picture in memory. Decoders check theirs with `validate`; this does not.
+pub fn DecodedVideoFrame.from_planes(format: StreamFormat, move planes: Vec<FramePlane>, timestamp_us: u64) -> DecodedVideoFrame {
+    DecodedVideoFrame { format, planes: move planes, dmabuf: .None, vulkan: .None, timestamp_us }
+}
+
+pub fn DecodedVideoFrame.format(f: DecodedVideoFrame) -> StreamFormat { f.format }
+pub fn DecodedVideoFrame.timestamp_us(f: DecodedVideoFrame) -> u64 { f.timestamp_us }
+pub fn DecodedVideoFrame.planes(f: DecodedVideoFrame) -> [FramePlane] { f.planes.view_of() }
+pub fn DecodedVideoFrame.is_vulkan(f: DecodedVideoFrame) -> bool { f.vulkan is .Some(_) }
+
+pub fn DecodedVideoFrame.release(move f: DecodedVideoFrame) needs { Host } {
+    let DecodedVideoFrame { planes, dmabuf, vulkan, pool, .. } = move f
+    if move pool is .Some(home) {
+        home.give(move planes)
+        home.release()
+    }
+    if move dmabuf is .Some(frame) { frame.release() }
+    if move vulkan is .Some(frame) { frame.release() }
+}
+
+/// Releases decoded pictures nobody will show.
+pub fn release_frames(move frames: Vec<DecodedVideoFrame>) needs { Host } {
+    frames.drain_with { move frame => frame.release() }
+}
+
+pub fn DecodedVideoFrame.validate(f: DecodedVideoFrame) fails { Error } {
+    f.format.validate()?
+    if f.vulkan is .Some(vulkan) {
+        vulkan.validate()?
+        return
+    }
+    if f.dmabuf is .Some(dmabuf) {
+        dmabuf.validate()?
+        return
+    }
+    let width = f.format.width.to_u64()
+    let height = f.format.height.to_u64()
+    match f.format.pixel_format {
+        .Nv24 | .P410 => fail Error.invalid("embedded 4:4:4 requires GPU-backed decode output"),
+        .Nv12 | .P010 => {
+            if f.planes.len() != 2 { fail Error.invalid("NV12/P010 frames require two planes") }
+            let row_bytes = if f.format.pixel_format == .P010 { width * 2 } else { width }
+            f.planes[0].validate(row_bytes)?
+            f.planes[1].validate(row_bytes)?
+            if f.planes[0].rows < height || f.planes[1].rows < height / 2 {
+                fail Error.invalid("NV12 plane height is too small")
+            }
+        },
+        .I420 => {
+            if f.planes.len() != 3 { fail Error.invalid("I420 frames require three planes") }
+            f.planes[0].validate(width)?
+            f.planes[1].validate(width / 2)?
+            f.planes[2].validate(width / 2)?
+            if f.planes[0].rows < height || f.planes[1].rows < height / 2 || f.planes[2].rows < height / 2 {
+                fail Error.invalid("I420 plane height is too small")
+            }
+        },
+        .Bgra8 | .Rgba8 => {
+            if f.planes.len() != 1 { fail Error.invalid("packed RGB frames require one plane") }
+            f.planes[0].validate(width * 4)?
+            if f.planes[0].rows < height { fail Error.invalid("packed RGB plane height is too small") }
+        },
+    }
+}

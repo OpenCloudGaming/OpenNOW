@@ -1,0 +1,46 @@
+namespace platform
+
+test "parameter sets replace only their own id and sequence sets replay first" {
+    let sets = H264ParameterSets {}
+    sets.retain([0u8, 0, 1, 0x68, 0x80])?
+    sets.retain([0u8, 0, 1, 0x67, 66, 0, 30, 0x80])?
+    sets.retain([0u8, 0, 1, 0x68, 0x40])?
+    sets.retain([0u8, 0, 1, 0x68, 0xa0])?
+    assert sets.sets.len() == 3
+    assert sets.replay() == [0u8, 0, 1, 0x67, 66, 0, 30, 0x80, 0, 0, 1, 0x68, 0xa0, 0, 0, 1, 0x68, 0x40]
+}
+
+test "an invalid parameter set replaces nothing" {
+    let sets = H264ParameterSets {}
+    sets.retain([0u8, 0, 1, 0x68, 0x80])?
+    let before = sets.replay()
+    assert (try sets.retain([0u8, 0, 1, 0x68, 0xa0, 0, 0, 1, 0x67])).is_err()
+    assert (try sets.retain([0u8, 0, 1, 0x68, 0, 0, 0])).is_err()
+    let oversized: Vec<u8> = Vec.filled(64 * 1024 + 1, 0xffu8)
+    for (at, byte) in [(0u64, 0u8), (1, 0), (2, 1), (3, 0x68), (4, 0x80)] { oversized[at] = byte }
+    assert (try sets.retain(oversized)).is_err()
+    assert sets.replay() == before
+}
+
+test "parameter set ids are bounded and skip emulation prevention" {
+    assert parameter_set_id(7, [66u8, 0, 30, 0x80]) == .Some(0)
+    assert parameter_set_id(7, [0u8, 0, 3, 0, 0x80]) == .Some(0)
+    assert parameter_set_id(7, [66u8, 0, 30, 0x04, 0x00]) == .Some(31)
+    assert parameter_set_id(7, [66u8, 0, 30, 0x04, 0x20]) == .None
+    assert parameter_set_id(8, [0u8, 0x80, 0]) == .Some(255)
+    assert parameter_set_id(8, [0u8, 0x80, 0x80]) == .None
+}
+
+test "both start code lengths give the same parameter set ids" {
+    let sets = H264ParameterSets {}
+    sets.retain([0u8, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x67, 66, 0, 30, 0x80])?
+    let expected: Vec<u8> = [0, 0, 1, 0x67, 66, 0, 30, 0x80, 0, 0, 1, 0x68, 0x80]
+    assert sets.replay() == expected
+    sets.retain([0u8, 0, 0, 1, 0x67, 66, 0, 30, 0x80])?
+    sets.retain([0u8, 0, 1, 0x68, 0x80])?
+    assert sets.replay() == expected
+    sets.retain([0u8, 0, 1, 0x67, 66, 0, 30, 0x80, 0, 0, 0, 1, 0x68, 0x80])?
+    assert sets.sets.len() == 2
+    let replay = sets.replay()
+    assert nal_units(replay).map({ nal => h264_kind(replay[nal.from]) }) == [7u8, 8]
+}

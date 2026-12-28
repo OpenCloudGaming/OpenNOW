@@ -1,0 +1,20 @@
+hwcontext_vulkan: leave VK_KHR_internally_synchronized_queues out
+
+When the driver offers this extension, FFmpeg creates every device queue with
+VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR. vkGetDeviceQueue only
+returns queues created without flags, so on a device shared with other code it
+gives null. OpenNOW and Qt both fetch their queues from FFmpeg's device that
+way. Without the extension FFmpeg creates plain queues and guards them with
+lock_queue and unlock_queue, as it does on drivers that lack it.
+
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -728,7 +728,7 @@
+ #ifdef VK_KHR_video_maintenance2
+     { VK_KHR_VIDEO_MAINTENANCE_2_EXTENSION_NAME,              FF_VK_EXT_VIDEO_MAINTENANCE_2    },
+ #endif
+-#ifdef VK_KHR_internally_synchronized_queues
++#if 0 /* the device is shared with callers of vkGetDeviceQueue */
+     { VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME,   FF_VK_EXT_INTERNAL_QUEUE_SYNC    },
+ #endif
+ 

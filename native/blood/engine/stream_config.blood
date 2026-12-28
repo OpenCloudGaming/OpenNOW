@@ -1,0 +1,73 @@
+/// The stream a session asks for: what CloudMatch accepted, else the settings.
+namespace engine
+
+const MAX_STREAM_FPS: u64 = 360
+
+/// The profile CloudMatch accepted, when the session has one.
+pub fn accepted_profile(context: protocol.SessionContext) -> Option<view std.json.Value> {
+    context.session.extra.get("negotiatedStreamProfile")
+}
+
+priv fn member(value: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> {
+    match value { .Some(v) => v.get_view(key), .None => .None }
+}
+
+priv fn flag(value: Option<view std.json.Value>) -> Option<bool> { match value { .Some(v) => v.as_bool(), .None => .None } }
+
+/// The accepted profile's text for `key`, else the setting's.
+fn chosen_text(context: protocol.SessionContext, key: str) -> Option<str> {
+    if member(accepted_profile(context), key) is .Some(value) {
+        if value.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    engine.json.str_at(context.settings, key)
+}
+
+pub fn media_stream_config(context: protocol.SessionContext) -> platform.MediaStreamConfig {
+    let accepted = accepted_profile(context)
+    let codec: platform.MediaVideoCodec = match std.text.ascii_upper_str(engine.text.trim(chosen_text(context, "codec") ?? "H264")) {
+        "H265" | "HEVC" => .H265
+        "AV1" => .Av1
+        _ => .H264
+    }
+    let quality = std.text.ascii_lower_str(engine.text.trim(chosen_text(context, "colorQuality") ?? "8bit_420"))
+    let (width, height) = resolution(chosen_text(context, "resolution") ?? "") ?? (1920u32, 1080u32)
+    // A present but unusable fps reads as 60, and does not fall back to the setting.
+    let fps_value = member(accepted, "fps")
+    if fps_value.is_none() { fps_value = context.settings.get_view("fps") }
+    let fps = match fps_value { .Some(v) => v.as_u64() ?? 60, .None => 60 }
+    if fps > std.u32.MAX.to_u64() { fps = 60 }
+    let mbps: f64 = 75.0
+    if context.settings.get_view("maxBitrateMbps") is .Some(v) {
+        if v.as_f64() is .Some(n) { if std.f64.is_finite(n) { mbps = std.num.clamp(n, 0.22, 200.0) } }
+    }
+    let requested_gsync = match engine.json.str_at(context.settings, "nativeCloudGsyncMode") ?? "auto" {
+        "disabled" => false
+        "forced" => true
+        _ => flag(context.settings.get_view("enableCloudGsync")) ?? false
+    }
+    platform.MediaStreamConfig {
+        codec, color_quality: color_quality(codec, quality), hdr: flag(member(accepted, "enableHdr")) ?? false, width, height
+        fps: std.num.clamp(fps, 1, MAX_STREAM_FPS).to_u32()
+        bitrate_bps: std.f64.round(mbps * 1000000.0).to_u32()
+        // CloudMatch can refuse what we asked for, and pacing for a variable rate it refused is wrong.
+        cloud_gsync: requested_gsync && (flag(member(accepted, "enableCloudGsync")) ?? true)
+        shortcuts: platform.StreamShortcutBindings.from_json(context.shortcuts)
+    }
+}
+
+priv fn color_quality(codec: platform.MediaVideoCodec, name: str) -> platform.MediaColorQuality {
+    match name {
+        "8bit_444" => if codec == .H265 { .EightBit444 } else { .EightBit420 }
+        "10bit_420" => if codec == .H264 { .EightBit420 } else { .TenBit420 }
+        "10bit_444" => match codec { .H265 => .TenBit444, .Av1 => .TenBit420, .H264 => .EightBit420 }
+        _ => .EightBit420
+    }
+}
+
+priv fn resolution(value: str) -> Option<(u32, u32)> {
+    let .Some((w, h)) = engine.text.split_once_either(value, 'x', 'X') else { return .None }
+    let width = engine.text.parse_u32(w) ?? 0
+    let height = engine.text.parse_u32(h) ?? 0
+    if width < 48 || width > 4096 || height < 48 || height > 2304 { return .None }
+    .Some((width, height))
+}

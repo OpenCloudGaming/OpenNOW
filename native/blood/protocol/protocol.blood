@@ -1,0 +1,235 @@
+/// Port of opennow-streamer-protocol: the JSON commands, session context and capability reports the
+/// streamer exchanges with the Qt shell.
+namespace protocol
+
+pub const PROTOCOL_VERSION: u64 = 8
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum RecordingCutReason {
+    Discontinuity
+    QueueOverflow
+    Interrupted
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "kebab-case")
+pub enum RecordingCompletion {
+    Complete
+    Cut { reason: RecordingCutReason }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayBufferConfig {
+    pub enabled: bool
+    pub duration_secs: u64
+    pub memory_bytes: u64
+}
+
+pub fn ReplayBufferConfig.from_settings(settings: std.json.Value) -> ReplayBufferConfig {
+    ReplayBufferConfig {
+        enabled: bool_field(settings, "replayBufferEnabled") ?? false
+        duration_secs: bounded(settings, "replayBufferSeconds", 30, 15, 120)
+        memory_bytes: bounded(settings, "replayBufferMemoryMiB", 256, 64, 512) * 1024 * 1024
+    }
+}
+
+priv fn bounded(settings: std.json.Value, key: str, default: u64, low: u64, high: u64) -> u64 {
+    let .Some(value) = settings.get_view(key) else { return default }
+    if value.as_i64() is .Some(n) {
+        return std.num.clamp(n, low.to_i64(), high.to_i64()).to_u64()
+    }
+    if value.as_u64() is .Some(n) { return std.num.clamp(n, low, high) }
+    default
+}
+
+@derive(Eq, Show)
+pub struct AudioOutputDevice { priv name: str = "" }
+
+/// Why an audio output name was refused.
+@derive(Eq, Show)
+pub struct InvalidAudioOutput { pub message: str }
+
+pub fn AudioOutputDevice.from_settings(settings: std.json.Value) -> AudioOutputDevice fails { InvalidAudioOutput } {
+    let .Some(value) = settings.get_view("audioOutputDevice") else { return AudioOutputDevice {} }
+    match value {
+        .Str(name) => AudioOutputDevice.new(name)?
+        _ => fail InvalidAudioOutput { message: "audioOutputDevice must be a string" }
+    }
+}
+
+pub fn AudioOutputDevice.new(name: view str) -> AudioOutputDevice fails { InvalidAudioOutput } {
+    if name.len() > 1024 || name.contains("\0") {
+        fail InvalidAudioOutput {
+            message: "audioOutputDevice must be at most 1024 UTF-8 bytes and contain no NUL"
+        }
+    }
+    AudioOutputDevice { name: name.to_owned() }
+}
+
+pub fn AudioOutputDevice.device_name(d: AudioOutputDevice) -> Option<view str> {
+    if d.name.is_empty() { .None } else { .Some(d.name) }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioDevice {
+    pub id: str
+    pub name: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Command {
+    pub id: str
+    @std.Json(rename: "type")
+    pub kind: str
+    pub protocol_version: Option<u64>
+    pub context: Option<std.json.Value>
+    pub paused: Option<bool>
+    pub muted: Option<bool>
+    pub enabled: Option<bool>
+    pub microphone_enabled: Option<bool>
+    pub surface: Option<RenderSurface>
+    pub max_bitrate_kbps: Option<u32>
+    pub reason: Option<str>
+    pub recovery: bool = false
+    pub shortcuts: Option<std.json.Value>
+    pub host: Option<str>
+    pub port: Option<u16>
+    pub payload_base64: Option<str>
+    pub output_path: Option<str>
+}
+
+/// Reads one command. The free-form members come back in the form [[parse_value]] gives.
+pub fn Command.parse(bytes: [u8]) -> Command fails { std.json.Bad } {
+    let command = std.json.decode_bytes<Command>(bytes)?
+    refuse_lone_surrogates(bytes)?
+    command.context = canonical_option(std.mem.replace(mut command.context, .None))?
+    command.shortcuts = canonical_option(std.mem.replace(mut command.shortcuts, .None))?
+    command
+}
+
+@derive(Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RenderSurface {
+    pub rect: Option<RenderSurfaceRect> = .None
+    pub visible: bool = false
+    pub device_scale_factor: f32 = 1.0
+    pub window_handle: Option<str> = .None
+    pub screen_rect: Option<RenderSurfaceRect> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RenderSurfaceRect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Capabilities {
+    pub protocol_version: u64
+    pub backend: str
+    pub supports_input: bool
+    pub supports_video_decode: bool
+    pub supports_video_present: bool
+    pub supports_audio_decode: bool
+    pub supports_audio_output: bool
+    pub supports_microphone: bool
+    pub supports_owned_nvst_negotiation: bool
+    pub video_backends: Vec<VideoBackendCapability>
+    /// Per-adapter hardware decode profiles for the current boot. Empty on platforms that do not
+    /// enumerate adapters. LUIDs are not included.
+    @std.Json(omit_empty)
+    pub graphics_adapters: Vec<GraphicsAdapterCapability> = []
+}
+
+/// One physical GPU and the hardware decode profiles its video device exposed. `active` is the
+/// adapter the embedded runtime is using for this process.
+@derive(Eq, Show, std.Json)
+pub struct GraphicsAdapterCapability {
+    pub name: str
+    pub active: bool
+    pub codecs: Vec<str>
+    @std.Json(rename: "h265Main10")
+    pub h265_main10: bool
+    @std.Json(omit_empty)
+    pub reason: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct VideoBackendCapability {
+    pub backend: str
+    pub platform: str
+    pub codecs: Vec<CodecCapability>
+    pub zero_copy_modes: Vec<str>
+    pub available: bool
+    @std.Json(omit_empty)
+    pub reason: Option<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DecodeDimensions {
+    pub width: u32
+    pub height: u32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CodecCapability {
+    pub codec: str
+    pub available: bool
+    @std.Json(omit_empty)
+    pub color_qualities: Option<Vec<str>>
+    @std.Json(omit_empty)
+    pub hdr_color_qualities: Option<Vec<str>>
+    @std.Json(omit_empty)
+    pub hdr_supported: Option<bool>
+    @std.Json(omit_empty)
+    pub max_decode_dimensions: Option<DecodeDimensions>
+    @std.Json(omit_empty)
+    pub reason: Option<str>
+}
+
+pub fn response(id: str, kind: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", .Str(id.clone()))
+    out.push("type", .Str(kind.clone()))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+pub fn error(id: Option<str>, code: str, message: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("code", .Str(code.clone()))
+    if id is .Some(text) { out.push("id", .Str(text.clone())) }
+    out.push("message", .Str(message.clone()))
+    out.push("type", .Str("error"))
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// `fields` with its `type` set to `kind`; anything but an object counts as empty.
+pub fn event(kind: str, fields: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let placed = false
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "type" { continue }
+            if !placed && keys[i] > "type" {
+                out.push("type", .Str(kind.clone()))
+                placed = true
+            }
+            out.push(keys[i], values[i])
+        }
+    }
+    if !placed { out.push("type", .Str(kind.clone())) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(value) = v.get_view(key) else { return .None }
+    value.as_bool()
+}

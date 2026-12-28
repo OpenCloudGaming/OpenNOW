@@ -1,0 +1,220 @@
+/// The SCTP channels the official client opens, and whether the server is ready for input on them.
+namespace transport
+
+pub const CONTROL_KEEPALIVE_INTERVAL_NS: u64 = 3_000_000_000
+pub const INPUT_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000
+const COMMAND_INPUT_VERSION: u16 = 0x020e
+
+const CONTROL_RELIABLE_LABEL: str = "control_channel_reliable"
+const CUSTOM_RELIABLE_LABEL: str = "custom_message_on_sctp_private_reliable"
+const CUSTOM_PARTIAL_LABEL: str = "custom_message_on_sctp_private_partially_reliable"
+const CONTROL_PARTIAL_LABEL: str = "control_channel_partially_reliable"
+const CONTROL_UNRELIABLE_LABEL: str = "control_channel_unreliable"
+const INPUT_PARTIAL_LABEL: str = "input_channel_partially_reliable"
+const CURSOR_LABEL: str = "cursor_channel"
+const RTCP_ON_SCTP_LABEL: str = "rtcp_on_sctp_private"
+
+const CHANNELS: u64 = 8
+const CHANNELS_WITHOUT_VIDEO: u64 = 6
+
+/// Channel `index` in the order they are opened, which gives it stream `index * 2`. Pointer movement
+/// goes on the partly reliable control channel, which must be unordered: ordered, one lost report
+/// would hold back every later one until it expires.
+pub fn nvst_channel_config(index: u64) -> webrtc.channel.ChannelConfig requires index < CHANNELS {
+    match index {
+        0 => webrtc.channel.ChannelConfig { label: CONTROL_RELIABLE_LABEL }
+        1 => webrtc.channel.ChannelConfig { label: CUSTOM_RELIABLE_LABEL }
+        2 => webrtc.channel.ChannelConfig { label: CUSTOM_PARTIAL_LABEL, reliability: .MaxRetransmits { retransmits: 2 } }
+        3 => webrtc.channel.ChannelConfig { label: CONTROL_PARTIAL_LABEL, ordered: false, reliability: .MaxPacketLifetime { lifetime: 300 } }
+        4 => webrtc.channel.ChannelConfig { label: CONTROL_UNRELIABLE_LABEL, ordered: false, reliability: .MaxRetransmits { retransmits: 0 } }
+        5 => webrtc.channel.ChannelConfig { label: INPUT_PARTIAL_LABEL, ordered: false, reliability: .MaxPacketLifetime { lifetime: 300 } }
+        6 => webrtc.channel.ChannelConfig { label: CURSOR_LABEL }
+        _ => webrtc.channel.ChannelConfig { label: RTCP_ON_SCTP_LABEL }
+    }
+}
+
+@derive(Copy)
+pub struct NvstInputChannels {
+    pub control_reliable: webrtc.channel.ChannelId
+    pub custom_reliable: webrtc.channel.ChannelId
+    pub custom_partial: webrtc.channel.ChannelId
+    pub control_partial: webrtc.channel.ChannelId
+    pub control_unreliable: webrtc.channel.ChannelId
+    pub input_partial: webrtc.channel.ChannelId
+    /// These two exist only when the video comes over the same connection.
+    pub cursor: Option<webrtc.channel.ChannelId>
+    pub rtcp: Option<webrtc.channel.ChannelId>
+}
+
+pub fn NvstInputChannels.create(mut rtc: webrtc.Rtc, bundle_video: bool) -> NvstInputChannels {
+    NvstInputChannels {
+        control_reliable: rtc.create_data_channel(nvst_channel_config(0))
+        custom_reliable: rtc.create_data_channel(nvst_channel_config(1))
+        custom_partial: rtc.create_data_channel(nvst_channel_config(2))
+        control_partial: rtc.create_data_channel(nvst_channel_config(3))
+        control_unreliable: rtc.create_data_channel(nvst_channel_config(4))
+        input_partial: rtc.create_data_channel(nvst_channel_config(5))
+        cursor: if bundle_video { .Some(rtc.create_data_channel(nvst_channel_config(6))) } else { .None }
+        rtcp: if bundle_video { .Some(rtc.create_data_channel(nvst_channel_config(7))) } else { .None }
+    }
+}
+
+pub fn NvstInputChannels.all(c: NvstInputChannels) -> Vec<webrtc.channel.ChannelId> {
+    let ids = Vec.with_capacity(CHANNELS)
+    ids.push(c.control_reliable)
+    ids.push(c.custom_reliable)
+    ids.push(c.custom_partial)
+    ids.push(c.control_partial)
+    ids.push(c.control_unreliable)
+    ids.push(c.input_partial)
+    if c.cursor is .Some(id) { ids.push(id) }
+    if c.rtcp is .Some(id) { ids.push(id) }
+    ids
+}
+
+/// Whether `id` is one of ours and carries anything but RTCP.
+pub fn NvstInputChannels.contains(c: NvstInputChannels, id: webrtc.channel.ChannelId) -> bool {
+    if c.rtcp is .Some(rtcp) && rtcp == id { return false }
+    for channel in c.all() { if channel == id { return true } }
+    false
+}
+
+pub fn NvstInputChannels.label(c: NvstInputChannels, id: webrtc.channel.ChannelId) -> str {
+    if id == c.control_reliable { return CONTROL_RELIABLE_LABEL }
+    if id == c.custom_reliable { return CUSTOM_RELIABLE_LABEL }
+    if id == c.custom_partial { return CUSTOM_PARTIAL_LABEL }
+    if id == c.control_partial { return CONTROL_PARTIAL_LABEL }
+    if id == c.control_unreliable { return CONTROL_UNRELIABLE_LABEL }
+    if id == c.input_partial { return INPUT_PARTIAL_LABEL }
+    if c.cursor is .Some(cursor) && cursor == id { return CURSOR_LABEL }
+    if c.rtcp is .Some(rtcp) && rtcp == id { return RTCP_ON_SCTP_LABEL }
+    "unknown"
+}
+
+pub fn NvstInputChannels.buffered_total(c: NvstInputChannels, rtc: webrtc.Rtc) -> u64 {
+    let total = rtc.channel_buffered_amount(c.control_reliable) + rtc.channel_buffered_amount(c.custom_reliable)
+        + rtc.channel_buffered_amount(c.custom_partial) + rtc.channel_buffered_amount(c.control_partial)
+        + rtc.channel_buffered_amount(c.control_unreliable) + rtc.channel_buffered_amount(c.input_partial)
+    if c.cursor is .Some(id) { total += rtc.channel_buffered_amount(id) }
+    if c.rtcp is .Some(id) { total += rtc.channel_buffered_amount(id) }
+    total
+}
+
+priv fn NvstInputChannels.write(c: NvstInputChannels, mut rtc: webrtc.Rtc, id: webrtc.channel.ChannelId, bytes: [u8], class: WriteClass) -> NvstInputWrite {
+    if !rtc.has_channel(id) { return .Closed }
+    if admit_write(c.buffered_total(rtc), bytes.len(), class) != .Admitted { return .Deferred }
+    match try rtc.channel_write(id, true, bytes) {
+        .Ok(true) => .Sent
+        .Ok(false) => .Deferred
+        .Err(_) => .Closed
+    }
+}
+
+pub fn NvstInputChannels.send_control(c: NvstInputChannels, mut rtc: webrtc.Rtc, bytes: [u8]) -> bool {
+    c.write(mut rtc, c.control_reliable, bytes, .Normal) == .Sent
+}
+
+pub fn NvstInputChannels.send_control_teardown(c: NvstInputChannels, mut rtc: webrtc.Rtc, bytes: [u8]) -> bool {
+    c.write(mut rtc, c.control_reliable, bytes, .Teardown) == .Sent
+}
+
+pub fn NvstInputChannels.send_rtcp(c: NvstInputChannels, mut rtc: webrtc.Rtc, bytes: [u8]) -> bool {
+    let .Some(id) = c.rtcp else { return false }
+    c.write(mut rtc, id, bytes, .Normal) == .Sent
+}
+
+pub fn NvstInputChannels.send_partial_control(c: NvstInputChannels, mut rtc: webrtc.Rtc, bytes: [u8]) -> bool {
+    c.write(mut rtc, c.control_partial, bytes, .Normal) == .Sent
+}
+
+pub fn NvstInputChannels.send_activation(c: NvstInputChannels, mut rtc: webrtc.Rtc, timestamp_us: u64) -> bool {
+    for bytes in activation_chain(timestamp_us) { if !c.send_control(mut rtc, bytes) { return false } }
+    true
+}
+
+priv fn NvstInputChannels.encoded_channel(c: NvstInputChannels, message: NvstEncodedInput) -> webrtc.channel.ChannelId {
+    match message.route {
+        .ControlReliable => c.control_reliable
+        .ControlPartial => c.control_partial
+        .InputPartial => c.input_partial
+    }
+}
+
+pub fn NvstInputChannels.send_encoded(c: NvstInputChannels, mut rtc: webrtc.Rtc, message: NvstEncodedInput) -> NvstInputWrite {
+    c.write(mut rtc, c.encoded_channel(message), message.bytes, .Normal)
+}
+
+pub fn NvstInputChannels.encoded_channel_is_open(c: NvstInputChannels, rtc: webrtc.Rtc, message: NvstEncodedInput) -> bool {
+    rtc.has_channel(c.encoded_channel(message))
+}
+
+/// Input can be sent once the reliable control channel is open and the server has said which
+/// version it speaks. Closing either channel input needs ends it for good.
+@derive(Copy)
+pub struct NvstInputChannelState {
+    control_open: bool = false
+    input_open: bool = false
+    negotiated_version: Option<u16> = .None
+    ready_reported: bool = false
+    pub activation_sent: bool = false
+    closed: bool = false
+}
+
+/// Returns the version the first time input becomes ready.
+pub fn NvstInputChannelState.channel_opened(mut s: NvstInputChannelState, channels: NvstInputChannels, id: webrtc.channel.ChannelId) -> Option<u16> {
+    if s.closed { return .None }
+    if id == channels.control_reliable { s.control_open = true }
+    if id == channels.input_partial { s.input_open = true }
+    s.take_new_ready_version()
+}
+
+/// As [[NvstInputChannelState.channel_opened]].
+pub fn NvstInputChannelState.channel_data(mut s: NvstInputChannelState, channels: NvstInputChannels, id: webrtc.channel.ChannelId, bytes: [u8]) -> Option<u16> {
+    if s.closed { return .None }
+    if id == channels.control_reliable && input_protocol_version(bytes) is .Some(version) { s.negotiated_version = .Some(version) }
+    s.take_new_ready_version()
+}
+
+pub fn NvstInputChannelState.is_ready(s: NvstInputChannelState) -> bool { !s.closed && s.control_open && s.negotiated_version.is_some() }
+pub fn NvstInputChannelState.control_is_open(s: NvstInputChannelState) -> bool { s.control_open }
+
+pub fn NvstInputChannelState.handshake_timed_out(s: NvstInputChannelState, started_at: Option<u64>, now: u64) -> bool {
+    if s.is_ready() && s.input_open { return false }
+    let .Some(started) = started_at else { return false }
+    webrtc.since(now, started) >= INPUT_HANDSHAKE_TIMEOUT_NS
+}
+
+pub fn NvstInputChannelState.send_encoded(s: NvstInputChannelState, channels: NvstInputChannels, mut rtc: webrtc.Rtc, message: NvstEncodedInput) -> NvstInputWrite {
+    if s.closed { return .Closed }
+    if message.route == .InputPartial && !s.input_open { return .Deferred }
+    channels.write(mut rtc, channels.encoded_channel(message), message.bytes, .Normal)
+}
+
+/// Whether this closed a channel that input needs, the first time only.
+pub fn NvstInputChannelState.channel_closed(mut s: NvstInputChannelState, channels: NvstInputChannels, id: webrtc.channel.ChannelId) -> bool {
+    if s.closed || (id != channels.control_reliable && id != channels.input_partial) { return false }
+    s = NvstInputChannelState { closed: true }
+    true
+}
+
+priv fn NvstInputChannelState.take_new_ready_version(mut s: NvstInputChannelState) -> Option<u16> {
+    if s.ready_reported || !s.is_ready() { return .None }
+    s.ready_reported = true
+    s.negotiated_version
+}
+
+/// The version from the server's greeting, which comes as a command or, from older servers, bare.
+pub fn input_protocol_version(bytes: [u8]) -> Option<u16> {
+    if bytes.len() < 2 { return .None }
+    let at: u64 = 0
+    while bytes.len() - at >= 4 {
+        let length = std.bytes.load_u16_le(bytes, at + 2).to_u64()
+        let end = at + 4 + length
+        if end > bytes.len() { break }
+        if std.bytes.load_u16_le(bytes, at) == COMMAND_INPUT_VERSION && length >= 2 { return .Some(std.bytes.load_u16_le(bytes, at + 4)) }
+        at = end
+    }
+    let first = std.bytes.load_u16_le(bytes, 0)
+    if first == COMMAND_INPUT_VERSION { return .Some(if bytes.len() >= 4 { std.bytes.load_u16_le(bytes, 2) } else { 2 }) }
+    if bytes[0] == 0x0e { .Some(first) } else { .None }
+}

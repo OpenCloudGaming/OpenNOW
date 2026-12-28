@@ -1,0 +1,33 @@
+namespace streamer
+
+test "lines may end in a later read, and the last one not at all" {
+    let pending: Vec<u8> = []
+    let first = take_lines(mut pending, std.bytes.of_str("one\r\n\ntw"))
+    assert first.len() == 2 && first[0] == std.bytes.of_str("one\r") && first[1].is_empty()
+    let second = take_lines(mut pending, std.bytes.of_str("o\nthree"))
+    assert second.len() == 1 && second[0] == std.bytes.of_str("two")
+    assert take_lines(mut pending, []).is_empty()
+    assert pending == std.bytes.of_str("three")
+}
+
+test "answers commands, skips blank lines and ends at shutdown" {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host } {
+        let (host, runtime) = platform.create_test_runtime()
+        let events = std.sync.Channel.unbounded<std.json.Value>()
+        let e = engine.Engine.with_media_runtime(engine.EventSender.new(events.sink()), runtime.share())
+        let seen: Vec<str> = []
+        for line in ["{\"id\":\"h\",\"type\":\"hello\",\"protocolVersion\":8}\r", " \t", "nonsense", "{\"id\":\"old\",\"type\":\"hello\",\"protocolVersion\":3}", "{\"id\":\"s\",\"type\":\"shutdown\"}"] {
+            let handled = handle_line(mut e, std.bytes.of_str(line))
+            let kinds = std.text.join(handled.replies.map({ reply => "${text(reply, "id")}:${text(reply, "type")}:${text(reply, "code")}" }), ",")
+            seen.push("$kinds ${handled.running}")
+        }
+        e.release()
+        events.release()
+        runtime.shutdown()
+        host.join()
+        runtime.release()
+        assert std.text.join(seen, "; ") == "h:ready: true;  true; :error:invalid-command true; old:error:protocol-version-mismatch true; s:ok: false"
+    } }
+}
+
+priv fn text(reply: std.json.Value, name: str) -> str { engine.json.str_at(reply, name) ?? "" }

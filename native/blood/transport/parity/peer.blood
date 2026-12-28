@@ -1,0 +1,193 @@
+/// The Blood side of `src/peer.rs`: the same commands in, the same lines out.
+namespace transport.parity
+
+priv fn refusal(e: transport.peer.TransportError) -> str {
+    "refused ${e.code()} ${hex(std.bytes.of_str("$e"))}"
+}
+
+priv fn text_at(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn codec_at(value: std.json.Value) -> transport.peer.NegotiatedVideoCodec {
+    match text_at(value, "codec") { "H265Main" => .H265Main, "H265Main10" => .H265Main10, _ => .H264 }
+}
+
+priv fn session_at(value: std.json.Value) -> protocol.Session fails { std.json.Bad } {
+    let context = std.json.object()
+    context.push("session", value.get("session") ?? std.json.Value.Null)
+    context.push("settings", std.json.object().finish())
+    context.push("shortcuts", std.json.object().finish())
+    protocol.SessionContext.from_value(context.finish())?.session
+}
+
+priv fn case_result(value: std.json.Value) -> str needs { Live } fails { std.json.Bad, std.Malformed } {
+    let text = text_at(value, "text")
+    match text_at(value, "kind") {
+        "host" => match try transport.peer.resolve_host(text) {
+            .Ok(ip) => "${ip.text()} ${transport.peer.address_class(ip)}"
+            .Err(e) => refusal(e)
+        }
+        "candidate" => {
+            let known = text_at(value, "endpoint")
+            let endpoint: Option<std.sys.SocketAddr> = if known.is_empty() { .None } else { .Some(std.sys.SocketAddr.parse(known)?) }
+            match try transport.peer.parse_candidate(text, endpoint) {
+                .Ok(.Some(c)) => hex(std.bytes.of_str(c.to_sdp_string()))
+                .Ok(.None) => "none"
+                .Err(e) => refusal(e)
+            }
+        }
+        "target" => match try transport.peer.candidate_target(text) {
+            .Ok(target) => "${hex(std.bytes.of_str(target.mid))} ${target.index}"
+            .Err(e) => refusal(e)
+        }
+        "input" => match try transport.peer.validate_packet(std.text.from_hex(text)?) {
+            .Ok(kind) => "$kind"
+            .Err(e) => refusal(e)
+        }
+        _ => offer_result(value, text)?
+    }
+}
+
+priv fn offer_result(value: std.json.Value, text: str) -> str needs { Live } fails { std.json.Bad } {
+    let session = session_at(value)?
+    let out = "summary ${transport.peer.sdp_summary(text)}\n"
+    let endpoint: Option<std.sys.SocketAddr> = transport.peer.media_endpoint(session) ?? .None
+    match try transport.peer.normalize_offer(text, endpoint) {
+        .Ok(normalized) => out.push("normalized ${hex(std.bytes.of_str(normalized))}\n")
+        .Err(e) => out.push("${refusal(e)}\n")
+    }
+    let events = std.sync.Channel.new<transport.peer.TransportEvent>(8)
+    let media = std.sync.Channel.new<transport.EncodedMediaFrame>(8)
+    match move try transport.peer.negotiate(text, session, codec_at(value), 300, events.sink(), media.sink()) {
+        .Ok(started) => {
+            let video = hex(std.bytes.of_str(started.video_mid.to_text()))
+            let (running, answer, local) = started.into_parts()
+            running.stop()
+            out.push("answer ${hex(std.bytes.of_str(answer))} $video ${hex(std.bytes.of_str(local.candidate))} ${hex(std.bytes.of_str(local.sdp_mid ?? ""))} ${local.sdp_m_line_index ?? 99}")
+        }
+        .Err(e) => out.push(refusal(e))
+    }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move media)
+    out
+}
+
+/// Prints the result of every case in `file`, one JSON object per line.
+priv fn offers(file: str) -> u8 needs { Live, std.sys.Fs } {
+    try {
+        protocol.log.set_log_file("$file.log") catch { protocol.log.LogFileError { .. } => return 7 }
+        let text = std.sys.Fs.read_text(file)?
+        for line in std.text.lines(text) {
+            let result = case_result(protocol.parse_value(std.bytes.of_str(line))?)?
+            std.sys.Stdio.write_out("$result\n")?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 3
+        std.json.Bad { .. } => 4
+        std.Malformed { .. } => 5
+    }
+}
+
+/// Everything a running session needs, and what steers it.
+linear struct PeerClient {
+    session: Option<transport.peer.TransportSession>
+    control: transport.peer.TransportControl
+    events: std.sync.Channel<transport.peer.TransportEvent>
+    frames: std.sync.Channel<transport.EncodedMediaFrame>
+}
+
+priv fn PeerClient.close(move c: PeerClient) {
+    let PeerClient { session, control, events, frames } = move c
+    if move session is .Some(running) { running.stop() }
+    control.release()
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move frames)
+}
+
+priv fn PeerClient.command(mut c: PeerClient, name: str, argument: str) needs { Live } fails { transport.peer.TransportError } {
+    match name {
+        "input" | "partial" => c.control.send_input(std.text.from_hex(argument) ?? [], name == "partial")?
+        "keyframe" => c.control.request_keyframe(argument)?
+        "flush" => c.control.flush_input(150_000_000)?
+        "candidate" => {
+            let text = std.text.from_utf8(std.text.from_hex(argument) ?? []) ?? ""
+            if c.session is .Some(running) { running.add_remote_candidate(transport.peer.IceCandidate { candidate: text })? }
+        }
+        "stop" => if move c.session.take() is .Some(running) { running.stop() }
+        _ => {}
+    }
+}
+
+priv fn PeerClient.answer(mut c: PeerClient, line: str) -> std.bytes.Bytes needs { Live } {
+    let out = std.bytes.Bytes.new()
+    let words = std.text.split(line, " ")
+    let result = try c.command(words[0], if words.len() > 1 { words[1].clone() } else { "" })
+    if result is .Err(e) { out.push_str("error ${e.code()} $e\n") }
+    while c.events.try_recv() is .Ok(event) {
+        match event {
+            .Connected => out.push_str("event connected\n")
+            .Disconnected(reason) => out.push_str("event disconnected $reason\n")
+            .InputReady(version) => out.push_str("event input-ready $version\n")
+            .InputUnavailable(reason) => out.push_str("event input-unavailable $reason\n")
+            .Log(text) => out.push_str("event log $text\n")
+            .Stats(s) => {
+                let loss = if s.packet_loss_percent is .Some(value) { if value == 0.0 { "zero" } else { "some" } } else { "none" }
+                out.push_str("stats ${s.ping_ms.is_some()} ${s.jitter_ms.is_some()} $loss ${(s.socket_receive_bytes ?? 0) > 0}\n")
+            }
+        }
+    }
+    while c.frames.try_recv() is .Ok(frame) {
+        out.push_str("${if frame.channels.is_some() { "audio" } else { "video" }} ${frame.mid} ${frame.codec} ${frame.rtp_timestamp} ${frame.clock_rate_hz} ")
+        out.push_str("${opt(frame.channels)} ${frame.keyframe} ${frame.contiguous} ${opt(frame.ssrc)} ${opt(frame.frame_index)} ${hex(frame.payload)}\n")
+    }
+    out.push_str(".\n")
+    out
+}
+
+/// Runs a session on the offer in `file` until standard input ends.
+priv fn connect_peer(file: str) -> u8 needs { Live, std.sys.Fs } {
+    try {
+        protocol.log.set_log_file("$file.log") catch { protocol.log.LogFileError { .. } => return 7 }
+        let case = protocol.parse_value(std.sys.Fs.read(file)?)?
+        let capacity: u64 = match case.get_view("capacity") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        let session = session_at(case)?
+        let events = std.sync.Channel.new<transport.peer.TransportEvent>(4096)
+        let frames = std.sync.Channel.new<transport.EncodedMediaFrame>(capacity)
+        let started = transport.peer.negotiate(text_at(case, "offer"), session, codec_at(case), 300, events.sink(), frames.sink()) catch { e => {
+            std.sync.Channel.release(move events)
+            std.sync.Channel.release(move frames)
+            std.sys.Stdio.eprintln("$e")
+            return 6
+        } }
+        let (running, answer, local) = started.into_parts()
+        let control = running.control()
+        let c = PeerClient { session: .Some(move running), control: move control, events: move events, frames: move frames }
+        let hello = try std.sys.Stdio.write_out("answer ${hex(std.bytes.of_str(answer))} ${hex(std.bytes.of_str(local.candidate))}\n")
+        let served = hello.is_ok() && c.serve_peer()
+        c.close()
+        if served { 0 } else { 8 }
+    } catch {
+        std.sys.IoError { .. } => 3
+        std.json.Bad { .. } => 4
+    }
+}
+
+/// Answers one command per line. False when the output is closed.
+priv fn PeerClient.serve_peer(mut c: PeerClient) -> bool needs { Live } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let text = pending.view_of().to_vec()
+        if std.bytes.find_byte_opt(text, '\n') is .Some(end) {
+            let line = std.text.from_utf8(text.view_of()[..end].to_vec()) ?? ""
+            let written = try std.sys.Stdio.write_out(c.answer(line))
+            if written is .Err(_) { return false }
+            pending = std.bytes.Bytes.from_vec(text.view_of()[end + 1..].to_vec())
+            continue
+        }
+        let read = try std.sys.Stdio.read_in_max(mut pending, 65_536)
+        if read is .Ok(n) && n > 0 { continue }
+        return true
+    }
+}

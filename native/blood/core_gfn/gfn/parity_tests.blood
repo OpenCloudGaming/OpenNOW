@@ -1,0 +1,159 @@
+namespace core_gfn.gfn
+
+const NOW_MS: u64 = 1_800_000_000_000
+
+/// Each line of the fixture file is `{"f": function, "a": arguments, "r": what the Rust function
+/// answered}`. `GFN_PARITY` names another file, for a larger run.
+test "every recorded account answer matches the Rust function's" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let path = std.sys.Env.var("GFN_PARITY") ?? "core_gfn/gfn/testdata/parity.jsonl"
+        let bad: u64 = 0
+        let seen: u64 = 0
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
+            if line.is_empty() { continue }
+            let case = core_app.json.parse_str(line)?
+            let got = account_answer(case.index("f").str_or(""), case.index("a").to_value())
+            let want = case.index("r").str_or("")
+            seen += 1
+            if got != want {
+                bad += 1
+                if bad <= 12 { std.sys.Stdio.eprintln("${case.index("f").str_or("")} ${case.index("a").to_value().to_text()}\n  rust  $want\n  blood $got") }
+            }
+        }
+        std.sys.Stdio.eprintln("$seen cases, $bad different")
+        assert seen > 0 && bad == 0
+    }
+}
+
+priv fn read_session(at: core_app.json.Ref) -> Option<AuthSession> { (try core_app.credential_vault.session_from(at)).ok() }
+
+priv fn stored_text(session: AuthSession) -> str { core_app.credential_vault.session_text(session) }
+
+priv fn error_text(e: ServiceError) -> str { "E ${e.code} ${e.message}" }
+
+priv fn text_answer(r: Result<str, ServiceError>) -> str { match r { .Ok(text) => text.clone(), .Err(e) => error_text(e) } }
+
+priv fn values_text(values: Vec<core_app.json.Value>) -> str { core_app.json.array(values.clone()).to_text() }
+
+/// `{:?}` of a string without characters that need escaping.
+priv fn quoted(text: str) -> str { "\"$text\"" }
+
+priv fn described_provider(a: core_app.json.Value) -> LoginProvider {
+    LoginProvider {
+        idp_id: a.index("i").str_or("")
+        code: a.index("c").str_or("")
+        display_name: a.index("d").str_or("")
+        streaming_service_url: a.index("u").str_or("")
+        priority: 0
+    }
+}
+
+priv fn holding(tokens: AuthTokens, user: AuthUser) -> AuthSession {
+    AuthSession { provider: LoginProvider.default_nvidia(), tokens: tokens.clone(), user: user.clone() }
+}
+
+priv fn no_tokens() -> AuthTokens {
+    AuthTokens {
+        access_token: "a"
+        refresh_token: .None
+        id_token: .None
+        id_token_expires_at: .None
+        expires_at: 0
+        auth_client_id: ""
+        client_token: .None
+        client_token_expires_at: .None
+        client_token_lifetime_ms: .None
+    }
+}
+
+priv fn no_user() -> AuthUser { AuthUser { user_id: "", display_name: "", email: .None, avatar_url: .None, membership_tier: "" } }
+
+priv fn needs_text(tokens: AuthTokens, purpose: TokenPurpose) -> str {
+    "(${tokens.needs_refresh(purpose, NOW_MS)}, ${tokens.needs_client_token(NOW_MS)})"
+}
+
+priv fn session_answer(a: core_app.json.Value) -> str {
+    let .Some(s) = read_session(a.index("session")) else { return "none" }
+    let scoped = scoped_result(a.index("result").to_value(), s, 7)
+    let renewed: str = match try refreshed_tokens(s.tokens, a.index("payload").to_value(), NOW_MS) {
+        .Ok(tokens) => stored_text(AuthSession { provider: s.provider.clone(), tokens: tokens.clone(), user: s.user.clone() })
+        .Err(e) => error_text(e)
+    }
+    "${stored_text(s)} ${s.public().to_text()} ${s.tokens.service_token()} ${s.tokens.expiry(.StarfleetAccess)} ${s.tokens.expiry(.ServiceId)} ${needs_text(s.tokens, .StarfleetAccess)} ${needs_text(s.tokens, .ServiceId)} ${scoped.to_text()} $renewed"
+}
+
+priv fn headers_answer(r: Result<Vec<(str, str)>, ServiceError>) -> str {
+    match r {
+        .Ok(headers) => {
+            let lines: Vec<str> = []
+            for header in headers { lines.push("${header.0}=${header.1}") }
+            std.text.join(lines, "|")
+        }
+        .Err(e) => error_text(e)
+    }
+}
+
+priv fn identity_answer(r: Result<SessionIdentity, ServiceError>) -> str {
+    match r {
+        .Ok(id) => core_app.json.strings([id.session_id.clone(), id.user_id.clone(), id.provider_idp_id.clone()]).to_text()
+        .Err(e) => error_text(e)
+    }
+}
+
+priv fn account_answer(name: str, a: core_app.json.Value) -> str needs { base.crypto.Native } {
+    match name {
+        "providers" => {
+            let providers: Vec<LoginProvider> = []
+            for provider in advertised_providers(a) { providers.push(normalized(provider.clone(), effective_provider_url_with(provider, { _ => false }))) }
+            let listed: Vec<core_app.json.Value> = []
+            for provider in providers { listed.push(provider.to_value()) }
+            "${values_text(listed)} ${quoted(default_provider(a, providers) ?? "-")}"
+        }
+        "effective" => {
+            let provider = described_provider(a)
+            "${effective_provider_url_with(provider, { _ => true })} ${effective_provider_url_with(provider, { _ => false })}"
+        }
+        "home" => error_text(server_info_error(described_provider(a), ServiceError.new("network_error", "m"), a.index("dns").is_true()))
+        "regions" => "${values_text(provider_region_entries(a))} ${text_answer(try verified_vpc(a))}"
+        "session" => session_answer(a)
+        "login" => match try login_tokens(a, STEAM_DECK_CLIENT_ID, NOW_MS) {
+            .Ok(tokens) => stored_text(holding(tokens, no_user()))
+            .Err(e) => error_text(e)
+        }
+        "jwt" => {
+            let token = a.index("token").str_or("")
+            let described: str = match user_from_jwt(token) {
+                .Some(user) => holding(no_tokens(), user).public().to_text()
+                .None => "none"
+            }
+            "${jwt_expiry(token) ?? 1} ${received_jwt_expiry(token, NOW_MS) ?? 1} $described"
+        }
+        "info" => match try user_from_info(a) {
+            .Ok(user) => holding(no_tokens(), user).public().to_text()
+            .Err(e) => error_text(e)
+        }
+        "clock" => {
+            let date = a.index("date").str_or("")
+            let skew: str = match clock_skew_error(a.index("skew").as_i64() ?? 0) { .Some(e) => error_text(e), .None => "ok" }
+            "${clock_skew_ms(date, NOW_MS) ?? 1} $skew ${discovery_retry_ms(date, NOW_MS)}"
+        }
+        "response" => {
+            let errors: Vec<ServiceError> = []
+            let out: str = ""
+            let padding = " ".repeat(16384)
+            for i in 0..a.len() {
+                let body = a.index_at(i).index("body").str_or("").replace("PAD", padding)
+                let error = ServiceError.response("Ctx", (a.index_at(i).index("status").as_u64() ?? 200).to_u16(), body)
+                out.push("${error_text(error)} ${is_definitive_auth_revocation(error)};")
+                errors.push(error.clone())
+            }
+            "$out${error_text(refresh_failure(errors))}"
+        }
+        "headers" => {
+            let token = a.index("t").str_or("")
+            "${headers_answer(try lcars_headers(token, a.index("c").str_or(""), a.index("s").str_or(""), a.index("deck").is_true()))} ${headers_answer(try graphql_headers(token))}"
+        }
+        "identity" => "${identity_answer(try session_end_identity(a))} ${identity_answer(try reconciliation_identity(a))}"
+        _ => "unknown function $name"
+    }
+}

@@ -1,0 +1,93 @@
+namespace core_app.json
+
+test "objects sort keys and keep the last duplicate" {
+    let v = parse_str(r#"{"b":1,"a":{"z":[1,-2,3.0],"é":null},"b":2}"#)?
+    assert v.to_text() == r#"{"a":{"z":[1,-2,3.0],"é":null},"b":2}"#
+}
+
+test "a missing member reads as null and lookups chain" {
+    let v = parse_str(r#"{"session":{"id":"s1"},"n":null}"#)?
+    assert v.index("session").index("id").as_str() is .Some("s1")
+    assert v.index("session").index("gone").index("deeper").is_null()
+    assert v.index("n").is_null() && v.get("n").is_some() && v.get("gone").is_none()
+    assert v.index("session").is_object() && v.index_at(0).is_null()
+}
+
+test "integers and floats stay apart" {
+    let v = parse_str("[1,1.0,-1,18446744073709551615,9223372036854775808,-9223372036854775808,-9223372036854775809,-0]")?
+    assert v.index_at(0).as_i64() is .Some(1) && v.index_at(1).as_i64().is_none()
+    assert v.index_at(0).get() != v.index_at(1).get()
+    assert v.index_at(3).as_u64() is .Some(18446744073709551615) && v.index_at(3).as_i64().is_none()
+    assert v.index_at(2).as_u64().is_none() && v.index_at(4).as_i64().is_none()
+    assert v.to_text() == "[1,1.0,-1,18446744073709551615,9223372036854775808,-9223372036854775808,-9.223372036854776e+18,-0.0]"
+}
+
+test "floats print the way serde_json prints them" {
+    for (text, want) in [("1.05", "1.05"), ("100.0", "100.0"), ("1e15", "1000000000000000.0"), ("1e16", "1e+16"), ("1.5e17", "1.5e+17"), ("0.00001", "0.00001"), ("0.000001", "1e-6"), ("2.5e-5", "0.000025"), ("5e-324", "5e-324"), ("0.0", "0.0")] {
+        assert parse_str(text)?.to_text() == want
+    }
+}
+
+test "pretty output matches to_vec_pretty" {
+    let v = parse_str(r#"{"b":[],"a":[1,{"x":{}}]}"#)?
+    assert v.to_text_pretty() == "{\n  \"a\": [\n    1,\n    {\n      \"x\": {}\n    }\n  ],\n  \"b\": []\n}"
+}
+
+test "strings unescape and escape" {
+    let v = parse_str("\"\\u00e9\\ud83d\\ude00\\n\\u0001\\/\"")?
+    assert v.as_str() is .Some("é😀\n\u{1}/")
+    assert v.to_text() == "\"é😀\\n\\u0001/\""
+}
+
+test "errors carry the code and position serde_json reports" {
+    let cases = [
+        ("", "EOF while parsing a value at line 1 column 0")
+        ("[1,]", "trailing comma at line 1 column 4")
+        ("{\"a\":1,}", "trailing comma at line 1 column 8")
+        ("{\n  a", "key must be a string at line 2 column 3")
+        ("nul", "EOF while parsing a value at line 1 column 3")
+        ("01", "invalid number at line 1 column 2")
+        ("1 2", "trailing characters at line 1 column 3")
+        ("\"\\ud800x\"", "unexpected end of hex escape at line 1 column 8")
+        ("1e999", "number out of range at line 1 column 5")
+    ]
+    for (text, want) in cases {
+        match try parse_str(text) { .Ok(_) => assert text == "accepted", .Err(e) => assert e.message() == want }
+    }
+}
+
+test "nesting stops at serde_json's limit" {
+    let open = "["
+    let close = "]"
+    let ok = ""
+    for _ in 0..127u64 { ok.push(open) }
+    for _ in 0..127u64 { ok.push(close) }
+    assert parse_str(ok)?.is_array()
+    let deep: str = "[$ok]"
+    match try parse_str(deep) { .Ok(_) => assert false, .Err(e) => assert e.code == .RecursionLimitExceeded }
+}
+
+test "members can be set, updated, removed and pushed in place" {
+    let v = null()
+    v.set("list", empty_array())
+    v.set("name", string("one"))
+    assert v.update("list") { items => let _ = items.push(u64(4)) }
+    assert !v.update("gone") { _ => {} }
+    assert v.remove("name") is .Some(_) && v.remove("name").is_none()
+    assert v.to_text() == r#"{"list":[4]}"#
+}
+
+test "pointers follow RFC 6901" {
+    let v = parse_str(r#"{"a/b":[{"m~n":7}]}"#)?
+    assert v.pointer("/a~1b/0/m~0n") == .Some(u64(7))
+    assert v.pointer("") == .Some(v) && v.pointer("/a~1b/01").is_none() && v.pointer("a").is_none()
+}
+
+test "a bad byte in a string is reported where it starts" {
+    for (hex, column) in [("22d322", 2u64), ("5b2261e2829cff62225d", 7), ("5b2261e282225d", 4), ("225c6ec02c22", 4), ("22f09f9822", 2)] {
+        match try parse(std.enc.hex_decode_vec(hex)?) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.column == column
+        }
+    }
+}

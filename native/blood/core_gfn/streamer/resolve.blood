@@ -1,0 +1,308 @@
+/// Turns the person's stream settings into the profile this device can decode.
+namespace core_gfn.streamer
+
+const PROTOCOL_VERSION: u64 = 8
+const MESSAGE_CHARS: u64 = 480
+const COLORS: [str; 4] = ["8bit_420", "8bit_444", "10bit_420", "10bit_444"]
+
+/// Every colour profile with whether, and why, the selected codec and backend cannot deliver it.
+pub fn StreamerService.color_quality_choices(
+    settings: core_app.json.Value,
+    capabilities: core_app.json.Value,
+) -> core_app.json.Value {
+    let choices: Vec<core_app.json.Value> = []
+    for quality in COLORS {
+        let candidate = settings.clone()
+        candidate.set("colorQuality", core_app.json.string(quality))
+        let reason: Option<str> = match try StreamerService.embedded_session_settings(candidate, capabilities) {
+            .Err(error) => .Some(error.message.clone())
+            .Ok(resolved) => {
+                let delivered = resolved.index("colorQuality").str_or("8bit_420")
+                if color_satisfies(delivered, quality) { .None } else {
+                    .Some("This device cannot decode $quality with the selected codec and backend; the stream falls back to $delivered.")
+                }
+            }
+        }
+        choices.push(descriptor(quality, reason))
+    }
+    core_app.json.array(move choices)
+}
+
+/// Every codec with whether, and why, this device cannot decode it at all.
+pub fn StreamerService.codec_choices(
+    settings: core_app.json.Value,
+    capabilities: core_app.json.Value,
+) -> core_app.json.Value {
+    let choices: Vec<core_app.json.Value> = []
+    let names: [str; 4] = ["auto", "av1", "h264", "h265"]
+    for codec in names {
+        let candidate = settings.clone()
+        candidate.set("codec", core_app.json.string(codec))
+        candidate.set("colorQuality", core_app.json.string("8bit_420"))
+        candidate.set("enableHdr", core_app.json.bool(false))
+        let reason: Option<str> = match try StreamerService.embedded_session_settings(candidate, capabilities) {
+            .Err(error) => .Some(error.message.clone())
+            .Ok(_) => .None
+        }
+        choices.push(descriptor(codec, reason))
+    }
+    core_app.json.array(move choices)
+}
+
+priv fn descriptor(value: str, reason: Option<str>) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("value", core_app.json.string(value))
+        .with("disabled", core_app.json.bool(reason.is_some()))
+        .with("reason", core_app.json.opt_string(reason))
+        .into_value()
+}
+
+pub fn StreamerService.embedded_session_settings(
+    settings: core_app.json.Value,
+    capabilities: core_app.json.Value,
+) -> core_app.json.Value fails { StreamerError } {
+    let (resolved, _) = StreamerService.resolve_embedded_session(settings, capabilities)?
+    resolved
+}
+
+/// The profile still being worked out, with a sentence for each request that had to give way.
+priv struct Profile {
+    color: str
+    hdr: bool
+    fallbacks: Vec<str>
+}
+
+/// The in-process Qt streamer, not a separately installed executable, owns the usable
+/// decode/presentation capabilities. Resolves Auto before CloudMatch is asked for a seat.
+/// Returns the effective session settings and every capability fallback applied to reach
+/// them; unsupported 4:4:4, HDR, and 10-bit requests degrade instead of failing, while an
+/// explicitly selected codec that cannot be decoded at all remains an error.
+pub fn StreamerService.resolve_embedded_session(
+    settings: core_app.json.Value,
+    capabilities: core_app.json.Value,
+) -> (core_app.json.Value, Vec<str>) fails { StreamerError } {
+    let known = (capabilities.index("protocolVersion").as_u64() ?? 0) == PROTOCOL_VERSION
+    if !known { fail invalid("Embedded streamer capabilities are missing or incompatible") }
+    let backend = requested_embedded_backend(settings)
+    let profile = requested_profile(settings, capabilities, is_software(backend))
+    let selected = select_backends(capabilities, backend, profile.color)?
+    let fixed = fixed_codec(settings, selected, mut profile)?
+    let codec = match fixed {
+        .Some(name) => {
+            fit_fixed_codec(selected, name, mut profile)?
+            name.clone()
+        }
+        .None => pick_auto_codec(settings, selected, mut profile)?
+    }
+    let Profile { color, hdr, fallbacks } = move profile
+    let resolved = settings.clone()
+    resolved.set("codec", core_app.json.string(codec))
+    resolved.set("enableHdr", core_app.json.bool(hdr))
+    resolved.set("colorQuality", core_app.json.string(if hdr { hdr_color(color) } else { color.clone() }))
+    normalize_embedded_mode(mut resolved, selected, codec, mut fallbacks)?
+    resolved.set("nativeHdrSupported", core_app.json.bool(capabilities.index("nativeHdrSupported").is_true()))
+    let _ = resolved.remove("nativeHdrDisplay")
+    if hdr_display_value(capabilities.index("nativeHdrDisplay").to_value()) is .Some(display) {
+        resolved.set("nativeHdrDisplay", display.clone())
+    }
+    (resolved, fallbacks)
+}
+
+priv fn hdr_color(color: str) -> str { if color.ends_with("_444") { "10bit_444" } else { "10bit_420" } }
+
+priv fn hdr_display_value(reported: core_app.json.Value) -> Option<core_app.json.Value> {
+    let .Some(display) = validated_native_hdr_display(reported) else { return .None }
+    let out = core_app.json.Object.new()
+        .with("minimumNits", core_app.json.f64(display.minimum_nits))
+        .with("maximumNits", core_app.json.f64(display.maximum_nits))
+    if display.metadata is .Some(metadata) {
+        let _ = out.insert("maximumFullFrameNits", core_app.json.f64(metadata.maximum_full_frame_nits))
+        for i in 0..8u64 {
+            let _ = out.insert(HDR_CHROMATICITY_KEYS[i], core_app.json.f64(metadata.coordinates[i]))
+        }
+    }
+    .Some(out.into_value())
+}
+
+/// What the settings ask for, less what the display or a software decoder rules out at once.
+priv fn requested_profile(settings: core_app.json.Value, capabilities: core_app.json.Value, software: bool) -> Profile {
+    let fallbacks: Vec<str> = []
+    let hdr = settings.index("enableHdr").is_true()
+    if hdr && !capabilities.index("nativeHdrSupported").is_true() {
+        hdr = false
+        fallbacks.push("HDR was requested, but the stream window's display has no active HDR output. Streaming SDR.")
+    }
+    let asked = settings.index("colorQuality")
+    let color = "8bit_420"
+    for known in COLORS { if asked.is_str(known) { color = known.clone() } }
+    if software && (hdr || color != "8bit_420") {
+        let range = if hdr { "HDR " } else { "" }
+        fallbacks.push("$range$color was requested, but software decoding presents 8-bit 4:2:0 SDR only. Falling back to 8-bit 4:2:0 SDR.")
+        hdr = false
+        color = "8bit_420"
+    }
+    Profile { color, hdr, fallbacks }
+}
+
+/// The capabilities with every backend the settings rule out marked unavailable.
+priv fn select_backends(
+    capabilities: core_app.json.Value,
+    requested: str,
+    color: str,
+) -> core_app.json.Value fails { StreamerError } {
+    let reported = capabilities.index("videoBackends")
+    if !reported.is_array() { fail invalid("Embedded streamer did not report video backends") }
+    let software = is_software(requested)
+    let software_available = false
+    let usable = false
+    let backends: Vec<core_app.json.Value> = Vec.with_capacity(reported.len())
+    for i in 0..reported.len() {
+        let backend = reported.index_at(i)
+        let name = backend.index("backend").str_or("")
+        let available = backend.index("available").is_true()
+        if available && is_software(name) { software_available = true }
+        let wanted = if software { is_software(name) } else {
+            !is_software(name)
+                && (requested == "auto" || requested == name || (requested == "nvdec" && name == "cuda"))
+        }
+        let kept = backend.to_value()
+        if wanted {
+            if available { usable = true }
+        } else if kept.is_object() || kept.is_null() {
+            kept.set("available", core_app.json.bool(false))
+        }
+        backends.push(move kept)
+    }
+    if !usable {
+        fail StreamerError.new(
+            "streamer_backend_unavailable",
+            backend_failure(capabilities, requested, color, software_available),
+        )
+    }
+    let selected = capabilities.clone()
+    selected.set("videoBackends", core_app.json.array(move backends))
+    selected
+}
+
+/// Why no backend can be used, and what the person can do about it.
+priv fn backend_failure(
+    capabilities: core_app.json.Value,
+    requested: str,
+    color: str,
+    software_available: bool,
+) -> str {
+    if is_software(requested) {
+        return "The FFmpeg software decoder is unavailable for the requested $color profile. Select Auto in Stream settings, or export diagnostics for backend probe failures."
+    }
+    if requested != "auto" {
+        let name = core_services.diagnostics.runtime_failure_reason(requested)
+        let message = "The $name backend is unavailable for embedded streaming on this device. Select Auto in Stream settings."
+        if probe_failure(capabilities, requested) is .Some(reason) {
+            message.push(" ")
+            message.push(reason)
+        }
+        if hybrid_gpu_hint(capabilities) is .Some(hint) {
+            message.push(" ")
+            message.push(hint)
+        }
+        return core_services.text.take_chars(message, MESSAGE_CHARS)
+    }
+    if hybrid_gpu_message(capabilities) is .Some(message) { return message.clone() }
+    if software_available {
+        return "No hardware video backend is available for embedded streaming on this device. Select Software (CPU) to decode on the CPU, or export diagnostics for probe failures."
+    }
+    "No hardware video backend is available for embedded streaming on this device. Check the hardware drivers and export diagnostics for backend probe failures."
+}
+
+/// The codec the settings name, or HEVC when 4:4:4 needs it; `None` leaves the choice open.
+priv fn fixed_codec(
+    settings: core_app.json.Value,
+    selected: core_app.json.Value,
+    mut profile: Profile,
+) -> Option<str> fails { StreamerError } {
+    let requested = std.text.ascii_lower_str(settings.index("codec").str_or("auto")).clone()
+    let fixed: Option<str> = .None
+    if requested != "auto" {
+        fixed = normalize_codec_name(requested)
+        if fixed.is_none() { fail invalid("Unknown video codec") }
+    }
+    if !profile.color.ends_with("_444") { return fixed }
+    let color = profile.color.clone()
+    if (profile.hdr && codec_decodes(selected, "h265", "10bit_444", true)) || codec_decodes(selected, "h265", color, false) {
+        if fixed is .Some(codec) {
+            if codec != "h265" {
+                profile.fallbacks.push("$color was requested with ${label_of(codec)}; 4:4:4 is carried only by H.265. Using H.265.")
+            }
+        }
+        return .Some("h265")
+    }
+    let reduced = if color == "10bit_444" { "10bit_420" } else { "8bit_420" }
+    profile.fallbacks.push("$color was requested, but this system cannot decode H.265 $color. Falling back to $reduced.")
+    profile.color = reduced
+    fixed
+}
+
+priv fn Profile.drop_to_eight_bit(mut p: Profile, codec: str) {
+    p.fallbacks.push("${p.color} SDR video was requested, but this system cannot decode it with $codec. Falling back to 8-bit 4:2:0 BT.709.")
+    p.color = "8bit_420"
+}
+
+/// Lowers the profile to what a chosen codec decodes; fails when even 8-bit 4:2:0 is out of reach.
+priv fn fit_fixed_codec(
+    selected: core_app.json.Value,
+    codec: str,
+    mut profile: Profile,
+) -> () fails { StreamerError } {
+    ensure_codec_available(selected, codec)?
+    let label = label_of(codec)
+    let wide = hdr_color(profile.color)
+    if profile.hdr && !codec_decodes(selected, codec, wide, true) {
+        profile.hdr = false
+        profile.fallbacks.push(if codec == "h264" {
+            "HDR was requested with H.264, which is SDR-only. Ignoring the HDR request."
+        } else {
+            "HDR was requested, but this system cannot decode $label HDR10 $wide. Ignoring the HDR request."
+        })
+    }
+    if profile.hdr || codec_decodes(selected, codec, profile.color, false) { return }
+    if profile.color != "8bit_420" { profile.drop_to_eight_bit(label) }
+    if !codec_decodes(selected, codec, profile.color, false) {
+        fail StreamerError.new(
+            "streamer_codec_unavailable",
+            "$label cannot decode 8-bit 4:2:0 on the selected video backend. Select Auto in Stream settings.",
+        )
+    }
+}
+
+/// The best codec for the profile, lowering the profile only when no codec decodes it.
+priv fn pick_auto_codec(
+    settings: core_app.json.Value,
+    selected: core_app.json.Value,
+    mut profile: Profile,
+) -> str fails { StreamerError } {
+    if profile.hdr {
+        let wide = hdr_color(profile.color)
+        let av1 = auto_av1_eligible(settings, selected, true)
+        if av1 && codec_decodes(selected, "av1", wide, true) { return "av1" }
+        if codec_decodes(selected, "h265", wide, true) { return "h265" }
+        profile.hdr = false
+        profile.fallbacks.push("HDR was requested, but no available codec can decode HDR10 $wide. Ignoring the HDR request.")
+    }
+    let av1 = auto_av1_eligible(settings, selected, false)
+    if best_sdr_codec(selected, profile.color, av1) is .Some(codec) { return codec.clone() }
+    if profile.color != "8bit_420" {
+        profile.drop_to_eight_bit("any available codec")
+        if best_sdr_codec(selected, profile.color, av1) is .Some(codec) { return codec.clone() }
+    }
+    fail StreamerError.new(
+        "streamer_codec_unavailable",
+        "No available codec can decode the stream on the selected video backend. Export diagnostics for decoder probe failures.",
+    )
+}
+
+priv fn best_sdr_codec(selected: core_app.json.Value, color: str, av1: bool) -> Option<str> {
+    if av1 && codec_decodes(selected, "av1", color, false) { return .Some("av1") }
+    if codec_decodes(selected, "h265", color, false) { return .Some("h265") }
+    if codec_decodes(selected, "h264", color, false) { return .Some("h264") }
+    .None
+}

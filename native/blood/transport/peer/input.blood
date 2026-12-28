@@ -1,0 +1,103 @@
+/// Keyboard, mouse and controller packets on the two input channels.
+namespace transport.peer
+
+const CHANNEL_BUFFER_BYTES: u64 = 64 * 1024
+
+/// Checks the length against the packet's kind, and answers the kind.
+fn validate_packet(bytes: [u8]) -> u32 fails { TransportError } {
+    if bytes.len() < 4 { fail .MalformedInput }
+    let kind = std.bytes.load_u32_le(bytes, 0)
+    let expected: u64 = match kind {
+        2 => 4
+        3 | 4 | 8 | 9 => 18
+        5 => 26
+        7 | 10 => 22
+        12 => 38
+        13 => 6
+        19 => 5
+        _ => fail .UnsupportedInput
+    }
+    if bytes.len() != expected { fail .MalformedInput }
+    kind
+}
+
+@derive(Copy)
+struct InputChannels { reliable: webrtc.channel.ChannelId, partial: webrtc.channel.ChannelId }
+
+/// `lifetime` is in milliseconds.
+fn InputChannels.create(mut rtc: webrtc.Rtc, lifetime: u16) -> InputChannels {
+    let _ = rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "stats_channel", ordered: false, reliability: .MaxRetransmits { retransmits: 0 } })
+    InputChannels {
+        reliable: rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "input_channel_v1" })
+        partial: rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "input_channel_partially_reliable", ordered: false, reliability: .MaxPacketLifetime { lifetime } })
+    }
+}
+
+/// False when the channel is closed or holds too much already.
+fn InputChannels.send(c: InputChannels, mut rtc: webrtc.Rtc, bytes: [u8], partially_reliable: bool) -> bool {
+    let id = if partially_reliable { c.partial } else { c.reliable }
+    if rtc.channel_buffered_amount(id) + bytes.len() > CHANNEL_BUFFER_BYTES { return false }
+    rtc.channel_write(id, true, bytes) ?? false
+}
+
+@derive(Copy)
+struct Handshake { version: u16, at: u64 }
+
+struct InputChannelState {
+    reliable_open: bool = false
+    partial_open: bool = false
+    handshake: Option<Handshake> = .None
+    reported: bool = false
+}
+
+fn InputChannelState.channel_opened(mut s: InputChannelState, channels: InputChannels, id: webrtc.channel.ChannelId) -> Option<u16> {
+    if id == channels.reliable { s.reliable_open = true }
+    if id == channels.partial { s.partial_open = true }
+    s.ready_version()
+}
+
+/// The server names its input version in its first message, in one of three layouts.
+fn InputChannelState.channel_data(mut s: InputChannelState, channels: InputChannels, id: webrtc.channel.ChannelId, bytes: [u8], now: u64) -> Option<u16> {
+    if id == channels.reliable && bytes.len() >= 2 && s.handshake.is_none() {
+        let first = std.bytes.load_u16_le(bytes, 0)
+        let version: u16 = if first == 526 {
+            if bytes.len() >= 4 { std.bytes.load_u16_le(bytes, 2) } else { 2 }
+        } else if bytes[0] == 0x0e { first } else { 0 }
+        if version != 0 { s.handshake = .Some(Handshake { version, at: now }) }
+    }
+    s.ready_version()
+}
+
+/// False when `id` is not an input channel.
+fn InputChannelState.channel_closed(mut s: InputChannelState, channels: InputChannels, id: webrtc.channel.ChannelId) -> bool {
+    if id != channels.reliable && id != channels.partial { return false }
+    s = InputChannelState {}
+    true
+}
+
+fn InputChannelState.is_ready(s: InputChannelState) -> bool { s.reliable_open && s.partial_open && s.handshake.is_some() }
+
+/// The version, once.
+priv fn InputChannelState.ready_version(mut s: InputChannelState) -> Option<u16> {
+    if s.reported || !s.is_ready() { return .None }
+    s.reported = true
+    if s.handshake is .Some(done) { .Some(done.version) } else { .None }
+}
+
+/// Adds the time since the handshake, which versions after 2 want in front of all but heartbeats.
+fn InputChannelState.encode(s: InputChannelState, bytes: [u8], now: u64) -> Vec<u8> fails { Ended } {
+    let .Some(done) = s.handshake else { fail ended("input handshake is incomplete") }
+    let kind = validate_packet(bytes) catch { e => fail ended("$e") }
+    if done.version <= 2 || kind == 2 { return bytes.to_vec() }
+    let framed: Vec<u8> = Vec.with_capacity(bytes.len() + 12)
+    framed.push(0x23)
+    framed.push_u64_be(webrtc.since(now, done.at) / webrtc.NS_PER_US)
+    if kind == 5 || kind == 7 || kind == 12 {
+        framed.push(0x21)
+        framed.push_u16_be(bytes.len().to_u16())
+    } else {
+        framed.push(0x22)
+    }
+    framed.push_bytes(bytes)
+    framed
+}

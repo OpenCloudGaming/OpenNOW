@@ -1,0 +1,294 @@
+/// Merges the DESCRIBE offer into ANNOUNCE, the port of `nvst_rtsp_negotiation.rs`.
+namespace engine.rtsp
+
+priv fn ignore_offer(mut notes: Notes, name: str, value: str) {
+    notes.add("WARN", "transport", "ignored-server-offer name=$name value=$value")
+}
+
+pub fn offered_bool(sdp: str, name: str, mut notes: Notes) -> Option<bool> {
+    let .Some(value) = sdp_attribute(sdp, name) else { return .None }
+    if value == "0" { return .Some(false) }
+    if value == "1" { return .Some(true) }
+    ignore_offer(mut notes, name, value)
+    .None
+}
+
+pub fn offered_u32(sdp: str, name: str, mut notes: Notes) -> Option<u32> {
+    let .Some(value) = sdp_attribute(sdp, name) else { return .None }
+    let parsed = engine.text.parse_u32(value)
+    if parsed is .None { ignore_offer(mut notes, name, value) }
+    parsed
+}
+
+priv fn offered_in(sdp: str, name: str, minimum: u32, maximum: u32, mut notes: Notes) -> Option<u32> {
+    let .Some(value) = offered_u32(sdp, name, mut notes) else { return .None }
+    if value >= minimum && value <= maximum { return .Some(value) }
+    ignore_offer(mut notes, name, "$value")
+    .None
+}
+
+/// An integer attribute this client accepts from the server, and the range it accepts.
+struct Encoding { name: str, minimum: u32, maximum: u32 }
+
+priv fn encodings() -> Vec<Encoding> {
+    let any = std.u32.MAX
+    [
+        Encoding { name: "vqos[0].fec.enable", minimum: 0, maximum: 1 },
+        Encoding { name: "vqos[0].fec.rateDropWindow", minimum: 0, maximum: any },
+        Encoding { name: "vqos[0].fec.minRequiredFecPackets", minimum: 0, maximum: any },
+        Encoding { name: "vqos[0].fec.repairPercent", minimum: 0, maximum: 100 },
+        Encoding { name: "vqos[0].fec.repairMinPercent", minimum: 0, maximum: 100 },
+        Encoding { name: "vqos[0].fec.repairMaxPercent", minimum: 0, maximum: 100 },
+        Encoding { name: "vqos[0].bllFec.enable", minimum: 0, maximum: 1 },
+        Encoding { name: "packetPacing.version", minimum: 3, maximum: 3 },
+        Encoding { name: "packetPacing.mode", minimum: 1, maximum: 1 },
+        Encoding { name: "packetPacing.numGroups", minimum: 1, maximum: any },
+        Encoding { name: "packetPacing.maxDelayUs", minimum: 0, maximum: any },
+        Encoding { name: "packetPacing.minNumPacketsFrame", minimum: 0, maximum: any },
+        Encoding { name: "packetPacing.minNumPacketsPerGroup", minimum: 0, maximum: any },
+        Encoding { name: "packetPacing.enableAccurateSleep", minimum: 0, maximum: 1 },
+        Encoding { name: "packetPacing.enableSmoothTransition", minimum: 0, maximum: 1 },
+        Encoding { name: "packetPacing.allowFpsBasedToggle", minimum: 0, maximum: 1 },
+    ]
+}
+
+/// A value this client's own ANNOUNCE always holds. Without it the ANNOUNCE is a bug, so trap.
+priv fn own_u32(announce: str, name: str, mut notes: Notes) -> u32 {
+    let .Some(value) = offered_u32(announce, name, mut notes) else {
+        assert false
+        return 0
+    }
+    value
+}
+
+/// ANNOUNCE with the server's encoding limits, features and AV1 scale applied. `handoff` gains
+/// the frame pacing mode and the server's presentation estimator settings.
+pub fn negotiated_announce(announce: str, describe: str, mut handoff: engine.json.Object, mut notes: Notes) -> str fails { NvstRtspError } {
+    let values = engine.json.Object.new()
+    let repair: u32 = 0
+    let repair_min: u32 = 0
+    let repair_max: u32 = 0
+    for item in encodings() {
+        let offered = offered_in(describe, item.name, item.minimum, item.maximum, mut notes)
+        let value = if offered is .Some(v) { v } else { own_u32(announce, item.name, mut notes) }
+        if item.name == "vqos[0].fec.repairPercent" { repair = value }
+        if item.name == "vqos[0].fec.repairMinPercent" { repair_min = value }
+        if item.name == "vqos[0].fec.repairMaxPercent" { repair_max = value }
+        values.set_u64(item.name, value.to_u64())
+    }
+    if repair_min > repair_max {
+        ignore_offer(mut notes, "vqos[0].fec.repairMinPercent", "$repair_min>$repair_max")
+        repair_min = own_u32(announce, "vqos[0].fec.repairMinPercent", mut notes)
+        repair_max = own_u32(announce, "vqos[0].fec.repairMaxPercent", mut notes)
+        values.set_u64("vqos[0].fec.repairMinPercent", repair_min.to_u64())
+        values.set_u64("vqos[0].fec.repairMaxPercent", repair_max.to_u64())
+    }
+    values.set_u64("vqos[0].fec.repairPercent", std.num.clamp(repair, repair_min, repair_max).to_u64())
+    let ceiling = own_u32(announce, "vqos[0].bw.maximumBitrateKbps", mut notes)
+    let initial = std.num.min(offered_in(describe, "video[0].initialBitrateKbps", 1, std.u32.MAX, mut notes) ?? ceiling, ceiling)
+    let peak = std.num.clamp(offered_u32(describe, "video[0].initialPeakBitrateKbps", mut notes) ?? ceiling, initial, ceiling)
+    values.set_u64("video[0].initialBitrateKbps", initial.to_u64())
+    values.set_u64("video[0].initialPeakBitrateKbps", peak.to_u64())
+    values.set_u64("vqos[0].bw.maximumBitrateKbps", ceiling.to_u64())
+    let result: str = ""
+    for line in engine.text.split_inclusive(announce, "\r\n") {
+        let name = client_attribute_name(line) ?? ""
+        if values.get_view(name) is .Some(value) { result.push("a=x-nv-$name:${value.encode()}\r\n") }
+        else { result.push(line) }
+    }
+    notes.add("INFO", "transport", "negotiated-encoding=${values.finish().encode()}")
+    let featured = forward_server_features(result, describe, mut notes)
+    let scaled = av1_qp_settings(featured, describe, mut notes)
+    let final = if std.os.target() is .Linux { hdr_capture_surface(scaled, describe, mut notes) } else { scaled }
+    handoff.set_u64("framePacingFeedbackMode", video_qos_offers(describe).pacing_feedback_mode(final)?.to_u64())
+    let estimator = engine.json.Object.new()
+    for field in ESTIMATOR_FIELDS {
+        if offered_u32(describe, "video[0].framePacing.${field.1}", mut notes) is .Some(value) {
+            estimator.set_u64(field.0, value.to_u64())
+        }
+    }
+    handoff.set("presentationEstimator", estimator.finish())
+    final
+}
+
+/// Handoff names of the presentation estimator settings, and their attributes.
+priv const ESTIMATOR_FIELDS: [(str, str); 11] = [
+    ("jitterMode", "jitterHistory.jitterEstimationMode"),
+    ("jitterN", "jitterHistory.n"),
+    ("jitterStddevsX1000", "jitterHistory.stddevsX1000"),
+    ("jitterOutlierUs", "jitterHistory.outlierUs"),
+    ("jitterMinAdvanceUs", "jitterHistory.minAdvanceUs"),
+    ("jitterMaxAdvanceUs", "jitterHistory.maxAdvanceUs"),
+    ("renderMode", "renderHistory.renderEstimationMode"),
+    ("renderN", "renderHistory.n"),
+    ("renderStddevsX1000", "renderHistory.stddevsX1000"),
+    ("renderMinTimeUs", "renderHistory.minTimeUs"),
+    ("renderMaxTimeUs", "renderHistory.maxTimeUs"),
+]
+
+/// NAME of an `a=x-nv-NAME:VALUE` line.
+priv fn client_attribute_name(line: str) -> Option<str> {
+    let .Some(attribute) = engine.text.strip_prefix(line, "a=x-nv-") else { return .None }
+    let .Some((name, _)) = engine.text.split_once(attribute, ":") else { return .None }
+    .Some(name)
+}
+
+/// One session attribute to write into ANNOUNCE.
+@derive(Eq, Show)
+struct Attribute { name: str, value: str }
+
+/// Writes `a=x-nv-NAME:VALUE` lines into ANNOUNCE. A value replaces a line with the same name;
+/// otherwise it is inserted with the session-level attributes before `t=`.
+priv fn set_session_attributes(announce: str, move pending: Vec<Attribute>) -> str {
+    let result: str = ""
+    for line in engine.text.split_inclusive(announce, "\r\n") {
+        if client_attribute_name(line) is .Some(name) {
+            let index = pending.find_index { a => std.text.eq_ignore_ascii_case(a.name, name) }
+            if index is .Some(i) {
+                result.push("a=x-nv-${pending[i].name}:${pending[i].value}\r\n")
+                let rest: Vec<Attribute> = []
+                for j in 0..pending.len() { if j != i { rest.push(pending[j].clone()) } }
+                pending = move rest
+                continue
+            }
+        }
+        if line.starts_with("t=") {
+            for a in pending { result.push("a=x-nv-${a.name}:${a.value}\r\n") }
+            pending.clear()
+        }
+        result.push(line)
+    }
+    for a in pending { result.push("a=x-nv-${a.name}:${a.value}\r\n") }
+    result
+}
+
+/// The server feature ANNOUNCE returns with the server's own signed value: split-frame encoding.
+/// 3840x2160@120 stayed at about 96 fps without it and reached 120 fps with it
+/// (docs/streamer-comparison/rtsp-negotiation.md). It must stay out of `SERVER_NEGOTIATED`, which
+/// drops a value equal to the offer.
+priv const FORWARDED_SERVER_FEATURE: str = "video[0].videoSplitEncodeStripsPerFrame"
+
+/// `a=x-nv-NAME:VALUE` attributes from the signed features section of DESCRIBE, in order.
+priv fn describe_feature_attributes(describe: str) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    let .Some((_, features)) = engine.text.split_once(engine.text.before(describe, "||"), ";;") else { return out }
+    for section in std.text.split(features, ";;") {
+        for line in engine.text.trimmed_lines(section) {
+            let .Some(attribute) = engine.text.strip_prefix(line, "a=x-nv-") else { continue }
+            let .Some((raw_name, raw_value)) = engine.text.split_once(attribute, ":") else { continue }
+            let name = engine.text.trim(raw_name)
+            let value = engine.text.trim(raw_value)
+            if name != "" && value != "" { out.push(Attribute { name, value }) }
+        }
+    }
+    out
+}
+
+priv fn attribute_list(items: Vec<Attribute>) -> str {
+    let parts: Vec<str> = []
+    for a in items { parts.push("${a.name}=${a.value}") }
+    std.text.join(parts, ",")
+}
+
+/// Returns the forwarded feature with its signed value. The last value of a key wins; one that is
+/// not an unsigned integer is logged as ignored and nothing is sent for it.
+priv fn forward_server_features(announce: str, describe: str, mut notes: Notes) -> str {
+    let pending: Vec<Attribute> = []
+    for a in describe_feature_attributes(describe) {
+        if !std.text.eq_ignore_ascii_case(a.name, FORWARDED_SERVER_FEATURE) { continue }
+        pending.clear()
+        if engine.text.parse_u32(a.value) is .Some(value) { pending.push(Attribute { name: a.name.clone(), value: "$value" }) }
+        else { ignore_offer(mut notes, a.name, a.value) }
+    }
+    if pending.len() == 0 { return announce.clone() }
+    notes.add("INFO", "transport", "server-features returned=[${attribute_list(pending)}]")
+    set_session_attributes(announce, move pending)
+}
+
+/// Asks a Linux 4K120 HDR host for both capture preferences. Without them the stream can
+/// alternate six and eight pictures between scene changes. NV12 here also gates 10-bit surfaces.
+priv fn hdr_capture_surface(announce: str, describe: str, mut notes: Notes) -> str {
+    let wanted: Vec<(str, u32)> = [
+        ("video[0].dynamicRangeMode", 1), ("video[0].bitDepth", 10), ("video[0].chromaFormat", 0),
+        ("video[0].clientViewportWd", 3840), ("video[0].clientViewportHt", 2160), ("video[0].maxFPS", 120),
+    ]
+    for item in wanted {
+        let .Some(value) = offered_u32(announce, item.0, mut notes) else { return announce.clone() }
+        if value != item.1 { return announce.clone() }
+    }
+    let format = offered_u32(announce, "vqos[0].bitStreamFormat", mut notes) ?? 0
+    if format != 1 && format != 2 { return announce.clone() }
+    let downstream = engine.text.before(describe, "||")
+    let (offer, policy) = engine.text.split_once(downstream, ";;") ?? (downstream.clone(), "")
+    let keys: Vec<str> = ["video[0].dx9EnableNv12", "video[0].dx9EnableHdr", "video[0].contextType", "video[0].surfaceFormat"]
+    for key in keys {
+        if (sdp_attribute(offer, key) ?? "") != "0" { return announce.clone() }
+        if sdp_attribute(policy, key) is .Some(_) { return announce.clone() }
+        if sdp_attribute(announce, key) is .Some(_) { return announce.clone() }
+    }
+    set_session_attributes(announce, [
+        Attribute { name: keys[0].clone(), value: "1" }
+        Attribute { name: keys[1].clone(), value: "1" }
+    ])
+}
+
+/// Last `drc.upperQpThreshold` the official client treats as the H.264/H.265 QP scale (0..=51).
+priv const H26X_SCALE_UPPER_QP_LIMIT: u32 = 49
+/// The 3440x1440 minimum of level 3 in the official client's resolution table, in pixels.
+priv const AV1_HIGH_RES_PIXELS: u64 = 4_953_600
+
+/// Moves the host's quality controls (DRC, DFC, GRC) onto the AV1 QP scale, as the official
+/// client does when the codec is AV1 and `drc.upperQpThreshold <= 49`.
+///
+/// DESCRIBE offers these on the H.264/H.265 scale (0..=51), but AV1 QP runs 0..=255, so the host
+/// sees every AV1 frame as over-quantized and keeps stepping quality down. See "AV1 QP scale" in
+/// docs/streamer-comparison/rtsp-negotiation.md. All values are sent even when one equals the offer.
+priv fn av1_qp_settings(announce: str, describe: str, mut notes: Notes) -> str {
+    if (offered_u32(announce, "vqos[0].bitStreamFormat", mut notes) ?? 0) != 2 { return announce.clone() }
+    if offered_u32(describe, "vqos[0].drc.upperQpThreshold", mut notes) is .Some(upper) {
+        if upper > H26X_SCALE_UPPER_QP_LIMIT {
+            notes.add("INFO", "transport", "av1-qp-settings skipped drc.upperQpThreshold=$upper")
+            return announce.clone()
+        }
+    }
+    let width = offered_u32(announce, "video[0].clientViewportWd", mut notes) ?? 0
+    let height = offered_u32(announce, "video[0].clientViewportHt", mut notes) ?? 0
+    let adaptive: u32 = if width.to_u64() * height.to_u64() >= AV1_HIGH_RES_PIXELS { 200 } else { 180 }
+    let drc_grc: Vec<(str, u32)> = [
+        ("minQpHeadroom", 20), ("lowerQpThreshold", 100), ("upperQpThreshold", 200),
+        ("minAdaptiveQpThreshold", adaptive), ("qpCodecThresholdAdj", 0),
+    ]
+    let dfc: Vec<(str, u32)> = [
+        ("qpMaxUpperLimit", 200), ("qpMinUpperLimit", adaptive), ("qpLowerLimit", 100),
+        ("qpCodecThresholdAdj", 0), ("minQpHeadroom", 20),
+    ]
+    let pending: Vec<Attribute> = []
+    push_quality_control(mut pending, "drc", drc_grc, describe, mut notes)
+    push_quality_control(mut pending, "dfc", dfc, describe, mut notes)
+    push_quality_control(mut pending, "grc", drc_grc, describe, mut notes)
+    notes.add("INFO", "transport", "av1-qp-settings applied=[${attribute_list(pending)}]")
+    set_session_attributes(announce, move pending)
+}
+
+/// The fixed fields of one control, then its resolution adjustment when DESCRIBE offers one. The
+/// official client scales its own merged value; this one leaves the server's default alone.
+priv fn push_quality_control(mut pending: Vec<Attribute>, control: str, fields: Vec<(str, u32)>, describe: str, mut notes: Notes) {
+    for item in fields { pending.push(Attribute { name: "vqos[0].$control.${item.0}", value: "${item.1}" }) }
+    let name = "vqos[0].$control.qpMaxResThresholdAdj"
+    if offered_in(describe, name, 0, 255, mut notes) is .Some(base) {
+        // Byte arithmetic on purpose, as in the official u8 field: 60 * 5 wraps to 44.
+        pending.push(Attribute { name, value: "${base * 5 % 256}" })
+    }
+}
+
+/// How the seat says it recovers from lost frames, with only the values it offered.
+pub fn recovery_policy(sdp: str, mut notes: Notes) -> std.json.Value {
+    let out = engine.json.Object.new()
+    for (key, name) in [("refPicInvalidation", "video[0].refPicInvalidation"), ("enableRecoveryMode", "general.enableRecoveryMode"), ("enableIntraRefreshInRecoveryMode", "general.enableIntraRefreshInRecoveryMode")] {
+        out.set(key, match offered_bool(sdp, name, mut notes) { .Some(b) => engine.json.boolean(b), .None => std.json.Value.Null })
+    }
+    for (key, name) in [("streamRecoveryType", "video[0].streamRecoveryType"), ("framesWithInvalidRefThreshold", "video[0].framesWithInvalidRefThreshold"), ("recoveryModeTriggerThresholdMs", "general.recoveryModeTriggerThresholdMs"), ("encoderLtrFeatureSetting", "video[0].encoderLtrFeatureSetting")] {
+        out.set(key, match offered_u32(sdp, name, mut notes) { .Some(n) => std.json.Value.from_u64(n.to_u64()), .None => std.json.Value.Null })
+    }
+    out.finish()
+}

@@ -1,0 +1,236 @@
+/// The bodies of session create and resume requests, field for field with the official client.
+namespace core_gfn.cloudmatch
+
+priv fn launch_app_id(params: core_app.json.Value) -> str fails { core_gfn.gfn.ServiceError } {
+    for key in ["appId", "launchAppId", "variantId"] {
+        let .Some(value) = params.index(key).as_str() else { continue }
+        let bytes: [u8] = value
+        for c in bytes { if !std.text.is_ascii_digit(c) { fail invalid("The selected game launch app ID must be numeric") } }
+        if value.is_empty() { fail invalid("The selected game launch app ID must be numeric") }
+        return value.to_owned()
+    }
+    fail invalid("The selected game does not have a launch app ID")
+}
+
+priv fn app_launch_mode(params: core_app.json.Value) -> i64 {
+    let mode = params.index("appLaunchMode")
+    if mode.is_str("gamepadFriendly") { return 2 }
+    if mode.is_str("touchFriendly") { return 3 }
+    1
+}
+
+/// CloudMatch applies `clientTimezoneOffset` as local minus UTC in milliseconds, so UTC-5 is sent
+/// as -18,000,000. The opposite sign puts the VM clock at UTC+5.
+priv fn client_timezone_offset_ms(offset_seconds: i64) -> i64 { offset_seconds * 1000 }
+
+/// UTC when the system cannot name its zone, as chrono falls back.
+priv fn local_offset_seconds() -> i64 needs { std.sys.Clock, base.net.SystemSettings } { base.net.local_offset() ?? 0 }
+
+priv fn random_uuid() -> str needs { base.crypto.Native } {
+    let bytes = base.crypto.random_bytes(16)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let hex = std.text.to_hex(bytes)
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+}
+
+/// `(value * scale).round() as u64`.
+priv fn scaled(value: f64, scale: f64) -> core_app.json.Value { core_app.json.u64((value * scale).round().to_u64()) }
+
+const DISPLAY_KEYS: [str; 8] = [
+    "displayPrimaryX0", "displayPrimaryY0", "displayPrimaryX1", "displayPrimaryY1",
+    "displayPrimaryX2", "displayPrimaryY2", "displayWhitePointX", "displayWhitePointY",
+]
+
+priv fn monitor_display_data(hdr: bool, settings: core_app.json.Value) -> core_app.json.Value {
+    if !hdr { return .Null }
+    let data = core_app.json.empty_object()
+    let .Some(display) = core_gfn.streamer.validated_native_hdr_display(copy_of(settings, "nativeHdrDisplay")) else {
+        data.set("desiredContentMaxLuminance", core_app.json.i64(1000))
+        data.set("desiredContentMinLuminance", core_app.json.i64(0))
+        data.set("desiredContentMaxFrameAverageLuminance", core_app.json.i64(400))
+        return data
+    }
+    data.set("desiredContentMaxLuminance", core_app.json.f64(display.maximum_nits))
+    data.set("desiredContentMinLuminance", scaled(display.minimum_nits, 10_000.0))
+    if display.metadata is .Some(metadata) {
+        data.set("desiredContentMaxFrameAverageLuminance", core_app.json.f64(metadata.maximum_full_frame_nits))
+        for i in 0..8u64 { data.set(DISPLAY_KEYS[i], scaled(metadata.coordinates[i], 50_000.0)) }
+    }
+    data
+}
+
+priv fn copy_of(value: core_app.json.Value, key: str) -> core_app.json.Value { value.index(key).to_value() }
+
+/// DPI for `clientRequestMonitorSettings` (remote Windows UI scale): the reported physical screen
+/// DPI, or else 96 times the device pixel ratio.
+priv fn monitor_request_dpi(params: core_app.json.Value, settings: core_app.json.Value) -> i64 {
+    for key in ["screenDpi", "displayDpi"] {
+        if usable_dpi(params.index(key)) is .Some(dpi) { return dpi }
+        if usable_dpi(settings.index(key)) is .Some(dpi) { return dpi }
+    }
+    let ratio = match params.get("devicePixelRatio") {
+        .Some(value) => value.as_f64()
+        .None => settings.index("devicePixelRatio").as_f64()
+    } ?? 1.0
+    if !(ratio >= 1.0) { ratio = 1.0 }
+    std.num.clamp((96.0 * ratio).round().to_i64(), 96, 288)
+}
+
+priv fn usable_dpi(value: core_app.json.Ref) -> Option<i64> {
+    let dpi = value.as_i64() ?? (value.as_f64() ?? 0.0).round().to_i64()
+    if dpi >= 72 && dpi <= 480 { .Some(dpi) } else { .None }
+}
+
+priv fn pair(key: str, value: str) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("key", core_app.json.string(key))
+        .with("value", core_app.json.string(value))
+        .into_value()
+}
+
+/// The codec is only read here to constrain the color request. It is never sent to CloudMatch: the
+/// official client picks it locally and announces it at RTSP time.
+priv fn requests_hdr(settings: core_app.json.Value, codec: i64) -> bool {
+    let backend = setting_string(settings, "nativeVideoBackend", "auto")
+    setting_bool(settings, "enableHdr", false)
+        && setting_bool(settings, "nativeHdrSupported", false)
+        && (codec == 2 || codec == 3)
+        && setting_string(settings, "decoderPreference", "auto") != "software"
+        && backend != "software" && backend != "ffmpeg"
+}
+
+/// Keeps a manually selected codec fixed: H.264 carries only 8-bit 4:2:0 and the official client
+/// offers AV1 at 4:2:0 only, so color narrows instead of the codec changing.
+priv fn requested_color(settings: core_app.json.Value, codec: i64, hdr: bool) -> (i64, i64) {
+    let (depth, chroma) = color_quality_wire(setting_string(settings, "colorQuality", "8bit_420"))
+    if codec == 1 { return (0, 0) }
+    if codec == 3 { return (if hdr { 1 } else { depth }, 0) }
+    (if hdr { 1 } else { depth }, chroma)
+}
+
+/// `requestedStreamingFeatures` as the official client builds it. Codec, bitrate ceiling, vsync,
+/// channel count, QoS and quality policy are absent on purpose: they travel in RTSP ANNOUNCE.
+priv fn streaming_features(settings: core_app.json.Value, fps: i64, bit_depth: i64, chroma: i64) -> core_app.json.Value {
+    let cloud_gsync = resolved_cloud_gsync(settings)
+    core_app.json.Object.new()
+        .with("reflex", core_app.json.bool(cloud_gsync || fps >= 120))
+        .with("bitDepth", core_app.json.i64(bit_depth))
+        .with("cloudGsync", core_app.json.bool(cloud_gsync))
+        .with("enabledL4S", core_app.json.bool(setting_bool(settings, "enableL4S", false)))
+        .with("supportedHidDevices", core_app.json.i64(0))
+        .with("profile", core_app.json.i64(0))
+        .with("fallbackToLogicalResolution", core_app.json.bool(false))
+        .with("chromaFormat", core_app.json.i64(chroma))
+        .with("prefilterMode", core_app.json.i64(0))
+        .with("prefilterSharpness", core_app.json.i64(0))
+        .with("prefilterNoiseReduction", core_app.json.i64(0))
+        .with("hudStreamingMode", core_app.json.i64(0))
+        .with("dlssOverrides", core_gfn.dlss.session_request(settings))
+        .with("mouseMovementFlags", core_app.json.i64(0))
+        .with("trueHdr", core_app.json.bool(false))
+        .with("hidDevices", .Null)
+        .into_value()
+}
+
+/// `enablePersistingInGameSettings` honors the person's toggle only. Gating it on the catalog's
+/// support flag reset settings each session in games the official client persisted.
+priv fn build_create_body(app_id: str, params: core_app.json.Value, settings: core_app.json.Value, device_id: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
+    let (width, height) = parse_resolution(setting_string(settings, "resolution", "1920x1080"))
+    let fps = core_gfn.frame_rate.request_frame_rate(settings, params, width, height)
+    let codec = codec_wire(setting_string(settings, "codec", "auto"))
+    let hdr = requests_hdr(settings, codec)
+    let hdr_mode: i64 = if hdr { 1 } else { 0 }
+    let (bit_depth, chroma) = requested_color(settings, codec, hdr)
+    let webrtc = settings.index("allianceWebrtcCompatibility").is_true()
+    let metadata: Vec<core_app.json.Value> = [pair("wssignaling", "1"), pair("SubSessionId", random_uuid()), pair("surroundAudioInfo", "2")]
+    if webrtc { metadata.push(pair("GSStreamerType", "WebRTC")) }
+    let monitor = core_app.json.Object.new()
+        .with("monitorId", core_app.json.i64(0))
+        .with("positionX", core_app.json.i64(0))
+        .with("positionY", core_app.json.i64(0))
+        .with("widthInPixels", core_app.json.i64(width))
+        .with("heightInPixels", core_app.json.i64(height))
+        .with("framesPerSecond", core_app.json.i64(fps))
+        .with("sdrHdrMode", core_app.json.i64(hdr_mode))
+        .with("displayData", monitor_display_data(hdr, settings))
+        .with("hdr10PlusGamingData", .Null)
+        .with("dpi", core_app.json.i64(monitor_request_dpi(params, settings)))
+        .into_value()
+    let request = core_app.json.Object.new()
+        .with("appId", core_app.json.i64(parse_i64(app_id) ?? 0))
+        .with("internalTitle", text_or_null(params.index("title")))
+        .with("availableSupportedControllers", core_app.json.array([core_app.json.i64(2)]))
+        .with("preferredController", core_app.json.i64(2))
+        .with("networkTestSessionId", text_or_null(params.index("networkTestSessionId")))
+        .with("parentSessionId", .Null)
+        .with("clientIdentification", core_app.json.string("GFN-PC"))
+        .with("deviceHashId", core_app.json.string(device_id))
+        .with("clientVersion", core_app.json.string("30.0"))
+        .with("sdkVersion", core_app.json.string(if webrtc { "1.0" } else { "2.0" }))
+        .with("streamerVersion", if webrtc { core_app.json.i64(1) } else { core_app.json.string("14") })
+        .with("clientPlatformName", core_app.json.string(platform_name(settings)))
+        .with("clientRequestMonitorSettings", core_app.json.array([monitor]))
+        .with("useOps", core_app.json.bool(true))
+        .with("audioMode", core_app.json.i64(2))
+        .with("metaData", core_app.json.array(move metadata))
+        .with("sdrHdrMode", core_app.json.i64(hdr_mode))
+        .with("clientDisplayHdrCapabilities", .Null)
+        .with("surroundAudioInfo", core_app.json.i64(0))
+        .with("remoteControllersBitmap", core_app.json.i64(if webrtc { 1 } else { 0 }))
+        .with("clientTimezoneOffset", core_app.json.i64(client_timezone_offset_ms(local_offset_seconds())))
+        .with("enhancedStreamMode", core_app.json.i64(if webrtc { 1 } else { 0 }))
+        .with("appLaunchMode", core_app.json.i64(app_launch_mode(params)))
+        .with("secureRTSPSupported", core_app.json.bool(!webrtc))
+        .with("partnerCustomData", .Null)
+        .with("accountLinked", core_app.json.bool(setting_bool(params, "accountLinked", false)))
+        .with("enablePersistingInGameSettings", core_app.json.bool(setting_bool(settings, "enablePersistingInGameSettings", true)))
+        .with("userAge", core_app.json.i64(25))
+        .with("requestedStreamingFeatures", streaming_features(settings, fps, bit_depth, chroma))
+    if !webrtc {
+        let _ = request.insert("requestedAudioFormat", core_app.json.i64(0))
+        let _ = request.insert("transport", .Null)
+    }
+    core_app.json.Object.new().with("sessionRequestData", request.into_value()).into_value()
+}
+
+/// Text as it is; null for anything else.
+priv fn text_or_null(value: core_app.json.Ref) -> core_app.json.Value {
+    match value.as_str() { .Some(text) => .String(text.to_owned()), .None => .Null }
+}
+
+/// What a resume sends. Codec, monitor geometry, frame rate and bitrate are left out, because a
+/// resume must not renegotiate them.
+const RESUME_KEYS: [str; 17] = [
+    "appId", "audioMode", "remoteControllersBitmap", "sdrHdrMode", "networkTestSessionId",
+    "availableSupportedControllers", "preferredController", "clientVersion", "deviceHashId",
+    "internalTitle", "clientPlatformName", "surroundAudioInfo", "clientTimezoneOffset",
+    "clientIdentification", "parentSessionId", "streamerVersion", "secureRTSPSupported",
+]
+
+priv fn build_resume_body(app_id: str, session: core_app.json.Value, settings: core_app.json.Value, device_id: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
+    let webrtc = reported_webrtc_session(session) || session.index("transportMode").is_str("webrtc")
+    let resume_settings = settings.clone()
+    resume_settings.set("allianceWebrtcCompatibility", core_app.json.bool(webrtc))
+    let created = build_create_body(app_id, core_app.json.empty_object(), resume_settings, device_id)
+    let source = created.index("sessionRequestData")
+    let request = core_app.json.Object.new()
+    for key in RESUME_KEYS { let _ = request.insert(key, copy(source, key)) }
+    let _ = request.insert("sdrHdrMode", core_app.json.i64(accepted_hdr_mode(session) ?? 0))
+    if webrtc {
+        let _ = request.insert("sdkVersion", core_app.json.string("1.0"))
+        let _ = request.insert("enhancedStreamMode", core_app.json.i64(1))
+    }
+    let _ = request.insert("metaData", copy(source, "metaData"))
+    let allocated = session.index("sessionRequestData")
+    for key in ["appLaunchMode", "enablePersistingInGameSettings", "clientPlatformName"] {
+        if !allocated.index(key).is_null() { let _ = request.insert(key, copy(allocated, key)) }
+    }
+    core_app.json.Object.new()
+        .with("action", core_app.json.i64(2))
+        .with("data", core_app.json.string("RESUME"))
+        .with("sessionRequestData", request.into_value())
+        .with("metaData", .Null)
+        .with("adUpdates", .Null)
+        .into_value()
+}

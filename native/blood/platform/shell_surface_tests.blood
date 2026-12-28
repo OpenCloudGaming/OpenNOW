@@ -1,0 +1,52 @@
+namespace platform
+
+test "the shell's window handle is a number other than zero" {
+    assert parse_window_handle("0x1f")? == 31 && parse_window_handle(" 42 ")? == 42 && parse_window_handle("0X2A")? == 42
+    for bad in ["", "0", "0x0", "window", "-4"] { assert (try parse_window_handle(bad)).is_err() }
+}
+
+test "inside the shell, the window is a child that can take input" {
+    let style = child_style(NOT_FOR_A_CHILD)
+    assert style == WS_CHILD | WS_CLIPSIBLINGS
+    assert child_extended_style(NOT_FOR_A_CHILD_EXTENDED | 1) == 1
+}
+
+@target(os: "linux")
+test "the window moves into another window of a real X server, and says when it cannot" {
+    provide { std.sys.Host, std.Unsafe } { provide { WindowBench, XWindowCalls, ShellWindowCalls, ShellAppKit } {
+        let turn = x_server_turn()
+        if turn.is_none() {
+            end_turn(move turn)
+            std.test.skip("no DISPLAY")
+            return
+        }
+        defer end_turn(move turn)
+        let .Some(p) = probe(c"x11")? else { return }
+        let w = window_on(p, WindowSettings {}, WINDOW_BORDERLESS)?
+        let shell = SdlWindowCalls.create_window(p.sdl.create_window, c"Shell", 0, 0, 640, 480, 0)
+        let result = try move_in(w, p.sdl, shell)
+        w.release()
+        result?
+    } }
+}
+
+priv fn move_in(w: StreamWindow, sdl: SdlVideo, shell: u64) needs { WindowBench, ShellHost } fails { MediaError } {
+    let info = [0u64; 9]
+    info[0] = 0x0a2002
+    assert SdlWindowCalls.native(sdl.native, shell, mut info) == 1
+    let handle = info[2] & 0xffff_ffff
+    let s = ShellSurface.of(w)?
+    let rect = protocol.RenderSurfaceRect { x: 30, y: 40, width: 320, height: 200 }
+    let surface = protocol.RenderSurface { rect: .Some(rect), visible: true, window_handle: .Some("$handle") }
+    s.attach(w, surface, rect)?
+    // Again, only to move it.
+    s.attach(w, surface, protocol.RenderSurfaceRect { x: 5, y: 5, ..rect })?
+    s.hide(w)?
+    s.attach(w, surface, rect)?
+    // No window has this number. X would end the program over it.
+    match try s.attach(w, protocol.RenderSurface { window_handle: .Some("0x1"), ..surface }, rect) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message == "X11 could not attach the native child surface"
+    }
+    s.hide(w)?
+}

@@ -1,0 +1,259 @@
+/// Slice headers.
+namespace platform_linux.h264
+
+/// Whether a picture is a frame or one field of it.
+@derive(Copy, Eq, Show)
+pub enum Field { Frame, Top, Bottom }
+
+pub fn Field.opposite(f: Field) -> Field {
+    match f { .Frame => .Frame, .Top => .Bottom, .Bottom => .Top }
+}
+
+/// Table 7-6, numbered as VA-API numbers it.
+@derive(Copy, Eq, Show)
+pub enum SliceType { P, B, I, Sp, Si }
+
+pub fn SliceType.number(t: SliceType) -> u8 {
+    match t { .P => 0, .B => 1, .I => 2, .Sp => 3, .Si => 4 }
+}
+
+priv fn SliceType.from_ue(code: u32) -> SliceType {
+    match code % 5 { 0 => .P, 1 => .B, 2 => .I, 3 => .Sp, _ => .Si }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RefPicListModification {
+    pub modification_of_pic_nums_idc: u8 = 0
+    pub abs_diff_pic_num_minus1: u32 = 0
+    pub long_term_pic_num: u32 = 0
+}
+
+/// Weights for one reference list. Entries past the active references are zero.
+@derive(Copy, Eq, Show)
+pub struct PredWeights {
+    pub luma_weight: [i16; 32] = [0; 32]
+    pub luma_offset: [i16; 32] = [0; 32]
+    pub chroma_weight: [[i16; 2]; 32] = [[0; 2]; 32]
+    pub chroma_offset: [[i16; 2]; 32] = [[0; 2]; 32]
+}
+
+@derive(Copy, Eq, Show)
+pub struct PredWeightTable {
+    pub luma_log2_weight_denom: u8 = 0
+    pub chroma_log2_weight_denom: u8 = 0
+    pub l0: PredWeights = PredWeights {}
+    pub l1: PredWeights = PredWeights {}
+}
+
+/// One memory management control operation (7.4.3.3).
+@derive(Copy, Eq, Show)
+pub struct RefPicMarkingInner {
+    pub memory_management_control_operation: u8 = 0
+    pub difference_of_pic_nums_minus1: u32 = 0
+    pub long_term_pic_num: u32 = 0
+    pub long_term_frame_idx: u32 = 0
+    /// Zero means "no long-term frame indices".
+    pub max_long_term_frame_idx_plus1: u32 = 0
+}
+
+@derive(Eq, Show, Default)
+pub struct RefPicMarking {
+    pub no_output_of_prior_pics_flag: bool = false
+    pub long_term_reference_flag: bool = false
+    pub adaptive_ref_pic_marking_mode_flag: bool = false
+    pub inner: Vec<RefPicMarkingInner> = []
+}
+
+/// A slice header (7.3.3). Every name is the specification's unless its comment says otherwise.
+@derive(Eq, Show)
+pub struct SliceHeader {
+    pub first_mb_in_slice: u32 = 0
+    pub slice_type: SliceType = .P
+    pub pic_parameter_set_id: u8 = 0
+    pub colour_plane_id: u8 = 0
+    pub frame_num: u16 = 0
+    pub field_pic_flag: bool = false
+    pub bottom_field_flag: bool = false
+    pub idr_pic_id: u16 = 0
+    pub pic_order_cnt_lsb: u16 = 0
+    pub delta_pic_order_cnt_bottom: i32 = 0
+    pub delta_pic_order_cnt: [i32; 2] = [0; 2]
+    pub redundant_pic_cnt: u8 = 0
+    pub direct_spatial_mv_pred_flag: bool = false
+    pub num_ref_idx_active_override_flag: bool = false
+    pub num_ref_idx_l0_active_minus1: u8 = 0
+    pub num_ref_idx_l1_active_minus1: u8 = 0
+    pub ref_pic_list_modification_flag_l0: bool = false
+    /// The operation 3 that ends the list is included.
+    pub ref_pic_list_modification_l0: Vec<RefPicListModification> = []
+    pub ref_pic_list_modification_flag_l1: bool = false
+    pub ref_pic_list_modification_l1: Vec<RefPicListModification> = []
+    pub pred_weight_table: PredWeightTable = PredWeightTable {}
+    pub dec_ref_pic_marking: RefPicMarking = RefPicMarking {}
+    pub cabac_init_idc: u8 = 0
+    pub slice_qp_delta: i8 = 0
+    pub sp_for_switch_flag: bool = false
+    pub slice_qs_delta: i8 = 0
+    pub disable_deblocking_filter_idc: u8 = 0
+    pub slice_alpha_c0_offset_div2: i8 = 0
+    pub slice_beta_offset_div2: i8 = 0
+    /// MaxPicNum.
+    pub max_pic_num: u32 = 0
+    /// Bits from the NAL unit's first byte to the end of the header, without emulation prevention.
+    pub header_bit_size: u64 = 0
+}
+
+pub fn SliceHeader.field(h: SliceHeader) -> Field {
+    if !h.field_pic_flag { .Frame } else if h.bottom_field_flag { .Bottom } else { .Top }
+}
+
+priv fn read_modifications(mut r: BitReader) -> Vec<RefPicListModification> fails { ParseError } {
+    let out: Vec<RefPicListModification> = []
+    loop {
+        let m = RefPicListModification { modification_of_pic_nums_idc: r.read_ue_max(3)?.to_u8() }
+        match m.modification_of_pic_nums_idc {
+            0 | 1 => { m.abs_diff_pic_num_minus1 = r.read_ue()? },
+            2 => { m.long_term_pic_num = r.read_ue()? },
+            _ => {
+                out.push(m)
+                return out
+            },
+        }
+        out.push(m)
+    }
+}
+
+priv fn read_weights(mut r: BitReader, mut w: PredWeights, count: u64, chroma: bool) fails { ParseError } {
+    for i in 0..count {
+        if r.read_bit()? {
+            w.luma_weight[i] = r.read_se_bounded(-128, 127)?.to_i16()
+            w.luma_offset[i] = r.read_se_bounded(-128, 127)?.to_i16()
+        }
+        if chroma {
+            if r.read_bit()? {
+                for j in 0..2 {
+                    w.chroma_weight[i][j] = r.read_se_bounded(-128, 127)?.to_i16()
+                    w.chroma_offset[i][j] = r.read_se_bounded(-128, 127)?.to_i16()
+                }
+            }
+        }
+    }
+}
+
+priv fn read_pred_weight_table(mut r: BitReader, sps: Sps, h: SliceHeader) -> PredWeightTable fails { ParseError } {
+    let chroma = sps.chroma_array_type() != 0
+    let l0 = h.num_ref_idx_l0_active_minus1.to_u64() + 1
+    let l1 = h.num_ref_idx_l1_active_minus1.to_u64() + 1
+    let table = PredWeightTable { luma_log2_weight_denom: r.read_ue_max(7)?.to_u8() }
+    let luma: i16 = 1 << table.luma_log2_weight_denom.to_i16()
+    for i in 0..l0 { table.l0.luma_weight[i] = luma }
+    if h.slice_type == .B {
+        for i in 0..l1 { table.l1.luma_weight[i] = luma }
+    }
+    if chroma {
+        table.chroma_log2_weight_denom = r.read_ue_max(7)?.to_u8()
+        let weight: i16 = 1 << table.chroma_log2_weight_denom.to_i16()
+        for i in 0..l0 { table.l0.chroma_weight[i] = [weight, weight] }
+        for i in 0..l1 { table.l1.chroma_weight[i] = [weight, weight] }
+    }
+    read_weights(mut r, mut table.l0, l0, chroma)?
+    if h.slice_type == .B { read_weights(mut r, mut table.l1, l1, chroma)? }
+    table
+}
+
+priv fn read_dec_ref_pic_marking(mut r: BitReader, idr: bool) -> RefPicMarking fails { ParseError } {
+    let marking = RefPicMarking {}
+    if idr {
+        marking.no_output_of_prior_pics_flag = r.read_bit()?
+        marking.long_term_reference_flag = r.read_bit()?
+        return marking
+    }
+    marking.adaptive_ref_pic_marking_mode_flag = r.read_bit()?
+    if !marking.adaptive_ref_pic_marking_mode_flag { return marking }
+    loop {
+        let operation = r.read_ue_max(6)?.to_u8()
+        if operation == 0 { return marking }
+        let m = RefPicMarkingInner { memory_management_control_operation: operation }
+        if operation is 1 | 3 { m.difference_of_pic_nums_minus1 = r.read_ue()? }
+        if operation == 2 { m.long_term_pic_num = r.read_ue()? }
+        if operation is 3 | 6 { m.long_term_frame_idx = r.read_ue()? }
+        if operation == 4 { m.max_long_term_frame_idx_plus1 = r.read_ue()? }
+        marking.inner.push(m)
+    }
+}
+
+/// Parses the header of a slice. The parameter sets it names must have been parsed.
+pub fn Parser.parse_slice_header(p: Parser, n: Nalu, stream: [u8]) -> SliceHeader fails { ParseError } {
+    if !(n.type_ is .Slice | .SliceDpa | .SliceDpb | .SliceDpc | .SliceIdr) {
+        fail ParseError { message: "Invalid NALU type: ${n.type_} is not a slice NALU" }
+    }
+    let r = n.payload(stream)
+    let h = SliceHeader { first_mb_in_slice: r.read_ue()? }
+    h.slice_type = SliceType.from_ue(r.read_ue_max(9)?)
+    h.pic_parameter_set_id = r.read_ue_u8()?
+    let .Some(pps) = p.pps(h.pic_parameter_set_id) else {
+        fail ParseError { message: "Could not get PPS for pic_parameter_set_id ${h.pic_parameter_set_id}" }
+    }
+    if pps.sps.separate_colour_plane_flag { h.colour_plane_id = r.read_bits(2)?.to_u8() }
+    h.frame_num = r.read_bits(pps.sps.log2_max_frame_num_minus4.to_u32() + 4)?.to_u16()
+    if !pps.sps.frame_mbs_only_flag {
+        h.field_pic_flag = r.read_bit()?
+        if h.field_pic_flag { h.bottom_field_flag = r.read_bit()? }
+    }
+    h.max_pic_num = pps.sps.max_frame_num() * (if h.field_pic_flag { 2 } else { 1 })
+    if n.is_idr() { h.idr_pic_id = r.read_ue_max(0xffff)?.to_u16() }
+    let bottom_order = pps.bottom_field_pic_order_in_frame_present_flag && !h.field_pic_flag
+    if pps.sps.pic_order_cnt_type == 0 {
+        h.pic_order_cnt_lsb = r.read_bits(pps.sps.log2_max_pic_order_cnt_lsb_minus4.to_u32() + 4)?.to_u16()
+        if bottom_order { h.delta_pic_order_cnt_bottom = r.read_se()? }
+    }
+    if pps.sps.pic_order_cnt_type == 1 && !pps.sps.delta_pic_order_always_zero_flag {
+        h.delta_pic_order_cnt[0] = r.read_se()?
+        if bottom_order { h.delta_pic_order_cnt[1] = r.read_se()? }
+    }
+    if pps.redundant_pic_cnt_present_flag { h.redundant_pic_cnt = r.read_ue_max(127)?.to_u8() }
+    let bidirectional = h.slice_type == .B
+    let predicted = h.slice_type is .P | .Sp
+    if bidirectional { h.direct_spatial_mv_pred_flag = r.read_bit()? }
+    if predicted || bidirectional {
+        h.num_ref_idx_active_override_flag = r.read_bit()?
+        if h.num_ref_idx_active_override_flag {
+            h.num_ref_idx_l0_active_minus1 = r.read_ue_u8()?
+            if bidirectional { h.num_ref_idx_l1_active_minus1 = r.read_ue_u8()? }
+        } else {
+            h.num_ref_idx_l0_active_minus1 = pps.num_ref_idx_l0_default_active_minus1
+            if bidirectional { h.num_ref_idx_l1_active_minus1 = pps.num_ref_idx_l1_default_active_minus1 }
+        }
+    }
+    let most: u8 = if h.field_pic_flag { 31 } else { 15 }
+    if h.num_ref_idx_l0_active_minus1 > most || h.num_ref_idx_l1_active_minus1 > most {
+        fail ParseError { message: "Broken Data" }
+    }
+    if predicted || bidirectional {
+        h.ref_pic_list_modification_flag_l0 = r.read_bit()?
+        if h.ref_pic_list_modification_flag_l0 { h.ref_pic_list_modification_l0 = read_modifications(mut r)? }
+    }
+    if bidirectional {
+        h.ref_pic_list_modification_flag_l1 = r.read_bit()?
+        if h.ref_pic_list_modification_flag_l1 { h.ref_pic_list_modification_l1 = read_modifications(mut r)? }
+    }
+    if pps.weighted_pred_flag && predicted || pps.weighted_bipred_idc == 1 && bidirectional {
+        h.pred_weight_table = read_pred_weight_table(mut r, pps.sps, h)?
+    }
+    if n.ref_idc != 0 { h.dec_ref_pic_marking = read_dec_ref_pic_marking(mut r, n.is_idr())? }
+    if pps.entropy_coding_mode_flag && (predicted || bidirectional) { h.cabac_init_idc = r.read_ue_max(2)?.to_u8() }
+    h.slice_qp_delta = r.read_se_bounded(-87, 77)?.to_i8()
+    if h.slice_type is .Sp | .Si {
+        if h.slice_type == .Sp { h.sp_for_switch_flag = r.read_bit()? }
+        h.slice_qs_delta = r.read_se_bounded(-51, 51)?.to_i8()
+    }
+    if pps.deblocking_filter_control_present_flag {
+        h.disable_deblocking_filter_idc = r.read_ue_max(2)?.to_u8()
+        if h.disable_deblocking_filter_idc != 1 {
+            h.slice_alpha_c0_offset_div2 = r.read_se_bounded(-6, 6)?.to_i8()
+            h.slice_beta_offset_div2 = r.read_se_bounded(-6, 6)?.to_i8()
+        }
+    }
+    h.header_bit_size = (n.size - r.num_epb()) * 8 - r.num_bits_left()
+    h
+}

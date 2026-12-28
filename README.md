@@ -37,7 +37,8 @@
 <p align="center"><em>Desktop Home, from the OpenNOW Paper design.</em></p>
 
 OpenNOW is a community-built GeForce NOW client. The desktop app uses Qt Quick for
-the interface and Rust for account services and streaming. Use a keyboard and mouse,
+the interface and [Blood](https://github.com/anomalyco/blood) for account services and
+streaming. Use a keyboard and mouse,
 or switch to the console layout for a controller. Both layouts run in the same app.
 
 > [!NOTE]
@@ -68,6 +69,7 @@ If there's no published Qt nightly, sign in to GitHub and download the artifacts
 | --- | --- | --- |
 | Windows x64 / ARM64 | `-setup.exe`, portable `.zip` | Run setup.exe, or extract the entire ZIP and run `bin/OpenNOW.exe`. MSI installers are no longer published; if you installed OpenNOW from an `.msi`, run setup.exe once to replace it. |
 | Linux x64 / ARM64 | `.AppImage`, recommended | Make the file executable, then launch it. |
+| Linux x64 / ARM64 | `.flatpak` | Run `flatpak install --user ./OpenNOW-Qt-1.0.8-Linux-x64.flatpak` with the downloaded filename, then `flatpak run io.github.opencloudgaming.OpenNOW`. Install new bundles manually to update. |
 | Linux x64 / ARM64 | `.deb` | Your distribution must provide Qt 6.8+ and SDL3. Use the AppImage on stock Ubuntu 24.04. |
 | macOS Apple Silicon / Intel x64, macOS 13+ | `.dmg`, nightlies | Choose the `arm64` package for Apple Silicon or `x64` for Intel, when available in the release. Open the DMG and drag OpenNOW into Applications. |
 
@@ -132,16 +134,19 @@ features, and platform limitations.
 ## How it works
 
 Qt draws the interface and handles windows, navigation, focus, and overlays.
-The Rust core runs in a separate process. It manages accounts, settings, and catalog
+The core runs in a separate process. It manages accounts, settings, and catalog
 requests, then prepares the session. Qt talks to it over a
 [versioned JSON protocol](docs/core-protocol.md).
 
-The native Rust streamer handles NVST transport, decoding, audio, gameplay input,
+The native streamer handles NVST transport, decoding, audio, gameplay input,
 and recording. Qt loads it in the desktop process through a
 [versioned C ABI](native/opennow-streamer/crates/opennow-streamer-ffi/README.md).
 Video stays on the GPU, and Qt draws menus over it in the same window. The app doesn't
 embed a browser or open a separate video window. The [streamer guide](native/opennow-streamer/README.md)
 explains the graphics backends and how Qt uses them.
+
+Both are written in [Blood](native/blood/README.md). The Rust versions they were ported from stay in
+the repository. FreeBSD builds use those, and any build can with `-DOPENNOW_BLOOD_BACKEND=OFF`.
 
 ## Build from source
 
@@ -150,6 +155,7 @@ Use `main` for the release source or `dev` for ongoing development. Before build
 - Qt 6.8+ with Quick, Multimedia, and ShaderTools.
 - CMake 3.24+ and a C++20 toolchain.
 - SDL3, Cargo, and the media dependencies for your platform.
+- [Blood 0.0.23](native/blood/README.md#setup) and Clang 16+, except on FreeBSD.
 
 Linux also needs `pkg-config`, `libwayland-dev`, and `wayland-protocols`, even for
 X11 builds. Check the [build guide](opennow-qt/README.md#build) for platform-specific details.
@@ -183,8 +189,9 @@ Start at [opennow.zortos.me](https://opennow.zortos.me) for setup and configurat
 
 ```text
 opennow-qt/               Qt Quick desktop app, C++ integration, and Qt tests
+native/blood/             Core and streamer that OpenNOW ships, in Blood
 native/opennow-core/      Rust accounts, settings, catalog, and session services
-native/opennow-streamer/  Native NVST transport, media, input, and Qt FFI
+native/opennow-streamer/  Rust NVST transport, media, input, and the Qt FFI header
 locales/                 English source and Crowdin-managed translations
 docs/                    Architecture, protocols, acceptance, and release guides
 scripts/                 Repository-only localization tooling
@@ -195,7 +202,7 @@ scripts/                 Repository-only localization tooling
 
 For code changes, read the [contributing guide](.github/CONTRIBUTING.md) and
 [repository guidance](AGENTS.md). Keep pull requests focused on one change.
-For translations, edit only `locales/en.json`. Crowdin manages the other locale files.
+To translate OpenNOW, [request Crowdin access](.github/CONTRIBUTING.md#translations). Only the English source, `locales/en.json`, is edited directly.
 
 Found a bug? Open a [GitHub issue](https://github.com/OpenCloudGaming/OpenNOW/issues)
 with your build, OS, GPU, and steps to reproduce it. For streaming bugs, include a

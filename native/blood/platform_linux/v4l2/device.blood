@@ -1,0 +1,181 @@
+/// The system calls a video or media device node takes.
+namespace platform_linux.v4l2
+
+/// What `std::io::Error` carries in Rust: a system error, or a finding of our own.
+@derive(Eq)
+pub enum IoError { System { code: i32 }, Other { text: str } }
+
+pub const EINTR: i32 = 4
+pub const ENOENT: i32 = 2
+pub const EAGAIN: i32 = 11
+pub const EINVAL: i32 = 22
+pub const ENOSPC: i32 = 28
+pub const EPIPE: i32 = 32
+
+pub fn IoError.message(e: IoError) -> str needs { platform_linux.sys.C } {
+    match e {
+        .System { code } => platform_linux.sys.errno_text(code),
+        .Other { text } => text.clone(),
+    }
+}
+
+pub fn IoError.is_code(e: IoError, expected: i32) -> bool { e is .System { code } && code == expected }
+
+pub fn IoError.into_error(move e: IoError) -> platform_linux.Error needs { platform_linux.sys.C } {
+    match move e {
+        .System { code } => platform_linux.Error.io(.V4l2, code),
+        .Other { text } => .Io { subsystem: .V4l2, source: text },
+    }
+}
+
+/// Everything the V4L2 backends ask of the system, so tests can put a scripted device in its place.
+/// Failures are `errno` values, and interrupted calls are retried except in `poll`.
+pub shareable service Device {
+    /// Opens a node for reading and writing without blocking.
+    fn open(path: str) -> Result<i32, i32>;
+    fn close(fd: i32);
+    /// 0, or the `errno`. `argument` is the address of the struct `request` names.
+    fn ioctl(fd: i32, request: u64, argument: u64) -> i32;
+    fn map(fd: i32, bytes: u64, offset: u64) -> Result<u64, i32>;
+    fn unmap(address: u64, bytes: u64);
+    /// The events that are ready, or 0 after `timeout_ms`.
+    fn poll(fd: i32, events: i16, timeout_ms: i32) -> Result<i16, i32>;
+    /// The major and minor device number of an open node.
+    fn number(fd: i32) -> Result<(u32, u32), i32>;
+    /// The names in a directory. Names that are not UTF-8 are left out.
+    fn names(directory: str) -> Result<Vec<str>, i32>;
+}
+
+@target(os: "linux")
+pub shareable extern service Files {
+    fn opendir(path: u64) -> u64 = "opendir";
+    fn readdir(directory: u64) -> u64 = "readdir";
+    fn closedir(directory: u64) -> i32 = "closedir";
+    fn statx(fd: i32, path: u64, flags: i32, mask: u32, status: u64) -> i32 = "statx";
+}
+
+/// `d_name` in glibc's 64-bit `struct dirent`.
+priv const DIRENT_NAME: u64 = 19
+priv const AT_EMPTY_PATH: i32 = 4096
+priv const STATX_BASIC_STATS: u32 = 0x7ff
+/// `struct statx` is the same on every architecture, which `struct stat` is not.
+priv const STATX_BYTES: u64 = 256
+priv const STATX_RDEV_MAJOR: u64 = 128
+priv const STATX_RDEV_MINOR: u64 = 132
+
+pub layer Device.Live: Device needs { platform_linux.sys.C, Files } {
+    fn open(path: str) -> Result<i32, i32> {
+        let s = platform_linux.sys.Scratch.new()
+        defer s.release()
+        let name = s.put_str(path)
+        let flags = platform_linux.sys.O_RDWR | platform_linux.sys.O_CLOEXEC | platform_linux.sys.O_NONBLOCK
+        loop {
+            let fd = platform_linux.sys.C.open(name, flags, 0)
+            if fd >= 0 { return .Ok(fd) }
+            let code = platform_linux.sys.errno()
+            if code != EINTR { return .Err(code) }
+        }
+    }
+    fn close(fd: i32) { let _ = platform_linux.sys.C.close(fd) }
+    fn ioctl(fd: i32, request: u64, argument: u64) -> i32 {
+        loop {
+            if platform_linux.sys.C.ioctl(fd, request, argument) >= 0 { return 0 }
+            let code = platform_linux.sys.errno()
+            if code != EINTR { return code }
+        }
+    }
+    fn map(fd: i32, bytes: u64, offset: u64) -> Result<u64, i32> {
+        let access = platform_linux.sys.PROT_READ | platform_linux.sys.PROT_WRITE
+        let address = platform_linux.sys.C.mmap(0, bytes, access, platform_linux.sys.MAP_SHARED, fd, offset.to_i64())
+        if address == platform_linux.sys.MAP_FAILED { .Err(platform_linux.sys.errno()) } else { .Ok(address) }
+    }
+    fn unmap(address: u64, bytes: u64) { let _ = platform_linux.sys.C.munmap(address, bytes) }
+    fn poll(fd: i32, events: i16, timeout_ms: i32) -> Result<i16, i32> {
+        let fds: [platform_linux.sys.PollFd; 1] = [platform_linux.sys.PollFd { fd, events }]
+        if platform_linux.sys.C.poll(mut fds, 1, timeout_ms) < 0 { return .Err(platform_linux.sys.errno()) }
+        .Ok(fds[0].revents)
+    }
+    fn number(fd: i32) -> Result<(u32, u32), i32> {
+        let s = platform_linux.sys.Scratch.new()
+        defer s.release()
+        let status = s.reserve(STATX_BYTES)
+        if Files.statx(fd, s.put_str(""), AT_EMPTY_PATH, STATX_BASIC_STATS, status) < 0 {
+            return .Err(platform_linux.sys.errno())
+        }
+        let major = platform_linux.sys.load_u32(status + STATX_RDEV_MAJOR)
+        .Ok((major, platform_linux.sys.load_u32(status + STATX_RDEV_MINOR)))
+    }
+    fn names(directory: str) -> Result<Vec<str>, i32> {
+        let s = platform_linux.sys.Scratch.new()
+        defer s.release()
+        let stream = Files.opendir(s.put_str(directory))
+        if stream == 0 { return .Err(platform_linux.sys.errno()) }
+        let names: Vec<str> = []
+        // Null means the end or a failure, and only `errno` tells them apart.
+        let code: i32 = loop {
+            platform_linux.sys.store_i32(platform_linux.sys.C.errno_address(), 0)
+            let entry = Files.readdir(stream)
+            if entry == 0 { break platform_linux.sys.errno() }
+            let name = entry + DIRENT_NAME
+            let text = try std.bytes.to_str(platform_linux.sys.load_bytes(name, platform_linux.sys.C.strlen(name)))
+            if move text is .Ok(found) { names.push(found) }
+        }
+        let _ = Files.closedir(stream)
+        if code != 0 { return .Err(code) }
+        .Ok(names)
+    }
+}
+
+/// `ioctl` for callers that report every failure the same way.
+pub fn ioctl(fd: i32, request: u64, argument: u64) needs { Device } fails { platform_linux.v4l2.IoError } {
+    let code = Device.ioctl(fd, request, argument)
+    if code != 0 { fail IoError.System { code } }
+}
+
+/// The formats `kind` lists, in the driver's order.
+pub fn enum_formats(fd: i32, kind: u32) -> Vec<u32> needs { Device, Memory, platform_linux.sys.C } fails { IoError } {
+    let s = platform_linux.sys.Scratch.new()
+    defer s.release()
+    let formats: Vec<u32> = []
+    let address = s.reserve(std.mem.size_of<FormatDescription>())
+    for index in 0u32..256 {
+        FormatDescription { index, kind }.store(address)
+        match Device.ioctl(fd, VIDIOC_ENUM_FMT, address) {
+            0 => formats.push(FormatDescription.load(address).pixelformat),
+            EINVAL => break,
+            code => fail IoError.System { code },
+        }
+    }
+    formats
+}
+
+/// A four-character code as the kernel stores it.
+pub fn fourcc(name: [u8; 4]) -> u32 {
+    name[0].to_u32() | (name[1].to_u32() << 8) | (name[2].to_u32() << 16) | (name[3].to_u32() << 24)
+}
+
+pub fn fourcc_name(value: u32) -> str {
+    let bytes: [u8; 4] = [value.to_u8(), (value >> 8).to_u8(), (value >> 16).to_u8(), (value >> 24).to_u8()]
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The stateful and stateless drivers' plane count and queue kinds.
+@derive(Copy, Eq)
+pub struct Queues { pub output: u32, pub capture: u32 }
+
+pub fn Queues.new(multiplanar: bool) -> Queues {
+    if multiplanar {
+        Queues { output: V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, capture: V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE }
+    } else {
+        Queues { output: V4L2_BUF_TYPE_VIDEO_OUTPUT, capture: V4L2_BUF_TYPE_VIDEO_CAPTURE }
+    }
+}
+
+pub fn is_multiplanar(kind: u32) -> bool {
+    kind == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || kind == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+}
+
+/// What the node itself can do, which differs from `capabilities` when a driver has several nodes.
+pub fn Capability.effective(c: Capability) -> u32 {
+    if c.capabilities & V4L2_CAP_DEVICE_CAPS != 0 { c.device_caps } else { c.capabilities }
+}

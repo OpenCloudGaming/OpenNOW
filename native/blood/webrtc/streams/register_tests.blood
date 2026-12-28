@@ -1,0 +1,136 @@
+namespace webrtc.streams
+
+priv fn seq(n: u64) -> webrtc.rtp.SeqNo { webrtc.rtp.SeqNo.new(n) }
+
+priv fn checked_update(mut r: NackRegister, n: u64, new: bool, received: bool, start: u64, end: u64) {
+    assert r.update(seq(n)) == new
+    assert r.packets[n % NACK_WINDOW].received == received
+    assert r.active == .Some((start, end))
+    for i in 0..NACK_WINDOW {
+        let inside = false
+        for s in start..end + 1 { if s % NACK_WINDOW == i { inside = true } }
+        assert inside || (!r.packets[i].received && r.packets[i].nack_count == 0)
+    }
+}
+
+test "the window of missing packets slides" {
+    let r = NackRegister.new(.None)
+    checked_update(mut r, 10, true, true, 10, 10)
+    assert !r.accepts(seq(9)) && !r.accepts(seq(10))
+    checked_update(mut r, 9, false, false, 10, 10)
+    checked_update(mut r, 10, false, true, 10, 10)
+    checked_update(mut r, 10 + MAX_MISORDER, true, true, 11, 10 + MAX_MISORDER)
+    checked_update(mut r, 11 + MAX_MISORDER, true, true, 11, 11 + MAX_MISORDER)
+    checked_update(mut r, 12 + MAX_MISORDER, true, true, 12, 12 + MAX_MISORDER)
+    assert r.accepts(seq(13))
+    checked_update(mut r, 13, true, true, 12, 12 + MAX_MISORDER)
+    assert !r.accepts(seq(13))
+    checked_update(mut r, 13 + MAX_MISORDER, true, true, 14, 13 + MAX_MISORDER)
+    assert !r.accepts(seq(13 + MAX_MISORDER)) && r.accepts(seq(14))
+    checked_update(mut r, 14, true, false, 15, 13 + MAX_MISORDER)
+}
+
+priv fn missing(start: u64, end: u64, without: [u64]) -> Vec<webrtc.rtp.NackEntry> {
+    let r = NackRegister.new(.None)
+    for i in start..end + 1 { if !without.any(|x| x == i) { let _ = r.update(seq(i)) } }
+    r.nack_entries()
+}
+
+priv fn entry(pid: u16, blp: u16) -> webrtc.rtp.NackEntry { webrtc.rtp.NackEntry { pid, blp } }
+
+test "missing packets are named in groups of seventeen" {
+    assert missing(110, 111, []).is_empty()
+    assert missing(100, 129, []).is_empty()
+    assert missing(110, 112, [111]) == [entry(111, 0)]
+    assert missing(110, 113, [111, 112]) == [entry(111, 1)]
+    assert missing(100, 110, [102, 104]) == [entry(102, 2)]
+    assert missing(100, 125, [102, 124]) == [entry(102, 0), entry(124, 0)]
+    assert missing(100, 129, [102, 118]) == [entry(102, 0x8000)]
+    assert missing(0, 20, [2, 19]) == [entry(2, 0), entry(19, 0)]
+    assert missing(65530, 65540, [65535]) == [entry(65535, 0)]
+    assert missing(65530, 65540, [65536]) == [entry(0, 0)]
+    assert missing(65530, 65540, [65537]) == [entry(1, 0)]
+}
+
+test "a packet is asked for five times and then given up" {
+    let r = NackRegister.new(.None)
+    for i in [1u64, 3] { let _ = r.update(seq(i)) }
+    for _i in 0..5 { assert r.nack_entries() == [entry(2, 0)] }
+    assert r.nack_entries().is_empty()
+}
+
+test "a repaired gap closes, also after the window wrapped" {
+    let r = NackRegister.new(.None)
+    for i in 100..116u64 { if i != 107 { let _ = r.update(seq(i)) } }
+    assert !r.nack_entries().is_empty() && r.active == .Some((107, 115))
+    assert r.update(seq(107)) && r.nack_entries().is_empty()
+    for i in 116..3106u64 { let _ = r.update(seq(i)) }
+    assert r.active == .Some((3105, 3105))
+    for i in 3106..3116u64 { if i != 3107 { let _ = r.update(seq(i)) } }
+    assert r.active == .Some((3107, 3115))
+}
+
+test "late packets and jumps leave the right gaps" {
+    let r = NackRegister.new(.None)
+    for i in 0..2999u64 { let _ = r.update(seq(i)) }
+    for i in [3003u64, 3004, 3000, 3001] { let _ = r.update(seq(i)) }
+    assert r.nack_entries() == [entry(2999, 4)]
+
+    let q = NackRegister.new(.None)
+    for i in [2998u64, 2999, 2995] { let _ = q.update(seq(i)) }
+    for i in 3000..5995u64 { let _ = q.update(seq(i)) }
+    for i in [5996u64, 5997] { let _ = q.update(seq(i)) }
+    assert q.nack_entries()[0].pid == 5995
+
+    let huge = NackRegister.new(.None)
+    let _ = huge.update(seq(0))
+    assert huge.update(seq(18446744073709551515))
+}
+
+priv const START: u64 = 100 * webrtc.NS_PER_SEC
+
+@overflow(wrap)
+priv fn jitter_of(step: u64, first: u32, ticks: u32, rate: u32, packets: u64) -> u32 {
+    let r = ReceiverRegister.new(.None)
+    for i in 0..packets { let _ = r.update(seq(i), START + i * step, first + i.to_u32() * ticks, rate) }
+    r.jitter_in_rtp_ts()
+}
+
+test "jitter follows RFC 3550" {
+    assert jitter_of(10 * webrtc.NS_PER_MS, 1234, 900, 90_000, 4) == 0
+    assert jitter_of(120 * webrtc.NS_PER_MS, 0, 960, 48_000, 2) == 4800 / 16
+    assert jitter_of(50 * webrtc.NS_PER_MS, 1, 160, 8_000, 3) == 29
+    assert jitter_of(50 * webrtc.NS_PER_MS, 0xFFFF_FFFF - 79, 160, 8_000, 3) == 29
+
+    let r = ReceiverRegister.new(.None)
+    for i in 4..1000u64 {
+        let at = START + i * 10_000 * webrtc.NS_PER_US
+        let arrival = if i % 2 == 0 { at - 10 * webrtc.NS_PER_US } else { at + 10 * webrtc.NS_PER_US }
+        let _ = r.update(seq(i), arrival, 1234 + i.to_u32() * 900, 90_000)
+    }
+    assert (20.0 - r.jitter).abs() < 0.01
+    let report = r.reception_report()
+    assert report.is_some()
+    if report is .Some(x) { assert x.jitter == 2 }
+}
+
+test "a reception report counts the loss since the last one" {
+    let r = ReceiverRegister.new(.None)
+    assert r.reception_report().is_none()
+    for i in [10u64, 11, 12, 13, 19] { let _ = r.update(seq(i), START, 0, 90_000) }
+    let .Some(a) = r.reception_report() else { assert false }
+    assert a.fraction_lost == 128 && a.packets_lost == 5 && a.max_seq == 19 && a.jitter == 0
+    let _ = r.update(seq(20), START, 0, 90_000)
+    let .Some(b) = r.reception_report() else { assert false }
+    assert b.fraction_lost == 0 && b.packets_lost == 5
+    assert packets_lost(4, 4) == 0 && packets_lost(4, 3) == 1
+    assert packets_lost(0x1000000, 0) == 0x7fffff && packets_lost(0, 0x1000000) == 0x8000000
+}
+
+test "a register continues an earlier numbering" {
+    let r = ReceiverRegister.new(.None)
+    r.start_from(.Some(seq(70_000)))
+    assert r.max_seq() == .Some(seq(70_000)) && !r.accepts(seq(70_000)) && r.accepts(seq(70_001))
+    r.start_from(.Some(seq(90_000)))
+    assert r.max_seq() == .Some(seq(70_000)) && r.reception_report().is_none()
+}

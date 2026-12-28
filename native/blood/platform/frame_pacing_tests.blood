@@ -1,0 +1,68 @@
+namespace platform
+
+priv fn pace_at(ns: u64) -> std.time.Instant { std.time.Instant { ns } }
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.01 && b - a < 0.01 }
+
+test "a stream much faster than the display shows its newest frame at the display's rate" {
+    let pacer = LinuxFramePacer.new(360, .Some(165), false)
+    assert pacer.mode.fast_stream && pacer.decision(pace_at(0)) == LATEST
+    assert near(pacer.presentation_hz(), 165.0)
+}
+
+test "a stream that fits the display shows every frame in order" {
+    let pacer = LinuxFramePacer.new(120, .Some(165), false)
+    assert !pacer.mode.fast_stream
+    assert pacer.decision(pace_at(0)) == PacingDecision { latest: false, target_queue_depth: 0 }
+    assert near(pacer.presentation_hz(), 120.0)
+}
+
+test "the limits of a fast and of a mismatched stream are strict" {
+    let display = 120_000_000u64
+    for (stream, fast, mismatch) in [
+        (79_999_999u64, true, true), (80_000_000, false, true), (80_000_001, false, true), (89_999_999, false, true), (90_000_000, false, false)
+        (90_000_001, false, false), (179_999_999, false, false), (180_000_000, false, false), (180_000_001, false, true)
+    ] {
+        assert PacingMode.of(stream, .Some(display)) == PacingMode { interval_ns: std.num.max(stream, display), fast_stream: fast, framerate_mismatch: mismatch }
+    }
+    assert PacingMode.of(display, .None) == PacingMode { interval_ns: display, fast_stream: false, framerate_mismatch: false }
+}
+
+test "a mismatched stream shows its newest frame without changing the clock" {
+    for (stream, display) in [(240u32, 165u32), (170, 120), (60, 120)] {
+        let pacer = LinuxFramePacer.new(stream, .Some(display), false)
+        assert !pacer.mode.fast_stream && pacer.decision(pace_at(0)) == LATEST
+        assert near(pacer.presentation_hz(), std.num.min(stream, display).to_f64())
+    }
+}
+
+test "a missed deadline is not made up for with a burst" {
+    let pacer = LinuxFramePacer.new(120, .Some(120), false)
+    pacer.mark_presented(pace_at(1_000_000_000))
+    let late = 1_020_000_000u64
+    pacer.mark_presented(pace_at(late))
+    assert !pacer.is_due(pace_at(late)) && pacer.is_due(pace_at(late + 9_000_000))
+    assert pacer.decision(pace_at(late + 100_000_000)) == LATEST
+}
+
+test "lasting jitter adds a bounded delay" {
+    let pacer = LinuxFramePacer.new(120, .Some(165), false)
+    for index in 0..20u64 { pacer.observe_frame(pace_at(1_000_000_000 + index * 13_000_000), index * 8_333) }
+    let decision = pacer.decision(pace_at(1_300_000_000))
+    assert !decision.latest && decision.target_queue_depth > 0 && decision.target_queue_depth <= MAX_ADAPTIVE_DEPTH
+    // A gap or a timestamp that runs back forgets it.
+    pacer.observe_frame(pace_at(1_400_000_000), 5)
+    assert pacer.decision(pace_at(1_400_000_000)).target_queue_depth == 0
+}
+
+test "a variable refresh rate shows the newest frame at once" {
+    let pacer = LinuxFramePacer.new(120, .Some(165), true)
+    assert pacer.is_due(pace_at(5)) && pacer.decision(pace_at(5)) == LATEST
+    pacer.mark_presented(pace_at(5))
+    assert pacer.is_due(pace_at(5))
+}
+
+test "another display changes the pace once" {
+    let pacer = LinuxFramePacer.new(120, .Some(60), false)
+    assert !pacer.reconfigure(120, .Some(60)) && pacer.reconfigure(120, .Some(144)) && !pacer.mode.framerate_mismatch
+}

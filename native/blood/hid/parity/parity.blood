@@ -1,0 +1,342 @@
+/// Runs the same script of HID operations as `src/main.rs`, which drives the Rust crate, so that
+/// `compare.py` can hold the two sets of answers against each other.
+namespace hid.parity
+
+/// The words of one script line. A malformed number is a bug in the script and stops the program.
+priv struct Args {
+    words: Vec<str>
+    at: u64 = 1
+}
+
+priv fn int(mut a: Args) -> u64 {
+    a.at += 1
+    let value: Option<u64> = try std.num.parse_u64(a.words[a.at - 1])
+    assert value.is_some()
+    value ?? 0
+}
+
+priv fn axis(mut a: Args) -> i16 { int(mut a).to_i16() }
+
+priv fn hex(mut a: Args) -> Vec<u8> {
+    a.at += 1
+    std.enc.hex_decode_vec(a.words[a.at - 1]) ?? []
+}
+
+priv fn snapshot(mut a: Args) -> hid.SonySnapshot {
+    let s = hid.SonySnapshot.neutral(0, 0, 0)
+    s.slot = int(mut a).to_u8()
+    s.incarnation = int(mut a)
+    s.buttons = int(mut a).to_u16()
+    s.left_trigger = int(mut a).to_u8()
+    s.right_trigger = int(mut a).to_u8()
+    s.left_stick_x = axis(mut a)
+    s.left_stick_y = axis(mut a)
+    s.right_stick_x = axis(mut a)
+    s.right_stick_y = axis(mut a)
+    s.touchpad_click = int(mut a) != 0
+    for index in 0..2 {
+        s.contacts[index].active = int(mut a) != 0
+        s.contacts[index].x = axis(mut a)
+        s.contacts[index].y = axis(mut a)
+    }
+    s.observed_at_us = int(mut a)
+    s
+}
+
+priv fn claims(mut a: Args) -> Vec<Option<hid.SdlDeviceClaim>> {
+    let entries: Vec<Option<hid.SdlDeviceClaim>> = []
+    for _ in 0..int(mut a) {
+        if int(mut a) == 0 {
+            entries.push(.None)
+            continue
+        }
+        let slot = int(mut a).to_u8()
+        let incarnation = int(mut a)
+        let vendor = int(mut a).to_u16()
+        let product = int(mut a).to_u16()
+        entries.push(.Some(hid.SdlDeviceClaim { slot, incarnation, vendor, product }))
+    }
+    entries
+}
+
+priv fn devices(mut a: Args) -> Vec<hid.GenericDevice> {
+    let entries: Vec<hid.GenericDevice> = []
+    for _ in 0..int(mut a) {
+        let slot = int(mut a).to_u8()
+        let incarnation = int(mut a)
+        let vendor = int(mut a).to_u16()
+        let product = int(mut a).to_u16()
+        let revision = int(mut a).to_u16()
+        let interfaces: Vec<hid.GenericInterface> = []
+        for _ in 0..int(mut a) {
+            let number = int(mut a).to_u8()
+            interfaces.push(hid.GenericInterface { number, descriptor: hex(mut a) })
+        }
+        entries.push(hid.GenericDevice { slot, incarnation, vendor, product, revision, interfaces })
+    }
+    entries
+}
+
+priv fn report(mut a: Args) -> hid.GenericReport {
+    let slot = int(mut a).to_u8()
+    let incarnation = int(mut a)
+    let interface = int(mut a).to_u8()
+    let operation = int(mut a).to_u8()
+    let error = int(mut a) != 0
+    hid.GenericReport { slot, incarnation, interface, operation, error, bytes: hex(mut a) }
+}
+
+/// The variant's own name, which is all Rust's `Debug` prints.
+priv fn variant(shown: str) -> str { shown[(shown.find(".") ?? 0) + 1..].clone() }
+
+priv fn option(value: Option<u64>) -> str { if value is .Some(number) { "$number" } else { "-" } }
+
+priv fn checked(move value: Result<(), hid.GenericError>) -> str { match value { .Ok(_) => "ok", .Err(e) => e.message() } }
+
+priv fn hid_out(entries: [hid.HidOutbound]) -> str {
+    let out = ""
+    for entry in entries {
+        out.push(match entry {
+            .Attach(low_id) => "attach $low_id;"
+            .Report { low_id, bytes } => "report $low_id ${std.enc.hex_str(bytes)};"
+            .Release { low_id, bytes } => "release $low_id ${std.enc.hex_str(bytes)};"
+            .Removal(low_id) => "removal $low_id;"
+        })
+    }
+    out
+}
+
+priv fn generic_out(entry: hid.GenericOutbound) -> str {
+    match entry {
+        .Attach { request_id, device } => "attach $request_id ${device.slot} ${device.incarnation};"
+        .Detach(device_id) => "detach $device_id;"
+        .Report { device_id, interface, operation, error, bytes, slot, incarnation, release } => "report $device_id $interface $operation $error ${std.enc.hex_str(bytes)} $slot $incarnation $release;"
+    }
+}
+
+priv fn output(value: Option<hid.GenericOutput>) -> str {
+    if value is .Some(o) { "${o.slot} ${o.incarnation} ${o.interface} ${o.operation} ${std.enc.hex_str(o.bytes)}" } else { "-" }
+}
+
+priv fn built(value: Option<(u8, [u8; 64])>) -> str { if value is .Some((id, bytes)) { "$id ${std.enc.hex_str(bytes)}" } else { "-" } }
+
+priv linear struct World {
+    runtime: hid.HidRuntime
+    endpoints: Vec<hid.EndpointToken>
+    session: hid.HidSession
+    generic: hid.GenericSession
+    outgoing: Vec<hid.GenericOutbound>
+}
+
+priv fn new_world(server_mask: u32) -> World {
+    World {
+        runtime: hid.HidRuntime.new()
+        endpoints: []
+        session: hid.HidSession.new(hid.SonyCapability { server_mask })
+        generic: hid.GenericSession.new(1)
+        outgoing: []
+    }
+}
+
+priv fn release_world(move w: World) {
+    let World { runtime, .. } = move w
+    hid.HidRuntime.release(move runtime)
+}
+
+priv fn queue(mut w: World, move entries: Vec<hid.GenericOutbound>) -> str {
+    let text = ""
+    for entry in entries { text.push(generic_out(entry)) }
+    w.outgoing.append_move(entries)
+    text
+}
+
+priv fn descriptor(mut a: Args) -> str {
+    match try hid.ReportDescriptor.parse(hex(mut a)) {
+        .Err(e) => e.message()
+        .Ok(parsed) => {
+            let bytes = hex(mut a)
+            let id = match try parsed.report_id(bytes) { .Ok(id) => "$id", .Err(e) => e.message() }
+            let released = match try parsed.release(bytes) { .Ok(done) => std.enc.hex_str(done), .Err(e) => e.message() }
+            "$id $released"
+        }
+    }
+}
+
+priv fn drained(w: World, limit: u64) -> str {
+    let out = ""
+    for item in w.runtime.drain(limit) {
+        out.push(match item {
+            .Snapshot(s) => "snapshot ${s.slot} ${s.incarnation} ${s.observed_at_us};"
+            .Release { slot, incarnation, observed_at_us } => "release $slot $incarnation $observed_at_us;"
+            .Fault { slot, incarnation, observed_at_us } => "fault $slot $incarnation $observed_at_us;"
+        })
+    }
+    out
+}
+
+priv fn state(w: World) -> str {
+    let out = "${option(w.runtime.session_generation())} ${w.runtime.is_active()} ${w.runtime.pending_states()} ${w.runtime.dropped_states()} ${w.runtime.faulted_sources()}"
+    for slot in 0u8..5 {
+        let mode = match w.runtime.source_mode(slot) { .Some(.Rich) => "rich", .Some(.OrdinaryFallback) => "ordinary", .None => "-" }
+        out.push(" $mode ${w.runtime.output_admitted(slot)} ${option(w.session.attached(slot))}")
+    }
+    out.push(" ${w.session.rich_slot_mask()} ${w.runtime.inventory().rich_slot_mask()}")
+    out
+}
+
+priv fn adopted(mut w: World, entries: [Option<hid.SdlDeviceClaim>]) -> str {
+    let out = ""
+    for entry in entries {
+        let .Some(claim) = entry else { continue }
+        out.push(match try w.session.adopt(claim) {
+            .Ok(.Attached) => "attached;"
+            .Ok(.Refused) => "refused;"
+            .Ok(.Removed) => "removed;"
+            .Err(_) => "unsupported;"
+        })
+    }
+    out
+}
+
+priv fn generic_drained(mut w: World, limit: u64) -> str {
+    let out = ""
+    let items = w.runtime.generic.drain(limit)
+    for item in move items {
+        match item {
+            .Report(r) => {
+                out.push("report ${r.slot} ${r.incarnation} ${std.enc.hex_str(r.bytes)};")
+                match move w.generic.report(r.clone()) {
+                    .Some(entry) => w.outgoing.push(entry)
+                    .None => {}
+                }
+            }
+            .Release { slot, incarnation } => out.push("release $slot $incarnation;")
+            .Fault { slot, incarnation } => out.push("fault $slot $incarnation;")
+        }
+    }
+    out
+}
+
+priv fn generic_state(w: World) -> str {
+    w.runtime.generic.publish_admissions(w.generic)
+    let (capture, epoch) = w.runtime.generic.capture_state()
+    let out = "$capture $epoch ${w.runtime.generic.inventory_snapshot().1}"
+    for row in w.runtime.generic.admissions_snapshot() { out.push(" ${row.slot} ${row.incarnation} ${variant("${row.admission}")}") }
+    out
+}
+
+priv fn run(mut w: World, operation: str, mut a: Args) -> str needs { std.sys.Stdio } {
+    match operation {
+        "descriptor" => descriptor(mut a)
+        "touch" => "${hid.normalize_touch_axis(std.f32.from_bits(int(mut a).to_u32()))}"
+        "inventory" => {
+            let update = w.runtime.replace_inventory(claims(mut a))
+            "${variant("${update.outcome}")} ${update.epoch}"
+        }
+        "open" => {
+            w.endpoints.push(w.runtime.open_endpoint())
+            ""
+        }
+        "close" => {
+            let at = int(mut a)
+            if at < w.endpoints.len() { w.runtime.close_endpoint(w.endpoints[at]) }
+            ""
+        }
+        "bind" => if w.runtime.bind_session(int(mut a)) is .Some(binding) { "${binding.generation}" } else { "-" }
+        "unbind" => {
+            w.runtime.unbind_session(int(mut a))
+            ""
+        }
+        "admit" => {
+            let mask = int(mut a).to_u16()
+            "${w.runtime.set_session_admission(mask, w.runtime.inventory_epoch() + int(mut a))}"
+        }
+        "active" => {
+            w.runtime.set_active(int(mut a) != 0)
+            ""
+        }
+        "submit" => {
+            let ordinary = ""
+            let admission = w.runtime.submit_snapshot_with(snapshot(mut a), { s, bitmap => ordinary.push(" ${s.slot} $bitmap") })
+            "${variant("$admission")}$ordinary"
+        }
+        "drain" => drained(w, int(mut a))
+        "state" => state(w)
+        "session-reconcile" => {
+            let inventory = w.runtime.inventory()
+            hid_out(w.session.reconcile(inventory))
+        }
+        "session-adopt" => adopted(mut w, claims(mut a))
+        "session-retire" => hid_out(w.session.retire(int(mut a).to_u8()))
+        "session-build" => built(w.session.build_report(snapshot(mut a)))
+        "session-release" => built(w.session.release_snapshot(int(mut a).to_u8()))
+        "session-output" => {
+            let low_id = int(mut a).to_u8()
+            if w.session.take_output(hex(mut a), low_id) is .Some(r) { "${r.slot} ${r.incarnation} ${r.low_frequency} ${r.high_frequency}" } else { "-" }
+        }
+        "generic-inventory" => checked(try w.runtime.generic.replace_inventory(devices(mut a)))
+        "generic-submit" => checked(try w.runtime.generic.submit_report(report(mut a)))
+        "generic-push" => {
+            let hid.GenericReport { slot, incarnation, interface, operation: kind, error: _, bytes } = report(mut a)
+            checked(try w.runtime.generic.push_output(hid.GenericOutput { slot, incarnation, interface, operation: kind, bytes }))
+        }
+        "generic-take" => output(w.runtime.generic.take_output())
+        "generic-drain" => generic_drained(mut w, int(mut a))
+        "generic-reconcile" => {
+            let entries = w.generic.reconcile(w.runtime.generic.inventory_snapshot().0, w.runtime.generic.capture_state().0)
+            queue(mut w, entries)
+        }
+        "generic-capture" => {
+            let entries = w.generic.set_capture(int(mut a) != 0)
+            queue(mut w, entries)
+        }
+        "generic-fault" => {
+            let slot = int(mut a).to_u8()
+            let entries = w.generic.fault(slot, int(mut a))
+            queue(mut w, entries)
+        }
+        "generic-sent" => {
+            let count = std.num.min(int(mut a), w.outgoing.len())
+            for at in 0..count { w.generic.sent(w.outgoing[at]) }
+            w.outgoing = w.outgoing.slice(count, w.outgoing.len())
+            "$count"
+        }
+        "generic-response" => {
+            let request = int(mut a).to_u8()
+            let control = int(mut a).to_u8()
+            w.generic.handle_response(request, control, 0, int(mut a).to_u8())
+            ""
+        }
+        "generic-output" => {
+            let device = int(mut a).to_u8()
+            let interface = int(mut a).to_u8()
+            let kind = int(mut a).to_u8()
+            output(w.generic.output(device, interface, kind, hex(mut a)))
+        }
+        "generic-state" => generic_state(w)
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let world = new_world(5)
+    let out = std.bytes.Bytes.new()
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    let text = input.to_str() ?? ""
+    for line in text.lines() {
+        let args = Args { words: line.split(" ") }
+        if args.words[0] == "new" {
+            release_world(move world)
+            world = new_world(int(mut args).to_u32())
+        } else {
+            let operation = args.words[0].clone()
+            out.push_str(run(mut world, operation, mut args))
+        }
+        out.push_byte('\n')
+    }
+    release_world(move world)
+    if (try std.sys.Stdio.write_out(out)).is_ok() { 0 } else { 2 }
+}

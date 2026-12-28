@@ -225,6 +225,68 @@ fn feed(
     ready
 }
 
+/// Splits an Annex B stream before the parameter sets and first slice of every picture.
+fn access_units(stream: &[u8]) -> Vec<&[u8]> {
+    let mut starts = vec![];
+    let mut next = None;
+    for at in 0..stream.len() - 4 {
+        if stream[at..at + 3] != [0, 0, 1] {
+            continue;
+        }
+        let is_slice = matches!(stream[at + 3] & 0x1f, 1 | 5);
+        let first_macroblock_is_zero = stream[at + 4] & 0x80 != 0;
+        let start_code = if at > 0 && stream[at - 1] == 0 {
+            at - 1
+        } else {
+            at
+        };
+        if !is_slice {
+            next.get_or_insert(start_code);
+        } else if first_macroblock_is_zero {
+            starts.push(next.take().unwrap_or(start_code));
+        }
+    }
+    starts.push(stream.len());
+    starts
+        .windows(2)
+        .map(|unit| &stream[unit[0]..unit[1]])
+        .collect()
+}
+
+/// Decodes `units` and returns the pictures each of them released, then those of the final flush.
+fn output_per_access_unit(units: &[&[u8]], end_access_units: bool) -> Vec<Vec<u64>> {
+    let mut decoder = StatelessDecoder::<H264, _>::new(
+        TestBackend {
+            info: None,
+            observations: Default::default(),
+        },
+        BlockingMode::NonBlocking,
+    )
+    .unwrap();
+    let mut output = vec![];
+    for (index, unit) in units.iter().enumerate() {
+        let mut ready = feed(&mut decoder, index as u64, unit);
+        if end_access_units {
+            decoder.end_access_unit().unwrap();
+            ready.extend(ready_pictures(&mut decoder));
+        }
+        output.push(ready);
+    }
+    decoder.flush().unwrap();
+    output.push(ready_pictures(&mut decoder));
+    output
+}
+
+fn ready_pictures(decoder: &mut StatelessDecoder<H264, TestBackend>) -> Vec<u64> {
+    let mut ready = vec![];
+    while let Some(event) = decoder.next_event() {
+        if let DecoderEvent::FrameReady(handle) = event {
+            ready.push(handle.timestamp());
+        }
+    }
+    ready
+}
+
 fn parameter_sets(reorder: u32) -> (Rc<Sps>, Rc<Pps>, Vec<u8>) {
     let sps = SpsBuilder::new()
         .resolution(64, 64)
@@ -576,4 +638,99 @@ fn interlaced_frame_splitting_preserves_complete_frame_output() {
     let expected_frames = include_str!("../../../vendor/cros-codecs-extended/src/codec/h264/test_data/test-25fps-interlaced.h264.crc")
         .lines().count();
     assert_eq!(ready.len(), expected_frames);
+}
+
+#[test]
+fn ending_an_access_unit_outputs_its_picture_without_the_next_one() {
+    let (sps, pps, parameters) = parameter_sets(0);
+    let units = (0..20)
+        .map(|index| {
+            let mut unit = if index == 0 {
+                parameters.clone()
+            } else {
+                vec![]
+            };
+            unit.extend(slice(&sps, &pps, index % 16, (index * 2) % 16, index == 0));
+            unit
+        })
+        .collect::<Vec<_>>();
+    let units = units.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let mut expected = (0..20).map(|index| vec![index]).collect::<Vec<_>>();
+    expected.push(vec![]);
+    assert_eq!(output_per_access_unit(&units, true), expected);
+}
+
+#[test]
+fn ending_access_units_keeps_the_order_of_reordered_and_interlaced_streams() {
+    for (name, stream) in [
+        (
+            "one B picture",
+            &include_bytes!(
+                "../../../vendor/cros-codecs-extended/src/codec/h264/test_data/64x64-I-P-B-P-high.h264"
+            )[..],
+        ),
+        (
+            "25 fps",
+            include_bytes!(
+                "../../../vendor/cros-codecs-extended/src/codec/h264/test_data/test-25fps.h264"
+            ),
+        ),
+        (
+            "interlaced",
+            include_bytes!(
+                "../../../vendor/cros-codecs-extended/src/codec/h264/test_data/test-25fps-interlaced.h264"
+            ),
+        ),
+    ] {
+        let units = access_units(stream);
+        let waiting = output_per_access_unit(&units, false);
+        let ending = output_per_access_unit(&units, true);
+        assert_eq!(ending.concat(), waiting.concat(), "{name}");
+        assert_eq!(ending.concat().len(), units.len(), "{name}");
+        let released = |output: &[Vec<u64>], unit| output[..=unit].concat().len();
+        for unit in 0..units.len() {
+            assert!(
+                released(&ending, unit) >= released(&waiting, unit),
+                "{name}: access unit {unit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ending_access_units_keeps_the_two_fields_of_a_picture_together() {
+    let sps = SpsBuilder::new()
+        .resolution(64, 64)
+        .frame_mbs_only_flag(false)
+        .max_num_ref_frames(4)
+        .max_dec_frame_buffering(4)
+        .max_num_reorder_frames(0)
+        .build();
+    let (sps, pps, parameters) = encode_parameters(sps);
+    let units = (0..16)
+        .map(|field| {
+            let frame = field / 2;
+            let idr = field == 0;
+            let mut header = SliceHeaderBuilder::new(&pps)
+                .slice_type(if idr { SliceType::I } else { SliceType::P })
+                .frame_num(frame)
+                .pic_order_cnt_lsb(field)
+                .build();
+            header.field_pic_flag = true;
+            header.bottom_field_flag = field % 2 == 1;
+            let mut unit = if idr { parameters.clone() } else { vec![] };
+            unit.extend(encode_slice(
+                &sps,
+                &pps,
+                &header,
+                idr,
+                IsReference::ShortTerm,
+            ));
+            unit
+        })
+        .collect::<Vec<_>>();
+    let units = units.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let waiting = output_per_access_unit(&units, false).concat();
+    assert_eq!(waiting.len(), 8);
+    assert_eq!(output_per_access_unit(&units, true).concat(), waiting);
 }

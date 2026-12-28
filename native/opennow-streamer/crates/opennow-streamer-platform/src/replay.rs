@@ -153,6 +153,99 @@ impl Buffer {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ReplayTap {
+    enabled: AtomicBool,
+    reset: AtomicBool,
+    buffer: Mutex<Option<Buffer>>,
+}
+
+impl ReplayTap {
+    #[cfg(test)]
+    pub fn start(&self, config: ReplayBufferConfig) {
+        self.start_with_budget(config, Arc::new(AtomicUsize::new(0)));
+    }
+
+    pub fn start_with_budget(&self, config: ReplayBufferConfig, reserved: Arc<AtomicUsize>) {
+        self.stop();
+        if !config.enabled {
+            return;
+        }
+        *self
+            .buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Buffer {
+            config,
+            frames: VecDeque::new(),
+            bytes: 0,
+            origin: Instant::now(),
+            video: None,
+            audio: None,
+            latest: Duration::ZERO,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            reserved,
+        });
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    pub fn stop(&self) {
+        self.enabled.store(false, Ordering::Release);
+        if let Some(buffer) = self
+            .buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            buffer.cancelled.store(true, Ordering::Release);
+        }
+        self.reset.store(false, Ordering::Release);
+    }
+
+    pub fn publish(&self, frame: &EncodedFrame) {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut guard) = self.buffer.try_lock() else {
+            self.reset.store(true, Ordering::Release);
+            return;
+        };
+        if let Some(buffer) = guard.as_mut() {
+            if self.reset.swap(false, Ordering::AcqRel) {
+                buffer.clear();
+            }
+            buffer.push(
+                frame,
+                buffer.reserved.load(Ordering::Acquire),
+                Instant::now(),
+            );
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<ReplaySnapshot, &'static str> {
+        let mut guard = self
+            .buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let buffer = guard.as_mut().ok_or("replay-not-enabled")?;
+        if self.reset.swap(false, Ordering::AcqRel) {
+            buffer.clear();
+        }
+        if buffer.reserved.load(Ordering::Acquire) != 0 {
+            return Err("clip-already-saving");
+        }
+        if buffer.frames.is_empty() {
+            return Err("replay-not-ready");
+        }
+        buffer.reserved.store(buffer.bytes, Ordering::Release);
+        buffer.bytes = 0;
+        Ok(ReplaySnapshot {
+            frames: std::mem::take(&mut buffer.frames),
+            reserved: Arc::clone(&buffer.reserved),
+            cancelled: Arc::clone(&buffer.cancelled),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,98 +444,5 @@ mod tests {
             codec: MediaCodec::H264,
         };
         assert_eq!(clock.advance(&frame(1, true)), Some(Duration::from_secs(7)));
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct ReplayTap {
-    enabled: AtomicBool,
-    reset: AtomicBool,
-    buffer: Mutex<Option<Buffer>>,
-}
-
-impl ReplayTap {
-    #[cfg(test)]
-    pub fn start(&self, config: ReplayBufferConfig) {
-        self.start_with_budget(config, Arc::new(AtomicUsize::new(0)));
-    }
-
-    pub fn start_with_budget(&self, config: ReplayBufferConfig, reserved: Arc<AtomicUsize>) {
-        self.stop();
-        if !config.enabled {
-            return;
-        }
-        *self
-            .buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Buffer {
-            config,
-            frames: VecDeque::new(),
-            bytes: 0,
-            origin: Instant::now(),
-            video: None,
-            audio: None,
-            latest: Duration::ZERO,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            reserved,
-        });
-        self.enabled.store(true, Ordering::Release);
-    }
-
-    pub fn stop(&self) {
-        self.enabled.store(false, Ordering::Release);
-        if let Some(buffer) = self
-            .buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            buffer.cancelled.store(true, Ordering::Release);
-        }
-        self.reset.store(false, Ordering::Release);
-    }
-
-    pub fn publish(&self, frame: &EncodedFrame) {
-        if !self.enabled.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(mut guard) = self.buffer.try_lock() else {
-            self.reset.store(true, Ordering::Release);
-            return;
-        };
-        if let Some(buffer) = guard.as_mut() {
-            if self.reset.swap(false, Ordering::AcqRel) {
-                buffer.clear();
-            }
-            buffer.push(
-                frame,
-                buffer.reserved.load(Ordering::Acquire),
-                Instant::now(),
-            );
-        }
-    }
-
-    pub fn snapshot(&self) -> Result<ReplaySnapshot, &'static str> {
-        let mut guard = self
-            .buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let buffer = guard.as_mut().ok_or("replay-not-enabled")?;
-        if self.reset.swap(false, Ordering::AcqRel) {
-            buffer.clear();
-        }
-        if buffer.reserved.load(Ordering::Acquire) != 0 {
-            return Err("clip-already-saving");
-        }
-        if buffer.frames.is_empty() {
-            return Err("replay-not-ready");
-        }
-        buffer.reserved.store(buffer.bytes, Ordering::Release);
-        buffer.bytes = 0;
-        Ok(ReplaySnapshot {
-            frames: std::mem::take(&mut buffer.frames),
-            reserved: Arc::clone(&buffer.reserved),
-            cancelled: Arc::clone(&buffer.cancelled),
-        })
     }
 }

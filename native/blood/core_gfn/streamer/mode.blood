@@ -1,0 +1,189 @@
+/// Resolution and frame rate limits of an embedded session.
+namespace core_gfn.streamer
+
+/// `str::parse::<u64>`: ASCII digits after an optional `+`.
+priv fn parse_whole(text: str) -> Option<u64> {
+    let digits = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let shifted = (try value.checked_mul(10)).ok()
+        let .Some(tens) = shifted else { return .None }
+        let .Some(next) = (try tens.checked_add((c - '0').to_u64())).ok() else { return .None }
+        value = next
+    }
+    .Some(value)
+}
+
+/// `WIDTHxHEIGHT` as two numbers.
+priv fn parse_resolution(text: str) -> Option<(u64, u64)> {
+    let .Some(at) = (try text.find("x")).ok() else { return .None }
+    let .Some(width) = parse_whole(text[..at]) else { return .None }
+    let .Some(height) = parse_whole(text[at + 1..]) else { return .None }
+    .Some((width, height))
+}
+
+/// `width * height`, or `None` when it does not fit.
+priv fn pixels_of(width: u64, height: u64) -> Option<u64> { (try width.checked_mul(height)).ok() }
+
+priv fn requested_resolution_pixels(settings: core_app.json.Value) -> Option<u64> {
+    let .Some(size) = parse_resolution(settings.index("resolution").as_str() ?? "") else { return .None }
+    if size.0 == 0 || size.1 == 0 { return .None }
+    pixels_of(size.0, size.1)
+}
+
+const AUTO_AV1_MAX_PIXELS: u64 = 5120 * 2880
+
+/// Whether Auto may pick AV1 for this mode on these backends.
+priv fn auto_av1_eligible(settings: core_app.json.Value, capabilities: core_app.json.Value, hdr: bool) -> bool {
+    if core_gfn.frame_rate.snap_frame_rate(settings.index("fps").as_i64() ?? 60) > 120 { return false }
+    if settings.get("resolution").is_some() {
+        let .Some(pixels) = requested_resolution_pixels(settings) else { return false }
+        if pixels > AUTO_AV1_MAX_PIXELS { return false }
+    }
+    any_codec_entry(capabilities, { _, entry =>
+        names_codec(entry, "av1") && entry.index("available").is_true()
+            && (!hdr || entry.index("hdrSupported").is_true())
+    })
+}
+
+@derive(Copy, Eq)
+priv struct Mode {
+    width: u64
+    height: u64
+}
+
+const EMBEDDED_RESOLUTIONS: [Mode; 29] = [
+    Mode { width: 1280, height: 720 },
+    Mode { width: 1366, height: 768 },
+    Mode { width: 1600, height: 900 },
+    Mode { width: 1920, height: 1080 },
+    Mode { width: 2560, height: 1440 },
+    Mode { width: 3200, height: 1800 },
+    Mode { width: 3840, height: 2160 },
+    Mode { width: 5120, height: 2880 },
+    Mode { width: 7680, height: 4320 },
+    Mode { width: 1280, height: 800 },
+    Mode { width: 1440, height: 900 },
+    Mode { width: 1680, height: 1050 },
+    Mode { width: 1920, height: 1200 },
+    Mode { width: 2560, height: 1600 },
+    Mode { width: 3456, height: 2160 },
+    Mode { width: 3840, height: 2400 },
+    Mode { width: 1680, height: 720 },
+    Mode { width: 2560, height: 1080 },
+    Mode { width: 3440, height: 1440 },
+    Mode { width: 3840, height: 1600 },
+    Mode { width: 3840, height: 1800 },
+    Mode { width: 5120, height: 2160 },
+    Mode { width: 3840, height: 1080 },
+    Mode { width: 5120, height: 1440 },
+    Mode { width: 3640, height: 1080 },
+    Mode { width: 1024, height: 768 },
+    Mode { width: 1112, height: 834 },
+    Mode { width: 1600, height: 1200 },
+    Mode { width: 1280, height: 1024 },
+]
+
+/// H.264 stays near the historical pixel cap, with an exception for GFN's Mac 3.5K mode
+/// (3456x2160), which the official client streams as H.264.
+const H264_MAX_PIXELS: u64 = 4_953_599
+
+@derive(Copy)
+priv struct Limits {
+    width: u64
+    height: u64
+    h264: bool
+}
+
+priv fn Limits.fit(limits: Limits, width: u64, height: u64) -> bool {
+    if width > limits.width || height > limits.height { return false }
+    let .Some(pixels) = pixels_of(width, height) else { return false }
+    !limits.h264 || pixels <= H264_MAX_PIXELS || (width == 3456 && height == 2160)
+}
+
+/// The tightest decode size any usable backend reports for the resolved profile.
+priv fn decode_limits(settings: core_app.json.Value, capabilities: core_app.json.Value, codec: str) -> Limits fails { StreamerError } {
+    let limits = Limits { width: std.u64.MAX, height: std.u64.MAX, h264: codec == "h264" }
+    let color: str = settings.index("colorQuality").str_or("8bit_420")
+    let hdr = settings.index("enableHdr").is_true()
+    let backends = capabilities.index("videoBackends")
+    for i in 0..count(backends) {
+        let backend = backends.index_at(i)
+        if !backend.index("available").is_true() { continue }
+        let entries = backend.index("codecs")
+        for j in 0..count(entries) {
+            let entry = entries.index_at(j)
+            if !codec_entry_decodes(backend, entry, codec, color, hdr) { continue }
+            let reported = entry.index("maxDecodeDimensions")
+            if reported.get().is_none() { continue }
+            let width = reported.index("width").as_u64() ?? 0
+            let height = reported.index("height").as_u64() ?? 0
+            if !is_dimension(width) || !is_dimension(height) {
+                fail invalid("Embedded streamer reported invalid maximum decode dimensions")
+            }
+            limits.width = std.num.min(limits.width, width)
+            limits.height = std.num.min(limits.height, height)
+        }
+    }
+    limits
+}
+
+priv fn is_dimension(value: u64) -> bool { value >= 1 && value <= std.u32.MAX.to_u64() }
+
+/// Caps the frame rate to the codec's modes and the resolution to the decoder's limits.
+priv fn normalize_embedded_mode(
+    mut settings: core_app.json.Value,
+    capabilities: core_app.json.Value,
+    codec: str,
+    mut fallbacks: Vec<str>,
+) -> () fails { StreamerError } {
+    let label = label_of(codec)
+    if settings.index("fps").as_i64() is .Some(requested) {
+        let limited = codec == "h264" || codec == "av1"
+        let fps = core_gfn.frame_rate.snap_frame_rate(if limited { std.num.min(requested, 120) } else { requested })
+        if fps != requested {
+            let action = if fps < requested { "Capping" } else { "Normalizing" }
+            fallbacks.push("$label requested at $requested FPS. $action the frame rate at $fps FPS to a supported codec mode.")
+            settings.set("fps", core_app.json.i64(fps))
+        }
+    }
+    let limits = decode_limits(settings, capabilities, codec)?
+    let .Some(named) = settings.index("resolution").as_str() else { return }
+    let resolution = named.to_owned()
+    let .Some(size) = parse_resolution(resolution) else { return }
+    let (width, height) = size
+    if pixels_of(width, height).is_none() || limits.fit(width, height) { return }
+    let .Some(mode) = closest_mode(width, height, limits) else {
+        fail StreamerError.new(
+            "streamer_mode_unavailable",
+            "No supported resolution fits the selected decoder's limits. Select another video backend.",
+        )
+    }
+    let chosen = "${mode.width}x${mode.height}"
+    fallbacks.push("$label requested at $resolution. Using the closest supported aspect mode $chosen within the decoder's limits.")
+    settings.set("resolution", core_app.json.string(chosen))
+}
+
+/// The listed mode no larger than the request whose shape is closest to it, the largest on a tie.
+priv fn closest_mode(width: u64, height: u64, limits: Limits) -> Option<Mode> {
+    let aspect = width.to_f64() / height.to_f64()
+    let best: Option<Mode> = .None
+    let best_distance: f64 = 0.0
+    for mode in EMBEDDED_RESOLUTIONS {
+        if mode.width > width || mode.height > height || !limits.fit(mode.width, mode.height) { continue }
+        let distance = (aspect - mode.width.to_f64() / mode.height.to_f64()).abs()
+        let closer = match best {
+            .Some(b) => distance < best_distance
+                || (distance == best_distance && mode.width * mode.height > b.width * b.height)
+            .None => true
+        }
+        if closer {
+            best = .Some(mode)
+            best_distance = distance
+        }
+    }
+    best
+}

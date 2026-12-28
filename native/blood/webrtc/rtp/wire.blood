@@ -1,0 +1,23 @@
+/// Big-endian fields in packets.
+namespace webrtc.rtp
+
+priv fn get_u16(b: [u8], at: u64) -> u16 { std.bytes.load_u16_be(b, at) }
+priv fn get_u32(b: [u8], at: u64) -> u32 { std.bytes.load_u32_be(b, at) }
+priv fn get_ssrc(b: [u8], at: u64) -> Ssrc { Ssrc { value: std.bytes.load_u32_be(b, at) } }
+
+priv fn put_u16(mut b: [u8], at: u64, v: u16) {
+    b[at] = (v >> 8).to_u8()
+    b[at + 1] = v.to_u8()
+}
+
+priv fn put_u32(mut b: [u8], at: u64, v: u32) {
+    b[at] = (v >> 24).to_u8()
+    b[at + 1] = (v >> 16).to_u8()
+    b[at + 2] = (v >> 8).to_u8()
+    b[at + 3] = v.to_u8()
+}
+
+priv fn put_u64(mut b: [u8], at: u64, v: u64) {
+    put_u32(mut b, at, (v >> 32).to_u32())
+    put_u32(mut b, at + 4, v.to_u32())
+}

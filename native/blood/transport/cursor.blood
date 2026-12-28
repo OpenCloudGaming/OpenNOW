@@ -1,0 +1,126 @@
+/// Moves cursor drawing from the server to the client, and falls back when the server says nothing.
+namespace transport
+
+const CURSOR_RETRY_INTERVAL_NS: u64 = 250_000_000
+const MAX_CURSOR_ATTEMPTS: u64 = 8
+const SILENT_HOST_TIMEOUT_NS: u64 = 3_000_000_000
+
+pub fn valid_cursor_channel_message(bytes: [u8]) -> bool {
+    if bytes.len() < 7 || bytes[0] > 1 { return false }
+    let length_at = 5 + bytes[4].to_u64()
+    if bytes.len() < length_at + 2 { return false }
+    let image_length = std.bytes.load_u16_le(bytes, length_at).to_u64()
+    let image_end = length_at + 2 + image_length
+    if bytes.len() < image_end { return false }
+    let rest = bytes.len() - image_end
+    (rest == 0 || rest == 4 || rest == 6) && (bytes[0] != 0 || (bytes[4] == 0 && image_length == 0))
+}
+
+const COMMAND_SYSTEM_CURSOR: u16 = 0x010f
+const COMMAND_BITMAP_CURSOR: u16 = 0x0110
+
+/// A cursor notification found at `start..end` of a control message.
+@derive(Eq)
+pub struct NvstServerCursorMessage {
+    pub command: u16
+    pub start: u64
+    pub end: u64
+    pub cursor_id: Option<u32> = .None
+    pub position: Option<(u16, u16)> = .None
+    pub visible: Option<bool> = .None
+    /// For the platform cursor: type, id, hotspot x and y, empty MIME type and image, then the
+    /// position if there is one. Id 0 selects locked input, so it is passed on as it came. A bitmap
+    /// cursor has its own pixel layout and none of this.
+    pub normalized: Option<Vec<u8>> = .None
+}
+
+pub fn server_cursor_messages(bytes: [u8]) -> Vec<NvstServerCursorMessage> {
+    let updates: Vec<NvstServerCursorMessage> = []
+    let start: u64 = 0
+    while bytes.len() - start >= 4 {
+        let command = std.bytes.load_u16_le(bytes, start)
+        let end = start + 4 + std.bytes.load_u16_le(bytes, start + 2).to_u64()
+        if end > bytes.len() { break }
+        let payload = bytes[start + 4..end]
+        if command == COMMAND_SYSTEM_CURSOR && payload.len() >= 4 {
+            let id = std.bytes.load_u32_le(payload, 0)
+            let update = NvstServerCursorMessage { command, start, end, cursor_id: .Some(id) }
+            if payload.len() >= 8 { update.position = .Some((std.bytes.load_u16_le(payload, 4), std.bytes.load_u16_le(payload, 6))) }
+            if payload.len() > 8 { update.visible = .Some(payload[8] != 0) }
+            if id <= 0xff {
+                let normalized: Vec<u8> = [0, id.to_u8(), 0, 0, 0, 0, 0]
+                if payload.len() >= 8 { normalized.push_bytes(payload[4..8]) }
+                update.normalized = .Some(move normalized)
+            }
+            updates.push(move update)
+        } else if command == COMMAND_BITMAP_CURSOR && payload.len() >= 8 {
+            updates.push(NvstServerCursorMessage { command, start, end })
+        }
+        start = end
+    }
+    updates
+}
+
+@derive(Copy, Eq)
+pub enum CursorCommand {
+    Capture { enabled: bool }
+    Tracking
+}
+
+@derive(Copy)
+enum CaptureState {
+    Inactive
+    Waiting { deadline: u64, retry_at: u64, attempts: u64 }
+    Disabling { retry_at: u64, attempts: u64, silent: bool }
+    Local
+    Exhausted
+}
+
+@derive(Copy)
+pub struct NvstCursorCapture { state: CaptureState = .Inactive }
+
+pub fn NvstCursorCapture.activate(mut c: NvstCursorCapture, now: u64) {
+    c.state = .Waiting { deadline: now + SILENT_HOST_TIMEOUT_NS, retry_at: now + CURSOR_RETRY_INTERVAL_NS, attempts: 1 }
+}
+
+pub fn NvstCursorCapture.reset(mut c: NvstCursorCapture) { c.state = .Inactive }
+
+/// The server sent a cursor, so the client can draw it.
+pub fn NvstCursorCapture.notify(mut c: NvstCursorCapture, now: u64) {
+    if c.state is .Waiting { .. } { c.state = .Disabling { retry_at: now, attempts: 0, silent: false } }
+}
+
+/// Sends what is due. Returns true once, when the server has been told to stop drawing the cursor.
+pub fn NvstCursorCapture.update(mut c: NvstCursorCapture, now: u64, send: |CursorCommand| -> bool) -> bool needs { protocol.log.LogSink } {
+    if c.state is .Waiting { deadline, .. } && now >= deadline {
+        c.state = .Disabling { retry_at: now, attempts: 0, silent: true }
+    }
+    match c.state {
+        .Waiting { deadline, retry_at, attempts } => {
+            if attempts >= MAX_CURSOR_ATTEMPTS || now < retry_at { return false }
+            let capture_sent = send(.Capture { enabled: true })
+            let tracking_sent = send(.Tracking)
+            protocol.log.LogSink.stderr("NVST cursor feature retry: attempt=${attempts + 1} captureSent=$capture_sent trackingSent=$tracking_sent")
+            c.state = .Waiting { deadline, retry_at: now + CURSOR_RETRY_INTERVAL_NS, attempts: attempts + 1 }
+        }
+        .Disabling { retry_at, attempts, silent } => {
+            if now < retry_at { return false }
+            let attempt = attempts + 1
+            let sent = send(.Capture { enabled: false })
+            let reason = if silent { "silent-host-timeout" } else { "cursor-notification" }
+            protocol.log.LogSink.stderr("NVST cursor capture tx: command=0x0308 enabled=false reason=$reason attempt=$attempt queued=$sent")
+            if sent {
+                c.state = .Local
+                return true
+            }
+            if attempt == MAX_CURSOR_ATTEMPTS {
+                protocol.log.LogSink.stderr("NVST cursor capture disable retries exhausted; retaining server-composited cursor until reactivation")
+                c.state = .Exhausted
+            } else {
+                c.state = .Disabling { retry_at: now + CURSOR_RETRY_INTERVAL_NS, attempts: attempt, silent }
+            }
+        }
+        .Inactive | .Local | .Exhausted => {}
+    }
+    false
+}

@@ -1,0 +1,76 @@
+/// The client identity CloudMatch requests carry in their headers.
+namespace core_gfn.cloudmatch
+
+const LCARS_CLIENT_ID: str = "ec7e38d4-03af-4b58-b131-cfb0495903ab"
+const GFN_CLIENT_VERSION: str = "2.0.87.131"
+const DESKTOP_BROWSER_USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+
+priv fn on_windows() -> bool { std.os.target() is .Windows }
+
+priv fn on_macos() -> bool { std.os.target() is .MacOs }
+
+priv fn platform_name(settings: core_app.json.Value) -> str {
+    if setting_bool(settings, "identifyAsSteamDeck", false) { return "SteamOS" }
+    if on_windows() { "Windows" } else if on_macos() { "MacOSX" } else { "Linux" }
+}
+
+priv fn device_os() -> str { if on_windows() { "WINDOWS" } else if on_macos() { "MACOS" } else { "LINUX" } }
+
+priv fn device_make() -> str { if on_macos() { "Apple" } else { "UNKNOWN" } }
+
+priv fn bifrost_user_agent() -> str {
+    let platform = if on_windows() { "Windows NT 10.0" } else if on_macos() { "MacOSX" } else { "Linux" }
+    "GFN-PC/30.0 ($platform) BifrostClientSDK/4.9 (38495286)"
+}
+
+/// Replaces a header in place, or adds it at the end.
+priv fn set_header(mut headers: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..headers.len() {
+        if headers[i].0 == name {
+            headers[i] = (name.clone(), value.clone())
+            return
+        }
+    }
+    headers.push((name.clone(), value.clone()))
+}
+
+/// `HeaderValue::from_str` refuses control characters except tab.
+priv fn checked_header(mut headers: Vec<(str, str)>, name: str, value: str) -> () fails { core_gfn.gfn.ServiceError } {
+    let bytes: [u8] = value
+    for c in bytes { if (c < ' ' && c != '\t') || c == 127 { fail invalid("Invalid CloudMatch header value") } }
+    set_header(mut headers, name, value)
+}
+
+priv fn cloudmatch_headers(token: str, device_id: str) -> Vec<(str, str)> fails { core_gfn.gfn.ServiceError } {
+    let headers: Vec<(str, str)> = []
+    let user_agent = bifrost_user_agent()
+    set_header(mut headers, "user-agent", user_agent)
+    checked_header(mut headers, "authorization", "GFNJWT $token")?
+    set_header(mut headers, "content-type", "text/plain")
+    set_header(mut headers, "nv-client-id", LCARS_CLIENT_ID)
+    set_header(mut headers, "nv-client-streamer", "NVIDIA-CLASSIC")
+    set_header(mut headers, "nv-client-type", "NATIVE")
+    set_header(mut headers, "nv-client-version", GFN_CLIENT_VERSION)
+    set_header(mut headers, "nv-device-os", device_os())
+    set_header(mut headers, "nv-device-type", "DESKTOP")
+    set_header(mut headers, "nv-device-make", device_make())
+    set_header(mut headers, "nv-device-model", "UNKNOWN")
+    checked_header(mut headers, "x-device-id", device_id)?
+    set_header(mut headers, "x-nv-client-identity", user_agent)
+    headers
+}
+
+/// A native client identity can provision an RTSPS-only seat even when the request asks for
+/// WebRTC. NVIDIA WebRTC create and resume requests present the desktop browser instead.
+priv fn apply_session_client_identity(auth: core_gfn.gfn.AuthSession, mut body: core_app.json.Value, mut headers: Vec<(str, str)>) {
+    if !core_services.text.trim(auth.provider.code).eq_ignore_ascii_case("NVIDIA") || !reported_webrtc_session(body) { return }
+    set_member(mut body, "sessionRequestData", "clientPlatformName", core_app.json.string("browser"))
+    set_header(mut headers, "user-agent", DESKTOP_BROWSER_USER_AGENT)
+    set_header(mut headers, "x-nv-client-identity", DESKTOP_BROWSER_USER_AGENT)
+    set_header(mut headers, "content-type", "application/json")
+    set_header(mut headers, "nv-browser-type", "CHROME")
+    set_header(mut headers, "nv-client-streamer", "WEBRTC")
+    set_header(mut headers, "nv-client-type", "BROWSER")
+    set_header(mut headers, "nv-device-os", "WINDOWS")
+    set_header(mut headers, "nv-device-make", "UNKNOWN")
+}

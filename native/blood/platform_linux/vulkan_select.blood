@@ -1,0 +1,120 @@
+/// Which Vulkan device to use, and which this build refuses.
+namespace platform_linux
+
+/// What the user asked for through the environment.
+@derive(Copy)
+pub struct VulkanDevicePreferences {
+    pub device_index: Option<u64> = .None
+    pub vendor_id: Option<u32> = .None
+    pub nv_prime: bool = false
+    pub dri_prime: bool = false
+}
+
+/// Reads the values of `OPENNOW_VK_DEVICE_INDEX`, `OPENNOW_VK_VENDOR_ID`,
+/// `__NV_PRIME_RENDER_OFFLOAD` and `DRI_PRIME`. A value that does not parse counts as unset.
+pub fn VulkanDevicePreferences.parse(index: Option<str>, vendor: Option<str>, nv_prime: Option<str>, dri_prime: Option<str>) -> VulkanDevicePreferences {
+    let id = trimmed(vendor)
+    let hex = id.starts_with("0x") || id.starts_with("0X")
+    let parsed = if hex { parse_unsigned(id, 2, 16, std.u32.MAX.to_u64()) } else { parse_unsigned(id, 0, 10, std.u32.MAX.to_u64()) }
+    VulkanDevicePreferences {
+        device_index: parse_unsigned(trimmed(index), 0, 10, std.u64.MAX)
+        vendor_id: match parsed { .Some(value) => .Some(value.to_u32()), .None => .None }
+        nv_prime: trimmed(nv_prime) == "1"
+        dri_prime: trimmed(dri_prime) == "1"
+    }
+}
+
+pub fn VulkanDevicePreferences.from_env() -> VulkanDevicePreferences needs { sys.C } {
+    VulkanDevicePreferences.parse(
+        sys.env(c"OPENNOW_VK_DEVICE_INDEX"),
+        sys.env(c"OPENNOW_VK_VENDOR_ID"),
+        sys.env(c"__NV_PRIME_RENDER_OFFLOAD"),
+        sys.env(c"DRI_PRIME"),
+    )
+}
+
+/// `str::trim`, which drops all Unicode whitespace; empty for an unset value.
+priv fn trimmed(value: Option<str>) -> str {
+    let .Some(text) = value else { return "" }
+    let from: u64 = 0
+    while from < text.len() {
+        let next = std.text.decode_char(text, from)
+        if !std.text.is_whitespace(next.c) { break }
+        from += next.len
+    }
+    let to: u64 = text.len()
+    while to > from {
+        let start = std.text.char_start_before(text, to)
+        if !std.text.is_whitespace(std.text.decode_char(text, start).c) { break }
+        to = start
+    }
+    let part: view str = text[from..to]
+    part.to_owned()
+}
+
+/// Rust's `from_str_radix` on `text` from byte `from`: an optional `+`, then digits, at most `max`.
+priv fn parse_unsigned(text: str, from: u64, radix: u64, max: u64) -> Option<u64> {
+    let at = from
+    if at < text.len() && std.text.byte(text, at) == '+' { at += 1 }
+    if at >= text.len() { return .None }
+    let value: u64 = 0
+    while at < text.len() {
+        let c = std.text.byte(text, at)
+        let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+            else { radix }
+        if digit >= radix || value > (max - digit) / radix { return .None }
+        value = value * radix + digit
+        at += 1
+    }
+    .Some(value)
+}
+
+/// False for a software device in a hardware-only build. `device_type` is a `VkPhysicalDeviceType`.
+pub fn physical_device_allowed(device_type: i32) -> bool {
+    !HARDWARE_ONLY
+        || device_type == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        || device_type == vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+        || device_type == vk.PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU
+}
+
+priv fn any_queue(queues: [vk.QueueFamilyProperties], flag: u32) -> bool {
+    queues.any { q => q.queue_flags & flag != 0 }
+}
+
+pub fn has_video_decode_queue(queues: [vk.QueueFamilyProperties]) -> bool {
+    any_queue(queues, vk.QUEUE_VIDEO_DECODE_BIT_KHR)
+}
+
+/// Ranks a device for the shared Vulkan device; the highest score wins. Reads the user's overrides
+/// from the environment on every call.
+pub fn score_physical_device(index: u64, properties: vk.PhysicalDeviceProperties, queues: [vk.QueueFamilyProperties]) -> i64 needs { sys.C } {
+    score_physical_device_with_preferences(index, properties, queues, VulkanDevicePreferences.from_env())
+}
+
+pub fn score_physical_device_with_preferences(index: u64, properties: vk.PhysicalDeviceProperties, queues: [vk.QueueFamilyProperties], preferences: VulkanDevicePreferences) -> i64 {
+    let discrete = properties.device_type == vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+    let score: i64 = 0
+    if preferences.device_index == .Some(index) { score += 100_000 }
+    if preferences.vendor_id == .Some(properties.vendor_id) { score += 50_000 }
+    if preferences.nv_prime && properties.vendor_id == 0x10de { score += 20_000 }
+    if preferences.dri_prime && (discrete || properties.vendor_id != 0x8086) { score += 15_000 }
+
+    if discrete { score += 3_000 }
+    else if properties.device_type == vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU { score += 500 }
+    else if properties.device_type == vk.PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU { score += 200 }
+    else if properties.device_type == vk.PHYSICAL_DEVICE_TYPE_CPU { score -= 1_000 }
+
+    if !any_queue(queues, vk.QUEUE_GRAPHICS_BIT) { return score - 50_000 }
+    let decode = has_video_decode_queue(queues)
+    let compute = any_queue(queues, vk.QUEUE_COMPUTE_BIT)
+    if decode { score += 1_500 }
+    if compute { score += 500 }
+    if any_queue(queues, vk.QUEUE_TRANSFER_BIT) { score += 200 }
+
+    // Qt needs a graphics queue of its own: a second one in the family, or native work that can
+    // run entirely on other families.
+    let spare = queues.any { q => q.queue_flags & vk.QUEUE_GRAPHICS_BIT != 0 && q.queue_count > 1 }
+    if spare || (compute && decode) { score + 2_000 } else { score - 5_000 }
+}

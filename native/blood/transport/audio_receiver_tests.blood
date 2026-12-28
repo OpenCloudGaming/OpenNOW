@@ -1,0 +1,212 @@
+/// Tests from `nvst_audio_tests.rs`.
+namespace transport
+
+priv fn track() -> NvstAudioTrack { NvstAudioTrack { payload_type: OPUS_PAYLOAD_TYPE, clock_rate_hz: 48_000, channels: 2, mid: "audio", ssrc: .None } }
+
+priv fn plain(sequence: u16) -> AudioPacket { audio_packet(sequence, sequence.to_u32() * 240) }
+
+priv fn red(sequence: u16, timestamp: u32, redundant_blocks: u64) -> AudioPacket {
+    let payload: Vec<u8> = []
+    for back in 0..redundant_blocks {
+        let offset = (redundant_blocks - back) * 240
+        payload.push(0x80 | OPUS_PAYLOAD_TYPE)
+        payload.push((offset >> 6).to_u8())
+        payload.push(((offset & 0x3f) << 2).to_u8())
+        payload.push(1)
+    }
+    payload.push(OPUS_PAYLOAD_TYPE)
+    for index in 0..redundant_blocks + 1 { payload.push(index.to_u8()) }
+    let packet = audio_packet(sequence, timestamp)
+    packet.payload_type = RED_PAYLOAD_TYPE
+    packet.payload = move payload
+    packet
+}
+
+priv fn received(mut r: NvstAudioReceiver, move packet: AudioPacket) -> Vec<EncodedMediaFrame> fails { NvstDropReason } {
+    let frames: Vec<EncodedMediaFrame> = []
+    r.depacketize(track(), move packet, mut frames)?
+    for f in frames { assert f.ssrc is .Some(_) && f.mid == "audio" && f.codec == "opus" }
+    frames
+}
+
+/// `!` before a frame that follows a gap, then its timestamp.
+priv fn shape(frames: Vec<EncodedMediaFrame>) -> str {
+    let out = ""
+    for f in frames { out.push(if f.contiguous { " ${f.rtp_timestamp}" } else { " !${f.rtp_timestamp}" }) }
+    out
+}
+
+test "jitter reorders before red loss recovery without replaying originals" {
+    let jitter = AudioJitterBuffer.new(48_000)
+    let r = NvstAudioReceiver {}
+    for sequence in [10u16, 12, 11] { jitter.push(plain(sequence), ORIGIN) }
+    let frames: Vec<EncodedMediaFrame> = []
+    while jitter.pop(ORIGIN + 100 * NS_PER_MS) is .Some(packet) { r.depacketize(track(), move packet, mut frames)? }
+    assert shape(frames) == " 2400 2640 2880"
+    jitter.push(plain(11), ORIGIN)
+    assert jitter.pop(ORIGIN + 100 * NS_PER_MS).is_none()
+}
+
+test "ordered audio preserves payload and sender metadata" {
+    let r = NvstAudioReceiver {}
+    for sequence in 10u16..13 {
+        let packet = plain(sequence)
+        packet.payload = [0xf8, 0xff, 0xfe]
+        let frames = received(mut r, move packet)?
+        assert frames.len() == 1
+        assert frames[0].payload == [0xf8, 0xff, 0xfe]
+        assert frames[0].frame_index is .None && frames[0].sender_timing is .None && !frames[0].keyframe
+        assert frames[0].rtp_timestamp == sequence.to_u64() * 240 && frames[0].clock_rate_hz == 48_000
+        assert frames[0].channels == .Some(2) && frames[0].received_at_us == 1234
+        assert frames[0].contiguous && frames[0].ssrc == .Some(42)
+    }
+}
+
+test "late originals and duplicates never replay recovered audio or rewind sequence" {
+    let r = NvstAudioReceiver {}
+    let _ = received(mut r, red(10, 2_400, 1))?
+    assert shape(received(mut r, red(12, 2_880, 1))?) == " 2640 2880"
+    for sequence in [11u16, 12, 10] { assert received(mut r, red(sequence, sequence.to_u32() * 240, 1))?.is_empty() }
+    assert shape(received(mut r, red(13, 3_120, 1))?) == " 3120"
+}
+
+test "partial red recovery marks the gap before the first recovered packet" {
+    let r = NvstAudioReceiver {}
+    let _ = received(mut r, red(10, 2_400, 1))?
+    let frames = received(mut r, red(14, 3_360, 2))?
+    assert shape(frames) == " !2880 3120 3360"
+    for i in 0..3 { assert frames[i].payload == [i.to_u8()] }
+}
+
+test "gaps beyond red capacity remain discontinuous and bounded" {
+    for blocks in [0u64, MAX_REDUNDANT_AUDIO_BLOCKS] {
+        let r = NvstAudioReceiver {}
+        let _ = received(mut r, red(10, 2_400, 0))?
+        let frames = received(mut r, red(20_000, 4_800_000, blocks))?
+        assert frames.len() == blocks + 1 && !frames[0].contiguous
+        for i in 1..frames.len() { assert frames[i].contiguous }
+    }
+}
+
+test "burst losses stay measurable from the preserved timestamps" {
+    let r = NvstAudioReceiver {}
+    let sequence: u16 = 1_000
+    let _ = received(mut r, red(sequence, 240_000, 0))?
+    for jump in [2u16, 4, 6, 20] {
+        sequence += jump
+        assert shape(received(mut r, plain(sequence))?) == " !${sequence.to_u32() * 240}"
+    }
+    assert received(mut r, plain(sequence + 1))?[0].contiguous
+}
+
+test "redundantly recovered packets are never flagged for concealment" {
+    let r = NvstAudioReceiver {}
+    let _ = received(mut r, red(40, 9_600, 0))?
+    assert shape(received(mut r, red(44, 10_560, 3))?) == " 9840 10080 10320 10560"
+    let partly = NvstAudioReceiver {}
+    let _ = received(mut partly, red(40, 9_600, 0))?
+    assert shape(received(mut partly, red(44, 10_560, 2))?) == " !10080 10320 10560"
+}
+
+test "sequence and timestamp wrap preserve recovery order" {
+    let r = NvstAudioReceiver {}
+    let _ = received(mut r, red(65_534, 0xffff_ffff - 239, 0))?
+    assert shape(received(mut r, red(1, 480, 2))?) == " 0 240 480"
+    assert received(mut r, red(65_535, 0, 0))?.is_empty()
+    assert received(mut r, red(2, 720, 1))?.len() == 1
+    let wrapped = NvstAudioReceiver {}
+    let _ = received(mut wrapped, red(10, 0xffff_ffff - 479, 0))?
+    assert shape(received(mut wrapped, red(12, 0, 1))?) == " ${0xffff_ffffu64 - 239} 0"
+}
+
+test "malformed red does not prevent recovery from the next packet" {
+    let r = NvstAudioReceiver {}
+    let _ = received(mut r, red(10, 2_400, 0))?
+    let malformed = plain(11)
+    malformed.payload_type = RED_PAYLOAD_TYPE
+    malformed.payload = [0xff]
+    let refused = try received(mut r, move malformed)
+    assert refused is .Err(reason) && reason == .MalformedRedAudio
+    assert shape(received(mut r, red(12, 2_880, 1))?) == " 2640 2880"
+}
+
+test "red payloads that run past their end are refused" {
+    let opus = OPUS_PAYLOAD_TYPE
+    let lead = 0x80u8 | opus
+    let bad: Vec<Vec<u8>> = [
+        [], [opus], [96, 1], [lead, 0, 0], [lead, 0, 0, 1], [lead, 0, 0, 0, opus, 1], [lead, 0, 0, 2, opus, 1], [lead, 0, 0, 1, opus, 1], [0x80 | 96, 0, 0, 1, opus, 1, 2],
+    ]
+    for payload in bad { assert parse_red_opus(payload) is .None }
+    let longest = Vec.filled<u8>(1 + MAX_OPUS_PACKET_BYTES, opus)
+    assert parse_red_opus(longest) == .Some(RedOpusPayload { redundant: [], primary: 1 })
+    longest.push(0)
+    assert parse_red_opus(longest) is .None
+    let nine: Vec<u8> = []
+    for _ in 0..9u64 { nine.push_bytes([lead, 0, 0, 1]) }
+    nine.push_bytes([opus, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+    assert parse_red_opus(nine) is .None
+    assert parse_red_opus(nine[4..]) is .Some(eight) && eight.redundant.len() == 8
+}
+
+test "consumer backpressure marks the next recovered frame not the primary" {
+    let r = NvstAudioReceiver {}
+    let frames: Vec<EncodedMediaFrame> = []
+    for (sequence, blocks) in [(10u16, 0u64), (11, 0), (13, 1), (14, 0)] { r.depacketize(track(), red(sequence, sequence.to_u32() * 240, blocks), mut frames)? }
+    assert shape(frames) == " 2400 2640 2880 3120 3360"
+    let queue = std.sync.Channel.new<EncodedMediaFrame>(1)
+    let consumer = queue.sink()
+    let index: u64 = 0
+    for frame in frames {
+        if index == 4 { queue.close() }
+        let result = try r.deliver(consumer, frame.clone())
+        match index {
+            1 => { assert result == .Err(.MediaConsumerBackpressured); assert queue.try_recv() is .Ok(first) && first.contiguous }
+            2 | 3 => { assert result.is_ok(); assert queue.try_recv() is .Ok(next) && next.contiguous == (index == 3) && next.ssrc == .Some(42) }
+            4 => assert result == .Err(.MediaConsumerClosed)
+            _ => assert result.is_ok()
+        }
+        index += 1
+    }
+    std.sync.Sink.release(move consumer)
+    std.sync.Channel.release(move queue)
+}
+
+test "a new source starts a discontinuous sequence baseline" {
+    let r = NvstAudioReceiver {}
+    let _ = received(mut r, red(100, 24_000, 0))?
+    for sequence in [1u16, 2] {
+        let packet = plain(sequence)
+        packet.ssrc = 43
+        let frames = received(mut r, move packet)?
+        assert frames.len() == 1 && frames[0].contiguous == (sequence == 2) && frames[0].ssrc == .Some(43)
+    }
+}
+
+priv fn rtp_from(ssrc: u32, payload_type: u8) -> Vec<u8> {
+    let datagram: Vec<u8> = [0x80, payload_type, 0, 0, 0, 0, 0, 0]
+    datagram.push_u32_be(ssrc)
+    datagram
+}
+
+test "rejected audio ssrcs do not fill admission or evict authenticated streams" {
+    provide { webrtc.Native } {
+        let rtc = webrtc.RtcConfig.new().set_rtp_mode(true).build(ORIGIN)?
+        defer rtc.free()
+        rtc.declare_media(webrtc.media.Mid.from_str("audio"), .Audio)
+        let streams = NvstAudioStreams {}
+        for ssrc in 1u32..10_001 {
+            assert streams.admit(mut rtc, track(), rtp_from(ssrc, OPUS_PAYLOAD_TYPE))
+            assert rtc.has_stream_rx(webrtc.rtp.Ssrc.new(ssrc))
+            streams.finish_poll(mut rtc)
+            assert !rtc.has_stream_rx(webrtc.rtp.Ssrc.new(ssrc))
+        }
+        assert streams.authenticated.is_empty()
+        let pinned = track()
+        pinned.ssrc = .Some(42)
+        assert !streams.admit(mut rtc, pinned, rtp_from(10_000, OPUS_PAYLOAD_TYPE))
+        assert !streams.admit(mut rtc, pinned, rtp_from(42, 96))
+        assert !streams.admit(mut rtc, track(), rtp_from(0, OPUS_PAYLOAD_TYPE))
+        assert streams.admit(mut rtc, pinned, rtp_from(42, RED_PAYLOAD_TYPE))
+        streams.finish_poll(mut rtc)
+    }
+}

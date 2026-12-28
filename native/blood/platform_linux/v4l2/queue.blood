@@ -1,0 +1,219 @@
+/// One side of a memory-to-memory decoder: its MMAP buffers and what the driver holds.
+namespace platform_linux
+
+@derive(Copy)
+struct V4l2Mapping { address: u64, length: u64 }
+
+struct V4l2Buffer { planes: Vec<V4l2Mapping>, queued: bool = false }
+
+/// How much of a plane the driver filled: picture data runs from `offset` to `used`.
+@derive(Copy, Eq)
+struct V4l2Payload { used: u64, offset: u64 }
+
+struct V4l2Dequeued { index: u64, flags: u32, timestamp_us: u64, payloads: Vec<V4l2Payload> }
+
+/// C memory for one buffer or event argument, with a buffer's planes after it. One block serves
+/// every call the decoder makes per frame.
+const V4L2_ARGUMENT_BYTES: u64 = 704
+priv const PLANES_OFFSET: u64 = 192
+
+/// `fd` and `arguments` belong to the decoder. The mappings belong to the queue.
+linear struct V4l2Queue {
+    fd: i32
+    kind: u32
+    arguments: u64
+    buffers: Vec<V4l2Buffer>
+    streaming: bool
+}
+
+fn V4l2Queue.new(fd: i32, kind: u32, arguments: u64) -> V4l2Queue {
+    V4l2Queue { fd, kind, arguments, buffers: [], streaming: false }
+}
+
+/// An `ioctl` whose failure ends the decoder's operation.
+fn v4l2_ioctl(fd: i32, request: u64, address: u64) needs { Host } fails { Error } {
+    let code = v4l2.Device.ioctl(fd, request, address)
+    if code != 0 { fail Error.io(.V4l2, code) }
+}
+
+/// Unmaps every buffer. The driver keeps its memory until `free_buffers`.
+fn V4l2Queue.unmap(mut q: V4l2Queue) needs { Host } {
+    for buffer in q.buffers { for plane in buffer.planes { v4l2.Device.unmap(plane.address, plane.length) } }
+    q.buffers.clear()
+}
+
+fn V4l2Queue.release(move q: V4l2Queue) needs { Host } {
+    q.unmap()
+    let V4l2Queue { .. } = move q
+}
+
+/// Asks the driver for `count` buffers and maps what it gives.
+fn V4l2Queue.allocate(mut q: V4l2Queue, count: u32) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = v4l2.RequestBuffers { count, kind: q.kind, memory: v4l2.V4L2_MEMORY_MMAP }.put(mut s)
+    v4l2_ioctl(q.fd, v4l2.VIDIOC_REQBUFS, address)?
+    let granted = v4l2.RequestBuffers.load(address).count
+    if granted < 2 { fail Error.backend(.V4l2, "driver allocated only $granted MMAP buffers") }
+    for index in 0..granted {
+        // The buffer is in the queue before its planes are mapped, so a failure unmaps them too.
+        q.buffers.push(V4l2Buffer { planes: [] })
+        if (try q.map_planes(index)) is .Err(e) {
+            q.unmap()
+            fail e
+        }
+    }
+}
+
+priv fn V4l2Queue.map_planes(mut q: V4l2Queue, index: u32) needs { Host } fails { Error } {
+    let multiplanar = v4l2.is_multiplanar(q.kind)
+    let request = v4l2.Buffer { index, kind: q.kind, memory: v4l2.V4L2_MEMORY_MMAP }
+    if multiplanar {
+        request.length = v4l2.VIDEO_MAX_PLANES
+        request.m = q.clear_planes()
+    }
+    request.store(q.arguments)
+    v4l2_ioctl(q.fd, v4l2.VIDIOC_QUERYBUF, q.arguments)?
+    let answer = v4l2.Buffer.load(q.arguments)
+    let count = if multiplanar { answer.length.to_u64() } else { 1 }
+    if (try validate_plane_count(count)) is .Err(e) { fail e.into_error() }
+    for plane in 0..count {
+        // An offset is the low half of the union in either struct.
+        let found = if multiplanar { q.load_plane(plane) } else { v4l2.Plane { length: answer.length, m: answer.m } }
+        let length = found.length.to_u64()
+        let address = match v4l2.Device.map(q.fd, length, found.m & 0xffff_ffff) {
+            .Ok(address) => address,
+            .Err(code) => fail Error.io(.V4l2, code),
+        }
+        if address == 0 {
+            v4l2.Device.unmap(address, length)
+            fail Error.backend(.V4l2, "MMAP returned a null address")
+        }
+        q.buffers[index.to_u64()].planes.push(V4l2Mapping { address, length })
+    }
+}
+
+priv fn V4l2Queue.plane_address(q: V4l2Queue, plane: u64) -> u64 {
+    q.arguments + PLANES_OFFSET + plane * std.mem.size_of<v4l2.Plane>()
+}
+
+priv fn V4l2Queue.load_plane(q: V4l2Queue, plane: u64) -> v4l2.Plane needs { Host } {
+    v4l2.Plane.load(q.plane_address(plane))
+}
+
+/// Zeroes the plane array and returns its address.
+priv fn V4l2Queue.clear_planes(q: V4l2Queue) -> u64 needs { Host } {
+    for plane in 0..v4l2.VIDEO_MAX_PLANES.to_u64() { v4l2.Plane {}.store(q.plane_address(plane)) }
+    q.plane_address(0)
+}
+
+/// Hands buffer `index` to the driver. `bytes_used` is the size of compressed input.
+fn V4l2Queue.enqueue(mut q: V4l2Queue, index: u64, bytes_used: Option<u64>, timestamp_us: u64) needs { Host } fails { Error } {
+    let request = v4l2.Buffer {
+        index: index.to_u32()
+        kind: q.kind
+        memory: v4l2.V4L2_MEMORY_MMAP
+        seconds: (timestamp_us / 1_000_000).to_i64()
+        microseconds: (timestamp_us % 1_000_000).to_i64()
+    }
+    let used = (bytes_used ?? 0).to_u32()
+    let count = q.buffers[index].planes.len()
+    if v4l2.is_multiplanar(q.kind) {
+        request.length = count.to_u32()
+        request.m = q.clear_planes()
+        for plane in 0..count {
+            let length = q.buffers[index].planes[plane].length.to_u32()
+            v4l2.Plane { length, bytesused: if plane == 0 { used } else { 0 } }.store(q.plane_address(plane))
+        }
+    } else {
+        request.length = q.buffers[index].planes[0].length.to_u32()
+        request.bytesused = used
+    }
+    request.store(q.arguments)
+    v4l2_ioctl(q.fd, v4l2.VIDIOC_QBUF, q.arguments)?
+    q.buffers[index].queued = true
+}
+
+/// Takes back a buffer the driver finished with. Marking it is the caller's, who checks the index.
+fn V4l2Queue.dequeue(q: V4l2Queue) -> V4l2Dequeued needs { Host } fails { v4l2.IoError } {
+    let planes = if q.buffers.is_empty() { 1 } else { q.buffers[0].planes.len() }
+    validate_plane_count(planes)?
+    let multiplanar = v4l2.is_multiplanar(q.kind)
+    let request = v4l2.Buffer { kind: q.kind, memory: v4l2.V4L2_MEMORY_MMAP }
+    if multiplanar {
+        request.length = planes.to_u32()
+        request.m = q.clear_planes()
+    }
+    request.store(q.arguments)
+    v4l2.ioctl(q.fd, v4l2.VIDIOC_DQBUF, q.arguments)?
+    let answer = v4l2.Buffer.load(q.arguments)
+    let payloads: Vec<V4l2Payload> = []
+    if multiplanar {
+        validate_plane_count(answer.length.to_u64())?
+        if answer.length != planes { fail v4l2.IoError.Other { text: "driver changed buffer plane count" } }
+        for plane in 0..planes {
+            let found = q.load_plane(plane)
+            payloads.push(V4l2Payload { used: found.bytesused.to_u64(), offset: found.data_offset.to_u64() })
+        }
+    } else {
+        payloads.push(V4l2Payload { used: answer.bytesused.to_u64(), offset: 0 })
+    }
+    V4l2Dequeued { index: answer.index.to_u64(), flags: answer.flags, timestamp_us: buffer_timestamp_us(answer), payloads }
+}
+
+/// The buffer's time in microseconds, or the largest value when it does not fit.
+priv fn buffer_timestamp_us(b: v4l2.Buffer) -> u64 {
+    let seconds = b.seconds.to_u64()
+    let microseconds = std.num.max(b.microseconds, 0).to_u64()
+    if seconds > (std.u64.MAX - microseconds) / 1_000_000 { return std.u64.MAX }
+    seconds * 1_000_000 + microseconds
+}
+
+fn validate_plane_count(count: u64) fails { v4l2.IoError } {
+    if count == 0 || count > v4l2.VIDEO_MAX_PLANES {
+        fail v4l2.IoError.Other { text: "driver returned invalid buffer plane count" }
+    }
+}
+
+/// A corrupt buffer means the decoder lost a reference picture. `queue` names the side.
+fn V4l2Dequeued.check_error(b: V4l2Dequeued, queue: str) fails { Error } {
+    if b.flags & v4l2.V4L2_BUF_FLAG_ERROR != 0 {
+        fail .ReferenceLost {
+            subsystem: .V4l2
+            reason: "driver reported corrupt $queue buffer ${b.index} at timestamp ${b.timestamp_us}us; decoder reference recovery is required"
+        }
+    }
+}
+
+/// Whether a capture buffer holds a picture; the last buffer of a drain is often empty.
+fn V4l2Dequeued.has_frame(b: V4l2Dequeued) -> bool fails { Error } {
+    b.check_error("capture")?
+    if b.payloads.any({ p => p.offset > p.used }) {
+        fail Error.invalid("capture buffer has invalid plane payload bounds")
+    }
+    b.payloads.any({ p => p.used > p.offset })
+}
+
+fn V4l2Queue.start(mut q: V4l2Queue) needs { Host } fails { Error } {
+    sys.store_u32(q.arguments, q.kind)
+    v4l2_ioctl(q.fd, v4l2.VIDIOC_STREAMON, q.arguments)?
+    q.streaming = true
+}
+
+fn V4l2Queue.stop(mut q: V4l2Queue) needs { Host } fails { Error } {
+    let code = q.request_stop()
+    if code != 0 { fail Error.io(.V4l2, code) }
+    q.streaming = false
+}
+
+/// 0, or the `errno`. The driver forgets every buffer it held.
+fn V4l2Queue.request_stop(q: V4l2Queue) -> i32 needs { Host } {
+    sys.store_u32(q.arguments, q.kind)
+    v4l2.Device.ioctl(q.fd, v4l2.VIDIOC_STREAMOFF, q.arguments)
+}
+
+/// Lets the driver free its buffers, which must be unmapped first. 0, or the `errno`.
+fn V4l2Queue.free_buffers(q: V4l2Queue) -> i32 needs { Host } {
+    v4l2.RequestBuffers { kind: q.kind, memory: v4l2.V4L2_MEMORY_MMAP }.store(q.arguments)
+    v4l2.Device.ioctl(q.fd, v4l2.VIDIOC_REQBUFS, q.arguments)
+}

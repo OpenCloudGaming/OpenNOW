@@ -1,0 +1,172 @@
+/// Fills libva's H.264 buffers from parsed headers.
+namespace platform_linux.vaapi
+
+priv const ZIGZAG_4X4: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+priv const ZIGZAG_8X8: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// `level_idc` of level 3.1.
+priv const LEVEL_3_1: u8 = 31
+
+/// The profile libva should decode `s` with, or `.None` when it has none.
+pub fn va_profile(s: platform_linux.h264.Sps) -> Option<i32> {
+    match s.profile_idc {
+        66 => if s.constraint_set0_flag { .Some(PROFILE_H264_CONSTRAINED_BASELINE) } else { .None },
+        77 => .Some(PROFILE_H264_MAIN),
+        88 => if s.constraint_set1_flag { .Some(PROFILE_H264_MAIN) } else { .None },
+        100 | 110 | 122 => .Some(PROFILE_H264_HIGH),
+        _ => .None,
+    }
+}
+
+/// `surface` is where the picture was decoded.
+priv fn picture(p: platform_linux.h264.RefPicture, surface: u32) -> PictureH264 {
+    let flags: u32 = match p.reference {
+        .None => 0,
+        .ShortTerm => PICTURE_H264_SHORT_TERM_REFERENCE,
+        .LongTerm => PICTURE_H264_LONG_TERM_REFERENCE,
+    }
+    flags |= match p.field { .Frame => 0, .Top => PICTURE_H264_TOP_FIELD, .Bottom => PICTURE_H264_BOTTOM_FIELD }
+    PictureH264 {
+        picture_id: surface
+        frame_idx: p.frame_idx
+        flags
+        top_field_order_cnt: p.top_field_order_cnt
+        bottom_field_order_cnt: p.bottom_field_order_cnt
+    }
+}
+
+priv fn bit(set: bool, at: u32) -> u32 { if set { 1 << at } else { 0 } }
+
+@overflow(wrap)
+priv fn height_in_mbs_minus1(s: platform_linux.h264.Sps) -> u16 {
+    ((s.pic_height_in_map_units_minus1 + 1) << (if s.frame_mbs_only_flag { 0 } else { 1 })) - 1
+}
+
+/// What the start of a picture says about it. `surface_of` finds where a picture was decoded.
+pub struct PictureStart {
+    pub current: platform_linux.h264.RefPicture
+    pub references: Vec<platform_linux.h264.RefPicture>
+    pub field_pic_flag: bool
+    pub frame_num: u16
+    pub is_reference: bool
+}
+
+pub fn picture_parameters(start: PictureStart, pps: platform_linux.h264.Pps, surface_of: Option<u64> -> u32) -> PictureParameterBufferH264 {
+    let sps = pps.sps
+    let frames: [PictureH264; 16] = [PictureH264 {}; 16]
+    for i in 0..std.num.min(start.references.len(), 16) {
+        frames[i] = picture(start.references[i], surface_of(start.references[i].picture))
+    }
+    PictureParameterBufferH264 {
+        curr_pic: picture(start.current, surface_of(start.current.picture))
+        reference_frames: frames
+        picture_width_in_mbs_minus1: sps.pic_width_in_mbs_minus1
+        picture_height_in_mbs_minus1: height_in_mbs_minus1(sps)
+        bit_depth_luma_minus8: sps.bit_depth_luma_minus8
+        bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8
+        num_ref_frames: sps.max_num_ref_frames
+        seq_fields: sps.chroma_format_idc.to_u32()
+            | bit(sps.separate_colour_plane_flag, 2)
+            | bit(sps.gaps_in_frame_num_value_allowed_flag, 3)
+            | bit(sps.frame_mbs_only_flag, 4)
+            | bit(sps.mb_adaptive_frame_field_flag, 5)
+            | bit(sps.direct_8x8_inference_flag, 6)
+            // MinLumaBiPredSize8x8 (A.3.3.2).
+            | bit(sps.level_idc >= LEVEL_3_1, 7)
+            | sps.log2_max_frame_num_minus4.to_u32() << 8
+            | sps.pic_order_cnt_type.to_u32() << 12
+            | sps.log2_max_pic_order_cnt_lsb_minus4.to_u32() << 14
+            | bit(sps.delta_pic_order_always_zero_flag, 18)
+        pic_init_qp_minus26: pps.pic_init_qp_minus26
+        pic_init_qs_minus26: pps.pic_init_qs_minus26
+        chroma_qp_index_offset: pps.chroma_qp_index_offset
+        second_chroma_qp_index_offset: pps.second_chroma_qp_index_offset
+        pic_fields: bit(pps.entropy_coding_mode_flag, 0)
+            | bit(pps.weighted_pred_flag, 1)
+            | pps.weighted_bipred_idc.to_u32() << 2
+            | bit(pps.transform_8x8_mode_flag, 4)
+            | bit(start.field_pic_flag, 5)
+            | bit(pps.constrained_intra_pred_flag, 6)
+            | bit(pps.bottom_field_pic_order_in_frame_present_flag, 7)
+            | bit(pps.deblocking_filter_control_present_flag, 8)
+            | bit(pps.redundant_pic_cnt_present_flag, 9)
+            | bit(start.is_reference, 10)
+        frame_num: start.frame_num
+    }
+}
+
+pub fn iq_matrix(pps: platform_linux.h264.Pps) -> IqMatrixBufferH264 {
+    let out = IqMatrixBufferH264 {}
+    for i in 0..6 {
+        for at in 0..16 { out.scaling_list_4x4[i][ZIGZAG_4X4[at].to_u64()] = pps.scaling_lists_4x4[i][at] }
+    }
+    for i in 0..2 {
+        for at in 0..64 { out.scaling_list_8x8[i][ZIGZAG_8X8[at].to_u64()] = pps.scaling_lists_8x8[i][at] }
+    }
+    out
+}
+
+priv fn reference_list(list: Vec<platform_linux.h264.RefPicture>, surface_of: Option<u64> -> u32) -> [PictureH264; 32] {
+    let out: [PictureH264; 32] = [PictureH264 {}; 32]
+    for i in 0..std.num.min(list.len(), 32) { out[i] = picture(list[i], surface_of(list[i].picture)) }
+    out
+}
+
+/// The weights of the first `count` references, and zeros elsewhere.
+priv fn active_weights(w: platform_linux.h264.PredWeights, count: u64, chroma: bool) -> platform_linux.h264.PredWeights {
+    let out = platform_linux.h264.PredWeights {}
+    for i in 0..count {
+        out.luma_weight[i] = w.luma_weight[i]
+        out.luma_offset[i] = w.luma_offset[i]
+        if chroma {
+            out.chroma_weight[i] = w.chroma_weight[i]
+            out.chroma_offset[i] = w.chroma_offset[i]
+        }
+    }
+    out
+}
+
+/// `size` is the length of the NAL unit from its header byte on.
+pub fn slice_parameters(
+    h: platform_linux.h264.SliceHeader, size: u64, pps: platform_linux.h264.Pps,
+    list0: Vec<platform_linux.h264.RefPicture>, list1: Vec<platform_linux.h264.RefPicture>, surface_of: Option<u64> -> u32
+) -> SliceParameterBufferH264 {
+    let bipredicted = pps.weighted_bipred_idc == 1 && h.slice_type == .B
+    let weighted0 = (pps.weighted_pred_flag && h.slice_type is .P | .Sp) || bipredicted
+    let chroma = pps.sps.chroma_array_type() != 0
+    let l0 = active_weights(h.pred_weight_table.l0, if weighted0 { h.num_ref_idx_l0_active_minus1.to_u64() + 1 } else { 0 }, chroma)
+    let l1 = active_weights(h.pred_weight_table.l1, if bipredicted { h.num_ref_idx_l1_active_minus1.to_u64() + 1 } else { 0 }, chroma)
+    SliceParameterBufferH264 {
+        slice_data_size: size.to_u32()
+        slice_data_bit_offset: h.header_bit_size.to_u16()
+        first_mb_in_slice: h.first_mb_in_slice.to_u16()
+        slice_type: h.slice_type.number()
+        direct_spatial_mv_pred_flag: bit(h.direct_spatial_mv_pred_flag, 0).to_u8()
+        num_ref_idx_l0_active_minus1: h.num_ref_idx_l0_active_minus1
+        num_ref_idx_l1_active_minus1: h.num_ref_idx_l1_active_minus1
+        cabac_init_idc: h.cabac_init_idc
+        slice_qp_delta: h.slice_qp_delta
+        disable_deblocking_filter_idc: h.disable_deblocking_filter_idc
+        slice_alpha_c0_offset_div2: h.slice_alpha_c0_offset_div2
+        slice_beta_offset_div2: h.slice_beta_offset_div2
+        ref_pic_list0: reference_list(list0, surface_of)
+        ref_pic_list1: reference_list(list1, surface_of)
+        luma_log2_weight_denom: h.pred_weight_table.luma_log2_weight_denom
+        chroma_log2_weight_denom: h.pred_weight_table.chroma_log2_weight_denom
+        luma_weight_l0_flag: bit(weighted0, 0).to_u8()
+        luma_weight_l0: l0.luma_weight
+        luma_offset_l0: l0.luma_offset
+        chroma_weight_l0_flag: bit(weighted0 && chroma, 0).to_u8()
+        chroma_weight_l0: l0.chroma_weight
+        chroma_offset_l0: l0.chroma_offset
+        luma_weight_l1_flag: bit(bipredicted, 0).to_u8()
+        luma_weight_l1: l1.luma_weight
+        luma_offset_l1: l1.luma_offset
+        chroma_weight_l1_flag: bit(bipredicted && chroma, 0).to_u8()
+        chroma_weight_l1: l1.chroma_weight
+        chroma_offset_l1: l1.chroma_offset
+    }
+}

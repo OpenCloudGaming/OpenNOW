@@ -1,0 +1,23 @@
+/// Accounts as the app may see them. Their saved form is `core_app.credential_vault.session_text`.
+namespace core_gfn.gfn
+
+pub fn LoginProvider.to_value(provider: LoginProvider) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("idpId", core_app.json.string(provider.idp_id))
+        .with("code", core_app.json.string(provider.code))
+        .with("displayName", core_app.json.string(provider.display_name))
+        .with("streamingServiceUrl", core_app.json.string(provider.streaming_service_url))
+        .with("priority", core_app.json.i64(provider.priority))
+        .into_value()
+}
+
+/// The session as the app may see it: the account and its provider, never a token.
+pub fn AuthSession.public(session: AuthSession) -> core_app.json.Value {
+    let user = core_app.json.Object.new()
+        .with("userId", core_app.json.string(session.user.user_id))
+        .with("displayName", core_app.json.string(session.user.display_name))
+        .with("membershipTier", core_app.json.string(session.user.membership_tier))
+    if session.user.email is .Some(email) { let _ = user.insert("email", core_app.json.string(email)) }
+    if session.user.avatar_url is .Some(url) { let _ = user.insert("avatarUrl", core_app.json.string(url)) }
+    core_app.json.Object.new().with("user", move user.into_value()).with("provider", session.provider.to_value()).into_value()
+}

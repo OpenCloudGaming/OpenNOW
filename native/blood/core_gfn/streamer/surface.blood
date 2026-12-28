@@ -1,0 +1,70 @@
+/// Where the streamer draws.
+namespace core_gfn.streamer
+
+@derive(Copy)
+priv struct Rect {
+    x: i64
+    y: i64
+    width: u64
+    height: u64
+}
+
+priv fn Rect.value(r: Rect) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("x", core_app.json.i64(r.x))
+        .with("y", core_app.json.i64(r.y))
+        .with("width", core_app.json.u64(r.width))
+        .with("height", core_app.json.u64(r.height))
+        .into_value()
+}
+
+/// A checked surface from the shell's description; `None` stands for a visible window of
+/// `fallback_size` at the origin.
+priv fn normalize_surface(
+    raw: Option<view core_app.json.Value>,
+    fallback_size: (u64, u64),
+) -> core_app.json.Value fails { StreamerError } {
+    let .Some(value) = raw else {
+        let whole = Rect { x: 0, y: 0, width: fallback_size.0, height: fallback_size.1 }.value()
+        let assumed = core_app.json.Object.new().with("rect", whole.clone()).with("screenRect", whole).into_value()
+        return checked_surface(assumed)?
+    }
+    checked_surface(value)?
+}
+
+priv fn checked_surface(value: core_app.json.Value) -> core_app.json.Value fails { StreamerError } {
+    if !value.is_object() { fail invalid("streamer surface must be an object") }
+    let local = value.index("rect")
+    let reported = value.index("screenRect")
+    if !reported.is_object() && !local.is_object() { fail invalid("streamer surface requires screenRect") }
+    let screen = parse_rect(if reported.is_object() { reported } else { local }, "screenRect")?
+    let rect = if local.is_object() { parse_rect(local, "rect")? } else {
+        Rect { x: 0, y: 0, width: screen.width, height: screen.height }
+    }
+    let scale = value.index("deviceScaleFactor").as_f64() ?? 1.0
+    let in_range = scale >= 0.5 && scale <= 8.0
+    if !in_range { fail invalid("streamer surface scale is out of range") }
+    let normalized = core_app.json.Object.new()
+        .with("rect", rect.value())
+        .with("screenRect", screen.value())
+        .with("visible", core_app.json.bool(value.index("visible").as_bool() ?? true))
+        .with("deviceScaleFactor", core_app.json.f64(scale))
+    let handle = value.index("windowHandle").str_or("")
+    if !handle.is_empty() && handle.len() <= 512 {
+        let _ = normalized.insert("windowHandle", core_app.json.string(handle))
+    }
+    normalized.into_value()
+}
+
+priv fn parse_rect(value: core_app.json.Ref, label: str) -> Rect fails { StreamerError } {
+    let width = value.index("width").as_u64() ?? 0
+    if width < 64 || width > 16_384 { fail invalid("streamer $label width is out of range") }
+    let height = value.index("height").as_u64() ?? 0
+    if height < 64 || height > 16_384 { fail invalid("streamer $label height is out of range") }
+    let x = value.index("x").as_i64() ?? 0
+    let y = value.index("y").as_i64() ?? 0
+    if x < -100_000 || x > 100_000 || y < -100_000 || y > 100_000 {
+        fail invalid("streamer $label position is out of range")
+    }
+    Rect { x, y, width, height }
+}

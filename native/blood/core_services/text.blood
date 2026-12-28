@@ -1,0 +1,115 @@
+/// The `char` and `str` rules of Rust's standard library that the ported modules rely on.
+namespace core_services.text
+
+/// `char::is_whitespace`: Unicode's `White_Space` property.
+pub fn is_whitespace(c: u32) -> bool {
+    if c < 128 { return c == ' ' || (c >= '\t' && c <= '\r') }
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028
+        || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// `char::is_control`: general category `Cc`.
+pub fn is_control(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+}
+
+/// `str::trim`.
+pub fn trim(s: str) -> view str {
+    let from: u64 = 0
+    let to: u64 = 0
+    let seen = false
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        let next = at + decoded.len
+        if !is_whitespace(decoded.c) {
+            if !seen { from = at }
+            seen = true
+            to = next
+        }
+        at = next
+    }
+    s[from..to]
+}
+
+/// The next word of `str::split_whitespace` at or after `at`, as a byte range; `at` moves past it.
+pub fn next_word(s: str, mut at: u64) -> Option<(u64, u64)> {
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        if !is_whitespace(decoded.c) { break }
+        at += decoded.len
+    }
+    if at >= s.len() { return .None }
+    let from = at
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        if is_whitespace(decoded.c) { break }
+        at += decoded.len
+    }
+    .Some((from, at))
+}
+
+/// `s.chars().take(limit).collect::<String>()`.
+pub fn take_chars(s: str, limit: u64) -> str {
+    let at: u64 = 0
+    let taken: u64 = 0
+    while at < s.len() && taken < limit {
+        at += std.text.decode_char(s, at).len
+        taken += 1
+    }
+    s[0..at].clone()
+}
+
+/// Whether ASCII-lowercase `needle` stands at byte `at` of `s`, ignoring ASCII case in `s`.
+pub fn matches_fold(s: str, at: u64, needle: str) -> bool {
+    if at > s.len() || needle.len() > s.len() - at { return false }
+    for i in 0..needle.len() {
+        if std.text.ascii_lower(s.byte(at + i)) != needle.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether `s.to_ascii_lowercase()[from..]` contains ASCII-lowercase `needle`.
+pub fn contains_fold(s: str, needle: str, from: u64) -> bool {
+    let at = from
+    while at + needle.len() <= s.len() {
+        if matches_fold(s, at, needle) { return true }
+        at += 1
+    }
+    false
+}
+
+/// The first `limit` characters of `s` that are not control characters.
+pub fn without_controls(s: str, limit: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    let taken: u64 = 0
+    while at < s.len() && taken < limit {
+        let decoded = std.text.decode_char(s, at)
+        if !is_control(decoded.c) {
+            out.push(s[at..at + decoded.len])
+            taken += 1
+        }
+        at += decoded.len
+    }
+    out
+}
+
+/// `percent_encoding::utf8_percent_encode` with the control characters, everything outside ASCII and
+/// the bytes of `also` encoded.
+pub fn percent_encode(s: str, also: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    for b in bytes {
+        if b < 0x20 || b >= 0x7F || std.bytes.find_byte_opt(also, b).is_some() {
+            out.push("%")
+            out.push(std.text.ascii_upper_str(std.text.fmt_hex_u64(b.to_u64(), 2)))
+        } else { out.push_byte(b) }
+    }
+    out
+}
+
+/// The bytes the `url` crate encodes in a path segment, beside those [[percent_encode]] always does.
+pub const PATH_SEGMENT: str = " \"#<>?^`{}/%"
+/// The same for a user name or password.
+pub const USERINFO: str = " \"#<>?^`{}/:;=@[\\]|"

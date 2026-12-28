@@ -1,0 +1,207 @@
+/// A TCP connection, plain or under TLS, whose every wait has a deadline and can be cancelled.
+namespace base.net
+
+/// What [[Stream]], HTTP and WebSocket need. Every member works from any thread.
+pub bundle Online = {
+    base.crypto.Native,
+    base.tls.Native,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.TlsRoots,
+    std.sys.Threads,
+    Detach,
+    SystemSettings,
+}
+
+/// The layers behind [[Online]], for a program's root or a test: `provide { base.net.Live } { .. }`.
+pub bundle Live = {
+    base.crypto.Native,
+    base.tls.Native,
+    std.sys.Net.Live,
+    std.sys.Dns.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.TlsRoots.Live,
+    std.sys.Threads.Live,
+    Detach,
+    SystemSettings,
+}
+
+/// What a program needs next to the standard host services: `provide { std.sys.Host, base.net.WithHost } { .. }`.
+pub bundle WithHost = {
+    base.crypto.Native,
+    base.tls.Native,
+    std.sys.Threads.Live,
+    Detach,
+    SystemSettings,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    TimedOut
+    Cancelled
+    /// The host name does not resolve.
+    Dns
+    /// No address answered.
+    Connect(std.sys.IoKind)
+    Io(std.sys.IoKind)
+    Tls(str)
+}
+
+/// The monotonic time by which something must finish, or never.
+@derive(Copy, Eq, Show)
+pub struct Deadline { priv at: Option<u64> }
+
+pub fn Deadline.never() -> Deadline { Deadline { at: .None } }
+
+pub fn Deadline.after(d: std.time.Duration) -> Deadline needs { std.sys.Clock } {
+    let ns = if d.ns < 0 { 0u64 } else { d.ns.to_u64() }
+    Deadline { at: .Some(std.sys.Clock.now().wrapping_add(ns)) }
+}
+
+pub fn Deadline.after_opt(d: Option<std.time.Duration>) -> Deadline needs { std.sys.Clock } {
+    match d { .Some(x) => Deadline.after(x), .None => Deadline.never() }
+}
+
+pub fn Deadline.earlier(a: Deadline, b: Deadline) -> Deadline {
+    match (a.at, b.at) {
+        (.Some(x), .Some(y)) => Deadline { at: .Some(std.num.min(x, y)) }
+        (.Some(_), .None) => a
+        (.None, _) => b
+    }
+}
+
+/// Nanoseconds left: `None` for never, `Some(0)` once it has passed.
+pub fn Deadline.left(d: Deadline) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(at) = d.at else { return .None }
+    let now = std.sys.Clock.now()
+    .Some(if at > now { at - now } else { 0 })
+}
+
+pub fn Deadline.passed(d: Deadline) -> bool needs { std.sys.Clock } { d.left() is .Some(0) }
+
+/// How long one wait lasts before the cancel check runs again.
+const SLICE_NS: u64 = 25_000_000
+
+/// How long an address gets before the next one starts alongside it (RFC 8305).
+const STAGGER_NS: u64 = 300_000_000
+
+pub fn strip_brackets(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Read {
+    /// This many bytes were appended.
+    Data(u64)
+    /// The peer finished sending.
+    Closed
+}
+
+pub linear struct Stream {
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    priv waiting_for: std.sys.Interest
+    priv events: Vec<std.sys.PollEvent>
+    priv tls: Option<base.tls.Conn>
+    /// The TLS layer under `tls`, when an HTTPS proxy carries an HTTPS connection.
+    priv outer: Option<base.tls.Conn>
+    priv incoming: std.bytes.Bytes
+    priv sealed: std.bytes.Bytes
+    priv outgoing: std.bytes.Bytes
+    priv sent: u64
+    priv remote: std.sys.SocketAddr
+}
+
+priv fn io(e: std.sys.IoError) -> Error {
+    match e.kind { .TimedOut => .TimedOut, kind => .Io(kind) }
+}
+
+/// Connects to the first address that answers. Later addresses start 300 ms apart while earlier ones
+/// are still trying, so one dead address family does not cost the whole deadline.
+pub fn Stream.connect(addresses: Vec<std.sys.SocketAddr>, deadline: Deadline, cancelled: () -> bool) -> Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let dial = Dial { pending: Vec.new_linear<Attempt>(), last: .NotFound }
+    let result = try race_addresses(mut dial, addresses, deadline, cancelled)
+    let Dial { pending, .. } = move dial
+    Vec.drain_with(move pending) { move a => { let Attempt { fd, .. } = move a; std.sys.Net.close_quiet(move fd) } }
+    match move result {
+        .Ok(won) => { let Attempt { fd, remote } = move won; Stream.wrap(move fd, remote)? }
+        .Err(e) => fail e
+    }
+}
+
+priv linear struct Attempt { fd: std.os.Fd, remote: std.sys.SocketAddr }
+priv linear struct Dial { pending: Vec<Attempt>, last: std.sys.IoKind }
+
+priv fn race_addresses(mut dial: Dial, addresses: Vec<std.sys.SocketAddr>, deadline: Deadline, cancelled: () -> bool) -> Attempt needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let next: u64 = 0
+    let start_next_at: u64 = 0
+    loop {
+        if cancelled() { fail .Cancelled }
+        if deadline.passed() { fail .TimedOut }
+        let now = std.sys.Clock.now()
+        if next < addresses.len() && (dial.pending.is_empty_linear() || now >= start_next_at) {
+            let remote = addresses[next]
+            next += 1
+            start_next_at = now + STAGGER_NS
+            match try std.sys.Net.connect_start(remote) {
+                .Ok(started) => match move started {
+                    .Connected { fd } => return Attempt { fd: move fd, remote }
+                    .InProgress { fd } => dial.pending.push_linear(Attempt { fd: move fd, remote })
+                }
+                .Err(e) => { dial.last = e.kind }
+            }
+            continue
+        }
+        if dial.pending.is_empty_linear() { fail .Connect(dial.last) }
+        let wait = std.num.min(deadline.left() ?? SLICE_NS, SLICE_NS)
+        match first_writable(dial.pending, wait)? {
+            .None => {}
+            .Some(i) => {
+                let done = dial.pending.swap_remove(i) catch { std.NotFound { .. } => fail .Connect(dial.last) }
+                match try std.sys.Net.connect_finish(done.fd) {
+                    .Ok(_) => return move done
+                    .Err(e) => {
+                        dial.last = e.kind
+                        let Attempt { fd, .. } = move done
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn first_writable(pending: Vec<Attempt>, wait_ns: u64) -> Option<u64> needs { std.sys.Poll } fails { Error } {
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io(e) }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    for i in 0..pending.len_linear() {
+        try { std.sys.Poll.register_fd(mut poller, pending.view_linear()[i].fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Writable))? } catch { e => fail io(e) }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))? } catch { e => fail io(e) }
+    if n == 0 { .None } else { .Some(events[0].token.raw) }
+}
+
+/// Takes over a connected socket and makes it non-blocking.
+pub fn Stream.wrap(move fd: std.os.Fd, remote: std.sys.SocketAddr) -> Stream needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match try set_up(fd) {
+        .Ok(poller) => Stream {
+            fd: move fd, poller, waiting_for: std.sys.Interest.of(.Readable), events: [], tls: .None, outer: .None
+            incoming: std.bytes.Bytes.new(), sealed: std.bytes.Bytes.new(), outgoing: std.bytes.Bytes.new(), sent: 0, remote
+        }
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+}
+
+priv fn set_up(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poller = std.sys.Poll.open()?
+        errdefer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        poller
+    } catch { e => fail io(e) }
+}

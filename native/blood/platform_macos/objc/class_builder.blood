@@ -1,0 +1,329 @@
+/// Linear Objective-C `ClassBuilder`: subclass `NSObject`, `NSView` or `NSAccessibilityElement` from
+/// Blood with ivars, instance and class methods and protocols, then register it, without a `.m` file.
+///
+/// `ClassBuilder` is `linear`: an unregistered class pair is ended exactly once, by `register_class`
+/// or `dispose_class`, so it cannot leak, register twice, or take an ivar after registration.
+/// Every handle keeps its word `priv`; an `Imp` comes only from a `std.ffi.CFn` (an `@c_symbol`
+/// address), and the operations that trust an Objective-C ABI fact Blood cannot check (an IMP's
+/// signature matching its type encoding, an ivar's layout) need `std.Unsafe`.
+namespace objc;
+
+/// Why a `ClassBuilder` step or lookup was refused.
+@derive(Copy, Eq, Show)
+pub enum ClassError {
+    /// A class, ivar or protocol name that is empty or holds a NUL byte.
+    InvalidName,
+    /// A type encoding that is empty or holds a NUL byte.
+    InvalidTypes,
+    /// An ivar alignment that is not a power of two in `1..=65536`.
+    InvalidAlignment,
+    /// An `Imp` whose address is `NULL`.
+    NullImp,
+    /// A class of that name already exists.
+    AlreadyExists,
+    /// The runtime answered `NO`: the ivar, method or protocol is already on the class.
+    AddFailed,
+    /// A zero-size ivar, or one whose aligned cumulative instance size exceeds `0x7FFF_FFFF` bytes (`objc4` keeps ivar sizes and offsets in 32 bits).
+    InvalidIvar,
+    /// A null superclass, or `objc_allocateClassPair` refused a name no class holds yet.
+    AllocateFailed,
+}
+
+/// Maximum Objective-C ivar and cumulative instance size (`objc4` stores ivar sizes and offsets in 32 bits).
+priv const MAX_INSTANCE_SIZE: u64 = 0x7FFF_FFFFu64
+
+/// An unregistered class pair under construction; end it with `register_class` or `dispose_class`.
+pub linear struct ClassBuilder { priv cls: u64, priv instance_size: u64 }
+/// A method implementation (`IMP`): the address of an `@c_fn`, never `NULL`.
+@derive(Copy)
+@repr(transparent) pub struct Imp { priv raw: u64 }
+/// A runtime `Protocol *`.
+@derive(Copy)
+@repr(transparent) pub struct ObjcProtocol { priv raw: u64 }
+/// An instance variable's byte offset from its object's base address.
+@derive(Copy)
+pub struct Ivar { priv offset: u64 }
+@derive(Copy)
+@repr(transparent) priv struct IvarRaw { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct ClassObjRaw { priv raw: u64 }
+
+/// Objective-C type encodings for method and ivar signatures (`@encode`).
+pub const ENC_ID: str = "@"
+pub const ENC_CLASS: str = "#"
+pub const ENC_SEL: str = ":"
+pub const ENC_VOID: str = "v"
+pub const ENC_I32: str = "i"
+pub const ENC_U32: str = "I"
+pub const ENC_I64: str = "q"
+pub const ENC_U64: str = "Q"
+pub const ENC_F32: str = "f"
+pub const ENC_F64: str = "d"
+pub const ENC_PTR: str = "^v"
+pub const ENC_CSTR: str = "*"
+
+/// `BOOL`'s encoding: `_Bool` (`B`) on arm64, `signed char` (`c`) on x86_64 macOS.
+pub fn enc_bool(arch: std.os.CpuArch) -> str {
+    match arch {
+        std.os.CpuArch.Aarch64 => "B"
+        std.os.CpuArch.X86_64 => "c"
+    }
+}
+
+pub extern service ClassRuntime {
+    priv fn allocate_pair(superclass: ObjcClass, name: std.ffi.CStr, extra: u64) -> Option<ObjcClass> = "objc_allocateClassPair";
+    priv fn register_pair(cls: ObjcClass) = "objc_registerClassPair";
+    priv fn dispose_pair(cls: ObjcClass) = "objc_disposeClassPair";
+    priv fn add_ivar_raw(cls: ObjcClass, name: std.ffi.CStr, size: u64, log2_align: u8, types: std.ffi.CStr) -> u8 = "class_addIvar";
+    priv fn add_method_raw(cls: ObjcClass, sel: ObjcSel, imp: Imp, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    priv fn add_protocol_raw(cls: ObjcClass, proto: ObjcProtocol) -> u8 = "class_addProtocol";
+    priv fn get_protocol(name: std.ffi.CStr) -> Option<ObjcProtocol> = "objc_getProtocol";
+    priv fn protocol_name_raw(proto: ObjcProtocol) -> Option<str> = "protocol_getName";
+    priv fn instance_variable(cls: ObjcClass, name: std.ffi.CStr) -> Option<IvarRaw> = "class_getInstanceVariable";
+    priv fn ivar_offset_raw(iv: IvarRaw) -> i64 = "ivar_getOffset";
+    // `os: "macos"` covers every Darwin target (`os_tag() == 1`: macOS, iOS, simulators, Catalyst).
+    @target(os: "macos")
+    priv fn superclass_raw(cls: ObjcClass) -> Option<ObjcClass> = "class_getSuperclass";
+    priv fn class_name_raw(cls: ObjcClass) -> Option<str> = "class_getName";
+    priv fn instance_size_raw(cls: ObjcClass) -> u64 = "class_getInstanceSize";
+    priv fn conforms_raw(cls: ObjcClass, proto: ObjcProtocol) -> u8 = "class_conformsToProtocol";
+    priv fn class_of(obj: ClassObjRaw) -> Option<ObjcClass> = "object_getClass";
+    priv fn lookup_class(name: std.ffi.CStr) -> Option<ObjcClass> = "objc_getClass";
+}
+
+/// Copies non-empty `s` NUL-terminated into the current arena, returning `None` when `s` is
+/// empty or contains an interior NUL byte (single scan via `std.ffi.CStr.from_str`).
+priv fn arena_cstr(s: str) -> Option<std.ffi.CStr> needs { std.mem.Arena } {
+    if s.len() == 0u64 { return .None }
+    try { .Some(std.ffi.CStr.from_str(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// `class_addIvar` takes `log2(alignment)`, not bytes: `8` must cross as `3`, or the ivar lands
+/// 256-byte aligned. `None` for `0`, a non-power of two, or anything above `65536`.
+pub fn align_to_log2(align_bytes: u64) -> Option<u8> {
+    if align_bytes == 0u64 || align_bytes > 65536u64 || (align_bytes & (align_bytes - 1u64)) != 0u64 { return .None }
+    .Some(align_bytes.trailing_zeros().to_u8())
+}
+
+/// Rounds `current` up to power-of-two `align_bytes` and adds `size`, returning `None` on overflow
+/// or when the cumulative end exceeds `MAX_INSTANCE_SIZE`. Callers check `align_to_log2` first.
+priv fn next_instance_size(current: u64, size: u64, align_bytes: u64) -> Option<u64> {
+    let mask: u64 = align_bytes - 1u64
+    try {
+        let aligned: u64 = current.checked_add(mask)? & ~mask
+        let end: u64 = aligned.checked_add(size)?
+        if end > MAX_INSTANCE_SIZE { .None } else { .Some(end) }
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+/// The `IMP` at `f`'s address, or `None` for a null `CFn`.
+pub fn Imp.from_c_fn<F>(f: std.ffi.CFn<F>) -> Option<Imp> {
+    if f.is_null() { .None } else { .Some(Imp { raw: f.raw() }) }
+}
+
+pub fn ObjcClass.same(a: ObjcClass, b: ObjcClass) -> bool { a.raw == b.raw }
+pub fn ObjcProtocol.same(a: ObjcProtocol, b: ObjcProtocol) -> bool { a.raw == b.raw }
+
+/// A new class pair named `name` under `superclass`, not yet registered.
+pub fn allocate_class(superclass: ObjcClass, name: str) -> Result<ClassBuilder, ClassError> needs { ClassRuntime } {
+    provide { std.mem.Arena } {
+        match arena_cstr(name) {
+            .None => .Err(ClassError.InvalidName)
+            .Some(cname) => {
+                if superclass.raw == 0u64 {
+                    .Err(ClassError.AllocateFailed)
+                } else {
+                    match ClassRuntime.allocate_pair(superclass, cname, 0u64) {
+                        .Some(cls) => .Ok(ClassBuilder { cls: cls.raw, instance_size: ClassRuntime.instance_size_raw(superclass) })
+                        .None => {
+                            if ClassRuntime.lookup_class(cname) is Option.Some {
+                                .Err(ClassError.AlreadyExists)
+                            } else {
+                                .Err(ClassError.AllocateFailed)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adds instance variable `name` of `size` (`1..=0x7FFF_FFFF`) bytes aligned to `align_bytes`, encoded as `types`.
+/// An object-typed (`"@"`) ivar gets no ARC strong/weak layout: the runtime never retains or releases it.
+/// Refuses layouts whose aligned cumulative instance size exceeds `0x7FFF_FFFF` bytes without mutating `b`.
+pub fn add_ivar(mut b: ClassBuilder, name: str, size: u64, align_bytes: u64, types: str) -> Result<(), ClassError> needs { ClassRuntime } {
+    let cls_raw: u64 = b.cls
+    let cur_size: u64 = b.instance_size
+    let res: Result<u64, ClassError> = provide { std.mem.Arena } {
+        match arena_cstr(name) {
+            .None => .Err(ClassError.InvalidName)
+            .Some(cname) => match arena_cstr(types) {
+                .None => .Err(ClassError.InvalidTypes)
+                .Some(ctypes) => {
+                    if size == 0u64 || size > MAX_INSTANCE_SIZE {
+                        .Err(ClassError.InvalidIvar)
+                    } else {
+                        match align_to_log2(align_bytes) {
+                            .None => .Err(ClassError.InvalidAlignment)
+                            .Some(log2) => match next_instance_size(cur_size, size, align_bytes) {
+                                .None => .Err(ClassError.InvalidIvar)
+                                .Some(next_size) => {
+                                    if ClassRuntime.add_ivar_raw(ObjcClass { raw: cls_raw }, cname, size, log2, ctypes) != 0u8 {
+                                        .Ok(next_size)
+                                    } else {
+                                        .Err(ClassError.AddFailed)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match res {
+        .Ok(next_size) => {
+            b.instance_size = next_size
+            .Ok(())
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn add_method_to(cls: ObjcClass, sel: ObjcSel, imp: Imp, types: str, on_metaclass: bool) -> Result<(), ClassError> needs { std.Unsafe, ClassRuntime } {
+    provide { std.mem.Arena } {
+        match arena_cstr(types) {
+            .None => .Err(ClassError.InvalidTypes)
+            .Some(ctypes) => {
+                if imp.raw == 0u64 {
+                    .Err(ClassError.NullImp)
+                } else {
+                    let target: Option<ObjcClass> = if on_metaclass {
+                        ClassRuntime.class_of(ClassObjRaw { raw: cls.raw })
+                    } else {
+                        .Some(cls)
+                    }
+                    match target {
+                        .None => .Err(ClassError.AddFailed)
+                        .Some(dst) => {
+                            if ClassRuntime.add_method_raw(dst, sel, imp, ctypes) != 0u8 {
+                                .Ok(())
+                            } else {
+                                .Err(ClassError.AddFailed)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adds instance method `sel`. Unsafe: `imp`'s C signature must be `types` (`self`, `_cmd`, args).
+pub fn add_method(mut b: ClassBuilder, sel: ObjcSel, imp: Imp, types: str) -> Result<(), ClassError> needs { ClassRuntime, std.Unsafe } {
+    add_method_to(ObjcClass { raw: b.cls }, sel, imp, types, false)
+}
+
+/// Adds class method `sel` to the metaclass. Unsafe for the same reason as `add_method`.
+pub fn add_class_method(mut b: ClassBuilder, sel: ObjcSel, imp: Imp, types: str) -> Result<(), ClassError> needs { ClassRuntime, std.Unsafe } {
+    add_method_to(ObjcClass { raw: b.cls }, sel, imp, types, true)
+}
+
+/// Declares conformance to `proto`; `AddFailed` when the class already conforms.
+pub fn add_protocol(mut b: ClassBuilder, proto: ObjcProtocol) -> Result<(), ClassError> needs { ClassRuntime } {
+    if proto.raw == 0u64 { return .Err(ClassError.AddFailed) }
+    if ClassRuntime.add_protocol_raw(ObjcClass { raw: b.cls }, proto) != 0u8 { .Ok(()) } else { .Err(ClassError.AddFailed) }
+}
+
+/// Registers the class pair, ending the builder; the class lives for the rest of the process.
+pub fn register_class(move b: ClassBuilder) -> ObjcClass needs { ClassRuntime } {
+    let ClassBuilder { cls, .. } = b
+    let out = ObjcClass { raw: cls }
+    ClassRuntime.register_pair(out)
+    out
+}
+
+/// Destroys the unregistered class pair, ending the builder; its name becomes free again.
+pub fn dispose_class(move b: ClassBuilder) needs { ClassRuntime } {
+    let ClassBuilder { cls, .. } = b
+    ClassRuntime.dispose_pair(ObjcClass { raw: cls })
+}
+
+/// The protocol named `name`, or `None` when the runtime knows none (or `name` is not C text).
+pub fn protocol(name: str) -> Option<ObjcProtocol> needs { ClassRuntime } {
+    provide { std.mem.Arena } {
+        match arena_cstr(name) {
+            .Some(cname) => ClassRuntime.get_protocol(cname)
+            .None => .None
+        }
+    }
+}
+
+pub fn protocol_name(p: ObjcProtocol) -> str needs { ClassRuntime } { ClassRuntime.protocol_name_raw(p) ?? "" }
+
+/// `cls`'s ivar named `name` (searched up the superclass chain), or `None`.
+pub fn class_ivar(cls: ObjcClass, name: str) -> Option<Ivar> needs { ClassRuntime } {
+    let got: Option<IvarRaw> = provide { std.mem.Arena } {
+        match arena_cstr(name) {
+            .Some(cname) => ClassRuntime.instance_variable(cls, cname)
+            .None => .None
+        }
+    }
+    let .Some(iv) = got else { return .None }
+    let off: i64 = ClassRuntime.ivar_offset_raw(iv)
+    if off < 0i64 { .None } else { .Some(Ivar { offset: off.to_u64() }) }
+}
+
+pub fn ivar_offset(iv: Ivar) -> u64 { iv.offset }
+
+/// `cls`'s superclass, or `None` for a root class (and always off Darwin).
+pub fn class_superclass(cls: ObjcClass) -> Option<ObjcClass> needs { ClassRuntime } {
+    if std.os.target_os() == 1u8 { ClassRuntime.superclass_raw(cls) } else { Option.None }
+}
+pub fn class_name(cls: ObjcClass) -> str needs { ClassRuntime } { ClassRuntime.class_name_raw(cls) ?? "" }
+pub fn class_instance_size(cls: ObjcClass) -> u64 needs { ClassRuntime } { ClassRuntime.instance_size_raw(cls) }
+pub fn class_conforms_to_protocol(cls: ObjcClass, proto: ObjcProtocol) -> bool needs { ClassRuntime } {
+    ClassRuntime.conforms_raw(cls, proto) != 0u8
+}
+pub fn object_class<T>(obj: Id<T>) -> Option<ObjcClass> needs { ClassRuntime } { ClassRuntime.class_of(ClassObjRaw { raw: obj.raw }) }
+
+/// `obj`'s address plus `iv`'s offset; traps on a null object or an overflowing sum.
+priv fn ivar_addr<T>(obj: Id<T>, iv: Ivar) -> u64 {
+    objc_check(obj.raw != 0u64)
+    let addr: u64 = obj.raw.checked_add(iv.offset) ?? 0u64
+    objc_check(addr != 0u64)
+    addr
+}
+
+/// The ivar's storage. Unsafe: `iv` must belong to `obj`'s class.
+pub fn ivar_ptr<T>(obj: Id<T>, iv: Ivar) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(ivar_addr<T>(obj, iv))
+}
+
+/// Reads ivar `iv` of `obj` as a `V`; traps when misaligned for `V`. Unsafe: `iv` must belong to
+/// `obj`'s class and hold at least `size_of<V>()` bytes of a `V`.
+pub fn ivar_get<V: std.Copy, T>(obj: Id<T>, iv: Ivar) -> V needs { std.Unsafe } {
+    let addr = ivar_addr<T>(obj, iv)
+    objc_check(addr % std.mem.align_of<V>() == 0u64)
+    std.ffi.Ptr.from_raw<V>(addr).read()
+}
+
+/// Writes `value` into ivar `iv` of `obj`; same contract as `ivar_get`.
+pub fn ivar_set<V: std.Copy, T>(obj: Id<T>, iv: Ivar, move value: V) needs { std.Unsafe } {
+    let addr = ivar_addr<T>(obj, iv)
+    objc_check(addr % std.mem.align_of<V>() == 0u64)
+    std.ffi.MutPtr.from_raw<V>(addr).write(move value)
+}
+
+/// Scoped borrow of an IMP's `self` as an `Id<AnyObj>` that cannot escape `f`. Unsafe: `this` must
+/// be the live receiver the runtime passed in.
+@inline
+pub fn with_receiver<R: ?Discard>(this: std.ffi.Ptr<u8>, f: |Id<AnyObj>| -> R from { f }) -> R needs { std.Unsafe } {
+    objc_check(!this.is_null())
+    let id = Id<AnyObj> { raw: this.raw() }
+    defer end_id<AnyObj>(move id)
+    f(id)
+}

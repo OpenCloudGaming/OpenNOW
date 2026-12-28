@@ -1,0 +1,161 @@
+/// Header extensions (RFC 8285): their URIs, wire forms and the map from id to extension.
+namespace webrtc.rtp
+
+/// The largest id an [[ExtensionMap]] holds.
+pub const MAX_EXTENSION_ID: u8 = 16
+priv const MAX_ID_ONE_BYTE_FORM: u8 = 14
+
+/// Reads the URI of an `a=extmap` line. A URI str0m does not know becomes [[Extension.UnknownUri]].
+pub fn Extension.from_sdp_uri(uri: view str) -> Extension {
+    match uri {
+        "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time" => .AbsoluteSendTime,
+        "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time" => .AbsoluteCaptureTime,
+        "urn:ietf:params:rtp-hdrext:ssrc-audio-level" => .AudioLevel,
+        "urn:ietf:params:rtp-hdrext:toffset" => .TransmissionTimeOffset,
+        "urn:3gpp:video-orientation" => .VideoOrientation,
+        "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01" => .TransportSequenceNumber,
+        "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay" => .PlayoutDelay,
+        "http://www.webrtc.org/experiments/rtp-hdrext/video-content-type" => .VideoContentType,
+        "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => .VideoTiming,
+        "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id" => .RtpStreamId,
+        "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id" => .RepairedRtpStreamId,
+        "urn:ietf:params:rtp-hdrext:sdes:mid" => .RtpMid,
+        "http://tools.ietf.org/html/draft-ietf-avtext-framemarking-07" => .FrameMarking,
+        "http://www.webrtc.org/experiments/rtp-hdrext/color-space" => .ColorSpace,
+        _ => .UnknownUri(uri.to_owned()),
+    }
+}
+
+/// The URI for an `a=extmap` line.
+pub fn Extension.as_uri(e: Extension) -> view str {
+    match e {
+        .AbsoluteSendTime => "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+        .AbsoluteCaptureTime => "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time",
+        .AudioLevel => "urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+        .TransmissionTimeOffset => "urn:ietf:params:rtp-hdrext:toffset",
+        .VideoOrientation => "urn:3gpp:video-orientation",
+        .TransportSequenceNumber => "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+        .PlayoutDelay => "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay",
+        .VideoContentType => "http://www.webrtc.org/experiments/rtp-hdrext/video-content-type",
+        .VideoTiming => "http://www.webrtc.org/experiments/rtp-hdrext/video-timing",
+        .RtpStreamId => "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id",
+        .RepairedRtpStreamId => "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id",
+        .RtpMid => "urn:ietf:params:rtp-hdrext:sdes:mid",
+        .FrameMarking => "http://tools.ietf.org/html/draft-ietf-avtext-framemarking-07",
+        .ColorSpace => "http://www.webrtc.org/experiments/rtp-hdrext/color-space",
+        .UnknownUri(uri) => uri,
+    }
+}
+
+/// Whether the extension belongs in an audio section. An unknown one belongs in none.
+pub fn Extension.is_audio(e: Extension) -> bool {
+    e is .RtpStreamId | .RepairedRtpStreamId | .RtpMid | .AbsoluteSendTime | .AbsoluteCaptureTime
+        | .AudioLevel | .TransportSequenceNumber | .TransmissionTimeOffset | .PlayoutDelay
+}
+
+/// Whether the extension belongs in a video section. An unknown one belongs in none.
+pub fn Extension.is_video(e: Extension) -> bool {
+    e is .RtpStreamId | .RepairedRtpStreamId | .RtpMid | .AbsoluteSendTime | .AbsoluteCaptureTime
+        | .VideoOrientation | .TransportSequenceNumber | .TransmissionTimeOffset | .PlayoutDelay
+        | .VideoContentType | .VideoTiming | .FrameMarking | .ColorSpace
+}
+
+impl std.Show for Extension {
+    fn show(x: Extension, mut s: str) {
+        s.push(match x {
+            .AbsoluteSendTime => "abs-send-time",
+            .AbsoluteCaptureTime => "abs-capture-time",
+            .AudioLevel => "ssrc-audio-level",
+            .TransmissionTimeOffset => "toffset",
+            .VideoOrientation => "video-orientation",
+            .TransportSequenceNumber => "transport-wide-cc",
+            .PlayoutDelay => "playout-delay",
+            .VideoContentType => "video-content-type",
+            .VideoTiming => "video-timing",
+            .RtpStreamId => "rtp-stream-id",
+            .RepairedRtpStreamId => "repaired-rtp-stream-id",
+            .RtpMid => "mid",
+            .FrameMarking => "frame-marking07",
+            .ColorSpace => "color-space",
+            .UnknownUri(uri) => uri,
+        })
+    }
+}
+
+/// A map without extensions.
+pub fn ExtensionMap.empty() -> ExtensionMap { ExtensionMap { entries: Vec.filled(MAX_EXTENSION_ID.to_u64(), .None) } }
+
+/// The ids Chrome uses, which every connection starts from.
+pub fn ExtensionMap.standard() -> ExtensionMap {
+    let m = ExtensionMap.empty()
+    m.set(1, .AudioLevel)
+    m.set(2, .AbsoluteSendTime)
+    m.set(3, .TransportSequenceNumber)
+    m.set(4, .RtpMid)
+    m.set(10, .RtpStreamId)
+    m.set(11, .RepairedRtpStreamId)
+    m.set(13, .VideoOrientation)
+    m
+}
+
+pub fn ExtensionMap.clear(mut m: ExtensionMap) {
+    for e in mut m.entries { e = .None }
+}
+
+/// Maps `id` to `ext`, unlocked. An id outside `1..=16` is ignored.
+pub fn ExtensionMap.set(mut m: ExtensionMap, id: u8, move ext: Extension) {
+    if id < 1 || id > MAX_EXTENSION_ID { return }
+    m.entries[id.to_u64() - 1] = .Some(ExtensionMapEntry { ext: move ext })
+}
+
+/// The extension behind `id`, if any.
+pub fn ExtensionMap.lookup(m: ExtensionMap, id: u8) -> Option<view Extension> {
+    if id < 1 || id > MAX_EXTENSION_ID { return .None }
+    match m.entries[id.to_u64() - 1] { .Some(e) => .Some(e.ext), .None => .None }
+}
+
+/// The id `ext` is mapped to, if any.
+pub fn ExtensionMap.id_of(m: ExtensionMap, ext: Extension) -> Option<u8> {
+    for i in 0..m.entries.len() {
+        if m.entries[i] is .Some(e) { if e.ext == ext { return .Some(i.to_u8() + 1) } }
+    }
+    .None
+}
+
+/// Every id and extension that belongs in an audio or a video section, by id.
+pub fn ExtensionMap.by_media_type(m: ExtensionMap, audio: bool) -> Vec<(u8, Extension)> {
+    let out: Vec<(u8, Extension)> = []
+    for i in 0..m.entries.len() {
+        if m.entries[i] is .Some(e) {
+            if if audio { e.ext.is_audio() } else { e.ext.is_video() } { out.push((i.to_u8() + 1, e.ext.clone())) }
+        }
+    }
+    out
+}
+
+/// A copy with only the audio or only the video extensions, all unlocked.
+pub fn ExtensionMap.cloned_with_type(m: ExtensionMap, audio: bool) -> ExtensionMap {
+    let out = ExtensionMap.empty()
+    for (id, ext) in move m.by_media_type(audio) { out.set(id, move ext) }
+    out
+}
+
+/// Moves our extensions to the ids the peer uses, and locks each one the first time it is seen.
+pub fn ExtensionMap.remap(mut m: ExtensionMap, remote: [(u8, Extension)]) {
+    for (id, ext) in remote { swap_extension(mut m, id, ext) }
+}
+
+priv fn swap_extension(mut m: ExtensionMap, id: u8, ext: Extension) {
+    if id < 1 || id > MAX_EXTENSION_ID { return }
+    let to = id.to_u64() - 1
+    let .Some(old) = m.id_of(ext) else { return }
+    let from = old.to_u64() - 1
+    let .Some(entry) = std.mem.replace(mut m.entries[from], .None) else { return }
+    if to == from || !entry.locked {
+        entry.locked = true
+        m.entries[from] = std.mem.replace(mut m.entries[to], .None)
+        m.entries[to] = .Some(move entry)
+    } else {
+        m.entries[from] = .Some(move entry)
+    }
+}

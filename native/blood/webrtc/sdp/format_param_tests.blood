@@ -1,0 +1,245 @@
+namespace webrtc.sdp
+
+priv const FMTP: str = "profile-id=1;tier-flag=0;level-id="
+
+/// H.265 and H.266 share their fmtp keys, so each case below runs for both. `level` is 3.1 in the numbers of the codec.
+priv struct Hevc { h266: bool, level: u8, main10: u8, level_5_1: u8 }
+
+priv const BOTH: [Hevc; 2] = [Hevc { h266: false, level: 93, main10: 2, level_5_1: 153 }, Hevc { h266: true, level: 51, main10: 33, level_5_1: 83 }]
+
+/// Splits `key=value;key=value`.
+priv fn pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in text.split(";") {
+        let sides = part.split("=")
+        out.push((sides[0].clone(), sides[1].clone()))
+    }
+    out
+}
+
+priv fn params(text: str) -> Vec<FormatParam> { FormatParam.parse_pairs(pairs(text)) }
+
+/// The numbers of the combined parameter of this codec.
+priv fn combined(h: Hevc, all: Vec<FormatParam>) -> Option<(u8, u8, u8)> {
+    for p in all {
+        match p {
+            .H265ProfileTierLevel(v) => if !h.h266 { return .Some((v.profile_id(), v.tier_flag(), v.level_id())) }
+            .H266ProfileTierLevel(v) => if h.h266 { return .Some((v.profile_id(), v.tier_flag(), v.level_id())) }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn format_of(h: Hevc, profile: u8, tier: u8, level: u8) -> webrtc.format.FormatParams {
+    if h.h266 {
+        webrtc.format.FormatParams { h266_profile_tier_level: webrtc.format.H266ProfileTierLevel.new(profile, tier, level) }
+    } else {
+        webrtc.format.FormatParams { h265_profile_tier_level: webrtc.format.H265ProfileTierLevel.new(profile, tier, level) }
+    }
+}
+
+priv fn payload_of(h: Hevc, resend: Option<webrtc.media.Pt>, format: webrtc.format.FormatParams) -> webrtc.format.PayloadParams {
+    let codec: webrtc.format.Codec = if h.h266 { .H266 } else { .H265 }
+    webrtc.format.PayloadParams.new(pt(100), resend, webrtc.format.CodecSpec { codec, clock_rate: webrtc.media.Frequency.NINETY_KHZ, format })
+}
+
+priv fn video(h: Hevc, pts: str, attributes: str) -> webrtc.sdp.Sdp fails { SdpError } {
+    let named = attributes.replace("HEVC", if h.h266 { "H266" } else { "H265" }).replace("LEVEL", "${h.level}")
+    let head = "v=0\r\no=- 123456 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=video 9 UDP/TLS/RTP/SAVPF $pts\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sendrecv\r\n"
+    let tail = "a=setup:actpass\r\na=ice-ufrag:test\r\na=ice-pwd:testpassword\r\n"
+    let body = named.replace("|", "\r\n")
+    Sdp.parse("$head$body\r\n$tail")?
+}
+
+priv enum Absent { Absent }
+
+priv fn of_codec(sdp: webrtc.sdp.Sdp, codec: webrtc.format.Codec) -> webrtc.format.PayloadParams fails { Absent } {
+    for p in sdp.media_lines[0].rtp_params() {
+        if p.spec.codec == codec { return p }
+    }
+    fail .Absent
+}
+
+priv fn hevc_codec(h: Hevc) -> webrtc.format.Codec { if h.h266 { .H266 } else { .H265 } }
+
+test "fmtp param to string" {
+    let f = webrtc.format.FormatParams { min_p_time: .Some(10), stereo: .Some(true), use_inband_fec: .Some(true) }
+    assert "$f" == "minptime=10;stereo=1;useinbandfec=1"
+}
+
+test "opus fmtp round trip" {
+    let f = webrtc.format.FormatParams { use_dtx: .Some(true), stereo: .Some(true), sprop_stereo: .Some(true) }
+    assert "$f" == "stereo=1;sprop-stereo=1;usedtx=1"
+    assert webrtc.format.FormatParams.parse_line("$f") == f
+}
+
+test "opus default to mono" {
+    let f = webrtc.format.FormatParams {}
+    assert "$f" == ""
+    let parsed = webrtc.format.FormatParams.parse_line("$f")
+    assert parsed.stereo.is_none() && parsed.sprop_stereo.is_none()
+}
+
+test "hevc fmtp round trip" {
+    for h in BOTH {
+        let f = format_of(h, 1, 0, h.level)
+        assert "$f" == "$FMTP${h.level}"
+        assert webrtc.format.FormatParams.parse_line("$f") == f
+    }
+}
+
+test "hevc different profiles" {
+    for h in BOTH {
+        assert "${format_of(h, 1, 0, h.level)}" == "$FMTP${h.level}"
+        assert "${format_of(h, h.main10, 0, h.level)}" == "profile-id=${h.main10};tier-flag=0;level-id=${h.level}"
+        assert "${format_of(h, 1, 1, h.level)}" == "profile-id=1;tier-flag=1;level-id=${h.level}"
+        assert "${format_of(h, 1, 0, h.level_5_1)}" == "$FMTP${h.level_5_1}"
+    }
+}
+
+test "hevc parse from pairs, also beside other params" {
+    for h in BOTH {
+        let alone = params("$FMTP${h.level}")
+        assert alone.len() == 1 && combined(h, alone) == .Some((1, 0, h.level))
+        for diff in [0u16, 32] {
+            let mixed = params("$FMTP${h.level};sprop-max-don-diff=$diff")
+            assert combined(h, mixed) == .Some((1, 0, h.level))
+            assert mixed.contains(.SpropMaxDonDiff(diff))
+        }
+    }
+}
+
+test "sprop max don diff parse and display" {
+    assert FormatParam.parse("sprop-max-don-diff", "32") == .SpropMaxDonDiff(32)
+    assert "${FormatParam.parse("sprop-max-don-diff", "32")}" == "sprop-max-don-diff=32"
+    assert FormatParam.parse("sprop-max-don-diff", "0") == .SpropMaxDonDiff(0)
+    assert FormatParam.parse("sprop-max-don-diff", "32767") == .SpropMaxDonDiff(32767)
+    assert FormatParam.parse("sprop-max-don-diff", "32768") == .Unknown
+    assert FormatParam.parse("sprop-max-don-diff", "notanumber") == .Unknown
+}
+
+test "hevc no confusion with h264, vp9 and av1" {
+    for h in BOTH {
+        let h264 = params("profile-level-id=42e01f;packetization-mode=1")
+        assert combined(h, h264).is_none()
+        assert h264 == [FormatParam.ProfileLevelId(0x42e01f), .PacketizationMode(1)]
+        let vp9 = params("profile-id=0")
+        assert combined(h, vp9).is_none() && vp9 == [FormatParam.ProfileId(0)]
+        let av1 = params("profile=0;level-idx=5;tier=0")
+        assert combined(h, av1).is_none() && av1 == [FormatParam.Profile(0), .LevelIdx(5), .Tier(0)]
+    }
+}
+
+test "hevc incomplete params make no combined one" {
+    for h in BOTH {
+        for text in ["profile-id=1;tier-flag=0", "profile-id=1;level-id=${h.level}", "tier-flag=0;level-id=${h.level}", "profile-id=1"] {
+            assert combined(h, params(text)).is_none()
+        }
+    }
+}
+
+test "hevc in complete sdp" {
+    for h in BOTH {
+        let sdp = video(h, "96 97", "a=rtpmap:96 HEVC/90000|a=fmtp:96 profile-id=1;tier-flag=0;level-id=LEVEL|a=rtpmap:97 rtx/90000|a=fmtp:97 apt=96")?
+        let p = of_codec(sdp, hevc_codec(h))?
+        assert p.pt == pt(96) && p.spec.clock_rate == webrtc.media.Frequency.NINETY_KHZ
+        assert combined(h, p.spec.format.to_format_param()) == .Some((1, 0, h.level))
+        assert p.resend == .Some(pt(97))
+    }
+}
+
+test "hevc and h264 coexist" {
+    for h in BOTH {
+        let lines = "a=rtpmap:96 H264/90000|a=fmtp:96 profile-level-id=42e01f;packetization-mode=1|a=rtpmap:97 HEVC/90000|a=fmtp:97 profile-id=1;tier-flag=0;level-id=LEVEL|a=rtpmap:98 VP8/90000"
+        let sdp = video(h, "96 97 98", lines)?
+        let h264 = of_codec(sdp, .H264)?
+        assert h264.pt == pt(96) && h264.spec.format.profile_level_id == .Some(0x42e01f) && h264.spec.format.packetization_mode == .Some(1)
+        assert combined(h, h264.spec.format.to_format_param()).is_none()
+        let p = of_codec(sdp, hevc_codec(h))?
+        assert p.pt == pt(97) && p.spec.format.profile_level_id.is_none()
+        assert combined(h, p.spec.format.to_format_param()) == .Some((1, 0, h.level))
+        let vp8 = of_codec(sdp, .Vp8)?
+        assert vp8.pt == pt(98) && vp8.spec.format == webrtc.format.FormatParams {}
+    }
+}
+
+priv fn fmtp_of(attrs: Vec<MediaAttribute>, wanted: webrtc.media.Pt) -> Option<Vec<FormatParam>> {
+    for a in attrs {
+        if a is .Fmtp { pt: number, values } { if number == wanted { return .Some(values.clone()) } }
+    }
+    .None
+}
+
+priv fn has_map(attrs: Vec<MediaAttribute>, wanted: webrtc.media.Pt, codec: webrtc.format.Codec) -> bool {
+    for a in attrs {
+        if a is .RtpMap { pt: number, value } { if number == wanted && value.codec == codec { return true } }
+    }
+    false
+}
+
+test "hevc serialization in media attrs" {
+    for h in BOTH {
+        for tier in [0u8, 1] {
+            let attrs: Vec<MediaAttribute> = []
+            payload_of(h, .Some(pt(101)), format_of(h, h.main10, tier, h.level_5_1)).as_media_attrs(mut attrs)
+            assert has_map(attrs, pt(100), hevc_codec(h)) && has_map(attrs, pt(101), .Rtx)
+            let values = fmtp_of(attrs, pt(100)) ?? []
+            assert combined(h, values) == .Some((h.main10, tier, h.level_5_1))
+        }
+    }
+}
+
+test "hevc empty fmtp not serialized" {
+    for h in BOTH {
+        let attrs: Vec<MediaAttribute> = []
+        payload_of(h, .None, webrtc.format.FormatParams {}).as_media_attrs(mut attrs)
+        assert attrs.find_index({ a => a is .Fmtp { .. } }).is_none()
+    }
+}
+
+test "hevc parameter order independence" {
+    for h in BOTH {
+        let l = h.level
+        for text in ["profile-id=1;tier-flag=0;level-id=$l", "level-id=$l;tier-flag=0;profile-id=1", "tier-flag=0;profile-id=1;level-id=$l"] {
+            assert combined(h, params(text)) == .Some((1, 0, l))
+        }
+    }
+}
+
+test "hevc invalid parameter values" {
+    for h in BOTH {
+        for text in ["profile-id=999;tier-flag=0;level-id=${h.level}", "profile-id=1;tier-flag=5;level-id=${h.level}", "profile-id=1;tier-flag=0;level-id=999"] {
+            assert combined(h, params(text)).is_none()
+        }
+    }
+}
+
+test "hevc multi codec with feedback" {
+    for h in BOTH {
+        let first = "a=rtpmap:96 HEVC/90000|a=fmtp:96 profile-id=1;tier-flag=0;level-id=LEVEL|a=rtcp-fb:96 nack|a=rtcp-fb:96 nack pli|a=rtcp-fb:96 ccm fir|a=rtcp-fb:96 transport-cc|a=rtpmap:97 rtx/90000|a=fmtp:97 apt=96"
+        let sdp = video(h, "96 97 98 99", "$first|a=rtpmap:98 VP9/90000|a=fmtp:98 profile-id=0|a=rtpmap:99 rtx/90000|a=fmtp:99 apt=98")?
+        let p = of_codec(sdp, hevc_codec(h))?
+        assert p.pt == pt(96) && p.fb_nack && p.fb_pli && p.fb_fir && p.fb_transport_cc && p.resend == .Some(pt(97))
+        assert combined(h, p.spec.format.to_format_param()) == .Some((1, 0, h.level))
+        let vp9 = of_codec(sdp, .Vp9)?
+        assert vp9.pt == pt(98) && vp9.spec.format.profile_id == .Some(0)
+        assert combined(h, vp9.spec.format.to_format_param()).is_none()
+    }
+}
+
+test "hevc chrome profile only sdp" {
+    for h in BOTH {
+        let p = of_codec(video(h, "96", "a=rtpmap:96 HEVC/90000|a=fmtp:96 profile-id=1")?, hevc_codec(h))?
+        assert combined(h, p.spec.format.to_format_param()).is_none()
+        assert p.spec.format.profile_id == .Some(1)
+    }
+}
+
+test "hevc all valid levels" {
+    let h265: Vec<u8> = [30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183, 186]
+    let h266: Vec<u8> = [16, 32, 35, 48, 51, 64, 67, 80, 83, 86, 96, 99, 102]
+    for level in h265 { assert "${format_of(BOTH[0], 1, 0, level)}" == "$FMTP$level" }
+    for level in h266 { assert "${format_of(BOTH[1], 1, 0, level)}" == "$FMTP$level" }
+    for h in BOTH { assert "${format_of(h, h.main10, 1, h.level)}" == "profile-id=${h.main10};tier-flag=1;level-id=${h.level}" }
+}

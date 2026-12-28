@@ -1,0 +1,62 @@
+/// Text operations with the exact reach of Rust's `str` methods, where `std.text` stops at ASCII.
+namespace core_app.text
+
+/// Rust's `char::is_whitespace`.
+pub fn is_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Rust's `str::trim`.
+pub fn trim(s: str) -> view str {
+    let start: u64 = 0
+    while start < s.len() {
+        let c = std.text.decode_char(s, start)
+        if !is_whitespace(c.c) { break }
+        start += c.len
+    }
+    let end: u64 = s.len()
+    while end > start {
+        let at = s.floor_char_boundary(end - 1)
+        if !is_whitespace(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    s[start..end]
+}
+
+/// `trim().to_owned()`.
+pub fn trimmed(s: str) -> str { trim(s).to_owned() }
+
+/// `chars().count()`.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// `chars().take(n).collect()`.
+pub fn take_chars(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let at: u64 = 0
+    let left = n
+    while left > 0 && at < s.len() {
+        at += std.text.decode_char(s, at).len
+        left -= 1
+    }
+    s[..at].clone()
+}
+
+/// `str::parse::<u32>()`: digits with an optional leading `+`.
+pub fn parse_u32(s: str) -> Option<u32> {
+    let bytes: [u8] = s
+    let from: u64 = if bytes.len() > 0 && bytes[0] == '+' { 1 } else { 0 }
+    if from == bytes.len() { return .None }
+    let value: u64 = 0
+    for i in from..bytes.len() {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_u64()
+        if value > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(value.to_u32())
+}

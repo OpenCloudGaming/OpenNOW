@@ -1,0 +1,112 @@
+/// Counters and failure state every media stage reports into.
+namespace platform_macos
+
+@derive(Copy, Eq)
+pub struct BackendStats {
+    pub video_submitted: u64
+    pub video_submitted_bytes: u64
+    pub video_backpressured: u64
+    pub video_decoded: u64
+    pub video_decode_errors: u64
+    pub video_frames_dropped: u64
+    pub video_decoded_queue_dropped: u64
+    pub video_metal_submitted: u64
+    pub video_metal_completed: u64
+    pub video_display_underflows: u64
+    pub video_scanout_skipped: u64
+    pub video_presented: u64
+    pub video_present_errors: u64
+    pub opus_submitted: u64
+    pub opus_packets_dropped: u64
+    pub opus_decode_errors: u64
+    pub pcm_samples_dropped: u64
+    pub pcm_underrun_frames: u64
+}
+
+pub struct Counters {
+    pub video_submitted: Atomic<u64>
+    pub video_submitted_bytes: Atomic<u64>
+    pub video_backpressured: Atomic<u64>
+    pub video_decoded: Atomic<u64>
+    pub video_decode_errors: Atomic<u64>
+    pub video_frames_dropped: Atomic<u64>
+    pub video_decoded_queue_dropped: Atomic<u64>
+    pub video_metal_submitted: Atomic<u64>
+    pub video_metal_completed: Atomic<u64>
+    pub video_display_underflows: Atomic<u64>
+    pub video_scanout_skipped: Atomic<u64>
+    pub video_presented: Atomic<u64>
+    pub video_present_errors: Atomic<u64>
+    pub opus_submitted: Atomic<u64>
+    pub opus_packets_dropped: Atomic<u64>
+    pub opus_decode_errors: Atomic<u64>
+    pub pcm_samples_dropped: Atomic<u64>
+    pub pcm_underrun_frames: Atomic<u64>
+}
+
+pub fn Counters.new() -> Counters {
+    Counters {
+        video_submitted: Atomic.new(0)
+        video_submitted_bytes: Atomic.new(0)
+        video_backpressured: Atomic.new(0)
+        video_decoded: Atomic.new(0)
+        video_decode_errors: Atomic.new(0)
+        video_frames_dropped: Atomic.new(0)
+        video_decoded_queue_dropped: Atomic.new(0)
+        video_metal_submitted: Atomic.new(0)
+        video_metal_completed: Atomic.new(0)
+        video_display_underflows: Atomic.new(0)
+        video_scanout_skipped: Atomic.new(0)
+        video_presented: Atomic.new(0)
+        video_present_errors: Atomic.new(0)
+        opus_submitted: Atomic.new(0)
+        opus_packets_dropped: Atomic.new(0)
+        opus_decode_errors: Atomic.new(0)
+        pcm_samples_dropped: Atomic.new(0)
+        pcm_underrun_frames: Atomic.new(0)
+    }
+}
+
+pub fn Counters.snapshot(c: Counters) -> BackendStats {
+    BackendStats {
+        video_submitted: c.video_submitted.load(.Relaxed)
+        video_submitted_bytes: c.video_submitted_bytes.load(.Relaxed)
+        video_backpressured: c.video_backpressured.load(.Relaxed)
+        video_decoded: c.video_decoded.load(.Relaxed)
+        video_decode_errors: c.video_decode_errors.load(.Relaxed)
+        video_frames_dropped: c.video_frames_dropped.load(.Relaxed)
+        video_decoded_queue_dropped: c.video_decoded_queue_dropped.load(.Relaxed)
+        video_metal_submitted: c.video_metal_submitted.load(.Relaxed)
+        video_metal_completed: c.video_metal_completed.load(.Relaxed)
+        video_display_underflows: c.video_display_underflows.load(.Relaxed)
+        video_scanout_skipped: c.video_scanout_skipped.load(.Relaxed)
+        video_presented: c.video_presented.load(.Relaxed)
+        video_present_errors: c.video_present_errors.load(.Relaxed)
+        opus_submitted: c.opus_submitted.load(.Relaxed)
+        opus_packets_dropped: c.opus_packets_dropped.load(.Relaxed)
+        opus_decode_errors: c.opus_decode_errors.load(.Relaxed)
+        pcm_samples_dropped: c.pcm_samples_dropped.load(.Relaxed)
+        pcm_underrun_frames: c.pcm_underrun_frames.load(.Relaxed)
+    }
+}
+
+pub fn count(counter: Atomic<u64>, amount: u64) { let _ = counter.fetch_add(amount, .Relaxed) }
+
+/// A handle to one backend's counters and failures. The decoder, the audio worker, the presenter
+/// and their callbacks each hold a share.
+pub linear struct Telemetry {
+    pub counters: Shared<Counters>
+    pub failures: FailureReporter
+}
+
+pub fn Telemetry.new() -> Telemetry { Telemetry { counters: Shared.new(Counters.new()), failures: FailureReporter.new() } }
+
+pub fn Telemetry.share(t: Telemetry) -> Telemetry { Telemetry { counters: t.counters.share(), failures: t.failures.share() } }
+
+pub fn Telemetry.release(move t: Telemetry) {
+    let Telemetry { counters, failures } = move t
+    Shared.release(move counters)
+    FailureReporter.release(move failures)
+}
+
+pub fn Telemetry.stats(t: Telemetry) -> BackendStats { t.counters.with { c => c.snapshot() } }

@@ -35,101 +35,6 @@ pub(super) struct InputChannels {
     partial: ChannelId,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn versions_and_event_classes_use_verified_wire_wrappers() {
-        let start = Instant::now();
-        for version in [1, 2, 3, 4] {
-            let state = InputChannelState {
-                reliable_open: true,
-                partial_open: true,
-                handshake: Some((version, start)),
-                reported: true,
-            };
-            for (kind, length, batched) in [
-                (3_u32, 18, false),
-                (4, 18, false),
-                (5, 26, true),
-                (7, 22, true),
-                (8, 18, false),
-                (9, 18, false),
-                (10, 22, false),
-                (12, 38, true),
-            ] {
-                let mut body = vec![0; length];
-                body[..4].copy_from_slice(&kind.to_le_bytes());
-                let encoded = state
-                    .encode(&body, start + Duration::from_micros(1234))
-                    .unwrap();
-                if version <= 2 {
-                    assert_eq!(encoded, body);
-                    continue;
-                }
-                assert_eq!(encoded[0], 0x23);
-                assert_eq!(&encoded[1..9], &1234_u64.to_be_bytes());
-                assert_eq!(encoded[9], if batched { 0x21 } else { 0x22 });
-                if batched {
-                    assert_eq!(&encoded[10..12], &(length as u16).to_be_bytes());
-                    assert_eq!(&encoded[12..], body);
-                } else {
-                    assert_eq!(&encoded[10..], body);
-                }
-            }
-            assert_eq!(state.encode(&[2, 0, 0, 0], start).unwrap(), [2, 0, 0, 0]);
-        }
-    }
-
-    #[test]
-    fn handshake_requires_supported_layout_and_both_input_channels() {
-        crate::install_crypto();
-        let mut rtc = Rtc::new(Instant::now());
-        let channels = InputChannels::create(&mut rtc, 300);
-        let mut state = InputChannelState::default();
-        assert_eq!(state.channel_opened(channels, channels.reliable), None);
-        assert_eq!(
-            state.channel_data(channels, channels.reliable, &[0x0d, 2]),
-            None
-        );
-        assert_eq!(
-            state.channel_data(channels, channels.partial, &[0x0e, 2, 3, 0]),
-            None
-        );
-        assert_eq!(
-            state.channel_data(channels, channels.reliable, &[0x0e, 2, 3, 0]),
-            None
-        );
-        assert_eq!(state.channel_opened(channels, channels.partial), Some(3));
-        assert!(state.is_ready());
-        assert!(state.channel_closed(channels, channels.partial));
-        assert!(!state.is_ready());
-    }
-
-    #[test]
-    fn handshake_accepts_android_and_historical_legacy_layouts() {
-        crate::install_crypto();
-        for (packet, version) in [
-            (&[0x0e, 2][..], 2),
-            (&[0x0e, 2, 3, 0][..], 3),
-            (&[0x0e, 3][..], 0x030e),
-        ] {
-            let mut rtc = Rtc::new(Instant::now());
-            let channels = InputChannels::create(&mut rtc, 300);
-            let mut state = InputChannelState::default();
-            state.channel_opened(channels, channels.reliable);
-            state.channel_opened(channels, channels.partial);
-            assert_eq!(
-                state.channel_data(channels, channels.reliable, packet),
-                Some(version)
-            );
-            assert!(state.is_ready());
-        }
-    }
-}
-
 impl InputChannels {
     pub(super) fn create(rtc: &mut Rtc, lifetime: u16) -> Self {
         rtc.direct_api().create_data_channel(ChannelConfig {
@@ -254,5 +159,100 @@ impl InputChannelState {
         }
         framed.extend_from_slice(bytes);
         Ok(framed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn versions_and_event_classes_use_verified_wire_wrappers() {
+        let start = Instant::now();
+        for version in [1, 2, 3, 4] {
+            let state = InputChannelState {
+                reliable_open: true,
+                partial_open: true,
+                handshake: Some((version, start)),
+                reported: true,
+            };
+            for (kind, length, batched) in [
+                (3_u32, 18, false),
+                (4, 18, false),
+                (5, 26, true),
+                (7, 22, true),
+                (8, 18, false),
+                (9, 18, false),
+                (10, 22, false),
+                (12, 38, true),
+            ] {
+                let mut body = vec![0; length];
+                body[..4].copy_from_slice(&kind.to_le_bytes());
+                let encoded = state
+                    .encode(&body, start + Duration::from_micros(1234))
+                    .unwrap();
+                if version <= 2 {
+                    assert_eq!(encoded, body);
+                    continue;
+                }
+                assert_eq!(encoded[0], 0x23);
+                assert_eq!(&encoded[1..9], &1234_u64.to_be_bytes());
+                assert_eq!(encoded[9], if batched { 0x21 } else { 0x22 });
+                if batched {
+                    assert_eq!(&encoded[10..12], &(length as u16).to_be_bytes());
+                    assert_eq!(&encoded[12..], body);
+                } else {
+                    assert_eq!(&encoded[10..], body);
+                }
+            }
+            assert_eq!(state.encode(&[2, 0, 0, 0], start).unwrap(), [2, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn handshake_requires_supported_layout_and_both_input_channels() {
+        crate::install_crypto();
+        let mut rtc = Rtc::new(Instant::now());
+        let channels = InputChannels::create(&mut rtc, 300);
+        let mut state = InputChannelState::default();
+        assert_eq!(state.channel_opened(channels, channels.reliable), None);
+        assert_eq!(
+            state.channel_data(channels, channels.reliable, &[0x0d, 2]),
+            None
+        );
+        assert_eq!(
+            state.channel_data(channels, channels.partial, &[0x0e, 2, 3, 0]),
+            None
+        );
+        assert_eq!(
+            state.channel_data(channels, channels.reliable, &[0x0e, 2, 3, 0]),
+            None
+        );
+        assert_eq!(state.channel_opened(channels, channels.partial), Some(3));
+        assert!(state.is_ready());
+        assert!(state.channel_closed(channels, channels.partial));
+        assert!(!state.is_ready());
+    }
+
+    #[test]
+    fn handshake_accepts_android_and_historical_legacy_layouts() {
+        crate::install_crypto();
+        for (packet, version) in [
+            (&[0x0e, 2][..], 2),
+            (&[0x0e, 2, 3, 0][..], 3),
+            (&[0x0e, 3][..], 0x030e),
+        ] {
+            let mut rtc = Rtc::new(Instant::now());
+            let channels = InputChannels::create(&mut rtc, 300);
+            let mut state = InputChannelState::default();
+            state.channel_opened(channels, channels.reliable);
+            state.channel_opened(channels, channels.partial);
+            assert_eq!(
+                state.channel_data(channels, channels.reliable, packet),
+                Some(version)
+            );
+            assert!(state.is_ready());
+        }
     }
 }

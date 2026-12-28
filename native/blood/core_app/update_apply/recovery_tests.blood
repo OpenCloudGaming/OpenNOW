@@ -1,0 +1,114 @@
+namespace core_app.update_apply
+
+priv fn pending_outcome(status: OutcomeStatus) -> UpdateOutcome {
+    UpdateOutcome {
+        schema_version: 1
+        version: "1.2.3"
+        status
+        message: "Native installation is pending"
+        installed_version: .None
+        restarted_process: .None
+    }
+}
+
+test "recovery requires the native identity and the running version" {
+    for status in [OutcomeStatus.ManagedPending, OutcomeStatus.RebootRequired] {
+        for (version, installed, expected) in [
+            ("1.2.3", true, OutcomeStatus.Completed)
+            ("1.2.2", true, OutcomeStatus.Failed)
+            ("1.2.3", false, OutcomeStatus.Failed)
+        ] {
+            let recovery = classify_recovery(pending_outcome(status), version, true) { =>
+                if installed { .Ok(()) } else { .Err(core_app.Failure.new("Native registration does not match")) }
+            }
+            let .Finished(result) = recovery else { assert false }
+            assert result.status == expected
+            assert result.installed_version.is_some() == (expected == .Completed)
+        }
+    }
+}
+
+test "recovery never claims success before a proven reboot" {
+    let asked = false
+    let recovery = classify_recovery(pending_outcome(.RebootRequired), "1.2.3", false) { =>
+        asked = true
+        .Ok(())
+    }
+    assert recovery is .RebootRequired(_)
+    assert !asked
+}
+
+test "recovery counts a reboot only from a recorded boot" {
+    if !std.os.linux() && !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("recovery")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        assert !reboot_completed(directory.path())?
+        assert !reboot_completed(directory.path())?
+        let earlier = InstallBoot { schema_version: 1, boot_id: "a-previous-boot" }
+        atomic_json(join(directory.path(), "install-boot.json"), earlier.to_json())?
+        assert reboot_completed(directory.path())?
+        atomic_json(join(directory.path(), "install-boot.json"), InstallBoot { schema_version: 1, boot_id: "" }.to_json())?
+        assert (try reboot_completed(directory.path())).is_err()
+    }
+}
+
+test "recovery waits while the installer runs or its fate is unknown" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("recovery")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let prepared = PreparedUpdate { plan_path: join(root, "plan.json"), outcome_path: join(root, "outcome.json"), version: "1.2.3" }
+        let outcome = pending_outcome(.ManagedPending)
+        assert recover_managed_update(prepared, outcome, "1.2.3")? is .Pending(text) && text.contains("identity was not recorded")
+        outcome.restarted_process = .Some(captured_identity(std.sys.Process.pid())?)
+        assert recover_managed_update(prepared, outcome, "1.2.3")? is .Pending(text) && text.contains("still running")
+    }
+}
+
+test "recovery installer failures explain authorization without claiming success" {
+    for (kind, code, explanation) in [
+        (InstallKind.DebianPackage, 126i32, "authorization was cancelled")
+        (InstallKind.DebianPackage, 127i32, "PolicyKit authentication agent")
+        (InstallKind.WindowsMsi, 1602i32, "Windows Installer was cancelled")
+        (InstallKind.WindowsMsi, 1639i32, "rejected the update command line")
+    ] {
+        let message = installer_failure_message(kind, code)
+        assert message.contains(explanation) && message.contains("exit code $code")
+        assert message.ends_with("update completion is not confirmed")
+    }
+}
+
+test "recovery installer codes mean something only for their own package manager" {
+    for (kind, code) in [
+        (InstallKind.DebianPackage, 1602i32), (InstallKind.DebianPackage, 1639i32), (InstallKind.WindowsMsi, 126i32)
+        (InstallKind.WindowsMsi, 127i32), (InstallKind.DebianPackage, 1i32), (InstallKind.WindowsMsi, 1603i32)
+    ] {
+        assert installer_failure_message(kind, code) == "Native package manager failed (exit code $code); update completion is not confirmed"
+    }
+}
+
+test "recovery package ownership follows directory links but not file links" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let directory = std.r#test.TempDir.with_prefix("recovery")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let actual = join(root, "usr/bin")
+        let target = join(actual, "opennow-qt")
+        put(target, "application")?
+        std.sys.Fs.symlink(actual, join(root, "bin"))?
+        let owners = "opennow: ${join(root, "bin/opennow-qt")}"
+        assert deb_owns_file(owners, target)
+        let unrelated = join(root, "unrelated")
+        put(unrelated, "other application")?
+        assert !deb_owns_file(owners, unrelated)
+        let link = join(actual, "opennow-link")
+        std.sys.Fs.symlink(unrelated, link)?
+        assert !deb_owns_file("opennow: $link", unrelated)
+        assert !deb_owns_file("opennow: $unrelated", link)
+        assert !deb_owns_file("other-package: $target", target)
+        assert !deb_owns_file("opennow: relative/path", target)
+    }
+}

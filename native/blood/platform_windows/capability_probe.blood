@@ -1,0 +1,175 @@
+/// What this machine can decode and show, found by doing it.
+namespace platform_windows
+
+/// Format results kept for one device, so each format is decoded once per device and graphics API.
+@derive(std.Json)
+priv struct FormatCache { luid: u64, device: u64, results: Vec<FormatResult> }
+
+@derive(std.Json)
+priv struct FormatResult { key: str, problem: Option<str> }
+
+/// Six formats exist. More entries would mean a bug.
+const MAX_FORMAT_RESULTS: u64 = 6
+
+/// What went wrong, or empty text.
+fn failure<T>(result: Result<T, win.WinError>) -> str {
+    if result is .Err(e) { e.message.clone() } else { "" }
+}
+
+fn probe_capabilities(api: WindowsGraphicsApi, luid: Option<WindowsAdapterLuid>) -> CapabilityProbe needs { Host } {
+    match move try MediaRuntime.start() {
+        .Ok(runtime) => {
+            defer MediaRuntime.stop(move runtime)
+            probe_with(runtime.media(), api, luid)
+        }
+        .Err(e) => CapabilityProbe { reason: .Some(e.message()) }
+    }
+}
+
+fn probe_with(media: win.MediaFoundation, api: WindowsGraphicsApi, luid: Option<WindowsAdapterLuid>) -> CapabilityProbe
+    needs { Host } {
+    let tester = CapabilityTester { media, api, presenter: .None, problem: "" }
+    match move try Presenter.probe(media, api, luid) {
+        .Ok(presenter) => tester.keep(move presenter)
+        .Err(e) => { tester.problem = e.message.clone() }
+    }
+    defer CapabilityTester.release(move tester)
+
+    let h264 = tester.decoder(.H264, .Hardware)
+    let h265 = tester.decoder(.H265, .Hardware)
+    let av1 = tester.decoder(.Av1, .Hardware)
+    let probe = CapabilityProbe {
+        h264_hardware_decode: h264 is .None, h265_hardware_decode: h265 is .None, av1_hardware_decode: av1 is .None
+        h264_software_decode: tester.decoder(.H264, .Software) is .None
+        h265_software_decode: tester.decoder(.H265, .Software) is .None
+        av1_software_decode: tester.decoder(.Av1, .Software) is .None
+        h265_hdr: tester.format(.H265, .P010, true), av1_hdr: tester.format(.Av1, .P010, true)
+        h265_10bit: tester.format(.H265, .P010, false), av1_10bit: tester.format(.Av1, .P010, false)
+        h265_444: tester.format(.H265, .Ayuv, false), h265_10bit_444: tester.format(.H265, .Y410, false)
+        h265_hdr_444: tester.format(.H265, .Y410, true)
+        d3d11_presentation: tester.presenter is .Some(_)
+    }
+    let audio = failure(try probe_audio())
+    probe.wasapi_render = audio.is_empty()
+    if !audio.is_empty() { video_log("Windows standalone WASAPI output probe failed: $audio") }
+    probe.available = probe.bundled_backend_available()
+    if !probe.available {
+        let reasons: Vec<str> = []
+        if !tester.problem.is_empty() { reasons.push("$api: ${tester.problem}") }
+        if h264 is .Some(e) { reasons.push("H.264: $e") }
+        if !audio.is_empty() { reasons.push("WASAPI: $audio") }
+        probe.reason = .Some(std.text.join(reasons, "; "))
+    }
+    probe
+}
+
+/// The renderer that every check runs on, or why there is none.
+linear struct CapabilityTester {
+    media: win.MediaFoundation
+    api: WindowsGraphicsApi
+    presenter: Option<Presenter>
+    problem: str
+}
+
+fn CapabilityTester.keep(mut t: CapabilityTester, move presenter: Presenter) needs { Host } {
+    if std.mem.replace(mut t.presenter, .Some(move presenter)) is .Some(old) { Presenter.release(move old) }
+}
+
+fn CapabilityTester.release(move t: CapabilityTester) needs { Host } {
+    let CapabilityTester { presenter, .. } = move t
+    if move presenter is .Some(p) { Presenter.release(move p) }
+}
+
+/// Why no decoder can be set up, or None when one can. Hardware failures are logged.
+fn CapabilityTester.decoder(t: CapabilityTester, codec: VideoCodec, mode: WindowsDecoderMode) -> Option<str> needs { Host } {
+    let problem = if t.presenter is .Some(presenter) {
+        failure(try presenter.probe_decoder(t.media, codec, mode))
+    } else {
+        t.problem.clone()
+    }
+    if problem.is_empty() { return .None }
+    if mode == .Hardware {
+        video_log("Windows hardware decoder probe failed api=${t.api} codec=${codec.label()}: $problem")
+    }
+    .Some(problem)
+}
+
+fn CapabilityTester.format(t: CapabilityTester, codec: VideoCodec, pixel_format: VideoPixelFormat, hdr: bool) -> bool
+    needs { Host } {
+    let problem = if t.presenter is .Some(presenter) {
+        presenter.probe_format(t.media, codec, pixel_format, hdr) ?? ""
+    } else {
+        t.problem.clone()
+    }
+    if problem.is_empty() { return true }
+    video_log("Windows format probe failed api=${t.api} codec=${codec.label()} pixelFormat=$pixel_format hdr=$hdr: $problem")
+    false
+}
+
+fn Presenter.probe_decoder(p: Presenter, media: win.MediaFoundation, codec: VideoCodec, mode: WindowsDecoderMode)
+    needs { Host } fails { win.WinError } {
+    let target = p.decoder_target()?
+    probe_decoder(media, target, VideoFormat { codec, ..p.format }, mode)?
+}
+
+/// Why a sample in this format does not decode and convert, or None when it does.
+fn Presenter.probe_format(
+    p: Presenter, media: win.MediaFoundation, codec: VideoCodec, pixel_format: VideoPixelFormat, hdr: bool,
+) -> Option<str> needs { Host } {
+    let luid = p.device.adapter_luid() catch { win.WinError { message } => return .Some(message.clone()) }
+    let slot = win.FORMAT_SLOT + if p.device.d3d12 is .Some(_) { 1 } else { 0 }
+    win.State.lock(slot)
+    defer win.State.unlock(slot)
+    let cache = load_format_cache(slot, luid)
+    let key = "$codec $pixel_format $hdr"
+    for known in cache.results { if known.key == key { return known.problem.clone() } }
+    let problem = failure(try p.decode_sample(media, codec, pixel_format, hdr))
+    let found: Option<str> = if problem.is_empty() { .None } else { .Some(problem.clone()) }
+    // A busy driver can time out once. Asking again is better than remembering that.
+    if cache.results.len() < MAX_FORMAT_RESULTS && !problem.contains("timed out") {
+        cache.results.push(FormatResult { key, problem: found.clone() })
+        if cache.device == 0 { cache.device = win.Com.into_raw(p.device.device.share()) }
+        win.store_state(slot, std.json.encode(cache))
+    }
+    found
+}
+
+/// The results for `luid`, or none when they belong to another adapter or to a device Windows removed.
+/// The cache keeps a reference to its device to notice that. The caller holds the slot's lock.
+fn load_format_cache(slot: u32, luid: u64) -> FormatCache needs { Host } {
+    let empty = FormatCache { luid, device: 0, results: [] }
+    let cache = std.json.decode<FormatCache>(win.load_state(slot)) ?? empty.clone()
+    if cache.device == 0 { return empty }
+    let device = win.Com.adopt<win.ID3D11Device>(cache.device) catch { win.ComError { .. } => return empty }
+    if cache.luid == luid && (try win.device_removed_reason(device)) is .Ok(_) {
+        let _ = win.Com.into_raw(move device)
+        return cache
+    }
+    win.Com.release(move device)
+    win.store_state(slot, "")
+    empty
+}
+
+fn Presenter.decode_sample(
+    p: Presenter, media: win.MediaFoundation, codec: VideoCodec, pixel_format: VideoPixelFormat, hdr: bool,
+) needs { Host } fails { win.WinError } {
+    let .Some(sample) = probe_sample(codec, pixel_format, hdr) else {
+        fail win.WinError { message: if hdr && codec == .H264 { "H.264 HDR is unsupported" } else { "unsupported Windows decoder probe format" } }
+    }
+    let format = VideoFormat {
+        codec, pixel_format, chroma_format: chroma_format(pixel_format), chroma_siting: .Left, full_range: false
+        transfer_function: if hdr { .Pq } else { .Sdr }, color_primaries: if hdr { .Bt2020 } else { .Bt709 }
+        color_matrix: if hdr { .Bt2020 } else { .Bt709 }, ..p.format
+    }
+    let decoder = Decoder.new(media, p.decoder_target()?, format, .Hardware)?
+    defer Decoder.release(move decoder)
+    let frame = decoder.probe_frame(sample)?
+    defer DecodedVideoFrame.release(move frame)
+    if frame.format.pixel_format != pixel_format || frame.format.transfer_function != format.transfer_function {
+        fail win.WinError { message: "decoder did not configure the exact requested probe format" }
+    }
+    let adopted = AdoptedD3d11Context { device: p.device.device.raw(), immediate_context: p.device.context.raw() }
+    let resources = AdoptedResources.new(media, adopted, frame.format)?
+    defer AdoptedResources.release(move resources)
+    let _ = resources.record(0, frame)?
+}

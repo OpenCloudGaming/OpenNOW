@@ -1,0 +1,99 @@
+/// The tests of `gfn.rs` that cover the game mapping, under their Rust names.
+namespace core_gfn.gfn.catalog
+
+test "home key art is separate from posters and heroes" {
+    let found = game(r#"{
+        "id":"7","title":"Game","variants":[{"id":"7","appStore":"STEAM"}],
+        "images":{
+            "GAME_BOX_ART":"https://img.example/poster.jpg",
+            "KEY_IMAGE":"https://img.example/key-image.jpg",
+            "KEY_ART":"https://img.nvidiagrid.net/apps/game/ZZ/KEY_ART.jpg",
+            "HERO_IMAGE":"https://img.example/hero.jpg"
+        }}"#)?
+    assert at(found, "imageUrl") == "\"https://img.example/poster.jpg\""
+    assert at(found, "heroImageUrl") == "\"https://img.example/hero.jpg\""
+    assert at(found, "keyArtUrl") == "\"https://img.nvidiagrid.net/apps/game/ZZ/KEY_ART.jpg;f=jpg;w=900\""
+}
+
+test "home key art handles missing and empty images" {
+    let cases: [(str, str); 4] = [
+        (r#"{"KEY_ART":"  ", "KEY_IMAGE":"https://img.example/key.jpg"}"#, "\"https://img.example/key.jpg\"")
+        (r#"{"KEY_ART":["", "https://img.example/key-art.jpg"]}"#, "\"https://img.example/key-art.jpg\"")
+        (r#"{"GAME_BOX_ART":"https://img.example/poster.jpg"}"#, "null")
+        ("null", "null")
+    ]
+    for case in cases {
+        let found = game("{\"id\":\"7\",\"title\":\"Game\",\"variants\":[{\"id\":\"7\",\"appStore\":\"STEAM\"}],\"images\":${case.0}}")?
+        assert at(found, "keyArtUrl") == case.1
+    }
+}
+
+test "account library mapping preserves launch and ownership" {
+    let found = game(r#"{
+        "id":"cms-portal",
+        "title":"Portal 2",
+        "publisherName":"Valve",
+        "genres":["Puzzle"],
+        "images":{"GAME_BOX_ART":"https://img.nvidiagrid.net/apps/portal"},
+        "variants":[{
+            "id":"620",
+            "appStore":"STEAM",
+            "supportedControls":["GAMEPAD"],
+            "gfn":{"status":"AVAILABLE","features":[{"key":"IN_GAME_SETTINGS_PERSISTENCE_ENABLED","value":"true"}],"library":{"status":"PLATFORM_SYNC","selected":true,"lastPlayedDate":"2026-01-01"}}
+        }],
+        "gfn":{"playabilityState":"PLAYABLE"}}"#)?
+    assert at(found, "launchAppId") == "\"620\""
+    assert at(found, "selectedVariantIndex") == "0"
+    assert at(found, "isInLibrary") == "true"
+    assert at(found, "variants/0/inLibrary") == "true"
+    assert at(found, "variants/0/supportsInGameSettingsPersistence") == "true"
+    assert at(found, "variants/0/features") == "[]"
+    assert at(found, "requiresPaidMembership") == "false"
+    assert at(found, "imageUrl").ends_with(";f=jpg;w=900\"")
+    assert at(found, "searchText").contains("valve")
+    let off = core_app.json.literal(r#"{"features":{"key":"IN_GAME_SETTINGS_PERSISTENCE_ENABLED","value":"false"}}"#)
+    assert !core_gfn.gfn.gfn_feature_enabled(off.index("features"), "IN_GAME_SETTINGS_PERSISTENCE_ENABLED")
+}
+
+test "account library mapping preserves every platform ownership state" {
+    let found = game(r#"{
+        "id":"cms-multi-store",
+        "title":"Multi Store Game",
+        "variants":[
+            {"id":"1001","appStore":"Steam","gfn":{"library":{"status":"PLATFORM_SYNC","selected":true},"features":[{"key":"RTX_ENABLED","value":"true"},{"key":"REFLEX_ENABLED","value":"true"}]}},
+            {"id":"1002","appStore":"Epic Games Store","gfn":{"library":{"status":"NOT_OWNED","selected":false}}},
+            {"id":"1003","appStore":"Xbox","gfn":{"library":{"status":"MANUAL","selected":false}}}
+        ],
+        "gfn":{"playabilityState":"PLAYABLE","minimumMembershipTierLabel":"Premium"}}"#)?
+    assert at(found, "requiresPaidMembership") == "true"
+    assert at(found, "availableStores") == r#"["Steam","Epic Games Store","Xbox"]"#
+    assert at(found, "selectedVariantIndex") == "0"
+    assert at(found, "variants/0/inLibrary") == "true"
+    assert at(found, "variants/1/inLibrary") == "false"
+    assert at(found, "variants/2/inLibrary") == "true"
+    assert at(found, "variants/0/features") == r#"["rtx","reflex"]"#
+    assert at(found, "variants/1/features") == "null"
+}
+
+test "account library mapping prefers owned variant without saved selection" {
+    for status in ["MANUAL", "PLATFORM_SYNC", "IN_LIBRARY"] {
+        let found = game("{\"id\":\"cms-multi-store\",\"title\":\"Multi Store Game\",\"variants\":[{\"id\":\"1001\",\"appStore\":\"Steam\",\"gfn\":{\"library\":{\"status\":\"NOT_OWNED\"}}},{\"id\":\"1003\",\"appStore\":\"Xbox\",\"gfn\":{\"library\":{\"status\":\"$status\"}}}]}")?
+        assert at(found, "selectedVariantIndex") == "1"
+        assert at(found, "launchAppId") == "\"1003\""
+    }
+}
+
+test "account library mapping preserves saved selection over ownership" {
+    for selected in [false, true] {
+        let found = game("{\"id\":\"cms-multi-store\",\"title\":\"Multi Store Game\",\"variants\":[{\"id\":\"1001\",\"appStore\":\"Steam\",\"gfn\":{\"library\":{\"status\":\"NOT_OWNED\",\"selected\":$selected}}},{\"id\":\"1003\",\"appStore\":\"Xbox\",\"gfn\":{\"library\":{\"status\":\"MANUAL\"}}}]}")?
+        assert at(found, "selectedVariantIndex") == (if selected { "0" } else { "1" })
+        assert at(found, "launchAppId") == (if selected { "\"1001\"" } else { "\"1003\"" })
+    }
+}
+
+test "account library mapping keeps first variant when none owned" {
+    let found = game(r#"{"id":"cms-multi-store", "title":"Multi Store Game",
+        "variants":[{"id":"1001","appStore":"Steam"},{"id":"1003","appStore":"Xbox"}]}"#)?
+    assert at(found, "selectedVariantIndex") == "0"
+    assert at(found, "launchAppId") == "\"1001\""
+}

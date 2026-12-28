@@ -131,6 +131,8 @@ pub(super) fn negotiated_announce(
     }
     let result = forward_server_features(&result, describe);
     let result = av1_qp_settings(&result, describe);
+    #[cfg(target_os = "linux")]
+    let result = hdr_capture_surface(result, describe);
     handoff["framePacingFeedbackMode"] =
         json!(super::video_qos_offers(describe).pacing_feedback_mode(&result)?);
     let mut estimator = serde_json::Map::new();
@@ -258,6 +260,38 @@ fn forward_server_features(announce: &str, describe: &str) -> String {
         ),
     );
     set_session_attributes(announce, pending)
+}
+
+// Without both host capture preferences, 4K120 HDR can alternate six and
+// eight pictures between scene changes. NV12 here also gates 10-bit surfaces.
+#[cfg(target_os = "linux")]
+fn hdr_capture_surface(announce: String, describe: &str) -> String {
+    const FLAGS: [&str; 2] = ["video[0].dx9EnableNv12", "video[0].dx9EnableHdr"];
+    let value = |key| offered_u32(&announce, key);
+    if value("video[0].dynamicRangeMode") != Some(1)
+        || value("video[0].bitDepth") != Some(10)
+        || value("video[0].chromaFormat") != Some(0)
+        || value("video[0].clientViewportWd") != Some(3840)
+        || value("video[0].clientViewportHt") != Some(2160)
+        || value("video[0].maxFPS") != Some(120)
+        || !matches!(value("vqos[0].bitStreamFormat"), Some(1 | 2))
+    {
+        return announce;
+    }
+    // Require the known automatic offer. Respect both signed and explicit settings.
+    let downstream = describe.split("||").next().unwrap_or_default();
+    let (offer, policy) = downstream.split_once(";;").unwrap_or((downstream, ""));
+    let automatic = ["video[0].contextType", "video[0].surfaceFormat"];
+    for key in FLAGS.into_iter().chain(automatic) {
+        if sdp_attribute(offer, key).as_deref() != Some("0")
+            || sdp_attribute(policy, key).is_some()
+            || sdp_attribute(&announce, key).is_some()
+        {
+            return announce;
+        }
+    }
+    let flags = FLAGS.map(|key| (key.to_owned(), "1".to_owned()));
+    set_session_attributes(&announce, flags.into())
 }
 
 /// Last `drc.upperQpThreshold` the official client treats as the H.264/H.265 QP
@@ -410,6 +444,42 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hdr_capture_preferences_require_an_automatic_offer_and_matching_stream() {
+        let offer = "a=x-nv-video[0].contextType:0\r\n\
+                     a=x-nv-video[0].surfaceFormat:0\r\n\
+                     a=x-nv-video[0].dx9EnableNv12:0\r\n\
+                     a=x-nv-video[0].dx9EnableHdr:0\r\n";
+        let hdr = ANNOUNCE.replace(
+            "t=0 0",
+            "a=x-nv-video[0].clientViewportWd:3840\r\na=x-nv-video[0].clientViewportHt:2160\r\n\
+             a=x-nv-video[0].dynamicRangeMode:1\r\na=x-nv-video[0].bitDepth:10\r\n\
+             a=x-nv-video[0].chromaFormat:0\r\na=x-nv-vqos[0].bitStreamFormat:1\r\nt=0 0",
+        );
+        let flags = "a=x-nv-video[0].dx9EnableNv12:1\r\na=x-nv-video[0].dx9EnableHdr:1\r\n";
+        for sdp in [hdr.clone(), hdr.replace("Format:1", "Format:2")] {
+            let expected = sdp.replace("t=0 0", &format!("{flags}t=0 0"));
+            assert_eq!(hdr_capture_surface(sdp, offer), expected);
+            assert_eq!(hdr_capture_surface(expected.clone(), offer), expected);
+        }
+        for other in [
+            hdr.replace("Mode:1", "Mode:0"),
+            hdr.replace("120", "60"),
+            hdr.replace("Format:0", "Format:1"),
+            hdr.replace("t=0 0", "a=x-nv-video[0].dx9EnableHdr:0\r\nt=0 0"),
+        ] {
+            assert_eq!(hdr_capture_surface(other.clone(), offer), other);
+        }
+        for other in [
+            offer.replace("contextType:0", "contextType:1"),
+            offer.replace("dx9EnableHdr", "unknown"),
+            format!("{offer};;a=x-nv-video[0].dx9EnableNv12:0\r\n"),
+        ] {
+            assert_eq!(hdr_capture_surface(hdr.clone(), &other), hdr);
+        }
     }
 
     #[test]

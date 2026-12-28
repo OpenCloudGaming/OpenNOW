@@ -1,0 +1,23 @@
+namespace core_services.diagnostics
+
+priv fn read(value: str) -> i64 { trace_timestamp(value) ?? std.i64.MIN }
+
+test "integers and ISO timestamps are read as milliseconds" {
+    assert read("3000") == 3000
+    assert read("+5") == 5
+    assert read("-5") == 0 - 5
+    assert read("1970-01-01T00:00:02.000Z") == 2000
+    assert read("1970-01-01T00:00:04.500Z") == 4500
+    assert read("1970-01-01T00:00:04") == 4000
+}
+
+test "a leap second counts as one more second" {
+    assert read("1970-01-01T00:00:60.250Z") == 60_250
+}
+
+test "malformed timestamps are refused" {
+    for value in ["", "header", "+-5", "1.5", "9223372036854775808", "1970-02-29T00:00:00Z",
+        "1970-13-01T00:00:00Z", "1970-01-01 00:00:00Z", "1970-01-01T24:00:00Z", "1970-01-01T00:00:00+00:00"] {
+        assert trace_timestamp(value) is .None
+    }
+}

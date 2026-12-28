@@ -1,0 +1,170 @@
+namespace hid
+
+priv fn t_contact(active: bool, x: i16, y: i16) -> SonyContact { SonyContact { active, x, y } }
+
+priv fn t_touching(first: SonyContact, second: SonyContact) -> SonySnapshot { SonySnapshot { contacts: [first, second], ..SonySnapshot.neutral(0, 1, 0) } }
+
+test "normalization matches the proved vectors" {
+    assert normalize_touch_axis(0.0) == -32768
+    assert normalize_touch_axis(0.25) == -16384
+    assert normalize_touch_axis(0.5) == 0
+    assert normalize_touch_axis(0.75) == 16384
+    assert normalize_touch_axis(1.0) == 32767
+    assert normalize_touch_axis(-0.25) == -32768
+    assert normalize_touch_axis(1.5) == 32767
+    assert normalize_touch_axis(std.f32.from_bits(0x7fc0_0000)) == 0
+    assert normalize_touch_axis(std.f32.from_bits(0x7f80_0000)) == 32767
+    assert normalize_touch_axis(std.f32.from_bits(0xff80_0000)) == -32768
+}
+
+test "normalization keeps the float32 intermediate" { assert normalize_touch_axis(std.f32.from_bits(0x3e7f_fe01)) == -16385 }
+
+test "contact encoding matches the proved vectors byte for byte" {
+    assert encode_contact(1, t_contact(true, -32768, -32768)) == [0x01, 0x00, 0x00, 0x00]
+    assert encode_contact(1, t_contact(false, 0, 0)) == [0x81, 0xbf, 0x73, 0x1d]
+    assert encode_contact(1, t_contact(true, 0, 1)) == [0x01, 0xbf, 0x73, 0x1d]
+    assert encode_contact(1, t_contact(true, 1, 0)) == [0x01, 0xbf, 0x73, 0x1d]
+    assert encode_contact(1, t_contact(true, 16384, -16384)) == [0x01, 0x9f, 0xb5, 0x0e]
+    assert encode_contact(1, t_contact(true, 32767, 32767)) == [0x01, 0x7f, 0xe7, 0x3a]
+}
+
+test "tracking ids increment only on activation and start at one" {
+    let state = Ds4ReportState.new()
+    let up = SonyContact {}
+    let center = t_contact(true, 0, 0)
+    let moved = t_contact(true, 100, 100)
+    let other = t_contact(true, -100, -100)
+    let _ = state.build(t_touching(up, up))
+    assert state.tracking_id(0) == 0
+    let _ = state.build(t_touching(center, up))
+    assert state.tracking_id(0) == 1
+    let _ = state.build(t_touching(moved, up))
+    assert state.tracking_id(0) == 1
+    let _ = state.build(t_touching(moved, other))
+    assert state.tracking_id(0) == 1
+    assert state.tracking_id(1) == 1
+    let _ = state.build(t_touching(center, other))
+    assert state.tracking_id(0) == 1
+    let _ = state.build(t_touching(up, other))
+    let _ = state.build(t_touching(center, other))
+    assert state.tracking_id(0) == 2
+}
+
+test "tracking ids wrap modulo one twenty eight" {
+    let state = Ds4ReportState.new()
+    let up = SonyContact {}
+    let down = t_contact(true, 0, 0)
+    let _ = state.build(t_touching(up, up))
+    for _ in 0..127 {
+        let _ = state.build(t_touching(down, up))
+        let _ = state.build(t_touching(up, up))
+    }
+    assert state.tracking_id(0) == 127
+    let _ = state.build(t_touching(down, up))
+    assert state.tracking_id(0) == 0
+}
+
+test "first build always latches a deterministic touch timestamp" {
+    let state = Ds4ReportState.new()
+    let snapshot = SonySnapshot.neutral(0, 1, 1_500_000)
+    let report = state.build(snapshot)
+    let latched: u8 = 220
+    assert state.touch_timestamp_byte() == latched
+    assert report[34] == latched
+    snapshot.observed_at_us = 9_999_000
+    let _ = state.build(snapshot)
+    assert state.touch_timestamp_byte() == latched
+}
+
+test "touch timestamp refreshes on every contact tuple change" {
+    let state = Ds4ReportState.new()
+    let snapshot = SonySnapshot.neutral(0, 1, 1_000_000)
+    let _ = state.build(snapshot)
+    assert state.touch_timestamp_byte() == 232
+    snapshot.observed_at_us = 2_000_000
+    snapshot.contacts[0] = t_contact(true, 0, 0)
+    let _ = state.build(snapshot)
+    assert state.touch_timestamp_byte() == 208
+    snapshot.observed_at_us = 3_000_000
+    snapshot.contacts[0] = t_contact(false, 0, 0)
+    let _ = state.build(snapshot)
+    assert state.touch_timestamp_byte() == 184
+    snapshot.observed_at_us = 4_000_000
+    snapshot.contacts[1] = t_contact(true, 1, 2)
+    let _ = state.build(snapshot)
+    assert state.touch_timestamp_byte() == 160
+}
+
+test "every report owns all sixty four bytes with fixed values" {
+    let state = Ds4ReportState.new()
+    let snapshot = SonySnapshot.neutral(0, 1, 2_500)
+    snapshot.buttons = DS4_BUTTON_SQUARE | DS4_BUTTON_DPAD_UP
+    snapshot.left_trigger = 0x40
+    snapshot.right_trigger = 0x80
+    snapshot.touchpad_click = true
+    snapshot.contacts[0] = t_contact(true, 16384, -16384)
+    let report = state.build(snapshot)
+    assert report[0..10] == [0x01, 128, 128, 128, 128, 0x10, 0x0c, 0x02, 0x40, 0x80]
+    let counter: u64 = (2_500 * 3) >> 4
+    assert report[10] == counter.to_u8()
+    assert report[11] == (counter >> 8).to_u8()
+    for at in 12..30 { assert report[at] == 0 }
+    assert report[30] == DS4_STATUS_BYTE
+    assert report[31] == 0
+    assert report[32] == 0
+    assert report[33] == DS4_TOUCH_SAMPLE_COUNT
+    assert report[35..39] == [0x01, 0x9f, 0xb5, 0x0e]
+    assert report[39..43] == [0x80, 0xbf, 0x73, 0x1d]
+    for at in 43..64 { assert report[at] == 0 }
+}
+
+test "ps bit stays clear even when every button bit is set" {
+    let state = Ds4ReportState.new()
+    let snapshot = SonySnapshot.neutral(0, 1, 0)
+    snapshot.buttons = 0xffff
+    assert state.build(snapshot)[7] == 0
+}
+
+test "capture loss neutral releases contacts at their last positions" {
+    let state = Ds4ReportState.new()
+    let _ = state.build(t_touching(t_contact(true, 32767, 32767), t_contact(true, -32768, -32768)))
+    let release = SonySnapshot.neutral(0, 1, 1000)
+    release.contacts = [t_contact(false, 32767, 32767), t_contact(false, -32768, -32768)]
+    let report = state.build(release)
+    assert report[1..8] == [128, 128, 128, 128, 0x08, 0, 0]
+    assert report[35..39] == [0x81, 0x7f, 0xe7, 0x3a]
+    assert report[39..43] == [0x81, 0x00, 0x00, 0x00]
+}
+
+test "two active center contacts remain independently active" {
+    let state = Ds4ReportState.new()
+    let center = t_contact(true, 0, 0)
+    let report = state.build(t_touching(center, center))
+    assert report[35] == 0x01
+    assert report[39] == 0x01
+    assert report[35..39] == report[39..43]
+    assert state.tracking_id(0) == 1
+    assert state.tracking_id(1) == 1
+}
+
+test "hat table covers the full grid" {
+    assert hat_byte(0) == 0x08
+    assert hat_byte(DS4_BUTTON_DPAD_UP) == 0x00
+    assert hat_byte(DS4_BUTTON_DPAD_RIGHT) == 0x02
+    assert hat_byte(DS4_BUTTON_DPAD_DOWN) == 0x04
+    assert hat_byte(DS4_BUTTON_DPAD_LEFT) == 0x06
+    assert hat_byte(DS4_BUTTON_DPAD_UP | DS4_BUTTON_DPAD_RIGHT) == 0x01
+    assert hat_byte(DS4_BUTTON_DPAD_DOWN | DS4_BUTTON_DPAD_LEFT) == 0x05
+    assert hat_byte(DS4_BUTTON_DPAD_UP | DS4_BUTTON_DPAD_LEFT) == 0x07
+    assert hat_byte(DS4_BUTTON_DPAD_DOWN | DS4_BUTTON_DPAD_RIGHT) == 0x03
+}
+
+test "low id mapping round trips within the reserved domain" {
+    for slot in [0u8, 1u8, 2u8, 3u8] {
+        let low_id = low_id_for_slot(slot) ?? 0
+        assert slot_for_low_id(low_id) == .Some(slot)
+    }
+    assert low_id_for_slot(4) == .None
+    assert slot_for_low_id(5) == .None
+    assert slot_for_low_id(10) == .None
+}

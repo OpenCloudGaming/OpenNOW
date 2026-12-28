@@ -1,0 +1,62 @@
+/// The connection's numbers for the statistics overlay.
+namespace transport.peer
+
+priv const PING_TIMEOUT_NS: u64 = 5 * webrtc.NS_PER_SEC
+
+@derive(Copy, Eq)
+pub struct TransportStats {
+    pub ping_ms: Option<f64> = .None
+    pub jitter_ms: Option<f64> = .None
+    pub packet_loss_percent: Option<f64> = .None
+    pub socket_receive_bytes: Option<u64> = .None
+}
+
+@derive(Copy)
+struct IcePing { at: u64, round_trip: u64 }
+
+struct Stats {
+    video_mid: webrtc.media.Mid
+    video_clock_rate: webrtc.media.Frequency
+    previous_responses: u64 = 0
+    ice_ping: Option<IcePing> = .None
+    peer_loss: Option<f32> = .None
+    video_loss: Option<f32> = .None
+    latest: TransportStats = TransportStats {}
+}
+
+fn Stats.new(video_mid: webrtc.media.Mid, video_clock_rate: webrtc.media.Frequency) -> Stats { Stats { video_mid, video_clock_rate } }
+
+/// The ping is the last ICE round trip, until it is five seconds old.
+fn Stats.peer(mut s: Stats, stats: webrtc.stats.PeerStats) -> TransportStats {
+    if stats.selected_candidate_pair is .Some(pair) {
+        if pair.responses_received != s.previous_responses {
+            s.previous_responses = pair.responses_received
+            s.ice_ping = if pair.current_round_trip_time is .Some(round_trip) { .Some(IcePing { at: stats.timestamp, round_trip }) } else { .None }
+        }
+    } else {
+        s.previous_responses = 0
+        s.ice_ping = .None
+    }
+    s.latest.ping_ms = .None
+    if s.ice_ping is .Some(ping) {
+        if webrtc.since(stats.timestamp, ping.at) < PING_TIMEOUT_NS { s.latest.ping_ms = .Some(ping.round_trip.to_f64() / 1_000_000.0) }
+    }
+    s.latest.socket_receive_bytes = .Some(stats.peer_bytes_rx)
+    s.peer_loss = stats.ingress_loss_fraction
+    s.update_loss()
+    s.latest
+}
+
+/// `None` for a stream that is not the video.
+fn Stats.media(mut s: Stats, stats: webrtc.stats.MediaIngressStats) -> Option<TransportStats> {
+    if stats.mid != s.video_mid { return .None }
+    s.latest.jitter_ms = .Some(stats.jitter.to_f64() * 1000.0 / s.video_clock_rate.get().to_f64())
+    s.video_loss = stats.loss
+    s.update_loss()
+    .Some(s.latest)
+}
+
+priv fn Stats.update_loss(mut s: Stats) {
+    let loss = if s.video_loss.is_some() { s.video_loss } else { s.peer_loss }
+    s.latest.packet_loss_percent = if loss is .Some(fraction) { .Some(fraction.to_f64() * 100.0) } else { .None }
+}

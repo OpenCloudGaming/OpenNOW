@@ -1,0 +1,105 @@
+/// Keeps a connection to Google's push service, through which NVIDIA tells the account's devices that
+/// the library, the favorites, the subscription or a linked account changed.
+///
+/// [[PushRegistry]] is the way in. A worker registers this installation once per account and then listens;
+/// each message is encrypted for a key that only this installation has.
+namespace core_services.push
+
+pub const EVENT_NAME: str = "account.push.changed"
+const MAXIMUM_CHANGED_IDS: u64 = 64
+
+/// Why a step of the worker ended.
+@derive(Eq, Show)
+pub enum Failure {
+    /// Another account or configuration took over.
+    ScopeChanged
+    /// Google no longer knows this installation.
+    IdentityRejected
+    /// Tried again later. The code says which step it was.
+    Failed(str)
+}
+
+/// What changed, in the order in which changes that are due together are published.
+@derive(Copy, Eq, Show)
+priv enum Kind { LinkedAccount, Subscription, Library, PlatformSync, Favorites }
+
+const KINDS: [(str, Kind, str); 5] = [
+    ("LINKEDACCOUNT_CHANGE", .LinkedAccount, "linked-account")
+    ("SUBSCRIPTION_CHANGE", .Subscription, "subscription")
+    ("LIBRARY_CHANGE", .Library, "library")
+    ("PLATFORM_SYNC_CHANGE", .PlatformSync, "platform-sync")
+    ("FAVORITES_CHANGE", .Favorites, "favorites")
+]
+
+const ACCOUNT_FIELDS: Vec<str> = ["accountType", "linked"]
+const PLATFORM_SYNC_FIELDS: Vec<str> = ["platformCode", "syncState", "syncDate", "syncGameCount"]
+
+/// A change that messages announced. `details` holds what a linked account or a store sync says about itself.
+pub struct Change {
+    priv kind: Kind
+    priv ids: Vec<str>
+    priv details: core_app.json.Object
+}
+
+/// Reads a decrypted message. `None` for one that is malformed or that the app does not act on.
+pub fn parse_change(body: [u8]) -> Option<Change> {
+    let message = core_app.json.parse(body) catch { core_app.json.Error { .. } => return .None }
+    let data = message.index("data")
+    if !data.is_object() { return .None }
+    let name = unquoted(data.index("messageType")) ?? ""
+    let found: Option<Kind> = .None
+    for (known, kind, _) in KINDS { if known == name { found = .Some(kind) } }
+    let details = core_app.json.Object.new()
+    for field in ["accountLinkedInfo", "platformSyncInfo"] {
+        if unquoted(data.index(field)) is .Some(text) {
+            let info = core_app.json.parse_str(text) catch { core_app.json.Error { .. } => return .None }
+            for key in if field == "platformSyncInfo" { PLATFORM_SYNC_FIELDS } else { ACCOUNT_FIELDS } { copy_detail(info, key, mut details) }
+        }
+    }
+    let ids: Vec<str> = []
+    let listed = core_app.json.parse_str(unquoted(data.index("changedIds")) ?? "") ?? core_app.json.null()
+    for i in 0..listed.len() {
+        if !listed.index_at(i).is_string() { ids = []; break }
+        ids.push(listed.index_at(i).str_or(""))
+    }
+    .Some(Change { kind: found?, ids, details })
+}
+
+/// The text of a value that may have been put in JSON twice. `None` without a value.
+priv fn unquoted(value: core_app.json.Ref) -> Option<str> {
+    if value.get().is_none() { return .None }
+    let .Some(text) = value.as_str() else { return .Some(value.to_value().to_text()) }
+    if (try core_app.json.parse_str(text)) is .Ok(inner) { if inner.is_string() { return .Some(inner.str_or("")) } }
+    .Some(text.to_owned())
+}
+
+/// Keeps a detail that has the type it should have.
+priv fn copy_detail(info: core_app.json.Value, key: str, mut details: core_app.json.Object) {
+    let value = info.index(key)
+    let fits = if key == "linked" { value.is_bool() } else if key == "syncGameCount" { value.as_u64().is_some() } else { value.is_string() }
+    if fits { details.put(key, value.to_value()) }
+}
+
+/// Adds what a later message of the same kind says.
+priv fn merge(mut c: Change, later: Change) {
+    for id in later.ids {
+        if c.ids.len() < MAXIMUM_CHANGED_IDS && !c.ids.contains(id) { c.ids.push(id.clone()) }
+    }
+    c.details.extend(later.details)
+}
+
+/// The event the app gets. `generation` is the account's, so that the app can tell an old event.
+pub fn event_of(change: Change, generation: u64) -> core_app.json.Value {
+    let payload = core_app.json.Object.new().with("generation", core_app.json.u64(generation))
+    for (_, kind, name) in KINDS { if kind == change.kind { payload.put("kind", core_app.json.string(name)) } }
+    match change.kind {
+        .LinkedAccount => for field in ACCOUNT_FIELDS { payload.put(field, change.details.index(field).to_value()) }
+        .PlatformSync => for field in PLATFORM_SYNC_FIELDS { payload.put(field, change.details.index(field).to_value()) }
+        _ => payload.put("changedIds", core_app.json.strings(change.ids))
+    }
+    core_app.json.Object.new()
+        .with("type", core_app.json.string("event"))
+        .with("name", core_app.json.string(EVENT_NAME))
+        .with("payload", payload.into_value())
+        .into_value()
+}

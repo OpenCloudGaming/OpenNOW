@@ -1,0 +1,83 @@
+namespace webrtc.packet
+
+priv fn assert_fits(pkts: Vec<Vec<u8>>, mtu: u64) {
+    assert !pkts.is_empty()
+    for p in pkts { assert p.len() <= mtu }
+}
+
+test "opus unmarshal" {
+    let pck = CodecDepacketizer.new(.Opus)?
+    let extra: webrtc.format.CodecExtra = .None
+    let out: Vec<u8> = []
+    pck.depacketize([], mut out, mut extra)?
+    assert out.is_empty()
+    let raw: Vec<u8> = b"\x00\x11\x22\x33\x44\x55\x66\x90"
+    pck.depacketize(raw, mut out, mut extra)?
+    assert out == raw
+    assert extra is .None
+}
+
+test "opus payload" {
+    let pck = CodecPacketizer.new(.Opus)?
+    let payload: Vec<u8> = b"\x90\x90\x90"
+    assert pck.packetize(1, []).is_empty()
+    assert pck.packetize(1, payload).len() == 3
+    assert pck.packetize(2, payload).len() == 2
+    assert !pck.is_marker(true)
+}
+
+test "every opus packet is a frame" {
+    let opus = CodecDepacketizer.new(.Opus)?
+    assert opus.is_partition_head(b"\x00\x00")
+    assert opus.is_partition_tail(false, b"\x00\x00")
+}
+
+test "opus packetize respects mtu" {
+    let payload = Vec.filled<u8>(2000, 0xAB)
+    for mtu in [100u64, 300, 600, 1200] {
+        let pck = CodecPacketizer.new(.Opus)?
+        assert_fits(pck.packetize(mtu, payload), mtu)
+    }
+}
+
+test "g711 payload" {
+    let pck = CodecPacketizer.new(.PCMU)?
+    let rng = webrtc.Rng.new(1)
+    let samples = Vec.filled<u8>(10000, 0)
+    rng.fill(mut samples)
+    let payloads = pck.packetize(1500, samples)
+    assert payloads.len() == 7
+    let joined: Vec<u8> = []
+    for p in payloads { joined.push_bytes(p) }
+    assert joined == samples
+    let payload: Vec<u8> = b"\x90\x90\x90"
+    assert pck.packetize(1, []).is_empty()
+    assert pck.packetize(0, payload).is_empty()
+    assert pck.packetize(10, payload).len() == 1
+}
+
+test "g711 unmarshal" {
+    let pck = CodecDepacketizer.new(.PCMA)?
+    let extra: webrtc.format.CodecExtra = .None
+    let out: Vec<u8> = []
+    pck.depacketize([], mut out, mut extra)?
+    let raw: Vec<u8> = b"\x00\x11\x22\x33\x44\x55\x66\x90"
+    pck.depacketize(raw, mut out, mut extra)?
+    assert out == raw
+}
+
+test "g711 packetize respects mtu" {
+    let payload = Vec.filled<u8>(2000, 0xAB)
+    for mtu in [100u64, 300, 600, 1200] {
+        let pck = CodecPacketizer.new(.PCMA)?
+        assert_fits(pck.packetize(mtu, payload), mtu)
+    }
+}
+
+test "codecs without a packetizer are refused" {
+    let codecs: Vec<webrtc.format.Codec> = [.G722, .CN, .H266, .Vp8, .Vp9, .Av1, .Rtx, .Null, .Unknown]
+    for codec in codecs {
+        assert (try CodecPacketizer.new(codec)).err() == .Some(.UnsupportedCodec(codec))
+        assert (try CodecDepacketizer.new(codec)).err() == .Some(.UnsupportedCodec(codec))
+    }
+}

@@ -1,0 +1,1010 @@
+/// Decoding through libavcodec: Vulkan Video, CUDA, VA-API, V4L2 request and software.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub enum FfmpegMode { Vulkan, Cuda, Vaapi, V4l2Request, Software }
+
+pub fn FfmpegMode.label(m: FfmpegMode) -> str {
+    match m {
+        .Vulkan => "FFmpeg Vulkan Video",
+        .Cuda => "FFmpeg CUDA/NVDEC",
+        .Vaapi => "FFmpeg VAAPI",
+        .V4l2Request => "FFmpeg V4L2 request",
+        .Software => "FFmpeg software",
+    }
+}
+
+pub linear struct FfmpegDecoder {
+    priv library: av.Library
+    /// `AVCodecContext`.
+    priv context: u64
+    /// The `AVPixelFormat` that `get_format` reads through the context's `opaque`.
+    priv selection: u64
+    priv wanted: i32
+    priv scaler: u64
+    /// The format and size `scaler` was made for.
+    priv scaler_input: (i32, u32, u32)
+    priv codec: VideoCodec
+    priv mode: FfmpegMode
+    priv configured: StreamFormat
+    priv negotiated: StreamFormat
+    priv format_change: Option<StreamFormat>
+    priv last_timestamp_us: u64
+    priv zero_copy_active: bool
+    priv zero_copy_unavailable_reported: bool
+    priv shared_device: Option<SharedVulkanDevice>
+    priv snapshots: Option<VulkanCopyPool>
+    priv planes: PlanePool
+    /// The last picture fetched from the GPU, whose memory the next one overwrites.
+    priv downloaded: Option<av.Frame>
+    /// The software format and size `downloaded` was made for.
+    priv downloaded_for: (i32, u32, u32)
+}
+
+pub fn FfmpegDecoder.open(codec: VideoCodec, format: StreamFormat, mode: FfmpegMode) -> FfmpegDecoder needs { Host } fails { Error } {
+    open_ffmpeg(codec, format, mode, .None)?
+}
+
+/// Decodes on the device Qt draws with. Every picture is copied, so it outlives the decoder.
+pub fn FfmpegDecoder.open_shared(codec: VideoCodec, format: StreamFormat, move device: SharedVulkanDevice) -> FfmpegDecoder needs { Host } fails { Error } {
+    if !device.supports_format(codec, format.pixel_format, format.width, format.height) {
+        device.release()
+        fail Error.unavailable(.Vulkan, "negotiated codec, depth, chroma or dimensions are unsupported by the shared Vulkan device")
+    }
+    open_ffmpeg(codec, format, .Vulkan, .Some(move device))?
+}
+
+priv fn unopened(codec: VideoCodec, format: StreamFormat, mode: FfmpegMode, move shared_device: Option<SharedVulkanDevice>) -> FfmpegDecoder {
+    FfmpegDecoder {
+        library: av.Library {}, context: 0, selection: 0, wanted: av.AV_PIX_FMT_NONE, scaler: 0, scaler_input: (0, 0, 0)
+        codec, mode, configured: format, negotiated: format, format_change: .None, last_timestamp_us: 0
+        zero_copy_active: false, zero_copy_unavailable_reported: false, shared_device, snapshots: .None
+        planes: PlanePool.new(), downloaded: .None, downloaded_for: (0, 0, 0)
+    }
+}
+
+priv fn open_ffmpeg(codec: VideoCodec, format: StreamFormat, mode: FfmpegMode, move shared_device: Option<SharedVulkanDevice>) -> FfmpegDecoder needs { Host } fails { Error } {
+    let d = unopened(codec, format, mode, move shared_device)
+    if (try d.start(format)) is .Err(e) {
+        d.release()
+        fail e.clone()
+    }
+    d
+}
+
+/// The refusals that need no library or device.
+priv fn check_request(format: StreamFormat, mode: FfmpegMode, shared: bool) fails { Error } {
+    if HARDWARE_ONLY && mode == .Software { fail Error.unavailable(.Ffmpeg, "hardware-only build forbids software video decoding") }
+    format.validate()?
+    if format.pixel_format.is_444() && (mode != .Vulkan || !shared) {
+        fail Error.unavailable(.Ffmpeg, "4:4:4 requires shared Vulkan Video GPU snapshots; CUDA, VAAPI and CPU conversion are unsupported")
+    }
+    if mode == .V4l2Request { validate_request_profile(format)? }
+    if (format.color_transfer != .Sdr || format.pixel_format.is_ten_bit()) && (mode == .Cuda || mode == .Software) {
+        fail Error.unavailable(.Ffmpeg, "HDR/10-bit requires Vulkan Video or VAAPI zero-copy decoding")
+    }
+}
+
+priv fn device_type(library: av.Library, mode: FfmpegMode) -> i32 needs { Host } {
+    match mode {
+        .Vulkan => av.AV_HWDEVICE_TYPE_VULKAN,
+        .Cuda => av.AV_HWDEVICE_TYPE_CUDA,
+        .Vaapi => av.AV_HWDEVICE_TYPE_VAAPI,
+        .V4l2Request => av.Calls.device_type_by_name(library.hwdevice_find_type, c"v4l2request"),
+        .Software => av.AV_HWDEVICE_TYPE_NONE,
+    }
+}
+
+priv fn find_native(library: av.Library, codec: VideoCodec) -> u64 needs { Host } {
+    av.Calls.find_by_name(library.find_decoder_by_name, match codec { .H264 => c"h264", .H265 => c"hevc", .Av1 => c"av1" })
+}
+
+priv fn find_software(library: av.Library, codec: VideoCodec) -> u64 needs { Host } {
+    match codec {
+        .H264 => av.Calls.find_by_id(library.find_decoder, av.AV_CODEC_ID_H264),
+        .H265 => av.Calls.find_by_id(library.find_decoder, av.AV_CODEC_ID_HEVC),
+        .Av1 => {
+            let dav1d = av.Calls.find_by_name(library.find_decoder_by_name, c"libdav1d")
+            if dav1d != 0 { dav1d } else { av.Calls.find_by_name(library.find_decoder_by_name, c"libaom-av1") }
+        },
+    }
+}
+
+/// The pixel format `definition` decodes to on a device of type `kind`, or `AV_PIX_FMT_NONE`.
+priv fn hardware_pixel_format(library: av.Library, definition: u64, kind: i32) -> i32 needs { Host } {
+    let index: i32 = 0
+    while true {
+        let config = av.Calls.hw_config(library.get_hw_config, definition, index)
+        if config == 0 { return av.AV_PIX_FMT_NONE }
+        if sys.load_i32(config + av.AVCODECHWCONFIG_DEVICE_TYPE) == kind
+            && sys.load_i32(config + av.AVCODECHWCONFIG_METHODS) & av.AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX != 0 {
+            return sys.load_i32(config + av.AVCODECHWCONFIG_PIX_FMT)
+        }
+        index += 1
+    }
+    av.AV_PIX_FMT_NONE
+}
+
+/// The VA-API depth a stream needs a render node for; `.None` lets FFmpeg pick its default node.
+priv fn vaapi_required_depth(codec: VideoCodec, mode: FfmpegMode, pixel_format: PixelFormat) -> Option<VaapiDepth> {
+    if mode != .Vaapi { return .None }
+    match pixel_format {
+        .P010 => .Some(.TenBit420),
+        .Nv12 => if vaapi_color_queries(codec).is_some() { .Some(.EightBit420) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Frame threading holds about one frame per worker before the first output. Slice threading spends
+/// the same cores inside a single frame, which is the delay users see.
+priv fn software_decode_thread_count() -> i32 needs { Host } {
+    std.num.clamp(std.num.min(av.State.processors(), cpu_quota()), 2, 4)
+}
+
+/// The whole processors the tightest cgroup v2 limit on this process allows; `i32.MAX` without one.
+priv fn cpu_quota() -> i32 needs { Host } {
+    let groups = small_file("/proc/self/cgroup")
+    let folder = cgroup_folder(groups)
+    let quota = std.i32.MAX
+    while true {
+        quota = std.num.min(quota, quota_processors(small_file("/sys/fs/cgroup$folder/cpu.max")))
+        let .Ok(at) = try std.text.rfind(folder, "/") else { break }
+        folder = folder[0..at].clone()
+    }
+    quota
+}
+
+/// The cgroup v2 folder that `/proc/self/cgroup` names, "" for the root.
+fn cgroup_folder(groups: str) -> str {
+    for line in std.text.split(groups, "\n") {
+        if line.starts_with("0::/") { return if line.len() == 4 { "" } else { line[3..line.len()].clone() } }
+    }
+    ""
+}
+
+/// Whole processors in the `cpu.max` text `limit`, such as "150000 100000"; at least one.
+fn quota_processors(limit: str) -> i32 {
+    let (quota, period) = std.sys.parse_cgroup_cpu_max(limit)
+    if quota == 0 { std.i32.MAX } else { std.num.clamp(quota / period, 1, 1024).to_i32() }
+}
+
+/// The first 4 KiB of the text file at `path`, or "" when it cannot be read.
+priv fn small_file(path: str) -> str needs { sys.C } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let fd = sys.C.open(s.put_str(path), sys.O_RDONLY | sys.O_CLOEXEC, 0)
+    if fd < 0 { return "" }
+    let room = s.reserve(4096)
+    let length = sys.C.read(fd, room, 4096)
+    let _ = sys.C.close(fd)
+    if length <= 0 { "" } else { std.text.from_utf8_lossy(sys.load_bytes(room, length.to_u64())) }
+}
+
+priv fn FfmpegDecoder.start(mut d: FfmpegDecoder, format: StreamFormat) needs { Host } fails { Error } {
+    check_request(format, d.mode, d.shared_device is .Some(_))?
+    d.library = av.Library.load()?
+    let l = d.library
+    if d.mode == .V4l2Request {
+        if device_type(l, d.mode) == av.AV_HWDEVICE_TYPE_NONE {
+            fail Error.unavailable(.V4l2, "FFmpeg was built without the V4L2 request hwaccel")
+        }
+        request_device_ready(d.codec, format)?
+    }
+    let _ = av.take_log()
+    let definition = if d.mode == .Software { find_software(l, d.codec) } else { find_native(l, d.codec) }
+    if definition == 0 {
+        fail Error.unavailable(.Ffmpeg, if d.mode == .Software && d.codec == .Av1 {
+            "software AV1 requires FFmpeg built with libdav1d or libaom-av1"
+        } else {
+            "FFmpeg was built without the ${d.codec.label()} decoder"
+        })
+    }
+    d.context = av.Calls.alloc_context(l.alloc_context, definition)
+    if d.context == 0 { fail l.failure("allocate decoder context", av.ENOMEM) }
+    let c = d.context
+    sys.store_u32(c + av.AVCODECCONTEXT_WIDTH, format.width)
+    sys.store_u32(c + av.AVCODECCONTEXT_HEIGHT, format.height)
+    if d.mode == .Software {
+        sys.store_i32(c + av.AVCODECCONTEXT_THREAD_COUNT, software_decode_thread_count())
+        sys.store_i32(c + av.AVCODECCONTEXT_THREAD_TYPE, av.FF_THREAD_SLICE)
+        sys.store_i32(c + av.AVCODECCONTEXT_FLAGS, sys.load_i32(c + av.AVCODECCONTEXT_FLAGS) | av.AV_CODEC_FLAG_LOW_DELAY)
+    } else {
+        sys.store_i32(c + av.AVCODECCONTEXT_THREAD_COUNT, 1)
+        d.attach_device(definition, format)?
+    }
+    if d.mode == .V4l2Request { sys.store_i32(c + av.AVCODECCONTEXT_EXTRA_HW_FRAMES, 6) }
+    if d.mode == .Cuda {
+        let device = sys.load_u64(c + av.AVCODECCONTEXT_HW_DEVICE_CTX)
+        // `cuda_ctx` is the first field of `AVCUDADeviceContext`.
+        let cuda = sys.load_u64(sys.load_u64(sys.load_u64(device + av.AVBUFFERREF_DATA) + av.AVHWDEVICECONTEXT_HWCTX))
+        validate_cuda(cuda, d.codec, format) catch { ProbeError { message } => fail Error.unavailable(.Ffmpeg, message) }
+    }
+    let code = av.Calls.open(l.open, c, definition, 0)
+    if code != 0 {
+        fail Error.backend(.Ffmpeg, av.with_log("${d.mode.label()} ${d.codec.label()} decoder initialization failed: ${l.error_text(code)}"))
+    }
+}
+
+/// Creates or shares the hardware device and makes the context insist on its pictures.
+priv fn FfmpegDecoder.attach_device(mut d: FfmpegDecoder, definition: u64, format: StreamFormat) needs { Host } fails { Error } {
+    let l = d.library
+    let s = sys.Scratch.new()
+    defer s.release()
+    let path: u64 = 0
+    if vaapi_required_depth(d.codec, d.mode, format.pixel_format) is .Some(depth) {
+        let .Some(node) = vaapi_device_for_profile(d.codec, depth) else {
+            fail Error.unavailable(.VaApi, if depth == .EightBit420 {
+                "no VAAPI decode profile supports the requested 8-bit 4:2:0 format"
+            } else {
+                "no VAAPI decode profile supports the requested 10-bit 4:2:0 format"
+            })
+        }
+        path = s.put_str(node)
+    }
+    if d.mode == .Vulkan && !any_video_decode_queue() {
+        fail Error.unavailable(.Vulkan, "no Vulkan device exposes a video decode queue")
+    }
+    let kind = device_type(l, d.mode)
+    d.wanted = hardware_pixel_format(l, definition, kind)
+    if d.wanted == av.AV_PIX_FMT_NONE {
+        fail Error.unavailable(.Ffmpeg, "${d.mode.label()} does not expose ${d.codec.label()} decode through libavcodec")
+    }
+    let slot = s.put_u64s([0])
+    let code: i32 = 0
+    if d.shared_device is .Some(shared) {
+        let kept = shared.retain()
+        sys.store_u64(slot, kept)
+        if kept == 0 { code = av.ENOMEM }
+    } else {
+        let options = s.put_u64s([0])
+        if d.mode == .Vulkan {
+            let _ = av.Calls.dict_set(l.dict_set, options, c"instance_extensions", c"VK_KHR_surface+VK_KHR_xlib_surface+VK_KHR_wayland_surface", 0)
+            let _ = av.Calls.dict_set(l.dict_set, options, c"device_extensions", c"VK_KHR_swapchain", 0)
+        }
+        code = av.Calls.device_create(l.hwdevice_create, slot, kind, path, sys.load_u64(options), 0)
+        av.Calls.clear(l.dict_free, options)
+    }
+    let device = sys.load_u64(slot)
+    if code < 0 || device == 0 { fail l.failure("failed to create the ${d.mode.label()} device", code) }
+    // The context owns the reference from here on.
+    sys.store_u64(d.context + av.AVCODECCONTEXT_HW_DEVICE_CTX, device)
+    if HARDWARE_ONLY && d.mode == .Vulkan { require_hardware_gpu(device)? }
+    d.selection = sys.C.calloc(1, 16)
+    sys.store_i32(d.selection, d.wanted)
+    sys.store_u64(d.context + av.AVCODECCONTEXT_GET_FORMAT, av.Symbols.select_format().raw())
+    sys.store_u64(d.context + av.AVCODECCONTEXT_OPAQUE, d.selection)
+}
+
+priv fn require_hardware_gpu(device: u64) needs { Host } fails { Error } {
+    let entry = match vk.Entry.load() { .Ok(entry) => entry, .Err(reason) => fail Error.unavailable(.Vulkan, reason.clone()) }
+    let vulkan = vulkan_context(device)
+    let instance = entry.instance(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_INST))
+    let properties = instance.get_physical_device_properties(sys.load_u64(vulkan + av.AVVULKANDEVICECONTEXT_PHYS_DEV))
+    if !physical_device_allowed(properties.device_type) {
+        fail Error.unavailable(.Vulkan, "hardware-only build forbids software Vulkan devices")
+    }
+}
+
+/// Whether a V4L2 request decoder for this stream is present.
+priv fn request_device_ready(codec: VideoCodec, format: StreamFormat) needs { Host } fails { Error } {
+    let _ = probe_v4l2_request_device(codec, format.width, format.height) catch {
+        ProbeError { message } => fail Error.unavailable(.V4l2, message),
+    }
+}
+
+pub fn FfmpegDecoder.release(move d: FfmpegDecoder) needs { Host } {
+    let FfmpegDecoder { library, context, selection, scaler, shared_device, snapshots, planes, downloaded, .. } = move d
+    // The context goes first: libavcodec may call `get_format` while it closes.
+    av.dispose(library.free_context, context)
+    sys.C.free(selection)
+    if scaler != 0 { av.Calls.on_void(library.scaler_free, scaler) }
+    if move snapshots is .Some(pool) { pool.release() }
+    if move downloaded is .Some(frame) { frame.release() }
+    planes.close()
+    if move shared_device is .Some(device) { device.release() }
+}
+
+fn FfmpegDecoder.handles(d: FfmpegDecoder) -> DecoderHandles { .Context { free: d.library.free_context, context: d.context } }
+
+/// Opens a decoder to learn whether it works, and describes it.
+pub fn FfmpegDecoder.probe(codec: VideoCodec, mode: FfmpegMode) -> str needs { Host } fails { ProbeError } {
+    let d = match move (try open_probe(codec, mode)) { .Ok(d) => d, .Err(e) => fail ProbeError { message: e.message() } }
+    if mode == .Cuda {
+        if (try d.probe_frame()) is .Err(e) {
+            d.release()
+            fail ProbeError { message: e.message() }
+        }
+    }
+    let version = av.Calls.version(d.library.avcodec_version)
+    d.release()
+    "${mode.label()} ${codec.label()} via libavcodec $version"
+}
+
+priv fn open_probe(codec: VideoCodec, mode: FfmpegMode) -> FfmpegDecoder needs { Host } fails { Error } {
+    FfmpegDecoder.open(codec, StreamFormat.video_default(1920, 1080)?, mode)?
+}
+
+pub fn vaapi_color_support(codec: VideoCodec) -> VaapiColorSupport needs { Host } {
+    let library = match try av.Library.load() { .Ok(l) => l, .Err(_) => return VaapiColorSupport {} }
+    let definition = find_native(library, codec)
+    if definition == 0 || hardware_pixel_format(library, definition, av.AV_HWDEVICE_TYPE_VAAPI) == av.AV_PIX_FMT_NONE {
+        return VaapiColorSupport {}
+    }
+    vaapi_probe_color_support(codec)
+}
+
+/// Sends one access unit, or the end of the stream when `data` is empty.
+priv fn FfmpegDecoder.send(d: FfmpegDecoder, data: [u8], timestamp_us: Option<u64>, keyframe: bool) -> i32 needs { Host } {
+    let l = d.library
+    if data.len() == 0 { return av.Calls.pair(l.send_packet, d.context, 0) }
+    let packet = av.Calls.make(l.packet_alloc)
+    if packet == 0 { return av.ENOMEM }
+    let code = av.Calls.new_packet(l.new_packet, packet, data.len().to_i32())
+    if code == 0 {
+        let _ = sys.C.copy_in(sys.load_u64(packet + av.AVPACKET_DATA), data, data.len())
+        if timestamp_us is .Some(us) {
+            let pts = if us > std.i64.MAX.to_u64() { av.AV_NOPTS_VALUE.to_u64() } else { us }
+            sys.store_u64(packet + av.AVPACKET_PTS, pts)
+            sys.store_u64(packet + av.AVPACKET_DTS, pts)
+        }
+        if keyframe { sys.store_i32(packet + av.AVPACKET_FLAGS, av.AV_PKT_FLAG_KEY) }
+        code = av.Calls.pair(l.send_packet, d.context, packet)
+    }
+    av.dispose(l.packet_free, packet)
+    code
+}
+
+/// Proves that the decoder makes a full picture, since some drivers open and then refuse to decode.
+fn FfmpegDecoder.probe_frame(d: FfmpegDecoder) needs { Host } fails { Error } {
+    let sent = match d.codec {
+        .H264 => d.send(av.PROBE_H264, .None, false),
+        .H265 => d.send(av.PROBE_H265, .None, false),
+        .Av1 => d.send(av.PROBE_AV1, .None, false),
+    }
+    if sent < 0 { fail d.decode_error("probe packet submission", sent) }
+    let ended = d.send([], .None, false)
+    if ended < 0 { fail d.decode_error("probe drain", ended) }
+    let frame = d.library.new_frame()
+    let received = av.Calls.pair(d.library.receive_frame, d.context, frame.raw)
+    let format = sys.load_i32(frame.raw + av.AVFRAME_FORMAT)
+    let width = sys.load_i32(frame.raw + av.AVFRAME_WIDTH)
+    let height = sys.load_i32(frame.raw + av.AVFRAME_HEIGHT)
+    frame.release()
+    if received < 0 { fail d.decode_error("probe frame receive", received) }
+    if d.wanted != av.AV_PIX_FMT_NONE && format != d.wanted {
+        fail Error.backend(.Ffmpeg, "${d.mode.label()} probe did not produce a hardware frame")
+    }
+    if width != 1920 || height != 1080 {
+        fail Error.backend(.Ffmpeg, "decoder probe did not produce the expected 1920x1080 frame")
+    }
+}
+
+/// FFmpeg's VA-API hwaccel turns a failed vaEndPicture/vaSyncSurface into EIO, and a picture it could
+/// not set up into invalid data. The stream still decodes from the next key frame.
+priv fn vaapi_picture_error(code: i32) -> bool { code == av.AVERROR_INVALIDDATA || code == av.EIO }
+
+priv fn FfmpegDecoder.decode_error(d: FfmpegDecoder, operation: str, code: i32) -> Error needs { Host } {
+    let reason = av.with_log("${d.mode.label()} ${d.codec.label()} $operation failed: ${d.library.error_text(code)}")
+    if d.mode == .V4l2Request && code == av.AVERROR_INVALIDDATA { .ReferenceLost { subsystem: .V4l2, reason } }
+    else if d.mode == .Vaapi && vaapi_picture_error(code) { .ReferenceLost { subsystem: .VaApi, reason } }
+    else { Error.backend(.Ffmpeg, reason) }
+}
+
+pub fn FfmpegDecoder.decode(mut d: FfmpegDecoder, frame: EncodedVideoFrame) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    d.last_timestamp_us = frame.timestamp_us
+    let code = d.send(frame.data, .Some(frame.timestamp_us), frame.keyframe)
+    if code < 0 { fail d.decode_error("packet submission", code) }
+    d.drain(false)?
+}
+
+pub fn FfmpegDecoder.flush(mut d: FfmpegDecoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let code = d.send([], .None, false)
+    if code < 0 && code != av.AVERROR_EOF { fail Error.backend(.Ffmpeg, "${d.mode.label()} decoder flush failed: ${d.library.error_text(code)}") }
+    d.drain(true)?
+}
+
+/// Only VA-API keeps its context and surfaces: the next key frame restarts the references. Decode
+/// errors go through `ReferenceLost` and a full reopen instead.
+pub fn FfmpegDecoder.reset_in_place(mut d: FfmpegDecoder) -> bool needs { Host } {
+    if d.mode != .Vaapi { return false }
+    av.Calls.on_void(d.library.flush_buffers, d.context)
+    true
+}
+
+pub fn FfmpegDecoder.take_format_change(mut d: FfmpegDecoder) -> Option<StreamFormat> { std.mem.take(mut d.format_change) }
+
+priv fn FfmpegDecoder.drain(mut d: FfmpegDecoder, draining: bool) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    while true {
+        let decoded = d.library.new_frame()
+        let code = av.Calls.pair(d.library.receive_frame, d.context, decoded.raw)
+        if code < 0 {
+            decoded.release()
+            if code == av.EAGAIN || (draining && code == av.AVERROR_EOF) { return frames }
+            release_frames(move frames)
+            fail d.decode_error("frame receive", code)
+        }
+        let converted = try d.convert(decoded.raw)
+        decoded.release()
+        match move converted {
+            .Ok(frame) => frames.push_linear(move frame),
+            .Err(e) => {
+                release_frames(move frames)
+                fail e
+            },
+        }
+    }
+    frames
+}
+
+/// Remembers a picture format that differs from the last one.
+priv fn FfmpegDecoder.note_format(mut d: FfmpegDecoder, format: StreamFormat) {
+    if format != d.configured {
+        d.configured = format
+        d.format_change = .Some(format)
+    }
+}
+
+priv fn frame_size(frame: u64) -> (u32, u32) needs { sys.C } {
+    (sys.load_u32(frame + av.AVFRAME_WIDTH), sys.load_u32(frame + av.AVFRAME_HEIGHT))
+}
+
+/// Turns an `AVFrame` into the picture the presenter gets.
+fn FfmpegDecoder.convert(mut d: FfmpegDecoder, frame: u64) -> DecodedVideoFrame needs { Host } fails { Error } {
+    let l = d.library
+    reject_corrupt_frame(frame, if d.mode == .V4l2Request { .V4l2 } else { .Ffmpeg })?
+    if d.mode == .V4l2Request {
+        let output = retain_request_frame(l, frame, d.last_timestamp_us, d.negotiated)?
+        d.note_format(output.format)
+        return output
+    }
+    let metadata = decoded_metadata(frame, d.negotiated)
+    if d.shared_device is .Some(_) { return d.convert_shared(frame, metadata)? }
+    let pixel = sys.load_i32(frame + av.AVFRAME_FORMAT)
+    let hardware = d.wanted != av.AV_PIX_FMT_NONE && pixel == d.wanted
+    let actual = if hardware { hardware_software_format(frame)? } else { pixel }
+    if actual == av.AV_PIX_FMT_NV24 || actual == av.AV_PIX_FMT_P410LE {
+        fail Error.unavailable(.Ffmpeg, "4:4:4 hardware output requires shared Vulkan Video GPU snapshots")
+    }
+    let cpu_allowed = cpu_conversion_allowed(l, metadata, actual)
+    if hardware && (d.mode == .Vulkan || d.mode == .Vaapi) {
+        let mapped = d.map_zero_copy(frame, metadata, cpu_allowed)?
+        if move mapped is .Some(output) {
+            if d.mode == .Vaapi && output.format.pixel_format != d.negotiated.pixel_format {
+                output.release()
+                fail Error.unavailable(.VaApi, "VAAPI output depth differs from the negotiated decode format")
+            }
+            let valid = checked_frame(move output)?
+            d.note_format(valid.format)
+            return valid
+        }
+    }
+    if !cpu_allowed { fail Error.unavailable(.Ffmpeg, "HDR/10-bit/4:4:4 frame has no supported zero-copy decode path") }
+    if !hardware { return d.convert_cpu(frame, frame, metadata)? }
+    let downloaded = d.download(frame)?
+    d.convert_cpu(downloaded, frame, metadata)?
+}
+
+/// Fetches a hardware picture into `d.downloaded` and returns that `AVFrame`.
+fn FfmpegDecoder.download(mut d: FfmpegDecoder, frame: u64) -> u64 needs { Host } fails { Error } {
+    let l = d.library
+    let frames = frames_context(frame)
+    // FFmpeg fetches whole coded pictures, so the memory fits as long as their size stays.
+    let (width, height) = (sys.load_u32(frames + av.AVHWFRAMESCONTEXT_WIDTH), sys.load_u32(frames + av.AVHWFRAMESCONTEXT_HEIGHT))
+    let shape = (sys.load_i32(frames + av.AVHWFRAMESCONTEXT_SW_FORMAT), width, height)
+    let into = match move std.mem.take(mut d.downloaded) {
+        .Some(last) => if d.downloaded_for == shape {
+            set_frame_size(last.raw, width, height)
+            last
+        } else {
+            last.release()
+            l.new_frame()
+        },
+        .None => l.new_frame(),
+    }
+    let code = av.Calls.move_frame(l.hwframe_transfer, into.raw, frame, 0)
+    if code < 0 {
+        into.release()
+        fail l.failure("${d.mode.label()} frame download failed", code)
+    }
+    let (shown_width, shown_height) = frame_size(frame)
+    set_frame_size(into.raw, shown_width, shown_height)
+    let raw = into.raw
+    let replaced = std.mem.replace(mut d.downloaded, .Some(move into))
+    if move replaced is .Some(old) { old.release() }
+    d.downloaded_for = shape
+    raw
+}
+
+priv fn set_frame_size(frame: u64, width: u32, height: u32) needs { sys.C } {
+    sys.store_u32(frame + av.AVFRAME_WIDTH, width)
+    sys.store_u32(frame + av.AVFRAME_HEIGHT, height)
+}
+
+priv fn FfmpegDecoder.convert_shared(mut d: FfmpegDecoder, frame: u64, metadata: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
+    if sys.load_i32(frame + av.AVFRAME_FORMAT) != av.AV_PIX_FMT_VULKAN {
+        fail Error.backend(.Vulkan, "embedded Vulkan decoder returned a non-GPU frame")
+    }
+    let pixel_format = hardware_picture_format(d.library, frame)?
+    let (width, height) = frame_size(frame)
+    let codec = d.codec
+    let supported = match d.shared_device { .Some(device) => device.supports_format(codec, pixel_format, width, height), .None => false }
+    if pixel_format != d.configured.pixel_format || !supported {
+        fail Error.unavailable(.Vulkan, "decoded Vulkan format differs from the supported negotiated profile")
+    }
+    let pool = match move std.mem.replace(mut d.snapshots, .None) {
+        .Some(existing) => existing,
+        .None => {
+            let .Some(device) = d.shared_device else { fail Error.backend(.Vulkan, "Vulkan snapshot device is missing") }
+            VulkanCopyPool.new(d.library, device.share())?
+        },
+    }
+    let copied = try pool.snapshot(frame, d.last_timestamp_us)
+    let emptied = std.mem.replace(mut d.snapshots, .Some(move pool))
+    if move emptied is .Some(other) { other.release() }
+    let output = match move copied { .Ok(picture) => picture, .Err(e) => fail e }
+    output.format = StreamFormat { width: output.format.width, height: output.format.height, pixel_format: output.format.pixel_format, ..metadata }
+    d.note_format(output.format)
+    output
+}
+
+/// The picture where the GPU left it, or `.None` when it has to be copied through the CPU.
+priv fn FfmpegDecoder.map_zero_copy(mut d: FfmpegDecoder, frame: u64, metadata: StreamFormat, cpu_allowed: bool) -> Option<DecodedVideoFrame> needs { Host } fails { Error } {
+    let l = d.library
+    let time = d.last_timestamp_us
+    if d.mode == .Vulkan && !cpu_allowed { return .Some(map_vulkan_frame_direct(l, frame, time, metadata)?) }
+    if d.mode == .Vaapi && cpu_allowed && d.zero_copy_unavailable_reported { return .None }
+    let mapped = try map_hardware_frame_to_dmabuf(l, frame, time, metadata, d.mode)
+    match move mapped {
+        .Ok(output) => {
+            if d.mode == .Vulkan {
+                if move (try map_vulkan_frame_direct(l, frame, time, metadata)) is .Ok(direct) {
+                    let DecodedVideoFrame { vulkan, dmabuf, pool, .. } = move direct
+                    if move pool is .Some(home) { home.release() }
+                    if move dmabuf is .Some(unused) { unused.release() }
+                    let previous = std.mem.replace(mut output.vulkan, move vulkan)
+                    if move previous is .Some(old) { old.release() }
+                }
+                if !d.zero_copy_active {
+                    sys.log("Vulkan Video frames expose same-device and DRM PRIME/DMA-BUF paths")
+                    d.zero_copy_active = true
+                }
+            }
+            .Some(move output)
+        },
+        .Err(e) => {
+            if !cpu_allowed { fail e }
+            if !d.zero_copy_unavailable_reported {
+                sys.log(if d.mode == .Vulkan {
+                    "Vulkan Video DMA-BUF export unavailable; using bounded CPU transfer: ${e.message()}"
+                } else {
+                    "FFmpeg VAAPI DMA-BUF export unavailable; using bounded NV12 CPU transfer: ${e.message()}"
+                })
+                d.zero_copy_unavailable_reported = true
+            }
+            .None
+        },
+    }
+}
+
+/// Copies `source`, in CPU memory, to NV12. `decoded` is the frame it came from.
+fn FfmpegDecoder.convert_cpu(mut d: FfmpegDecoder, source: u64, decoded: u64, metadata: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
+    let pixel = sys.load_i32(source + av.AVFRAME_FORMAT)
+    if !cpu_conversion_allowed(d.library, metadata, pixel) {
+        fail Error.unavailable(.Ffmpeg, "downloaded video format cannot be presented as 8-bit 4:2:0 SDR")
+    }
+    let (width, height) = frame_size(source)
+    let direct = direct_cpu_nv12_planes(source, d.planes)?
+    let planes = if direct is .Some(_) { direct ?? [] } else {
+        if d.scaler == 0 || d.scaler_input != (pixel, width, height) {
+            if d.scaler != 0 { av.Calls.on_void(d.library.scaler_free, d.scaler) }
+            d.scaler = new_scaler(d.library, pixel, width, height)
+            d.scaler_input = (pixel, width, height)
+            if d.scaler == 0 { fail Error.backend(.Ffmpeg, "NV12 conversion setup failed: Invalid data found when processing input") }
+        }
+        scale_to_nv12(d.library, d.scaler, source, d.planes, "NV12 conversion failed")?
+    }
+    let format = StreamFormat { width, height, pixel_format: .Nv12, ..metadata }
+    format.validate()?
+    d.note_format(format)
+    DecodedVideoFrame {
+        format, planes: move planes, dmabuf: .None, vulkan: .None
+        timestamp_us: frame_timestamp(decoded, d.last_timestamp_us), pool: .Some(d.planes.share())
+    }
+}
+
+priv fn new_scaler(l: av.Library, pixel: i32, width: u32, height: u32) -> u64 needs { Host } {
+    let (w, h) = (width.to_i32(), height.to_i32())
+    av.Calls.scaler_new(l.scaler_new, w, h, pixel, w, h, av.AV_PIX_FMT_NV12, av.SWS_FAST_BILINEAR, 0, 0, 0)
+}
+
+priv fn scale_to_nv12(l: av.Library, scaler: u64, source: u64, pool: PlanePool, operation: str) -> Vec<FramePlane> needs { Host } fails { Error } {
+    let (width, height) = frame_size(source)
+    let stride = (width.to_u64() + 63) / 64 * 64
+    let rows = height.to_u64()
+    let s = sys.Scratch.new()
+    defer s.release()
+    let luma = s.reserve(stride * (rows + (rows + 1) / 2) + 128)
+    luma = (luma + 63) / 64 * 64
+    let chroma = luma + stride * rows
+    let code = av.Calls.scale(l.scale, scaler, source + av.AVFRAME_DATA, source + av.AVFRAME_LINESIZE, 0, height.to_i32(), s.put_u64s([luma, chroma, 0, 0]), s.put_i32s([stride.to_i32(), stride.to_i32(), 0, 0]))
+    if code < 0 { fail l.failure(operation, code) }
+    [pack_plane(pool, luma, stride, width.to_u64(), rows)?, pack_plane(pool, chroma, stride, width.to_u64(), rows / 2)?]
+}
+
+/// The NV12 planes of a picture that needs no scaler: NV12, or planar 4:2:0 with even sides.
+priv fn direct_cpu_nv12_planes(source: u64, pool: PlanePool) -> Option<Vec<FramePlane>> needs { Host } fails { Error } {
+    let (w, h) = frame_size(source)
+    let (width, height) = (w.to_u64(), h.to_u64())
+    if width == 0 || height == 0 { fail Error.backend(.Ffmpeg, "decoded frame has no dimensions") }
+    let pixel = sys.load_i32(source + av.AVFRAME_FORMAT)
+    if pixel == av.AV_PIX_FMT_NV12 {
+        return .Some([pack_plane(pool, plane_address(source, 0), plane_stride(source, 0), width, height)?, pack_plane(pool, plane_address(source, 1), plane_stride(source, 1), width, height / 2)?])
+    }
+    if (pixel == av.AV_PIX_FMT_YUV420P || pixel == av.AV_PIX_FMT_YUVJ420P) && width % 2 == 0 && height % 2 == 0 {
+        return .Some([
+            pack_plane(pool, plane_address(source, 0), plane_stride(source, 0), width, height)?,
+            interleave_chroma(pool, plane_address(source, 1), plane_stride(source, 1), plane_address(source, 2), plane_stride(source, 2), width / 2, height / 2)?,
+        ])
+    }
+    .None
+}
+
+priv fn plane_address(frame: u64, index: u64) -> u64 needs { sys.C } { sys.load_u64(frame + av.AVFRAME_DATA + index * 8) }
+
+/// 0 for a picture stored bottom up, which no decoder here produces.
+priv fn plane_stride(frame: u64, index: u64) -> u64 needs { sys.C } {
+    std.num.max(sys.load_i32(frame + av.AVFRAME_LINESIZE + index * 4), 0).to_u64()
+}
+
+/// Copies `rows` rows of `row_bytes` bytes that lie `stride` apart from `address` on.
+priv fn pack_plane(pool: PlanePool, address: u64, stride: u64, row_bytes: u64, rows: u64) -> FramePlane needs { Host } fails { Error } {
+    if address == 0 || row_bytes == 0 || rows == 0 || stride < row_bytes { fail Error.backend(.Ffmpeg, "decoded plane layout is incomplete") }
+    let data = pool.take(row_bytes * rows)
+    if stride == row_bytes {
+        let _ = sys.C.copy_out(mut data.view_of_mut(), address, row_bytes * rows)
+        return FramePlane { data, stride: row_bytes, rows }
+    }
+    for row in 0..rows { let _ = sys.C.copy_out(mut data.slice_mut(row * row_bytes, (row + 1) * row_bytes), address + row * stride, row_bytes) }
+    FramePlane { data, stride: row_bytes, rows }
+}
+
+priv fn interleave_chroma(pool: PlanePool, u_plane: u64, u_stride: u64, v_plane: u64, v_stride: u64, width: u64, rows: u64) -> FramePlane needs { Host } fails { Error } {
+    if u_plane == 0 || v_plane == 0 || width == 0 || rows == 0 || u_stride < width || v_stride < width {
+        fail Error.backend(.Ffmpeg, "decoded chroma layout is incomplete")
+    }
+    let data = pool.take(width * 2 * rows)
+    let u: Vec<u8> = Vec.filled<u8>(width, 0)
+    let v: Vec<u8> = Vec.filled<u8>(width, 0)
+    for row in 0..rows {
+        let _ = sys.C.copy_out(mut u.view_of_mut(), u_plane + row * u_stride, width)
+        let _ = sys.C.copy_out(mut v.view_of_mut(), v_plane + row * v_stride, width)
+        interleave_row(mut data.slice_mut(row * width * 2, (row + 1) * width * 2), u, v)
+    }
+    FramePlane { data, stride: width * 2, rows }
+}
+
+priv fn interleave_row(mut out: [u8], u: [u8], v: [u8]) {
+    for i in 0..u.len() {
+        out[i * 2] = u[i]
+        out[i * 2 + 1] = v[i]
+    }
+}
+
+/// Fetches the picture of a Vulkan frame to the CPU, for a presenter that cannot use its images.
+pub fn DecodedVideoFrame.download_nv12(f: DecodedVideoFrame) -> Vec<FramePlane> needs { Host } fails { Error } {
+    let frame: u64 = 0
+    if f.vulkan is .Some(vulkan) { if vulkan.cpu_nv12_fallback { frame = sys.load_u64(vulkan.owner.context()) } }
+    if frame == 0 { fail Error.unavailable(.Vulkan, "Vulkan frame has no CPU NV12 fallback") }
+    let l = av.Library.load()?
+    let downloaded = l.new_frame()
+    let planes = try fetch_nv12(l, downloaded.raw, frame)
+    downloaded.release()
+    match move planes { .Ok(copied) => copied, .Err(e) => fail e }
+}
+
+priv fn fetch_nv12(l: av.Library, into: u64, frame: u64) -> Vec<FramePlane> needs { Host } fails { Error } {
+    let code = av.Calls.move_frame(l.hwframe_transfer, into, frame, 0)
+    if code < 0 { fail l.failure("Vulkan frame CPU fallback download failed", code) }
+    let pool = PlanePool.new()
+    defer pool.release()
+    if move direct_cpu_nv12_planes(into, pool)? is .Some(planes) { return planes }
+    let (width, height) = frame_size(into)
+    let scaler = new_scaler(l, sys.load_i32(into + av.AVFRAME_FORMAT), width, height)
+    if scaler == 0 { fail Error.backend(.Ffmpeg, "Vulkan CPU fallback conversion setup failed: Invalid data found when processing input") }
+    let planes = try scale_to_nv12(l, scaler, into, pool, "Vulkan CPU fallback NV12 conversion failed")
+    av.Calls.on_void(l.scaler_free, scaler)
+    match move planes { .Ok(copied) => copied, .Err(e) => fail e }
+}
+
+priv fn reject_corrupt_frame(frame: u64, subsystem: Subsystem) needs { Host } fails { Error } {
+    if sys.load_i32(frame + av.AVFRAME_FLAGS) & av.AV_FRAME_FLAG_CORRUPT != 0 || sys.load_i32(frame + av.AVFRAME_DECODE_ERROR_FLAGS) != 0 {
+        fail .ReferenceLost { subsystem, reason: "decode failed; refusing a corrupt reference frame" }
+    }
+}
+
+/// The `AVHWFramesContext` of a hardware frame, or 0.
+priv fn frames_context(frame: u64) -> u64 needs { sys.C } {
+    let frames = sys.load_u64(frame + av.AVFRAME_HW_FRAMES_CTX)
+    if frames == 0 { 0 } else { sys.load_u64(frames + av.AVBUFFERREF_DATA) }
+}
+
+/// The `AVPixelFormat` of the picture inside a hardware frame.
+priv fn hardware_software_format(frame: u64) -> i32 needs { Host } fails { Error } {
+    let frames = frames_context(frame)
+    if frames == 0 { fail Error.backend(.Ffmpeg, "hardware frame has no software format metadata") }
+    sys.load_i32(frames + av.AVHWFRAMESCONTEXT_SW_FORMAT)
+}
+
+priv fn hardware_picture_format(l: av.Library, frame: u64) -> PixelFormat needs { Host } fails { Error } {
+    let pixel = hardware_software_format(frame)?
+    let .Some(format) = pixel_format_of(pixel) else { fail Error.unavailable(.Ffmpeg, "unsupported zero-copy hardware pixel format ${pixel_name(l, pixel)}") }
+    format
+}
+
+/// FFmpeg's name in capitals, as Rust printed it.
+priv fn pixel_name(l: av.Library, pixel: i32) -> str needs { Host } {
+    let descriptor = av.Calls.pixel_descriptor(l.pix_fmt_desc, pixel)
+    if descriptor == 0 { "None" } else { std.text.upper(sys.c_string(sys.load_u64(descriptor + av.AVPIXFMTDESCRIPTOR_NAME))) }
+}
+
+/// Only 8-bit SDR 4:2:0 may go through the CPU.
+priv fn cpu_conversion_allowed(l: av.Library, metadata: StreamFormat, pixel: i32) -> bool needs { Host } {
+    if metadata.color_transfer != .Sdr || metadata.pixel_format.is_ten_bit() || metadata.pixel_format.is_444() { return false }
+    let descriptor = av.Calls.pixel_descriptor(l.pix_fmt_desc, pixel)
+    if descriptor == 0 { return false }
+    let head = sys.load_bytes(descriptor, av.AVPIXFMTDESCRIPTOR_COMP)
+    let components = head[av.AVPIXFMTDESCRIPTOR_NB_COMPONENTS]
+    let full_chroma = head[av.AVPIXFMTDESCRIPTOR_LOG2_CHROMA_W] == 0 && head[av.AVPIXFMTDESCRIPTOR_LOG2_CHROMA_H] == 0
+    let rgb = sys.load_u64(descriptor + av.AVPIXFMTDESCRIPTOR_FLAGS) & av.AV_PIX_FMT_FLAG_RGB != 0
+    if components == 0 || (components >= 3 && full_chroma && !rgb) { return false }
+    for i in 0..4 {
+        let component = descriptor + av.AVPIXFMTDESCRIPTOR_COMP + i * av.SIZEOF_AVCOMPONENTDESCRIPTOR
+        if sys.load_i32(component + av.AVCOMPONENTDESCRIPTOR_DEPTH) > 8 { return false }
+    }
+    true
+}
+
+priv fn map_vulkan_frame_direct(l: av.Library, frame: u64, fallback_timestamp_us: u64, metadata: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
+    let picture = sys.load_u64(frame + av.AVFRAME_DATA)
+    let frames = frames_context(frame)
+    if picture == 0 || frames == 0 { fail Error.backend(.Ffmpeg, "Vulkan Video frame has no hardware context") }
+    let vulkan_frames = sys.load_u64(frames + av.AVHWFRAMESCONTEXT_HWCTX)
+    let context = sys.load_u64(frames + av.AVHWFRAMESCONTEXT_DEVICE_CTX)
+    if vulkan_frames == 0 || context == 0 { fail Error.backend(.Ffmpeg, "Vulkan Video frame has incomplete hardware metadata") }
+    let device = sys.load_u64(context + av.AVHWDEVICECONTEXT_HWCTX)
+    if device == 0 { fail Error.backend(.Ffmpeg, "Vulkan Video frame has no Vulkan device") }
+    let handles = sys.load_u64_all(picture + av.AVVKFRAME_IMG, 8)
+    let count: u64 = 0
+    while count < 8 && handles[count] != 0 { count += 1 }
+    if count == 0 || count > 2 { fail Error.unavailable(.Ffmpeg, "unsupported Vulkan Video image count $count") }
+    let pixel_format = hardware_picture_format(l, frame)?
+    let (w, h) = frame_size(frame)
+    let (width, height) = (std.num.max(w, 1), std.num.max(h, 1))
+    // FFmpeg makes its images as large as the coded picture.
+    let image_width = std.num.max(sys.load_u32(frames + av.AVHWFRAMESCONTEXT_WIDTH), width)
+    let image_height = std.num.max(sys.load_u32(frames + av.AVHWFRAMESCONTEXT_HEIGHT), height)
+    let images: Vec<VulkanImage> = []
+    for i in 0..count {
+        let divisor: u32 = if i == 0 { 1 } else { 2 }
+        images.push(VulkanImage {
+            image: handles[i], format: sys.load_i32(vulkan_frames + av.AVVULKANFRAMESCONTEXT_FORMAT + i * 4)
+            width: image_width / divisor, height: image_height / divisor
+            layout: sys.load_i32(picture + av.AVVKFRAME_LAYOUT + i * 4), access: sys.load_u64(picture + av.AVVKFRAME_ACCESS + i * 8)
+            semaphore: sys.load_u64(picture + av.AVVKFRAME_SEM + i * 8), semaphore_value: sys.load_u64(picture + av.AVVKFRAME_SEM_VALUE + i * 8)
+            queue_family: sys.load_u32(picture + av.AVVKFRAME_QUEUE_FAMILY + i * 4)
+        })
+    }
+    let family_count = std.num.clamp(sys.load_i32(device + av.AVVULKANDEVICECONTEXT_NB_QF), 0, 64).to_u64()
+    let queue_families: Vec<u32> = []
+    for family in av.QueueFamily.load_all(device + av.AVVULKANDEVICECONTEXT_QF, family_count) {
+        if family.idx >= 0 { queue_families.push(family.idx.to_u32()) }
+    }
+    let retained = match move l.retain_frame(frame) { .Ok(kept) => kept, .Err(_) => fail Error.backend(.Ffmpeg, "failed to retain Vulkan Video frame for presentation") }
+    checked_frame(DecodedVideoFrame {
+        format: StreamFormat { width, height, pixel_format, ..metadata }, planes: [], dmabuf: .None
+        vulkan: .Some(VulkanVideoFrame {
+            instance: sys.load_u64(device + av.AVVULKANDEVICECONTEXT_INST)
+            physical_device: sys.load_u64(device + av.AVVULKANDEVICECONTEXT_PHYS_DEV)
+            device: sys.load_u64(device + av.AVVULKANDEVICECONTEXT_ACT_DEV)
+            queue_families
+            image_usage: sys.load_u32(vulkan_frames + av.AVVULKANFRAMESCONTEXT_USAGE)
+            image_flags: sys.load_u32(vulkan_frames + av.AVVULKANFRAMESCONTEXT_IMG_FLAGS)
+            images
+            queue_lock: QueueLock {
+                context, lock: sys.load_u64(device + av.AVVULKANDEVICECONTEXT_LOCK_QUEUE), unlock: sys.load_u64(device + av.AVVULKANDEVICECONTEXT_UNLOCK_QUEUE)
+            }
+            cpu_nv12_fallback: metadata.color_transfer == .Sdr && pixel_format == .Nv12
+            owner: retained.into_owner()
+        })
+        timestamp_us: frame_timestamp(frame, fallback_timestamp_us)
+    })?
+}
+
+priv fn map_hardware_frame_to_dmabuf(l: av.Library, frame: u64, fallback_timestamp_us: u64, metadata: StreamFormat, mode: FfmpegMode) -> DecodedVideoFrame needs { Host } fails { Error } {
+    let mapped = l.new_frame()
+    sys.store_i32(mapped.raw + av.AVFRAME_FORMAT, av.AV_PIX_FMT_DRM_PRIME)
+    let code = av.Calls.move_frame(l.hwframe_map, mapped.raw, frame, av.AV_HWFRAME_MAP_READ | av.AV_HWFRAME_MAP_DIRECT)
+    if code < 0 {
+        mapped.release()
+        // Mapping waits for the surface, so a picture the hardware failed to decode shows up here.
+        if mode == .Vaapi && vaapi_picture_error(code) {
+            fail .ReferenceLost { subsystem: .VaApi, reason: "${mode.label()} frame DMA-BUF export failed: ${l.error_text(code)}" }
+        }
+        fail l.failure("${mode.label()} frame DMA-BUF export failed", code)
+    }
+    let pixel_format = match try hardware_picture_format(l, frame) {
+        .Ok(format) => format,
+        .Err(e) => {
+            mapped.release()
+            fail e.clone()
+        },
+    }
+    let (width, height) = frame_size(frame)
+    drm_frame(move mapped, frame_timestamp(frame, fallback_timestamp_us), StreamFormat { width: std.num.max(width, 1), height: std.num.max(height, 1), pixel_format, ..metadata })?
+}
+
+priv fn validate_request_profile(format: StreamFormat) fails { Error } {
+    if format.pixel_format != .Nv12 || format.color_transfer != .Sdr {
+        fail Error.unavailable(.V4l2, "V4L2 request decoding supports only 8-bit 4:2:0 SDR")
+    }
+}
+
+/// Linear, or Broadcom's 128-byte column format.
+priv fn is_presentable_request_modifier(modifier: u64) -> bool {
+    modifier == 0 || modifier & 0xff00_0000_0000_00ff == 0x0700_0000_0000_0004
+}
+
+priv fn retain_request_frame(l: av.Library, frame: u64, fallback_timestamp_us: u64, negotiated: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
+    reject_corrupt_frame(frame, .V4l2)?
+    if sys.load_i32(frame + av.AVFRAME_FORMAT) != av.AV_PIX_FMT_DRM_PRIME {
+        fail Error.backend(.V4l2, "request decoder returned a non-DRM frame; CPU fallback is disabled")
+    }
+    if sys.load_u64(frame + av.AVFRAME_CROP_LEFT) != 0 || sys.load_u64(frame + av.AVFRAME_CROP_TOP) != 0 {
+        fail Error.unavailable(.V4l2, "request presentation does not support a nonzero crop origin")
+    }
+    let metadata = decoded_metadata(frame, negotiated)
+    validate_request_profile(metadata)?
+    let retained = match move l.retain_frame(frame) { .Ok(kept) => kept, .Err(code) => fail l.failure("retain request frame", code) }
+    let (width, height) = frame_size(frame)
+    let output = drm_frame(move retained, frame_timestamp(frame, fallback_timestamp_us), StreamFormat { width, height, pixel_format: .Nv12, ..metadata })?
+    let presentable = false
+    if output.dmabuf is .Some(dmabuf) {
+        presentable = dmabuf.layers.len() == 1 && dmabuf.layers[0].format == FOURCC_NV12 && dmabuf.layers[0].planes.len() == 2
+        for object in dmabuf.objects { presentable = presentable && is_presentable_request_modifier(object.format_modifier) }
+    }
+    if !presentable {
+        output.release()
+        fail Error.unavailable(.V4l2, "request output is not linear or SAND128 NV12; tiled and 10-bit layouts are unsupported")
+    }
+    output
+}
+
+/// `NV12` in ASCII, first letter lowest.
+priv const FOURCC_NV12: u32 = 0x3231_564e
+
+/// Describes the DRM PRIME frame `mapped`, which the picture then owns.
+priv fn drm_frame(move mapped: av.Frame, timestamp_us: u64, format: StreamFormat) -> DecodedVideoFrame needs { Host } fails { Error } {
+    match move (try drm_layout(sys.load_u64(mapped.raw + av.AVFRAME_DATA))) {
+        .Err(e) => {
+            mapped.release()
+            fail e
+        },
+        .Ok(layout) => {
+            let (objects, layers) = move layout
+            checked_frame(DecodedVideoFrame {
+                format, planes: [], dmabuf: .Some(DmaBufFrame { objects, layers, owner: mapped.into_owner() }), vulkan: .None, timestamp_us
+            })?
+        },
+    }
+}
+
+/// Reads an `AVDRMFrameDescriptor`, which has room for four objects, layers and planes.
+priv fn drm_layout(descriptor: u64) -> (Vec<DmaBufObject>, Vec<DmaBufLayer>) needs { Host } fails { Error } {
+    if descriptor == 0 { fail Error.backend(.Ffmpeg, "DMA-BUF mapping returned no DRM descriptor") }
+    let object_count = sys.load_i32(descriptor + av.AVDRMFRAMEDESCRIPTOR_NB_OBJECTS)
+    let layer_count = sys.load_i32(descriptor + av.AVDRMFRAMEDESCRIPTOR_NB_LAYERS)
+    if object_count < 1 || object_count > 4 || layer_count < 1 || layer_count > 4 {
+        fail Error.backend(.Ffmpeg, "DMA-BUF mapping returned invalid object/layer counts")
+    }
+    let objects: Vec<DmaBufObject> = []
+    for i in 0..object_count.to_u64() {
+        let at = descriptor + av.AVDRMFRAMEDESCRIPTOR_OBJECTS + i * av.SIZEOF_AVDRMOBJECTDESCRIPTOR
+        objects.push(DmaBufObject {
+            fd: sys.load_i32(at + av.AVDRMOBJECTDESCRIPTOR_FD), size: sys.load_u64(at + av.AVDRMOBJECTDESCRIPTOR_SIZE)
+            format_modifier: sys.load_u64(at + av.AVDRMOBJECTDESCRIPTOR_FORMAT_MODIFIER)
+        })
+    }
+    let layers: Vec<DmaBufLayer> = []
+    for i in 0..layer_count.to_u64() {
+        let layer = descriptor + av.AVDRMFRAMEDESCRIPTOR_LAYERS + i * av.SIZEOF_AVDRMLAYERDESCRIPTOR
+        let plane_count = sys.load_i32(layer + av.AVDRMLAYERDESCRIPTOR_NB_PLANES)
+        if plane_count < 1 || plane_count > 4 { fail Error.backend(.Ffmpeg, "DMA-BUF mapping returned an invalid plane count") }
+        let planes: Vec<DmaBufPlane> = []
+        for j in 0..plane_count.to_u64() {
+            let at = layer + av.AVDRMLAYERDESCRIPTOR_PLANES + j * av.SIZEOF_AVDRMPLANEDESCRIPTOR
+            let object = sys.load_i32(at + av.AVDRMPLANEDESCRIPTOR_OBJECT_INDEX)
+            let offset = sys.load_u64(at + av.AVDRMPLANEDESCRIPTOR_OFFSET)
+            let pitch = sys.load_u64(at + av.AVDRMPLANEDESCRIPTOR_PITCH)
+            if object < 0 { fail Error.backend(.Ffmpeg, "negative DMA-BUF object index") }
+            if offset.to_i64() < 0 { fail Error.backend(.Ffmpeg, "negative DMA-BUF plane offset") }
+            if pitch.to_i64() < 0 { fail Error.backend(.Ffmpeg, "negative DMA-BUF plane pitch") }
+            planes.push(DmaBufPlane { object_index: object.to_u64(), offset, pitch })
+        }
+        layers.push(DmaBufLayer { format: sys.load_u32(layer + av.AVDRMLAYERDESCRIPTOR_FORMAT), planes })
+    }
+    (objects, layers)
+}
+
+/// The colours a frame declares. What it leaves out, or declares in a way the presenter cannot show,
+/// keeps the negotiated value, as GFN's VideoToolbox path does; the latter is logged once per field.
+priv fn decoded_metadata(frame: u64, defaults: StreamFormat) -> StreamFormat needs { Host } {
+    let range = sys.load_i32(frame + av.AVFRAME_COLOR_RANGE)
+    let matrix = sys.load_i32(frame + av.AVFRAME_COLORSPACE)
+    let transfer = sys.load_i32(frame + av.AVFRAME_COLOR_TRC)
+    let primaries = sys.load_i32(frame + av.AVFRAME_COLOR_PRIMARIES)
+    let chroma = sys.load_i32(frame + av.AVFRAME_CHROMA_LOCATION)
+    StreamFormat {
+        color_range: match range {
+            av.AVCOL_RANGE_JPEG => .Full,
+            av.AVCOL_RANGE_MPEG => .Limited,
+            _ => defaults.color_range,
+        }
+        color_matrix: match matrix {
+            av.AVCOL_SPC_UNSPECIFIED => defaults.color_matrix,
+            av.AVCOL_SPC_BT709 => .Bt709,
+            av.AVCOL_SPC_BT470BG | av.AVCOL_SPC_SMPTE170M => .Bt601,
+            av.AVCOL_SPC_BT2020_NCL => .Bt2020,
+            _ => unsupported_color(1, "matrix", MATRIX_NAMES, matrix, defaults.color_matrix),
+        }
+        color_transfer: match transfer {
+            av.AVCOL_TRC_UNSPECIFIED => defaults.color_transfer,
+            av.AVCOL_TRC_SMPTE2084 => .Pq,
+            av.AVCOL_TRC_ARIB_STD_B67 => .Hlg,
+            av.AVCOL_TRC_BT709 | av.AVCOL_TRC_SMPTE170M | av.AVCOL_TRC_IEC61966_2_1
+                | av.AVCOL_TRC_BT2020_10 | av.AVCOL_TRC_BT2020_12 => .Sdr,
+            _ => unsupported_color(2, "transfer", TRANSFER_NAMES, transfer, defaults.color_transfer),
+        }
+        color_primaries: match primaries {
+            av.AVCOL_PRI_UNSPECIFIED => defaults.color_primaries,
+            av.AVCOL_PRI_BT709 => .Bt709,
+            av.AVCOL_PRI_BT2020 => .Bt2020,
+            av.AVCOL_PRI_EBU3213 => unsupported_color(4, "primaries", ["EBU3213"], 0, defaults.color_primaries),
+            _ => unsupported_color(4, "primaries", PRIMARIES_NAMES, primaries, defaults.color_primaries),
+        }
+        chroma_location: match chroma {
+            av.AVCHROMA_LOC_UNSPECIFIED => defaults.chroma_location,
+            av.AVCHROMA_LOC_CENTER => .Center,
+            av.AVCHROMA_LOC_LEFT => .Left,
+            av.AVCHROMA_LOC_TOPLEFT => .TopLeft,
+            _ => unsupported_color(8, "chroma location", CHROMA_NAMES, chroma, defaults.chroma_location),
+        }
+        ..defaults
+    }
+}
+
+/// What Rust called each value of FFmpeg's colour enums, in FFmpeg's order.
+priv const MATRIX_NAMES: [str; 18] = [
+    "RGB", "BT709", "Unspecified", "Reserved", "FCC", "BT470BG", "SMPTE170M", "SMPTE240M", "YCGCO", "BT2020NCL", "BT2020CL"
+    "SMPTE2085", "ChromaDerivedNCL", "ChromaDerivedCL", "ICTCP", "IPT_C2", "YCGCO_RE", "YCGCO_RO"
+]
+priv const TRANSFER_NAMES: [str; 19] = [
+    "Reserved0", "BT709", "Unspecified", "Reserved", "GAMMA22", "GAMMA28", "SMPTE170M", "SMPTE240M", "Linear", "Log", "LogSqrt"
+    "IEC61966_2_4", "BT1361_ECG", "IEC61966_2_1", "BT2020_10", "BT2020_12", "SMPTE2084", "SMPTE428", "ARIB_STD_B67"
+]
+priv const PRIMARIES_NAMES: [str; 13] = [
+    "Reserved0", "BT709", "Unspecified", "Reserved", "BT470M", "BT470BG", "SMPTE170M", "SMPTE240M", "Film", "BT2020", "SMPTE428"
+    "SMPTE431", "SMPTE432"
+]
+priv const CHROMA_NAMES: [str; 7] = ["Unspecified", "Left", "Center", "TopLeft", "Top", "BottomLeft", "Bottom"]
+
+fn color_name(names: [str], value: i32) -> str {
+    if value >= 0 && value.to_u64() < names.len() { names[value.to_u64()].clone() } else { "$value" }
+}
+
+priv fn unsupported_color<T: Show + std.Copy>(mark: u32, field: str, names: [str], value: i32, fallback: T) -> T needs { Host } {
+    if av.State.mark(mark) & mark == 0 {
+        sys.log("decoded color $field ${color_name(names, value)} is not presentable; using negotiated ${debug_name(fallback)}")
+    }
+    fallback
+}

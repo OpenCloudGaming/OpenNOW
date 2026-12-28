@@ -1,0 +1,201 @@
+/// How long the decoder takes, and whether it is still making progress.
+namespace platform_linux
+
+priv const STAGE_SAMPLE_CAPACITY: u64 = 256
+priv const IN_FLIGHT_CAPACITY: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct DecodeStagePercentiles { pub p50_us: u64, pub p95_us: u64, pub max_us: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct DecodeTimings {
+    pub call: Option<DecodeStagePercentiles>
+    pub residence: Option<DecodeStagePercentiles>
+    pub call_window_samples: u64
+    pub residence_window_samples: u64
+    pub submissions_total: u64
+    pub outputs_total: u64
+    pub output_calls_total: u64
+    pub last_submission_at: Option<std.time.Instant>
+    pub last_output_at: Option<std.time.Instant>
+    pub in_flight: u64
+    pub oldest_in_flight_at: Option<std.time.Instant>
+    pub epoch: u64
+    pub epoch_started_at: Option<std.time.Instant>
+    pub unmatched_outputs: u64
+    pub unmatched_submissions: u64
+    pub duplicate_timestamps: u64
+}
+
+pub fn DecodeTimings.is_empty(t: DecodeTimings) -> bool { t.call is .None && t.residence is .None }
+pub fn DecodeTimings.has_progress(t: DecodeTimings) -> bool { t.outputs_total > 0 }
+
+pub fn DecodeTimings.has_observable_state(t: DecodeTimings) -> bool {
+    !t.is_empty() || t.submissions_total > 0 || t.outputs_total > 0
+}
+
+priv fn later(a: std.time.Instant, b: std.time.Instant) -> std.time.Instant { if a < b { b } else { a } }
+
+/// When the decoder last showed progress in this epoch, or when its oldest pending input arrived.
+pub fn DecodeTimings.progress_reference(t: DecodeTimings) -> Option<std.time.Instant> {
+    let floor = t.epoch_started_at
+    let output = if t.last_output_at is .Some(at) {
+        let stale = if floor is .Some(start) { at < start } else { false }
+        if stale { Option<std.time.Instant>.None } else { Option<std.time.Instant>.Some(at) }
+    } else { Option<std.time.Instant>.None }
+    match (output, t.oldest_in_flight_at) {
+        (.Some(last), .Some(oldest)) => .Some(later(last, oldest)),
+        (.Some(last), .None) => .Some(last),
+        (.None, .Some(oldest)) => .Some(if floor is .Some(start) { later(oldest, start) } else { oldest }),
+        (.None, .None) => .None,
+    }
+}
+
+struct Accumulator {
+    in_flight: std.VecDeque<(u64, u64)>
+    call_ns: std.VecDeque<u64>
+    residence_ns: std.VecDeque<u64>
+    submissions_total: u64 = 0
+    outputs_total: u64 = 0
+    output_calls_total: u64 = 0
+    last_submission_at: Option<u64> = .None
+    last_output_at: Option<u64> = .None
+    unmatched_outputs: u64 = 0
+    unmatched_submissions: u64 = 0
+    duplicate_timestamps: u64 = 0
+    epoch: u64 = 0
+    epoch_started_at: Option<u64> = .None
+}
+
+fn Accumulator.new() -> Accumulator {
+    Accumulator { in_flight: std.VecDeque.new<(u64, u64)>(), call_ns: std.VecDeque.new<u64>(), residence_ns: std.VecDeque.new<u64>() }
+}
+
+fn Accumulator.clear(mut a: Accumulator, now: u64) {
+    a.unmatched_submissions += a.in_flight.len()
+    a.in_flight.clear()
+    a.epoch += 1
+    a.epoch_started_at = .Some(now)
+}
+
+fn Accumulator.find(a: Accumulator, timestamp_us: u64) -> Option<u64> {
+    for i in 0..a.in_flight.len() {
+        if a.in_flight.get(i) is .Some(entry) { if entry.0 == timestamp_us { return .Some(i) } }
+    }
+    .None
+}
+
+fn Accumulator.record_submission(mut a: Accumulator, timestamp_us: u64, at: u64) {
+    if a.find(timestamp_us) is .Some(_) { a.duplicate_timestamps += 1 }
+    while a.in_flight.len() >= IN_FLIGHT_CAPACITY {
+        let _ = a.in_flight.pop_front()
+        a.unmatched_submissions += 1
+    }
+    a.in_flight.push_back((timestamp_us, at))
+    a.submissions_total += 1
+    a.last_submission_at = .Some(at)
+}
+
+fn Accumulator.record_output(mut a: Accumulator, timestamp_us: u64, at: u64) {
+    a.outputs_total += 1
+    a.last_output_at = .Some(at)
+    let .Some(position) = a.find(timestamp_us) else {
+        a.unmatched_outputs += 1
+        return
+    }
+    // The ring has no removal by index: rotate once and leave the match out.
+    let submitted: u64 = at
+    for i in 0..a.in_flight.len() {
+        if a.in_flight.pop_front() is .Some(entry) {
+            if i == position { submitted = entry.1 } else { a.in_flight.push_back(entry) }
+        }
+    }
+    push_sample(mut a.residence_ns, if at > submitted { at - submitted } else { 0 })
+}
+
+fn Accumulator.record_call(mut a: Accumulator, duration_ns: u64, produced_output: bool) {
+    if !produced_output { return }
+    a.output_calls_total += 1
+    push_sample(mut a.call_ns, duration_ns)
+}
+
+priv fn instant(at: Option<u64>) -> Option<std.time.Instant> {
+    if at is .Some(ns) { .Some(std.time.Instant { ns }) } else { .None }
+}
+
+fn Accumulator.snapshot(a: Accumulator) -> DecodeTimings {
+    let oldest: Option<u64> = if a.in_flight.front() is .Some(entry) { .Some(entry.1) } else { .None }
+    DecodeTimings {
+        call: summarize(a.call_ns)
+        residence: summarize(a.residence_ns)
+        call_window_samples: a.call_ns.len()
+        residence_window_samples: a.residence_ns.len()
+        submissions_total: a.submissions_total
+        outputs_total: a.outputs_total
+        output_calls_total: a.output_calls_total
+        last_submission_at: instant(a.last_submission_at)
+        last_output_at: instant(a.last_output_at)
+        in_flight: a.in_flight.len()
+        oldest_in_flight_at: instant(oldest)
+        epoch: a.epoch
+        epoch_started_at: instant(a.epoch_started_at)
+        unmatched_outputs: a.unmatched_outputs
+        unmatched_submissions: a.unmatched_submissions
+        duplicate_timestamps: a.duplicate_timestamps
+    }
+}
+
+priv fn push_sample(mut samples: std.VecDeque<u64>, value_ns: u64) {
+    while samples.len() >= STAGE_SAMPLE_CAPACITY { let _ = samples.pop_front() }
+    samples.push_back(value_ns)
+}
+
+priv fn summarize(samples: std.VecDeque<u64>) -> Option<DecodeStagePercentiles> {
+    if samples.is_empty() { return .None }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(samples.len())
+    for i in 0..samples.len() { if samples.get(i) is .Some(value) { sorted.push(value.to_owned()) } }
+    sorted.sort()
+    .Some(DecodeStagePercentiles {
+        p50_us: percentile_us(sorted, 50)
+        p95_us: percentile_us(sorted, 95)
+        max_us: sorted[sorted.len() - 1] / 1_000
+    })
+}
+
+/// The nearest-rank percentile, so it is always a value that was measured.
+priv fn percentile_us(sorted: Vec<u64>, percentile: u64) -> u64 {
+    let rank = std.num.max((sorted.len() * percentile + 99) / 100, 1)
+    sorted[std.num.min(rank, sorted.len()) - 1] / 1_000
+}
+
+/// The timings one decoder worker writes and the session reads.
+pub linear struct DecodeTimingProbe { priv inner: Shared<Mutex<Accumulator>> }
+
+pub fn DecodeTimingProbe.new() -> DecodeTimingProbe { DecodeTimingProbe { inner: Shared.new_mutex(Accumulator.new()) } }
+pub fn DecodeTimingProbe.share(p: DecodeTimingProbe) -> DecodeTimingProbe { DecodeTimingProbe { inner: p.inner.share() } }
+
+pub fn DecodeTimingProbe.release(move p: DecodeTimingProbe) {
+    let DecodeTimingProbe { inner } = move p
+    inner.release_mutex()
+}
+
+pub fn DecodeTimingProbe.record_submission(p: DecodeTimingProbe, timestamp_us: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    p.inner.with_mutex { mut a => a.record_submission(timestamp_us, now) }
+}
+
+pub fn DecodeTimingProbe.record_output(p: DecodeTimingProbe, timestamp_us: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    p.inner.with_mutex { mut a => a.record_output(timestamp_us, now) }
+}
+
+pub fn DecodeTimingProbe.record_call(p: DecodeTimingProbe, duration_ns: u64, produced_output: bool) {
+    p.inner.with_mutex { mut a => a.record_call(duration_ns, produced_output) }
+}
+
+pub fn DecodeTimingProbe.clear(p: DecodeTimingProbe) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    p.inner.with_mutex { mut a => a.clear(now) }
+}
+
+pub fn DecodeTimingProbe.snapshot(p: DecodeTimingProbe) -> DecodeTimings { p.inner.with_mutex { mut a => a.snapshot() } }

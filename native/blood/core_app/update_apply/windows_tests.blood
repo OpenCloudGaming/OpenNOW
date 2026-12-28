@@ -1,0 +1,159 @@
+namespace core_app.update_apply
+
+@target(os: "windows")
+priv shareable extern service DescriptorText {
+    fn write(descriptor: u64, revision: u32, info: u32, mut text: u64, mut length: u32) -> i32 = "ConvertSecurityDescriptorToStringSecurityDescriptorW";
+    fn copy_out(@ptr mut to: [u16], from: u64, bytes: u64) -> u64 = "memcpy";
+}
+
+/// The access list of `path` in Windows' own notation, and whether it is cut off from the directory above.
+priv fn access_list(path: str) -> (str, bool) needs { Sys, DescriptorText } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return ("", false) }
+    let owner: u64 = 0
+    let group: u64 = 0
+    let access: u64 = 0
+    let descriptor: u64 = 0
+    if Sys.security_of(wide(path), FILE_OBJECT, 4, mut owner, mut group, mut access, 0, mut descriptor) != 0 { fail last_windows_error() }
+    let text: u64 = 0
+    let length: u32 = 0
+    if DescriptorText.write(descriptor, 1, 4, mut text, mut length) == 0 { fail last_windows_error() }
+    let units: Vec<u16> = Vec.filled(length.to_u64(), 0)
+    let _ = DescriptorText.copy_out(mut units, text, length.to_u64() * 2)
+    let _ = Sys.free_local(text)
+    let _ = Sys.free_local(descriptor)
+    let whole = text_of_wide(units, units.len() - 1)?.replace("\0", "")
+    let entries = whole.find("(") ?? whole.len()
+    let list = whole[entries..].clone().replace("ID;", ";")
+    (list.clone(), whole[..entries].contains("P"))
+}
+
+test "windows zip is selected until the installation is registered with Windows Installer" {
+    assert windows_package_extension(false)? == "zip"
+    assert failure_of(try { let _ = windows_package_extension(true)? }) == WINDOWS_INSTALLER_REPLACEMENT_MESSAGE
+    assert WINDOWS_INSTALLER_REPLACEMENT_MESSAGE.contains("setup.exe")
+}
+
+test "windows private staging requires persistent access lists" {
+    assert (try require_persistent_acls(0)).is_err()
+    assert (try require_persistent_acls(0xffff_fff7)).is_err()
+    assert (try require_persistent_acls(PERSISTENT_ACLS)).is_ok()
+}
+
+@target(os: "windows")
+test "windows private transactions and preserved profiles keep their effective access lists" {
+    provide { std.sys.Host, std.os.Libc, Sys, DescriptorText } {
+        let directory = std.r#test.TempDir.with_prefix("windows")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let profile = join(directory.path(), "profile")
+        create_private_directory(profile)?
+        put(join(profile, "account.json"), "private fixture data")?
+        let (root_before, is_protected) = access_list(profile)?
+        let (file_before, _) = access_list(join(profile, "account.json"))?
+        assert is_protected
+        assert root_before == "(A;OICI;FA;;;OW)"
+        let destination = join(directory.path(), "preserved")
+        let budget = CopyBudget.new()
+        copy_tree(profile, destination, mut budget, .UserData)?
+        let (root_after, root_protected) = access_list(destination)?
+        let (file_after, file_protected) = access_list(join(destination, "account.json"))?
+        assert root_after == root_before && root_protected
+        assert file_after == file_before && file_protected
+        assert text_at(join(destination, "account.json")) == "private fixture data"
+    }
+}
+
+@target(os: "windows")
+test "windows boot sequence is available and stable" {
+    provide { std.sys.Host, Sys } {
+        let first = current_boot_id()?
+        assert first.starts_with("windows-boot-sequence:") && first.len() > "windows-boot-sequence:".len()
+        assert current_boot_id()? == first
+    }
+}
+
+@target(os: "windows")
+test "windows installer registrations are read without one to find" {
+    provide { std.sys.Host, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("windows")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        assert !windows_managed(canonical(directory.path())?)?
+        let unknown = "{00000000-0000-0000-0000-000000000000}"
+        assert (try registered(unknown, "VersionString")) is .Err(e) && e.message == "Cannot read registered MSI installation identity"
+    }
+}
+
+/// Opens `path` for reading while others may do what `share` says.
+priv fn open_shared(path: str, share: u32) -> u64 needs { Sys } {
+    if std.os.target() is .Windows { Sys.open_file(wide(path), GENERIC_READ, share, 0, OPEN_EXISTING, 0, 0) } else { std.u64.MAX }
+}
+
+@target(os: "windows")
+test "windows metadata publication waits for a reader and fails safely for one that stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, base.crypto.Native, Sys } {
+        for share in [1u32, SHARE_ALL] {
+            let directory = std.r#test.TempDir.with_prefix("windows")?
+            defer std.r#test.TempDir.close_quiet(move directory)
+            let path = join(directory.path(), "outcome.json")
+            atomic_json(path, core_app.json.string("prepared"))?
+            let reader = open_shared(path, share)
+            assert reader != std.u64.MAX
+            let started = std.sys.Clock.now()
+            let written = scope {
+                let writer = fork { try atomic_json(path, core_app.json.string("waitingForExit")) }
+                pause(200)
+                close_job(reader)
+                std.tasks.Task.join_ok(move writer)
+            }
+            assert written.is_ok()
+            assert share == SHARE_ALL || elapsed_ms(started) >= 200
+            assert text_at(path) == "\"waitingForExit\""
+            assert std.sys.Fs.list(directory.path())?.len() == 1
+            let stubborn = open_shared(path, 1)
+            let refused = try atomic_json(path, core_app.json.string("completed"))
+            close_job(stubborn)
+            assert refused is .Err(e) && e.message.contains("Cannot publish update metadata at")
+            assert text_at(path) == "\"waitingForExit\""
+            assert std.sys.Fs.list(directory.path())?.len() == 1
+        }
+    }
+}
+
+@target(os: "windows")
+test "windows refuses to replace a busy file without losing the original" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, base.crypto.Native, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("windows")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let root = directory.path()
+        let plan = test_plan(root, .WindowsPortable)?
+        put(plan.application_executable, "original executable")?
+        let payload = join(root, "payload")
+        put(join(payload, "bin/OpenNOW.exe"), "new executable")?
+        let busy = open_shared(plan.application_executable, 0)
+        let replaced = try replace_and_restart(plan, root, payload, 30)
+        close_job(busy)
+        assert replaced.is_err()
+        assert text_at(plan.application_executable) == "original executable"
+        assert !core_app.files.exists(join(root, "previous"))
+    }
+}
+
+@target(os: "windows")
+test "windows canonical paths have Rust's form and still open after a join" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let directory = std.r#test.TempDir.with_prefix("windows")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        put(join(directory.path(), "bin/OpenNOW.exe"), "program")?
+        let root = canonical(directory.path())?
+        assert root.starts_with("\\\\?\\")
+        let program = join(root, "bin/OpenNOW.exe")
+        assert program.ends_with("\\bin\\OpenNOW.exe")
+        assert canonical_file(program)? == program
+        assert text_at(program) == "program"
+    }
+}
+
+test "windows network shares keep their server in the long form" {
+    assert verbatim("C:\\OpenNOW") == "\\\\?\\C:\\OpenNOW"
+    assert verbatim("\\\\server\\share\\OpenNOW") == "\\\\?\\UNC\\server\\share\\OpenNOW"
+    assert verbatim("\\\\?\\C:\\OpenNOW") == "\\\\?\\C:\\OpenNOW"
+}

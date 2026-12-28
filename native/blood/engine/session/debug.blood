@@ -1,0 +1,52 @@
+/// What Rust's `{:?}` prints for the transport values that reach a message.
+namespace engine.session
+
+fn recovery_debug(r: transport.NvstRecovery) -> str {
+    match r {
+        .PacketGap { missing } => "PacketGap { first_missing_index: ${missing.first}, last_missing_index: ${missing.last} }"
+        .Timeout { idle_for } => "Timeout { idle_for: ${engine.time.debug(idle_for)} }"
+        .FrameProgress { idle_for, last_assembled_frame_index } => {
+            let last = match last_assembled_frame_index { .Some(n) => "Some($n)", .None => "None" }
+            "FrameProgress { idle_for: ${engine.time.debug(idle_for)}, last_assembled_frame_index: $last }"
+        }
+    }
+}
+
+fn drop_debug(r: transport.NvstDropReason) -> str {
+    match r {
+        .UnexpectedSource { expected, actual } => "UnexpectedSource { expected: ${expected.text()}, actual: ${actual.text()} }"
+        .Paused => "Paused"
+        .Stopped => "Stopped"
+        .RecoveryRequired => "RecoveryRequired"
+        .MalformedRtp { error } => "MalformedRtp(${parse_error_name(error)})"
+        .AuthenticationFailed => "AuthenticationFailed"
+        .ReplayRejected => "ReplayRejected"
+        .UnexpectedPayloadType { expected, actual } => "UnexpectedPayloadType { expected: $expected, actual: $actual }"
+        .UnexpectedSsrc { expected, actual } => "UnexpectedSsrc { expected: $expected, actual: $actual }"
+        .StaleRtpPacket { index } => "StaleRtpPacket { index: $index }"
+        .DuplicateRtpPacket { index } => "DuplicateRtpPacket { index: $index }"
+        .Unsupported { feature } => match feature { .FecRepair => "Unsupported(FecRepair)" }
+        .AwaitingStartOfFrame => "AwaitingStartOfFrame"
+        .FrameDiscontinuity => "FrameDiscontinuity"
+        .MalformedFrameHeader => "MalformedFrameHeader"
+        .MissingAnnexBStartCode => "MissingAnnexBStartCode"
+        .InvalidLastPacketPayloadLength { reported, frame_header_size, available } =>
+            "InvalidLastPacketPayloadLength { reported: $reported, frame_header_size: $frame_header_size, available: $available }"
+        .AccessUnitTooLarge { limit } => "AccessUnitTooLarge { limit: $limit }"
+        .MalformedRedAudio => "MalformedRedAudio"
+        .MediaConsumerBackpressured => "MediaConsumerBackpressured"
+        .MediaConsumerClosed => "MediaConsumerClosed"
+    }
+}
+
+priv fn parse_error_name(e: transport.RtpParseError) -> str {
+    match e {
+        .TooShort => "TooShort"
+        .InvalidVersion => "InvalidVersion"
+        .InvalidCsrcLength => "InvalidCsrcLength"
+        .InvalidExtensionLength => "InvalidExtensionLength"
+        .MissingAuthenticationTag => "MissingAuthenticationTag"
+        .InvalidPadding => "InvalidPadding"
+        .MissingNvVideoHeader => "MissingNvVideoHeader"
+    }
+}

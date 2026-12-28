@@ -1,0 +1,152 @@
+/// The DualShock 4 input report the remote PC reads: 64 bytes, touch contacts included.
+namespace hid
+
+pub const DS4_REPORT_ID: u8 = 0x01
+pub const DS4_REPORT_BYTES: u64 = 64
+pub const DS4_INTERFACE: u8 = 4
+pub const DS4_LOW_ID_BASE: u8 = 6
+pub const DS4_TOUCH_SAMPLE_COUNT: u8 = 1
+pub const DS4_STATUS_BYTE: u8 = 0x1b
+
+pub const DS4_BUTTON_SQUARE: u16 = 0x4000
+pub const DS4_BUTTON_CROSS: u16 = 0x1000
+pub const DS4_BUTTON_CIRCLE: u16 = 0x2000
+pub const DS4_BUTTON_TRIANGLE: u16 = 0x8000
+pub const DS4_BUTTON_L1: u16 = 0x0100
+pub const DS4_BUTTON_R1: u16 = 0x0200
+pub const DS4_BUTTON_SHARE: u16 = 0x0020
+pub const DS4_BUTTON_OPTIONS: u16 = 0x0010
+pub const DS4_BUTTON_L3: u16 = 0x0040
+pub const DS4_BUTTON_R3: u16 = 0x0080
+pub const DS4_BUTTON_DPAD_UP: u16 = 0x0001
+pub const DS4_BUTTON_DPAD_DOWN: u16 = 0x0002
+pub const DS4_BUTTON_DPAD_LEFT: u16 = 0x0004
+pub const DS4_BUTTON_DPAD_RIGHT: u16 = 0x0008
+
+/// Indexed by column (left, centre, right), then row (up, centre, down).
+priv const HAT_TABLE: [[u8; 3]; 3] = [[0x07, 0x06, 0x05], [0x00, 0x08, 0x04], [0x01, 0x02, 0x03]]
+
+pub fn low_id_for_slot(slot: u8) -> Option<u8> { if slot < MAX_SOURCES { .Some(slot + DS4_LOW_ID_BASE) } else { .None } }
+
+pub fn slot_for_low_id(low_id: u8) -> Option<u8> {
+    if low_id < DS4_LOW_ID_BASE || low_id - DS4_LOW_ID_BASE >= MAX_SOURCES { return .None }
+    .Some(low_id - DS4_LOW_ID_BASE)
+}
+
+/// Maps a touch position in `0..=1` to the full signed range, rounding through `f32` as the
+/// official client does.
+pub fn normalize_touch_axis(value: f32) -> i16 {
+    if value.is_nan() { return 0 }
+    if value <= 0.0 { return std.i16.MIN }
+    if value >= 1.0 { return std.i16.MAX }
+    let scaled = (2.0 * value.to_f64() - 1.0).to_f32()
+    if scaled < 0.0 {
+        round_away(scaled * 32768.0).to_i16()
+    } else if scaled > 0.0 {
+        round_away(scaled * 32767.0).to_i16()
+    } else {
+        0
+    }
+}
+
+/// Rust's `f32::round`: halves go away from zero. The conversion that follows saturates.
+priv fn round_away(value: f32) -> i32 {
+    let whole = value.to_i32()
+    let rest = value - whole.to_f32()
+    if rest >= 0.5 { whole + 1 } else if rest <= -0.5 { whole - 1 } else { whole }
+}
+
+pub fn encode_contact(tracking_id: u8, contact: SonyContact) -> [u8; 4] {
+    let x = scale_axis(contact.x, 1919.0)
+    let y = scale_axis(contact.y, 942.0)
+    let up: u8 = if contact.active { 0 } else { 0x80 }
+    [
+        (tracking_id & 0x7f) | up
+        (x & 0xff).to_u8()
+        ((x >> 8) & 0x0f).to_u8() | ((y & 0x0f).to_u8() << 4)
+        ((y >> 4) & 0xff).to_u8()
+    ]
+}
+
+priv fn scale_axis(raw: i16, extent: f32) -> u16 {
+    let value = ((raw.to_f32() + 32768.0) / 65535.0) * extent
+    std.num.clamp(value, 0.0, extent).to_u16()
+}
+
+priv fn centered_axis(raw: i16) -> u8 { ((raw.to_i32() + 32768) >> 8).to_u8() }
+
+priv fn hat_byte(buttons: u16) -> u8 {
+    let column: u64 = 1
+    let row: u64 = 1
+    if buttons & DS4_BUTTON_DPAD_RIGHT != 0 { column += 1 }
+    if buttons & DS4_BUTTON_DPAD_LEFT != 0 { column -= 1 }
+    if buttons & DS4_BUTTON_DPAD_DOWN != 0 { row += 1 }
+    if buttons & DS4_BUTTON_DPAD_UP != 0 { row -= 1 }
+    HAT_TABLE[column][row]
+}
+
+priv fn bit_if(on: bool, bit: u8) -> u8 { if on { bit } else { 0 } }
+
+@derive(Copy, Eq, Show)
+pub struct Ds4ReportState {
+    priv contacts: [SonyContact; 2]
+    priv tracking_ids: [u8; 2]
+    priv touch_timestamp_byte: u8
+    priv last_observed_at_us: u64
+    priv seeded: bool
+}
+
+pub fn Ds4ReportState.new() -> Ds4ReportState {
+    Ds4ReportState { contacts: [SonyContact {}, SonyContact {}], tracking_ids: [0, 0], touch_timestamp_byte: 0, last_observed_at_us: 0, seeded: false }
+}
+
+pub fn Ds4ReportState.tracking_id(s: Ds4ReportState, contact: u64) -> u8 { s.tracking_ids[contact] }
+
+pub fn Ds4ReportState.touch_timestamp_byte(s: Ds4ReportState) -> u8 { s.touch_timestamp_byte }
+
+pub fn Ds4ReportState.contacts(s: Ds4ReportState) -> [SonyContact; 2] { s.contacts }
+
+pub fn Ds4ReportState.observe(mut s: Ds4ReportState, observed_at_us: u64) { s.last_observed_at_us = std.num.max(s.last_observed_at_us, observed_at_us) }
+
+pub fn Ds4ReportState.last_observed_at_us(s: Ds4ReportState) -> u64 { s.last_observed_at_us }
+
+pub fn Ds4ReportState.build(mut s: Ds4ReportState, snapshot: SonySnapshot) -> [u8; 64] {
+    s.observe(snapshot.observed_at_us)
+    let next = snapshot.contacts
+    for index in 0..CONTACTS_PER_SOURCE {
+        if next[index].active && !s.contacts[index].active { s.tracking_ids[index] = s.tracking_ids[index].wrapping_add(1) & 0x7f }
+    }
+    if !s.seeded || next[0] != s.contacts[0] || next[1] != s.contacts[1] {
+        s.touch_timestamp_byte = (snapshot.observed_at_us / 1000).to_u8()
+        s.seeded = true
+    }
+    s.contacts = next
+
+    let buttons = snapshot.buttons
+    let report: [u8; 64] = [0; 64]
+    report[0] = DS4_REPORT_ID
+    report[1] = centered_axis(snapshot.left_stick_x)
+    report[2] = centered_axis(snapshot.left_stick_y)
+    report[3] = centered_axis(snapshot.right_stick_x)
+    report[4] = centered_axis(snapshot.right_stick_y)
+    report[5] = hat_byte(buttons) | bit_if(buttons & DS4_BUTTON_SQUARE != 0, 0x10) | bit_if(buttons & DS4_BUTTON_CROSS != 0, 0x20)
+        | bit_if(buttons & DS4_BUTTON_CIRCLE != 0, 0x40) | bit_if(buttons & DS4_BUTTON_TRIANGLE != 0, 0x80)
+    report[6] = bit_if(buttons & DS4_BUTTON_L1 != 0, 0x01) | bit_if(buttons & DS4_BUTTON_R1 != 0, 0x02)
+        | bit_if(snapshot.left_trigger != 0, 0x04) | bit_if(snapshot.right_trigger != 0, 0x08)
+        | bit_if(buttons & DS4_BUTTON_SHARE != 0, 0x10) | bit_if(buttons & DS4_BUTTON_OPTIONS != 0, 0x20)
+        | bit_if(buttons & DS4_BUTTON_L3 != 0, 0x40) | bit_if(buttons & DS4_BUTTON_R3 != 0, 0x80)
+    report[7] = bit_if(snapshot.touchpad_click, 0x02)
+    report[8] = snapshot.left_trigger
+    report[9] = snapshot.right_trigger
+    let counter = snapshot.observed_at_us.wrapping_mul(3) >> 4
+    report[10] = counter.to_u8()
+    report[11] = (counter >> 8).to_u8()
+    report[30] = DS4_STATUS_BYTE
+    report[33] = DS4_TOUCH_SAMPLE_COUNT
+    report[34] = s.touch_timestamp_byte
+    for index in 0..CONTACTS_PER_SOURCE {
+        let contact = encode_contact(s.tracking_ids[index], next[index])
+        for at in 0..contact.len() { report[35 + index * 4 + at] = contact[at] }
+    }
+    report
+}

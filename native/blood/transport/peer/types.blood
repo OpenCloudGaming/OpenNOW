@@ -1,0 +1,94 @@
+/// The WebRTC compatibility session: one connection set up from the server's SDP offer, with video and
+/// audio as ordinary RTP. Used when the server offers no NVST. Port of `webrtc/` in the Rust crate.
+namespace transport.peer
+
+const MAX_CANDIDATE_BYTES: u64 = 4096
+const MAX_CANDIDATES: u64 = 64
+
+@derive(Eq)
+pub struct IceCandidate {
+    pub candidate: str
+    pub sdp_mid: Option<str> = .None
+    pub sdp_m_line_index: Option<u16> = .None
+    pub username_fragment: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub enum NegotiatedVideoCodec { H264, H265Main, H265Main10 }
+
+impl Show for NegotiatedVideoCodec {
+    fn show(c: NegotiatedVideoCodec, mut out: str) {
+        out.push(match c { .H264 => "H264", .H265Main => "H265Main", .H265Main10 => "H265Main10" })
+    }
+}
+
+fn NegotiatedVideoCodec.matches(c: NegotiatedVideoCodec, params: webrtc.format.PayloadParams) -> bool {
+    let spec = params.spec
+    if c is .H264 { return spec.codec is .H264 }
+    let profile = if spec.format.h265_profile_tier_level is .Some(ptl) { ptl.profile_id().to_u32() } else { spec.format.profile_id ?? 1 }
+    spec.codec is .H265 && profile == (if c is .H265Main10 { 2 } else { 1 })
+}
+
+@derive(Eq)
+pub enum TransportError {
+    Offer(str)
+    Endpoint(str)
+    Io(transport.UdpError)
+    RemoteCandidate(str)
+    RelayUnsupported
+    InputNotReady
+    Backpressured
+    OversizedCommand
+    UnsupportedInput
+    MalformedInput
+    Closed
+    FlushTimeout
+}
+
+impl Show for TransportError {
+    fn show(e: TransportError, mut out: str) {
+        match e {
+            .Offer(reason) => out.push("invalid WebRTC offer: $reason")
+            .Endpoint(reason) => out.push("invalid WebRTC endpoint: $reason")
+            .Io(error) => out.push("WebRTC socket failed: $error")
+            .RemoteCandidate(reason) => out.push("invalid remote ICE candidate: $reason")
+            .RelayUnsupported => out.push("native WebRTC currently supports direct UDP only; TURN relay gathering is unavailable")
+            .InputNotReady => out.push("input channel is not ready")
+            .Backpressured => out.push("WebRTC command queue is full")
+            .OversizedCommand => out.push("WebRTC command exceeds its size limit")
+            .UnsupportedInput => out.push("input mode or opcode is unsupported in WebRTC compatibility mode")
+            .MalformedInput => out.push("input packet has an invalid length")
+            .Closed => out.push("WebRTC transport is closed")
+            .FlushTimeout => out.push("WebRTC input flush timed out")
+        }
+    }
+}
+
+pub fn TransportError.code(e: TransportError) -> str {
+    match e {
+        .Offer(_) => "invalid-offer"
+        .Endpoint(_) => "invalid-media-endpoint"
+        .Io(_) => "local-transport-failed"
+        .RemoteCandidate(_) => "invalid-remote-candidate"
+        .RelayUnsupported => "webrtc-relay-unsupported"
+        .InputNotReady => "input-not-ready"
+        .Backpressured => "transport-backpressured"
+        .OversizedCommand => "transport-command-too-large"
+        .UnsupportedInput => "webrtc-input-unsupported"
+        .MalformedInput => "invalid-input"
+        .Closed => "transport-closed"
+        .FlushTimeout => "transport-flush-timeout"
+    }
+}
+
+@derive(Eq)
+pub enum TransportEvent {
+    Connected
+    /// Always the last event.
+    Disconnected(str)
+    /// The version the server asked for.
+    InputReady(u16)
+    InputUnavailable(str)
+    Log(str)
+    Stats(TransportStats)
+}

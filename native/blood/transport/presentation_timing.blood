@@ -1,0 +1,520 @@
+/// Matches frames the shell presented to the frames the server sent, and reports how long each took.
+namespace transport
+
+const CAPACITY: u64 = 1024
+const MAX_AGE_NS: u64 = 2_000_000_000
+const I32_MAX: u32 = 0x7fff_ffff
+
+pub const PRESENTATION_PLATFORM_PRESENTED: u32 = 3
+pub const PRESENTATION_RENDER_DURATION: u32 = 1
+pub const PRESENTATION_COMPLETION_DURATION: u32 = 2
+pub const PRESENTATION_VSYNC_INTERVAL: u32 = 4
+pub const PRESENTATION_COMPLETION_AGE: u32 = 8
+pub const PRESENTATION_REQUIRED_FIELDS: u32 = 15
+
+@derive(Copy, Eq)
+pub struct PresentationEstimatorConfig {
+    pub jitter_mode: u32
+    pub jitter_n: u64
+    pub jitter_stddevs_x1000: u32
+    pub jitter_outlier_us: u32
+    pub jitter_min_advance_us: u32
+    pub jitter_max_advance_us: u32
+    pub render_mode: u32
+    pub render_n: u64
+    pub render_stddevs_x1000: u32
+    pub render_min_time_us: u32
+    pub render_max_time_us: u32
+}
+
+priv fn supported(c: PresentationEstimatorConfig) -> bool {
+    c.jitter_mode == 1 && c.render_mode == 1
+        && c.jitter_n >= 2 && c.jitter_n <= 256 && c.render_n >= 2 && c.render_n <= 256
+        && c.jitter_stddevs_x1000 <= 100_000 && c.render_stddevs_x1000 <= 100_000
+        && c.jitter_outlier_us > 0 && c.jitter_outlier_us <= 2_000_000
+        && c.jitter_min_advance_us <= c.jitter_max_advance_us && c.jitter_max_advance_us <= 2_000_000
+        && c.render_min_time_us <= c.render_max_time_us
+        && c.render_max_time_us > 0 && c.render_max_time_us <= 2_000_000
+}
+
+@derive(Copy, Eq)
+pub struct PresentationConfig {
+    pub generation: u64 = 0
+    pub scene_epoch: u64 = 0
+    pub active: bool = false
+    pub fps: u32 = 0
+    pub cloud_gsync: bool = false
+    pub feedback_mode: u32 = 0
+    pub sender_pacing: u32 = 0
+}
+
+/// A sender timestamp and its clock.
+@derive(Copy, Eq)
+struct MediaTime { ticks: u64, hz: u32 }
+
+/// Orders two times exactly. Both clocks are below 2^31 Hz, so the products fit.
+priv fn MediaTime.compare(a: MediaTime, b: MediaTime) -> std.Ordering {
+    let hz_a = a.hz.to_u64()
+    let hz_b = b.hz.to_u64()
+    let whole = std.Ord.cmp(a.ticks / hz_a, b.ticks / hz_b)
+    if whole != .Equal { return whole }
+    std.Ord.cmp((a.ticks % hz_a) * hz_b, (b.ticks % hz_b) * hz_a)
+}
+
+/// How each platform's decoder rounds a frame's timestamp before the shell sees it.
+@derive(Copy, Eq, Show)
+pub enum PresentationTimestampPrecision { Windows, Linux, MacOs }
+
+pub fn PresentationTimestampPrecision.timestamp_ns(p: PresentationTimestampPrecision, timestamp: u64, clock_rate_hz: u32) -> Option<u64> {
+    if timestamp == 0 || timestamp > 0x7fff_ffff_ffff_ffff || clock_rate_hz == 0 || clock_rate_hz > I32_MAX { return .None }
+    let (rate, scale): (u64, u64) = if p is .Linux { (1_000_000, 1_000) } else { (10_000_000, 100) }
+    let hz = clock_rate_hz.to_u64()
+    let .Ok(whole) = try (timestamp / hz).checked_mul(rate) else { return .None }
+    let .Ok(ticks) = try whole.checked_add((timestamp % hz) * rate / hz) else { return .None }
+    if ticks == 0 || ticks > 0x7fff_ffff_ffff_ffff { return .None }
+    let .Ok(ns) = try ticks.checked_mul(scale) else { return .None }
+    .Some(ns)
+}
+
+priv fn MediaTime.ns(t: MediaTime, p: PresentationTimestampPrecision) -> Option<u64> { p.timestamp_ns(t.ticks, t.hz) }
+
+@derive(Copy, Eq)
+pub struct SenderFrameCorrelation {
+    pub generation: u64
+    pub scene_epoch: u64
+    pub frame_index: u32
+    pub timing: SenderFrameTiming
+}
+
+@derive(Copy)
+struct SourceFrame {
+    generation: u64
+    scene_epoch: u64
+    frame_index: Option<u32>
+    time: MediaTime
+    timing: Option<SenderFrameTiming>
+    at: u64
+    ambiguous: bool
+}
+
+@derive(Copy)
+pub struct PresentationSample {
+    pub generation: u64
+    pub scene_epoch: u64
+    pub presentation_time_ns: u64
+    pub render_duration_ns: u64
+    pub render_present_to_complete_ns: u64
+    pub completion_age_ns: u64
+    pub vsync_interval_ns: u64
+    pub completion_kind: u32
+    pub valid_fields: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PresentationReport {
+    pub stream_index: u32
+    pub frame_count: u32
+    pub first_frame: u32
+    pub processing_budget_us: u32
+    pub present_delay_us: u32
+    pub vsync_interval_us: u32
+}
+
+@derive(Copy)
+struct Admission {
+    timestamp_ns: u64
+    frame: u32
+    at: u64
+    ambiguous: bool
+    sampled: bool
+}
+
+@derive(Copy)
+struct Measured {
+    frame: u32
+    processing_us: u32
+    present_us: u32
+    vsync_us: u32
+    at: u64
+}
+
+@derive(Copy)
+struct PendingSample { sample: PresentationSample, at: u64 }
+
+struct PresentationState {
+    config: PresentationConfig = PresentationConfig {}
+    sources: Vec<SourceFrame> = []
+    source_high_watermark: Option<MediaTime> = .None
+    source_last_frame_index: Option<u32> = .None
+    source_invalidated_through: Option<MediaTime> = .None
+    windows_pts: bool = false
+    estimator: Option<PresentationEstimatorConfig> = .None
+    next_estimator: Option<PresentationEstimatorConfig> = .None
+    render_samples: Vec<f64> = []
+    jitter_samples: Vec<f64> = []
+    present_samples: Vec<f64> = []
+    previous: Option<(u64, u64)> = .None
+    last_admitted_pts: Option<u64> = .None
+    admissions: Vec<Admission> = []
+    pending: Vec<PendingSample> = []
+    measured: Option<Measured> = .None
+    last_reported: Option<u32> = .None
+    last_send: Option<u64> = .None
+}
+
+/// One session's presentation timing, shared by the shell, the decoder and the transport.
+pub linear struct PresentationTimingState { priv state: Shared<Mutex<PresentationState>> }
+
+pub fn PresentationTimingState.new() -> PresentationTimingState {
+    PresentationTimingState { state: Shared.new_mutex(PresentationState {}) }
+}
+
+pub fn PresentationTimingState.share(t: PresentationTimingState) -> PresentationTimingState {
+    PresentationTimingState { state: t.state.share() }
+}
+
+pub fn PresentationTimingState.release(move t: PresentationTimingState) {
+    let PresentationTimingState { state } = move t
+    Shared.release_mutex(move state)
+}
+
+pub fn PresentationTimingState.config(t: PresentationTimingState) -> PresentationConfig {
+    Shared.with_mutex(t.state, { mut s => s.config })
+}
+
+pub fn PresentationTimingState.activate(t: PresentationTimingState, generation: u64, fps: u32, cloud_gsync: bool, mode: u32, windows_pts: bool) {
+    Shared.with_mutex(t.state, { mut s =>
+        let config = PresentationConfig {
+            generation
+            scene_epoch: s.config.scene_epoch.wrapping_add(1)
+            active: true
+            fps
+            cloud_gsync
+            feedback_mode: if mode == 1 { 1 } else { 0 }
+            sender_pacing: 0
+        }
+        s = PresentationState { config, windows_pts, estimator: s.next_estimator }
+    })
+}
+
+/// Takes effect at the next [[PresentationTimingState.activate]].
+pub fn PresentationTimingState.configure_estimator(t: PresentationTimingState, config: Option<PresentationEstimatorConfig>) needs { protocol.log.LogSink } {
+    let next: Option<PresentationEstimatorConfig> = if config is .Some(c) && supported(c) { .Some(c) } else { .None }
+    Shared.with_mutex(t.state, { mut s =>
+        s.invalidate()
+        s.next_estimator = next
+        s.estimator = .None
+    })
+    if next is .None {
+        protocol.log.log_line("INFO", "presentation", "timing feedback suppressed: negotiated estimator settings are missing or unsupported")
+    }
+}
+
+pub fn PresentationTimingState.deactivate(t: PresentationTimingState) {
+    Shared.with_mutex(t.state, { mut s =>
+        s.config.active = false
+        s.config.sender_pacing = 0
+        s.invalidate()
+        s.source_high_watermark = .None
+        s.source_last_frame_index = .None
+        s.source_invalidated_through = .None
+    })
+}
+
+pub fn PresentationTimingState.invalidate_scene(t: PresentationTimingState) {
+    Shared.with_mutex(t.state, { mut s => s.invalidate() })
+}
+
+pub fn PresentationTimingState.invalidate_generation(t: PresentationTimingState, generation: u64) {
+    Shared.with_mutex(t.state, { mut s => if s.config.generation == generation { s.invalidate() } })
+}
+
+pub fn PresentationTimingState.set_feedback_mode(t: PresentationTimingState, mode: u32) {
+    let next: u32 = if mode == 1 { 1 } else { 0 }
+    Shared.with_mutex(t.state, { mut s =>
+        if s.config.feedback_mode != next {
+            s.config.feedback_mode = next
+            s.invalidate()
+        }
+    })
+}
+
+pub fn PresentationTimingState.register_source(t: PresentationTimingState, generation: u64, frame_index: Option<u32>, timestamp: u64, clock_rate_hz: u32, timing: Option<SenderFrameTiming>, at: u64) {
+    Shared.with_mutex(t.state, { mut s => s.register_source(generation, frame_index, MediaTime { ticks: timestamp, hz: clock_rate_hz }, timing, at) })
+}
+
+pub fn PresentationTimingState.lookup_source(t: PresentationTimingState, generation: u64, scene_epoch: u64, timestamp_ns: u64, precision: PresentationTimestampPrecision, now: u64) -> Option<SenderFrameCorrelation> {
+    Shared.with_mutex(t.state, { mut s => s.lookup_source(generation, scene_epoch, timestamp_ns, precision, now) })
+}
+
+pub fn PresentationTimingState.admit(t: PresentationTimingState, generation: u64, frame: u32, timestamp: u64, clock_rate_hz: u32, at: u64) {
+    Shared.with_mutex(t.state, { mut s => s.admit(generation, frame, timestamp, clock_rate_hz, at) })
+}
+
+/// False when the sample is not from this scene or lacks a measurement.
+pub fn PresentationTimingState.submit(t: PresentationTimingState, sample: PresentationSample, now: u64) -> bool {
+    Shared.with_mutex(t.state, { mut s =>
+        if !s.valid_sample(sample) { return false }
+        if !s.apply_sample(sample, now) {
+            if s.pending.len() >= CAPACITY { let _ = s.pending.try_remove(0) }
+            s.pending.push(PendingSample { sample, at: now })
+        }
+        true
+    })
+}
+
+/// Calls `send` when a report is due. Frames stay unreported until `send` returns true.
+pub fn PresentationTimingState.send_due(t: PresentationTimingState, now: u64, send: |PresentationReport| -> bool) -> bool {
+    Shared.with_mutex(t.state, { mut s =>
+        let .Some(due) = s.due_report(now) else { return false }
+        if !send(due.0) { return false }
+        s.last_reported = .Some(due.1)
+        s.last_send = .Some(now)
+        true
+    })
+}
+
+priv fn PresentationState.due_report(mut s: PresentationState, now: u64) -> Option<(PresentationReport, u32)> {
+    if !s.config.active || s.config.feedback_mode != 1 { return .None }
+    if s.last_send is .Some(last) {
+        if webrtc.since(now, last) < FRAME_PACING_INTERVAL_NS { return .None }
+    }
+    let .Some(measured) = s.measured else { return .None }
+    if webrtc.since(now, measured.at) > MAX_AGE_NS {
+        s.measured = .None
+        return .None
+    }
+    let baseline = s.last_reported ?? measured.frame.wrapping_sub(1)
+    let count = measured.frame.wrapping_sub(baseline)
+    if count == 0 || count > I32_MAX { return .None }
+    .Some((PresentationReport {
+        stream_index: 0
+        frame_count: count
+        first_frame: baseline.wrapping_add(1)
+        processing_budget_us: measured.processing_us
+        present_delay_us: measured.present_us
+        vsync_interval_us: measured.vsync_us
+    }, measured.frame))
+}
+
+priv fn PresentationState.invalidate(mut s: PresentationState) {
+    s.config.scene_epoch = s.config.scene_epoch.wrapping_add(1)
+    s.sources.clear()
+    s.source_invalidated_through = s.source_high_watermark
+    s.admissions.clear()
+    s.pending.clear()
+    s.measured = .None
+    s.last_reported = .None
+    s.last_send = .None
+    s.previous = .None
+    s.last_admitted_pts = .None
+    s.render_samples.clear()
+    s.jitter_samples.clear()
+    s.present_samples.clear()
+}
+
+priv fn PresentationState.prune_sources(mut s: PresentationState, now: u64) {
+    let expired: Option<MediaTime> = .None
+    for source in s.sources {
+        if webrtc.since(now, source.at) > MAX_AGE_NS { expired = .Some(source.time) }
+    }
+    if expired is .None { return }
+    s.source_invalidated_through = expired
+    s.sources.retain({ source => webrtc.since(now, source.at) <= MAX_AGE_NS })
+}
+
+priv fn PresentationState.register_source(mut s: PresentationState, generation: u64, frame_index: Option<u32>, time: MediaTime, timing: Option<SenderFrameTiming>, at: u64) {
+    if !s.config.active || s.config.generation != generation { return }
+    if time.ns(.Windows) is .None {
+        s.invalidate()
+        return
+    }
+    let sender_pacing: u32 = if timing is .Some(t) { if (t.sender_paced ?? 0) != 0 { 2 } else { 1 } } else { 0 }
+    if s.config.sender_pacing != sender_pacing {
+        s.config.sender_pacing = sender_pacing
+        s.invalidate()
+    }
+    s.prune_sources(at)
+    for i in 0..s.sources.len() {
+        if s.sources[i].time.compare(time) == .Equal {
+            s.sources[i].ambiguous = true
+            return
+        }
+    }
+    if s.wrapped(time, frame_index) {
+        s.invalidate()
+        s.source_high_watermark = .None
+        s.source_last_frame_index = .None
+        s.source_invalidated_through = .None
+    }
+    if s.source_high_watermark is .Some(previous) {
+        if time.compare(previous) != .Greater {
+            if !s.sources.is_empty() || s.source_invalidated_through != s.source_high_watermark { s.invalidate() }
+            return
+        }
+    }
+    if s.sources.len() >= CAPACITY { s.invalidate() }
+    if s.source_invalidated_through is .Some(barrier) {
+        if !after(time.ns(.Windows), barrier.ns(.Windows)) || !after(time.ns(.Linux), barrier.ns(.Linux)) { return }
+    }
+    s.source_high_watermark = .Some(time)
+    s.source_last_frame_index = frame_index
+    s.sources.push(SourceFrame { generation, scene_epoch: s.config.scene_epoch, frame_index, time, timing, at, ambiguous: false })
+}
+
+/// Orders like Rust's `Option`: a missing time comes before every other.
+priv fn after(a: Option<u64>, b: Option<u64>) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return true }
+    x > y
+}
+
+/// True when both the 32-bit RTP timestamp and the frame index moved forward across a wrap.
+priv fn PresentationState.wrapped(s: PresentationState, time: MediaTime, frame_index: Option<u32>) -> bool {
+    let .Some(previous) = s.source_high_watermark else { return false }
+    let .Some(frame) = frame_index else { return false }
+    let .Some(last) = s.source_last_frame_index else { return false }
+    let advance = frame.wrapping_sub(last)
+    previous.hz == time.hz && previous.ticks <= 0xffff_ffff && time.ticks < previous.ticks
+        && time.ticks.to_u32().wrapping_sub(previous.ticks.to_u32()) < 0x8000_0000
+        && advance != 0 && advance < 0x8000_0000
+}
+
+priv fn PresentationState.lookup_source(mut s: PresentationState, generation: u64, scene_epoch: u64, timestamp_ns: u64, precision: PresentationTimestampPrecision, now: u64) -> Option<SenderFrameCorrelation> {
+    if !s.config.active || s.config.generation != generation || s.config.scene_epoch != scene_epoch || timestamp_ns == 0 { return .None }
+    s.prune_sources(now)
+    if s.source_invalidated_through is .Some(barrier) {
+        if barrier.ns(precision) is .Some(ns) {
+            if timestamp_ns <= ns { return .None }
+        }
+    }
+    let found: Option<SourceFrame> = .None
+    for source in s.sources {
+        if source.time.ns(precision) != .Some(timestamp_ns) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(source)
+    }
+    let .Some(entry) = found else { return .None }
+    if entry.ambiguous || entry.generation != generation || entry.scene_epoch != scene_epoch { return .None }
+    let .Some(frame_index) = entry.frame_index else { return .None }
+    let .Some(timing) = entry.timing else { return .None }
+    .Some(SenderFrameCorrelation { generation, scene_epoch, frame_index, timing })
+}
+
+priv fn PresentationState.admit(mut s: PresentationState, generation: u64, frame: u32, timestamp: u64, clock_rate_hz: u32, at: u64) {
+    if !s.config.active || s.config.generation != generation || !s.windows_pts { return }
+    let .Some(timestamp_ns) = admission_ns(timestamp, clock_rate_hz) else { return }
+    for i in 0..s.admissions.len() {
+        if s.admissions[i].timestamp_ns == timestamp_ns {
+            s.admissions[i].ambiguous = true
+            s.measured = .None
+            return
+        }
+    }
+    if s.last_admitted_pts is .Some(previous) {
+        if timestamp_ns <= previous { s.invalidate() }
+    }
+    s.admissions.retain({ entry => webrtc.since(at, entry.at) <= MAX_AGE_NS })
+    if s.admissions.len() >= CAPACITY { s.invalidate() }
+    s.last_admitted_pts = .Some(timestamp_ns)
+    s.admissions.push(Admission { timestamp_ns, frame, at, ambiguous: false, sampled: false })
+    let pending = std.mem.take(mut s.pending)
+    for waiting in pending {
+        if webrtc.since(at, waiting.at) > MAX_AGE_NS { continue }
+        if s.apply_sample(waiting.sample, waiting.at) { continue }
+        if s.pending.len() < CAPACITY { s.pending.push(waiting) }
+    }
+}
+
+/// 100 ns ticks. Unlike [[PresentationTimestampPrecision.timestamp_ns]], any clock rate is accepted.
+priv fn admission_ns(timestamp: u64, clock_rate_hz: u32) -> Option<u64> {
+    if clock_rate_hz == 0 { return .None }
+    let hz = clock_rate_hz.to_u64()
+    let .Ok(whole) = try (timestamp / hz).checked_mul(10_000_000) else { return .None }
+    let .Ok(ticks) = try whole.checked_add((timestamp % hz) * 10_000_000 / hz) else { return .None }
+    if ticks == 0 || ticks > 0x7fff_ffff_ffff_ffff { return .None }
+    let .Ok(ns) = try ticks.checked_mul(100) else { return .None }
+    .Some(ns)
+}
+
+priv fn PresentationState.valid_sample(s: PresentationState, sample: PresentationSample) -> bool {
+    s.config.active && s.windows_pts
+        && s.config.generation == sample.generation && s.config.scene_epoch == sample.scene_epoch
+        && sample.presentation_time_ns != 0
+        && sample.completion_kind == PRESENTATION_PLATFORM_PRESENTED && sample.valid_fields == PRESENTATION_REQUIRED_FIELDS
+        && sample.render_duration_ns > 0 && sample.render_duration_ns <= MAX_AGE_NS
+        && sample.render_present_to_complete_ns <= MAX_AGE_NS && sample.completion_age_ns <= MAX_AGE_NS
+        && sample.vsync_interval_ns <= 1_000_000_000
+}
+
+/// False when the frame is not admitted yet, so the sample should wait. True settles the sample,
+/// whether or not it gave a measurement.
+priv fn PresentationState.apply_sample(mut s: PresentationState, sample: PresentationSample, received_at: u64) -> bool {
+    if !s.valid_sample(sample) { return true }
+    let slot: Option<u64> = .None
+    for i in 0..s.admissions.len() {
+        if s.admissions[i].timestamp_ns == sample.presentation_time_ns {
+            slot = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = slot else { return false }
+    let admission = s.admissions[at]
+    if admission.ambiguous || admission.sampled { return true }
+    let elapsed = sample.completion_age_ns + sample.render_present_to_complete_ns
+    if received_at < elapsed { return true }
+    let render_present = received_at - elapsed
+    if render_present < admission.at { return true }
+    let since_admission = render_present - admission.at
+    if since_admission > MAX_AGE_NS || since_admission < sample.render_duration_ns { return true }
+    s.admissions[at].sampled = true
+    if s.measured is .Some(last) {
+        if admission.frame.wrapping_sub(last.frame) > I32_MAX { return true }
+    }
+    let .Some(estimator) = s.estimator else { return true }
+    let previous = s.previous
+    s.previous = .Some((sample.presentation_time_ns, render_present))
+    let .Some(before) = previous else { return true }
+    if sample.presentation_time_ns <= before.0 || render_present < before.1 {
+        s.invalidate()
+        return true
+    }
+    let source_delta = sample.presentation_time_ns - before.0
+    let outlier = estimator.jitter_outlier_us.to_f64()
+    let error_us = secs_f64(render_present - before.1) * 1_000_000.0 - source_delta.to_f64() / 1_000.0
+    push_sample(mut s.jitter_samples, error_us.clamp(0.0 - outlier, outlier), estimator.jitter_n)
+    push_sample(mut s.render_samples, (sample.render_duration_ns.to_f64() / 1_000.0).min(estimator.render_max_time_us.to_f64()), estimator.render_n)
+    push_sample(mut s.present_samples, sample.render_present_to_complete_ns.to_f64() / 1_000.0, estimator.render_n)
+    if s.jitter_samples.len() < 2 || s.render_samples.len() < 2 { return true }
+    let (_, jitter_variance) = moments(s.jitter_samples)
+    let (render_mean, render_variance) = moments(s.render_samples)
+    let (present_mean, _) = moments(s.present_samples)
+    let jitter = (jitter_variance.sqrt() * estimator.jitter_stddevs_x1000.to_f64() / 1_000.0)
+        .clamp(estimator.jitter_min_advance_us.to_f64(), estimator.jitter_max_advance_us.to_f64())
+    let render = (render_mean + render_variance.sqrt() * estimator.render_stddevs_x1000.to_f64() / 1_000.0)
+        .clamp(estimator.render_min_time_us.to_f64(), estimator.render_max_time_us.to_f64())
+    s.measured = .Some(Measured {
+        frame: admission.frame
+        processing_us: (jitter + render).to_u32()
+        present_us: present_mean.to_u32()
+        vsync_us: (sample.vsync_interval_ns / 1_000).to_u32()
+        at: received_at
+    })
+    true
+}
+
+priv fn push_sample(mut samples: Vec<f64>, value: f64, capacity: u64) {
+    if samples.len() >= capacity { let _ = samples.try_remove(0) }
+    samples.push(value)
+}
+
+/// Mean and variance.
+priv fn moments(samples: Vec<f64>) -> (f64, f64) {
+    let n = samples.len().to_f64()
+    let sum: f64 = 0.0
+    for x in samples { sum += x }
+    let mean = sum / n
+    let squares: f64 = 0.0
+    for x in samples { squares += (x - mean) * (x - mean) }
+    (mean, squares / n)
+}

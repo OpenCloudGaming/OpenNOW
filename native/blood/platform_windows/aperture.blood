@@ -1,0 +1,38 @@
+namespace platform_windows
+
+/// The part of a decoded surface that holds the picture, without the decoder's padding.
+@derive(Copy, Eq, Show)
+pub struct VideoAperture { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
+
+@derive(Eq, Show)
+pub struct ApertureError { pub message: str }
+
+/// `area` is `(x, y, width, height)` as Media Foundation reports it. None or all zeros means the
+/// whole media size.
+pub fn VideoAperture.new(
+    media_width: u32, media_height: u32, area: Option<(i32, i32, i32, i32)>,
+) -> VideoAperture fails { ApertureError } {
+    let (x, y, width, height) = area ?? (0, 0, 0, 0)
+    let whole = x == 0 && y == 0 && width == 0 && height == 0
+    if !whole && (x < 0 || y < 0 || width <= 0 || height <= 0) {
+        fail ApertureError { message: "invalid decoder display aperture" }
+    }
+    let aperture = if whole {
+        VideoAperture { x: 0, y: 0, width: media_width, height: media_height }
+    } else {
+        VideoAperture { x: x.to_u32(), y: y.to_u32(), width: width.to_u32(), height: height.to_u32() }
+    }
+    aperture.validate_extent(media_width, media_height)?
+    aperture
+}
+
+pub fn VideoAperture.validate_extent(a: VideoAperture, width: u32, height: u32) fails { ApertureError } {
+    let limit = 0x7FFF_FFFF
+    if width == 0 || height == 0 || width > limit || height > limit || a.width == 0 || a.height == 0
+        || a.x.to_u64() + a.width.to_u64() > width.to_u64()
+        || a.y.to_u64() + a.height.to_u64() > height.to_u64() {
+        fail ApertureError {
+            message: "decoder display aperture VideoAperture { x: ${a.x}, y: ${a.y}, width: ${a.width}, height: ${a.height} } exceeds frame extent ${width}x${height}",
+        }
+    }
+}

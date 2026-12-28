@@ -1,0 +1,286 @@
+/// Answers one packetizing case per input line, to compare this package with str0m.
+/// `bench N` instead times frame assembly on the same kind of input.
+namespace webrtc.parity.packet
+
+priv fn push_hex(mut out: Vec<u8>, data: [u8]) {
+    if data.is_empty() { out.push('-') }
+    out.reserve(data.len() * 2)
+    for b in data {
+        out.push(DIGITS[b >> 4])
+        out.push(DIGITS[b & 15])
+    }
+}
+
+priv const DIGITS: [u8; 16] = b"0123456789abcdef"
+
+priv fn nibble(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn from_hex(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len() / 2)
+    let at: u64 = 0
+    while at + 1 < text.len() {
+        out.push(nibble(text[at]) << 4 | nibble(text[at + 1]))
+        at += 2
+    }
+    out
+}
+
+priv fn number(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { n = n * 10 + (c - '0').to_u64() }
+    n
+}
+
+@derive(Copy)
+priv struct Part { from: u64, to: u64 }
+
+priv fn split(text: [u8], at: u8) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == at {
+            parts.push(Part { from, to: i })
+            from = i + 1
+        }
+    }
+    parts.push(Part { from, to: text.len() })
+    parts
+}
+
+/// One input line, cut at its spaces.
+priv struct Case { line: Vec<u8>, words: Vec<Part> }
+
+priv fn Case.new(line: [u8]) -> Case { Case { line: line.to_vec(), words: split(line, ' ') } }
+priv fn Case.is(c: Case, i: u64, text: str) -> bool { c.line[c.words[i].from..c.words[i].to] == std.bytes.of_str(text).view_of() }
+priv fn Case.number(c: Case, i: u64) -> u64 { number(c.line[c.words[i].from..c.words[i].to]) }
+priv fn Case.hex(c: Case, i: u64) -> Vec<u8> { from_hex(c.line[c.words[i].from..c.words[i].to]) }
+
+priv fn Case.codec(c: Case) -> webrtc.format.Codec {
+    if c.is(1, "h264") || c.is(1, "avc") { .H264 } else if c.is(1, "h265") || c.is(1, "h265d") { .H265 } else if c.is(1, "opus") { .Opus } else { .PCMU }
+}
+
+priv fn Case.spec(c: Case) -> webrtc.format.CodecSpec {
+    let codec = c.codec()
+    let clock_rate = if codec is .Opus { webrtc.media.Frequency.FORTY_EIGHT_KHZ } else if codec is .PCMU { webrtc.media.Frequency.EIGHT_KHZ } else { webrtc.media.Frequency.NINETY_KHZ }
+    let format = webrtc.format.FormatParams { sprop_max_don_diff: if c.is(1, "h265d") { .Some(1) } else { .None } }
+    webrtc.format.CodecSpec { codec, clock_rate, format }
+}
+
+priv fn Case.depacketizer(c: Case) -> webrtc.packet.CodecDepacketizer fails { webrtc.packet.PacketError } {
+    if c.is(1, "test") {
+        return .Fake(webrtc.packet.FakeDepacketizer { head: (0xff, 1), tail: .Some(9), refused: .Some(7) })
+    }
+    match move webrtc.packet.CodecDepacketizer.for_spec(c.spec())? {
+        .H264(h) => {
+            h.is_avc = c.is(1, "avc")
+            .H264(move h)
+        }
+        other => other,
+    }
+}
+
+priv fn push_flag(mut out: Vec<u8>, flag: bool) { out.push(if flag { '1' } else { '0' }) }
+priv fn push_text(mut out: Vec<u8>, text: str) { out.push_str(text) }
+
+priv fn push_extra(mut out: Vec<u8>, extra: webrtc.format.CodecExtra) {
+    match extra {
+        .None => { push_text(mut out, "none") }
+        .H264 { is_keyframe } => { push_text(mut out, "h264 ${is_keyframe}") }
+        .H265 { is_keyframe } => { push_text(mut out, "h265 ${is_keyframe}") }
+    }
+}
+
+priv fn unpack(mut d: webrtc.packet.CodecDepacketizer, packet: [u8], mut extra: webrtc.format.CodecExtra, mut out: Vec<u8>) {
+    let data: Vec<u8> = []
+    out.push(' ')
+    match try d.depacketize(packet, mut data, mut extra) {
+        .Ok(_) => {}
+        .Err(e) => { push_text(mut out, "[${e}]") }
+    }
+    push_hex(mut out, data)
+}
+
+priv fn answer_pack(c: Case, mut out: Vec<u8>) fails { webrtc.packet.PacketError } {
+    let p: webrtc.packet.CodecPacketizer = match move webrtc.packet.CodecPacketizer.new(c.codec())? {
+        .H265(h) => {
+            h.with_donl(c.is(1, "h265d"))
+            .H265(move h)
+        }
+        other => other,
+    }
+    let d = c.depacketizer()?
+    let mtu = c.number(2)
+    let extra: webrtc.format.CodecExtra = .None
+    for i in 3..c.words.len() {
+        let packets = p.packetize(mtu, c.hex(i))
+        push_text(mut out, " | ${packets.len()}")
+        push_flag(mut out, p.is_marker(false))
+        push_flag(mut out, p.is_marker(true))
+        for packet in packets {
+            out.push(' ')
+            push_hex(mut out, packet)
+            unpack(mut d, packet, mut extra, mut out)
+        }
+        push_extra(mut out, extra)
+    }
+}
+
+priv fn answer_depack(c: Case, mut out: Vec<u8>) fails { webrtc.packet.PacketError } {
+    let d = c.depacketizer()?
+    let extra: webrtc.format.CodecExtra = .None
+    for i in 2..c.words.len() {
+        let packet = c.hex(i)
+        push_text(mut out, " | ")
+        push_flag(mut out, d.is_partition_head(packet))
+        push_flag(mut out, d.is_partition_tail(false, packet))
+        push_flag(mut out, d.is_partition_tail(true, packet))
+        push_flag(mut out, webrtc.packet.detect_h264_keyframe(packet))
+        push_flag(mut out, webrtc.packet.detect_h265_keyframe(packet))
+        push_text(mut out, " ${d.out_size_hint(packet.len())}")
+        unpack(mut d, packet, mut extra, mut out)
+        push_extra(mut out, extra)
+    }
+}
+
+priv struct Op { pop: bool, padding: bool = false, meta: webrtc.packet.RtpMeta, data: Vec<u8> = [] }
+
+priv fn read_op(text: [u8]) -> Op {
+    let parts = split(text, ',')
+    let meta = webrtc.packet.RtpMeta {
+        received: 0
+        time: webrtc.media.MediaTime.from_90khz(0)
+        seq_no: webrtc.rtp.SeqNo.new(0)
+        header: webrtc.rtp.RtpHeader {}
+    }
+    if text[0] == 'o' { return Op { pop: true, meta } }
+    meta.seq_no = webrtc.rtp.SeqNo.new(number(text[parts[1].from..parts[1].to]))
+    meta.time = webrtc.media.MediaTime.from_90khz(number(text[parts[2].from..parts[2].to]))
+    meta.header.sequence_number = meta.seq_no.as_u16()
+    meta.header.timestamp = number(text[parts[2].from..parts[2].to]).to_u32()
+    meta.received = number(text[parts[3].from..parts[3].to])
+    if text[0] == 'x' { return Op { pop: false, padding: true, meta } }
+    meta.header.marker = number(text[parts[4].from..parts[4].to]) == 1
+    Op { pop: false, meta, data: from_hex(text[parts[5].from..parts[5].to]) }
+}
+
+priv fn Case.ops(c: Case) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    for i in 3..c.words.len() { ops.push(read_op(c.line[c.words[i].from..c.words[i].to])) }
+    ops
+}
+
+priv fn push_frame(mut out: Vec<u8>, frame: webrtc.packet.Depacketized) {
+    push_text(mut out, " ${frame.time.numer()}/${frame.time.denom()}")
+    push_flag(mut out, frame.contiguous)
+    push_flag(mut out, frame.start_of_talkspurt())
+    push_text(mut out, " ${frame.seq_start()}..${frame.seq_end()} ${frame.first_network_time()}")
+    for meta in frame.meta { push_text(mut out, ",${meta.seq_no}") }
+    out.push(' ')
+    push_extra(mut out, frame.codec_extra)
+    out.push(' ')
+    push_hex(mut out, frame.data)
+}
+
+priv fn answer_buffer(c: Case, mut out: Vec<u8>) fails { webrtc.packet.PacketError } {
+    let buf = webrtc.packet.DepacketizingBuffer.new(c.depacketizer()?, c.number(2))
+    for op in move c.ops() {
+        if op.padding {
+            buf.push_padding(op.meta)
+        } else if !op.pop {
+            buf.push(op.meta, move op.data)
+        } else {
+            out.push(' ')
+            out.push('|')
+            loop {
+                match move try buf.pop() {
+                    .Ok(.Some(frame)) => { push_frame(mut out, frame) }
+                    .Ok(.None) => { break }
+                    .Err(e) => { push_text(mut out, " [${e}]") }
+                }
+            }
+        }
+    }
+}
+
+priv fn answer_payload(c: Case, mut out: Vec<u8>) fails { webrtc.packet.PacketError } {
+    let p = webrtc.packet.Payloader.new(c.spec())?
+    let seq_no = webrtc.rtp.SeqNo.new(c.number(6))
+    for i in 7..c.words.len() {
+        let sample = webrtc.packet.ToPayload {
+            pt: webrtc.media.Pt { value: 96 }
+            rid: .None
+            wallclock: i
+            rtp_time: webrtc.media.MediaTime.from_micros(c.number(5) + i * 8_333)
+            start_of_talk_spurt: c.number(4) == 1
+            data: c.hex(i)
+            ext_vals: webrtc.rtp.ExtensionValues {
+                audio_level: .Some(-3)
+                video_orientation: .Some(.Deg90)
+                video_content_type: .Some(1)
+                abs_capture_time: .Some(webrtc.rtp.AbsCaptureTime { capture_time: 1 })
+            }
+        }
+        out.push(' ')
+        out.push('|')
+        for write in p.push_sample(sample, c.number(2), c.number(3) == 1, mut seq_no) {
+            push_text(mut out, " ${write.pt.value} ${write.seq_no} ${write.time} ${write.wallclock} ")
+            push_flag(mut out, write.marker)
+            push_flag(mut out, write.nackable)
+            push_flag(mut out, write.ext_vals.audio_level.is_some())
+            push_flag(mut out, write.ext_vals.video_orientation.is_some())
+            push_flag(mut out, write.ext_vals.video_content_type.is_some())
+            push_flag(mut out, write.ext_vals.abs_capture_time.is_some())
+            out.push(' ')
+            push_hex(mut out, write.payload)
+        }
+    }
+}
+
+priv fn answer(c: Case, mut out: Vec<u8>) fails { webrtc.packet.PacketError } {
+    if c.is(0, "pack") {
+        answer_pack(c, mut out)?
+    } else if c.is(0, "depack") {
+        answer_depack(c, mut out)?
+    } else if c.is(0, "buffer") {
+        answer_buffer(c, mut out)?
+    } else {
+        answer_payload(c, mut out)?
+    }
+}
+
+/// Prints the nanoseconds each pass over a case takes, with the packets made before the clock starts.
+priv fn bench(c: Case, passes: u64, mut out: Vec<u8>) fails { webrtc.packet.PacketError } {
+    for _ in 0..passes {
+        let ops = c.ops()
+        let buf = webrtc.packet.DepacketizingBuffer.new(c.depacketizer()?, c.number(2))
+        let frames: u64 = 0
+        let bytes: u64 = 0
+        let start = std.perf.now_ns()
+        for op in move ops {
+            buf.push(op.meta, move op.data)
+            while buf.pop()? is .Some(frame) {
+                frames += 1
+                bytes += frame.data.len()
+            }
+        }
+        let ns = std.perf.now_ns() - start
+        out.push_bytes(c.line[c.words[1].from..c.words[1].to])
+        push_text(mut out, " ${frames} ${bytes} ${ns}\n")
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let input = std.sys.Stdio.read_all_bytes(4_000_000_000) ?? std.bytes.Bytes.new()
+    let all: [u8] = input.view_of()
+    let out: Vec<u8> = []
+    let passes: u64 = if args.len() == 2 && args[0] == "bench" { number(std.bytes.of_str(args[1])) } else { 0 }
+    for part in split(all, '\n') {
+        if part.from == part.to { continue }
+        let c = Case.new(all[part.from..part.to])
+        let result = if passes > 0 { try bench(c, passes, mut out) } else { try answer(c, mut out) }
+        if result is .Err(e) { push_text(mut out, " failed: ${e}") }
+        if passes == 0 { out.push('\n') }
+    }
+    if (try std.sys.Stdio.write_out(std.bytes.Bytes.from_vec(move out))).is_err() { return 1 }
+    0
+}

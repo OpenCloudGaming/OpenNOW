@@ -1,0 +1,211 @@
+namespace core_app.network
+
+priv bundle Offline = { std.tasks.PoolTasks, std.sys.Threads.Live, base.net.Live, std.sys.Env.Empty }
+
+priv fn regions_of(url: str) -> core_app.json.Value {
+    let entry = core_app.json.Object.new().with("url", core_app.json.string(url)).into_value()
+    core_app.json.Object.new().with("regions", core_app.json.array([move entry])).into_value()
+}
+
+/// The result for a server whose connections carry `limits` requests each.
+priv fn measure_loopback(limits: Vec<u64>) -> (core_app.json.Value, Vec<u64>) needs { base.net.Online, std.sys.Env, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, core_app.Failure } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let finished = std.sync.WaitFlag.new()
+    std.sys.Net.set_nonblocking(listener, true)?
+    scope {
+        let serving = fork { serve(listener, limits, finished) }
+        let measured = provide { core_app.requests.Current.Detached } { try ping_regions(regions_of("http://127.0.0.1:$port"), core_app.json.empty_object()) }
+        finished.notify_all()
+        let counts = std.tasks.Task.join_ok(move serving)
+        (measured?.index("results").index_at(0).to_value(), counts)
+    }
+}
+
+/// Answers `limits[n]` requests on connection `n`, or one past the end, and closes it. Returns how many
+/// each connection carried.
+priv fn serve(listener: std.os.Fd, limits: Vec<u64>, finished: std.sync.WaitFlag) -> Vec<u64> needs { std.sys.Net, std.sys.Clock } {
+    let counts: Vec<u64> = []
+    while !finished.is_set() {
+        match move try std.sys.Net.accept(listener) {
+            .Ok(connection) => {
+                let limit = if counts.len() < limits.len() { limits[counts.len()] } else { 1 }
+                counts.push(0)
+                let _ = std.sys.Net.set_nonblocking(connection, false) ?? ()
+                for i in 0..limit {
+                    let request = std.bytes.Bytes.new()
+                    while !std.text.from_utf8_lossy(request).ends_with("\r\n\r\n") {
+                        if (std.sys.Net.recv(connection, mut request) ?? 0) == 0 { break }
+                    }
+                    if request.is_empty() { break }
+                    assert std.text.from_utf8_lossy(request).starts_with("HEAD ")
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    let persistence = if i + 1 == limit { "close" } else { "keep-alive" }
+                    let _ = std.sys.Net.send(connection, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: $persistence\r\n\r\n") ?? ()
+                    counts[counts.len() - 1] += 1
+                }
+                std.sys.Net.close_quiet(move connection)
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+    counts
+}
+
+test "region measurement accepts keep-alive round trips" {
+    provide { Offline } {
+        let (result, counts) = measure_loopback([4])?
+        assert result.index("pingMs").as_u64().is_some()
+        assert counts == [4]
+    }
+}
+
+test "region measurement rejects connections closed after every response" {
+    provide { Offline } {
+        let (result, counts) = measure_loopback([1, 1, 1, 1, 1, 1, 1])?
+        assert result.index("pingMs").is_null()
+        assert result.index("error").is_str("All HTTPS measurements failed")
+        assert counts == [1, 1, 1, 1, 1, 1, 1]
+    }
+}
+
+test "region measurement discards the first reconnect then measures reuse" {
+    provide { Offline } {
+        let (result, counts) = measure_loopback([1, 4])?
+        assert result.index("pingMs").as_u64().is_some()
+        assert counts == [1, 4]
+    }
+}
+
+test "keep-alive samples require matching transport endpoints and not fast responses" {
+    let first = ConnectionIdentity { remote: std.sys.SocketAddr.localhost(443), local_port: 40000 }
+    let reconnected = ConnectionIdentity { remote: first.remote, local_port: 40001 }
+    let different_peer = ConnectionIdentity { remote: std.sys.SocketAddr.parse_ip("127.0.0.2", 443)?, local_port: 40001 }
+    let previous: Option<ConnectionIdentity> = .None
+    assert accept_keep_alive_sample(1, .Some(first), mut previous).is_none()
+    assert accept_keep_alive_sample(500, .Some(first), mut previous) == .Some(500)
+    assert accept_keep_alive_sample(1, .Some(reconnected), mut previous).is_none()
+    assert accept_keep_alive_sample(20, .Some(reconnected), mut previous) == .Some(20)
+    assert accept_keep_alive_sample(1, .Some(different_peer), mut previous).is_none()
+}
+
+test "keep-alive samples fail closed without connection metadata" {
+    let connection = ConnectionIdentity { remote: std.sys.SocketAddr.localhost(443), local_port: 40000 }
+    let previous: Option<ConnectionIdentity> = .Some(connection)
+    assert accept_keep_alive_sample(1, .None, mut previous).is_none()
+    assert previous.is_none()
+    assert accept_keep_alive_sample(1, .None, mut previous).is_none()
+    assert accept_keep_alive_sample(1, .Some(connection), mut previous).is_none()
+    assert accept_keep_alive_sample(10, .Some(connection), mut previous) == .Some(10)
+}
+
+/// Sends one request through a session proxy whose name lookup stalls; returns how long it took.
+priv fn stalled_proxy_dns(scheme: str, cancel: bool) -> u64 needs { base.net.Online, std.sys.Env, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, core_app.Failure, base.http.Error, NotFound } {
+    let requests = core_app.requests.Requests.new()
+    defer requests.release()
+    let permit = admitted(requests, "dns", "network.regions.ping")?
+    defer requests.finish(move permit)
+    let proxy = core_app.proxy.normalize_proxy_url("$scheme://proxy.invalid:8080")?
+    let client = base.http.Client.new(core_app.proxy.builder_for_config(base.http.Options { timeout: .Some(std.time.seconds(3)), connect_timeout: .Some(std.time.seconds(3)) }, .Some(proxy)))?
+    defer base.http.Client.release(move client)
+    scope {
+        let cancelling = fork {
+            if cancel {
+                std.sys.Clock.sleep(std.time.millis(100))
+                requests.cancel("dns")
+            }
+        }
+        let started = std.sys.Clock.now()
+        let answered = provide { core_app.requests.Current.Of(permit.token), BoundedDns } { https_round_trip(client, "http://127.0.0.1:80/probe") }
+        let elapsed = std.sys.Clock.now() - started
+        std.tasks.Task.join_ok(move cancelling)
+        assert answered.is_none()
+        elapsed
+    }
+}
+
+test "a stalled proxy lookup obeys the resolver deadline" {
+    provide { std.tasks.PoolTasks, base.net.Live, std.sys.Env.Empty } {
+        provide { SlowDns } {
+            for scheme in ["http", "https", "socks4", "socks5"] {
+                let elapsed = stalled_proxy_dns(scheme, false)?
+                assert elapsed >= QUEUE_PROBE_TIMEOUT_NS
+                assert elapsed < QUEUE_PROBE_TIMEOUT_NS + 1000 * MS
+            }
+        }
+    }
+}
+
+test "a cancelled proxy lookup does not wait for the resolution" {
+    provide { std.tasks.PoolTasks, base.net.Live, std.sys.Env.Empty } {
+        provide { SlowDns } {
+            for scheme in ["http", "https", "socks4", "socks5"] { assert stalled_proxy_dns(scheme, true)? < 500 * MS }
+        }
+    }
+}
+
+test "a cancelled region measurement does not start network work" {
+    provide { Offline } {
+        let requests = core_app.requests.Requests.new()
+        defer requests.release()
+        let permit = admitted(requests, "ping", "network.regions.ping")?
+        defer requests.finish(move permit)
+        requests.cancel("ping")
+        provide { core_app.requests.Current.Of(permit.token) } {
+            match try ping_regions(core_app.json.literal(r#"{"regions":[]}"#), core_app.json.empty_object()) {
+                .Ok(_) => assert false
+                .Err(error) => assert error.message == "Request cancelled"
+            }
+            assert measure_region("https://unresolvable.invalid", .None).is_null()
+        }
+    }
+}
+
+/// `ping_regions` with nothing cancelled.
+priv fn ping(params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { base.net.Online, std.sys.Env, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, core_app.Failure } {
+    provide { core_app.requests.Current.Detached } { ping_regions(params, settings)? }
+}
+
+test "region measurement bounds stalled responses and runs its regions side by side" {
+    provide { Offline } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let regions: Vec<core_app.json.Value> = []
+        for i in 0..MAX_REGIONS { regions.push(core_app.json.Object.new().with("url", core_app.json.string("$url/$i")).into_value()) }
+        let started = std.sys.Clock.now()
+        let result = ping(core_app.json.Object.new().with("regions", core_app.json.array(move regions)).into_value(), core_app.json.empty_object())?
+        assert std.sys.Clock.now() - started < 5750 * MS
+        for i in 0..MAX_REGIONS {
+            let found = result.index("results").index_at(i)
+            assert found.index("url").is_str("$url/$i")
+            assert found.index("pingMs").is_null()
+            assert found.index("error").is_str("HTTPS warm-up request failed")
+        }
+    }
+}
+
+test "region ping rejects invalid and unbounded input" {
+    provide { Offline } {
+        let none = core_app.json.empty_object()
+        let invalid = ping(regions_of("file:///tmp/nope"), none)?
+        assert invalid.index("results").index_at(0).index("pingMs").is_null()
+        assert invalid.index("results").index_at(0).index("error").is_str("Unsupported region URL scheme")
+        let regions: Vec<core_app.json.Value> = []
+        for _ in 0..=MAX_REGIONS { regions.push(core_app.json.Object.new().with("url", core_app.json.string("https://example.invalid")).into_value()) }
+        let refused: Option<core_app.json.Value> = try ping(core_app.json.Object.new().with("regions", core_app.json.array(move regions)).into_value(), none)
+        assert refused.is_none()
+    }
+}
+
+test "an offline region is a scoped result instead of a request failure" {
+    provide { Offline } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        std.sys.Net.close_quiet(move listener)
+        let result = ping(regions_of("http://127.0.0.1:$port"), core_app.json.empty_object())?
+        assert result.index("results").index_at(0).index("pingMs").is_null()
+        assert result.index("results").index_at(0).index("error").is_str("HTTPS warm-up request failed")
+    }
+}

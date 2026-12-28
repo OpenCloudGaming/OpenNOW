@@ -1,0 +1,67 @@
+/// What the media threads and the audio device share, for the life of the runtime rather than one session.
+namespace platform
+
+priv const PLAYOUT_SAMPLES: u64 = 48_000 * 2 * 120 / 1_000
+
+/// A handle: `share` it with each thread, and release every share.
+linear struct OutputBuffers {
+    audio: Shared<std.sync.Mutex<AudioPlayoutBuffer>>
+    muted: Shared<std.sync.Atomic<bool>>
+    captured_input: CapturedInputQueue
+    /// The microphone session in use, or empty.
+    microphone: Shared<std.sync.Mutex<Vec<MicrophoneLink>>>
+    /// When the microphone's clock last started. It runs on when the microphone is opened again.
+    microphone_clock: Shared<std.sync.Mutex<std.time.Instant>>
+}
+
+fn OutputBuffers.new(move captured_input: CapturedInputQueue) -> OutputBuffers needs { std.sys.Clock } {
+    OutputBuffers {
+        audio: Shared.new_mutex(AudioPlayoutBuffer.new(PLAYOUT_SAMPLES)), muted: Shared.new_atomic<bool>(false)
+        captured_input: move captured_input, microphone: Shared.new_mutex(Vec.new_linear<MicrophoneLink>())
+        microphone_clock: Shared.new_mutex(std.time.Instant { ns: std.sys.Clock.now() })
+    }
+}
+
+fn OutputBuffers.share(o: OutputBuffers) -> OutputBuffers {
+    OutputBuffers { audio: o.audio.share(), muted: o.muted.share(), captured_input: o.captured_input.share(), microphone: o.microphone.share(), microphone_clock: o.microphone_clock.share() }
+}
+
+fn OutputBuffers.release(move o: OutputBuffers) {
+    let OutputBuffers { audio, muted, captured_input, microphone, microphone_clock } = move o
+    Shared.release_mutex(move audio)
+    Shared.release_atomic(move muted)
+    captured_input.release()
+    Shared.release_mutex(move microphone_clock)
+    Shared.release_mutex_with(move microphone) { move last => stop_links(move last) }
+}
+
+/// Queues samples for the device, and answers how many were dropped to keep the delay down.
+fn OutputBuffers.push_audio(o: OutputBuffers, samples: [f32]) -> u64 { o.audio.with_mutex { mut audio => audio.push(samples) } }
+
+fn OutputBuffers.clear(o: OutputBuffers) { o.audio.with_mutex { mut audio => audio.clear() } }
+
+priv fn stop_links(move links: Vec<MicrophoneLink>) {
+    links.drain_with { move link =>
+        link.close(.None)
+        link.release()
+    }
+}
+
+/// Makes `link` the microphone in use and stops the one before it.
+fn OutputBuffers.set_microphone(o: OutputBuffers, link: MicrophoneLink) {
+    let next = Vec.new_linear<MicrophoneLink>()
+    next.push_linear(link.share())
+    stop_links(o.microphone.with_mutex { mut links => std.mem.replace(mut links, move next) })
+}
+
+/// From here on the network gets no more sound, though the device may take a moment to close.
+fn OutputBuffers.stop_microphone(o: OutputBuffers) {
+    stop_links(o.microphone.with_mutex { mut links => std.mem.replace(mut links, Vec.new_linear<MicrophoneLink>()) })
+}
+
+fn OutputBuffers.reset_microphone_clock(o: OutputBuffers) needs { std.sys.Clock } {
+    let now = std.time.Instant { ns: std.sys.Clock.now() }
+    o.microphone_clock.with_mutex { mut clock => clock = now }
+}
+
+fn OutputBuffers.microphone_clock(o: OutputBuffers) -> std.time.Instant { o.microphone_clock.with_mutex { clock => clock } }

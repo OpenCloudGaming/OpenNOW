@@ -1,0 +1,2363 @@
+/// Vulkan structs, constants and entry points. Written by tools/vkgen.py; edit
+/// tools/vk_items.txt and run it again instead of changing this file.
+namespace platform_linux.vk
+
+pub const KHR_SWAPCHAIN_EXTENSION_NAME: str = "VK_KHR_swapchain"
+pub const KHR_VIDEO_QUEUE_EXTENSION_NAME: str = "VK_KHR_video_queue"
+pub const KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME: str = "VK_KHR_video_decode_queue"
+pub const KHR_VIDEO_DECODE_H264_EXTENSION_NAME: str = "VK_KHR_video_decode_h264"
+pub const KHR_VIDEO_DECODE_H265_EXTENSION_NAME: str = "VK_KHR_video_decode_h265"
+pub const KHR_VIDEO_DECODE_AV1_EXTENSION_NAME: str = "VK_KHR_video_decode_av1"
+pub const KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME: str = "VK_KHR_video_encode_queue"
+pub const KHR_VIDEO_MAINTENANCE_1_EXTENSION_NAME: str = "VK_KHR_video_maintenance1"
+pub const KHR_SURFACE_EXTENSION_NAME: str = "VK_KHR_surface"
+pub const KHR_XLIB_SURFACE_EXTENSION_NAME: str = "VK_KHR_xlib_surface"
+pub const KHR_WAYLAND_SURFACE_EXTENSION_NAME: str = "VK_KHR_wayland_surface"
+pub const KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME: str = "VK_KHR_external_memory_fd"
+pub const EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME: str = "VK_EXT_external_memory_dma_buf"
+pub const EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME: str = "VK_EXT_image_drm_format_modifier"
+pub const EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME: str = "VK_EXT_swapchain_colorspace"
+pub const EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME: str = "VK_EXT_queue_family_foreign"
+pub const ACCESS_2_SHADER_SAMPLED_READ_BIT: u64 = 4294967296
+pub const ACCESS_COLOR_ATTACHMENT_READ_BIT: u32 = 128
+pub const ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 256
+pub const ACCESS_HOST_READ_BIT: u32 = 8192
+pub const ACCESS_HOST_WRITE_BIT: u32 = 16384
+pub const ACCESS_MEMORY_READ_BIT: u32 = 32768
+pub const ACCESS_MEMORY_WRITE_BIT: u32 = 65536
+pub const ACCESS_SHADER_READ_BIT: u32 = 32
+pub const ACCESS_TRANSFER_READ_BIT: u32 = 2048
+pub const ACCESS_TRANSFER_WRITE_BIT: u32 = 4096
+pub const ATTACHMENT_LOAD_OP_CLEAR: i32 = 1
+pub const ATTACHMENT_LOAD_OP_DONT_CARE: i32 = 2
+pub const ATTACHMENT_STORE_OP_DONT_CARE: i32 = 1
+pub const ATTACHMENT_STORE_OP_STORE: i32 = 0
+pub const BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 2
+pub const BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 1
+pub const COLOR_COMPONENT_A_BIT: u32 = 8
+pub const COLOR_COMPONENT_B_BIT: u32 = 4
+pub const COLOR_COMPONENT_G_BIT: u32 = 2
+pub const COLOR_COMPONENT_R_BIT: u32 = 1
+pub const COLOR_SPACE_SRGB_NONLINEAR_KHR: i32 = 0
+pub const COMMAND_BUFFER_LEVEL_PRIMARY: i32 = 0
+pub const COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 1
+pub const COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 2
+pub const COMPONENT_SWIZZLE_IDENTITY: i32 = 0
+pub const COMPOSITE_ALPHA_INHERIT_BIT_KHR: u32 = 8
+pub const COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 1
+pub const COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR: u32 = 4
+pub const COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 2
+pub const CULL_MODE_NONE: u32 = 0
+pub const DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: i32 = 1
+pub const DYNAMIC_STATE_SCISSOR: i32 = 1
+pub const DYNAMIC_STATE_VIEWPORT: i32 = 0
+pub const ERROR_COMPRESSION_EXHAUSTED_EXT: i32 = -1000338000
+pub const ERROR_DEVICE_LOST: i32 = -4
+pub const ERROR_EXTENSION_NOT_PRESENT: i32 = -7
+pub const ERROR_FEATURE_NOT_PRESENT: i32 = -8
+pub const ERROR_FORMAT_NOT_SUPPORTED: i32 = -11
+pub const ERROR_FRAGMENTATION: i32 = -1000161000
+pub const ERROR_FRAGMENTATION_EXT: i32 = -1000161000
+pub const ERROR_FRAGMENTED_POOL: i32 = -12
+pub const ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT: i32 = -1000255000
+pub const ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR: i32 = -1000023000
+pub const ERROR_INCOMPATIBLE_DISPLAY_KHR: i32 = -1000003001
+pub const ERROR_INCOMPATIBLE_DRIVER: i32 = -9
+pub const ERROR_INCOMPATIBLE_SHADER_BINARY_EXT: i32 = 1000482000
+pub const ERROR_INITIALIZATION_FAILED: i32 = -3
+pub const ERROR_INVALID_DEVICE_ADDRESS_EXT: i32 = -1000257000
+pub const ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT: i32 = -1000158000
+pub const ERROR_INVALID_EXTERNAL_HANDLE: i32 = -1000072003
+pub const ERROR_INVALID_EXTERNAL_HANDLE_KHR: i32 = -1000072003
+pub const ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS: i32 = -1000257000
+pub const ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS_KHR: i32 = -1000257000
+pub const ERROR_INVALID_SHADER_NV: i32 = -1000012000
+pub const ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR: i32 = -1000299000
+pub const ERROR_LAYER_NOT_PRESENT: i32 = -6
+pub const ERROR_MEMORY_MAP_FAILED: i32 = -5
+pub const ERROR_NATIVE_WINDOW_IN_USE_KHR: i32 = -1000000001
+pub const ERROR_NOT_ENOUGH_SPACE_KHR: i32 = -1000483000
+pub const ERROR_NOT_PERMITTED_EXT: i32 = -1000174001
+pub const ERROR_NOT_PERMITTED_KHR: i32 = -1000174001
+pub const ERROR_OUT_OF_DATE_KHR: i32 = -1000001004
+pub const ERROR_OUT_OF_DEVICE_MEMORY: i32 = -2
+pub const ERROR_OUT_OF_HOST_MEMORY: i32 = -1
+pub const ERROR_OUT_OF_POOL_MEMORY: i32 = -1000069000
+pub const ERROR_OUT_OF_POOL_MEMORY_KHR: i32 = -1000069000
+pub const ERROR_PIPELINE_COMPILE_REQUIRED_EXT: i32 = 1000297000
+pub const ERROR_PRESENT_TIMING_QUEUE_FULL_EXT: i32 = -1000208000
+pub const ERROR_SURFACE_LOST_KHR: i32 = -1000000000
+pub const ERROR_TOO_MANY_OBJECTS: i32 = -10
+pub const ERROR_UNKNOWN: i32 = -13
+pub const ERROR_VALIDATION_FAILED: i32 = -1000011001
+pub const ERROR_VALIDATION_FAILED_EXT: i32 = -1000011001
+pub const ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR: i32 = -1000023001
+pub const ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR: i32 = -1000023004
+pub const ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR: i32 = -1000023003
+pub const ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR: i32 = -1000023002
+pub const ERROR_VIDEO_STD_VERSION_NOT_SUPPORTED_KHR: i32 = -1000023005
+pub const EVENT_RESET: i32 = 4
+pub const EVENT_SET: i32 = 3
+pub const EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT: u32 = 4
+pub const EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT: u32 = 512
+pub const FENCE_CREATE_SIGNALED_BIT: u32 = 1
+pub const FILTER_LINEAR: i32 = 1
+pub const FILTER_NEAREST: i32 = 0
+pub const FORMAT_A2B10G10R10_UNORM_PACK32: i32 = 64
+pub const FORMAT_B8G8R8A8_SRGB: i32 = 50
+pub const FORMAT_B8G8R8A8_UNORM: i32 = 44
+pub const FORMAT_FEATURE_COLOR_ATTACHMENT_BIT: u32 = 128
+pub const FORMAT_FEATURE_SAMPLED_IMAGE_BIT: u32 = 1
+pub const FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT: u32 = 4096
+pub const FORMAT_FEATURE_TRANSFER_DST_BIT: u32 = 32768
+pub const FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16: i32 = 1000156013
+pub const FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16: i32 = 1000330001
+pub const FORMAT_G16_B16_R16_3PLANE_444_UNORM: i32 = 1000156033
+pub const FORMAT_G8_B8R8_2PLANE_420_UNORM: i32 = 1000156003
+pub const FORMAT_G8_B8R8_2PLANE_444_UNORM: i32 = 1000330000
+pub const FORMAT_G8_B8_R8_3PLANE_444_UNORM: i32 = 1000156006
+pub const FORMAT_R10X6G10X6_UNORM_2PACK16: i32 = 1000156008
+pub const FORMAT_R10X6_UNORM_PACK16: i32 = 1000156007
+pub const FORMAT_R16G16B16A16_SFLOAT: i32 = 97
+pub const FORMAT_R16G16_UNORM: i32 = 77
+pub const FORMAT_R16_UNORM: i32 = 70
+pub const FORMAT_R8G8B8A8_SRGB: i32 = 43
+pub const FORMAT_R8G8B8A8_UNORM: i32 = 37
+pub const FORMAT_R8G8_UNORM: i32 = 16
+pub const FORMAT_R8_UNORM: i32 = 9
+pub const FORMAT_UNDEFINED: i32 = 0
+pub const FRONT_FACE_COUNTER_CLOCKWISE: i32 = 0
+pub const IMAGE_ASPECT_COLOR_BIT: u32 = 1
+pub const IMAGE_ASPECT_PLANE_0_BIT: u32 = 16
+pub const IMAGE_ASPECT_PLANE_1_BIT: u32 = 32
+pub const IMAGE_ASPECT_PLANE_2_BIT: u32 = 64
+pub const IMAGE_CREATE_MUTABLE_FORMAT_BIT: u32 = 8
+pub const IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: i32 = 2
+pub const IMAGE_LAYOUT_GENERAL: i32 = 1
+pub const IMAGE_LAYOUT_PREINITIALIZED: i32 = 8
+pub const IMAGE_LAYOUT_PRESENT_SRC_KHR: i32 = 1000001002
+pub const IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: i32 = 5
+pub const IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: i32 = 7
+pub const IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: i32 = 6
+pub const IMAGE_LAYOUT_UNDEFINED: i32 = 0
+pub const IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: i32 = 1000158000
+pub const IMAGE_TILING_LINEAR: i32 = 1
+pub const IMAGE_TILING_OPTIMAL: i32 = 0
+pub const IMAGE_TYPE_2D: i32 = 1
+pub const IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 16
+pub const IMAGE_USAGE_SAMPLED_BIT: u32 = 4
+pub const IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 2
+pub const IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 1
+pub const IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR: u32 = 4096
+pub const IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR: u32 = 1024
+pub const IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR: u32 = 16384
+pub const IMAGE_VIEW_TYPE_2D: i32 = 1
+pub const INCOMPLETE: i32 = 5
+pub const MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 1
+pub const MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 4
+pub const MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 2
+pub const NOT_READY: i32 = 1
+pub const PHYSICAL_DEVICE_TYPE_CPU: i32 = 4
+pub const PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: i32 = 2
+pub const PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: i32 = 1
+pub const PHYSICAL_DEVICE_TYPE_OTHER: i32 = 0
+pub const PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: i32 = 3
+pub const PIPELINE_BIND_POINT_GRAPHICS: i32 = 0
+pub const PIPELINE_STAGE_ALL_COMMANDS_BIT: u32 = 65536
+pub const PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: u32 = 8192
+pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 1024
+pub const PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 2048
+pub const PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 128
+pub const PIPELINE_STAGE_HOST_BIT: u32 = 16384
+pub const PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 1
+pub const PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096
+pub const POLYGON_MODE_FILL: i32 = 0
+pub const PRESENT_MODE_FIFO_KHR: i32 = 2
+pub const PRESENT_MODE_IMMEDIATE_KHR: i32 = 0
+pub const PRESENT_MODE_MAILBOX_KHR: i32 = 1
+pub const PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: i32 = 3
+pub const QUEUE_COMPUTE_BIT: u32 = 2
+pub const QUEUE_FAMILY_EXTERNAL: u32 = 4294967294
+pub const QUEUE_FAMILY_FOREIGN_EXT: u32 = 4294967293
+pub const QUEUE_FAMILY_IGNORED: u32 = 4294967295
+pub const QUEUE_GRAPHICS_BIT: u32 = 1
+pub const QUEUE_TRANSFER_BIT: u32 = 4
+pub const QUEUE_VIDEO_DECODE_BIT_KHR: u32 = 32
+pub const REMAINING_ARRAY_LAYERS: u32 = 4294967295
+pub const REMAINING_MIP_LEVELS: u32 = 4294967295
+pub const SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: i32 = 2
+pub const SAMPLER_MIPMAP_MODE_LINEAR: i32 = 1
+pub const SAMPLER_MIPMAP_MODE_NEAREST: i32 = 0
+pub const SAMPLE_COUNT_1_BIT: u32 = 1
+pub const SEMAPHORE_TYPE_TIMELINE: i32 = 1
+pub const SHADER_STAGE_FRAGMENT_BIT: u32 = 16
+pub const SHADER_STAGE_VERTEX_BIT: u32 = 1
+pub const SHARING_MODE_CONCURRENT: i32 = 1
+pub const SHARING_MODE_EXCLUSIVE: i32 = 0
+pub const SUBOPTIMAL_KHR: i32 = 1000001003
+pub const SUBPASS_CONTENTS_INLINE: i32 = 0
+pub const SUBPASS_EXTERNAL: u32 = 4294967295
+pub const SUCCESS: i32 = 0
+pub const TIMEOUT: i32 = 2
+pub const VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR: u32 = 2
+pub const VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR: u32 = 8
+pub const VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR: u32 = 4
+pub const VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR: u32 = 1
+pub const VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR: u32 = 2
+pub const VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR: u32 = 4
+pub const VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR: u32 = 1
+pub const VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR: u32 = 1
+pub const VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR: u32 = 2
+pub const VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR: u32 = 0
+pub const WHOLE_SIZE: u64 = 18446744073709551615
+
+@repr(C) @derive(Copy)
+pub struct ApplicationInfo {
+    pub s_type: i32 = 0,
+    pub p_next: u64 = 0,
+    pub p_application_name: u64 = 0,
+    pub application_version: u32 = 0,
+    pub p_engine_name: u64 = 0,
+    pub engine_version: u32 = 0,
+    pub api_version: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct AttachmentDescription {
+    pub flags: u32 = 0,
+    pub format: i32 = 0,
+    pub samples: u32 = 0,
+    pub load_op: i32 = 0,
+    pub store_op: i32 = 0,
+    pub stencil_load_op: i32 = 0,
+    pub stencil_store_op: i32 = 0,
+    pub initial_layout: i32 = 0,
+    pub final_layout: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct AttachmentReference {
+    pub attachment: u32 = 0,
+    pub layout: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct BufferCopy {
+    pub src_offset: u64 = 0,
+    pub dst_offset: u64 = 0,
+    pub size: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct BufferCreateInfo {
+    pub s_type: i32 = 12,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub size: u64 = 0,
+    pub usage: u32 = 0,
+    pub sharing_mode: i32 = 0,
+    pub queue_family_index_count: u32 = 0,
+    pub p_queue_family_indices: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageSubresourceLayers {
+    pub aspect_mask: u32 = 0,
+    pub mip_level: u32 = 0,
+    pub base_array_layer: u32 = 0,
+    pub layer_count: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct Offset3D {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub z: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct Extent3D {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub depth: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct BufferImageCopy {
+    pub buffer_offset: u64 = 0,
+    pub buffer_row_length: u32 = 0,
+    pub buffer_image_height: u32 = 0,
+    pub image_subresource: ImageSubresourceLayers = ImageSubresourceLayers {},
+    pub image_offset: Offset3D = Offset3D {},
+    pub image_extent: Extent3D = Extent3D {},
+}
+
+@repr(C) @derive(Copy)
+pub struct BufferMemoryBarrier {
+    pub s_type: i32 = 44,
+    pub p_next: u64 = 0,
+    pub src_access_mask: u32 = 0,
+    pub dst_access_mask: u32 = 0,
+    pub src_queue_family_index: u32 = 0,
+    pub dst_queue_family_index: u32 = 0,
+    pub buffer: u64 = 0,
+    pub offset: u64 = 0,
+    pub size: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct Offset2D {
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct Extent2D {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct Rect2D {
+    pub offset: Offset2D = Offset2D {},
+    pub extent: Extent2D = Extent2D {},
+}
+
+@repr(C) @derive(Copy)
+pub struct ClearRect {
+    pub rect: Rect2D = Rect2D {},
+    pub base_array_layer: u32 = 0,
+    pub layer_count: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct CommandBufferAllocateInfo {
+    pub s_type: i32 = 40,
+    pub p_next: u64 = 0,
+    pub command_pool: u64 = 0,
+    pub level: i32 = 0,
+    pub command_buffer_count: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct CommandBufferBeginInfo {
+    pub s_type: i32 = 42,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub p_inheritance_info: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct CommandPoolCreateInfo {
+    pub s_type: i32 = 39,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub queue_family_index: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DescriptorImageInfo {
+    pub sampler: u64 = 0,
+    pub image_view: u64 = 0,
+    pub image_layout: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DescriptorPoolCreateInfo {
+    pub s_type: i32 = 33,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub max_sets: u32 = 0,
+    pub pool_size_count: u32 = 0,
+    pub p_pool_sizes: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DescriptorPoolSize {
+    pub kind: i32 = 0,
+    pub descriptor_count: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DescriptorSetAllocateInfo {
+    pub s_type: i32 = 34,
+    pub p_next: u64 = 0,
+    pub descriptor_pool: u64 = 0,
+    pub descriptor_set_count: u32 = 0,
+    pub p_set_layouts: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DescriptorSetLayoutBinding {
+    pub binding: u32 = 0,
+    pub descriptor_type: i32 = 0,
+    pub descriptor_count: u32 = 0,
+    pub stage_flags: u32 = 0,
+    pub p_immutable_samplers: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DescriptorSetLayoutCreateInfo {
+    pub s_type: i32 = 32,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub binding_count: u32 = 0,
+    pub p_bindings: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DeviceCreateInfo {
+    pub s_type: i32 = 3,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub queue_create_info_count: u32 = 0,
+    pub p_queue_create_infos: u64 = 0,
+    pub enabled_layer_count: u32 = 0,
+    pub pp_enabled_layer_names: u64 = 0,
+    pub enabled_extension_count: u32 = 0,
+    pub pp_enabled_extension_names: u64 = 0,
+    pub p_enabled_features: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DeviceQueueCreateInfo {
+    pub s_type: i32 = 2,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub queue_family_index: u32 = 0,
+    pub queue_count: u32 = 0,
+    pub p_queue_priorities: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DrmFormatModifierPropertiesEXT {
+    pub drm_format_modifier: u64 = 0,
+    pub drm_format_modifier_plane_count: u32 = 0,
+    pub drm_format_modifier_tiling_features: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct DrmFormatModifierPropertiesListEXT {
+    pub s_type: i32 = 1000158000,
+    pub p_next: u64 = 0,
+    pub drm_format_modifier_count: u32 = 0,
+    pub p_drm_format_modifier_properties: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ExtensionProperties {
+    pub extension_name: [u8; 256] = [0; 256],
+    pub spec_version: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ExternalMemoryProperties {
+    pub external_memory_features: u32 = 0,
+    pub export_from_imported_handle_types: u32 = 0,
+    pub compatible_handle_types: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ExternalBufferProperties {
+    pub s_type: i32 = 1000071003,
+    pub p_next: u64 = 0,
+    pub external_memory_properties: ExternalMemoryProperties = ExternalMemoryProperties {},
+}
+
+@repr(C) @derive(Copy)
+pub struct ExternalMemoryBufferCreateInfo {
+    pub s_type: i32 = 1000072000,
+    pub p_next: u64 = 0,
+    pub handle_types: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ExternalMemoryImageCreateInfo {
+    pub s_type: i32 = 1000072001,
+    pub p_next: u64 = 0,
+    pub handle_types: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct FenceCreateInfo {
+    pub s_type: i32 = 8,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct FormatProperties {
+    pub linear_tiling_features: u32 = 0,
+    pub optimal_tiling_features: u32 = 0,
+    pub buffer_features: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct FormatProperties2 {
+    pub s_type: i32 = 1000059002,
+    pub p_next: u64 = 0,
+    pub format_properties: FormatProperties = FormatProperties {},
+}
+
+@repr(C) @derive(Copy)
+pub struct FramebufferCreateInfo {
+    pub s_type: i32 = 37,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub render_pass: u64 = 0,
+    pub attachment_count: u32 = 0,
+    pub p_attachments: u64 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub layers: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct GraphicsPipelineCreateInfo {
+    pub s_type: i32 = 28,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub stage_count: u32 = 0,
+    pub p_stages: u64 = 0,
+    pub p_vertex_input_state: u64 = 0,
+    pub p_input_assembly_state: u64 = 0,
+    pub p_tessellation_state: u64 = 0,
+    pub p_viewport_state: u64 = 0,
+    pub p_rasterization_state: u64 = 0,
+    pub p_multisample_state: u64 = 0,
+    pub p_depth_stencil_state: u64 = 0,
+    pub p_color_blend_state: u64 = 0,
+    pub p_dynamic_state: u64 = 0,
+    pub layout: u64 = 0,
+    pub render_pass: u64 = 0,
+    pub subpass: u32 = 0,
+    pub base_pipeline_handle: u64 = 0,
+    pub base_pipeline_index: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageCopy {
+    pub src_subresource: ImageSubresourceLayers = ImageSubresourceLayers {},
+    pub src_offset: Offset3D = Offset3D {},
+    pub dst_subresource: ImageSubresourceLayers = ImageSubresourceLayers {},
+    pub dst_offset: Offset3D = Offset3D {},
+    pub extent: Extent3D = Extent3D {},
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageCreateInfo {
+    pub s_type: i32 = 14,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub image_type: i32 = 0,
+    pub format: i32 = 0,
+    pub extent: Extent3D = Extent3D {},
+    pub mip_levels: u32 = 0,
+    pub array_layers: u32 = 0,
+    pub samples: u32 = 0,
+    pub tiling: i32 = 0,
+    pub usage: u32 = 0,
+    pub sharing_mode: i32 = 0,
+    pub queue_family_index_count: u32 = 0,
+    pub p_queue_family_indices: u64 = 0,
+    pub initial_layout: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageDrmFormatModifierExplicitCreateInfoEXT {
+    pub s_type: i32 = 1000158004,
+    pub p_next: u64 = 0,
+    pub drm_format_modifier: u64 = 0,
+    pub drm_format_modifier_plane_count: u32 = 0,
+    pub p_plane_layouts: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageFormatProperties {
+    pub max_extent: Extent3D = Extent3D {},
+    pub max_mip_levels: u32 = 0,
+    pub max_array_layers: u32 = 0,
+    pub sample_counts: u32 = 0,
+    pub max_resource_size: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageSubresourceRange {
+    pub aspect_mask: u32 = 0,
+    pub base_mip_level: u32 = 0,
+    pub level_count: u32 = 0,
+    pub base_array_layer: u32 = 0,
+    pub layer_count: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageMemoryBarrier {
+    pub s_type: i32 = 45,
+    pub p_next: u64 = 0,
+    pub src_access_mask: u32 = 0,
+    pub dst_access_mask: u32 = 0,
+    pub old_layout: i32 = 0,
+    pub new_layout: i32 = 0,
+    pub src_queue_family_index: u32 = 0,
+    pub dst_queue_family_index: u32 = 0,
+    pub image: u64 = 0,
+    pub subresource_range: ImageSubresourceRange = ImageSubresourceRange {},
+}
+
+@repr(C) @derive(Copy)
+pub struct ComponentMapping {
+    pub r: i32 = 0,
+    pub g: i32 = 0,
+    pub b: i32 = 0,
+    pub a: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageViewCreateInfo {
+    pub s_type: i32 = 15,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub image: u64 = 0,
+    pub view_type: i32 = 0,
+    pub format: i32 = 0,
+    pub components: ComponentMapping = ComponentMapping {},
+    pub subresource_range: ImageSubresourceRange = ImageSubresourceRange {},
+}
+
+@repr(C) @derive(Copy)
+pub struct ImportMemoryFdInfoKHR {
+    pub s_type: i32 = 1000074000,
+    pub p_next: u64 = 0,
+    pub handle_type: u32 = 0,
+    pub fd: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct InstanceCreateInfo {
+    pub s_type: i32 = 1,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub p_application_info: u64 = 0,
+    pub enabled_layer_count: u32 = 0,
+    pub pp_enabled_layer_names: u64 = 0,
+    pub enabled_extension_count: u32 = 0,
+    pub pp_enabled_extension_names: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MappedMemoryRange {
+    pub s_type: i32 = 6,
+    pub p_next: u64 = 0,
+    pub memory: u64 = 0,
+    pub offset: u64 = 0,
+    pub size: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryAllocateInfo {
+    pub s_type: i32 = 5,
+    pub p_next: u64 = 0,
+    pub allocation_size: u64 = 0,
+    pub memory_type_index: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryBarrier {
+    pub s_type: i32 = 46,
+    pub p_next: u64 = 0,
+    pub src_access_mask: u32 = 0,
+    pub dst_access_mask: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryDedicatedAllocateInfo {
+    pub s_type: i32 = 1000127001,
+    pub p_next: u64 = 0,
+    pub image: u64 = 0,
+    pub buffer: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryFdPropertiesKHR {
+    pub s_type: i32 = 1000074001,
+    pub p_next: u64 = 0,
+    pub memory_type_bits: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryRequirements {
+    pub size: u64 = 0,
+    pub alignment: u64 = 0,
+    pub memory_type_bits: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceExternalBufferInfo {
+    pub s_type: i32 = 1000071002,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub usage: u32 = 0,
+    pub handle_type: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceFeatures {
+    pub robust_buffer_access: u32 = 0,
+    pub full_draw_index_uint32: u32 = 0,
+    pub image_cube_array: u32 = 0,
+    pub independent_blend: u32 = 0,
+    pub geometry_shader: u32 = 0,
+    pub tessellation_shader: u32 = 0,
+    pub sample_rate_shading: u32 = 0,
+    pub dual_src_blend: u32 = 0,
+    pub logic_op: u32 = 0,
+    pub multi_draw_indirect: u32 = 0,
+    pub draw_indirect_first_instance: u32 = 0,
+    pub depth_clamp: u32 = 0,
+    pub depth_bias_clamp: u32 = 0,
+    pub fill_mode_non_solid: u32 = 0,
+    pub depth_bounds: u32 = 0,
+    pub wide_lines: u32 = 0,
+    pub large_points: u32 = 0,
+    pub alpha_to_one: u32 = 0,
+    pub multi_viewport: u32 = 0,
+    pub sampler_anisotropy: u32 = 0,
+    pub texture_compression_etc2: u32 = 0,
+    pub texture_compression_astc_ldr: u32 = 0,
+    pub texture_compression_bc: u32 = 0,
+    pub occlusion_query_precise: u32 = 0,
+    pub pipeline_statistics_query: u32 = 0,
+    pub vertex_pipeline_stores_and_atomics: u32 = 0,
+    pub fragment_stores_and_atomics: u32 = 0,
+    pub shader_tessellation_and_geometry_point_size: u32 = 0,
+    pub shader_image_gather_extended: u32 = 0,
+    pub shader_storage_image_extended_formats: u32 = 0,
+    pub shader_storage_image_multisample: u32 = 0,
+    pub shader_storage_image_read_without_format: u32 = 0,
+    pub shader_storage_image_write_without_format: u32 = 0,
+    pub shader_uniform_buffer_array_dynamic_indexing: u32 = 0,
+    pub shader_sampled_image_array_dynamic_indexing: u32 = 0,
+    pub shader_storage_buffer_array_dynamic_indexing: u32 = 0,
+    pub shader_storage_image_array_dynamic_indexing: u32 = 0,
+    pub shader_clip_distance: u32 = 0,
+    pub shader_cull_distance: u32 = 0,
+    pub shader_float64: u32 = 0,
+    pub shader_int64: u32 = 0,
+    pub shader_int16: u32 = 0,
+    pub shader_resource_residency: u32 = 0,
+    pub shader_resource_min_lod: u32 = 0,
+    pub sparse_binding: u32 = 0,
+    pub sparse_residency_buffer: u32 = 0,
+    pub sparse_residency_image2_d: u32 = 0,
+    pub sparse_residency_image3_d: u32 = 0,
+    pub sparse_residency2_samples: u32 = 0,
+    pub sparse_residency4_samples: u32 = 0,
+    pub sparse_residency8_samples: u32 = 0,
+    pub sparse_residency16_samples: u32 = 0,
+    pub sparse_residency_aliased: u32 = 0,
+    pub variable_multisample_rate: u32 = 0,
+    pub inherited_queries: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceFeatures2 {
+    pub s_type: i32 = 1000059000,
+    pub p_next: u64 = 0,
+    pub features: PhysicalDeviceFeatures = PhysicalDeviceFeatures {},
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryType {
+    pub property_flags: u32 = 0,
+    pub heap_index: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryHeap {
+    pub size: u64 = 0,
+    pub flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceMemoryProperties {
+    pub memory_type_count: u32 = 0,
+    pub memory_types: [MemoryType; 32] = [MemoryType {}; 32],
+    pub memory_heap_count: u32 = 0,
+    pub memory_heaps: [MemoryHeap; 16] = [MemoryHeap {}; 16],
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceMemoryProperties2 {
+    pub s_type: i32 = 1000059006,
+    pub p_next: u64 = 0,
+    pub memory_properties: PhysicalDeviceMemoryProperties = PhysicalDeviceMemoryProperties {},
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceLimits {
+    pub max_image_dimension1_d: u32 = 0,
+    pub max_image_dimension2_d: u32 = 0,
+    pub max_image_dimension3_d: u32 = 0,
+    pub max_image_dimension_cube: u32 = 0,
+    pub max_image_array_layers: u32 = 0,
+    pub max_texel_buffer_elements: u32 = 0,
+    pub max_uniform_buffer_range: u32 = 0,
+    pub max_storage_buffer_range: u32 = 0,
+    pub max_push_constants_size: u32 = 0,
+    pub max_memory_allocation_count: u32 = 0,
+    pub max_sampler_allocation_count: u32 = 0,
+    pub buffer_image_granularity: u64 = 0,
+    pub sparse_address_space_size: u64 = 0,
+    pub max_bound_descriptor_sets: u32 = 0,
+    pub max_per_stage_descriptor_samplers: u32 = 0,
+    pub max_per_stage_descriptor_uniform_buffers: u32 = 0,
+    pub max_per_stage_descriptor_storage_buffers: u32 = 0,
+    pub max_per_stage_descriptor_sampled_images: u32 = 0,
+    pub max_per_stage_descriptor_storage_images: u32 = 0,
+    pub max_per_stage_descriptor_input_attachments: u32 = 0,
+    pub max_per_stage_resources: u32 = 0,
+    pub max_descriptor_set_samplers: u32 = 0,
+    pub max_descriptor_set_uniform_buffers: u32 = 0,
+    pub max_descriptor_set_uniform_buffers_dynamic: u32 = 0,
+    pub max_descriptor_set_storage_buffers: u32 = 0,
+    pub max_descriptor_set_storage_buffers_dynamic: u32 = 0,
+    pub max_descriptor_set_sampled_images: u32 = 0,
+    pub max_descriptor_set_storage_images: u32 = 0,
+    pub max_descriptor_set_input_attachments: u32 = 0,
+    pub max_vertex_input_attributes: u32 = 0,
+    pub max_vertex_input_bindings: u32 = 0,
+    pub max_vertex_input_attribute_offset: u32 = 0,
+    pub max_vertex_input_binding_stride: u32 = 0,
+    pub max_vertex_output_components: u32 = 0,
+    pub max_tessellation_generation_level: u32 = 0,
+    pub max_tessellation_patch_size: u32 = 0,
+    pub max_tessellation_control_per_vertex_input_components: u32 = 0,
+    pub max_tessellation_control_per_vertex_output_components: u32 = 0,
+    pub max_tessellation_control_per_patch_output_components: u32 = 0,
+    pub max_tessellation_control_total_output_components: u32 = 0,
+    pub max_tessellation_evaluation_input_components: u32 = 0,
+    pub max_tessellation_evaluation_output_components: u32 = 0,
+    pub max_geometry_shader_invocations: u32 = 0,
+    pub max_geometry_input_components: u32 = 0,
+    pub max_geometry_output_components: u32 = 0,
+    pub max_geometry_output_vertices: u32 = 0,
+    pub max_geometry_total_output_components: u32 = 0,
+    pub max_fragment_input_components: u32 = 0,
+    pub max_fragment_output_attachments: u32 = 0,
+    pub max_fragment_dual_src_attachments: u32 = 0,
+    pub max_fragment_combined_output_resources: u32 = 0,
+    pub max_compute_shared_memory_size: u32 = 0,
+    pub max_compute_work_group_count: [u32; 3] = [0; 3],
+    pub max_compute_work_group_invocations: u32 = 0,
+    pub max_compute_work_group_size: [u32; 3] = [0; 3],
+    pub sub_pixel_precision_bits: u32 = 0,
+    pub sub_texel_precision_bits: u32 = 0,
+    pub mipmap_precision_bits: u32 = 0,
+    pub max_draw_indexed_index_value: u32 = 0,
+    pub max_draw_indirect_count: u32 = 0,
+    pub max_sampler_lod_bias: f32 = 0.0,
+    pub max_sampler_anisotropy: f32 = 0.0,
+    pub max_viewports: u32 = 0,
+    pub max_viewport_dimensions: [u32; 2] = [0; 2],
+    pub viewport_bounds_range: [f32; 2] = [0.0; 2],
+    pub viewport_sub_pixel_bits: u32 = 0,
+    pub min_memory_map_alignment: u64 = 0,
+    pub min_texel_buffer_offset_alignment: u64 = 0,
+    pub min_uniform_buffer_offset_alignment: u64 = 0,
+    pub min_storage_buffer_offset_alignment: u64 = 0,
+    pub min_texel_offset: i32 = 0,
+    pub max_texel_offset: u32 = 0,
+    pub min_texel_gather_offset: i32 = 0,
+    pub max_texel_gather_offset: u32 = 0,
+    pub min_interpolation_offset: f32 = 0.0,
+    pub max_interpolation_offset: f32 = 0.0,
+    pub sub_pixel_interpolation_offset_bits: u32 = 0,
+    pub max_framebuffer_width: u32 = 0,
+    pub max_framebuffer_height: u32 = 0,
+    pub max_framebuffer_layers: u32 = 0,
+    pub framebuffer_color_sample_counts: u32 = 0,
+    pub framebuffer_depth_sample_counts: u32 = 0,
+    pub framebuffer_stencil_sample_counts: u32 = 0,
+    pub framebuffer_no_attachments_sample_counts: u32 = 0,
+    pub max_color_attachments: u32 = 0,
+    pub sampled_image_color_sample_counts: u32 = 0,
+    pub sampled_image_integer_sample_counts: u32 = 0,
+    pub sampled_image_depth_sample_counts: u32 = 0,
+    pub sampled_image_stencil_sample_counts: u32 = 0,
+    pub storage_image_sample_counts: u32 = 0,
+    pub max_sample_mask_words: u32 = 0,
+    pub timestamp_compute_and_graphics: u32 = 0,
+    pub timestamp_period: f32 = 0.0,
+    pub max_clip_distances: u32 = 0,
+    pub max_cull_distances: u32 = 0,
+    pub max_combined_clip_and_cull_distances: u32 = 0,
+    pub discrete_queue_priorities: u32 = 0,
+    pub point_size_range: [f32; 2] = [0.0; 2],
+    pub line_width_range: [f32; 2] = [0.0; 2],
+    pub point_size_granularity: f32 = 0.0,
+    pub line_width_granularity: f32 = 0.0,
+    pub strict_lines: u32 = 0,
+    pub standard_sample_locations: u32 = 0,
+    pub optimal_buffer_copy_offset_alignment: u64 = 0,
+    pub optimal_buffer_copy_row_pitch_alignment: u64 = 0,
+    pub non_coherent_atom_size: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceSparseProperties {
+    pub residency_standard2_d_block_shape: u32 = 0,
+    pub residency_standard2_d_multisample_block_shape: u32 = 0,
+    pub residency_standard3_d_block_shape: u32 = 0,
+    pub residency_aligned_mip_size: u32 = 0,
+    pub residency_non_resident_strict: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceProperties {
+    pub api_version: u32 = 0,
+    pub driver_version: u32 = 0,
+    pub vendor_id: u32 = 0,
+    pub device_id: u32 = 0,
+    pub device_type: i32 = 0,
+    pub device_name: [u8; 256] = [0; 256],
+    pub pipeline_cache_uuid: [u8; 16] = [0; 16],
+    pub limits: PhysicalDeviceLimits = PhysicalDeviceLimits {},
+    pub sparse_properties: PhysicalDeviceSparseProperties = PhysicalDeviceSparseProperties {},
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceProperties2 {
+    pub s_type: i32 = 1000059001,
+    pub p_next: u64 = 0,
+    pub properties: PhysicalDeviceProperties = PhysicalDeviceProperties {},
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceSamplerYcbcrConversionFeatures {
+    pub s_type: i32 = 1000156004,
+    pub p_next: u64 = 0,
+    pub sampler_ycbcr_conversion: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceTimelineSemaphoreFeatures {
+    pub s_type: i32 = 1000207000,
+    pub p_next: u64 = 0,
+    pub timeline_semaphore: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceVideoFormatInfoKHR {
+    pub s_type: i32 = 1000023014,
+    pub p_next: u64 = 0,
+    pub image_usage: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceVulkan12Features {
+    pub s_type: i32 = 51,
+    pub p_next: u64 = 0,
+    pub sampler_mirror_clamp_to_edge: u32 = 0,
+    pub draw_indirect_count: u32 = 0,
+    pub storage_buffer8_bit_access: u32 = 0,
+    pub uniform_and_storage_buffer8_bit_access: u32 = 0,
+    pub storage_push_constant8: u32 = 0,
+    pub shader_buffer_int64_atomics: u32 = 0,
+    pub shader_shared_int64_atomics: u32 = 0,
+    pub shader_float16: u32 = 0,
+    pub shader_int8: u32 = 0,
+    pub descriptor_indexing: u32 = 0,
+    pub shader_input_attachment_array_dynamic_indexing: u32 = 0,
+    pub shader_uniform_texel_buffer_array_dynamic_indexing: u32 = 0,
+    pub shader_storage_texel_buffer_array_dynamic_indexing: u32 = 0,
+    pub shader_uniform_buffer_array_non_uniform_indexing: u32 = 0,
+    pub shader_sampled_image_array_non_uniform_indexing: u32 = 0,
+    pub shader_storage_buffer_array_non_uniform_indexing: u32 = 0,
+    pub shader_storage_image_array_non_uniform_indexing: u32 = 0,
+    pub shader_input_attachment_array_non_uniform_indexing: u32 = 0,
+    pub shader_uniform_texel_buffer_array_non_uniform_indexing: u32 = 0,
+    pub shader_storage_texel_buffer_array_non_uniform_indexing: u32 = 0,
+    pub descriptor_binding_uniform_buffer_update_after_bind: u32 = 0,
+    pub descriptor_binding_sampled_image_update_after_bind: u32 = 0,
+    pub descriptor_binding_storage_image_update_after_bind: u32 = 0,
+    pub descriptor_binding_storage_buffer_update_after_bind: u32 = 0,
+    pub descriptor_binding_uniform_texel_buffer_update_after_bind: u32 = 0,
+    pub descriptor_binding_storage_texel_buffer_update_after_bind: u32 = 0,
+    pub descriptor_binding_update_unused_while_pending: u32 = 0,
+    pub descriptor_binding_partially_bound: u32 = 0,
+    pub descriptor_binding_variable_descriptor_count: u32 = 0,
+    pub runtime_descriptor_array: u32 = 0,
+    pub sampler_filter_minmax: u32 = 0,
+    pub scalar_block_layout: u32 = 0,
+    pub imageless_framebuffer: u32 = 0,
+    pub uniform_buffer_standard_layout: u32 = 0,
+    pub shader_subgroup_extended_types: u32 = 0,
+    pub separate_depth_stencil_layouts: u32 = 0,
+    pub host_query_reset: u32 = 0,
+    pub timeline_semaphore: u32 = 0,
+    pub buffer_device_address: u32 = 0,
+    pub buffer_device_address_capture_replay: u32 = 0,
+    pub buffer_device_address_multi_device: u32 = 0,
+    pub vulkan_memory_model: u32 = 0,
+    pub vulkan_memory_model_device_scope: u32 = 0,
+    pub vulkan_memory_model_availability_visibility_chains: u32 = 0,
+    pub shader_output_viewport_index: u32 = 0,
+    pub shader_output_layer: u32 = 0,
+    pub subgroup_broadcast_dynamic_id: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PhysicalDeviceVulkan13Features {
+    pub s_type: i32 = 53,
+    pub p_next: u64 = 0,
+    pub robust_image_access: u32 = 0,
+    pub inline_uniform_block: u32 = 0,
+    pub descriptor_binding_inline_uniform_block_update_after_bind: u32 = 0,
+    pub pipeline_creation_cache_control: u32 = 0,
+    pub private_data: u32 = 0,
+    pub shader_demote_to_helper_invocation: u32 = 0,
+    pub shader_terminate_invocation: u32 = 0,
+    pub subgroup_size_control: u32 = 0,
+    pub compute_full_subgroups: u32 = 0,
+    pub synchronization2: u32 = 0,
+    pub texture_compression_astc_hdr: u32 = 0,
+    pub shader_zero_initialize_workgroup_memory: u32 = 0,
+    pub dynamic_rendering: u32 = 0,
+    pub shader_integer_dot_product: u32 = 0,
+    pub maintenance4: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineColorBlendAttachmentState {
+    pub blend_enable: u32 = 0,
+    pub src_color_blend_factor: i32 = 0,
+    pub dst_color_blend_factor: i32 = 0,
+    pub color_blend_op: i32 = 0,
+    pub src_alpha_blend_factor: i32 = 0,
+    pub dst_alpha_blend_factor: i32 = 0,
+    pub alpha_blend_op: i32 = 0,
+    pub color_write_mask: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineColorBlendStateCreateInfo {
+    pub s_type: i32 = 26,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub logic_op_enable: u32 = 0,
+    pub logic_op: i32 = 0,
+    pub attachment_count: u32 = 0,
+    pub p_attachments: u64 = 0,
+    pub blend_constants: [f32; 4] = [0.0; 4],
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineDynamicStateCreateInfo {
+    pub s_type: i32 = 27,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub dynamic_state_count: u32 = 0,
+    pub p_dynamic_states: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineInputAssemblyStateCreateInfo {
+    pub s_type: i32 = 20,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub topology: i32 = 0,
+    pub primitive_restart_enable: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineLayoutCreateInfo {
+    pub s_type: i32 = 30,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub set_layout_count: u32 = 0,
+    pub p_set_layouts: u64 = 0,
+    pub push_constant_range_count: u32 = 0,
+    pub p_push_constant_ranges: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineMultisampleStateCreateInfo {
+    pub s_type: i32 = 24,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub rasterization_samples: u32 = 0,
+    pub sample_shading_enable: u32 = 0,
+    pub min_sample_shading: f32 = 0.0,
+    pub p_sample_mask: u64 = 0,
+    pub alpha_to_coverage_enable: u32 = 0,
+    pub alpha_to_one_enable: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineRasterizationStateCreateInfo {
+    pub s_type: i32 = 23,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub depth_clamp_enable: u32 = 0,
+    pub rasterizer_discard_enable: u32 = 0,
+    pub polygon_mode: i32 = 0,
+    pub cull_mode: u32 = 0,
+    pub front_face: i32 = 0,
+    pub depth_bias_enable: u32 = 0,
+    pub depth_bias_constant_factor: f32 = 0.0,
+    pub depth_bias_clamp: f32 = 0.0,
+    pub depth_bias_slope_factor: f32 = 0.0,
+    pub line_width: f32 = 0.0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineShaderStageCreateInfo {
+    pub s_type: i32 = 18,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub stage: u32 = 0,
+    pub module: u64 = 0,
+    pub p_name: u64 = 0,
+    pub p_specialization_info: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineVertexInputStateCreateInfo {
+    pub s_type: i32 = 19,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub vertex_binding_description_count: u32 = 0,
+    pub p_vertex_binding_descriptions: u64 = 0,
+    pub vertex_attribute_description_count: u32 = 0,
+    pub p_vertex_attribute_descriptions: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PipelineViewportStateCreateInfo {
+    pub s_type: i32 = 22,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub viewport_count: u32 = 0,
+    pub p_viewports: u64 = 0,
+    pub scissor_count: u32 = 0,
+    pub p_scissors: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PresentInfoKHR {
+    pub s_type: i32 = 1000001001,
+    pub p_next: u64 = 0,
+    pub wait_semaphore_count: u32 = 0,
+    pub p_wait_semaphores: u64 = 0,
+    pub swapchain_count: u32 = 0,
+    pub p_swapchains: u64 = 0,
+    pub p_image_indices: u64 = 0,
+    pub p_results: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct PushConstantRange {
+    pub stage_flags: u32 = 0,
+    pub offset: u32 = 0,
+    pub size: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct QueueFamilyProperties {
+    pub queue_flags: u32 = 0,
+    pub queue_count: u32 = 0,
+    pub timestamp_valid_bits: u32 = 0,
+    pub min_image_transfer_granularity: Extent3D = Extent3D {},
+}
+
+@repr(C) @derive(Copy)
+pub struct RenderPassBeginInfo {
+    pub s_type: i32 = 43,
+    pub p_next: u64 = 0,
+    pub render_pass: u64 = 0,
+    pub framebuffer: u64 = 0,
+    pub render_area: Rect2D = Rect2D {},
+    pub clear_value_count: u32 = 0,
+    pub p_clear_values: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct RenderPassCreateInfo {
+    pub s_type: i32 = 38,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub attachment_count: u32 = 0,
+    pub p_attachments: u64 = 0,
+    pub subpass_count: u32 = 0,
+    pub p_subpasses: u64 = 0,
+    pub dependency_count: u32 = 0,
+    pub p_dependencies: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SamplerCreateInfo {
+    pub s_type: i32 = 31,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub mag_filter: i32 = 0,
+    pub min_filter: i32 = 0,
+    pub mipmap_mode: i32 = 0,
+    pub address_mode_u: i32 = 0,
+    pub address_mode_v: i32 = 0,
+    pub address_mode_w: i32 = 0,
+    pub mip_lod_bias: f32 = 0.0,
+    pub anisotropy_enable: u32 = 0,
+    pub max_anisotropy: f32 = 0.0,
+    pub compare_enable: u32 = 0,
+    pub compare_op: i32 = 0,
+    pub min_lod: f32 = 0.0,
+    pub max_lod: f32 = 0.0,
+    pub border_color: i32 = 0,
+    pub unnormalized_coordinates: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SemaphoreCreateInfo {
+    pub s_type: i32 = 9,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SemaphoreSignalInfo {
+    pub s_type: i32 = 1000207005,
+    pub p_next: u64 = 0,
+    pub semaphore: u64 = 0,
+    pub value: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SemaphoreTypeCreateInfo {
+    pub s_type: i32 = 1000207002,
+    pub p_next: u64 = 0,
+    pub semaphore_type: i32 = 0,
+    pub initial_value: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SemaphoreWaitInfo {
+    pub s_type: i32 = 1000207004,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub semaphore_count: u32 = 0,
+    pub p_semaphores: u64 = 0,
+    pub p_values: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ShaderModuleCreateInfo {
+    pub s_type: i32 = 16,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub code_size: u64 = 0,
+    pub p_code: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SpecializationInfo {
+    pub map_entry_count: u32 = 0,
+    pub p_map_entries: u64 = 0,
+    pub data_size: u64 = 0,
+    pub p_data: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SpecializationMapEntry {
+    pub constant_id: u32 = 0,
+    pub offset: u32 = 0,
+    pub size: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SubmitInfo {
+    pub s_type: i32 = 4,
+    pub p_next: u64 = 0,
+    pub wait_semaphore_count: u32 = 0,
+    pub p_wait_semaphores: u64 = 0,
+    pub p_wait_dst_stage_mask: u64 = 0,
+    pub command_buffer_count: u32 = 0,
+    pub p_command_buffers: u64 = 0,
+    pub signal_semaphore_count: u32 = 0,
+    pub p_signal_semaphores: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SubpassDependency {
+    pub src_subpass: u32 = 0,
+    pub dst_subpass: u32 = 0,
+    pub src_stage_mask: u32 = 0,
+    pub dst_stage_mask: u32 = 0,
+    pub src_access_mask: u32 = 0,
+    pub dst_access_mask: u32 = 0,
+    pub dependency_flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SubpassDescription {
+    pub flags: u32 = 0,
+    pub pipeline_bind_point: i32 = 0,
+    pub input_attachment_count: u32 = 0,
+    pub p_input_attachments: u64 = 0,
+    pub color_attachment_count: u32 = 0,
+    pub p_color_attachments: u64 = 0,
+    pub p_resolve_attachments: u64 = 0,
+    pub p_depth_stencil_attachment: u64 = 0,
+    pub preserve_attachment_count: u32 = 0,
+    pub p_preserve_attachments: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SubresourceLayout {
+    pub offset: u64 = 0,
+    pub size: u64 = 0,
+    pub row_pitch: u64 = 0,
+    pub array_pitch: u64 = 0,
+    pub depth_pitch: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SurfaceCapabilitiesKHR {
+    pub min_image_count: u32 = 0,
+    pub max_image_count: u32 = 0,
+    pub current_extent: Extent2D = Extent2D {},
+    pub min_image_extent: Extent2D = Extent2D {},
+    pub max_image_extent: Extent2D = Extent2D {},
+    pub max_image_array_layers: u32 = 0,
+    pub supported_transforms: u32 = 0,
+    pub current_transform: u32 = 0,
+    pub supported_composite_alpha: u32 = 0,
+    pub supported_usage_flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SurfaceFormatKHR {
+    pub format: i32 = 0,
+    pub color_space: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct SwapchainCreateInfoKHR {
+    pub s_type: i32 = 1000001000,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub surface: u64 = 0,
+    pub min_image_count: u32 = 0,
+    pub image_format: i32 = 0,
+    pub image_color_space: i32 = 0,
+    pub image_extent: Extent2D = Extent2D {},
+    pub image_array_layers: u32 = 0,
+    pub image_usage: u32 = 0,
+    pub image_sharing_mode: i32 = 0,
+    pub queue_family_index_count: u32 = 0,
+    pub p_queue_family_indices: u64 = 0,
+    pub pre_transform: u32 = 0,
+    pub composite_alpha: u32 = 0,
+    pub present_mode: i32 = 0,
+    pub clipped: u32 = 0,
+    pub old_swapchain: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct TimelineSemaphoreSubmitInfo {
+    pub s_type: i32 = 1000207003,
+    pub p_next: u64 = 0,
+    pub wait_semaphore_value_count: u32 = 0,
+    pub p_wait_semaphore_values: u64 = 0,
+    pub signal_semaphore_value_count: u32 = 0,
+    pub p_signal_semaphore_values: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoCapabilitiesKHR {
+    pub s_type: i32 = 1000023001,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub min_bitstream_buffer_offset_alignment: u64 = 0,
+    pub min_bitstream_buffer_size_alignment: u64 = 0,
+    pub picture_access_granularity: Extent2D = Extent2D {},
+    pub min_coded_extent: Extent2D = Extent2D {},
+    pub max_coded_extent: Extent2D = Extent2D {},
+    pub max_dpb_slots: u32 = 0,
+    pub max_active_reference_pictures: u32 = 0,
+    pub std_header_version: ExtensionProperties = ExtensionProperties {},
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoDecodeAV1CapabilitiesKHR {
+    pub s_type: i32 = 1000512000,
+    pub p_next: u64 = 0,
+    pub max_level: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoDecodeAV1ProfileInfoKHR {
+    pub s_type: i32 = 1000512003,
+    pub p_next: u64 = 0,
+    pub std_profile: i32 = 0,
+    pub film_grain_support: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoDecodeCapabilitiesKHR {
+    pub s_type: i32 = 1000024001,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoDecodeH264CapabilitiesKHR {
+    pub s_type: i32 = 1000040000,
+    pub p_next: u64 = 0,
+    pub max_level_idc: i32 = 0,
+    pub field_offset_granularity: Offset2D = Offset2D {},
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoDecodeH264ProfileInfoKHR {
+    pub s_type: i32 = 1000040003,
+    pub p_next: u64 = 0,
+    pub std_profile_idc: i32 = 0,
+    pub picture_layout: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoDecodeH265CapabilitiesKHR {
+    pub s_type: i32 = 1000187000,
+    pub p_next: u64 = 0,
+    pub max_level_idc: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoDecodeH265ProfileInfoKHR {
+    pub s_type: i32 = 1000187003,
+    pub p_next: u64 = 0,
+    pub std_profile_idc: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoFormatPropertiesKHR {
+    pub s_type: i32 = 1000023015,
+    pub p_next: u64 = 0,
+    pub format: i32 = 0,
+    pub component_mapping: ComponentMapping = ComponentMapping {},
+    pub image_create_flags: u32 = 0,
+    pub image_type: i32 = 0,
+    pub image_tiling: i32 = 0,
+    pub image_usage_flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoProfileInfoKHR {
+    pub s_type: i32 = 1000023000,
+    pub p_next: u64 = 0,
+    pub video_codec_operation: u32 = 0,
+    pub chroma_subsampling: u32 = 0,
+    pub luma_bit_depth: u32 = 0,
+    pub chroma_bit_depth: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct VideoProfileListInfoKHR {
+    pub s_type: i32 = 1000023013,
+    pub p_next: u64 = 0,
+    pub profile_count: u32 = 0,
+    pub p_profiles: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct Viewport {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub width: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub min_depth: f32 = 0.0,
+    pub max_depth: f32 = 0.0,
+}
+
+@repr(C) @derive(Copy)
+pub struct WaylandSurfaceCreateInfoKHR {
+    pub s_type: i32 = 1000006000,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub display: u64 = 0,
+    pub surface: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct WriteDescriptorSet {
+    pub s_type: i32 = 35,
+    pub p_next: u64 = 0,
+    pub dst_set: u64 = 0,
+    pub dst_binding: u32 = 0,
+    pub dst_array_element: u32 = 0,
+    pub descriptor_count: u32 = 0,
+    pub descriptor_type: i32 = 0,
+    pub p_image_info: u64 = 0,
+    pub p_buffer_info: u64 = 0,
+    pub p_texel_buffer_view: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct XlibSurfaceCreateInfoKHR {
+    pub s_type: i32 = 1000004000,
+    pub p_next: u64 = 0,
+    pub flags: u32 = 0,
+    pub dpy: u64 = 0,
+    pub window: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct ImageSubresource {
+    pub aspect_mask: u32 = 0,
+    pub mip_level: u32 = 0,
+    pub array_layer: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct CopyDescriptorSet {
+    pub s_type: i32 = 36,
+    pub p_next: u64 = 0,
+    pub src_set: u64 = 0,
+    pub src_binding: u32 = 0,
+    pub src_array_element: u32 = 0,
+    pub dst_set: u64 = 0,
+    pub dst_binding: u32 = 0,
+    pub dst_array_element: u32 = 0,
+    pub descriptor_count: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+pub struct MemoryGetFdInfoKHR {
+    pub s_type: i32 = 1000074002,
+    pub p_next: u64 = 0,
+    pub memory: u64 = 0,
+    pub handle_type: u32 = 0,
+}
+
+/// Raw entry points. `fp` is an address from `vkGet*ProcAddr`; a count and its const array stay
+/// separate arguments, and output arrays are addresses.
+pub shareable extern service Raw {
+    @indirect fn create_instance(fp: u64, p_create_info: InstanceCreateInfo, p_allocator: u64, mut p_instance: u64) -> i32;
+    @indirect fn enumerate_instance_extension_properties(fp: u64, p_layer_name: u64, mut p_property_count: u32, p_properties: u64) -> i32;
+    @indirect fn enumerate_instance_version(fp: u64, mut p_api_version: u32) -> i32;
+    @indirect fn destroy_instance(fp: u64, instance: u64, p_allocator: u64);
+    @indirect fn enumerate_physical_devices(fp: u64, instance: u64, mut p_physical_device_count: u32, p_physical_devices: u64) -> i32;
+    @indirect fn get_physical_device_properties(fp: u64, physical_device: u64, mut p_properties: PhysicalDeviceProperties);
+    @indirect fn get_physical_device_properties2(fp: u64, physical_device: u64, mut p_properties: PhysicalDeviceProperties2);
+    @indirect fn get_physical_device_features(fp: u64, physical_device: u64, mut p_features: PhysicalDeviceFeatures);
+    @indirect fn get_physical_device_features2(fp: u64, physical_device: u64, mut p_features: PhysicalDeviceFeatures2);
+    @indirect fn get_physical_device_queue_family_properties(fp: u64, physical_device: u64, mut p_queue_family_property_count: u32, p_queue_family_properties: u64);
+    @indirect fn get_physical_device_memory_properties(fp: u64, physical_device: u64, mut p_memory_properties: PhysicalDeviceMemoryProperties);
+    @indirect fn get_physical_device_format_properties(fp: u64, physical_device: u64, format: i32, mut p_format_properties: FormatProperties);
+    @indirect fn get_physical_device_format_properties2(fp: u64, physical_device: u64, format: i32, mut p_format_properties: FormatProperties2);
+    @indirect fn get_physical_device_image_format_properties(fp: u64, physical_device: u64, format: i32, kind: i32, tiling: i32, usage: u32, flags: u32, mut p_image_format_properties: ImageFormatProperties) -> i32;
+    @indirect fn get_physical_device_external_buffer_properties(fp: u64, physical_device: u64, p_external_buffer_info: PhysicalDeviceExternalBufferInfo, mut p_external_buffer_properties: ExternalBufferProperties);
+    @indirect fn enumerate_device_extension_properties(fp: u64, physical_device: u64, p_layer_name: u64, mut p_property_count: u32, p_properties: u64) -> i32;
+    @indirect fn create_device(fp: u64, physical_device: u64, p_create_info: DeviceCreateInfo, p_allocator: u64, mut p_device: u64) -> i32;
+    @indirect fn get_device_proc_addr(fp: u64, device: u64, p_name: u64) -> u64;
+    @indirect fn destroy_surface_khr(fp: u64, instance: u64, surface: u64, p_allocator: u64);
+    @indirect fn get_physical_device_surface_support_khr(fp: u64, physical_device: u64, queue_family_index: u32, surface: u64, mut p_supported: u32) -> i32;
+    @indirect fn get_physical_device_surface_capabilities_khr(fp: u64, physical_device: u64, surface: u64, mut p_surface_capabilities: SurfaceCapabilitiesKHR) -> i32;
+    @indirect fn get_physical_device_surface_formats_khr(fp: u64, physical_device: u64, surface: u64, mut p_surface_format_count: u32, p_surface_formats: u64) -> i32;
+    @indirect fn get_physical_device_surface_present_modes_khr(fp: u64, physical_device: u64, surface: u64, mut p_present_mode_count: u32, p_present_modes: u64) -> i32;
+    @indirect fn create_xlib_surface_khr(fp: u64, instance: u64, p_create_info: XlibSurfaceCreateInfoKHR, p_allocator: u64, mut p_surface: u64) -> i32;
+    @indirect fn create_wayland_surface_khr(fp: u64, instance: u64, p_create_info: WaylandSurfaceCreateInfoKHR, p_allocator: u64, mut p_surface: u64) -> i32;
+    @indirect fn get_physical_device_video_capabilities_khr(fp: u64, physical_device: u64, p_video_profile: VideoProfileInfoKHR, mut p_capabilities: VideoCapabilitiesKHR) -> i32;
+    @indirect fn get_physical_device_video_format_properties_khr(fp: u64, physical_device: u64, p_video_format_info: PhysicalDeviceVideoFormatInfoKHR, mut p_video_format_property_count: u32, p_video_format_properties: u64) -> i32;
+    @indirect fn destroy_device(fp: u64, device: u64, p_allocator: u64);
+    @indirect fn get_device_queue(fp: u64, device: u64, queue_family_index: u32, queue_index: u32, mut p_queue: u64);
+    @indirect fn device_wait_idle(fp: u64, device: u64) -> i32;
+    @indirect fn queue_wait_idle(fp: u64, queue: u64) -> i32;
+    @indirect fn queue_submit(fp: u64, queue: u64, submit_count: u32, @ptr p_submits: [SubmitInfo], fence: u64) -> i32;
+    @indirect fn allocate_memory(fp: u64, device: u64, p_allocate_info: MemoryAllocateInfo, p_allocator: u64, mut p_memory: u64) -> i32;
+    @indirect fn free_memory(fp: u64, device: u64, memory: u64, p_allocator: u64);
+    @indirect fn map_memory(fp: u64, device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut pp_data: u64) -> i32;
+    @indirect fn unmap_memory(fp: u64, device: u64, memory: u64);
+    @indirect fn invalidate_mapped_memory_ranges(fp: u64, device: u64, memory_range_count: u32, @ptr p_memory_ranges: [MappedMemoryRange]) -> i32;
+    @indirect fn flush_mapped_memory_ranges(fp: u64, device: u64, memory_range_count: u32, @ptr p_memory_ranges: [MappedMemoryRange]) -> i32;
+    @indirect fn create_image(fp: u64, device: u64, p_create_info: ImageCreateInfo, p_allocator: u64, mut p_image: u64) -> i32;
+    @indirect fn destroy_image(fp: u64, device: u64, image: u64, p_allocator: u64);
+    @indirect fn get_image_memory_requirements(fp: u64, device: u64, image: u64, mut p_memory_requirements: MemoryRequirements);
+    @indirect fn get_image_subresource_layout(fp: u64, device: u64, image: u64, p_subresource: ImageSubresource, mut p_layout: SubresourceLayout);
+    @indirect fn bind_image_memory(fp: u64, device: u64, image: u64, memory: u64, memory_offset: u64) -> i32;
+    @indirect fn create_image_view(fp: u64, device: u64, p_create_info: ImageViewCreateInfo, p_allocator: u64, mut p_view: u64) -> i32;
+    @indirect fn destroy_image_view(fp: u64, device: u64, image_view: u64, p_allocator: u64);
+    @indirect fn create_buffer(fp: u64, device: u64, p_create_info: BufferCreateInfo, p_allocator: u64, mut p_buffer: u64) -> i32;
+    @indirect fn destroy_buffer(fp: u64, device: u64, buffer: u64, p_allocator: u64);
+    @indirect fn get_buffer_memory_requirements(fp: u64, device: u64, buffer: u64, mut p_memory_requirements: MemoryRequirements);
+    @indirect fn bind_buffer_memory(fp: u64, device: u64, buffer: u64, memory: u64, memory_offset: u64) -> i32;
+    @indirect fn create_shader_module(fp: u64, device: u64, p_create_info: ShaderModuleCreateInfo, p_allocator: u64, mut p_shader_module: u64) -> i32;
+    @indirect fn destroy_shader_module(fp: u64, device: u64, shader_module: u64, p_allocator: u64);
+    @indirect fn create_pipeline_layout(fp: u64, device: u64, p_create_info: PipelineLayoutCreateInfo, p_allocator: u64, mut p_pipeline_layout: u64) -> i32;
+    @indirect fn destroy_pipeline_layout(fp: u64, device: u64, pipeline_layout: u64, p_allocator: u64);
+    @indirect fn create_graphics_pipelines(fp: u64, device: u64, pipeline_cache: u64, create_info_count: u32, @ptr p_create_infos: [GraphicsPipelineCreateInfo], p_allocator: u64, p_pipelines: u64) -> i32;
+    @indirect fn destroy_pipeline(fp: u64, device: u64, pipeline: u64, p_allocator: u64);
+    @indirect fn create_render_pass(fp: u64, device: u64, p_create_info: RenderPassCreateInfo, p_allocator: u64, mut p_render_pass: u64) -> i32;
+    @indirect fn destroy_render_pass(fp: u64, device: u64, render_pass: u64, p_allocator: u64);
+    @indirect fn create_framebuffer(fp: u64, device: u64, p_create_info: FramebufferCreateInfo, p_allocator: u64, mut p_framebuffer: u64) -> i32;
+    @indirect fn destroy_framebuffer(fp: u64, device: u64, framebuffer: u64, p_allocator: u64);
+    @indirect fn create_sampler(fp: u64, device: u64, p_create_info: SamplerCreateInfo, p_allocator: u64, mut p_sampler: u64) -> i32;
+    @indirect fn destroy_sampler(fp: u64, device: u64, sampler: u64, p_allocator: u64);
+    @indirect fn create_descriptor_set_layout(fp: u64, device: u64, p_create_info: DescriptorSetLayoutCreateInfo, p_allocator: u64, mut p_set_layout: u64) -> i32;
+    @indirect fn destroy_descriptor_set_layout(fp: u64, device: u64, descriptor_set_layout: u64, p_allocator: u64);
+    @indirect fn create_descriptor_pool(fp: u64, device: u64, p_create_info: DescriptorPoolCreateInfo, p_allocator: u64, mut p_descriptor_pool: u64) -> i32;
+    @indirect fn destroy_descriptor_pool(fp: u64, device: u64, descriptor_pool: u64, p_allocator: u64);
+    @indirect fn allocate_descriptor_sets(fp: u64, device: u64, p_allocate_info: DescriptorSetAllocateInfo, p_descriptor_sets: u64) -> i32;
+    @indirect fn update_descriptor_sets(fp: u64, device: u64, descriptor_write_count: u32, @ptr p_descriptor_writes: [WriteDescriptorSet], descriptor_copy_count: u32, @ptr p_descriptor_copies: [CopyDescriptorSet]);
+    @indirect fn create_command_pool(fp: u64, device: u64, p_create_info: CommandPoolCreateInfo, p_allocator: u64, mut p_command_pool: u64) -> i32;
+    @indirect fn destroy_command_pool(fp: u64, device: u64, command_pool: u64, p_allocator: u64);
+    @indirect fn allocate_command_buffers(fp: u64, device: u64, p_allocate_info: CommandBufferAllocateInfo, p_command_buffers: u64) -> i32;
+    @indirect fn free_command_buffers(fp: u64, device: u64, command_pool: u64, command_buffer_count: u32, @ptr p_command_buffers: [u64]);
+    @indirect fn begin_command_buffer(fp: u64, command_buffer: u64, p_begin_info: CommandBufferBeginInfo) -> i32;
+    @indirect fn end_command_buffer(fp: u64, command_buffer: u64) -> i32;
+    @indirect fn reset_command_buffer(fp: u64, command_buffer: u64, flags: u32) -> i32;
+    @indirect fn create_fence(fp: u64, device: u64, p_create_info: FenceCreateInfo, p_allocator: u64, mut p_fence: u64) -> i32;
+    @indirect fn destroy_fence(fp: u64, device: u64, fence: u64, p_allocator: u64);
+    @indirect fn reset_fences(fp: u64, device: u64, fence_count: u32, @ptr p_fences: [u64]) -> i32;
+    @indirect fn wait_for_fences(fp: u64, device: u64, fence_count: u32, @ptr p_fences: [u64], wait_all: u32, timeout: u64) -> i32;
+    @indirect fn get_fence_status(fp: u64, device: u64, fence: u64) -> i32;
+    @indirect fn create_semaphore(fp: u64, device: u64, p_create_info: SemaphoreCreateInfo, p_allocator: u64, mut p_semaphore: u64) -> i32;
+    @indirect fn destroy_semaphore(fp: u64, device: u64, semaphore: u64, p_allocator: u64);
+    @indirect fn wait_semaphores(fp: u64, device: u64, p_wait_info: SemaphoreWaitInfo, timeout: u64) -> i32;
+    @indirect fn get_semaphore_counter_value(fp: u64, device: u64, semaphore: u64, mut p_value: u64) -> i32;
+    @indirect fn signal_semaphore(fp: u64, device: u64, p_signal_info: SemaphoreSignalInfo) -> i32;
+    @indirect fn cmd_pipeline_barrier(fp: u64, command_buffer: u64, src_stage_mask: u32, dst_stage_mask: u32, dependency_flags: u32, memory_barrier_count: u32, @ptr p_memory_barriers: [MemoryBarrier], buffer_memory_barrier_count: u32, @ptr p_buffer_memory_barriers: [BufferMemoryBarrier], image_memory_barrier_count: u32, @ptr p_image_memory_barriers: [ImageMemoryBarrier]);
+    @indirect fn cmd_copy_image(fp: u64, command_buffer: u64, src_image: u64, src_image_layout: i32, dst_image: u64, dst_image_layout: i32, region_count: u32, @ptr p_regions: [ImageCopy]);
+    @indirect fn cmd_copy_image_to_buffer(fp: u64, command_buffer: u64, src_image: u64, src_image_layout: i32, dst_buffer: u64, region_count: u32, @ptr p_regions: [BufferImageCopy]);
+    @indirect fn cmd_copy_buffer_to_image(fp: u64, command_buffer: u64, src_buffer: u64, dst_image: u64, dst_image_layout: i32, region_count: u32, @ptr p_regions: [BufferImageCopy]);
+    @indirect fn cmd_clear_color_image(fp: u64, command_buffer: u64, image: u64, image_layout: i32, p_color: u64, range_count: u32, @ptr p_ranges: [ImageSubresourceRange]);
+    @indirect fn cmd_begin_render_pass(fp: u64, command_buffer: u64, p_render_pass_begin: RenderPassBeginInfo, contents: i32);
+    @indirect fn cmd_end_render_pass(fp: u64, command_buffer: u64);
+    @indirect fn cmd_bind_pipeline(fp: u64, command_buffer: u64, pipeline_bind_point: i32, pipeline: u64);
+    @indirect fn cmd_bind_descriptor_sets(fp: u64, command_buffer: u64, pipeline_bind_point: i32, layout: u64, first_set: u32, descriptor_set_count: u32, @ptr p_descriptor_sets: [u64], dynamic_offset_count: u32, @ptr p_dynamic_offsets: [u32]);
+    @indirect fn cmd_push_constants(fp: u64, command_buffer: u64, layout: u64, stage_flags: u32, offset: u32, size: u32, p_values: u64);
+    @indirect fn cmd_set_viewport(fp: u64, command_buffer: u64, first_viewport: u32, viewport_count: u32, @ptr p_viewports: [Viewport]);
+    @indirect fn cmd_set_scissor(fp: u64, command_buffer: u64, first_scissor: u32, scissor_count: u32, @ptr p_scissors: [Rect2D]);
+    @indirect fn cmd_draw(fp: u64, command_buffer: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32);
+    @indirect fn get_memory_fd_properties_khr(fp: u64, device: u64, handle_type: u32, fd: i32, mut p_memory_fd_properties: MemoryFdPropertiesKHR) -> i32;
+    @indirect fn get_memory_fd_khr(fp: u64, device: u64, p_get_fd_info: MemoryGetFdInfoKHR, mut p_fd: i32) -> i32;
+    @indirect fn create_swapchain_khr(fp: u64, device: u64, p_create_info: SwapchainCreateInfoKHR, p_allocator: u64, mut p_swapchain: u64) -> i32;
+    @indirect fn destroy_swapchain_khr(fp: u64, device: u64, swapchain: u64, p_allocator: u64);
+    @indirect fn get_swapchain_images_khr(fp: u64, device: u64, swapchain: u64, mut p_swapchain_image_count: u32, p_swapchain_images: u64) -> i32;
+    @indirect fn acquire_next_image_khr(fp: u64, device: u64, swapchain: u64, timeout: u64, semaphore: u64, fence: u64, mut p_image_index: u32) -> i32;
+    @indirect fn queue_present_khr(fp: u64, queue: u64, p_present_info: PresentInfoKHR) -> i32;
+}
+
+/// Addresses of the instance functions, 0 for one the driver lacks.
+pub struct InstanceFns {
+    pub destroy_instance: u64 = 0,
+    pub enumerate_physical_devices: u64 = 0,
+    pub get_physical_device_properties: u64 = 0,
+    pub get_physical_device_properties2: u64 = 0,
+    pub get_physical_device_features: u64 = 0,
+    pub get_physical_device_features2: u64 = 0,
+    pub get_physical_device_queue_family_properties: u64 = 0,
+    pub get_physical_device_memory_properties: u64 = 0,
+    pub get_physical_device_format_properties: u64 = 0,
+    pub get_physical_device_format_properties2: u64 = 0,
+    pub get_physical_device_image_format_properties: u64 = 0,
+    pub get_physical_device_external_buffer_properties: u64 = 0,
+    pub enumerate_device_extension_properties: u64 = 0,
+    pub create_device: u64 = 0,
+    pub get_device_proc_addr: u64 = 0,
+    pub destroy_surface_khr: u64 = 0,
+    pub get_physical_device_surface_support_khr: u64 = 0,
+    pub get_physical_device_surface_capabilities_khr: u64 = 0,
+    pub get_physical_device_surface_formats_khr: u64 = 0,
+    pub get_physical_device_surface_present_modes_khr: u64 = 0,
+    pub create_xlib_surface_khr: u64 = 0,
+    pub create_wayland_surface_khr: u64 = 0,
+    pub get_physical_device_video_capabilities_khr: u64 = 0,
+    pub get_physical_device_video_format_properties_khr: u64 = 0,
+}
+
+pub fn InstanceFns.load(lookup: (std.ffi.CStr) -> u64) -> InstanceFns {
+    InstanceFns {
+        destroy_instance: lookup(c"vkDestroyInstance"),
+        enumerate_physical_devices: lookup(c"vkEnumeratePhysicalDevices"),
+        get_physical_device_properties: lookup(c"vkGetPhysicalDeviceProperties"),
+        get_physical_device_properties2: lookup(c"vkGetPhysicalDeviceProperties2"),
+        get_physical_device_features: lookup(c"vkGetPhysicalDeviceFeatures"),
+        get_physical_device_features2: lookup(c"vkGetPhysicalDeviceFeatures2"),
+        get_physical_device_queue_family_properties: lookup(c"vkGetPhysicalDeviceQueueFamilyProperties"),
+        get_physical_device_memory_properties: lookup(c"vkGetPhysicalDeviceMemoryProperties"),
+        get_physical_device_format_properties: lookup(c"vkGetPhysicalDeviceFormatProperties"),
+        get_physical_device_format_properties2: lookup(c"vkGetPhysicalDeviceFormatProperties2"),
+        get_physical_device_image_format_properties: lookup(c"vkGetPhysicalDeviceImageFormatProperties"),
+        get_physical_device_external_buffer_properties: lookup(c"vkGetPhysicalDeviceExternalBufferProperties"),
+        enumerate_device_extension_properties: lookup(c"vkEnumerateDeviceExtensionProperties"),
+        create_device: lookup(c"vkCreateDevice"),
+        get_device_proc_addr: lookup(c"vkGetDeviceProcAddr"),
+        destroy_surface_khr: lookup(c"vkDestroySurfaceKHR"),
+        get_physical_device_surface_support_khr: lookup(c"vkGetPhysicalDeviceSurfaceSupportKHR"),
+        get_physical_device_surface_capabilities_khr: lookup(c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR"),
+        get_physical_device_surface_formats_khr: lookup(c"vkGetPhysicalDeviceSurfaceFormatsKHR"),
+        get_physical_device_surface_present_modes_khr: lookup(c"vkGetPhysicalDeviceSurfacePresentModesKHR"),
+        create_xlib_surface_khr: lookup(c"vkCreateXlibSurfaceKHR"),
+        create_wayland_surface_khr: lookup(c"vkCreateWaylandSurfaceKHR"),
+        get_physical_device_video_capabilities_khr: lookup(c"vkGetPhysicalDeviceVideoCapabilitiesKHR"),
+        get_physical_device_video_format_properties_khr: lookup(c"vkGetPhysicalDeviceVideoFormatPropertiesKHR"),
+    }
+}
+
+/// Addresses of the device functions, 0 for one the driver lacks.
+pub struct DeviceFns {
+    pub destroy_device: u64 = 0,
+    pub get_device_queue: u64 = 0,
+    pub device_wait_idle: u64 = 0,
+    pub queue_wait_idle: u64 = 0,
+    pub queue_submit: u64 = 0,
+    pub allocate_memory: u64 = 0,
+    pub free_memory: u64 = 0,
+    pub map_memory: u64 = 0,
+    pub unmap_memory: u64 = 0,
+    pub invalidate_mapped_memory_ranges: u64 = 0,
+    pub flush_mapped_memory_ranges: u64 = 0,
+    pub create_image: u64 = 0,
+    pub destroy_image: u64 = 0,
+    pub get_image_memory_requirements: u64 = 0,
+    pub get_image_subresource_layout: u64 = 0,
+    pub bind_image_memory: u64 = 0,
+    pub create_image_view: u64 = 0,
+    pub destroy_image_view: u64 = 0,
+    pub create_buffer: u64 = 0,
+    pub destroy_buffer: u64 = 0,
+    pub get_buffer_memory_requirements: u64 = 0,
+    pub bind_buffer_memory: u64 = 0,
+    pub create_shader_module: u64 = 0,
+    pub destroy_shader_module: u64 = 0,
+    pub create_pipeline_layout: u64 = 0,
+    pub destroy_pipeline_layout: u64 = 0,
+    pub create_graphics_pipelines: u64 = 0,
+    pub destroy_pipeline: u64 = 0,
+    pub create_render_pass: u64 = 0,
+    pub destroy_render_pass: u64 = 0,
+    pub create_framebuffer: u64 = 0,
+    pub destroy_framebuffer: u64 = 0,
+    pub create_sampler: u64 = 0,
+    pub destroy_sampler: u64 = 0,
+    pub create_descriptor_set_layout: u64 = 0,
+    pub destroy_descriptor_set_layout: u64 = 0,
+    pub create_descriptor_pool: u64 = 0,
+    pub destroy_descriptor_pool: u64 = 0,
+    pub allocate_descriptor_sets: u64 = 0,
+    pub update_descriptor_sets: u64 = 0,
+    pub create_command_pool: u64 = 0,
+    pub destroy_command_pool: u64 = 0,
+    pub allocate_command_buffers: u64 = 0,
+    pub free_command_buffers: u64 = 0,
+    pub begin_command_buffer: u64 = 0,
+    pub end_command_buffer: u64 = 0,
+    pub reset_command_buffer: u64 = 0,
+    pub create_fence: u64 = 0,
+    pub destroy_fence: u64 = 0,
+    pub reset_fences: u64 = 0,
+    pub wait_for_fences: u64 = 0,
+    pub get_fence_status: u64 = 0,
+    pub create_semaphore: u64 = 0,
+    pub destroy_semaphore: u64 = 0,
+    pub wait_semaphores: u64 = 0,
+    pub get_semaphore_counter_value: u64 = 0,
+    pub signal_semaphore: u64 = 0,
+    pub cmd_pipeline_barrier: u64 = 0,
+    pub cmd_copy_image: u64 = 0,
+    pub cmd_copy_image_to_buffer: u64 = 0,
+    pub cmd_copy_buffer_to_image: u64 = 0,
+    pub cmd_clear_color_image: u64 = 0,
+    pub cmd_begin_render_pass: u64 = 0,
+    pub cmd_end_render_pass: u64 = 0,
+    pub cmd_bind_pipeline: u64 = 0,
+    pub cmd_bind_descriptor_sets: u64 = 0,
+    pub cmd_push_constants: u64 = 0,
+    pub cmd_set_viewport: u64 = 0,
+    pub cmd_set_scissor: u64 = 0,
+    pub cmd_draw: u64 = 0,
+    pub get_memory_fd_properties_khr: u64 = 0,
+    pub get_memory_fd_khr: u64 = 0,
+    pub create_swapchain_khr: u64 = 0,
+    pub destroy_swapchain_khr: u64 = 0,
+    pub get_swapchain_images_khr: u64 = 0,
+    pub acquire_next_image_khr: u64 = 0,
+    pub queue_present_khr: u64 = 0,
+}
+
+pub fn DeviceFns.load(lookup: (std.ffi.CStr) -> u64) -> DeviceFns {
+    DeviceFns {
+        destroy_device: lookup(c"vkDestroyDevice"),
+        get_device_queue: lookup(c"vkGetDeviceQueue"),
+        device_wait_idle: lookup(c"vkDeviceWaitIdle"),
+        queue_wait_idle: lookup(c"vkQueueWaitIdle"),
+        queue_submit: lookup(c"vkQueueSubmit"),
+        allocate_memory: lookup(c"vkAllocateMemory"),
+        free_memory: lookup(c"vkFreeMemory"),
+        map_memory: lookup(c"vkMapMemory"),
+        unmap_memory: lookup(c"vkUnmapMemory"),
+        invalidate_mapped_memory_ranges: lookup(c"vkInvalidateMappedMemoryRanges"),
+        flush_mapped_memory_ranges: lookup(c"vkFlushMappedMemoryRanges"),
+        create_image: lookup(c"vkCreateImage"),
+        destroy_image: lookup(c"vkDestroyImage"),
+        get_image_memory_requirements: lookup(c"vkGetImageMemoryRequirements"),
+        get_image_subresource_layout: lookup(c"vkGetImageSubresourceLayout"),
+        bind_image_memory: lookup(c"vkBindImageMemory"),
+        create_image_view: lookup(c"vkCreateImageView"),
+        destroy_image_view: lookup(c"vkDestroyImageView"),
+        create_buffer: lookup(c"vkCreateBuffer"),
+        destroy_buffer: lookup(c"vkDestroyBuffer"),
+        get_buffer_memory_requirements: lookup(c"vkGetBufferMemoryRequirements"),
+        bind_buffer_memory: lookup(c"vkBindBufferMemory"),
+        create_shader_module: lookup(c"vkCreateShaderModule"),
+        destroy_shader_module: lookup(c"vkDestroyShaderModule"),
+        create_pipeline_layout: lookup(c"vkCreatePipelineLayout"),
+        destroy_pipeline_layout: lookup(c"vkDestroyPipelineLayout"),
+        create_graphics_pipelines: lookup(c"vkCreateGraphicsPipelines"),
+        destroy_pipeline: lookup(c"vkDestroyPipeline"),
+        create_render_pass: lookup(c"vkCreateRenderPass"),
+        destroy_render_pass: lookup(c"vkDestroyRenderPass"),
+        create_framebuffer: lookup(c"vkCreateFramebuffer"),
+        destroy_framebuffer: lookup(c"vkDestroyFramebuffer"),
+        create_sampler: lookup(c"vkCreateSampler"),
+        destroy_sampler: lookup(c"vkDestroySampler"),
+        create_descriptor_set_layout: lookup(c"vkCreateDescriptorSetLayout"),
+        destroy_descriptor_set_layout: lookup(c"vkDestroyDescriptorSetLayout"),
+        create_descriptor_pool: lookup(c"vkCreateDescriptorPool"),
+        destroy_descriptor_pool: lookup(c"vkDestroyDescriptorPool"),
+        allocate_descriptor_sets: lookup(c"vkAllocateDescriptorSets"),
+        update_descriptor_sets: lookup(c"vkUpdateDescriptorSets"),
+        create_command_pool: lookup(c"vkCreateCommandPool"),
+        destroy_command_pool: lookup(c"vkDestroyCommandPool"),
+        allocate_command_buffers: lookup(c"vkAllocateCommandBuffers"),
+        free_command_buffers: lookup(c"vkFreeCommandBuffers"),
+        begin_command_buffer: lookup(c"vkBeginCommandBuffer"),
+        end_command_buffer: lookup(c"vkEndCommandBuffer"),
+        reset_command_buffer: lookup(c"vkResetCommandBuffer"),
+        create_fence: lookup(c"vkCreateFence"),
+        destroy_fence: lookup(c"vkDestroyFence"),
+        reset_fences: lookup(c"vkResetFences"),
+        wait_for_fences: lookup(c"vkWaitForFences"),
+        get_fence_status: lookup(c"vkGetFenceStatus"),
+        create_semaphore: lookup(c"vkCreateSemaphore"),
+        destroy_semaphore: lookup(c"vkDestroySemaphore"),
+        wait_semaphores: lookup(c"vkWaitSemaphores"),
+        get_semaphore_counter_value: lookup(c"vkGetSemaphoreCounterValue"),
+        signal_semaphore: lookup(c"vkSignalSemaphore"),
+        cmd_pipeline_barrier: lookup(c"vkCmdPipelineBarrier"),
+        cmd_copy_image: lookup(c"vkCmdCopyImage"),
+        cmd_copy_image_to_buffer: lookup(c"vkCmdCopyImageToBuffer"),
+        cmd_copy_buffer_to_image: lookup(c"vkCmdCopyBufferToImage"),
+        cmd_clear_color_image: lookup(c"vkCmdClearColorImage"),
+        cmd_begin_render_pass: lookup(c"vkCmdBeginRenderPass"),
+        cmd_end_render_pass: lookup(c"vkCmdEndRenderPass"),
+        cmd_bind_pipeline: lookup(c"vkCmdBindPipeline"),
+        cmd_bind_descriptor_sets: lookup(c"vkCmdBindDescriptorSets"),
+        cmd_push_constants: lookup(c"vkCmdPushConstants"),
+        cmd_set_viewport: lookup(c"vkCmdSetViewport"),
+        cmd_set_scissor: lookup(c"vkCmdSetScissor"),
+        cmd_draw: lookup(c"vkCmdDraw"),
+        get_memory_fd_properties_khr: lookup(c"vkGetMemoryFdPropertiesKHR"),
+        get_memory_fd_khr: lookup(c"vkGetMemoryFdKHR"),
+        create_swapchain_khr: lookup(c"vkCreateSwapchainKHR"),
+        destroy_swapchain_khr: lookup(c"vkDestroySwapchainKHR"),
+        get_swapchain_images_khr: lookup(c"vkGetSwapchainImagesKHR"),
+        acquire_next_image_khr: lookup(c"vkAcquireNextImageKHR"),
+        queue_present_khr: lookup(c"vkQueuePresentKHR"),
+    }
+}
+
+/// A logical device and its entry points.
+pub struct Device {
+    pub handle: u64,
+    pub fns: DeviceFns,
+}
+
+/// An instance and its entry points.
+pub struct Instance {
+    pub handle: u64,
+    pub fns: InstanceFns,
+}
+
+pub fn Instance.destroy_instance(d: Instance) needs { Raw } {
+    Raw.destroy_instance(d.fns.destroy_instance, d.handle, 0)
+}
+
+pub fn Instance.enumerate_physical_devices(d: Instance, mut physical_device_count: u32, physical_devices: u64) -> i32 needs { Raw } {
+    Raw.enumerate_physical_devices(d.fns.enumerate_physical_devices, d.handle, mut physical_device_count, physical_devices)
+}
+
+pub fn Instance.get_physical_device_properties(d: Instance, physical_device: u64) -> PhysicalDeviceProperties needs { Raw } {
+    let out: PhysicalDeviceProperties = PhysicalDeviceProperties {}
+    Raw.get_physical_device_properties(d.fns.get_physical_device_properties, physical_device, mut out)
+    out
+}
+
+pub fn Instance.get_physical_device_properties2(d: Instance, physical_device: u64) -> PhysicalDeviceProperties2 needs { Raw } {
+    let out: PhysicalDeviceProperties2 = PhysicalDeviceProperties2 {}
+    Raw.get_physical_device_properties2(d.fns.get_physical_device_properties2, physical_device, mut out)
+    out
+}
+
+pub fn Instance.get_physical_device_features(d: Instance, physical_device: u64) -> PhysicalDeviceFeatures needs { Raw } {
+    let out: PhysicalDeviceFeatures = PhysicalDeviceFeatures {}
+    Raw.get_physical_device_features(d.fns.get_physical_device_features, physical_device, mut out)
+    out
+}
+
+pub fn Instance.get_physical_device_features2(d: Instance, physical_device: u64) -> PhysicalDeviceFeatures2 needs { Raw } {
+    let out: PhysicalDeviceFeatures2 = PhysicalDeviceFeatures2 {}
+    Raw.get_physical_device_features2(d.fns.get_physical_device_features2, physical_device, mut out)
+    out
+}
+
+pub fn Instance.get_physical_device_queue_family_properties(d: Instance, physical_device: u64, mut queue_family_property_count: u32, queue_family_properties: u64) needs { Raw } {
+    Raw.get_physical_device_queue_family_properties(d.fns.get_physical_device_queue_family_properties, physical_device, mut queue_family_property_count, queue_family_properties)
+}
+
+pub fn Instance.get_physical_device_memory_properties(d: Instance, physical_device: u64) -> PhysicalDeviceMemoryProperties needs { Raw } {
+    let out: PhysicalDeviceMemoryProperties = PhysicalDeviceMemoryProperties {}
+    Raw.get_physical_device_memory_properties(d.fns.get_physical_device_memory_properties, physical_device, mut out)
+    out
+}
+
+pub fn Instance.get_physical_device_format_properties(d: Instance, physical_device: u64, format: i32) -> FormatProperties needs { Raw } {
+    let out: FormatProperties = FormatProperties {}
+    Raw.get_physical_device_format_properties(d.fns.get_physical_device_format_properties, physical_device, format, mut out)
+    out
+}
+
+pub fn Instance.get_physical_device_format_properties2(d: Instance, physical_device: u64, format: i32) -> FormatProperties2 needs { Raw } {
+    let out: FormatProperties2 = FormatProperties2 {}
+    Raw.get_physical_device_format_properties2(d.fns.get_physical_device_format_properties2, physical_device, format, mut out)
+    out
+}
+
+pub fn Instance.get_physical_device_image_format_properties(d: Instance, physical_device: u64, format: i32, kind: i32, tiling: i32, usage: u32, flags: u32) -> ImageFormatProperties needs { Raw } fails { Failure } {
+    let out: ImageFormatProperties = ImageFormatProperties {}
+    check(Raw.get_physical_device_image_format_properties(d.fns.get_physical_device_image_format_properties, physical_device, format, kind, tiling, usage, flags, mut out))?
+    out
+}
+
+pub fn Instance.get_physical_device_external_buffer_properties(d: Instance, physical_device: u64, external_buffer_info: PhysicalDeviceExternalBufferInfo) -> ExternalBufferProperties needs { Raw } {
+    let out: ExternalBufferProperties = ExternalBufferProperties {}
+    Raw.get_physical_device_external_buffer_properties(d.fns.get_physical_device_external_buffer_properties, physical_device, external_buffer_info, mut out)
+    out
+}
+
+pub fn Instance.enumerate_device_extension_properties(d: Instance, physical_device: u64, layer_name: u64, mut property_count: u32, properties: u64) -> i32 needs { Raw } {
+    Raw.enumerate_device_extension_properties(d.fns.enumerate_device_extension_properties, physical_device, layer_name, mut property_count, properties)
+}
+
+pub fn Instance.create_device(d: Instance, physical_device: u64, create_info: DeviceCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_device(d.fns.create_device, physical_device, create_info, 0, mut out))?
+    out
+}
+
+pub fn Instance.get_device_proc_addr(d: Instance, device: u64, name: u64) -> u64 needs { Raw } {
+    Raw.get_device_proc_addr(d.fns.get_device_proc_addr, device, name)
+}
+
+pub fn Instance.destroy_surface_khr(d: Instance, surface: u64) needs { Raw } {
+    Raw.destroy_surface_khr(d.fns.destroy_surface_khr, d.handle, surface, 0)
+}
+
+pub fn Instance.get_physical_device_surface_support_khr(d: Instance, physical_device: u64, queue_family_index: u32, surface: u64) -> u32 needs { Raw } fails { Failure } {
+    let out: u32 = 0
+    check(Raw.get_physical_device_surface_support_khr(d.fns.get_physical_device_surface_support_khr, physical_device, queue_family_index, surface, mut out))?
+    out
+}
+
+pub fn Instance.get_physical_device_surface_capabilities_khr(d: Instance, physical_device: u64, surface: u64) -> SurfaceCapabilitiesKHR needs { Raw } fails { Failure } {
+    let out: SurfaceCapabilitiesKHR = SurfaceCapabilitiesKHR {}
+    check(Raw.get_physical_device_surface_capabilities_khr(d.fns.get_physical_device_surface_capabilities_khr, physical_device, surface, mut out))?
+    out
+}
+
+pub fn Instance.get_physical_device_surface_formats_khr(d: Instance, physical_device: u64, surface: u64, mut surface_format_count: u32, surface_formats: u64) -> i32 needs { Raw } {
+    Raw.get_physical_device_surface_formats_khr(d.fns.get_physical_device_surface_formats_khr, physical_device, surface, mut surface_format_count, surface_formats)
+}
+
+pub fn Instance.get_physical_device_surface_present_modes_khr(d: Instance, physical_device: u64, surface: u64, mut present_mode_count: u32, present_modes: u64) -> i32 needs { Raw } {
+    Raw.get_physical_device_surface_present_modes_khr(d.fns.get_physical_device_surface_present_modes_khr, physical_device, surface, mut present_mode_count, present_modes)
+}
+
+pub fn Instance.create_xlib_surface_khr(d: Instance, create_info: XlibSurfaceCreateInfoKHR) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_xlib_surface_khr(d.fns.create_xlib_surface_khr, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Instance.create_wayland_surface_khr(d: Instance, create_info: WaylandSurfaceCreateInfoKHR) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_wayland_surface_khr(d.fns.create_wayland_surface_khr, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Instance.get_physical_device_video_capabilities_khr(d: Instance, physical_device: u64, video_profile: VideoProfileInfoKHR) -> (i32, VideoCapabilitiesKHR) needs { Raw } {
+    let out: VideoCapabilitiesKHR = VideoCapabilitiesKHR {}
+    let code = Raw.get_physical_device_video_capabilities_khr(d.fns.get_physical_device_video_capabilities_khr, physical_device, video_profile, mut out)
+    (code, out)
+}
+
+pub fn Instance.get_physical_device_video_format_properties_khr(d: Instance, physical_device: u64, video_format_info: PhysicalDeviceVideoFormatInfoKHR, mut video_format_property_count: u32, video_format_properties: u64) -> i32 needs { Raw } {
+    Raw.get_physical_device_video_format_properties_khr(d.fns.get_physical_device_video_format_properties_khr, physical_device, video_format_info, mut video_format_property_count, video_format_properties)
+}
+
+pub fn Device.destroy_device(d: Device) needs { Raw } {
+    Raw.destroy_device(d.fns.destroy_device, d.handle, 0)
+}
+
+pub fn Device.get_device_queue(d: Device, queue_family_index: u32, queue_index: u32) -> u64 needs { Raw } {
+    let out: u64 = 0
+    Raw.get_device_queue(d.fns.get_device_queue, d.handle, queue_family_index, queue_index, mut out)
+    out
+}
+
+pub fn Device.device_wait_idle(d: Device) needs { Raw } fails { Failure } {
+    check(Raw.device_wait_idle(d.fns.device_wait_idle, d.handle))?
+}
+
+pub fn Device.queue_wait_idle(d: Device, queue: u64) needs { Raw } fails { Failure } {
+    check(Raw.queue_wait_idle(d.fns.queue_wait_idle, queue))?
+}
+
+pub fn Device.queue_submit(d: Device, queue: u64, submits: [SubmitInfo], fence: u64) needs { Raw } fails { Failure } {
+    check(Raw.queue_submit(d.fns.queue_submit, queue, submits.len().to_u32(), submits, fence))?
+}
+
+pub fn Device.allocate_memory(d: Device, allocate_info: MemoryAllocateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.allocate_memory(d.fns.allocate_memory, d.handle, allocate_info, 0, mut out))?
+    out
+}
+
+pub fn Device.free_memory(d: Device, memory: u64) needs { Raw } {
+    Raw.free_memory(d.fns.free_memory, d.handle, memory, 0)
+}
+
+pub fn Device.map_memory(d: Device, memory: u64, offset: u64, size: u64, flags: u32) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.map_memory(d.fns.map_memory, d.handle, memory, offset, size, flags, mut out))?
+    out
+}
+
+pub fn Device.unmap_memory(d: Device, memory: u64) needs { Raw } {
+    Raw.unmap_memory(d.fns.unmap_memory, d.handle, memory)
+}
+
+pub fn Device.invalidate_mapped_memory_ranges(d: Device, memory_ranges: [MappedMemoryRange]) needs { Raw } fails { Failure } {
+    check(Raw.invalidate_mapped_memory_ranges(d.fns.invalidate_mapped_memory_ranges, d.handle, memory_ranges.len().to_u32(), memory_ranges))?
+}
+
+pub fn Device.flush_mapped_memory_ranges(d: Device, memory_ranges: [MappedMemoryRange]) needs { Raw } fails { Failure } {
+    check(Raw.flush_mapped_memory_ranges(d.fns.flush_mapped_memory_ranges, d.handle, memory_ranges.len().to_u32(), memory_ranges))?
+}
+
+pub fn Device.create_image(d: Device, create_info: ImageCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_image(d.fns.create_image, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_image(d: Device, image: u64) needs { Raw } {
+    Raw.destroy_image(d.fns.destroy_image, d.handle, image, 0)
+}
+
+pub fn Device.get_image_memory_requirements(d: Device, image: u64) -> MemoryRequirements needs { Raw } {
+    let out: MemoryRequirements = MemoryRequirements {}
+    Raw.get_image_memory_requirements(d.fns.get_image_memory_requirements, d.handle, image, mut out)
+    out
+}
+
+pub fn Device.get_image_subresource_layout(d: Device, image: u64, subresource: ImageSubresource) -> SubresourceLayout needs { Raw } {
+    let out: SubresourceLayout = SubresourceLayout {}
+    Raw.get_image_subresource_layout(d.fns.get_image_subresource_layout, d.handle, image, subresource, mut out)
+    out
+}
+
+pub fn Device.bind_image_memory(d: Device, image: u64, memory: u64, memory_offset: u64) needs { Raw } fails { Failure } {
+    check(Raw.bind_image_memory(d.fns.bind_image_memory, d.handle, image, memory, memory_offset))?
+}
+
+pub fn Device.create_image_view(d: Device, create_info: ImageViewCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_image_view(d.fns.create_image_view, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_image_view(d: Device, image_view: u64) needs { Raw } {
+    Raw.destroy_image_view(d.fns.destroy_image_view, d.handle, image_view, 0)
+}
+
+pub fn Device.create_buffer(d: Device, create_info: BufferCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_buffer(d.fns.create_buffer, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_buffer(d: Device, buffer: u64) needs { Raw } {
+    Raw.destroy_buffer(d.fns.destroy_buffer, d.handle, buffer, 0)
+}
+
+pub fn Device.get_buffer_memory_requirements(d: Device, buffer: u64) -> MemoryRequirements needs { Raw } {
+    let out: MemoryRequirements = MemoryRequirements {}
+    Raw.get_buffer_memory_requirements(d.fns.get_buffer_memory_requirements, d.handle, buffer, mut out)
+    out
+}
+
+pub fn Device.bind_buffer_memory(d: Device, buffer: u64, memory: u64, memory_offset: u64) needs { Raw } fails { Failure } {
+    check(Raw.bind_buffer_memory(d.fns.bind_buffer_memory, d.handle, buffer, memory, memory_offset))?
+}
+
+pub fn Device.create_shader_module(d: Device, create_info: ShaderModuleCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_shader_module(d.fns.create_shader_module, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_shader_module(d: Device, shader_module: u64) needs { Raw } {
+    Raw.destroy_shader_module(d.fns.destroy_shader_module, d.handle, shader_module, 0)
+}
+
+pub fn Device.create_pipeline_layout(d: Device, create_info: PipelineLayoutCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_pipeline_layout(d.fns.create_pipeline_layout, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_pipeline_layout(d: Device, pipeline_layout: u64) needs { Raw } {
+    Raw.destroy_pipeline_layout(d.fns.destroy_pipeline_layout, d.handle, pipeline_layout, 0)
+}
+
+pub fn Device.create_graphics_pipelines(d: Device, pipeline_cache: u64, create_infos: [GraphicsPipelineCreateInfo], pipelines: u64) needs { Raw } fails { Failure } {
+    check(Raw.create_graphics_pipelines(d.fns.create_graphics_pipelines, d.handle, pipeline_cache, create_infos.len().to_u32(), create_infos, 0, pipelines))?
+}
+
+pub fn Device.destroy_pipeline(d: Device, pipeline: u64) needs { Raw } {
+    Raw.destroy_pipeline(d.fns.destroy_pipeline, d.handle, pipeline, 0)
+}
+
+pub fn Device.create_render_pass(d: Device, create_info: RenderPassCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_render_pass(d.fns.create_render_pass, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_render_pass(d: Device, render_pass: u64) needs { Raw } {
+    Raw.destroy_render_pass(d.fns.destroy_render_pass, d.handle, render_pass, 0)
+}
+
+pub fn Device.create_framebuffer(d: Device, create_info: FramebufferCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_framebuffer(d.fns.create_framebuffer, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_framebuffer(d: Device, framebuffer: u64) needs { Raw } {
+    Raw.destroy_framebuffer(d.fns.destroy_framebuffer, d.handle, framebuffer, 0)
+}
+
+pub fn Device.create_sampler(d: Device, create_info: SamplerCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_sampler(d.fns.create_sampler, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_sampler(d: Device, sampler: u64) needs { Raw } {
+    Raw.destroy_sampler(d.fns.destroy_sampler, d.handle, sampler, 0)
+}
+
+pub fn Device.create_descriptor_set_layout(d: Device, create_info: DescriptorSetLayoutCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_descriptor_set_layout(d.fns.create_descriptor_set_layout, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_descriptor_set_layout(d: Device, descriptor_set_layout: u64) needs { Raw } {
+    Raw.destroy_descriptor_set_layout(d.fns.destroy_descriptor_set_layout, d.handle, descriptor_set_layout, 0)
+}
+
+pub fn Device.create_descriptor_pool(d: Device, create_info: DescriptorPoolCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_descriptor_pool(d.fns.create_descriptor_pool, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_descriptor_pool(d: Device, descriptor_pool: u64) needs { Raw } {
+    Raw.destroy_descriptor_pool(d.fns.destroy_descriptor_pool, d.handle, descriptor_pool, 0)
+}
+
+pub fn Device.allocate_descriptor_sets(d: Device, allocate_info: DescriptorSetAllocateInfo, descriptor_sets: u64) needs { Raw } fails { Failure } {
+    check(Raw.allocate_descriptor_sets(d.fns.allocate_descriptor_sets, d.handle, allocate_info, descriptor_sets))?
+}
+
+pub fn Device.update_descriptor_sets(d: Device, descriptor_writes: [WriteDescriptorSet], descriptor_copies: [CopyDescriptorSet]) needs { Raw } {
+    Raw.update_descriptor_sets(d.fns.update_descriptor_sets, d.handle, descriptor_writes.len().to_u32(), descriptor_writes, descriptor_copies.len().to_u32(), descriptor_copies)
+}
+
+pub fn Device.create_command_pool(d: Device, create_info: CommandPoolCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_command_pool(d.fns.create_command_pool, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_command_pool(d: Device, command_pool: u64) needs { Raw } {
+    Raw.destroy_command_pool(d.fns.destroy_command_pool, d.handle, command_pool, 0)
+}
+
+pub fn Device.allocate_command_buffers(d: Device, allocate_info: CommandBufferAllocateInfo, command_buffers: u64) needs { Raw } fails { Failure } {
+    check(Raw.allocate_command_buffers(d.fns.allocate_command_buffers, d.handle, allocate_info, command_buffers))?
+}
+
+pub fn Device.free_command_buffers(d: Device, command_pool: u64, command_buffers: [u64]) needs { Raw } {
+    Raw.free_command_buffers(d.fns.free_command_buffers, d.handle, command_pool, command_buffers.len().to_u32(), command_buffers)
+}
+
+pub fn Device.begin_command_buffer(d: Device, command_buffer: u64, begin_info: CommandBufferBeginInfo) needs { Raw } fails { Failure } {
+    check(Raw.begin_command_buffer(d.fns.begin_command_buffer, command_buffer, begin_info))?
+}
+
+pub fn Device.end_command_buffer(d: Device, command_buffer: u64) needs { Raw } fails { Failure } {
+    check(Raw.end_command_buffer(d.fns.end_command_buffer, command_buffer))?
+}
+
+pub fn Device.reset_command_buffer(d: Device, command_buffer: u64, flags: u32) needs { Raw } fails { Failure } {
+    check(Raw.reset_command_buffer(d.fns.reset_command_buffer, command_buffer, flags))?
+}
+
+pub fn Device.create_fence(d: Device, create_info: FenceCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_fence(d.fns.create_fence, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_fence(d: Device, fence: u64) needs { Raw } {
+    Raw.destroy_fence(d.fns.destroy_fence, d.handle, fence, 0)
+}
+
+pub fn Device.reset_fences(d: Device, fences: [u64]) needs { Raw } fails { Failure } {
+    check(Raw.reset_fences(d.fns.reset_fences, d.handle, fences.len().to_u32(), fences))?
+}
+
+pub fn Device.wait_for_fences(d: Device, fences: [u64], wait_all: u32, timeout: u64) -> i32 needs { Raw } {
+    Raw.wait_for_fences(d.fns.wait_for_fences, d.handle, fences.len().to_u32(), fences, wait_all, timeout)
+}
+
+pub fn Device.get_fence_status(d: Device, fence: u64) -> i32 needs { Raw } {
+    Raw.get_fence_status(d.fns.get_fence_status, d.handle, fence)
+}
+
+pub fn Device.create_semaphore(d: Device, create_info: SemaphoreCreateInfo) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_semaphore(d.fns.create_semaphore, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_semaphore(d: Device, semaphore: u64) needs { Raw } {
+    Raw.destroy_semaphore(d.fns.destroy_semaphore, d.handle, semaphore, 0)
+}
+
+pub fn Device.wait_semaphores(d: Device, wait_info: SemaphoreWaitInfo, timeout: u64) -> i32 needs { Raw } {
+    Raw.wait_semaphores(d.fns.wait_semaphores, d.handle, wait_info, timeout)
+}
+
+pub fn Device.get_semaphore_counter_value(d: Device, semaphore: u64) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.get_semaphore_counter_value(d.fns.get_semaphore_counter_value, d.handle, semaphore, mut out))?
+    out
+}
+
+pub fn Device.signal_semaphore(d: Device, signal_info: SemaphoreSignalInfo) needs { Raw } fails { Failure } {
+    check(Raw.signal_semaphore(d.fns.signal_semaphore, d.handle, signal_info))?
+}
+
+pub fn Device.cmd_pipeline_barrier(d: Device, command_buffer: u64, src_stage_mask: u32, dst_stage_mask: u32, dependency_flags: u32, memory_barriers: [MemoryBarrier], buffer_memory_barriers: [BufferMemoryBarrier], image_memory_barriers: [ImageMemoryBarrier]) needs { Raw } {
+    Raw.cmd_pipeline_barrier(d.fns.cmd_pipeline_barrier, command_buffer, src_stage_mask, dst_stage_mask, dependency_flags, memory_barriers.len().to_u32(), memory_barriers, buffer_memory_barriers.len().to_u32(), buffer_memory_barriers, image_memory_barriers.len().to_u32(), image_memory_barriers)
+}
+
+pub fn Device.cmd_copy_image(d: Device, command_buffer: u64, src_image: u64, src_image_layout: i32, dst_image: u64, dst_image_layout: i32, regions: [ImageCopy]) needs { Raw } {
+    Raw.cmd_copy_image(d.fns.cmd_copy_image, command_buffer, src_image, src_image_layout, dst_image, dst_image_layout, regions.len().to_u32(), regions)
+}
+
+pub fn Device.cmd_copy_image_to_buffer(d: Device, command_buffer: u64, src_image: u64, src_image_layout: i32, dst_buffer: u64, regions: [BufferImageCopy]) needs { Raw } {
+    Raw.cmd_copy_image_to_buffer(d.fns.cmd_copy_image_to_buffer, command_buffer, src_image, src_image_layout, dst_buffer, regions.len().to_u32(), regions)
+}
+
+pub fn Device.cmd_copy_buffer_to_image(d: Device, command_buffer: u64, src_buffer: u64, dst_image: u64, dst_image_layout: i32, regions: [BufferImageCopy]) needs { Raw } {
+    Raw.cmd_copy_buffer_to_image(d.fns.cmd_copy_buffer_to_image, command_buffer, src_buffer, dst_image, dst_image_layout, regions.len().to_u32(), regions)
+}
+
+pub fn Device.cmd_clear_color_image(d: Device, command_buffer: u64, image: u64, image_layout: i32, color: u64, ranges: [ImageSubresourceRange]) needs { Raw } {
+    Raw.cmd_clear_color_image(d.fns.cmd_clear_color_image, command_buffer, image, image_layout, color, ranges.len().to_u32(), ranges)
+}
+
+pub fn Device.cmd_begin_render_pass(d: Device, command_buffer: u64, render_pass_begin: RenderPassBeginInfo, contents: i32) needs { Raw } {
+    Raw.cmd_begin_render_pass(d.fns.cmd_begin_render_pass, command_buffer, render_pass_begin, contents)
+}
+
+pub fn Device.cmd_end_render_pass(d: Device, command_buffer: u64) needs { Raw } {
+    Raw.cmd_end_render_pass(d.fns.cmd_end_render_pass, command_buffer)
+}
+
+pub fn Device.cmd_bind_pipeline(d: Device, command_buffer: u64, pipeline_bind_point: i32, pipeline: u64) needs { Raw } {
+    Raw.cmd_bind_pipeline(d.fns.cmd_bind_pipeline, command_buffer, pipeline_bind_point, pipeline)
+}
+
+pub fn Device.cmd_bind_descriptor_sets(d: Device, command_buffer: u64, pipeline_bind_point: i32, layout: u64, first_set: u32, descriptor_sets: [u64], dynamic_offsets: [u32]) needs { Raw } {
+    Raw.cmd_bind_descriptor_sets(d.fns.cmd_bind_descriptor_sets, command_buffer, pipeline_bind_point, layout, first_set, descriptor_sets.len().to_u32(), descriptor_sets, dynamic_offsets.len().to_u32(), dynamic_offsets)
+}
+
+pub fn Device.cmd_push_constants(d: Device, command_buffer: u64, layout: u64, stage_flags: u32, offset: u32, size: u32, values: u64) needs { Raw } {
+    Raw.cmd_push_constants(d.fns.cmd_push_constants, command_buffer, layout, stage_flags, offset, size, values)
+}
+
+pub fn Device.cmd_set_viewport(d: Device, command_buffer: u64, first_viewport: u32, viewports: [Viewport]) needs { Raw } {
+    Raw.cmd_set_viewport(d.fns.cmd_set_viewport, command_buffer, first_viewport, viewports.len().to_u32(), viewports)
+}
+
+pub fn Device.cmd_set_scissor(d: Device, command_buffer: u64, first_scissor: u32, scissors: [Rect2D]) needs { Raw } {
+    Raw.cmd_set_scissor(d.fns.cmd_set_scissor, command_buffer, first_scissor, scissors.len().to_u32(), scissors)
+}
+
+pub fn Device.cmd_draw(d: Device, command_buffer: u64, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) needs { Raw } {
+    Raw.cmd_draw(d.fns.cmd_draw, command_buffer, vertex_count, instance_count, first_vertex, first_instance)
+}
+
+pub fn Device.get_memory_fd_properties_khr(d: Device, handle_type: u32, fd: i32) -> MemoryFdPropertiesKHR needs { Raw } fails { Failure } {
+    let out: MemoryFdPropertiesKHR = MemoryFdPropertiesKHR {}
+    check(Raw.get_memory_fd_properties_khr(d.fns.get_memory_fd_properties_khr, d.handle, handle_type, fd, mut out))?
+    out
+}
+
+pub fn Device.get_memory_fd_khr(d: Device, get_fd_info: MemoryGetFdInfoKHR) -> i32 needs { Raw } fails { Failure } {
+    let out: i32 = 0
+    check(Raw.get_memory_fd_khr(d.fns.get_memory_fd_khr, d.handle, get_fd_info, mut out))?
+    out
+}
+
+pub fn Device.create_swapchain_khr(d: Device, create_info: SwapchainCreateInfoKHR) -> u64 needs { Raw } fails { Failure } {
+    let out: u64 = 0
+    check(Raw.create_swapchain_khr(d.fns.create_swapchain_khr, d.handle, create_info, 0, mut out))?
+    out
+}
+
+pub fn Device.destroy_swapchain_khr(d: Device, swapchain: u64) needs { Raw } {
+    Raw.destroy_swapchain_khr(d.fns.destroy_swapchain_khr, d.handle, swapchain, 0)
+}
+
+pub fn Device.get_swapchain_images_khr(d: Device, swapchain: u64, mut swapchain_image_count: u32, swapchain_images: u64) -> i32 needs { Raw } {
+    Raw.get_swapchain_images_khr(d.fns.get_swapchain_images_khr, d.handle, swapchain, mut swapchain_image_count, swapchain_images)
+}
+
+pub fn Device.acquire_next_image_khr(d: Device, swapchain: u64, timeout: u64, semaphore: u64, fence: u64) -> (i32, u32) needs { Raw } {
+    let out: u32 = 0
+    let code = Raw.acquire_next_image_khr(d.fns.acquire_next_image_khr, d.handle, swapchain, timeout, semaphore, fence, mut out)
+    (code, out)
+}
+
+pub fn Device.queue_present_khr(d: Device, queue: u64, present_info: PresentInfoKHR) -> i32 needs { Raw } {
+    Raw.queue_present_khr(d.fns.queue_present_khr, queue, present_info)
+}

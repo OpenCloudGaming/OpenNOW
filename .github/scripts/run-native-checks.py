@@ -27,6 +27,9 @@ def budgets(parallel, count):
 def make_lanes(phase, parallel, environment):
     core = ["--locked", "--manifest-path", "native/opennow-core/Cargo.toml"]
     streamer = ["--locked", "--manifest-path", "native/opennow-streamer/Cargo.toml"]
+    # On Linux the whole application is built with the default backend and tested. The other systems build only the
+    # unit tests, which link neither backend; blood.yml builds and tests the application there, with both.
+    application = environment.get("RUNNER_OS") == "Linux"
     if phase == "lint":
         commands = [
             ("core", [["cargo", "clippy", *core, "--all-targets", "--", "-D", "warnings"]]),
@@ -39,6 +42,9 @@ def make_lanes(phase, parallel, environment):
             "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
             f"-DCMAKE_PREFIX_PATH={environment['RUNNER_TEMP']}/SDL-install",
         ]
+        target = [] if application else ["--target", "opennow-ci-unit-tests"]
+        if not application:
+            configure.append("-DOPENNOW_BLOOD_BACKEND=OFF")
         if environment.get("RUNNER_OS") == "Windows":
             configure.extend(["-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl"])
         elif environment.get("RUNNER_OS") == "macOS":
@@ -49,14 +55,15 @@ def make_lanes(phase, parallel, environment):
         commands = [
             ("core", [["cargo", "test", *core, "--no-run", "--timings"]]),
             ("streamer", [["cargo", "test", *streamer, "--workspace", "--no-run", "--timings"]]),
-            ("qt", [configure, ["cmake", "--build", "build/opennow-qt-checks", "--target", "opennow-ci-unit-tests"]]),
+            ("qt", [configure, ["cmake", "--build", "build/opennow-qt-checks", *target]]),
         ]
     elif phase == "test":
+        selection = ["-LE", "interactive-desktop"] if application else ["-L", "ci-unit"]
         commands = [
             ("core", [["cargo", "test", *core], [sys.executable, "opennow-qt/tests/run_update_helper_integration.py"]]),
             ("streamer", [["cargo", "test", *streamer, "--workspace"]]),
             ("qt", [["ctest", "--test-dir", "build/opennow-qt-checks", "--output-on-failure", "--no-tests=error",
-                "-L", "ci-unit", "--output-junit", "qt-unit-tests.xml"]]),
+                *selection, "--output-junit", "qt-unit-tests.xml"]]),
         ]
     else:
         raise ValueError(f"Unknown phase: {phase}")

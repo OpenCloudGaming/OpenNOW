@@ -1,0 +1,267 @@
+/// DMA-BUF frames from VA-API and V4L2, imported as Vulkan images.
+namespace platform_linux
+
+/// Little-endian DRM fourcc codes.
+pub const DRM_FORMAT_P010: u32 = 0x30313050
+pub const DRM_FORMAT_R16: u32 = 0x20363152
+pub const DRM_FORMAT_GR1616: u32 = 0x32335247
+
+@derive(Copy, Eq, Show)
+pub enum DmaBufImportRoute { Nothing, Image, Sand }
+
+/// How the frame reaches the GPU. Refuses a DMA-BUF the render device was not set up to import,
+/// instead of reading it back through the CPU.
+pub fn DecodedVideoFrame.dmabuf_import_route(f: DecodedVideoFrame, render: VulkanRenderDevice) -> DmaBufImportRoute fails { Error } {
+    let .Some(dmabuf) = f.dmabuf else { return .Nothing }
+    if dmabuf.is_sand() {
+        if !render.dmabuf_buffer_import_enabled {
+            fail .ImportUnsupported { reason: "SAND DMA-BUF requires Qt Vulkan external buffer import and foreign queue ownership support" }
+        }
+        return .Sand
+    }
+    if !render.dmabuf_import_enabled {
+        fail .ImportUnsupported { reason: "the decoder produced a DMA-BUF frame but Qt's Vulkan device did not enable the DMA-BUF image import contract; implicit CPU readback is disabled" }
+    }
+    .Image
+}
+
+/// The luma and chroma planes, which must share one object. Exporters describe the same buffer either
+/// as one two-plane layer or as two one-plane layers.
+pub fn DmaBufFrame.yuv_planes(f: DmaBufFrame, pixel_format: PixelFormat) -> (DmaBufPlane, DmaBufPlane) fails { Error } {
+    let (packed, luma_format, chroma_format) = match pixel_format {
+        .Nv12 => (DRM_FORMAT_NV12, DRM_FORMAT_R8, DRM_FORMAT_GR88),
+        .P010 => (DRM_FORMAT_P010, DRM_FORMAT_R16, DRM_FORMAT_GR1616),
+        _ => fail Error.unavailable(.Vulkan, "DMA-BUF import supports only NV12 and P010"),
+    }
+    let layers = f.layers.view_of()
+    let (luma, chroma) = if layers.len() == 1 && layers[0].format == packed && layers[0].planes.len() >= 2 {
+        (layers[0].planes[0], layers[0].planes[1])
+    } else if layers.len() >= 2 && layers[0].format == luma_format && layers[1].format == chroma_format
+        && !layers[0].planes.is_empty() && !layers[1].planes.is_empty() {
+        (layers[0].planes[0], layers[1].planes[0])
+    } else {
+        fail Error.unavailable(.Vulkan, "unsupported DMA-BUF NV12/P010 plane layout")
+    }
+    if luma.object_index != chroma.object_index {
+        fail Error.unavailable(.Vulkan, "disjoint multi-object NV12/P010 DMA-BUF import is not supported")
+    }
+    (luma, chroma)
+}
+
+/// What makes two DMA-BUF frames the same picture memory.
+@derive(Copy, Eq)
+pub struct Nv12ImportKey {
+    pub ten_bit: bool
+    pub device: u64
+    pub inode: u64
+    pub width: u32
+    pub height: u32
+    pub modifier: u64
+    pub luma: DmaBufPlane
+    pub chroma: DmaBufPlane
+}
+
+/// The Vulkan objects over one imported buffer.
+@derive(Copy)
+pub struct Nv12Import {
+    pub key: Nv12ImportKey
+    pub image: u64
+    pub memory: u64
+    /// A second image for chroma when the planes were imported one by one, or 0.
+    pub chroma_image: u64
+    pub chroma_memory: u64
+    pub luma_view: u64
+    pub chroma_view: u64
+    /// Height the image was created with. It exceeds the visible height when the decoder pads the
+    /// picture, so sampling is scaled by `visible / coded` to keep the padding off screen.
+    pub coded_height: u32
+}
+
+/// An import with the frame that owns its memory. Every slot showing it holds a share.
+pub linear struct ImportedNv12Frame { pub import: Nv12Import, pub source: Shared<Mutex<DecodedVideoFrame>> }
+
+pub fn RenderGpu.release_nv12(g: RenderGpu, move frame: Shared<Mutex<ImportedNv12Frame>>) needs { Host } {
+    Shared.release_mutex_with(move frame) { move last =>
+        let ImportedNv12Frame { import, source } = move last
+        g.destroy_nv12_import(import)
+        DecodedVideoFrame.release_shared(move source)
+    }
+}
+
+pub fn RenderGpu.destroy_nv12_import(g: RenderGpu, import: Nv12Import) needs { Host } {
+    g.device.destroy_image_view(import.chroma_view)
+    g.device.destroy_image_view(import.luma_view)
+    g.device.destroy_image(import.image)
+    g.device.free_memory(import.memory)
+    if import.chroma_image != 0 {
+        g.device.destroy_image(import.chroma_image)
+        g.device.free_memory(import.chroma_memory)
+    }
+}
+
+pub fn DmaBufFrame.key(f: DmaBufFrame, format: StreamFormat) -> Nv12ImportKey needs { Host } fails { Error } {
+    let (luma, chroma) = f.yuv_planes(format.pixel_format)?
+    let object = f.objects[luma.object_index]
+    let (device, inode) = fd_identity(object.fd)?
+    Nv12ImportKey {
+        ten_bit: format.pixel_format == .P010
+        device, inode
+        width: format.width
+        height: format.height
+        modifier: object.format_modifier
+        luma, chroma
+    }
+}
+
+/// One image over `planes` of `object`, with its memory. The last three arguments name the Vulkan
+/// calls in errors.
+priv fn RenderGpu.import_planes(
+    g: RenderGpu, object: DmaBufObject, planes: [DmaBufPlane], format: i32, flags: u32, width: u32, height: u32,
+    create: str, allocate: str, bind: str,
+) -> (u64, u64) needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    // `size` must stay 0 (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267). With a real
+    // size the layout is invalid, and a driver may ignore the offsets and derive its own.
+    let layouts = [vk.SubresourceLayout { offset: p.offset, row_pitch: p.pitch } for p in planes]
+    let external = vk.ExternalMemoryImageCreateInfo { handle_types: vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT }
+    let explicit_layout = vk.ImageDrmFormatModifierExplicitCreateInfoEXT {
+        p_next: external.put(mut s)
+        drm_format_modifier: object.format_modifier
+        drm_format_modifier_plane_count: layouts.len().to_u32()
+        p_plane_layouts: vk.SubresourceLayout.put_all(layouts, mut s)
+    }
+    let image = g.device.create_image(vk.ImageCreateInfo {
+        p_next: explicit_layout.put(mut s)
+        flags
+        image_type: vk.IMAGE_TYPE_2D
+        format
+        extent: vk.Extent3D { width, height, depth: 1 }
+        mip_levels: 1
+        array_layers: 1
+        samples: vk.SAMPLE_COUNT_1_BIT
+        tiling: vk.IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+        usage: vk.IMAGE_USAGE_SAMPLED_BIT
+        sharing_mode: vk.SHARING_MODE_EXCLUSIVE
+        initial_layout: vk.IMAGE_LAYOUT_UNDEFINED
+    }) catch { vk.Failure { code } => fail RenderGpu.failure(create, code) }
+    errdefer g.device.destroy_image(image)
+    let requirements = g.device.get_image_memory_requirements(image)
+    let importable = g.device.get_memory_fd_properties_khr(vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, object.fd) catch {
+        vk.Failure { code } => fail RenderGpu.failure("query DMA-BUF memory properties", code)
+    }
+    let memory_type = g.memory_type(requirements.memory_type_bits & importable.memory_type_bits, 0) catch {
+        _ => fail Error.unavailable(.Vulkan, "no memory type can import DMA-BUF")
+    }
+    let dedicated = vk.MemoryDedicatedAllocateInfo { image }
+    let memory = g.import_memory(object.fd, dedicated, std.num.max(requirements.size, object.size), memory_type, "duplicate DMA-BUF failed", allocate)?
+    errdefer g.device.free_memory(memory)
+    g.device.bind_image_memory(image, memory, 0) catch { vk.Failure { code } => fail RenderGpu.failure(bind, code) }
+    (image, memory)
+}
+
+/// Memory over a duplicate of `fd`. Vulkan owns the duplicate once the call succeeds.
+pub fn RenderGpu.import_memory(
+    g: RenderGpu, fd: i32, dedicated: vk.MemoryDedicatedAllocateInfo, bytes: u64, memory_type: u32, duplicate: str, allocate: str,
+) -> u64 needs { Host } fails { Error } {
+    let own_fd = sys.C.fcntl(fd, sys.F_DUPFD_CLOEXEC, 0)
+    if own_fd < 0 { fail Error.backend(.Vulkan, "$duplicate: ${sys.errno_text(sys.errno())}") }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let import = vk.ImportMemoryFdInfoKHR {
+        p_next: dedicated.put(mut s)
+        handle_type: vk.EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+        fd: own_fd
+    }
+    g.device.allocate_memory(vk.MemoryAllocateInfo {
+        p_next: import.put(mut s)
+        allocation_size: bytes
+        memory_type_index: memory_type
+    }) catch {
+        vk.Failure { code } => {
+            let _ = sys.C.close(own_fd)
+            fail RenderGpu.failure(allocate, code)
+        },
+    }
+}
+
+/// Imports the buffer `key` was made from.
+pub fn RenderGpu.import_nv12(g: RenderGpu, frame: DmaBufFrame, format: StreamFormat, key: Nv12ImportKey) -> Nv12Import needs { Host } fails { Error } {
+    let object = frame.objects[key.luma.object_index]
+    if key.luma.offset >= object.size || key.chroma.offset >= object.size {
+        fail Error.invalid("DMA-BUF plane offset exceeds its object size")
+    }
+    // The image needs the buffer's coded height, not the visible one. A driver may derive the chroma
+    // base from the extent instead of the offsets; at the visible height of a padded picture
+    // (1080 -> 1088) that puts chroma `pitch * padding` bytes early and tints the picture.
+    let coded_height = nv12_coded_height(key.luma, key.chroma, format.height)
+    if key.ten_bit && !g.samples_multi_planar_p010(object.format_modifier) {
+        return g.import_p010_planes(object, key, coded_height)?
+    }
+    let image_format = if key.ten_bit { vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 } else { vk.FORMAT_G8_B8R8_2PLANE_420_UNORM }
+    let (image, memory) = g.import_planes(
+        object, [key.luma, key.chroma], image_format, vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT, key.width, coded_height,
+        "create DMA-BUF NV12 image", "import DMA-BUF memory", "bind DMA-BUF image memory",
+    )?
+    errdefer g.device.free_memory(memory)
+    errdefer g.device.destroy_image(image)
+    let luma_format = if key.ten_bit { vk.FORMAT_R10X6_UNORM_PACK16 } else { vk.FORMAT_R8_UNORM }
+    let chroma_format = if key.ten_bit { vk.FORMAT_R10X6G10X6_UNORM_2PACK16 } else { vk.FORMAT_R8G8_UNORM }
+    let luma_view = g.create_view(image, luma_format, vk.IMAGE_ASPECT_PLANE_0_BIT, "create DMA-BUF plane image view")?
+    errdefer g.device.destroy_image_view(luma_view)
+    let chroma_view = g.create_view(image, chroma_format, vk.IMAGE_ASPECT_PLANE_1_BIT, "create DMA-BUF plane image view")?
+    Nv12Import { key, image, memory, chroma_image: 0, chroma_memory: 0, luma_view, chroma_view, coded_height }
+}
+
+/// Whether P010 can be imported as one multi-planar image with this modifier: the format must be
+/// sampleable with it and the 10-bit plane views must exist. An image of a format the driver cannot
+/// sample reads as zeros.
+priv fn RenderGpu.samples_multi_planar_p010(g: RenderGpu, modifier: u64) -> bool needs { Host } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let format = vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+    let query = g.instance.fns.get_physical_device_format_properties2
+    let counted = vk.DrmFormatModifierPropertiesListEXT {}.put(mut s)
+    let properties = vk.FormatProperties2 { p_next: counted }
+    vk.Raw.get_physical_device_format_properties2(query, g.physical, format, mut properties)
+    let count = vk.DrmFormatModifierPropertiesListEXT.load(counted).drm_format_modifier_count
+    let entries = s.reserve(count.to_u64() * std.mem.size_of<vk.DrmFormatModifierPropertiesEXT>())
+    let filled = vk.DrmFormatModifierPropertiesListEXT {
+        drm_format_modifier_count: count
+        p_drm_format_modifier_properties: entries
+    }.put(mut s)
+    properties = vk.FormatProperties2 { p_next: filled }
+    vk.Raw.get_physical_device_format_properties2(query, g.physical, format, mut properties)
+    let written = vk.DrmFormatModifierPropertiesListEXT.load(filled).drm_format_modifier_count
+    let modifiers = vk.DrmFormatModifierPropertiesEXT.load_all(entries, std.num.min(written, count).to_u64())
+    let sampled = modifiers.view_of().any({ entry =>
+        entry.drm_format_modifier == modifier && entry.drm_format_modifier_tiling_features & vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT != 0
+    })
+    sampled && g.samples_format(vk.FORMAT_R10X6_UNORM_PACK16) && g.samples_format(vk.FORMAT_R10X6G10X6_UNORM_2PACK16)
+}
+
+priv fn RenderGpu.samples_format(g: RenderGpu, format: i32) -> bool needs { Host } {
+    let features = g.instance.get_physical_device_format_properties(g.physical, format)
+    (features.optimal_tiling_features | features.linear_tiling_features) & vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT != 0
+}
+
+/// P010 as an R16 and an R16G16 image over the same buffer, the way libplacebo imports it, for drivers
+/// without the multi-planar format (Turnip on Adreno 740). The 10-bit samples sit in the high bits of
+/// each 16-bit word, so they read as 16-bit.
+priv fn RenderGpu.import_p010_planes(g: RenderGpu, object: DmaBufObject, key: Nv12ImportKey, coded_height: u32) -> Nv12Import needs { Host } fails { Error } {
+    let create = "create DMA-BUF plane image"
+    let allocate = "import DMA-BUF plane memory"
+    let bind = "bind DMA-BUF plane memory"
+    let (image, memory) = g.import_planes(object, [key.luma], vk.FORMAT_R16_UNORM, 0, key.width, coded_height, create, allocate, bind)?
+    errdefer g.device.free_memory(memory)
+    errdefer g.device.destroy_image(image)
+    let (chroma_image, chroma_memory) = g.import_planes(
+        object, [key.chroma], vk.FORMAT_R16G16_UNORM, 0, (key.width + 1) / 2, (coded_height + 1) / 2, create, allocate, bind,
+    )?
+    errdefer g.device.free_memory(chroma_memory)
+    errdefer g.device.destroy_image(chroma_image)
+    let luma_view = g.create_view(image, vk.FORMAT_R16_UNORM, vk.IMAGE_ASPECT_COLOR_BIT, "create DMA-BUF plane image view")?
+    errdefer g.device.destroy_image_view(luma_view)
+    let chroma_view = g.create_view(chroma_image, vk.FORMAT_R16G16_UNORM, vk.IMAGE_ASPECT_COLOR_BIT, "create DMA-BUF plane image view")?
+    Nv12Import { key, image, memory, chroma_image, chroma_memory, luma_view, chroma_view, coded_height }
+}

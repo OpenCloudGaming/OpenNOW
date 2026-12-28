@@ -1,0 +1,117 @@
+namespace engine.rtsp
+
+const TARGET: str = "rtsps://seat.nvidiagrid.net:322"
+const VALID_PEER: str = "Transport: unicast;source=192.0.2.10;X-GS-ServerPort=5004-5005\r\nX-Nv-Ping: 6\r\nX-Nv-Ping-Payload: 00ff\r\n"
+const URIS: [str; 4] = [
+    "streamid=video/0/0",
+    "streamid=video/0",
+    "rtsps://seat.nvidiagrid.net:322/streamid=video/0/0",
+    "rtsps://seat.nvidiagrid.net:322/streamid=video/0",
+]
+const CLIENT_UDP: str = "unicast;X-GS-ClientPort=49005-49006"
+
+/// What the seat expects to be asked, and its answer.
+priv struct Reply { uri: str = "streamid=video/0/0", transport: str = "", status: u16 = 200, headers: str = "" }
+
+/// Every address form with this Transport; the last answers `last`, the others `status`.
+priv fn forms(transport: str, status: u16, last: Reply) -> Vec<Reply> {
+    let out: Vec<Reply> = []
+    for i in 0..4 {
+        let at = if i == 3 { last.clone() } else { Reply { status } }
+        at.uri = URIS[i].clone()
+        at.transport = transport.clone()
+        out.push(at)
+    }
+    out
+}
+
+/// Runs SETUP against a seat that gives exactly these answers, and checks every request it got.
+priv fn setup(replies: Vec<Reply>, retries: u64 = 0, bundle: Option<VideoPeer> = .None) -> Result<VideoSetup, NvstRtspError> needs { std.sys.Threads, Online } fails { base.net.Error } {
+    let script: Vec<Vec<base.ws.Message>> = []
+    for i in 0..replies.len() {
+        script.push([.Text("RTSP/1.0 ${replies[i].status} Response\r\nCSeq: ${i + 3}\r\n${replies[i].headers}Content-Length: 0\r\n\r\n")])
+    }
+    let Bout { client, seat } = scripted(2, move script)?
+    let headers: Vec<(str, str)> = [("Session", "rtsp-session"), ("x-nv-sessionid", "nv-session"), ("x-nv-ping", "6")]
+    // An unscripted extra request gets no answer, so it must not wait for the whole SETUP limit.
+    let cancellation = engine.EngineCancellation.new()
+    client.begin_startup(StartupBudget.new(cancellation.token(), std.time.seconds(5)))
+    cancellation.release()
+    let result = try client.setup_video_with_retry("streamid=video/0", TARGET, headers, 49005, retries, std.time.nanos(0), bundle)
+    client.release()
+    let seen = seat.requests()
+    assert seen.len() == replies.len()
+    for i in 0..seen.len() {
+        let request = seen[i]
+        assert request.starts_with("SETUP ${replies[i].uri} RTSP/1.0\r\n")
+        for part in ["Transport: ${replies[i].transport}", "Session: rtsp-session", "x-nv-sessionid: nv-session", "x-nv-ping: 6", "CSeq: ${i + 3}"] {
+            assert request.contains("\r\n$part\r\n")
+        }
+    }
+    result
+}
+
+priv fn setup_error(result: Result<VideoSetup, NvstRtspError>) -> NvstRtspError {
+    match result { .Ok(_) => NvstRtspError.new("accepted", ""), .Err(e) => e.clone() }
+}
+
+priv fn seat_peer() -> VideoPeer { VideoPeer { ip: "192.0.2.10", port: 5004, port_end: 5005 } }
+
+test "video SETUP takes the peer from the first answer that names one" {
+    provide { Bench } {
+        let valid = Reply { headers: VALID_PEER }
+        let first = (setup([valid.clone()])?)?
+        assert first.peer == seat_peer() && !first.bundle_fallback
+        assert first.response.header("x-nv-ping-payload") == .Some("00ff")
+        let absolute = (setup(forms("", 404, valid))?)?
+        assert absolute.peer.port == 5004
+        let replies = forms("", 461, Reply { status: 461 })
+        for reply in forms(CLIENT_UDP, 400, valid) { replies.push(reply.clone()) }
+        let with_port = (setup(replies)?)?
+        assert with_port.peer.port == 5004 && with_port.response.header("x-nv-ping-payload") == .Some("00ff")
+    }
+}
+
+test "video SETUP stops at a 200 without a usable peer" {
+    provide { Bench } {
+        for headers in ["", "Transport: unicast;X-GS-ServerPort=5004\r\n", "Transport: unicast;source=192.0.2.10\r\n", "Transport: unicast;source=not-an-ip;X-GS-ServerPort=5004\r\n"] {
+            let error = setup_error(setup([Reply { headers: headers.clone() }])?)
+            assert error.code == "missing-video-peer" && error.message.contains("peerless 200")
+        }
+    }
+}
+
+test "video SETUP stops on auth, session and server errors" {
+    provide { Bench } {
+        for status in [401u16, 403, 454, 455, 500, 503] {
+            let error = setup_error(setup([Reply { status }])?)
+            assert error.code == "nvst-rtsp-failed" && error.message.contains("$status")
+        }
+    }
+}
+
+test "video SETUP asks again while the seat has no peer yet, within its retries" {
+    provide { Bench } {
+        let peerless = Reply {}
+        let late = (setup([peerless.clone(), Reply { headers: VALID_PEER }], 3)?)?
+        assert late.peer == seat_peer()
+        let never_ready = setup_error(setup([peerless.clone(), peerless.clone(), peerless.clone()], 2)?)
+        assert never_ready.code == "missing-video-peer" && never_ready.message.contains("peerless 200")
+        let rejected = forms("", 400, Reply { status: 400 })
+        for reply in forms(CLIENT_UDP, 400, Reply { status: 400 }) { rejected.push(reply.clone()) }
+        assert setup_error(setup(rejected, 3)?).code == "nvst-rtsp-failed"
+        // A round that degrades to rejections still reports the missing peer.
+        let degraded: Vec<Reply> = [peerless]
+        for reply in rejected { degraded.push(reply.clone()) }
+        assert setup_error(setup(degraded, 1)?).code == "missing-video-peer"
+    }
+}
+
+test "video SETUP uses the bundle peer at once when the seat names none" {
+    provide { Bench } {
+        let bundle = VideoPeer { ip: "192.0.2.99", port: 13749, port_end: 13749 }
+        let found = (setup([Reply { headers: "Transport: \r\nX-Nv-Ping: 6\r\nX-Nv-Ping-Payload: 00ff\r\n" }], 3, .Some(bundle.clone()))?)?
+        assert found.peer == bundle && found.bundle_fallback
+        assert found.response.header("x-nv-ping-payload") == .Some("00ff")
+    }
+}

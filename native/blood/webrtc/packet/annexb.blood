@@ -1,0 +1,47 @@
+/// The Annex B byte stream both video codecs use between NAL units.
+namespace webrtc.packet
+
+pub const ANNEXB_START_CODE: [u8; 4] = b"\x00\x00\x00\x01"
+
+/// A run of two or more zeros and the one that ends it. `len` counts all of them.
+@derive(Copy, Eq)
+pub struct StartCode { pub at: u64, pub len: u64 }
+
+/// The first start code at or after `from`.
+pub fn next_start_code(data: [u8], from: u64) -> Option<StartCode> {
+    let zeros: u64 = 0
+    for i in from..data.len() {
+        let b = data[i]
+        if b == 0 {
+            zeros += 1
+        } else {
+            if b == 1 && zeros >= 2 { return .Some(StartCode { at: i - zeros, len: zeros + 1 }) }
+            zeros = 0
+        }
+    }
+    .None
+}
+
+/// The first NAL unit's range. Data without a start code is one whole unit.
+pub fn first_nal_unit(data: [u8]) -> NalUnit {
+    let from: u64 = match next_start_code(data, 0) { .Some(code) => code.at + code.len, .None => 0 }
+    nal_unit_from(data, from)
+}
+
+@derive(Copy, Eq)
+pub struct NalUnit { pub from: u64, pub to: u64, pub next: Option<u64> }
+
+/// The unit starting at `from`, and where the one after it starts.
+pub fn nal_unit_from(data: [u8], from: u64) -> NalUnit {
+    match next_start_code(data, from) {
+        .Some(code) => NalUnit { from, to: code.at, next: .Some(code.at + code.len) },
+        .None => NalUnit { from, to: data.len(), next: .None },
+    }
+}
+
+priv fn be16(data: [u8], at: u64) -> u16 { (data[at].to_u16() << 8) | data[at + 1].to_u16() }
+
+priv fn push_be16(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}

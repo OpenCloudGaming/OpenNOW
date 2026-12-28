@@ -1,0 +1,658 @@
+/// Finds, downloads and hands over updates from GitHub Releases, and reports on one that is under way.
+///
+/// One operation runs at a time. The state is what the shell shows; `active-apply.json` in the staging
+/// directory remembers a handed-over update until its helper has finished.
+namespace core_app.updater
+
+/// Everything the service reaches. Callers write `needs { core_app.updater.Host }`.
+pub bundle Host = { core_app.update_apply.Host, base.net.Online }
+
+const RELEASES_URL: str = "https://api.github.com/repos/OpenCloudGaming/OpenNOW/releases"
+const MAXIMUM_RELEASE_METADATA_BYTES: u64 = 8 * 1024 * 1024
+const DOWNLOAD_CHUNK: u64 = 128 * 1024
+const ASSET_USER_AGENT: str = "OpenNOW-Qt/0.5"
+const POISONED: [str; 8] = ["unsupported", "checking", "downloading", "preparing", "awaiting-exit", "applying", "restarting", "installing"]
+const PENDING: [str; 6] = ["preparing", "awaiting-exit", "applying", "restarting", "installing", "managed-pending"]
+const INSTALLABLE: [str; 6] = ["downloaded", "error", "available", "not-available", "failed", "rolled-back"]
+
+priv struct AvailableUpdate {
+    version: str
+    asset: Asset
+    manifest_url: str
+}
+
+priv struct DownloadedUpdate {
+    version: str
+    asset_name: str
+    path: str
+    size: u64
+    sha256: str
+}
+
+@derive(Copy)
+priv struct DownloadProgress {
+    received_bytes: u64
+    total_bytes: u64
+}
+
+priv struct State {
+    status: str
+    available_version: Option<str>
+    release_url: Option<str>
+    notes_version: Option<str>
+    notes: Option<str>
+    message: str
+    last_checked_at: Option<u64>
+    available: Option<AvailableUpdate>
+    downloaded: Option<DownloadedUpdate>
+    download_progress: Option<DownloadProgress>
+    transaction: Option<core_app.update_apply.PreparedUpdate>
+}
+
+fn State.new(status: str, message: str) -> State {
+    State {
+        status: status.clone(), available_version: .None, release_url: .None, notes_version: .None, notes: .None
+        message: message.clone(), last_checked_at: .None, available: .None, downloaded: .None, download_progress: .None, transaction: .None
+    }
+}
+
+fn State.set(mut state: State, status: str, message: str) {
+    state.status = status.clone()
+    state.message = message.clone()
+}
+
+/// Threads borrow it across a task scope. Release it when done.
+pub struct UpdaterService {
+    priv client: base.http.Client
+    priv staging_dir: str
+    priv data_dir: str
+    priv operating: Mutex<bool>
+    priv state: Mutex<State>
+}
+
+pub fn UpdaterService.new(data_dir: str) -> UpdaterService needs { Host } fails { core_app.Failure } {
+    let options = base.http.Options { connect_timeout: .Some(std.time.seconds(10)), timeout: .Some(std.time.seconds(300)) }
+    let client = base.http.Client.new(options) catch { e => fail core_app.Failure.new(e.message()) }
+    errdefer base.http.Client.release(move client)
+    let staging_dir = core_app.update_apply.join(data_dir, "updates")
+    core_app.update_apply.create_dir_all(staging_dir) catch { e =>
+        fail core_app.Failure.new("Could not create the update staging directory: $e")
+    }
+    let state = initial_state(staging_dir)
+    UpdaterService { client: move client, staging_dir, data_dir: data_dir.clone(), operating: Mutex.new(false), state: Mutex.new(move state) }
+}
+
+pub fn UpdaterService.release(move s: UpdaterService) needs { base.net.Online } {
+    let UpdaterService { client, operating, state, .. } = move s
+    let _ = Mutex.into_inner(move operating)
+    let _ = Mutex.into_inner(move state)
+    base.http.Client.release(move client)
+}
+
+priv fn initial_state(staging_dir: str) -> State needs { Host } {
+    if core_app.update_apply.external_update_message() is .Some(message) { return State.new("unsupported", message) }
+    match try core_app.update_apply.windows_installer_replacement_message() {
+        .Ok(.Some(message)) => return State.new("not-available", message)
+        .Err(e) => return State.new("failed", "Could not determine whether Windows Installer owns this installation: $e")
+        .Ok(.None) => ()
+    }
+    match try read_prepared_update(staging_dir) {
+        .Ok(transaction) => {
+            let state = State.new("idle", "Ready to check GitHub Releases")
+            state.transaction = transaction.clone()
+            state
+        }
+        .Err(e) => {
+            // Reported for this launch only: what cannot be read now would otherwise fail every start.
+            forget_transaction(staging_dir)
+            State.new("failed", "Could not recover update status: $e")
+        }
+    }
+}
+
+/// What the shell shows about updates.
+pub fn UpdaterService.state(s: UpdaterService) -> core_app.json.Value needs { Host } {
+    s.state.with { mut state =>
+        reconcile_transaction(mut state, s.staging_dir)
+        state_json(state)
+    }
+}
+
+/// Whether an update is being handed over or applied, so that no session may start.
+pub fn UpdaterService.installation_pending(s: UpdaterService) -> bool needs { Host } {
+    s.state.with { mut state =>
+        reconcile_transaction(mut state, s.staging_dir)
+        is_one_of(state.status, PENDING)
+    }
+}
+
+/// Shows why a request could not be started, unless something more important is on show.
+pub fn UpdaterService.request_failed(s: UpdaterService, message: str) needs { Host } {
+    if (try core_app.update_apply.windows_installer_replacement_message()) is .Ok(.Some(_)) { return }
+    s.state.with { mut state => if !is_one_of(state.status, POISONED) { state.message = message.clone() } }
+}
+
+pub fn UpdaterService.check(s: UpdaterService, params: core_app.json.Value) -> core_app.json.Value needs { Host } fails { core_app.Failure } {
+    if core_app.update_apply.external_update_message().is_some() { return s.state() }
+    if core_app.update_apply.windows_installer_replacement_message()? is .Some(message) {
+        return s.state.with { mut state =>
+            state.set("not-available", message)
+            state.available = .None
+            state.available_version = .None
+            state.downloaded = .None
+            state.transaction = .None
+            state_json(state)
+        }
+    }
+    s.begin_operation()?
+    defer s.end_operation()
+    let channel = params.index("channel").str_or(core_app.version.update_channel(core_app.version.APPLICATION_VERSION))
+    if channel != "stable" && channel != "nightly" { fail core_app.Failure.new("Unsupported update channel") }
+    s.state.with { mut state =>
+        state.set("checking", "Checking GitHub Releases…")
+        state.transaction = .None
+    }
+    forget_transaction(s.staging_dir)
+    let releases = s.fetch_releases(RELEASES_URL) catch {
+        e => {
+            s.state.with { mut state => state.set("error", e.message) }
+            fail e
+        }
+    }
+    let current = parse_version(core_app.version.APPLICATION_VERSION) ?? fail core_app.Failure.new("Current application version is invalid")
+    let extension = (try core_app.update_apply.compatible_package_extension()).ok()
+    let release = select_installable_release(releases, channel, current, extension)
+    if release.is_none() { release = select_release(releases, channel, current) }
+    let latest = select_latest_release(releases, channel)
+    s.state.with { mut state =>
+        state.last_checked_at = .Some(now_ms())
+        // Notes do not depend on an update: a development build can be ahead of every release.
+        update_highlights(mut state, latest)
+        if release is .Some(found) { offer(mut state, found, extension) } else { report_nothing_newer(mut state, channel, latest.is_some()) }
+        restore_downloaded_status(mut state)
+        state_json(state)
+    }
+}
+
+priv fn offer(mut state: State, release: Release, extension: Option<str>) {
+    let version = core_app.update_apply.without_v(release.tag_name)
+    state.available = .None
+    if compatible_asset(release.assets, extension) is .Some(asset) && manifest_asset(release, asset) is .Some(manifest) {
+        state.available = .Some(AvailableUpdate { version: version.clone(), asset: asset.clone(), manifest_url: manifest.browser_download_url.clone() })
+    }
+    state.available_version = .Some(version.clone())
+    state.release_url = .Some(if trusted_release_url(release.html_url) { release.html_url.clone() } else { RELEASES_PAGE })
+    state.status = "available"
+    state.message = if state.available.is_none() {
+        "OpenNOW $version is available; this release has no signed Qt update package for this platform."
+    } else if (try core_app.update_apply.embedded_update_key()).is_err() {
+        "OpenNOW $version is available; this build has no pinned update signing key. Install a signed-update build manually once to enable future automatic updates."
+    } else {
+        "OpenNOW $version is available with signed update metadata."
+    }
+}
+
+priv fn report_nothing_newer(mut state: State, channel: str, has_release: bool) {
+    state.available_version = .None
+    state.available = .None
+    if has_release {
+        state.set("not-available", "OpenNOW is up to date.")
+    } else {
+        state.set("error", "No published releases were found for the $channel update channel. Try again later.")
+    }
+}
+
+/// The hundred newest releases, and the latest stable one when nightlies have pushed it off that page.
+fn UpdaterService.fetch_releases(s: UpdaterService, releases_url: str) -> Vec<Release> needs { base.net.Online } fails { core_app.Failure } {
+    let .Some(body) = s.fetch_metadata("$releases_url?per_page=100", false)? else { return [] }
+    let releases = parse_releases(body) catch { _ => fail core_app.Failure.new("GitHub Releases returned invalid metadata") }
+    let .Some(body) = s.fetch_metadata("$releases_url/latest", true)? else { return releases }
+    let latest = parse_release(body) catch { _ => fail core_app.Failure.new("GitHub Releases returned invalid metadata") }
+    releases.retain { release => release.tag_name != latest.tag_name }
+    releases.push(latest)
+    releases
+}
+
+/// `None` only for a missing page that may be missing.
+priv fn UpdaterService.fetch_metadata(s: UpdaterService, url: str, may_be_missing: bool) -> Option<Vec<u8>> needs { base.net.Online } fails { core_app.Failure } {
+    let request = base.http.Request.get(url)
+    request.timeout(std.time.seconds(10))
+    request.set_header("user-agent", "OpenNOW-Qt/${core_app.version.PACKAGE_VERSION}")
+    request.set_header("accept", "application/vnd.github+json")
+    let response = s.client.send(request) catch { e => fail core_app.Failure.new(friendly_network_error("${e.message()} for url ($url)")) }
+    defer base.http.Response.release(move response)
+    if may_be_missing && response.status == 404 { return .None }
+    if !response.is_success() { fail core_app.Failure.new("GitHub Releases returned HTTP ${response.status}") }
+    .Some(read_bounded(mut response, MAXIMUM_RELEASE_METADATA_BYTES)?)
+}
+
+/// Downloads and verifies the available package. `on_progress` gets the state whenever another whole
+/// percent has arrived.
+pub fn UpdaterService.download(s: UpdaterService, on_progress: core_app.json.Value -> ()) -> core_app.json.Value needs { Host } fails { core_app.Failure } {
+    s.begin_operation()?
+    defer s.end_operation()
+    let found = s.state.with { state => state.available.clone() }
+    let available = found ?? fail core_app.Failure.new("No signed update package is available")
+    let _ = core_app.update_apply.embedded_update_key()?
+    let total = available.asset.size
+    on_progress(s.state.with { mut state =>
+        state.set("downloading", "Downloading OpenNOW ${available.version}…")
+        state.transaction = .None
+        state.download_progress = .Some(DownloadProgress { received_bytes: 0, total_bytes: total })
+        state_json(state)
+    })
+    forget_transaction(s.staging_dir)
+    let reported: u64 = 0
+    let result = try s.download_verified(available) { received =>
+        let percent = download_percent(received, total)
+        let snapshot: Option<core_app.json.Value> = s.state.with { mut state =>
+            state.download_progress = .Some(DownloadProgress { received_bytes: received, total_bytes: total })
+            if percent > reported { .Some(state_json(state)) } else { .None }
+        }
+        if snapshot is .Some(value) {
+            reported = percent
+            on_progress(value)
+        }
+    }
+    match result {
+        .Ok(downloaded) => s.state.with { mut state =>
+            state.download_progress = .None
+            state.set("downloaded", "OpenNOW ${downloaded.version} downloaded and verified. Ready to install.")
+            state.downloaded = .Some(downloaded.clone())
+            state_json(state)
+        }
+        .Err(e) => {
+            s.state.with { mut state =>
+                state.download_progress = .None
+                state.set("available", "Update download failed verification: $e")
+            }
+            fail e.clone()
+        }
+    }
+}
+
+priv fn UpdaterService.download_verified(s: UpdaterService, available: AvailableUpdate, progress: u64 -> ()) -> DownloadedUpdate needs { Host } fails { core_app.Failure } {
+    let key = core_app.update_apply.embedded_update_key()?
+    let metadata = s.fetch_asset(available.manifest_url, core_app.update_apply.MAXIMUM_MANIFEST_BYTES, "Could not download signed update metadata")?
+    let read = try read_bounded(mut metadata, core_app.update_apply.MAXIMUM_MANIFEST_BYTES)
+    base.http.Response.release(move metadata)
+    let manifest_bytes = read?
+    let manifest = core_app.update_apply.parse_manifest(manifest_bytes) catch { _ => fail core_app.Failure.new("Signed update metadata is invalid JSON") }
+    core_app.update_apply.verify_manifest(manifest, key)?
+    if !manifest_matches_release(manifest, available) {
+        fail core_app.Failure.new("Signed update metadata does not match the selected release asset")
+    }
+    if !core_app.update_apply.safe_asset_name(manifest.asset) || !trusted_asset_url(available.asset) {
+        fail core_app.Failure.new("Update asset name or URL is not trusted")
+    }
+    let final_path = core_app.update_apply.join(s.staging_dir, manifest.asset)
+    let partial_path = core_app.update_apply.join(s.staging_dir, ".${manifest.asset}.part")
+    let package = s.fetch_asset(available.asset.browser_download_url, manifest.size, "Could not download the update package")?
+    let _ = try core_app.files.remove_file(partial_path)
+    let written = try write_verified_asset(partial_path, manifest, { mut buffer => (try package.read(mut buffer, DOWNLOAD_CHUNK, never)).ok() }, progress)
+    base.http.Response.release(move package)
+    if written is .Err(e) {
+        let _ = try core_app.files.remove_file(partial_path)
+        fail e.clone()
+    }
+    if core_app.files.exists(final_path) {
+        core_app.files.remove_file(final_path) catch { e => fail core_app.Failure.new("Could not replace the staged update: ${core_app.io_text(e)}") }
+    }
+    std.sys.Fs.rename(partial_path, final_path) catch { e => fail core_app.Failure.new("Could not finalize the staged update: ${core_app.io_text(e)}") }
+    write_file("$final_path.manifest.json", manifest_bytes) catch { e =>
+        fail core_app.Failure.new("Could not preserve signed update metadata: ${core_app.io_text(e)}")
+    }
+    DownloadedUpdate {
+        version: available.version.clone(), asset_name: manifest.asset.clone(), path: final_path
+        size: manifest.size, sha256: std.text.ascii_lower_str(manifest.sha256)
+    }
+}
+
+priv fn never() -> bool { false }
+
+/// Asks for an asset and checks the status and announced size before any of its body is read.
+priv fn UpdaterService.fetch_asset(s: UpdaterService, url: str, maximum: u64, unreachable: str) -> base.http.Response needs { base.net.Online } fails { core_app.Failure } {
+    let request = base.http.Request.get(url)
+    request.set_header("user-agent", ASSET_USER_AGENT)
+    let response = s.client.send(request) catch { _ => fail core_app.Failure.new(unreachable) }
+    errdefer base.http.Response.release(move response)
+    if !response.is_success() { fail core_app.Failure.new("Update asset returned HTTP ${response.status}") }
+    if response.content_length() is .Some(length) && length > maximum { fail core_app.Failure.new("Update asset exceeded its allowed size") }
+    response
+}
+
+/// Verifies the downloaded package again, stages it and starts the helper that applies it once OpenNOW exits.
+pub fn UpdaterService.install(s: UpdaterService, params: core_app.json.Value) -> core_app.json.Value needs { Host } fails { core_app.Failure } {
+    s.begin_operation()?
+    defer s.end_operation()
+    if !params.index("confirmed").is_true() { fail core_app.Failure.new("Update installation requires explicit confirmation") }
+    let found = s.state.with { state => state.downloaded.clone() }
+    let downloaded = found ?? fail core_app.Failure.new("No verified update has been downloaded")
+    s.state.with { mut state =>
+        state.set("preparing", "Verifying and preparing a complete replacement before shutdown.")
+        state.transaction = .None
+    }
+    forget_transaction(s.staging_dir)
+    if (try s.hand_over(downloaded)) is .Err(e) {
+        s.state.with { mut state =>
+            state.set("failed", "Update preparation failed; OpenNOW remains open: $e")
+            state.transaction = .None
+        }
+        forget_transaction(s.staging_dir)
+        fail e.clone()
+    }
+    s.state()
+}
+
+priv fn UpdaterService.hand_over(s: UpdaterService, downloaded: DownloadedUpdate) needs { Host } fails { core_app.Failure } {
+    verify_downloaded_file(downloaded)?
+    let application = core_app.update_apply.environment_path("OPENNOW_APP_EXECUTABLE")?
+        ?? fail core_app.Failure.new("The Qt application executable identity is unavailable")
+    let pid = std.sys.Env.var("OPENNOW_APP_PID") ?? fail core_app.Failure.new("The Qt application process identity is unavailable")
+    let application_pid = core_app.text.parse_u32(pid) ?? fail core_app.Failure.new("The Qt application process identity is invalid")
+    let kind = core_app.update_apply.detect_install_kind(application, downloaded.path)?
+    let prepared = core_app.update_apply.prepare_update(core_app.update_apply.PrepareRequest {
+        package: downloaded.path.clone()
+        expected_version: downloaded.version.clone()
+        application_executable: application
+        application_pid
+        core_pid: std.sys.Process.pid()
+        kind
+        data_dir: s.data_dir.clone()
+    })?
+    save_prepared_update(s.staging_dir, prepared)?
+    s.state.with { mut state => state.transaction = .Some(prepared.clone()) }
+    let _ = core_app.update_apply.launch_prepared_update(prepared)?
+}
+
+/// The release notes of the newest release in the channel that was last checked.
+pub fn UpdaterService.highlights(s: UpdaterService) -> core_app.json.Value {
+    s.state.with { state =>
+        let title: Option<str> = match state.notes_version { .Some(version) => .Some("OpenNOW $version"), .None => .None }
+        core_app.json.Object.new()
+            .with("version", core_app.json.opt_string(state.notes_version))
+            .with("title", core_app.json.opt_string(title))
+            .with("bodyMarkdown", core_app.json.opt_string(state.notes))
+            .with("releaseUrl", core_app.json.opt_string(state.release_url))
+            .into_value()
+    }
+}
+
+/// Claims the service for one operation, which must end with `end_operation`.
+fn UpdaterService.begin_operation(s: UpdaterService) needs { Host } fails { core_app.Failure } {
+    if core_app.update_apply.external_update_message() is .Some(message) { fail core_app.Failure.new(message) }
+    if core_app.update_apply.windows_installer_replacement_message()? is .Some(message) { fail core_app.Failure.new(message) }
+    let claimed = s.operating.with { mut operating => !std.mem.replace(mut operating, true) }
+    if !claimed { fail core_app.Failure.new("An update operation is already in progress") }
+    errdefer s.end_operation()
+    if s.installation_pending() { fail core_app.Failure.new("Update installation is already in progress") }
+    if s.state.with({ state => state.status == "reboot-required" }) {
+        fail core_app.Failure.new("Restart your system before starting another update operation.")
+    }
+}
+
+fn UpdaterService.end_operation(s: UpdaterService) { s.operating.with { mut operating => operating = false } }
+
+priv fn is_one_of(status: str, statuses: [str]) -> bool {
+    for known in statuses { if status == known { return true } }
+    false
+}
+
+priv fn state_json(state: State) -> core_app.json.Value {
+    let has_key = (try core_app.update_apply.embedded_update_key()).is_ok()
+    let is_new = state.available is .Some(available)
+        && !(state.downloaded is .Some(downloaded) && downloaded.asset_name == available.asset.name)
+    let downloaded_version: Option<str> = match state.downloaded { .Some(d) => .Some(d.version.clone()), .None => .None }
+    let install_version: Option<str> = match state.transaction { .Some(t) => .Some(t.version.clone()), .None => .None }
+    let checked_at: Option<str> = match state.last_checked_at { .Some(ms) => .Some("$ms"), .None => .None }
+    let progress = match state.download_progress {
+        .Some(p) => core_app.json.Object.new()
+            .with("receivedBytes", core_app.json.u64(p.received_bytes))
+            .with("totalBytes", core_app.json.u64(p.total_bytes))
+            .into_value()
+        .None => core_app.json.null()
+    }
+    let source = if state.status != "unsupported" { "github-releases" } else { "flatpak" }
+    core_app.json.Object.new()
+        .with("status", core_app.json.string(state.status))
+        .with("currentVersion", core_app.json.string(core_app.version.APPLICATION_VERSION))
+        .with("availableVersion", core_app.json.opt_string(state.available_version))
+        .with("downloadedVersion", core_app.json.opt_string(downloaded_version))
+        .with("releaseUrl", core_app.json.opt_string(state.release_url))
+        .with("message", core_app.json.string(state.message))
+        .with("lastCheckedAt", core_app.json.opt_string(checked_at))
+        .with("downloadProgress", move progress)
+        .with("canCheck", core_app.json.bool(!is_one_of(state.status, POISONED) && state.status != "managed-pending" && state.status != "reboot-required"))
+        .with("canDownload", core_app.json.bool(is_one_of(state.status, ["available", "error", "downloaded"]) && has_key && is_new))
+        .with("canInstall", core_app.json.bool(is_one_of(state.status, INSTALLABLE) && state.downloaded.is_some()))
+        .with("exitRequired", core_app.json.bool(state.status == "awaiting-exit"))
+        .with("installVersion", core_app.json.opt_string(install_version))
+        .with("updateSource", core_app.json.string(source))
+        .with("signaturePolicy", core_app.json.string(if has_key { "ed25519-pinned" } else { "unconfigured-fail-closed" }))
+        .into_value()
+}
+
+priv fn transaction_file(staging_dir: str) -> str { core_app.update_apply.join(staging_dir, "active-apply.json") }
+
+priv fn forget_transaction(staging_dir: str) needs { std.sys.Fs } { let _ = try core_app.files.remove_file(transaction_file(staging_dir)) }
+
+/// The update that was handed over and not yet reported as finished.
+priv fn read_prepared_update(staging_dir: str) -> Option<core_app.update_apply.PreparedUpdate> needs { std.sys.Fs } fails { core_app.Failure } {
+    let found = try core_app.files.read_bounded(transaction_file(staging_dir), core_app.update_apply.MAXIMUM_MANIFEST_BYTES)
+    let bytes = match move found {
+        .Ok(.Some(bytes)) => move bytes
+        .Ok(.None) => fail core_app.Failure.new("Update metadata exceeded the size limit")
+        .Err(e) => {
+            if core_app.files.is_not_found(e) { return .None }
+            if e.kind is .IsDir { fail core_app.Failure.new("Could not read update metadata") }
+            fail core_app.Failure.new("Could not read update transaction: ${core_app.io_text(e)}")
+        }
+    }
+    let prepared = core_app.update_apply.parse_prepared(bytes) catch { _ => fail core_app.Failure.new("Persisted update transaction is malformed") }
+    if !core_app.update_apply.is_transaction(prepared) || parse_version(prepared.version).is_none() {
+        fail core_app.Failure.new("Persisted update transaction paths or version are invalid")
+    }
+    .Some(prepared)
+}
+
+priv fn save_prepared_update(staging_dir: str, prepared: core_app.update_apply.PreparedUpdate) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let temporary = core_app.update_apply.join(staging_dir, ".active-apply-${std.text.fmt_hex_u64(base.crypto.random_u64(), 16)}.part")
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 0o666) catch { e =>
+        fail core_app.Failure.new(core_app.io_text(e))
+    }
+    let destination = transaction_file(staging_dir)
+    let written = try {
+        std.sys.Fs.write_all(file, prepared.to_json().to_vec())?
+        core_app.files.sync_all(file)?
+    }
+    std.sys.Fs.close_quiet(move file)
+    let saved = try {
+        if written is .Err(e) { fail e.clone() }
+        if (try core_app.files.remove_file(destination)) is .Err(e) && !core_app.files.is_not_found(e) { fail e.clone() }
+        std.sys.Fs.rename(temporary, destination)?
+        core_app.files.sync_dir(staging_dir)?
+    }
+    if saved is .Err(e) {
+        let _ = try core_app.files.remove_file(temporary)
+        fail core_app.Failure.new(core_app.io_text(e))
+    }
+}
+
+/// Brings the state up to date with what the helper has written since.
+priv fn reconcile_transaction(mut state: State, staging_dir: str) needs { Host } {
+    let .Some(transaction) = state.transaction.clone() else { return }
+    let read = try core_app.update_apply.read_outcome(transaction.outcome_path)
+    let outcome = match read {
+        .Ok(.Some(outcome)) if outcome.version == transaction.version => outcome.clone()
+        .Ok(_) => {
+            state.finish("failed", "The update helper outcome is missing or does not match the prepared version.", staging_dir)
+            return
+        }
+        .Err(e) => {
+            state.finish("failed", e.message, staging_dir)
+            return
+        }
+    }
+    if outcome.status is .ManagedPending || outcome.status is .RebootRequired {
+        match try core_app.update_apply.recover_managed_update(transaction, outcome, core_app.version.APPLICATION_VERSION) {
+            .Ok(.Pending(message)) => state.set("managed-pending", message)
+            .Ok(.RebootRequired(message)) => state.set("reboot-required", message)
+            .Ok(.Finished(result)) => state.finish(if result.status is .Completed { "succeeded" } else { "failed" }, result.message, staging_dir)
+            .Err(e) => state.finish("failed", "Could not recover native update completion: $e", staging_dir)
+        }
+        return
+    }
+    let needs_helper = match outcome.status {
+        .WaitingForExit | .BackingUp | .Installing | .AwaitingStartup => true
+        .Prepared => state.status != "preparing"
+        _ => false
+    }
+    if needs_helper {
+        match try core_app.update_apply.helper_is_running(transaction) {
+            .Ok(true) => ()
+            .Ok(false) => {
+                state.finish("failed", "The update helper stopped before completing the transaction. OpenNOW will not close automatically.", staging_dir)
+                return
+            }
+            .Err(e) => {
+                state.finish("failed", "Could not confirm update helper ownership: $e", staging_dir)
+                return
+            }
+        }
+    }
+    match outcome.status {
+        .Prepared => state.set("preparing", outcome.message)
+        .WaitingForExit => state.set("awaiting-exit", outcome.message)
+        .BackingUp | .Installing => state.set("applying", outcome.message)
+        .AwaitingStartup => state.set("restarting", outcome.message)
+        .Completed => state.finish("succeeded", outcome.message, staging_dir)
+        .RolledBack => state.finish("rolled-back", outcome.message, staging_dir)
+        .Failed => state.finish("failed", outcome.message, staging_dir)
+        .ManagedPending => state.set("managed-pending", outcome.message)
+        .RebootRequired => state.set("reboot-required", outcome.message)
+    }
+}
+
+/// Reports how a transaction ended and forgets it, so the next start does not report it again.
+fn State.finish(mut state: State, status: str, message: str, staging_dir: str) needs { std.sys.Fs } {
+    state.set(status, message)
+    state.transaction = .None
+    if (try core_app.files.remove_file(transaction_file(staging_dir))) is .Err(e) && !core_app.files.is_not_found(e) {
+        state.message.push("; could not remove the completed update transaction: ${core_app.io_text(e)}")
+    }
+}
+
+priv fn restore_downloaded_status(mut state: State) {
+    let .Some(downloaded) = state.downloaded.clone() else { return }
+    state.set("downloaded", "OpenNOW ${downloaded.version} remains downloaded and verified. Ready to install.")
+}
+
+priv fn update_highlights(mut state: State, latest: Option<Release>) {
+    let .Some(release) = latest else {
+        state.notes_version = .None
+        state.release_url = .Some(RELEASES_PAGE)
+        state.notes = .Some("No published releases were found for this update channel.")
+        return
+    }
+    state.notes_version = .Some(core_app.update_apply.without_v(release.tag_name))
+    state.release_url = .Some(if trusted_release_url(release.html_url) { release.html_url.clone() } else { RELEASES_PAGE })
+    let body = core_app.text.trimmed(release.body ?? "")
+    state.notes = .Some(if body.is_empty() { "No release notes were published for this release." } else { core_app.text.take_chars(body, MAXIMUM_NOTES) })
+}
+
+priv fn manifest_matches_release(manifest: core_app.update_apply.UpdateManifest, available: AvailableUpdate) -> bool {
+    let .Some(version) = parse_version(manifest.version) else { return false }
+    parse_version(available.version) == .Some(version) && manifest.asset == available.asset.name && manifest.size == available.asset.size
+        && manifest.size > 0 && manifest.size <= core_app.update_apply.MAXIMUM_UPDATE_BYTES
+}
+
+priv fn download_percent(received_bytes: u64, total_bytes: u64) -> u64 {
+    if total_bytes == 0 { return 0 }
+    std.num.min(received_bytes, total_bytes) * 100 / total_bytes
+}
+
+/// Writes the package to `path` and checks its size and hash. `read` appends the next part and answers
+/// its length, 0 at the end, or `None` when the connection broke.
+priv fn write_verified_asset(
+    path: str,
+    manifest: core_app.update_apply.UpdateManifest,
+    read: (mut std.bytes.Bytes) -> Option<u64>,
+    progress: u64 -> (),
+) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666) catch { e =>
+        fail core_app.Failure.new("Could not create the staged update: ${core_app.io_text(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move output)
+    let (total, digest) = receive(output, manifest.size, read, progress)?
+    core_app.files.sync_all(output) catch { e => fail core_app.Failure.new("Could not flush the staged update: ${core_app.io_text(e)}") }
+    if total != manifest.size || digest != std.text.ascii_lower_str(manifest.sha256) {
+        fail core_app.Failure.new("Update package hash or size did not match signed metadata")
+    }
+}
+
+/// Copies what `read` gives into `output`, up to `size` bytes, and answers its length and hash.
+priv fn receive(output: std.os.Fd, size: u64, read: (mut std.bytes.Bytes) -> Option<u64>, progress: u64 -> ()) -> (u64, str) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let hasher = base.crypto.Hasher.new(.Sha256)
+    errdefer core_app.update_apply.discard_hasher(move hasher)
+    let total: u64 = 0
+    let buffer = std.bytes.Bytes.with_capacity(DOWNLOAD_CHUNK)
+    loop {
+        buffer.clear()
+        let count = read(mut buffer) ?? fail core_app.Failure.new("Update download ended unexpectedly")
+        if count == 0 { break }
+        total += count
+        if total > size || total > core_app.update_apply.MAXIMUM_UPDATE_BYTES {
+            fail core_app.Failure.new("Update download exceeded its signed size")
+        }
+        hasher.update(buffer)
+        std.sys.Fs.write_all(output, buffer) catch { e => fail core_app.Failure.new("Could not write the staged update: ${core_app.io_text(e)}") }
+        progress(total)
+        continue
+    }
+    (total, base.crypto.Hasher.finish_hex(move hasher))
+}
+
+/// Checks the staged package once more, right before it is handed over.
+priv fn verify_downloaded_file(downloaded: DownloadedUpdate) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let beside = core_app.update_apply.parent(downloaded.path, "The staged update manifest could not be read")?
+    let path = core_app.update_apply.join(beside, "${downloaded.asset_name}.manifest.json")
+    let read = core_app.files.read_bounded(path, core_app.update_apply.MAXIMUM_MANIFEST_BYTES) catch { e =>
+        fail core_app.Failure.new(if e.kind is .IsDir { "Could not read update metadata" } else { "The staged update manifest could not be read" })
+    }
+    let .Some(bytes) = move read else { fail core_app.Failure.new("Update metadata exceeded the size limit") }
+    let manifest = core_app.update_apply.verify_signed_manifest(bytes)?
+    if core_app.update_apply.without_v(manifest.version) != downloaded.version || manifest.asset != downloaded.asset_name
+        || manifest.size != downloaded.size || std.text.ascii_lower_str(manifest.sha256) != std.text.ascii_lower_str(downloaded.sha256) {
+        fail core_app.Failure.new("The staged update package changed after verification")
+    }
+    core_app.update_apply.verify_package(downloaded.path, manifest)?
+}
+
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes)?
+}
+
+/// The body, refused once it passes `maximum` bytes. Every part gets the request's full timeout.
+priv fn read_bounded(mut response: base.http.Response, maximum: u64) -> Vec<u8> needs { base.net.Online } fails { core_app.Failure } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count = response.read(mut bytes, 65536, never) catch { _ => fail core_app.Failure.new("Could not read update metadata") }
+        if bytes.len() > maximum { fail core_app.Failure.new("Update metadata exceeded the size limit") }
+        if count == 0 { break }
+        continue
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn friendly_network_error(value: str) -> str {
+    let lower = std.text.ascii_lower_str(value)
+    if lower.contains("timeout") || lower.contains("connect") || lower.contains("dns") {
+        "Unable to reach GitHub Releases right now."
+    } else {
+        "Update check failed."
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }

@@ -1,0 +1,286 @@
+/// Reads the DESCRIBE body: `main ;; signed features || upstream`.
+namespace engine.rtsp
+
+pub const MAX_NVST_VIDEO_PEER_PORTS: u16 = 16
+
+/// The part of DESCRIBE before `||`, which is the only part that applies to this client.
+priv fn downstream(sdp: str) -> str { engine.text.before(sdp, "||") }
+
+/// The first SDP document of `downstream`, without the signed features.
+priv fn main_document(sdp: str) -> str { engine.text.before(downstream(sdp), ";;") }
+
+/// Every trimmed line of `downstream`, across its `;;` sections.
+priv fn downstream_lines(sdp: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for section in std.text.split(downstream(sdp), ";;") {
+        out.append_move(move engine.text.trimmed_lines(section))
+    }
+    out
+}
+
+priv fn has_prefix_ignore_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(std.text.byte(s, i)) != std.text.ascii_lower(std.text.byte(prefix, i)) { return false }
+    }
+    true
+}
+
+/// The last non-empty value of `a=x-nv-NAME:` or `a=NAME:`, matched without case.
+pub fn sdp_attribute(sdp: str, name: str) -> Option<str> {
+    let prefixes: Vec<str> = ["a=x-nv-$name:", "a=$name:"]
+    let found: Option<str> = .None
+    for line in downstream_lines(sdp) {
+        for prefix in prefixes {
+            if !has_prefix_ignore_case(line, prefix) { continue }
+            let value = engine.text.trim(engine.text.cut(line, prefix.len(), line.len()))
+            if value.len() > 0 {
+                found = .Some(value)
+                break
+            }
+        }
+    }
+    found
+}
+
+/// The first whitespace-separated word of `s`, or nothing.
+priv fn first_word(s: str) -> str {
+    let words = engine.text.words(s)
+    if words.len() > 0 { words[0].clone() } else { "" }
+}
+
+/// The `a=control:` value of the first `kind` media section that names a stream.
+pub fn media_control(sdp: str, kind: str) -> Option<str> {
+    let current: str = ""
+    for line in engine.text.trimmed_lines(main_document(sdp)) {
+        if engine.text.strip_prefix(line, "m=") is .Some(media) {
+            current = first_word(media)
+            continue
+        }
+        if !std.text.eq_ignore_ascii_case(current, kind) { continue }
+        if engine.text.strip_prefix(line, "a=control:") is .Some(value) {
+            if value != "*" && value != "" { return .Some(value.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn control_shape(value: str) -> str {
+    let lower = std.text.ascii_lower_str(value)
+    if value == "*" || value == "" { "empty" }
+    else if lower.starts_with("rtsps://") || lower.starts_with("rtsp://") { "absolute-url" }
+    else if lower.starts_with("streamid=") { "relative-streamid" }
+    else { "other" }
+}
+
+/// The media layout of DESCRIBE for the log, without addresses, keys or stream names.
+pub fn describe_media_shape(sdp: str) -> str {
+    let sections: Vec<str> = []
+    let control_count: u64 = 0
+    let connection_present = false
+    let in_video = false
+    let video_control: str = "absent"
+    for line in engine.text.trimmed_lines(main_document(sdp)) {
+        if engine.text.strip_prefix(line, "m=") is .Some(media) {
+            let words = engine.text.words(media)
+            let kind: str = "other"
+            if words.len() > 0 {
+                for known in ["video", "audio", "application"] {
+                    if std.text.eq_ignore_ascii_case(words[0], known) { kind = known.clone() }
+                }
+            }
+            let port: str = "?"
+            if words.len() > 1 {
+                if engine.text.parse_u16(words[1]) is .Some(n) { port = "$n" }
+            }
+            in_video = kind == "video"
+            sections.push("$kind/$port")
+        } else if line.starts_with("c=") {
+            connection_present = true
+        } else if engine.text.strip_prefix(line, "a=control:") is .Some(value) {
+            control_count += 1
+            if in_video && video_control == "absent" { video_control = control_shape(value) }
+        }
+    }
+    let joined = std.text.join(sections, ",")
+    "sections=[$joined] connection_present=$connection_present control_count=$control_count video_control=$video_control"
+}
+
+/// `ri.hidDeviceMask`, in hex when it is prefixed or holds a letter. Anything unreadable is 0.
+pub fn parse_hid_device_mask(value: str) -> u32 {
+    let trimmed = engine.text.trim(value)
+    let radix: u8 = 10
+    let digits = trimmed.clone()
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        radix = 16
+        digits = engine.text.cut(trimmed, 2, trimmed.len())
+    } else {
+        let hex = false
+        let alpha = false
+        for i in 0..trimmed.len() {
+            let c = std.text.byte(trimmed, i)
+            if std.text.is_ascii_hexdigit(c) { hex = true }
+            if std.text.is_ascii_alpha(c) { alpha = true }
+        }
+        if hex && alpha { radix = 16 }
+    }
+    let mask: u64 = std.num.parse_u64_radix(digits, radix) ?? 0
+    if mask <= std.u32.MAX.to_u64() { mask.to_u32() } else { 0 }
+}
+
+/// `general.maxQosMessagesSize`, capped to what this client sends. A value that is present but
+/// unusable is an error, never a guess.
+pub fn qos_messages_size(sdp: str, minimum: u64, maximum: u64) -> Option<u64> fails { NvstRtspError } {
+    let selected: Option<(bool, str)> = .None
+    for line in downstream_lines(sdp) {
+        let .Some(attribute) = engine.text.strip_prefix(line, "a=") else { continue }
+        let (name, value) = engine.text.split_once_either(attribute, ':', '=') ?? (attribute.clone(), "")
+        if !std.text.eq_ignore_ascii_case(name, "x-nv-general.maxQosMessagesSize")
+            && !std.text.eq_ignore_ascii_case(name, "general.maxQosMessagesSize") { continue }
+        let colon = name.len() < attribute.len() && std.text.byte(attribute, name.len()) == ':'
+        selected = .Some((colon, engine.text.trim(value)))
+    }
+    let .Some((colon, value)) = selected else { return .None }
+    let offered: Option<u64> = if colon && engine.text.all_digits(value) { engine.text.parse_u64(value) } else { .None }
+    let .Some(size) = offered else {
+        fail NvstRtspError.new("nvst-qos-message-size-invalid", "Server advertised a malformed QoS message size")
+    }
+    if size < minimum {
+        fail NvstRtspError.new(
+            "nvst-qos-message-size-unsupported",
+            "Server QoS message size cannot hold a complete frame report",
+        )
+    }
+    .Some(std.num.min(size, maximum))
+}
+
+priv fn official_video_setup_control(control: str) -> str {
+    if has_prefix_ignore_case(control, "streamid=video/") && std.text.count(control, "/") == 1 { "$control/0" }
+    else { control.clone() }
+}
+
+priv fn trim_slashes(s: str, ends: bool) -> str {
+    let from: u64 = 0
+    let to: u64 = s.len()
+    if ends { while to > 0 && std.text.byte(s, to - 1) == '/' { to -= 1 } }
+    else { while from < to && std.text.byte(s, from) == '/' { from += 1 } }
+    engine.text.cut(s, from, to)
+}
+
+/// The SETUP targets to try for the video stream, most official first.
+pub fn video_setup_candidates(control: str, target: str) -> Vec<str> {
+    let candidates: Vec<str> = [official_video_setup_control(control)]
+    if candidates[0] != control { candidates.push(control.clone()) }
+    for index in 0..candidates.len() {
+        let relative = candidates[index].clone()
+        if has_prefix_ignore_case(relative, "rtsps://") || has_prefix_ignore_case(relative, "rtsp://") { continue }
+        let absolute = "${trim_slashes(target, true)}/${trim_slashes(relative, false)}"
+        if !candidates.contains(absolute) { candidates.push(absolute) }
+    }
+    candidates
+}
+
+/// The address and port range a SETUP `Transport` header names.
+@derive(Eq, Show)
+pub struct VideoPeer {
+    pub ip: str
+    pub port: u16
+    pub port_end: u16
+}
+
+pub fn parse_video_peer(transport: str) -> Option<VideoPeer> {
+    let ip: Option<str> = .None
+    let ports: Option<(u16, u16)> = .None
+    for part in std.text.split(std.text.replace(transport, ",", ";"), ";") {
+        let .Some((name, raw)) = engine.text.split_once(engine.text.trim(part), "=") else { continue }
+        let value = engine.text.trim(raw)
+        if std.text.eq_ignore_ascii_case(name, "source") {
+            ip = .Some(value)
+        } else if std.text.eq_ignore_ascii_case(name, "X-GS-ServerPort") {
+            let (first_text, last_text) = engine.text.split_once(value, "-") ?? (value.clone(), value.clone())
+            let .Some(first) = engine.text.parse_u16(first_text) else { return .None }
+            if first == 0 { return .None }
+            let last = engine.text.parse_u16(last_text) ?? first
+            if last < first || last - first >= MAX_NVST_VIDEO_PEER_PORTS { last = first }
+            ports = .Some((first, last))
+        }
+    }
+    let .Some(address) = ip else { return .None }
+    let .Some((port, port_end)) = ports else { return .None }
+    .Some(VideoPeer { ip: address, port, port_end })
+}
+
+/// `value + 1` in hex of any length, or nothing when `value` is not hex.
+pub fn increment_hex(value: str) -> Option<str> {
+    if value.len() == 0 { return .None }
+    for i in 0..value.len() {
+        if !std.text.is_ascii_hexdigit(std.text.byte(value, i)) { return .None }
+    }
+    let end: u64 = value.len()
+    while end > 0 && std.text.ascii_lower(std.text.byte(value, end - 1)) == 'f' { end -= 1 }
+    let zeros = std.text.repeat("0", value.len() - end)
+    if end == 0 { return .Some("1$zeros") }
+    let digit = std.text.byte(value, end - 1)
+    let next: u8 = if digit == '9' { 'a' } else { std.text.ascii_lower(digit) + 1 }
+    let out = engine.text.cut(value, 0, end - 1)
+    out.push(std.text.from_scalar(next.to_u32()))
+    .Some("$out$zeros")
+}
+
+/// The remote ICE user name for the ping version SETUP selected.
+pub fn resolve_remote_ufrag(
+    ping_payload: Option<str>,
+    described_ufrag: Option<str>,
+    bundle_username: Option<str>,
+    ping_version: u8,
+) -> Option<str> {
+    if ping_version == 6 {
+        if bundle_username is .Some(username) { return .Some(username.clone()) }
+    }
+    if ping_payload is .Some(payload) {
+        if increment_hex(payload) is .Some(next) { return .Some(next.clone()) }
+        if std.text.eq_ignore_ascii_case(payload, "PING") || ping_version == 6 { return .Some(payload.clone()) }
+    }
+    described_ufrag.clone()
+}
+
+/// The bundle NAT-traversal user name: the server's fragment followed by its bundle port.
+pub fn bundle_natt_username(sdp: str) -> Option<str> {
+    let first = sdp_attribute(sdp, "general.iceUsernameFragment")
+    let either = if first is .Some(_) { first } else { sdp_attribute(sdp, "general.iceUserNameFragmentV2") }
+    let .Some(ufrag) = either else { return .None }
+    let .Some(port_value) = sdp_attribute(sdp, "general.serverBundlePort") else { return .None }
+    let .Some(port) = engine.text.parse_u16(port_value) else { return .None }
+    if port == 0 { return .None }
+    let username = "$ufrag$port"
+    if username.len() > 256 { return .None }
+    for i in 0..ufrag.len() {
+        let c = std.text.byte(ufrag, i)
+        if c <= ' ' || c > '~' || c == ':' { return .None }
+    }
+    .Some(username)
+}
+
+/// The media key. There is no `Show`: a key must never reach a log.
+@derive(Eq)
+pub struct RuntimeKey {
+    pub key_hex: str
+    pub key_id: u32
+}
+
+/// The SRTP key DESCRIBE carries, when it is a whole 256-bit key with an id.
+pub fn runtime_key(sdp: str) -> Option<RuntimeKey> {
+    let .Some(key) = sdp_attribute(sdp, "runtime.encryptionKey") else { return .None }
+    if key.len() != 64 { return .None }
+    for i in 0..key.len() {
+        if !std.text.is_ascii_hexdigit(std.text.byte(key, i)) { return .None }
+    }
+    let .Some(id) = sdp_attribute(sdp, "runtime.encryptionKeyId") else { return .None }
+    let .Some(raw) = engine.text.parse_i64(id) else { return .None }
+    .Some(RuntimeKey { key_hex: std.text.ascii_upper_str(key), key_id: raw.to_u32() })
+}
+
+/// Whether the server takes microphone audio on the bundle.
+pub fn negotiate_microphone(describe: str) -> bool {
+    (sdp_attribute(describe, "general.rtcMicOnNativeBundle") ?? "") == "1"
+}

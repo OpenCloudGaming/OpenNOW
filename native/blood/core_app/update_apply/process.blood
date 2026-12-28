@@ -1,0 +1,289 @@
+namespace core_app.update_apply
+
+/// Why an updated application is not running, and whether putting the old one back is safe.
+enum RestartFailure {
+    RollbackSafe(str)
+    ProcessesMayBeRunning(str)
+}
+
+fn RestartFailure.message(failure: RestartFailure) -> str {
+    match failure { .RollbackSafe(text) => text.clone(), .ProcessesMayBeRunning(text) => text.clone() }
+}
+
+@derive(Copy, Eq)
+enum ChildPlace {
+    SameGroup
+    OwnGroup
+    OwnSession
+}
+
+struct Program {
+    path: str
+    args: Vec<str>
+    directory: str
+    environment: Option<Vec<str>>
+}
+
+/// Starts a program that reads nothing. `output` is where its two output streams go.
+priv fn start(program: Program, place: ChildPlace, output: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program.path)
+    command.args = program.args.clone()
+    command.cwd = program.directory.clone()
+    command.env = program.environment.clone()
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: output.clone()
+        stderr: output.clone()
+        own_group: place == .OwnGroup
+        reset_sigpipe: true
+        detached: place == .OwnSession
+    })?
+}
+
+/// Lets a child live on without this process.
+priv fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(refused) => {
+            let std.sys.IoDetachError { child, error: _ } = move refused
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+priv fn has_exited(mut child: std.sys.IoChild) -> bool fails { core_app.Failure } {
+    let status = child.try_wait() catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    status.is_some()
+}
+
+/// This process's environment without `removed`, then with `added`.
+priv fn environment_with(removed: [str], added: [(str, str)]) -> Vec<str> needs { std.sys.ProcSys } {
+    let out: Vec<str> = []
+    for entry in std.sys.inherited_env() {
+        let dropped = false
+        for name in removed { dropped = dropped || names_variable(entry, name) }
+        for pair in added { dropped = dropped || names_variable(entry, pair.0) }
+        if !dropped { out.push(entry.clone()) }
+    }
+    for pair in added { out.push("${pair.0}=${pair.1}") }
+    out
+}
+
+priv fn names_variable(entry: str, name: str) -> bool {
+    if entry.len() <= name.len() || entry.byte(name.len()) != '=' { return false }
+    for i in 0..name.len() {
+        let a = entry.byte(i)
+        let b = name.byte(i)
+        if a != b && !(std.os.target() is .Windows && std.text.ascii_lower(a) == std.text.ascii_lower(b)) { return false }
+    }
+    true
+}
+
+priv fn pause(milliseconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(milliseconds)) }
+
+priv fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
+
+/// An updated application this process started, with everything it starts in turn.
+struct OwnedApplication {
+    child: std.sys.IoChild
+    identity: ProcessIdentity
+    job: u64
+}
+
+fn OwnedApplication.start(program: Program) -> OwnedApplication needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sys } fails { RestartFailure } {
+    // On Windows `job` is what keeps the application together. A group there would also end it with this process.
+    let place: ChildPlace = if std.os.target() is .Windows { .SameGroup } else { .OwnGroup }
+    let child = start(program, place, .Null) catch { e =>
+        fail RestartFailure.RollbackSafe("Updated application could not start: ${core_app.io_text(e)}")
+    }
+    let pid = child.pid()
+    let job: u64 = 0
+    let captured = try {
+        if std.os.target() is .Windows { job = assign_job(pid)? }
+        captured_identity(pid)?
+    }
+    match move captured {
+        .Ok(identity) => OwnedApplication { child: move child, identity, job }
+        .Err(e) => {
+            let failure = failed_start(mut child, pid, e.message)
+            if job != 0 { close_job(job) }
+            let_go(move child)
+            fail failure
+        }
+    }
+}
+
+/// Whether `process` runs as part of this application.
+fn OwnedApplication.owns(application: OwnedApplication, process: ProcessIdentity) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    if !process.is_running()? || process.started < application.identity.started { return false }
+    if std.os.target() is .Windows { job_contains(application.job, process.pid)? } else { process.group == application.identity.group }
+}
+
+fn OwnedApplication.stop(mut application: OwnedApplication) needs { std.sys.Fs, std.sys.Clock, Sys } fails { core_app.Failure } {
+    let identity = application.identity.clone()
+    if std.os.target() is .Windows {
+        stop_job(application.job)?
+    } else {
+        if capture(identity.pid)? is .Some(current) && (current.started != identity.started || current.boot_id != identity.boot_id) {
+            fail core_app.Failure.new("Updated application process identity was reused; refusing group shutdown")
+        }
+        kill_group(identity.group)?
+    }
+    let started = std.sys.Clock.now()
+    loop {
+        let exited = has_exited(mut application.child)?
+        let descendants = if std.os.target() is .Windows { job_is_active(application.job)? } else { group_is_running(identity.group)? }
+        if exited && !descendants { return }
+        if elapsed_ms(started) > 10_000 {
+            fail core_app.Failure.new("Could not stop all updated application processes before rollback")
+        }
+        pause(50)
+        continue
+    }
+}
+
+/// Gives the application up without stopping it.
+fn OwnedApplication.release(move application: OwnedApplication) needs { std.sys.Process, Sys } {
+    let OwnedApplication { child, identity: _, job } = move application
+    if job != 0 { close_job(job) }
+    let_go(move child)
+}
+
+/// Stops a child whose start could not be completed, and says whether that is certain.
+priv fn failed_start(mut child: std.sys.IoChild, pid: u32, error: str) -> RestartFailure needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sys } {
+    match try stop_failed_start(mut child, pid) {
+        .Ok(_) => .RollbackSafe(error.clone())
+        .Err(cleanup) => .ProcessesMayBeRunning("$error; startup cleanup failed: $cleanup")
+    }
+}
+
+priv fn stop_failed_start(mut child: std.sys.IoChild, pid: u32) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { kill_group(pid)? }
+    if !has_exited(mut child)? {
+        let killed = try std.sys.Process.kill(pid.to_u64(), SIGKILL)
+        if killed is .Err(e) && !has_exited(mut child)? { fail core_app.Failure.new(errno_text(e)) }
+    }
+    let started = std.sys.Clock.now()
+    loop {
+        let exited = has_exited(mut child)?
+        let descendants = if std.os.target() is .Windows { false } else { group_is_running(pid)? }
+        if exited && !descendants { return }
+        if elapsed_ms(started) >= 10_000 { fail core_app.Failure.new("Failed startup process tree did not stop before the deadline") }
+        pause(50)
+        continue
+    }
+}
+
+priv const SIGKILL: i32 = 9
+
+priv fn kill_group(group: u32) needs { Sys } fails { core_app.Failure } {
+    let _ = Sys.kill(-group.to_i32(), SIGKILL) catch { e => {
+        if e.code != std.os.ESRCH { fail core_app.Failure.new(errno_text(e)) }
+        0i32
+    } }
+}
+
+fn captured_identity(pid: u32) -> ProcessIdentity needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    capture(pid)? ?? fail core_app.Failure.new("Process $pid is not running")
+}
+
+fn ProcessIdentity.matches_executable(identity: ProcessIdentity, executable: str) needs { std.sys.Fs } fails { core_app.Failure } {
+    if !same_path(canonical(executable)?, identity.executable) {
+        fail core_app.Failure.new("Application process does not match its trusted executable")
+    }
+}
+
+fn ProcessIdentity.is_running(identity: ProcessIdentity) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    capture(identity.pid)? is .Some(current) && current.started == identity.started && current.boot_id == identity.boot_id
+}
+
+priv fn wait_for_exit(processes: [ProcessIdentity], timeout_ms: u64) needs { std.sys.Fs, std.sys.Clock, Sys } fails { core_app.Failure } {
+    let started = std.sys.Clock.now()
+    loop {
+        let running = false
+        for process in processes { if process.is_running()? { running = true } }
+        if !running { return }
+        if elapsed_ms(started) >= timeout_ms {
+            fail core_app.Failure.new("Timed out waiting for the original application and core to exit")
+        }
+        pause(100)
+        continue
+    }
+}
+
+/// Whether anything an earlier helper started is still running.
+priv fn owned_tree_is_running(identity: ProcessIdentity) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    match std.os.target() {
+        .Linux => if boot_id()? != identity.boot_id { false } else { group_is_running(identity.group)? }
+        .Windows => identity.is_running()?
+        _ => group_is_running(identity.group)?
+    }
+}
+
+/// The process with this pid, or `None` when there is none or it has already ended.
+priv fn capture(pid: u32) -> Option<ProcessIdentity> needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    match std.os.target() {
+        .Linux => capture_linux(pid)?
+        .MacOs => capture_macos(pid)?
+        .Windows => capture_windows(pid)?
+        _ => fail core_app.Failure.new("Updates cannot identify processes on this system")
+    }
+}
+
+priv fn group_is_running(group: u32) -> bool needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    match std.os.target() {
+        .Linux => group_is_running_linux(group)?
+        .MacOs => group_is_running_macos(group)?
+        _ => fail core_app.Failure.new("Updates cannot follow process groups on this system")
+    }
+}
+
+priv fn capture_linux(pid: u32) -> Option<ProcessIdentity> needs { std.sys.Fs } fails { core_app.Failure } {
+    let .Some(stat) = read_if_present("/proc/$pid/stat")? else { return .None }
+    let fields = stat_fields(stat) ?? fail core_app.Failure.new("Invalid process identity")
+    if !fields.is_empty() && fields[0] == "Z" { return .None }
+    if fields.len() < 20 { fail core_app.Failure.new("Missing process start identity") }
+    let started = std.text.parse_u64(fields[19]) catch { _ => fail core_app.Failure.new("Invalid process start identity") }
+    let link = try std.sys.Fs.read_link("/proc/$pid/exe")
+    let executable = match link {
+        .Ok(path) => path.clone()
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail core_app.Failure.new(core_app.io_text(e))
+        }
+    }
+    let group = core_app.text.parse_u32(fields[2]) ?? fail core_app.Failure.new("Invalid process group")
+    .Some(ProcessIdentity { pid, started, executable, group, boot_id: boot_id()? })
+}
+
+priv fn group_is_running_linux(group: u32) -> bool needs { std.sys.Fs } fails { core_app.Failure } {
+    let listing = std.sys.Fs.list("/proc") catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    for entry in listing {
+        let number: Option<u64> = try std.text.parse_u64(entry.name)
+        if number is .None { continue }
+        let .Ok(.Some(stat)) = try read_if_present("/proc/${entry.name}/stat") else { continue }
+        let .Some(fields) = stat_fields(stat) else { continue }
+        if fields.len() > 2 && fields[0] != "Z" && core_app.text.parse_u32(fields[2]) is .Some(found) && found == group { return true }
+    }
+    false
+}
+
+/// The fields after the process name, which may itself hold spaces and brackets.
+priv fn stat_fields(stat: str) -> Option<Vec<str>> {
+    let end = std.text.rfind(stat, ")") catch { std.NotFound => return .None }
+    .Some(std.text.split_whitespace(stat[end + 1..].clone()))
+}
+
+priv fn boot_id() -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    let text = read_if_present("/proc/sys/kernel/random/boot_id")? ?? fail core_app.Failure.new("No such file or directory (os error 2)")
+    core_app.text.trimmed(text)
+}
+
+priv fn read_if_present(path: str) -> Option<str> needs { std.sys.Fs } fails { core_app.Failure } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, path } => fail core_app.Failure.new(core_app.io_text(std.sys.io(kind, path)))
+        std.Malformed { .. } => fail core_app.Failure.new("stream did not contain valid UTF-8")
+    }
+    .Some(text)
+}

@@ -1,0 +1,139 @@
+/// The GraphQL documents and variables the catalog sends, built from `queries.blood`.
+namespace core_gfn.gfn.catalog
+
+const LIBRARY_ORDER: str = "variants.gfn.library.lastPlayedDate:DESC,computedValues.libraryAddedDate:DESC,sortName:ASC"
+pub const STORE_ORDER: str = "itemMetadata.relevance:DESC,sortName:ASC"
+
+/// `{"query":..,"variables":..}`, the body of every catalog request.
+pub fn graphql_body(query: str, move variables: core_app.json.Value) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("query", core_app.json.string(query))
+        .with("variables", move variables)
+        .into_value()
+}
+
+/// How an exact game lookup names the game.
+pub enum GameLookup {
+    App(str)
+    /// The variant's id as the GraphQL `Int` it has to be.
+    Variant(i64)
+}
+
+/// The exact-game query. It leaves out campaign ids, which have failed on their own, and adds the
+/// languages and description only the detail view shows.
+pub fn exact_game_query(lookup: GameLookup) -> str {
+    let from = (STORE_BROWSE_QUERY.find("    items {") ?? 0) + "    items {".len()
+    let selection = STORE_BROWSE_QUERY[from..STORE_BROWSE_QUERY.len() - "  }\n}".len()].clone()
+    let described = selection.replace("id title developerName", "shortDescription computedValues { paymentModels { __typename } } id title developerName")
+    let trimmed = described.replace("itemMetadata { campaignIds }", "")
+    let fields = trimmed.replace("status\n          features", "status\n          supportedLanguages { language ... on GfnLanguageSettings { availableFeatures setMethod } }\n          features")
+    let list = match lookup { .App(_) => "appIds", .Variant(_) => "variantIds" }
+    let kind = match lookup { .App(_) => "String", .Variant(_) => "Int" }
+    "query OpenNowGame($$vpcId:String!,$$locale:String!,$$ids:[$kind]!) { apps(vpcId:$$vpcId,language:$$locale,$list:$$ids) { items { $fields } }"
+}
+
+pub fn exact_game_variables(vpc: str, lookup: GameLookup) -> core_app.json.Value {
+    let id: core_app.json.Value = match lookup { .App(app) => core_app.json.string(app), .Variant(variant) => core_app.json.i64(variant) }
+    core_app.json.Object.new()
+        .with("ids", core_app.json.array([move id]))
+        .with("locale", core_app.json.string("en_US"))
+        .with("vpcId", core_app.json.string(vpc))
+        .into_value()
+}
+
+pub fn library_variables(vpc: str, count: u64, cursor: str) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("cursor", core_app.json.string(cursor))
+        .with("fetchCount", core_app.json.u64(count))
+        .with("filters", core_app.json.literal(r#"{"variants":{"gfn":{"library":{"status":{"notEquals":"NOT_OWNED"}}}}}"#))
+        .with("locale", core_app.json.string("en_US"))
+        .with("sortString", core_app.json.string(LIBRARY_ORDER))
+        .with("vpcId", core_app.json.string(vpc))
+        .into_value()
+}
+
+/// A Store page. `search` is empty when browsing.
+pub fn store_variables(vpc: str, count: u64, page: core_gfn.store_catalog_page.PageRequest, sort: str, filters: core_app.json.Value) -> core_app.json.Value {
+    let variables = core_app.json.Object.new()
+        .with("cursor", core_app.json.string(page.cursor))
+        .with("fetchCount", core_app.json.u64(count))
+        .with("filters", filters.clone())
+        .with("locale", core_app.json.string("en_US"))
+        .into_value()
+    if !page.search.is_empty() { variables.set("searchString", core_app.json.string(page.search)) }
+    variables.set("sortString", core_app.json.string(sort))
+    variables.set("vpcId", core_app.json.string(vpc))
+    variables
+}
+
+pub fn panel_variables(vpc: str, panel: str) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("locale", core_app.json.string("en_US"))
+        .with("panelNames", core_app.json.array([core_app.json.string(panel)]))
+        .with("vpcId", core_app.json.string(vpc))
+        .into_value()
+}
+
+pub fn store_games_variables(vpc: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("locale", core_app.json.string("en_US")).with("vpcId", core_app.json.string(vpc)).into_value()
+}
+
+/// The query of a definitions section: `stores`, `genres` or `subscriptions`.
+pub fn definitions_query(section: str) -> str {
+    let fields = match section { "stores" => STORE_FIELDS, "genres" => GENRE_FIELDS, _ => SUBSCRIPTION_FIELDS }
+    "query OpenNowDefinitions($$locale:String!) { $fields }"
+}
+
+/// The body that asks for the languages games support. It has no variables.
+pub fn languages_body() -> core_app.json.Value {
+    core_app.json.Object.new().with("query", core_app.json.string(LANGUAGES_QUERY)).into_value()
+}
+
+pub fn locale_variables() -> core_app.json.Value {
+    core_app.json.Object.new().with("locale", core_app.json.string("en_US")).into_value()
+}
+
+/// The filter of a Store page: the merged expression of the option `id` in the server's definitions.
+pub fn filter_named(definitions: core_app.json.Value, id: str) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let groups = definitions.index("items")
+    if groups.is_array() {
+        for g in 0..groups.len() {
+            let options = groups.index_at(g).index("options")
+            if !options.is_array() { continue }
+            for o in 0..options.len() {
+                let option = options.index_at(o)
+                if !option.index("id").is_str(id) { continue }
+                if option.index("expression").is_object() { return option.index("expression").to_value() }
+                fail core_gfn.gfn.ServiceError.invalid("The server filter expression is unavailable")
+            }
+        }
+    }
+    fail core_gfn.gfn.ServiceError.invalid("The server filter expression is unavailable")
+}
+
+/// The sort order `id` in the server's definitions.
+pub fn sort_named(definitions: core_app.json.Value, id: str) -> str fails { core_gfn.gfn.ServiceError } {
+    let orders = definitions.index("sortOrders")
+    if orders.is_array() {
+        for i in 0..orders.len() {
+            if !orders.index_at(i).index("id").is_str(id) { continue }
+            let order = orders.index_at(i).index("orderBy").str_or("")
+            if order.is_empty() || order.len() > 1024 { break }
+            return order
+        }
+    }
+    fail core_gfn.gfn.ServiceError.invalid("The server sort expression is unavailable")
+}
+
+/// The languages of `overallGfnSupportedLanguages`, each once.
+pub fn supported_languages(payload: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let items = payload.index("data").index("overallGfnSupportedLanguages")
+    if !items.is_array() || items.len() == 0 || items.len() > 512 { fail core_gfn.catalog_types.invalid_metadata() }
+    let languages: Vec<str> = []
+    for i in 0..items.len() {
+        let language = items.index_at(i).index("language").str_or("")
+        if !core_app.language.valid_game_language(language) { fail core_gfn.catalog_types.invalid_metadata() }
+        if !languages.contains(language) { languages.push(move language) }
+    }
+    core_app.json.strings(languages)
+}

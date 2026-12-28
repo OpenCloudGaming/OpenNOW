@@ -1,0 +1,11 @@
+namespace webrtc.crypto
+
+/// Why DTLS or a cipher failed. The text names the OpenSSL call and its error code, never key material.
+@derive(Eq)
+pub enum DtlsError { Crypto(str), Closed }
+
+impl std.Show for DtlsError {
+    fn show(x: DtlsError, mut s: str) {
+        match x { .Crypto(msg) => { s.push(msg) }, .Closed => { s.push("DTLS connection is closed") } }
+    }
+}

@@ -1,0 +1,205 @@
+namespace webrtc.sctp.proto
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+/// Reads one chunk and checks that it is written the same way.
+priv fn round_trip(text: str) -> bool {
+    let raw = hex(text)
+    match try Chunk.parse(raw, 0) {
+        .Ok(c) => {
+            let out: Vec<u8> = []
+            c.write(raw, mut out)
+            out == raw
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn refused(text: str) -> bool { (try Chunk.parse(hex(text), 0)).is_err() }
+
+priv fn written(c: Chunk) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.write([], mut out)
+    out
+}
+
+test "abort chunk keeps one error cause" {
+    let raw = written(.Abort([ErrorCause { code: 13 }]))
+    assert Chunk.parse(raw, 0)? == .Abort([ErrorCause { code: 13 }])
+}
+
+test "abort chunk keeps many error causes" {
+    let causes: Vec<ErrorCause> = [ErrorCause { code: 7 }, ErrorCause { code: 6 }, ErrorCause { code: 13 }]
+    assert Chunk.parse(written(.Abort(causes.clone())), 0)? == .Abort(causes)
+}
+
+test "error chunk with an unrecognized chunk type" {
+    let raw = hex("090000100006000cc000000800000003")
+    let causes: Vec<ErrorCause> = [ErrorCause { code: CAUSE_UNRECOGNIZED_CHUNK_TYPE, raw: hex("c000000800000003") }]
+    assert Chunk.parse(raw, 0)? == .Error(causes.clone())
+    assert written(.Error(causes)) == raw
+}
+
+test "error chunk whose cause has no value" {
+    assert written(.Error([ErrorCause { code: CAUSE_UNRECOGNIZED_CHUNK_TYPE }])) == hex("0900000800060004")
+}
+
+test "forward tsn chunks" {
+    for text in ["c000000800000003", "c000000c0000000300040005", "c0000010000000030004000500060007"] { assert round_trip(text) }
+    // Header too short, no cumulative TSN, no stream sequence.
+    for text in ["c0", "c0000004", "c000000e00000003000400050006"] { assert refused(text) }
+}
+
+test "reconfig chunks" {
+    let a = "000d0016000000010000000200000003000400050006"
+    let b = "000d0010000000010000000200000003"
+    let response = "0010000c0000000100000001"
+    for text in ["8200001a$a", "82000014$b", "82000010$response", "8200002c${a}0000$b", "8200002a$b$a"] { assert round_trip(text) }
+    // Header too short, no parameter, bad first parameter, bad second parameter.
+    for text in ["82", "82000004", "82000008000d0000", "82000018${b}000d0000"] { assert refused(text) }
+}
+
+test "shutdown chunks" {
+    assert round_trip("0700000812345678")
+    // Length too short, length too long, payload too short, payload too long.
+    for text in ["0700000712345678", "0700000912345678", "07000008123456", "07000008123456789f"] { assert refused(text) }
+    let other = Chunk.parse(hex("0800000812345678"), 0)?
+    assert !(other is .Shutdown(_))
+}
+
+test "shutdown ack and shutdown complete chunks" {
+    for text in ["08000004", "0e000004"] { assert round_trip(text) }
+    for text in ["080000", "0800000412", "0f000004", "0e0000", "0e00000412"] { assert refused(text) }
+}
+
+test "init packet" {
+    let p = Packet.parse(hex("138813880000000081469dfc0100005655b964a50002000004000800e86d1030c000000480080009c00fc18082000000800200249febbb5c50c9bf759cb12c574fa45a51ba60177827945c31e65d5b0947e2220680040006000100008003000680c10000"))?
+    assert p.chunks[0] is .Init(_)
+    if p.chunks[0] is .Init(c) {
+        assert !c.is_ack
+        assert c.initiate_tag == 1438213285
+        assert c.advertised_receiver_window_credit == 131072
+        assert c.num_outbound_streams == 1024
+        assert c.num_inbound_streams == 2048
+        assert c.initial_tsn == 3899461680
+    }
+}
+
+test "init ack packet" {
+    let p = Packet.parse(hex("13881388ce1579a29619e8b20200001ceb814e01000000000400080050df90d90007000894062f93"))?
+    assert p.chunks[0] is .Init(_)
+    if p.chunks[0] is .Init(c) { assert c.is_ack }
+}
+
+test "chrome's init and init ack are written the way they came" {
+    for text in ["1388138800000000bcb345a201000056ce1579a20002000004000800945795c0c000000480080009c00fc1808200000080020024ff5c49194a94e82aec585562291f8e23cd7ce846ba581b3dabd77e50f241b12e80040006000100008003000680c10000", "13881388ce1579a2b5db2d93020001909bd5b36f0002000004000800efb47287c000000480080009c00fc18082000000800200242ef99c106372ed0d33c2dc7f9fd7ef1bc9c4a7419a07686b66fb6a4e325de42580040006000100008003000680c10000000701384b414d452d42534420312e31000000009c1e495b00000000d24206000000000060ea0000c4133de986b18575a27915ce9bd5b36f20e09f89e027000000000000000000000400000020e09f89e0270000000000000000000004000000000000001388138800000100010101000000000001000056ce1579a20002000004000800945795c0c000000480080009c00fc1808200000080020024ff5c49194a94e82aec585562291f8e23cd7ce846ba581b3dabd77e50f241b12e80040006000100008003000680c10000020001909bd5b36f0002000004000800efb47287c000000480080009c00fc18082000000800200242ef99c106372ed0d33c2dc7f9fd7ef1bc9c4a7419a07686b66fb6a4e325de42580040006000100008003000680c10000ca0c2111cef4fcb366994fdb4f956b6f3bb1db5a"] {
+        let raw = hex(text)
+        assert Packet.parse(raw)?.write(raw) == raw
+    }
+}
+
+test "init ack with a cookie survives writing" {
+    let init = InitChunk {
+        is_ack: true, initiate_tag: 123, advertised_receiver_window_credit: 1024
+        num_outbound_streams: 1, num_inbound_streams: 1, initial_tsn: 123, params: [.StateCookie(Vec.filled(32, 7))]
+    }
+    let raw = single_chunk_packet(CommonHeader { source_port: 1, destination_port: 1, verification_tag: 123 }, .Init(init.clone()))
+    let p = Packet.parse(raw)?
+    assert p.common_header == CommonHeader { source_port: 1, destination_port: 1, verification_tag: 123 }
+    assert p.chunks == [Chunk.Init(init)]
+}
+
+test "packet with a cookie echo and data" {
+    let p = Packet.parse(hex("13881388fcd63fc6befadc520a0000249b287e48a37bc183c44b4104a4f7ed4c9362c3490000000000000000000000000003001fa879a1c70001000000000032030000000000000000030000666f6f00"))?
+    assert p.chunks[1] is .Data(_)
+}
+
+test "sack packet" {
+    let p = Packet.parse(hex("13881388c298980f4231ea78030000148773bda40001fe740001000000020002"))?
+    assert p.chunks[0] is .Sack(_)
+}
+
+test "reconfig packet" {
+    let p = Packet.parse(hex("13881388b6a512e5753b12d382000016000d00124e1cb9e63a748dff4e1cb9e600010000"))?
+    assert p.chunks[0] is .Reconfig(_)
+    if p.chunks[0] is .Reconfig(c) {
+        assert c.param_a is .OutgoingReset(_)
+        if c.param_a is .OutgoingReset(r) { assert r.stream_identifiers[0] == 1 }
+    }
+}
+
+test "forward tsn packet" {
+    let p = Packet.parse(hex("13881388b6a512e51f9da0fbc000000800000003"))?
+    assert p.chunks[0] == .ForwardTsn(ForwardTsnChunk { new_cumulative_tsn: 3 })
+}
+
+test "sack followed by data" {
+    let p = Packet.parse(hex("13881388c298980f58cf38c0030000148773bda40001fe7400010000000200020007003ba4507bc500010000000000337b226576656e74223a22726573697a65222c227769647468223a3636352c22686569676874223a3439397d00"))?
+    assert p.chunks[0] is .Sack(_)
+    assert p.chunks[1] is .Data(_)
+}
+
+test "packet header" {
+    assert (try Packet.parse([])).is_err()
+    let raw = hex("138813880000000006a900e1")
+    let p = Packet.parse(raw)?
+    assert p.common_header == CommonHeader { source_port: 5000, destination_port: 5000, verification_tag: 0 }
+    assert p.chunks.is_empty()
+    assert p.write(raw) == raw
+    raw[0] = 0
+    assert (try Packet.parse(raw)).err() == .Some(.ChecksumMismatch)
+}
+
+test "partial decode of init and init ack" {
+    let init = PartialDecode.parse(hex("138813880000000081469dfc0100005655b964a50002000004000800e86d1030c000000480080009c00fc18082000000800200249febbb5c50c9bf759cb12c574fa45a51ba60177827945c31e65d5b0947e2220680040006000100008003000680c10000"))?
+    assert init.first_chunk_type == CT_INIT
+    assert init.initiate_tag == .Some(1438213285)
+    let ack = PartialDecode.parse(hex("13881388ce1579a29619e8b20200001ceb814e01000000000400080050df90d90007000894062f93"))?
+    assert ack.first_chunk_type == CT_INIT_ACK
+    assert ack.initiate_tag == .Some(3951119873)
+}
+
+priv fn param_round_trip(text: str) -> bool {
+    match try Param.parse(hex(text)) {
+        .Ok(p) => {
+            let out: Vec<u8> = []
+            p.write(mut out)
+            out == hex(text)
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn param_refused(text: str) -> bool { (try Param.parse(hex(text))).is_err() }
+
+test "parameter headers" {
+    assert Param.parse(hex("00010004"))? == .HeartbeatInfo([])
+    assert param_round_trip("00010004")
+    // Too short, length below the header, length past the end, unknown type that must stop.
+    for text in ["0001", "000d0003", "000d0016", "0000"] { assert param_refused(text) }
+}
+
+test "forward tsn supported parameter" {
+    assert Param.parse(hex("c0000004"))? == .ForwardTsnSupported
+    assert param_round_trip("c0000004")
+    assert param_refused("000d00")
+}
+
+test "outgoing reset request parameter" {
+    let a = "000d0016000000010000000200000003000400050006"
+    assert Param.parse(hex(a))? == .OutgoingReset(OutgoingReset {
+        request_sequence_number: 1, response_sequence_number: 2, sender_last_tsn: 3, stream_identifiers: [4, 5, 6]
+    })
+    let b = "000d0010000000010000000200000003"
+    assert Param.parse(hex(b))? == .OutgoingReset(OutgoingReset { request_sequence_number: 1, response_sequence_number: 2, sender_last_tsn: 3 })
+    assert param_round_trip(a) && param_round_trip(b)
+    // Packet too short, parameter too short, odd number of id bytes.
+    for text in ["000d001600000001", "000d0004", "000d0011000000010000000200000003ff"] { assert param_refused(text) }
+}
+
+test "reconfig response parameter" {
+    let text = "0010000c0000000100000001"
+    assert Param.parse(hex(text))? == .ReconfigResponse(ReconfigResponse { response_sequence_number: 1, result: .SuccessPerformed })
+    assert param_round_trip(text)
+    for text in ["0010000c00000001", "00100004"] { assert param_refused(text) }
+}

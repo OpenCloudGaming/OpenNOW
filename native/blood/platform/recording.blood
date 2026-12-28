@@ -1,0 +1,250 @@
+/// Writes manual recordings and saved clips. A file gets its final name only once it is complete, and
+/// never replaces another file.
+namespace platform
+
+@derive(Eq, Show)
+pub struct RecordingSummary {
+    pub path: str
+    pub video_packets: u64
+    pub audio_packets: u64
+}
+
+@derive(Eq, Show)
+pub struct ManualRecordingSummary {
+    pub media: RecordingSummary
+    pub completion: protocol.RecordingCompletion
+}
+
+priv fn io_error(action: str, e: std.sys.IoError) -> RecordingError {
+    let code = if e.kind is .Other(code) { " (os error $code)" } else { "" }
+    RecordingError { message: "$action: ${e.kind.message()}$code" }
+}
+
+priv fn is_taken(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The directory and the name of an acceptable recording path.
+priv fn checked_output(path: str) -> (str, str) needs { std.sys.Fs } fails { RecordingError } {
+    let flavor = std.path.host_flavor()
+    let absolute = if flavor is .Windows { std.path.is_fully_qualified_win(path) } else { std.path.is_abs_in(flavor, path) }
+    if !absolute { fail RecordingError { message: "recording output path must be absolute" } }
+    let name = std.path.file_name_in(flavor, path) ?? ""
+    if !name.ends_with(".mkv") || name.len() == 4 || !path.ends_with(name) {
+        fail RecordingError { message: "native stream recordings must use the .mkv extension" }
+    }
+    let directory = path[..path.len() - name.len()].clone()
+    let found = std.sys.Fs.stat(directory) ?? fail RecordingError { message: "recording output directory does not exist" }
+    if !(found.kind is .Dir) { fail RecordingError { message: "recording output directory does not exist" } }
+    (directory, name)
+}
+
+/// Turns a track's timestamps into time since its first one. A late frame gets the newest time so far.
+@derive(Copy)
+struct TrackClock {
+    timestamp: Option<u64> = .None
+    elapsed: u64 = 0
+}
+
+fn TrackClock.pts(mut c: TrackClock, timestamp: u64) -> u64 {
+    let delta = timestamp_delta(c.timestamp ?? timestamp, timestamp)
+    if c.timestamp.is_none() || delta > 0 { c.timestamp = .Some(timestamp) }
+    c.elapsed = c.elapsed.saturating_add(delta)
+    c.elapsed
+}
+
+/// How far `timestamp` is past `base`, or 0 when it is behind. Two 32-bit timestamps may have wrapped.
+fn timestamp_delta(base: u64, timestamp: u64) -> u64 {
+    if base > 0xffff_ffff || timestamp > 0xffff_ffff { return timestamp.saturating_sub(base) }
+    let delta = timestamp.wrapping_sub(base) & 0xffff_ffff
+    if delta > 0x7fff_ffff { 0 } else { delta }
+}
+
+linear struct ActiveRecording {
+    writer: MkvWriter
+    codec: MediaVideoCodec
+    video_clock: TrackClock = TrackClock {}
+    audio_clock: TrackClock = TrackClock {}
+    video_packets: u64 = 0
+    audio_packets: u64 = 0
+}
+
+priv fn describe_video(stream: MediaStreamConfig, first: EncodedFrame) -> MkvVideo fails { RecordingError } {
+    let (codec_id, codec_private) = match stream.codec {
+        .H264 => ("V_MPEG4/ISO/AVC", repack_h264(first.data).config)
+        .H265 => ("V_MPEGH/ISO/HEVC", repack_h265(first.data)?.config)
+        .Av1 => ("V_AV1", av1_codec_private(first.data)?)
+    }
+    if codec_private.is_empty() {
+        fail RecordingError {
+            message: if stream.codec is .H264 {
+                "H.264 recording keyframe did not include SPS/PPS codec configuration"
+            } else {
+                "H.265 recording keyframe did not include VPS/SPS/PPS codec configuration"
+            }
+        }
+    }
+    MkvVideo { codec_id, codec_private, width: stream.width, height: stream.height, clock_rate: first.clock_rate_hz }
+}
+
+/// Creates `path` and writes everything before the first frame. The caller removes the file when a
+/// later step fails, and here when only the header does.
+fn ActiveRecording.start(
+    path: str, stream: MediaStreamConfig, channels: u8, first: EncodedFrame,
+) -> ActiveRecording needs { RecordingFiles, std.sys.Fs } fails { RecordingError } {
+    let video = describe_video(stream, first)?
+    let file = try { RecordingFiles.create(path)? } catch { e => fail io_error("failed to create recording", e) }
+    match move (try MkvWriter.start(move file, video, channels)) {
+        .Ok(writer) => ActiveRecording { writer: move writer, codec: stream.codec }
+        .Err(e) => {
+            discard(path)
+            fail io_error("failed to write Matroska header", e)
+        }
+    }
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+fn ActiveRecording.close(move a: ActiveRecording) needs { RecordingFiles } {
+    let ActiveRecording { writer, .. } = move a
+    writer.close()
+}
+
+/// Writes one frame at `time_ns`, or at its own timestamp's place when that is `None`.
+fn ActiveRecording.write(mut a: ActiveRecording, frame: EncodedFrame, time_ns: Option<u64>) needs { RecordingFiles } fails { RecordingError } {
+    let audio = frame.is_audio()
+    if !audio && !is_video_codec(frame.codec, a.codec) { fail RecordingError { message: "recording stream codec changed during the session" } }
+    let repacked: Option<Vec<u8>> = match frame.codec {
+        .H264 => .Some(repack_h264(frame.data).packet)
+        .H265 => .Some(repack_h265(frame.data)?.packet)
+        _ => .None
+    }
+    if repacked is .Some(packet) && packet.is_empty() { return }
+    let pts: u64 = match time_ns {
+        .Some(at_ns) => at_rate(at_ns, frame.clock_rate_hz)
+        .None => if audio { a.audio_clock.pts(frame.timestamp) } else { a.video_clock.pts(frame.timestamp) }
+    }
+    let track: MkvTrack = if audio { .Audio } else { .Video }
+    let written = match repacked {
+        .Some(packet) => try a.writer.write(track, pts, frame.keyframe, packet)
+        .None => try a.writer.write(track, pts, audio || frame.keyframe, frame.data)
+    }
+    if written is .Err(e) { fail io_error("failed to write Matroska packet", e) }
+    if audio { a.audio_packets += 1 } else { a.video_packets += 1 }
+}
+
+priv fn at_rate(time_ns: u64, rate: u32) -> u64 {
+    let second: u64 = 1_000_000_000
+    time_ns / second * rate.to_u64() + time_ns % second * rate.to_u64() / second
+}
+
+fn is_video_codec(codec: MediaCodec, expected: MediaVideoCodec) -> bool {
+    match codec { .H264 => expected is .H264, .H265 => expected is .H265, .Av1 => expected is .Av1, _ => false }
+}
+
+priv fn channels_of(codec: MediaCodec) -> Option<u8> {
+    match codec { .Opus { channels } => .Some(std.num.clamp(channels, 1, 2)), _ => .None }
+}
+
+/// The keyframe a manual recording starts with, and the number of audio channels heard before it.
+priv fn first_picture(codec: MediaVideoCodec, receiver: RecordingReceiver) -> (EncodedFrame, u8) fails { RecordingError } {
+    let channels: u8 = 2
+    loop {
+        let frame = match move (try receiver.recv()) { .Ok(frame) => frame, .Err(completion) => {
+            fail RecordingError { message: "recording ended before a decodable video keyframe arrived", completion: .Some(completion) }
+        } }
+        if !frame.contiguous {
+            fail RecordingError {
+                message: "recording stopped because the ${frame.mid} stream was discontinuous", completion: .Some(.Cut { reason: .Discontinuity })
+            }
+        }
+        channels = channels_of(frame.codec) ?? channels
+        if !frame.keyframe || !is_video_codec(frame.codec, codec) { continue }
+        if !has_video_picture(frame.data, codec) { fail RecordingError { message: "recording keyframe did not contain a video picture" } }
+        return (move frame, channels)
+    }
+}
+
+/// Writes frames until the source ends or breaks, and says which.
+priv fn ActiveRecording.follow(
+    mut a: ActiveRecording, first: EncodedFrame, receiver: RecordingReceiver,
+) -> protocol.RecordingCompletion needs { RecordingFiles } fails { RecordingError } {
+    a.write(first, .None)?
+    loop {
+        match move (try receiver.recv()) {
+            .Err(completion) => return completion
+            .Ok(frame) => {
+                if !frame.contiguous { return .Cut { reason: .Discontinuity } }
+                a.write(frame, .None)?
+            }
+        }
+    }
+}
+
+priv fn ActiveRecording.finish(mut a: ActiveRecording) needs { RecordingFiles } fails { RecordingError } {
+    if (try a.writer.finish()) is .Err(e) { fail io_error("failed to finalize Matroska recording", e) }
+}
+
+/// Records what `receiver` delivers until its session ends, and releases it. A recording that was cut
+/// keeps what came before the cut.
+pub fn record_matroska(
+    output_path: str, stream: MediaStreamConfig, move receiver: RecordingReceiver,
+) -> ManualRecordingSummary needs { RecordingFiles, std.sys.Fs } fails { RecordingError } {
+    defer RecordingReceiver.release(move receiver)
+    let (directory, name) = checked_output(output_path)?
+    let part = "$directory.$name.part"
+    if is_taken(output_path) { fail RecordingError { message: "recording output already exists: $output_path" } }
+    let (first, channels) = first_picture(stream.codec, receiver)?
+    let active = ActiveRecording.start(part, stream, channels, first)?
+    errdefer discard(part)
+    let (completion, video_packets, audio_packets) = {
+        defer ActiveRecording.close(move active)
+        let completion = active.follow(first, receiver)?
+        if active.video_packets == 0 { fail RecordingError { message: "recording ended without a video picture" } }
+        active.finish()?
+        (completion, active.video_packets, active.audio_packets)
+    }
+    if (try RecordingFiles.publish(part, output_path)) is .Err(e) { fail io_error("failed to publish completed recording", e) }
+    ManualRecordingSummary { media: RecordingSummary { path: output_path.clone(), video_packets, audio_packets }, completion }
+}
+
+/// Saves a clip and releases `snapshot`. `cancelled` stops the export, and so does the end of the
+/// session the frames came from.
+pub fn record_replay_matroska(
+    output_path: str, stream: MediaStreamConfig, move snapshot: ReplaySnapshot, cancelled: Shared<std.sync.Atomic<bool>>,
+) -> RecordingSummary needs { RecordingFiles, std.sys.Fs, std.sys.Clock } fails { RecordingError } {
+    defer ReplaySnapshot.release(move snapshot)
+    let _ = checked_output(output_path)?
+    let part = "${output_path}.${std.sys.Clock.now()}.part"
+    if is_taken(output_path) || is_taken(part) { fail RecordingError { message: "clip output already exists" } }
+    let .Some(first) = snapshot.frames.front() else { fail RecordingError { message: "replay buffer is empty" } }
+    let channels: u8 = 2
+    for at in 0..snapshot.frames.len() {
+        if snapshot.frames.get(at) is .Some(kept) && channels_of(kept.frame.codec) is .Some(heard) {
+            channels = heard
+            break
+        }
+    }
+    check_export(snapshot, cancelled)?
+    let active = ActiveRecording.start(part, stream, channels, first.frame)?
+    defer discard(part)
+    let (video_packets, audio_packets) = {
+        defer ActiveRecording.close(move active)
+        for at in 0..snapshot.frames.len() {
+            check_export(snapshot, cancelled)?
+            let .Some(kept) = snapshot.frames.get(at) else { break }
+            if kept.time_ns >= first.time_ns { active.write(kept.frame, .Some(kept.time_ns - first.time_ns))? }
+        }
+        if (try active.writer.finish()) is .Err(e) { fail io_error("failed to finalize clip", e) }
+        (active.video_packets, active.audio_packets)
+    }
+    check_export(snapshot, cancelled)?
+    if (try RecordingFiles.publish_link(part, output_path)) is .Err(e) { fail io_error("failed to publish clip", e) }
+    if (try check_export(snapshot, cancelled)) is .Err(e) {
+        discard(output_path)
+        fail e
+    }
+    RecordingSummary { path: output_path.clone(), video_packets, audio_packets }
+}
+
+priv fn check_export(snapshot: ReplaySnapshot, cancelled: Shared<std.sync.Atomic<bool>>) fails { RecordingError } {
+    if snapshot.cancelled() || cancelled.with({ c => c.load(.Acquire) }) { fail RecordingError { message: "clip export cancelled" } }
+}

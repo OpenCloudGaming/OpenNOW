@@ -1,0 +1,116 @@
+namespace platform_windows.win
+
+@target(os: "windows")
+pub shareable extern service Kernel {
+    fn load_library(@ptr name: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn symbol(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn module_handle(name: u64) -> u64 = "GetModuleHandleW";
+    fn last_error() -> u32 = "GetLastError";
+    fn format_message(
+        flags: u32, source: u64, code: u32, language: u32, @ptr mut text: [u16], capacity: u32, arguments: u64,
+    ) -> u32 = "FormatMessageW";
+    fn wide_length(text: u64) -> u64 = "wcslen";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn wait(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject";
+    fn current_thread() -> u64 = "GetCurrentThread";
+    fn yield_thread() -> i32 = "SwitchToThread";
+    fn current_thread_id() -> u32 = "GetCurrentThreadId";
+    fn set_thread_description(thread: u64, @ptr name: [u16]) -> i32 = "SetThreadDescription";
+    fn set_thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+    fn time_begin_period(milliseconds: u32) -> u32 = "timeBeginPeriod";
+    fn time_end_period(milliseconds: u32) -> u32 = "timeEndPeriod";
+}
+
+@target(os: "windows")
+pub shareable extern service Ole {
+    fn initialize(reserved: u64, model: u32) -> i32 = "CoInitializeEx";
+    fn uninitialize() = "CoUninitialize";
+    fn increment_mta_usage(mut cookie: u64) -> i32 = "CoIncrementMTAUsage";
+    fn decrement_mta_usage(cookie: u64) -> i32 = "CoDecrementMTAUsage";
+    fn create_instance(class: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance";
+    fn free(memory: u64) = "CoTaskMemFree";
+}
+
+@target(os: "windows")
+pub shareable extern service Graphics {
+    fn d3d11_create_device(
+        adapter: u64, driver: u32, software: u64, flags: u32, @ptr levels: [u32], level_count: u32, sdk: u32,
+        mut device: u64, level: u64, mut context: u64,
+    ) -> i32 = "D3D11CreateDevice";
+    fn d3d12_create_device(adapter: u64, level: u32, iid: Guid, mut device: u64) -> i32 = "D3D12CreateDevice";
+    fn d3d11_on_12_create_device(
+        device: u64, flags: u32, @ptr levels: [u32], level_count: u32, queue: Pointer, queue_count: u32,
+        node_mask: u32, mut d3d11: u64, mut context: u64, level: u64,
+    ) -> i32 = "D3D11On12CreateDevice";
+    fn create_dxgi_factory(iid: Guid, mut factory: u64) -> i32 = "CreateDXGIFactory1";
+    fn d3d_compile(
+        @ptr source: [u8], bytes: u64, name: u64, defines: u64, include: u64, entry: std.ffi.CStr,
+        target: std.ffi.CStr, flags: u32, effect_flags: u32, mut code: u64, mut errors: u64,
+    ) -> i32 = "D3DCompile";
+}
+
+/// Media Foundation entry points, found at run time: Windows N editions may not have the library.
+pub shareable extern service MediaCalls {
+    @indirect fn startup(fp: u64, version: u32, flags: u32) -> i32;
+    @indirect fn shutdown(fp: u64) -> i32;
+    @indirect fn create(fp: u64, mut out: u64) -> i32;
+    @indirect fn create_sized(fp: u64, bytes: u32, mut out: u64) -> i32;
+    @indirect fn create_attributes(fp: u64, mut out: u64, count: u32) -> i32;
+    @indirect fn create_device_manager(fp: u64, mut token: u32, mut out: u64) -> i32;
+    @indirect fn enumerate(
+        fp: u64, category: Guid, flags: u32, input: RegisterTypeInfo, output: u64, attributes: u64,
+        mut entries: u64, mut count: u32,
+    ) -> i32;
+    @indirect fn enumerate_arm64(
+        fp: u64, category_low: u64, category_high: u64, flags: u32, input: RegisterTypeInfo, output: u64,
+        attributes: u64, mut entries: u64, mut count: u32,
+    ) -> i32;
+}
+
+/// Everything the Windows backend calls.
+pub bundle System = { Memory, Methods, Unknown, Kernel, Ole, Graphics, MediaCalls, User, Procedures }
+
+/// Null-terminated UTF-16.
+pub fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+/// The text Windows has for `code`, or nothing. Codes made from an NT status come from ntdll.
+fn system_message(code: i32) -> str needs { Kernel } {
+    let from_nt = code & 0x1000_0000 != 0
+    let module = if from_nt { Kernel.load_library(wide("ntdll.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32) } else { 0 }
+    let text: Vec<u16> = Vec.filled(2048, 0)
+    let flags: u32 = 0x1200 | if from_nt { 0x800 } else { 0 }
+    let number = (if from_nt { code ^ 0x1000_0000 } else { code }).to_u32()
+    let length = Kernel.format_message(flags, module, number, 0, mut text.view_of_mut(), 2048, 0).to_u64()
+    std.utf16.utf16_to_utf8_lossy(text.view_of()[..length]).trim_end()
+}
+
+fn hex(value: u32) -> str {
+    let text = "0x"
+    for i in 0u32..8 { text.push("0123456789ABCDEF"[((value >> (28 - i * 4)) & 15).to_u64()..][..1]) }
+    text
+}
+
+/// `text (0x80070057)`, the way the Rust `windows` crate prints an error.
+pub fn ComError.text(e: ComError) -> str needs { Kernel } {
+    let number = hex(e.code.to_u32())
+    let message = system_message(e.code)
+    if message.is_empty() { number } else { "$message ($number)" }
+}
+
+/// The error in words after `what`, for messages like `CreateTexture2D: ...`.
+pub fn ComError.at(e: ComError, what: str) -> WinError needs { Kernel } {
+    WinError { message: "$what: ${e.text()}" }
+}
+
+/// The error in words alone.
+pub fn ComError.plain(e: ComError) -> WinError needs { Kernel } { WinError { message: e.text() } }
+
+/// The failure `GetLastError` describes.
+pub fn last_error() -> ComError needs { Kernel } {
+    let code = Kernel.last_error()
+    ComError { code: if code == 0 { 0 } else { ((code & 0xFFFF) | 0x8007_0000).to_i32() } }
+}

@@ -1,0 +1,135 @@
+/// GF(2^8) arithmetic and the systematic Cauchy Reed-Solomon solver of GameStream FEC.
+namespace transport
+
+priv fn build_exponent() -> [u8; 512] {
+    let exponent: [u8; 512] = [0; 512]
+    let value: u16 = 1
+    for power in 0..255 {
+        exponent[power] = value.to_u8()
+        value <<= 1
+        if value & 0x100 != 0 { value ^= 0x11d }
+    }
+    for power in 255..512 { exponent[power] = exponent[power - 255] }
+    exponent
+}
+
+priv fn build_logarithm() -> [u8; 256] {
+    let logarithm: [u8; 256] = [0; 256]
+    let value: u16 = 1
+    for power in 0..255 {
+        logarithm[value.to_u64()] = power.to_u8()
+        value <<= 1
+        if value & 0x100 != 0 { value ^= 0x11d }
+    }
+    logarithm
+}
+
+const EXPONENT: [u8; 512] = build_exponent()
+const LOGARITHM: [u8; 256] = build_logarithm()
+
+@inline
+pub fn gf256_multiply(left: u8, right: u8) -> u8 {
+    if left == 0 || right == 0 { return 0 }
+    EXPONENT[LOGARITHM[left.to_u64()].to_u64() + LOGARITHM[right.to_u64()].to_u64()]
+}
+
+pub fn gf256_inverse(value: u8) -> Option<u8> {
+    if value == 0 { .None } else { .Some(EXPONENT[255 - LOGARITHM[value.to_u64()].to_u64()]) }
+}
+
+pub fn gf256_axpy(mut destination: [u8], source: [u8], coefficient: u8) {
+    if coefficient == 0 { return }
+    let n = std.num.min(destination.len(), source.len())
+    if coefficient == 1 {
+        for i in 0..n { destination[i] = destination[i] ^ source[i] }
+        return
+    }
+    for i in 0..n { destination[i] = destination[i] ^ gf256_multiply(coefficient, source[i]) }
+}
+
+pub fn gf256_scale(mut bytes: [u8], coefficient: u8) {
+    if coefficient == 1 { return }
+    for byte in mut bytes { byte = gf256_multiply(byte, coefficient) }
+}
+
+pub fn nvst_cauchy_coefficient(data_index: u64, parity_index: u64, parity_shards: u64) -> Option<u8> {
+    let data_coordinate = parity_shards + data_index
+    if data_coordinate > 255 || parity_index > 255 { return .None }
+    gf256_inverse(data_coordinate.to_u8() ^ parity_index.to_u8())
+}
+
+/// Rebuilds every missing data shard in place. `shards` holds data shards, then parity shards.
+pub fn reconstruct_nvst_cauchy_data(mut shards: Vec<Option<Vec<u8>>>, data_shards: u64, parity_shards: u64, shard_len: u64) fails { NvstDropReason } {
+    if data_shards == 0 || parity_shards == 0 || data_shards + parity_shards > 255
+        || shards.len() != data_shards + parity_shards {
+        fail .Unsupported(.FecRepair)
+    }
+    let missing: Vec<u64> = []
+    for index in 0..data_shards {
+        if shards[index] is .None { missing.push(index) }
+    }
+    if missing.is_empty() { return }
+    let parity_rows: Vec<u64> = []
+    for index in 0..parity_shards {
+        if parity_rows.len() == missing.len() { break }
+        if shards[data_shards + index] is .Some(_) { parity_rows.push(index) }
+    }
+    if parity_rows.len() != missing.len() { fail .Unsupported(.FecRepair) }
+
+    let matrix: Vec<Vec<u8>> = Vec.with_capacity(missing.len())
+    for parity_index in parity_rows {
+        let row: Vec<u8> = Vec.with_capacity(missing.len())
+        for data_index in missing {
+            let .Some(c) = nvst_cauchy_coefficient(data_index, parity_index, parity_shards) else { fail .Unsupported(.FecRepair) }
+            row.push(c)
+        }
+        matrix.push(row)
+    }
+    let recovered: Vec<Vec<u8>> = Vec.with_capacity(missing.len())
+    for parity_index in parity_rows {
+        let .Some(parity) = shards[data_shards + parity_index] else { fail .Unsupported(.FecRepair) }
+        let bytes = parity.clone()
+        bytes.resize_u8(shard_len, 0)
+        recovered.push(bytes)
+    }
+
+    for row in 0..parity_rows.len() {
+        let parity_index = parity_rows[row]
+        for data_index in 0..data_shards {
+            if shards[data_index] is .Some(known) {
+                let .Some(coefficient) = nvst_cauchy_coefficient(data_index, parity_index, parity_shards) else { fail .Unsupported(.FecRepair) }
+                let known_len = std.num.min(known.len(), shard_len)
+                gf256_axpy(mut recovered[row].slice_mut(0, known_len), known[0..known_len], coefficient)
+            }
+        }
+    }
+
+    let n = missing.len()
+    for column in 0..n {
+        let pivot = column
+        while pivot < n && matrix[pivot][column] == 0 { pivot += 1 }
+        if pivot == n { fail .Unsupported(.FecRepair) }
+        matrix.swap(column, pivot)
+        recovered.swap(column, pivot)
+        let .Some(inverse) = gf256_inverse(matrix[column][column]) else { fail .Unsupported(.FecRepair) }
+        gf256_scale(mut matrix[column].slice_mut(column, n), inverse)
+        gf256_scale(mut recovered[column].slice_mut(0, shard_len), inverse)
+        // Two rows of one Vec cannot be lent as `mut` and read at once, so the pivot row moves
+        // out for the pass and back in after it.
+        let pivot_matrix = std.mem.take(mut matrix[column])
+        let pivot_shard = std.mem.take(mut recovered[column])
+        for row in 0..n {
+            if row == column { continue }
+            let coefficient = matrix[row][column]
+            if coefficient == 0 { continue }
+            gf256_axpy(mut matrix[row].slice_mut(column, n), pivot_matrix[column..n], coefficient)
+            gf256_axpy(mut recovered[row].slice_mut(0, shard_len), pivot_shard, coefficient)
+        }
+        matrix[column] = pivot_matrix
+        recovered[column] = pivot_shard
+    }
+
+    for i in 0..n {
+        shards[missing[i]] = .Some(std.mem.take(mut recovered[i]))
+    }
+}

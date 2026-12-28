@@ -1,0 +1,31 @@
+/// Which session is running, shared by the command thread and the event loop.
+namespace engine.session
+
+@derive(Copy, Eq, Show)
+pub enum State { Idle, Connected }
+
+/// A loop whose `generation` is no longer the current one belongs to a session that was replaced.
+pub struct Lifecycle {
+    pub state: State = .Idle
+    pub context: Option<protocol.SessionContext> = .None
+    pub generation: u64 = 0
+}
+
+/// Whether `generation` still has a session, connected or being set up.
+fn Lifecycle.holds(l: Lifecycle, generation: u64) -> bool { l.generation == generation && l.context.is_some() }
+
+/// A handle: each thread takes its own [[SharedLifecycle.share]] and releases it.
+pub linear struct SharedLifecycle { priv state: Shared<std.sync.Mutex<Lifecycle>> }
+
+pub fn SharedLifecycle.new(move first: Lifecycle) -> SharedLifecycle { SharedLifecycle { state: Shared.new_mutex(move first) } }
+
+pub fn SharedLifecycle.share(l: SharedLifecycle) -> SharedLifecycle { SharedLifecycle { state: l.state.share() } }
+
+pub fn SharedLifecycle.release(move l: SharedLifecycle) {
+    let SharedLifecycle { state } = move l
+    Shared.release_mutex(move state)
+}
+
+pub fn SharedLifecycle.with<R>(l: SharedLifecycle, body: |mut Lifecycle| -> R) -> R { Shared.with_mutex(l.state, body) }
+
+pub fn SharedLifecycle.generation(l: SharedLifecycle) -> u64 { l.state.with_mutex { state => state.generation } }

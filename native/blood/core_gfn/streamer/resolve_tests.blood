@@ -1,0 +1,570 @@
+/// Codec, colour and backend resolution, ported from the tests of `streamer.rs`.
+namespace core_gfn.streamer
+
+/// `template` as JSON after each mark is replaced by its text.
+priv fn filled(template: str, marks: [(str, str)]) -> core_app.json.Value {
+    let text = template.clone()
+    for (mark, value) in marks { text = std.text.replace(text, mark, value) }
+    json(text)
+}
+
+priv fn settle(settings: core_app.json.Value, caps: core_app.json.Value) -> core_app.json.Value fails { StreamerError } {
+    StreamerService.embedded_session_settings(settings, caps)?
+}
+
+/// The error these settings are refused with. Its code is `accepted` when they are not.
+priv fn refusal(settings: core_app.json.Value, caps: core_app.json.Value) -> StreamerError {
+    match try StreamerService.embedded_session_settings(settings, caps) {
+        .Ok(_) => StreamerError.new("accepted", "")
+        .Err(error) => error
+    }
+}
+
+priv fn accepts(settings: core_app.json.Value, caps: core_app.json.Value) -> bool { refusal(settings, caps).code == "accepted" }
+
+/// The codec, colour profile and range these settings resolve to.
+priv fn outcome(settings: core_app.json.Value, caps: core_app.json.Value) -> (str, str, bool) fails { StreamerError } {
+    profile_of(settle(settings, caps)?)
+}
+
+priv fn profile_of(resolved: core_app.json.Value) -> (str, str, bool) {
+    (resolved.index("codec").str_or(""), resolved.index("colorQuality").str_or(""), resolved.index("enableHdr").is_true())
+}
+
+priv fn codec_of(settings: core_app.json.Value, caps: core_app.json.Value) -> str fails { StreamerError } {
+    settle(settings, caps)?.index("codec").str_or("")
+}
+
+priv const ON: str = "true"
+priv const OFF: str = "false"
+
+test "color_descriptors_match_final_profile_validation_without_mutation" {
+    let known = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"@backend","platform":"macos","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["8bit_420","8bit_444","10bit_420","10bit_444"],"hdrColorQualities":["10bit_420","10bit_444"]},{"codec":"av1","available":true,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#
+    let backends: [str; 4] = ["d3d11", "vulkan", "videotoolbox", "missing"]
+    let codecs: [str; 4] = ["auto", "h264", "h265", "av1"]
+    for backend in backends { for codec in codecs { for hdr in [OFF, ON] { for reported in [false, true] {
+        let caps = if reported { filled(known, [("@backend", backend.clone())]) } else { json("{}") }
+        let settings = filled(r#"{"codec":"@codec","enableHdr":@hdr,"nativeVideoBackend":"@backend","colorQuality":"8bit_444"}"#, [("@codec", codec.clone()), ("@hdr", hdr.clone()), ("@backend", backend.clone())])
+        let original = settings.clone()
+        let choices = StreamerService.color_quality_choices(settings, caps)
+        assert choices.len() == 4
+        for i in 0..4 {
+            let choice = choices.index_at(i)
+            let candidate = settings.clone()
+            candidate.set("colorQuality", choice.index("value").to_value())
+            match try StreamerService.embedded_session_settings(candidate, caps) {
+                .Err(error) => {
+                    assert choice.index("disabled").is_true()
+                    assert choice.index("reason").is_str(error.message)
+                }
+                .Ok(resolved) => {
+                    let satisfied = color_satisfies(resolved.index("colorQuality").str_or(""), choice.index("value").str_or(""))
+                    assert choice.index("disabled").as_bool() == .Some(!satisfied)
+                    assert choice.index("reason").is_null() == satisfied
+                }
+            }
+            if !reported { assert choice.index("disabled").is_true() }
+        }
+        assert settings == original
+    } } } }
+}
+
+test "codec_descriptors_disable_only_codecs_that_cannot_decode" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["8bit_420","8bit_444","10bit_420","10bit_444"],"hdrColorQualities":["10bit_420","10bit_444"]},{"codec":"av1","available":@av1,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#
+    let cases: [(str, str); 6] = [
+        (ON, "8bit_420"), (ON, "8bit_444"), (ON, "10bit_420"), (ON, "10bit_444"),
+        (OFF, "8bit_420"), (OFF, "10bit_444"),
+    ]
+    for (av1, color) in cases {
+        let caps = filled(template, [("@av1", av1.clone())])
+        let settings = filled(r#"{"codec":"auto","colorQuality":"@color","enableHdr":true}"#, [("@color", color.clone())])
+        let choices = StreamerService.codec_choices(settings, caps)
+        assert choices.len() == 4
+        for i in 0..4 {
+            let choice = choices.index_at(i)
+            let candidate = settings.clone()
+            candidate.set("codec", choice.index("value").to_value())
+            candidate.set("colorQuality", core_app.json.string("8bit_420"))
+            candidate.set("enableHdr", core_app.json.bool(false))
+            assert choice.index("disabled").as_bool() == .Some(!accepts(candidate, caps))
+            assert choice.index("disabled").as_bool() == .Some(av1 == OFF && choice.index("value").is_str("av1"))
+        }
+        assert settings.index("codec").is_str("auto")
+    }
+}
+
+test "embedded_auto_selects_only_supported_codecs_and_preserves_manual_choices" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"@backend","platform":"windows","available":@on,"codecs":[{"codec":"h264","available":true},{"codec":"h265","available":@h265},{"codec":"av1","available":@av1}]}]}"#
+    let hevc = filled(template, [("@backend", "d3d11"), ("@on", ON), ("@h265", ON), ("@av1", OFF)])
+    let avc = filled(template, [("@backend", "d3d11"), ("@on", ON), ("@h265", OFF), ("@av1", OFF)])
+    let av1 = filled(template, [("@backend", "d3d11"), ("@on", ON), ("@h265", OFF), ("@av1", ON)])
+    let off = filled(template, [("@backend", "d3d11"), ("@on", OFF), ("@h265", OFF), ("@av1", ON)])
+    let ffmpeg = filled(template, [("@backend", "ffmpeg"), ("@on", ON), ("@h265", OFF), ("@av1", ON)])
+    let settings = json(r#"{"codec":"auto","nativeVideoBackend":"auto","colorQuality":"8bit_420","resolution":"1920x1080","fps":60}"#)
+    assert codec_of(settings, hevc)? == "h265"
+    assert settings.index("codec").is_str("auto")
+    assert codec_of(settings, avc)? == "h264"
+    assert !accepts(json(r#"{"codec":"av1"}"#), avc)
+    let ten_bit = settle(json(r#"{"codec":"auto","colorQuality":"10bit_420"}"#), avc)?
+    assert ten_bit.index("codec").is_str("h264")
+    assert ten_bit.index("colorQuality").is_str("8bit_420")
+    let others: [str; 3] = ["d3d12", "vulkan", "software"]
+    for backend in others {
+        assert refusal(filled(r#"{"nativeVideoBackend":"@b"}"#, [("@b", backend.clone())]), avc).code == "streamer_backend_unavailable"
+    }
+    assert codec_of(json(r#"{"codec":"h264","nativeVideoBackend":"d3d11"}"#), avc)? == "h264"
+    assert codec_of(settings, av1)? == "av1"
+    assert !accepts(settings, off)
+    assert !accepts(settings, ffmpeg)
+    assert !accepts(settings, json("{}"))
+}
+
+test "embedded_mediacodec_preflight_preserves_the_hardware_only_profile" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"mediacodec","platform":"linux","available":@on,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"],"hdrSupported":false},{"codec":"h265","available":false,"colorQualities":[],"hdrSupported":false},{"codec":"av1","available":false,"colorQualities":[],"hdrSupported":false}]}]}"#
+    let caps = filled(template, [("@on", ON)])
+    let settings = json(r#"{"codec":"auto","colorQuality":"8bit_420","fps":60,"resolution":"1280x720"}"#)
+    assert codec_of(settings, caps)? == "h264"
+    let unsupported: [str; 3] = [r#"{"codec":"h265"}"#, r#"{"codec":"av1"}"#, r#"{"codec":"h264","nativeVideoBackend":"software"}"#]
+    for text in unsupported { assert !accepts(json(text), caps) }
+    let degraded: [str; 3] = [r#"{"codec":"h264","colorQuality":"10bit_420"}"#, r#"{"codec":"h264","colorQuality":"8bit_444"}"#, r#"{"codec":"h264","enableHdr":true}"#]
+    for text in degraded {
+        let resolved = settle(json(text), caps)?
+        assert profile_of(resolved) == ("h264", "8bit_420", false)
+        assert resolved.index("enableHdr").as_bool() == .Some(false)
+    }
+    assert refusal(settings, filled(template, [("@on", OFF)])).code == "streamer_backend_unavailable"
+}
+
+test "explicit_444_request_forces_hevc_when_hevc_444_is_decodable" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h264","available":true@p},{"codec":"h265","available":true@p},{"codec":"av1","available":true@p}]}]}"#
+    let profiles: [str; 2] = ["", r#","colorQualities":["8bit_420","10bit_420","8bit_444","10bit_444"]"#]
+    let codecs: [str; 4] = ["auto", "h264", "h265", "av1"]
+    for profile in profiles {
+        let caps = filled(template, [("@p", profile.clone())])
+        for codec in codecs { for color in ["8bit_444", "10bit_444"] {
+            let settings = filled(r#"{"codec":"@codec","colorQuality":"@color"}"#, [("@codec", codec.clone()), ("@color", color.clone())])
+            let (resolved, fallbacks) = StreamerService.resolve_embedded_session(settings, caps)?
+            assert resolved.index("codec").is_str("h265")
+            assert resolved.index("colorQuality").is_str(color)
+            assert settings.index("codec").is_str(codec)
+            assert fallbacks.len() == (if codec == "h264" || codec == "av1" { 1 } else { 0 })
+        } }
+        let resolved = settle(json(r#"{"codec":"h264","colorQuality":"10bit_420"}"#), caps)?
+        assert resolved.index("codec").is_str("h264")
+        assert resolved.index("colorQuality").is_str("8bit_420")
+    }
+}
+
+test "hdr_preserves_requested_chroma_only_when_hevc_hdr_444_is_decodable" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":@hdr,"colorQualities":@colors@range},{"codec":"av1","available":true,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#
+    let all = r#"["8bit_420","10bit_420","8bit_444","10bit_444"]"#
+    let both = r#","hdrColorQualities":["10bit_420","10bit_444"]"#
+    let full = filled(template, [("@hdr", ON), ("@colors", all.clone()), ("@range", both.clone())])
+    let unlisted: [str; 5] = [
+        r#","hdrColorQualities":null"#, r#","hdrColorQualities":[]"#, r#","hdrColorQualities":["10bit_420"]"#,
+        r#","hdrColorQualities":"10bit_444""#, "",
+    ]
+    let codecs: [str; 4] = ["auto", "h265", "hevc", "av1"]
+    for codec in codecs { for color in ["8bit_444", "10bit_444"] {
+        let settings = filled(r#"{"codec":"@codec","colorQuality":"@color","enableHdr":true}"#, [("@codec", codec.clone()), ("@color", color.clone())])
+        assert outcome(settings, full)? == ("h265", "10bit_444", true)
+        assert settings.index("colorQuality").is_str(color)
+        for range in unlisted {
+            let sdr_only = filled(template, [("@hdr", ON), ("@colors", all.clone()), ("@range", range.clone())])
+            assert outcome(settings, sdr_only)? == ("h265", color.clone(), false)
+        }
+        let no_hdr = filled(template, [("@hdr", OFF), ("@colors", all.clone()), ("@range", both.clone())])
+        assert outcome(settings, no_hdr)? == ("h265", color.clone(), false)
+        let no_444 = filled(template, [("@hdr", ON), ("@colors", r#"["8bit_420","10bit_420"]"#), ("@range", both.clone())])
+        if codec != "av1" {
+            assert outcome(settings, no_444)? == (if codec == "auto" { "av1" } else { "h265" }, "10bit_420", true)
+        }
+    } }
+}
+
+test "explicit_hdr_profiles_gate_hdr_without_affecting_sdr" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420"],"hdrColorQualities":@range}]}]}"#
+    let hdr = json(r#"{"codec":"h265","enableHdr":true}"#)
+    assert accepts(hdr, filled(template, [("@range", r#"["10bit_420"]"#)]))
+    let ranges: [str; 4] = ["null", "[]", r#"["10bit_444"]"#, r#""10bit_420""#]
+    for range in ranges {
+        let caps = filled(template, [("@range", range.clone())])
+        assert outcome(hdr, caps)? == ("h265", "8bit_420", false)
+        assert accepts(json(r#"{"codec":"h265","enableHdr":false,"colorQuality":"10bit_420"}"#), caps)
+    }
+}
+
+test "hdr_requires_explicit_output_and_ten_bit_hardware_support" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":@native,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":@avc},{"codec":"h265","available":true,"colorQualities":@rest},{"codec":"av1","available":true,"colorQualities":@rest}]}]}"#
+    let eight = r#"["8bit_420"]"#
+    let ten = r#"["8bit_420","10bit_420"]"#
+    let caps = filled(template, [("@native", ON), ("@avc", eight.clone()), ("@rest", ten.clone())])
+    let settings = json(r#"{"codec":"auto","colorQuality":"8bit_420","enableHdr":true,"resolution":"1920x1080","fps":60}"#)
+    let resolved = settle(settings, caps)?
+    assert resolved.index("codec").is_str("h265")
+    assert resolved.index("colorQuality").is_str("10bit_420")
+    assert resolved.index("nativeHdrSupported").is_true()
+    assert settings.index("colorQuality").is_str("8bit_420")
+    let avc = settings.clone()
+    avc.set("codec", core_app.json.string("h264"))
+    let sdr_cases: [(str, str, bool, str); 5] = [
+        ("null", ten.clone(), false, "av1"), (OFF, ten.clone(), false, "av1"), (r#""true""#, ten.clone(), false, "av1"),
+        (ON, eight.clone(), false, "av1"), (ON, ten.clone(), true, "h264"),
+    ]
+    for (native, rest, wants_avc, codec) in sdr_cases {
+        let reported = filled(template, [("@native", native.clone()), ("@avc", eight.clone()), ("@rest", rest.clone())])
+        let (sdr, fallbacks) = StreamerService.resolve_embedded_session(if wants_avc { avc } else { settings }, reported)?
+        assert profile_of(sdr) == (codec.clone(), "8bit_420", false)
+        assert sdr.index("fps").as_u64() == .Some(60)
+        assert fallbacks.len() == 1
+    }
+    for profile in ["null", "[]"] {
+        let reported = filled(template, [("@native", ON), ("@avc", profile.clone()), ("@rest", profile.clone())])
+        assert refusal(settings, reported).code == "streamer_codec_unavailable"
+    }
+    for key in ["nativeVideoBackend", "decoderPreference"] {
+        let unsupported = settings.clone()
+        unsupported.set(key, core_app.json.string("software"))
+        assert refusal(unsupported, caps).code == "streamer_backend_unavailable"
+    }
+    let sdr = settings.clone()
+    sdr.set("enableHdr", core_app.json.bool(false))
+    assert outcome(sdr, caps)? == ("av1", "8bit_420", false)
+}
+
+test "windows_hdr_capability_gates_hdr_without_changing_unknown_sdr_profiles" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":@hdr@colors}]}]}"#
+    let hdr = json(r#"{"codec":"auto","enableHdr":true}"#)
+    let resolved = settle(hdr, filled(template, [("@hdr", ON), ("@colors", "")]))?
+    assert resolved.index("codec").is_str("h265")
+    assert resolved.index("colorQuality").is_str("10bit_420")
+    let unsupported: [str; 3] = [OFF, "null", r#""true""#]
+    for supported in unsupported {
+        let caps = filled(template, [("@hdr", supported.clone()), ("@colors", "")])
+        assert outcome(hdr, caps)? == ("h265", "8bit_420", false)
+        let sdr = json(r#"{"codec":"h265","colorQuality":"10bit_444","enableHdr":false}"#)
+        assert settle(sdr, caps)?.index("colorQuality").is_str("10bit_444")
+    }
+    let ten_only = filled(template, [("@hdr", OFF), ("@colors", r#","colorQualities":["10bit_420"]"#)])
+    assert refusal(hdr, ten_only).code == "streamer_codec_unavailable"
+    let none = filled(template, [("@hdr", ON), ("@colors", r#","colorQualities":[]"#)])
+    assert refusal(hdr, none).code == "streamer_codec_unavailable"
+}
+
+test "embedded_macos_auto_prefers_av1_then_hevc_independently_of_bitrate" {
+    let caps = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420"]},{"codec":"av1","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#)
+    let cases: [(str, str, str, str, str); 10] = [
+        ("1920x1080", "60", "75", "8bit_420", "av1"),
+        ("1920x1080", "60", "50", "8bit_420", "av1"),
+        ("2560x1440", "60", "80", "8bit_420", "av1"),
+        ("1920x1080", "60", "30", "8bit_420", "av1"),
+        ("1920x1080", "60", "31", "8bit_420", "av1"),
+        ("3840x2160", "120", "80", "8bit_420", "av1"),
+        ("3840x2160", "144", "20", "8bit_420", "h265"),
+        ("1920x1080", "240", "75", "8bit_420", "h265"),
+        ("1920x1080", "60", "20", "10bit_420", "av1"),
+        ("1920x1080", "144", "75", "10bit_420", "h265"),
+    ]
+    for (resolution, fps, bitrate, color, expected) in cases {
+        let settings = filled(r#"{"codec":"auto","resolution":"@size","fps":@fps,"maxBitrateMbps":@rate,"colorQuality":"@color","transportMode":"nvst"}"#, [("@size", resolution.clone()), ("@fps", fps.clone()), ("@rate", bitrate.clone()), ("@color", color.clone())])
+        let resolved = settle(settings, caps)?
+        assert resolved.index("codec").is_str(expected)
+        assert resolved.index("colorQuality").is_str(color)
+        assert resolved.index("transportMode").is_str("nvst")
+        assert settings.index("codec").is_str("auto")
+    }
+    assert codec_of(json(r#"{"codec":"auto"}"#), caps)? == "av1"
+}
+
+test "embedded_auto_av1_requires_supported_fps_and_resolution" {
+    let cases: [(str, str, str, str); 15] = [
+        ("windows", "1920x1080", "60", "av1"),
+        ("windows", "5120x2880", "120", "av1"),
+        ("windows", "5120x2880", "121", "av1"),
+        ("windows", "5120x2881", "120", "h265"),
+        ("windows", "7680x4320", "60", "h265"),
+        ("windows", "1920x1080", "null", "av1"),
+        ("windows", "1920x1080", "0", "av1"),
+        ("windows", "invalid", "60", "h265"),
+        ("windows", "0x1080", "60", "h265"),
+        ("windows", "18446744073709551615x2", "60", "h265"),
+        ("macos", "1920x1080", "60", "av1"),
+        ("linux", "1920x1080", "60", "av1"),
+        ("steamos", "1920x1080", "60", "av1"),
+        ("", "1920x1080", "60", "av1"),
+        ("unknown", "1920x1080", "60", "av1"),
+    ]
+    for (platform, resolution, fps, expected) in cases {
+        let backend = if platform == "macos" { "videotoolbox" } else if platform == "linux" || platform == "steamos" { "vulkan" } else { "d3d11" }
+        let caps = filled(r#"{"protocolVersion":8,"videoBackends":[{"backend":"@backend","platform":"@platform","available":true,"codecs":[{"codec":"h264","available":true},{"codec":"h265","available":true},{"codec":"av1","available":true}]}]}"#, [("@backend", backend.clone()), ("@platform", platform.clone())])
+        let settings = filled(r#"{"codec":"auto","colorQuality":"8bit_420","resolution":"@size","fps":@fps,"maxBitrateMbps":20}"#, [("@size", resolution.clone()), ("@fps", fps.clone())])
+        assert codec_of(settings, caps)? == expected
+        let _ = settings.remove("resolution")
+        assert codec_of(settings, caps)? == "av1"
+    }
+}
+
+test "embedded_auto_av1_hdr_needs_probed_support_without_restricting_explicit_choice" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","platform":"@platform","available":true,"codecs":[{"codec":"h265","available":false,"hdrSupported":true,"colorQualities":["10bit_420"],"hdrColorQualities":["10bit_420"]},{"codec":"av1","available":true,"hdrSupported":@hdr,"colorQualities":["10bit_420"],"hdrColorQualities":["10bit_420"]}]}]}"#
+    let request = r#"{"codec":"@codec","enableHdr":true,"resolution":"3840x2160","fps":@fps}"#
+    assert codec_of(filled(request, [("@codec", "auto"), ("@fps", "120")]), filled(template, [("@platform", "windows"), ("@hdr", ON)]))? == "av1"
+    let refused: [(str, str); 2] = [("144", ON), ("120", "null")]
+    for (fps, hdr) in refused {
+        let caps = filled(template, [("@platform", "windows"), ("@hdr", hdr.clone())])
+        assert refusal(filled(request, [("@codec", "auto"), ("@fps", fps.clone())]), caps).code == "streamer_codec_unavailable"
+    }
+    assert codec_of(filled(request, [("@codec", "av1"), ("@fps", "144")]), filled(template, [("@platform", "linux"), ("@hdr", ON)]))? == "av1"
+}
+
+test "hybrid_gpu_failure_names_the_adapter_that_can_decode" {
+    let caps = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","available":false,"reason":"Direct3D hardware decode or presentation is unavailable"}],"graphicsAdapters":[{"name":"NVIDIA GeForce MX110","active":true,"codecs":[],"h265Main10":false,"reason":"no supported hardware decoder profile"},{"name":"Intel(R) HD Graphics 620","active":false,"codecs":["h264","h265","private-codec"],"h265Main10":true},{"name":"Bearer secret-token","active":false,"codecs":["h264"]}]}"#)
+    let error = refusal(json(r#"{"nativeVideoBackend":"auto"}"#), caps)
+    assert error.code == "streamer_backend_unavailable"
+    assert error.message.starts_with("No hardware video backend is available on NVIDIA GeForce MX110.")
+    assert error.message.contains("Intel(R) HD Graphics 620 (H.264, H.265)")
+    assert error.message.contains("Graphics processor")
+    assert !error.message.contains("private-codec")
+    assert !error.message.contains("secret-token")
+    assert !error.message.contains("Select Software")
+    assert error.message.len() <= 480
+    let explicit = refusal(json(r#"{"nativeVideoBackend":"d3d11"}"#), caps)
+    assert explicit.message.contains("Select Auto")
+    assert explicit.message.contains("Intel(R) HD Graphics 620 (H.264, H.265)")
+    assert !explicit.message.contains("secret-token")
+    let only_failed = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","available":false}],"graphicsAdapters":[{"name":"NVIDIA GeForce MX110","active":true,"codecs":[]}]}"#)
+    let unchanged = refusal(json("{}"), only_failed)
+    assert unchanged.message.contains("Check the hardware drivers")
+    assert !unchanged.message.contains("Graphics processor")
+}
+
+test "embedded_software_resolution_honors_the_explicit_cpu_policy" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"vulkan","platform":"linux","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"colorQualities":["8bit_420"]}]},{"backend":"ffmpeg","platform":"linux","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]}]}]@more}"#
+    let caps = filled(template, [("@more", "")])
+    let chosen: [str; 3] = [r#"{"nativeVideoBackend":"software","codec":"h264"}"#, r#"{"nativeVideoBackend":"ffmpeg","codec":"h264"}"#, r#"{"decoderPreference":"software","codec":"h264"}"#]
+    for text in chosen { assert codec_of(json(text), caps)? == "h264" }
+    let error = refusal(json(r#"{"nativeVideoBackend":"software","codec":"h265"}"#), caps)
+    assert error.code == "streamer_codec_unavailable"
+    assert !error.message.contains("hardware")
+    let hdr_capable = filled(template, [("@more", r#","nativeHdrSupported":true"#)])
+    let colors: [str; 3] = ["10bit_420", "8bit_444", "10bit_444"]
+    for color in colors { for hdr in [OFF, ON] {
+        let settings = filled(r#"{"nativeVideoBackend":"software","colorQuality":"@color","enableHdr":@hdr}"#, [("@color", color.clone()), ("@hdr", hdr.clone())])
+        let (resolved, fallbacks) = StreamerService.resolve_embedded_session(settings, hdr_capable)?
+        assert profile_of(resolved) == ("h264", "8bit_420", false)
+        assert fallbacks.len() == 1
+        assert fallbacks[0].contains("software decoding presents 8-bit 4:2:0 SDR only")
+    } }
+    let hardware_only = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"vulkan","platform":"linux","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]}]}]}"#)
+    assert refusal(json(r#"{"nativeVideoBackend":"software"}"#), hardware_only).message.contains("FFmpeg software decoder is unavailable")
+    assert codec_of(json(r#"{"nativeVideoBackend":"auto","codec":"auto"}"#), caps)? == "h265"
+}
+
+test "embedded_software_av1_unavailable_falls_back_only_for_auto" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"ffmpeg","platform":"linux","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":@h265,"colorQualities":["8bit_420"]},{"codec":"av1","available":false,"colorQualities":["8bit_420"]}]}]}"#
+    let settings = json(r#"{"nativeVideoBackend":"software","codec":"auto"}"#)
+    assert codec_of(settings, filled(template, [("@h265", ON)]))? == "h265"
+    assert settings.index("codec").is_str("auto")
+    let caps = filled(template, [("@h265", OFF)])
+    assert codec_of(settings, caps)? == "h264"
+    assert refusal(json(r#"{"nativeVideoBackend":"software","codec":"av1"}"#), caps).code == "streamer_codec_unavailable"
+}
+
+test "embedded_macos_codec_policy_never_falls_back_to_unsupported_hardware" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":@on,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":@h265,"colorQualities":["8bit_420","10bit_420"]},{"codec":"av1","available":false}]},{"backend":"software","available":true,"codecs":[{"codec":"av1","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#
+    let caps = filled(template, [("@on", ON), ("@h265", ON)])
+    let settings = json(r#"{"codec":"auto","maxBitrateMbps":20}"#)
+    assert codec_of(settings, caps)? == "h265"
+    assert codec_of(json(r#"{"codec":"auto","maxBitrateMbps":20,"resolution":"3840x2160","fps":60}"#), caps)? == "h265"
+    assert refusal(json(r#"{"codec":"av1"}"#), caps).code == "streamer_codec_unavailable"
+    assert codec_of(json(r#"{"codec":"h264"}"#), caps)? == "h264"
+    let avc = filled(template, [("@on", ON), ("@h265", OFF)])
+    assert codec_of(settings, avc)? == "h264"
+    let colors: [str; 3] = ["10bit_420", "8bit_444", "10bit_444"]
+    for color in colors {
+        for codec in ["auto", "h264"] {
+            let resolved = settle(filled(r#"{"codec":"@codec","colorQuality":"@color"}"#, [("@codec", codec.clone()), ("@color", color.clone())]), avc)?
+            assert resolved.index("codec").is_str("h264")
+            assert resolved.index("colorQuality").is_str("8bit_420")
+        }
+        let error = refusal(filled(r#"{"codec":"h265","colorQuality":"@color"}"#, [("@color", color.clone())]), avc)
+        assert error.code == "streamer_codec_unavailable"
+        assert error.message.contains("H265 is unavailable")
+    }
+    assert refusal(settings, filled(template, [("@on", OFF), ("@h265", OFF)])).code == "streamer_backend_unavailable"
+}
+
+test "embedded_macos_444_without_probed_hevc_444_falls_back_to_420_keeping_depth" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":@colors}]}]}"#
+    let caps = filled(template, [("@colors", r#"["8bit_420","10bit_420","10bit_444"]"#)])
+    let request = r#"{"codec":"@codec","colorQuality":"@color"}"#
+    for codec in ["auto", "h265"] {
+        let resolved = settle(filled(request, [("@codec", codec.clone()), ("@color", "10bit_444")]), caps)?
+        assert resolved.index("codec").is_str("h265")
+        assert resolved.index("colorQuality").is_str("10bit_444")
+    }
+    let reduced = filled(template, [("@colors", r#"["8bit_420","10bit_420"]"#)])
+    let cases: [(str, str, bool, str); 3] = [
+        ("auto", "8bit_444", true, "8bit_420"), ("auto", "10bit_444", false, "10bit_420"), ("h265", "10bit_444", false, "10bit_420"),
+    ]
+    for (codec, color, ten_bit_444, expected) in cases {
+        let settings = filled(request, [("@codec", codec.clone()), ("@color", color.clone())])
+        let (resolved, fallbacks) = StreamerService.resolve_embedded_session(settings, if ten_bit_444 { caps } else { reduced })?
+        assert resolved.index("codec").is_str("h265")
+        assert resolved.index("colorQuality").is_str(expected)
+        assert fallbacks.len() == 1
+        assert fallbacks[0].contains("cannot decode H.265")
+    }
+}
+
+test "auto_hdr_without_hdr_decode_streams_sdr_and_caps_h264_at_120_fps" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":@h265,"hdrSupported":false,"colorQualities":["8bit_420","10bit_420"]},{"codec":"av1","available":false}]}]}"#
+    let settings = json(r#"{"codec":"auto","enableHdr":true,"colorQuality":"10bit_420","resolution":"1920x1080","fps":240}"#)
+    let (hevc, one) = StreamerService.resolve_embedded_session(settings, filled(template, [("@h265", ON)]))?
+    assert profile_of(hevc) == ("h265", "10bit_420", false)
+    assert hevc.index("fps").as_u64() == .Some(240)
+    assert one.len() == 1
+    assert one[0].contains("Ignoring the HDR request")
+    let caps = filled(template, [("@h265", OFF)])
+    let (avc, three) = StreamerService.resolve_embedded_session(settings, caps)?
+    assert profile_of(avc) == ("h264", "8bit_420", false)
+    assert avc.index("fps").as_u64() == .Some(120)
+    assert settings.index("fps").as_u64() == .Some(240)
+    assert three.len() == 3
+    assert three[2].contains("Capping the frame rate at 120 FPS")
+    let (explicit, two) = StreamerService.resolve_embedded_session(json(r#"{"codec":"h264","enableHdr":true,"fps":240}"#), caps)?
+    assert profile_of(explicit) == ("h264", "8bit_420", false)
+    assert explicit.index("fps").as_u64() == .Some(120)
+    assert two.len() == 2
+    assert two[0].contains("Ignoring the HDR request")
+    assert two[1].contains("Capping the frame rate at 120 FPS")
+    assert settle(json(r#"{"codec":"auto","enableHdr":false,"fps":240}"#), caps)?.index("fps").as_u64() == .Some(120)
+}
+
+test "embedded_auto_uses_the_same_priority_for_sdr_and_hdr" {
+    let template = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"hardware","platform":"@platform","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420"],"hdrColorQualities":["10bit_420"]},{"codec":"av1","available":@av1,"hdrSupported":true,"colorQualities":["8bit_420","10bit_420"],"hdrColorQualities":["10bit_420"]}]}]}"#
+    let platforms: [str; 3] = ["windows", "macos", "linux"]
+    for platform in platforms {
+        for hdr in [OFF, ON] {
+            let settings = filled(r#"{"codec":"auto","enableHdr":@hdr,"fps":120,"resolution":"1920x1080"}"#, [("@hdr", hdr.clone())])
+            assert codec_of(settings, filled(template, [("@platform", platform.clone()), ("@av1", ON)]))? == "av1"
+        }
+        assert codec_of(json(r#"{"codec":"auto","enableHdr":true,"fps":120}"#), filled(template, [("@platform", platform.clone()), ("@av1", OFF)]))? == "h265"
+    }
+}
+
+test "explicit_undecodable_codec_errors_unless_444_forces_hevc" {
+    let caps = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"d3d11","platform":"windows","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420","10bit_444"]},{"codec":"av1","available":false,"reason":"AV1 decode is unavailable"}]}]}"#)
+    let cases: [(str, str); 4] = [("8bit_420", OFF), ("10bit_420", OFF), ("8bit_444", OFF), ("8bit_420", ON)]
+    for (color, hdr) in cases {
+        let error = refusal(filled(r#"{"codec":"av1","colorQuality":"@color","enableHdr":@hdr}"#, [("@color", color.clone()), ("@hdr", hdr.clone())]), caps)
+        assert error.code == "streamer_codec_unavailable"
+        assert error.message.contains("AV1 is unavailable: AV1 decode is unavailable")
+    }
+    let resolved = settle(json(r#"{"codec":"av1","colorQuality":"10bit_444"}"#), caps)?
+    assert resolved.index("codec").is_str("h265")
+    assert resolved.index("colorQuality").is_str("10bit_444")
+    let choices = StreamerService.codec_choices(json(r#"{"colorQuality":"10bit_444"}"#), caps)
+    let disabled: Vec<str> = []
+    for i in 0..choices.len() {
+        if choices.index_at(i).index("disabled").is_true() { disabled.push(choices.index_at(i).index("value").str_or("")) }
+    }
+    assert disabled == ["av1"]
+}
+
+test "color_choices_disable_profiles_that_fall_back_and_name_the_delivered_profile" {
+    let caps = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420"]}]}]}"#)
+    for codec in ["auto", "h264"] {
+        let choices = StreamerService.color_quality_choices(filled(r#"{"codec":"@codec"}"#, [("@codec", codec.clone())]), caps)
+        assert choices.len() == 4
+        for i in 0..choices.len() {
+            let choice = choices.index_at(i)
+            let enabled = choice.index("value").is_str("8bit_420") || (codec == "auto" && choice.index("value").is_str("10bit_420"))
+            assert choice.index("disabled").as_bool() == .Some(!enabled)
+            if !enabled { assert choice.index("reason").str_or("").contains("falls back to") }
+        }
+    }
+}
+
+test "embedded_color_profiles_gate_auto_and_manual_before_allocation" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"vulkan","platform":"linux","available":true,"codecs":[{"codec":"h264","available":true,"colorQualities":["8bit_420"]},{"codec":"h265","available":@on,"colorQualities":@colors},{"codec":"av1","available":true,"colorQualities":["8bit_420"]}]}]}"#
+    let eight = filled(template, [("@on", ON), ("@colors", r#"["8bit_420"]"#)])
+    let ten = filled(template, [("@on", ON), ("@colors", r#"["8bit_420","10bit_420"]"#)])
+    let request = r#"{"codec":"@codec","nativeVideoBackend":"auto","colorQuality":"10bit_420"}"#
+    let cases: [(str, str); 3] = [("auto", "av1"), ("h265", "h265"), ("av1", "av1")]
+    for (codec, expected) in cases {
+        let (resolved, fallbacks) = StreamerService.resolve_embedded_session(filled(request, [("@codec", codec.clone())]), eight)?
+        assert profile_of(resolved) == (expected.clone(), "8bit_420", false)
+        assert fallbacks.len() == 1
+        assert fallbacks[0].contains("Falling back to 8-bit 4:2:0 BT.709")
+    }
+    let settings = filled(request, [("@codec", "auto")])
+    assert outcome(settings, ten)? == ("h265", "10bit_420", false)
+    assert settings.index("codec").is_str("auto")
+    let reduced: [(str, str); 2] = [("8bit_444", "8bit_420"), ("10bit_444", "10bit_420")]
+    for (color, expected) in reduced { for codec in ["auto", "h265"] {
+        let resolved = settle(filled(r#"{"codec":"@codec","colorQuality":"@color"}"#, [("@codec", codec.clone()), ("@color", color.clone())]), ten)?
+        assert resolved.index("codec").is_str(if codec == "auto" && color == "8bit_444" { "av1" } else { "h265" })
+        assert resolved.index("colorQuality").is_str(expected)
+    } }
+    let manual = json(r#"{"codec":"h265","nativeVideoBackend":"vulkan","colorQuality":"10bit_420"}"#)
+    assert accepts(manual, ten)
+    assert !accepts(manual, filled(template, [("@on", OFF), ("@colors", r#"["8bit_420","10bit_420"]"#)]))
+}
+
+test "embedded_linux_advanced_color_requires_explicit_well_formed_profiles" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"@backend","platform":"linux","available":true,"codecs":[{"codec":"h265","available":true@colors}]}]}"#
+    let profiles: [str; 4] = ["", r#","colorQualities":null"#, r#","colorQualities":[]"#, r#","colorQualities":"10bit_420""#]
+    let colors: [str; 3] = ["10bit_420", "8bit_444", "10bit_444"]
+    for backend in ["vulkan", "cuda"] { for profile in profiles {
+        let caps = filled(template, [("@backend", backend.clone()), ("@colors", profile.clone())])
+        for color in colors {
+            let settings = filled(r#"{"codec":"h265","colorQuality":"@color"}"#, [("@color", color.clone())])
+            if profile == "" {
+                assert settle(settings, caps)?.index("colorQuality").is_str("8bit_420")
+            } else {
+                assert refusal(settings, caps).code == "streamer_codec_unavailable"
+            }
+        }
+    } }
+}
+
+test "embedded_color_profiles_cannot_be_borrowed_from_another_backend" {
+    let caps = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"vulkan","platform":"linux","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420"]}]},{"backend":"other","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["10bit_420"]}]}]}"#)
+    let resolved = settle(json(r#"{"codec":"h265","nativeVideoBackend":"vulkan","colorQuality":"10bit_420"}"#), caps)?
+    assert resolved.index("codec").is_str("h265")
+    assert resolved.index("colorQuality").is_str("8bit_420")
+}
+
+test "codec_capabilities_require_an_available_backend_and_codec" {
+    let caps = json(r#"{"protocolVersion":8,"videoBackends":[{"backend":"hardware","available":true,"codecs":[{"codec":"h264","available":true},{"codec":"h265","available":false,"reason":"not installed"}]},{"backend":"software","available":false,"codecs":[{"codec":"av1","available":true}]}]}"#)
+    assert available_codecs(caps) == ["h264"]
+    assert (try ensure_codec_available(caps, "h264")) is .Ok(_)
+    let hevc = try ensure_codec_available(caps, "h265")
+    assert hevc is .Err(_)
+    if hevc is .Err(error) {
+        assert error.code == "streamer_codec_unavailable"
+        assert error.message.contains("not installed")
+    }
+    assert (try ensure_codec_available(caps, "av1")) is .Err(_)
+}
+
+test "unavailable_embedded_backends_distinguish_auto_from_explicit_selection" {
+    let template = r#"{"protocolVersion":8,"videoBackends":[{"backend":"v4l2","available":false,"reason":"@reason"},{"backend":"cuda","available":false,"reason":"CUDA unavailable"},{"backend":"software","available":true,"reason":"unused software reason"}]}"#
+    let caps = filled(template, [("@reason", "HEVC topology probe failed: errno 13 (Permission denied) token=private-value")])
+    let selections: [str; 3] = ["auto", "v4l2", "nvdec"]
+    for selection in selections {
+        let error = refusal(filled(r#"{"nativeVideoBackend":"@backend"}"#, [("@backend", selection.clone())]), caps)
+        assert error.code == "streamer_backend_unavailable"
+        assert error.message.contains("Select Auto") == (selection != "auto")
+        assert error.message.contains("HEVC topology probe failed: errno 13 (Permission denied)") == (selection == "v4l2")
+        assert error.message.contains("CUDA unavailable") == (selection == "nvdec")
+        assert !error.message.contains("private-value")
+        assert !error.message.contains("unused software reason")
+    }
+    let error = refusal(json("{}"), caps)
+    assert error.message.starts_with("No hardware video backend")
+    let concise = refusal(json("{}"), filled(template, [("@reason", std.text.repeat("failure ", 10000))]))
+    assert concise.message == error.message
+    assert concise.message.len() < 200
+    assert !refusal(json("{}"), json(r#"{"protocolVersion":8,"videoBackends":[]}"#)).message.contains("Select Auto")
+}

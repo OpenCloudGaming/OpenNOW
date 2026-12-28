@@ -1,0 +1,122 @@
+/// `opennow-update-manifest`: signs the manifest that lets installed copies accept a release package.
+namespace core_app.update_manifest
+
+const PRIVATE_KEY: str = "OPENNOW_UPDATE_ED25519_PRIVATE_KEY"
+const PUBLIC_KEY: str = "OPENNOW_UPDATE_ED25519_PUBLIC_KEY"
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, base.crypto.Native } { run()? }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, base.crypto.Native } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    match try write_signed_manifest() {
+        .Ok(output) => {
+            std.sys.Stdio.write_out("$output\n")?
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("opennow-update-manifest: $e")
+            1
+        }
+    }
+}
+
+/// Writes the manifest named by the command line and returns its path.
+fn write_signed_manifest() -> str needs { std.sys.Env, std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let arguments = core_app.arguments()?
+    if arguments.is_empty() { fail core_app.Failure.new("usage: opennow-update-manifest <asset> <version> [output]") }
+    if arguments.len() == 1 { fail core_app.Failure.new("update version is required") }
+    let asset = arguments[0].clone()
+    let version = plain_version(arguments[1])?
+    if arguments.len() > 3 { fail core_app.Failure.new("update manifest arguments are invalid") }
+    let name = core_app.update_apply.file_name(asset) ?? ""
+    if !core_app.update_apply.safe_asset_name(name) { fail core_app.Failure.new("update asset name is unsafe") }
+    let output = if arguments.len() == 3 {
+        arguments[2].clone()
+    } else {
+        core_app.update_apply.join(core_app.update_apply.directory_of(asset) ?? "", "$name.manifest.json")
+    }
+    let seed = signing_seed(variable(PRIVATE_KEY)?)?
+    let key = verifying_key(variable(PUBLIC_KEY)?)?
+    let manifest = signed_manifest(asset, name, version, seed, key)?
+    write_manifest(manifest, output)?
+    output
+}
+
+priv fn plain_version(text: str) -> str fails { core_app.Failure } {
+    let start: u64 = if text.starts_with("v") { 1 } else { 0 }
+    let version = semver.Version.parse(text[start..].clone()) catch { _ => fail core_app.Failure.new("update version must be valid semver") }
+    "$version"
+}
+
+priv fn variable(name: str) -> str needs { std.sys.Env } fails { core_app.Failure } {
+    let .Some(value) = std.sys.Env.var(name) else { fail core_app.Failure.new("$name is required") }
+    value
+}
+
+fn signing_seed(encoded: str) -> Vec<u8> fails { core_app.Failure } {
+    let .Some(seed) = core_app.update_apply.decode_base64(core_app.text.trim(encoded)) else {
+        fail core_app.Failure.new("update signing key is not valid base64")
+    }
+    if seed.len() != 32 { fail core_app.Failure.new("update signing key must be a 32-byte Ed25519 seed") }
+    seed
+}
+
+fn verifying_key(encoded: str) -> core_app.update_apply.VerifyingKey fails { core_app.Failure } {
+    let .Some(bytes) = core_app.update_apply.decode_base64(core_app.text.trim(encoded)) else {
+        fail core_app.Failure.new("update verifying key is not valid base64")
+    }
+    if bytes.len() != 32 { fail core_app.Failure.new("update verifying key must be 32 bytes") }
+    let .Some(key) = core_app.update_apply.VerifyingKey.from_bytes(bytes) else {
+        fail core_app.Failure.new("update verifying key is invalid")
+    }
+    key
+}
+
+priv fn signed_manifest(asset: str, name: str, version: str, seed: [u8], key: core_app.update_apply.VerifyingKey) -> core_app.update_apply.UpdateManifest needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let mismatch = "$PUBLIC_KEY does not match the protected signing key"
+    let public = base.crypto.ed25519_public(seed) catch { _ => fail core_app.Failure.new(mismatch) }
+    if core_app.update_apply.VerifyingKey.from_bytes(public) != .Some(key.clone()) { fail core_app.Failure.new(mismatch) }
+    let (size, sha256) = hash_asset(asset)?
+    let manifest = core_app.update_apply.UpdateManifest { schema_version: 1, version: version.clone(), asset: name.clone(), size, sha256, signature: "" }
+    sign(mut manifest, seed)?
+    core_app.update_apply.verify_manifest(manifest, key) catch { _ => fail core_app.Failure.new("generated update signature did not verify") }
+    manifest
+}
+
+fn sign(mut manifest: core_app.update_apply.UpdateManifest, seed: [u8]) -> () needs { base.crypto.Native } fails { core_app.Failure } {
+    let signature = base.crypto.ed25519_sign(seed, core_app.update_apply.signature_payload(manifest)) catch {
+        _ => fail core_app.Failure.new("generated update signature did not verify")
+    }
+    manifest.signature = std.enc.base64_str(signature, .Standard)
+}
+
+priv fn hash_asset(path: str) -> (u64, str) needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail core_app.Failure.new("could not read update asset: ${core_app.io_text(e)}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (size, sha256) = core_app.update_apply.hash_file(fd, std.u64.MAX) catch { e => fail core_app.Failure.new("could not hash update asset: $e") }
+    if size == 0 { fail core_app.Failure.new("update asset is empty") }
+    (size, sha256)
+}
+
+/// The manifest as the Rust program lays it out: its fields in order, two spaces deep, and a final newline.
+fn manifest_text(m: core_app.update_apply.UpdateManifest) -> str {
+    "{\n  \"schemaVersion\": ${m.schema_version},\n  \"version\": ${quoted(m.version)},\n  \"asset\": ${quoted(m.asset)},\n  \"size\": ${m.size},\n  \"sha256\": ${quoted(m.sha256)},\n  \"signature\": ${quoted(m.signature)}\n}\n"
+}
+
+priv fn quoted(text: str) -> str { core_app.json.string(text).to_text() }
+
+priv fn write_manifest(manifest: core_app.update_apply.UpdateManifest, output: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    let temporary = core_app.update_apply.with_extension(output, "json.tmp")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .Truncate, 0o666) catch {
+        e => fail core_app.Failure.new("could not create manifest: ${core_app.io_text(e)}")
+    }
+    let written = try {
+        std.sys.Fs.write_all(fd, manifest_text(manifest))?
+        core_app.files.sync_all(fd)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(e) { fail core_app.Failure.new("could not write manifest: ${core_app.io_text(e)}") }
+    std.sys.Fs.rename(temporary, output) catch { e => fail core_app.Failure.new("could not finalize manifest: ${core_app.io_text(e)}") }
+}

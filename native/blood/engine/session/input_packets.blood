@@ -1,0 +1,117 @@
+/// The bytes of each captured input, as the server reads them.
+namespace engine.session
+
+/// Read once from the environment, because a session thread cannot.
+@derive(Copy, Eq, Show)
+pub struct InputTuning {
+    pub sensitivity: f64 = 1.0
+    pub acceleration_percent: f64 = 1.0
+}
+
+pub fn InputTuning.from_env() -> InputTuning needs { std.sys.Env } {
+    InputTuning {
+        sensitivity: bounded(std.sys.Env.var("OPENNOW_MOUSE_SENSITIVITY"), 0.1, 3.0)
+        acceleration_percent: bounded(std.sys.Env.var("OPENNOW_MOUSE_ACCELERATION"), 1.0, 150.0)
+    }
+}
+
+fn bounded(value: Option<str>, low: f64, high: f64) -> f64 {
+    let .Some(text) = value else { return 1.0 }
+    let n = std.num.parse_f64(text) ?? 1.0
+    if std.f64.is_nan(n) { n } else { std.f64.clamp(n, low, high) }
+}
+
+fn tune_relative_mouse(delta_x: i16, delta_y: i16, tuning: InputTuning) -> (i16, i16) {
+    let x = delta_x.to_f64() * tuning.sensitivity
+    let y = delta_y.to_f64() * tuning.sensitivity
+    if tuning.acceleration_percent > 1.0 {
+        let speed = std.f64.hypot(x, y)
+        let strength = (tuning.acceleration_percent - 1.0) / 149.0
+        // Slow movement stays precise, and the fastest turn gains at most 60%.
+        let factor = 1.0 + std.f64.min(0.6 * strength, speed / 50.0 * strength)
+        x *= factor
+        y *= factor
+    }
+    (whole(x), whole(y))
+}
+
+priv fn whole(value: f64) -> i16 {
+    if std.f64.is_nan(value) { return 0 }
+    std.f64.to_i16(std.f64.clamp(std.f64.round(value), -32768.0, 32767.0))
+}
+
+fn mouse_settings_packet(settings: platform.MouseSettings, timestamp_us: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u32_le(25)
+    out.push_u32_be(if settings.acceleration { 1 } else { 0 })
+    out.push_u32_be(settings.speed)
+    out.push_u64_be(timestamp_us)
+    out
+}
+
+/// Empty for the inputs that never reach the server. Text has its own path.
+fn captured_input_packet(input: platform.CapturedInput, timestamp_us: u64, tuning: InputTuning) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(38)
+    match input {
+        .Key { virtual_key, modifiers, pressed } => {
+            out.push_u32_le(if pressed { 3 } else { 4 })
+            out.push_u16_be(virtual_key)
+            out.push_u16_be(modifiers)
+            out.push_u16_be(0)
+            out.push_u64_be(timestamp_us)
+        }
+        .MouseMove { delta_x, delta_y } => {
+            let (x, y) = tune_relative_mouse(delta_x, delta_y, tuning)
+            out.push_u32_le(7)
+            push_motion(mut out, x, y, timestamp_us)
+        }
+        .MouseWheel { delta_x, delta_y } => {
+            out.push_u32_le(10)
+            push_motion(mut out, delta_x, delta_y, timestamp_us)
+        }
+        .MouseAbsolute { x, y, width, height } => {
+            out.push_u32_le(5)
+            out.push_u16_be(x)
+            out.push_u16_be(y)
+            out.push_u16_be(0)
+            out.push_u16_be(width)
+            out.push_u16_be(height)
+            out.push_u32_be(0)
+            out.push_u64_be(timestamp_us)
+        }
+        .MouseButton { button, pressed } => {
+            out.push_u32_le(if pressed { 8 } else { 9 })
+            out.push_byte(button)
+            out.push_byte(0)
+            out.push_u32_be(0)
+            out.push_u64_be(timestamp_us)
+        }
+        .Gamepad { controller_id, bitmap, buttons, left_trigger, right_trigger, left_stick_x, left_stick_y, right_stick_x, right_stick_y } => {
+            out.push_u32_le(12)
+            out.push_u16_le(26)
+            out.push_u16_le((controller_id & 3).to_u16())
+            out.push_u16_le(bitmap)
+            out.push_u16_le(20)
+            out.push_u16_le(buttons)
+            out.push_byte(left_trigger)
+            out.push_byte(right_trigger)
+            for stick in [left_stick_x, left_stick_y, right_stick_x, right_stick_y] { out.push_u16_le(bits(stick)) }
+            out.push_u16_le(0)
+            out.push_u16_le(85)
+            out.push_u16_le(0)
+            out.push_u64_le(timestamp_us)
+        }
+        .Text { .. } | .Guide | .Screenshot | .RecordingToggle | .Shortcut(_) => {}
+    }
+    out
+}
+
+priv fn bits(value: i16) -> u16 { (value.to_i32() & 0xffff).to_u16() }
+
+priv fn push_motion(mut out: std.bytes.Bytes, x: i16, y: i16, timestamp_us: u64) {
+    out.push_u16_be(bits(x))
+    out.push_u16_be(bits(y))
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    out.push_u64_be(timestamp_us)
+}

@@ -1,0 +1,49 @@
+/// The stores, genres and subscriptions the service knows, from `gfn/catalog.rs`.
+namespace core_gfn.gfn
+
+const DEFINITIONS_TTL_MS: u64 = 86_400_000
+
+pub fn GfnService.catalog_definitions(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try s.definitions_for(view, params, settings) })?
+}
+
+/// The sections `stores`, `genres` and `subscriptions`. One that cannot be fetched carries its error,
+/// with what was saved of it, and does not fail the others.
+pub fn GfnService.definitions_for(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let scope_value = core_app.json.array([
+        core_app.json.string("definitions-v1")
+        core_app.json.string(view.session.user.user_id)
+        view.session.provider.to_value()
+        core_app.json.u64(view.generation)
+        core_app.json.string(s.endpoints.graphql)
+        core_app.json.opt_string(proxy_scope(settings)?)
+        core_app.json.string("en_US")
+    ])
+    let policy = core_gfn.store_cache.CachePolicy { ttl_ms: DEFINITIONS_TTL_MS, allow_stale: true }
+    let refresh = params.index("refresh").is_true()
+    let sections = core_app.json.empty_object()
+    for name in ["stores", "genres", "subscriptions"] {
+        s.accounts.check_scope(view)?
+        let key = core_app.json.array([core_app.json.string("definitions"), core_app.json.string(name)])
+        sections.set(name, load_cached(s, scope_value, key, refresh, policy, { => try fetch_definitions(s, client, view, name) })?)
+    }
+    sections
+}
+
+priv fn fetch_definitions(s: GfnService, client: base.http.Client, view: AccountView, name: str) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let payload = s.catalog_document(client, view.session.tokens.service_token().to_owned(), core_gfn.gfn.catalog.definitions_query(name), core_gfn.gfn.catalog.locale_variables())?
+    let data = payload.index("data")
+    let items = match name {
+        "stores" => core_gfn.catalog_types.parse_list<core_gfn.catalog_types.StoreDefinition>(data.index("appStoreDefinitions"))?
+        "genres" => core_gfn.catalog_types.parse_list<core_gfn.catalog_types.GenreDefinition>(data.index("genreDefinitions"))?
+        _ => core_gfn.catalog_types.parse_list<core_gfn.catalog_types.SubscriptionDefinition>(data.index("subscriptionDefinitions"))?
+    }
+    s.accounts.check_scope(view)?
+    core_app.json.Object.new()
+        .with("items", move items)
+        .with("metadataKind", core_app.json.string(name))
+        .with("source", core_app.json.string("server"))
+        .into_value()
+}

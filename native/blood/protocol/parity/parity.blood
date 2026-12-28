@@ -1,0 +1,111 @@
+/// Answers the same requests as `src/main.rs`, which runs the Rust crate, so `compare.py` can hold
+/// the two against each other. Each line on stdin is `<operation> <hex input>`; each answer is a
+/// line of text.
+namespace protocol.parity
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let out = std.bytes.Bytes.new()
+        for line in input.lines() {
+            let space = line.find(" ")?
+            let bytes = std.text.from_hex(line[space + 1..])?
+            let answered: Option<str> = try { .Some(answer(line[..space], bytes)?) } catch { std.json.Bad { .. } => .None }
+            match answered {
+                .Some(text) => {
+                    out.push_str("ok ")
+                    out.push_str(text.replace("\n", "\u{2424}").replace("\r", "\u{240d}"))
+                }
+                .None => out.push_str("refused")
+            }
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2
+        std.Malformed { .. } => 3
+        NotFound { .. } => 4
+    }
+}
+
+priv fn refused() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "a known operation", found: .Other }
+}
+
+priv fn answer(operation: str, bytes: [u8]) -> str fails { std.json.Bad } {
+    if operation == "value" { return protocol.parse_value(bytes)?.encode() }
+    if operation == "command" { return command(protocol.Command.parse(bytes)?) }
+    if operation == "context" {
+        return protocol.canonical(protocol.SessionContext.parse(bytes)?.to_value())?.encode()
+    }
+    if operation == "summary" { return protocol.log.message_summary(protocol.parse_value(bytes)?) }
+    if operation == "event" { return protocol.event("kind", protocol.parse_value(bytes)?).encode() }
+    if operation == "settings" { return settings(protocol.parse_value(bytes)?) }
+    if operation == "text" {
+        let slot = protocol.text_input.TextInputSlot.new()
+        defer protocol.text_input.TextInputSlot.release(move slot)
+        match move try slot.submit(bytes) {
+            .Ok(text) => {
+                let copy = text.with_text { s => s.clone() }
+                protocol.text_input.UnicodeText.release(move text)
+                return copy
+            }
+            .Err(_) => fail refused()
+        }
+    }
+    fail refused()
+}
+
+priv fn settings(v: std.json.Value) -> str {
+    let r = protocol.ReplayBufferConfig.from_settings(v)
+    let device = try {
+        let d = protocol.AudioOutputDevice.from_settings(v)?
+        if d.device_name() is .Some(name) { "device $name" } else { "device -" }
+    } catch { protocol.InvalidAudioOutput { message } => message }
+    "${r.enabled} ${r.duration_secs} ${r.memory_bytes} $device"
+}
+
+priv fn put<T: std.Json>(mut out: str, x: T) {
+    if !out.ends_with("[") { out.push(",") }
+    out.push(std.json.encode(x))
+}
+
+priv fn put_rect(mut out: str, r: Option<protocol.RenderSurfaceRect>) {
+    if r is .Some(v) { out.push("[${v.x},${v.y},${v.width},${v.height}]") } else { out.push("null") }
+}
+
+priv fn command(c: protocol.Command) -> str {
+    let out = "["
+    put(mut out, c.id)
+    put(mut out, c.kind)
+    put(mut out, c.protocol_version)
+    put(mut out, c.context)
+    put(mut out, c.paused)
+    put(mut out, c.muted)
+    put(mut out, c.enabled)
+    put(mut out, c.microphone_enabled)
+    out.push(",")
+    if c.surface is .Some(s) {
+        out.push("[")
+        put_rect(mut out, s.rect)
+        put(mut out, s.visible)
+        put(mut out, s.device_scale_factor.to_bits())
+        put(mut out, s.window_handle)
+        out.push(",")
+        put_rect(mut out, s.screen_rect)
+        out.push("]")
+    } else {
+        out.push("null")
+    }
+    put(mut out, c.max_bitrate_kbps)
+    put(mut out, c.reason)
+    put(mut out, c.recovery)
+    put(mut out, c.shortcuts)
+    put(mut out, c.host)
+    put(mut out, c.port)
+    put(mut out, c.payload_base64)
+    put(mut out, c.output_path)
+    out.push("]")
+    out
+}

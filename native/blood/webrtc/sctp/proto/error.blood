@@ -1,0 +1,121 @@
+namespace webrtc.sctp.proto
+
+/// The errors of `sctp-proto` that this port can raise, with the same messages.
+@derive(Eq)
+pub enum ProtoError {
+    ChunkHeaderTooSmall
+    ChunkHeaderNotEnoughSpace
+    ChunkHeaderPaddingNonZero
+    ChunkHeaderInvalidLength
+    ChunkTooShort
+    HeartbeatNotLongEnoughInfo
+    HeartbeatParam
+    ErrorCauseTooSmall
+    ParamTypeUnhandled(u16)
+    ParamHeaderTooShort
+    SsnResetRequestParamTooShort
+    SsnResetRequestParamInvalidLength
+    ReconfigRespParamTooShort
+    InvalidAlgorithmType
+    ChunkValueNotLongEnough
+    ChunkTypeInitFlagZero
+    ChunkTypeInitInitiateTagZero
+    InitInboundStreamRequestZero
+    InitOutboundStreamRequestZero
+    InitAdvertisedReceiver1500
+    ChunkPayloadSmall
+    ChunkReconfigInvalidParamCombination
+    SackSizeNotLargeEnoughInfo
+    InvalidChunkSize
+    PacketRawTooSmall
+    ParseSctpChunkNotEnoughData
+    UnmarshalUnknownChunkType
+    ChecksumMismatch
+    /// An ABORT or ERROR chunk, with the causes the peer gave.
+    AbortChunk(str)
+    ShutdownNonEstablished
+    SctpPacketSourcePortZero
+    SctpPacketDestinationPortZero
+    InitChunkBundled
+    InitChunkVerifyTagNotZero
+    InitAckNoCookie
+    StreamAlreadyExist
+    StreamResetPending
+    InflightQueueTsnPop
+    TsnRequestNotExist
+    ResetPacketInStateNotExist
+    ParameterType
+    PayloadDataStateNotExist
+    ChunkTypeUnhandled
+    HandshakeInitAck
+    HandshakeCookieEcho
+    OutboundPacketTooLarge
+    InboundPacketTooLarge
+    StreamClosed
+    StreamNotExisted
+    TooManyAssociations
+}
+
+impl std.Show for ProtoError {
+    fn show(x: ProtoError, mut s: str) {
+        match x {
+            .ParamTypeUnhandled(typ) => { s.push("unhandled ParamType: ${typ}") }
+            .AbortChunk(causes) => { s.push("abort chunk, with following errors: ${causes}") }
+            _ => { s.push(plain_message(x)) }
+        }
+    }
+}
+
+priv fn plain_message(x: ProtoError) -> str {
+    match x {
+        .ChunkHeaderTooSmall => "raw is too small for a SCTP chunk",
+        .ChunkHeaderNotEnoughSpace => "not enough data left in SCTP packet to satisfy requested length",
+        .ChunkHeaderPaddingNonZero => "chunk PADDING is non-zero at offset",
+        .ChunkHeaderInvalidLength => "chunk has invalid length",
+        .ChunkTooShort => "chunk too short",
+        .HeartbeatNotLongEnoughInfo => "heartbeat is not long enough to contain Heartbeat Info",
+        .HeartbeatParam => "heartbeat should only have HEARTBEAT param",
+        .ErrorCauseTooSmall => "raw is too small for error cause",
+        .ParamHeaderTooShort => "param header too short",
+        .SsnResetRequestParamTooShort => "outgoing SSN reset request parameter too short",
+        .SsnResetRequestParamInvalidLength => "outgoing SSN reset request parameter has an invalid length",
+        .ReconfigRespParamTooShort => "reconfig response parameter too short",
+        .InvalidAlgorithmType => "invalid algorithm type",
+        .ChunkValueNotLongEnough => "chunk Value isn't long enough for mandatory parameters exp",
+        .ChunkTypeInitFlagZero => "ChunkType of type INIT flags must be all 0",
+        .ChunkTypeInitInitiateTagZero => "ChunkType of type INIT ACK InitiateTag must not be 0",
+        .InitInboundStreamRequestZero => "INIT ACK inbound stream request must be > 0",
+        .InitOutboundStreamRequestZero => "INIT ACK outbound stream request must be > 0",
+        .InitAdvertisedReceiver1500 => "INIT ACK Advertised Receiver Window Credit (a_rwnd) must be >= 1500",
+        .ChunkPayloadSmall => "packet is smaller than the header size",
+        .ChunkReconfigInvalidParamCombination => "ChunkReconfig has an unsupported parameter combination",
+        .SackSizeNotLargeEnoughInfo => "SACK Chunk size is not large enough to contain header",
+        .InvalidChunkSize => "invalid chunk size",
+        .PacketRawTooSmall => "raw is smaller than the minimum length for a SCTP packet",
+        .ParseSctpChunkNotEnoughData => "unable to parse SCTP chunk, not enough data for complete header",
+        .UnmarshalUnknownChunkType => "failed to unmarshal, contains unknown chunk type",
+        .ChecksumMismatch => "checksum mismatch theirs",
+        .ShutdownNonEstablished => "shutdown called in non-Established state",
+        .SctpPacketSourcePortZero => "sctp packet must not have a source port of 0",
+        .SctpPacketDestinationPortZero => "sctp packet must not have a destination port of 0",
+        .InitChunkBundled => "init chunk must not be bundled with any other chunk",
+        .InitChunkVerifyTagNotZero => "init chunk expects a verification tag of 0 on the packet when out-of-the-blue",
+        .InitAckNoCookie => "no cookie in InitAck",
+        .StreamAlreadyExist => "there already exists a stream with identifier",
+        .StreamResetPending => "stream ID has a pending RE-CONFIG and cannot be reused yet",
+        .InflightQueueTsnPop => "unable to be popped from inflight queue TSN",
+        .TsnRequestNotExist => "requested non-existent TSN",
+        .ResetPacketInStateNotExist => "sending reset packet in non-Established state",
+        .ParameterType => "unexpected parameter type",
+        .PayloadDataStateNotExist => "sending payload data in non-Established state",
+        .ChunkTypeUnhandled => "unhandled chunk type",
+        .HandshakeInitAck => "handshake failed (INIT ACK)",
+        .HandshakeCookieEcho => "handshake failed (COOKIE ECHO)",
+        .OutboundPacketTooLarge => "outbound packet larger than maximum message size",
+        .InboundPacketTooLarge => "inbound packet larger than maximum message size",
+        .StreamClosed => "Stream closed",
+        .StreamNotExisted => "Stream not existed",
+        .TooManyAssociations => "too many associations",
+        .ParamTypeUnhandled(_) | .AbortChunk(_) => "",
+    }
+}

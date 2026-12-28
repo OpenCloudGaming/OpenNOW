@@ -1,0 +1,288 @@
+namespace platform_windows
+
+fn pack_pair(high: u32, low: u32) -> u64 { (high.to_u64() << 32) | low.to_u64() }
+
+fn video_subtype(codec: VideoCodec) -> win.Guid {
+    match codec {
+        .H264 => win.MF_VIDEO_FORMAT_H264
+        .H265 => win.MF_VIDEO_FORMAT_HEVC
+        .Av1 => win.MF_VIDEO_FORMAT_AV1
+    }
+}
+
+fn pixel_format_from_subtype(subtype: win.Guid) -> Option<VideoPixelFormat> {
+    if subtype == win.MF_VIDEO_FORMAT_NV12 { return .Some(.Nv12) }
+    if subtype == win.MF_VIDEO_FORMAT_P010 { return .Some(.P010) }
+    if subtype == win.MF_VIDEO_FORMAT_AYUV { return .Some(.Ayuv) }
+    if subtype == win.MF_VIDEO_FORMAT_Y410 { return .Some(.Y410) }
+    .None
+}
+
+fn chroma_format(pixel_format: VideoPixelFormat) -> VideoChromaFormat {
+    match pixel_format { .Nv12 | .P010 => .Cs420, .Ayuv | .Y410 => .Cs444 }
+}
+
+fn decoder_surface_format(pixel_format: VideoPixelFormat) -> u32 {
+    match pixel_format {
+        .Nv12 => win.DXGI_FORMAT_NV12
+        .P010 => win.DXGI_FORMAT_P010
+        .Ayuv => win.DXGI_FORMAT_AYUV
+        .Y410 => win.DXGI_FORMAT_Y410
+    }
+}
+
+/// Output formats to accept, best first. Some HEVC and AV1 decoders list only NV12 until they parse
+/// the first sequence header, then announce a stream change and offer P010. Startup may use NV12, and
+/// every later selection still prefers the negotiated format.
+fn output_format_preferences(preferred: VideoPixelFormat) -> Vec<VideoPixelFormat> {
+    match preferred {
+        .Nv12 => [.Nv12]
+        .P010 => [.P010, .Nv12]
+        .Ayuv => [.Ayuv, .Nv12]
+        .Y410 => [.Y410, .P010, .Ayuv, .Nv12]
+    }
+}
+
+/// The D3D11 decode profiles that cover `codec` at this depth and chroma. DXVA profile identifiers are
+/// the same for D3D11 and D3D12.
+fn hardware_profiles(codec: VideoCodec, pixel_format: VideoPixelFormat) -> Vec<win.Guid> {
+    match (codec, pixel_format) {
+        (.H264, .Nv12) => [win.D3D11_DECODER_PROFILE_H264_VLD_NOFGT, win.D3D11_DECODER_PROFILE_H264_VLD_FGT]
+        (.H265, .Nv12) => [win.D3D11_DECODER_PROFILE_HEVC_VLD_MAIN]
+        (.H265, .P010) => [win.D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10]
+        (.H265, .Ayuv) => [win.D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444]
+        (.H265, .Y410) => [win.D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444]
+        (.Av1, .Nv12 | .P010) => [win.D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0]
+        _ => []
+    }
+}
+
+fn validate_decoded_output_format(surface_format: u32, output: VideoPixelFormat, preferred: VideoPixelFormat)
+    fails { win.WinError } {
+    if surface_format != decoder_surface_format(output) {
+        fail win.WinError {
+            message: "Media Foundation decoder surface format $surface_format does not match output media format $output",
+        }
+    }
+    if !preferred.supports_decoded_output(output) {
+        fail win.WinError {
+            message: "Media Foundation decoder produced $output output below negotiated $preferred precision or chroma",
+        }
+    }
+}
+
+fn video_input_type(media: win.MediaFoundation, format: VideoFormat) -> win.Com<win.IMFMediaType>
+    needs { Host } fails { win.WinError } {
+    format.validate_color() catch { e => fail win.WinError { message: e.message() } }
+    let input = media.media_type() catch { e => fail e.plain() }
+    errdefer win.Com.release(move input)
+    describe_stream(input, format) catch { e => fail e.plain() }
+    if format.codec == .H265 {
+        let profile = match format.pixel_format {
+            .Nv12 => win.AV_ENC_H265_V_PROFILE_MAIN_420_8
+            .P010 => win.AV_ENC_H265_V_PROFILE_MAIN_420_10
+            .Ayuv => win.AV_ENC_H265_V_PROFILE_MAIN_444_8
+            .Y410 => win.AV_ENC_H265_V_PROFILE_MAIN_444_10
+        }
+        win.set_uint32(input, win.MF_MT_MPEG2_PROFILE, profile) catch { e => fail e.at("HEVC input profile") }
+    }
+    describe_color(input, format) catch { e => fail e.at("decoder input color metadata") }
+    input
+}
+
+fn describe_stream(input: win.Com<win.IMFMediaType>, format: VideoFormat) needs { Host } fails { win.ComError } {
+    win.set_guid(input, win.MF_MT_MAJOR_TYPE, win.MF_MEDIA_TYPE_VIDEO)?
+    win.set_guid(input, win.MF_MT_SUBTYPE, video_subtype(format.codec))?
+    win.set_uint64(input, win.MF_MT_FRAME_SIZE, pack_pair(format.width, format.height))?
+    win.set_uint64(input, win.MF_MT_FRAME_RATE, pack_pair(format.frame_rate_numerator, format.frame_rate_denominator))?
+    win.set_uint64(input, win.MF_MT_PIXEL_ASPECT_RATIO, pack_pair(1, 1))?
+    win.set_uint32(input, win.MF_MT_INTERLACE_MODE, win.MF_VIDEO_INTERLACE_MIXED_INTERLACE_OR_PROGRESSIVE)?
+    win.set_uint32(input, win.MF_MT_AVG_BITRATE, format.average_bitrate)?
+}
+
+fn describe_color(input: win.Com<win.IMFMediaType>, format: VideoFormat) needs { Host } fails { win.ComError } {
+    win.set_uint32(input, win.MF_MT_VIDEO_CHROMA_SITING, match format.chroma_siting {
+        .Left => win.MF_VIDEO_CHROMA_SUBSAMPLING_MPEG2
+        .TopLeft => win.MF_VIDEO_CHROMA_SUBSAMPLING_COSITED
+    })?
+    win.set_uint32(input, win.MF_MT_TRANSFER_FUNCTION, match format.transfer_function {
+        .Sdr => win.MF_VIDEO_TRANS_FUNC_709
+        .Pq => win.MF_VIDEO_TRANS_FUNC_2084
+        .Hlg => win.MF_VIDEO_TRANS_FUNC_HLG
+    })?
+    win.set_uint32(input, win.MF_MT_VIDEO_PRIMARIES, match format.color_primaries {
+        .Bt709 => win.MF_VIDEO_PRIMARIES_BT709
+        .Bt2020 => win.MF_VIDEO_PRIMARIES_BT2020
+    })?
+    win.set_uint32(input, win.MF_MT_YUV_MATRIX, match format.color_matrix {
+        .Bt601 => win.MF_VIDEO_TRANSFER_MATRIX_BT601
+        .Bt709 => win.MF_VIDEO_TRANSFER_MATRIX_BT709
+        .Bt2020 => win.MF_VIDEO_TRANSFER_MATRIX_BT2020_10
+    })?
+    win.set_uint32(input, win.MF_MT_VIDEO_NOMINAL_RANGE,
+        if format.full_range { win.MF_NOMINAL_RANGE_0_255 } else { win.MF_NOMINAL_RANGE_16_235 })?
+}
+
+/// The picture area and format the decoder is set to produce now.
+fn output_format(
+    transform: win.Com<win.IMFTransform>, stream: u32, fallback: VideoFormat, allow_provisional: bool,
+) -> (VideoAperture, VideoFormat) needs { Host } fails { win.WinError } {
+    let current = win.output_current_type(transform, stream) catch { e => fail e.plain() }
+    defer win.Com.release(move current)
+    let aperture = output_aperture(current, fallback)?
+    let subtype = win.get_guid(current, win.MF_MT_SUBTYPE) catch { e => fail e.plain() }
+    let .Some(pixel_format) = pixel_format_from_subtype(subtype) else {
+        fail win.WinError { message: "decoder output has an unsupported pixel format" }
+    }
+    (aperture, output_media_format(current, fallback, aperture, pixel_format, allow_provisional)?)
+}
+
+/// `allow_provisional` accepts a startup format that differs from the negotiated one without checking
+/// its colour, because the decoder has not parsed the stream yet.
+fn output_media_format(
+    media_type: win.Com<win.IMFMediaType>, negotiated: VideoFormat, aperture: VideoAperture,
+    pixel_format: VideoPixelFormat, allow_provisional: bool,
+) -> VideoFormat needs { Host } fails { win.WinError } {
+    let format = VideoFormat {
+        width: aperture.width, height: aperture.height, pixel_format, chroma_format: chroma_format(pixel_format)
+        ..negotiated
+    }
+    if allow_provisional && pixel_format != negotiated.pixel_format { return format }
+    output_color_format(media_type, format)?
+}
+
+/// An attribute's value, or None when it is missing or zero.
+fn color_attribute(media_type: win.Com<win.IMFMediaType>, key: win.Guid) -> Option<u32>
+    needs { Host } fails { win.WinError } {
+    match try win.get_uint32(media_type, key) {
+        .Ok(value) => if value == 0 { .None } else { .Some(value) }
+        .Err(e) => {
+            if e.code == win.MF_E_ATTRIBUTENOTFOUND { return .None }
+            fail e.at("decoder output color metadata")
+        }
+    }
+}
+
+fn output_color_format(media_type: win.Com<win.IMFMediaType>, fallback: VideoFormat) -> VideoFormat
+    needs { Host } fails { win.WinError } {
+    let transfer = color_attribute(media_type, win.MF_MT_TRANSFER_FUNCTION)?
+    let primaries = color_attribute(media_type, win.MF_MT_VIDEO_PRIMARIES)?
+    let matrix = color_attribute(media_type, win.MF_MT_YUV_MATRIX)?
+    let range = color_attribute(media_type, win.MF_MT_VIDEO_NOMINAL_RANGE)?
+    let siting = color_attribute(media_type, win.MF_MT_VIDEO_CHROMA_SITING)?
+    let descriptors = ColorDescriptors {}
+    if transfer is .Some(raw) { descriptors.transfer = transfer_descriptor(raw) }
+    if primaries is .Some(raw) { descriptors.primaries = primaries_descriptor(raw) }
+    if matrix is .Some(raw) { descriptors.matrix = matrix_descriptor(raw) }
+    if range is .Some(raw) { descriptors.range = range_descriptor(raw) }
+    if siting is .Some(raw) { descriptors.chroma_siting = siting_descriptor(raw) }
+    for (bit, text) in descriptors.unsupported(fallback) {
+        if win.State.report_once(bit) != 0 { protocol.log.LogSink.stderr(text) }
+    }
+    let format = descriptors.resolve(fallback)
+    format.validate_color() catch {
+        e => fail win.WinError {
+            message: "${e.message()}: negotiated=${fallback.transfer_function}/${fallback.color_primaries}/${fallback.color_matrix} decoded=${format.transfer_function}/${format.color_primaries}/${format.color_matrix} explicit=${transfer is .Some(_)}/${primaries is .Some(_)}/${matrix is .Some(_)}",
+        }
+    }
+    format
+}
+
+fn transfer_descriptor(raw: u32) -> Descriptor<VideoTransferFunction> {
+    if raw == win.MF_VIDEO_TRANS_FUNC_2084 { return .Recognized { value: .Pq } }
+    if raw == win.MF_VIDEO_TRANS_FUNC_HLG { return .Recognized { value: .Hlg } }
+    if raw == win.MF_VIDEO_TRANS_FUNC_22 || raw == win.MF_VIDEO_TRANS_FUNC_709
+        || raw == win.MF_VIDEO_TRANS_FUNC_S_RGB || raw == win.MF_VIDEO_TRANS_FUNC_2020 {
+        return .Recognized { value: .Sdr }
+    }
+    .Unsupported { raw }
+}
+
+fn primaries_descriptor(raw: u32) -> Descriptor<VideoColorPrimaries> {
+    if raw == win.MF_VIDEO_PRIMARIES_BT709 { return .Recognized { value: .Bt709 } }
+    if raw == win.MF_VIDEO_PRIMARIES_BT2020 { return .Recognized { value: .Bt2020 } }
+    .Unsupported { raw }
+}
+
+fn matrix_descriptor(raw: u32) -> Descriptor<VideoColorMatrix> {
+    if raw == win.MF_VIDEO_TRANSFER_MATRIX_BT601 { return .Recognized { value: .Bt601 } }
+    if raw == win.MF_VIDEO_TRANSFER_MATRIX_BT709 { return .Recognized { value: .Bt709 } }
+    if raw == win.MF_VIDEO_TRANSFER_MATRIX_BT2020_10 { return .Recognized { value: .Bt2020 } }
+    .Unsupported { raw }
+}
+
+fn range_descriptor(raw: u32) -> Descriptor<bool> {
+    if raw == win.MF_NOMINAL_RANGE_0_255 { return .Recognized { value: true } }
+    if raw == win.MF_NOMINAL_RANGE_16_235 { return .Recognized { value: false } }
+    .Unsupported { raw }
+}
+
+/// The progressive bit says nothing about where the samples sit, so it is ignored.
+fn siting_descriptor(value: u32) -> Descriptor<VideoChromaSiting> {
+    let raw = value & ~win.MF_VIDEO_CHROMA_SUBSAMPLING_PROGRESSIVE_CHROMA
+    if raw == win.MF_VIDEO_CHROMA_SUBSAMPLING_MPEG2 { return .Recognized { value: .Left } }
+    if raw == win.MF_VIDEO_CHROMA_SUBSAMPLING_COSITED { return .Recognized { value: .TopLeft } }
+    .Unsupported { raw }
+}
+
+/// The picture inside the decoder's surface: the pan-and-scan area when it is on, then the display
+/// area, then the geometric one.
+fn output_aperture(media_type: win.Com<win.IMFMediaType>, fallback: VideoFormat) -> VideoAperture
+    needs { Host } fails { win.WinError } {
+    let packed = match try win.get_uint64(media_type, win.MF_MT_FRAME_SIZE) {
+        .Ok(size) => size
+        .Err(e) => {
+            if e.code != win.MF_E_ATTRIBUTENOTFOUND { fail e.plain() }
+            pack_pair(fallback.width, fallback.height)
+        }
+    }
+    let width = (packed >> 32).to_u32()
+    let height = (packed & 0xFFFF_FFFF).to_u32()
+    let pan_scan = (win.get_uint32(media_type, win.MF_MT_PAN_SCAN_ENABLED) ?? 0) != 0
+    let keys: Vec<win.Guid> = [win.MF_MT_MINIMUM_DISPLAY_APERTURE, win.MF_MT_GEOMETRIC_APERTURE]
+    if pan_scan { keys = [win.MF_MT_PAN_SCAN_APERTURE, win.MF_MT_MINIMUM_DISPLAY_APERTURE, win.MF_MT_GEOMETRIC_APERTURE] }
+    let area: Option<(i32, i32, i32, i32)> = .None
+    for key in keys {
+        area = aperture_attribute(media_type, key)?
+        if area is .Some(_) { break }
+    }
+    VideoAperture.new(width, height, area) catch { ApertureError { message } => fail win.WinError { message } }
+}
+
+/// One `MFVideoArea`: x and y as a 16-bit fraction and a 16-bit value, then width and height. None when
+/// the attribute is missing or all zeros.
+fn aperture_attribute(media_type: win.Com<win.IMFMediaType>, key: win.Guid) -> Option<(i32, i32, i32, i32)>
+    needs { Host } fails { win.WinError } {
+    let size = match try win.get_blob_size(media_type, key) {
+        .Ok(size) => size
+        .Err(e) => {
+            if e.code == win.MF_E_ATTRIBUTENOTFOUND { return .None }
+            fail e.plain()
+        }
+    }
+    if size != 16 { fail win.WinError { message: "invalid decoder aperture blob size $size" } }
+    let bytes: [u8; 16] = [0; 16]
+    win.get_blob(media_type, key, mut bytes[..], 16, 0) catch { e => fail e.plain() }
+    if little_endian(bytes[0..2]) != 0 || little_endian(bytes[4..6]) != 0 {
+        fail win.WinError {
+            message: "fractional decoder aperture offsets cannot be represented by a D3D11 source rectangle",
+        }
+    }
+    let area = (
+        little_endian(bytes[2..4]).to_u16().to_i16().to_i32(),
+        little_endian(bytes[6..8]).to_u16().to_i16().to_i32(),
+        little_endian(bytes[8..12]).to_i32(),
+        little_endian(bytes[12..16]).to_i32(),
+    )
+    if area == (0, 0, 0, 0) { .None } else { .Some(area) }
+}
+
+fn little_endian(bytes: [u8]) -> u32 {
+    let value: u32 = 0
+    let shift: u32 = 0
+    for byte in bytes {
+        value |= byte.to_u32() << shift
+        shift += 8
+    }
+    value
+}

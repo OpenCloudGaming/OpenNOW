@@ -1,0 +1,90 @@
+/// Decodes one black 720p picture through the Android bridge twice, as the Rust crate's `mediacodec_smoke`
+/// example does. `scripts/check-mediacodec-bridge.sh` runs it.
+namespace platform_linux.parity.smoke
+
+priv struct Failure { reason: str }
+
+priv fn ensure(holds: bool, reason: str) fails { Failure } { if !holds { fail Failure { reason: reason.clone() } } }
+
+pub fn run(arguments: [str]) -> u8 needs { platform_linux.Host, std.sys.Fs, std.sys.Stdio } {
+    if (try check(arguments)) is .Err(e) {
+        std.sys.Stdio.eprintln("Error: ${e.reason}")
+        return 1
+    }
+    0
+}
+
+priv fn check(arguments: [str]) needs { platform_linux.Host, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    ensure(arguments.len() > 0, "expected SOCKET BLACK_720P_H264")?
+    ensure(arguments.len() > 1, "expected BLACK_720P_H264")?
+    let bitstream = std.sys.Fs.read(arguments[1]) catch { _ => fail Failure { reason: "cannot read ${arguments[1]}" } }
+    ensure(arguments.len() == 2, "unexpected extra arguments")?
+    ensure(bitstream.len() <= 16 * 1024 * 1024, "access unit is too large")?
+    for timestamp in [987_654_321u64, 987_687_654] {
+        let elapsed = decode_black(arguments[0], bitstream, timestamp)?
+        let line = "MediaCodec copied-NV12 smoke passed: timestamp_us=$timestamp, elapsed_ms=${elapsed / 1_000_000}, pixels=black, close=acknowledged\n"
+        let _ = try std.sys.Stdio.write_out(line)
+    }
+}
+
+/// How long a whole session took to decode `bitstream` and close.
+priv fn decode_black(socket: str, bitstream: Vec<u8>, timestamp: u64) -> u64 needs { platform_linux.Host } fails { Failure } {
+    let format = platform_linux.StreamFormat.video_default(1280, 720) catch { e => fail Failure { reason: e.message() } }
+    let config = platform_linux.SessionConfig.new(format)
+    config.decoder_preference = .MediaCodecOnly
+    config.mediacodec_socket = .Some(socket.clone())
+    config.embedded_presentation = true
+    config.audio = .None
+    let session = match try platform_linux.LinuxSession.start(move config, .None, .None) {
+        .Ok(session) => session,
+        .Err(e) => fail Failure { reason: e.message() },
+    }
+    let selected = try check_selection(session)
+    let started = std.sys.Clock.now()
+    let outcome = if selected is .Ok(_) { try exchange(session, bitstream, timestamp, format) } else { selected }
+    let stopped = try session.stop()
+    outcome?
+    if stopped is .Err(e) { fail Failure { reason: e.message() } }
+    std.sys.Clock.now() - started
+}
+
+priv fn check_selection(session: platform_linux.LinuxSession) needs { platform_linux.Host } fails { Failure } {
+    let selected = false
+    while session.try_recv_event() is .Some(event) {
+        if event is .DecoderSelected { backend } {
+            ensure(backend == .MediaCodec, "wrong decoder selected")?
+            selected = true
+        }
+    }
+    ensure(selected, "hardware bridge did not report decoder readiness")?
+}
+
+priv fn exchange(session: platform_linux.LinuxSession, bitstream: Vec<u8>, timestamp: u64, format: platform_linux.StreamFormat) needs { platform_linux.Host } fails { Failure } {
+    let unit = platform_linux.EncodedVideoFrame.new(bitstream.clone(), timestamp, true) catch { e => fail Failure { reason: e.message() } }
+    if (try session.submit_video(move unit)) is .Err(e) { fail Failure { reason: e.message() } }
+    match move session.recv_frame_timeout(std.time.seconds(3)) {
+        .Some(frame) => {
+            let checked = try check_picture(frame, timestamp, format)
+            frame.release()
+            checked?
+        },
+        .None => fail Failure { reason: "no decoded frame, state ${platform_linux.debug_name(session.state())}" },
+    }
+}
+
+priv fn check_picture(frame: platform_linux.DecodedVideoFrame, timestamp: u64, format: platform_linux.StreamFormat) fails { Failure } {
+    frame.validate() catch { e => fail Failure { reason: e.message() } }
+    ensure(frame.timestamp_us == timestamp, "sender timestamp changed")?
+    ensure(frame.format == format, "decoded format changed")?
+    ensure(frame.format.pixel_format == .Nv12, "not NV12")?
+    ensure(frame.dmabuf is .None && frame.vulkan is .None, "unexpected output mode")?
+    ensure(frame.planes.len() == 2, "not two NV12 planes")?
+    for (index, expected, rows) in [(0u64, 16u8, 720u64), (1, 128, 360)] {
+        for row in [0u64, rows / 2, rows - 1] {
+            for column in [0u64, 640, 1279] {
+                let value = frame.planes[index].data[row * frame.planes[index].stride + column]
+                ensure(std.num.max(value, expected) - std.num.min(value, expected) <= 2, "black-frame pixels are incorrect")?
+            }
+        }
+    }
+}

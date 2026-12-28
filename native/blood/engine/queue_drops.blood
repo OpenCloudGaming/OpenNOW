@@ -1,0 +1,73 @@
+/// Port of `queue_drops.rs`: frames, packets and samples the low-latency queues dropped.
+namespace engine
+
+const FLUSH_INTERVAL: std.time.Duration = std.time.seconds(1)
+
+struct PendingDrops { media: str, count: u64 }
+
+pub struct QueueDropReports {
+    priv pending: Vec<PendingDrops>
+    priv last_flush: std.time.Instant
+}
+
+pub fn QueueDropReports.new(now: std.time.Instant) -> QueueDropReports {
+    QueueDropReports { pending: [], last_flush: now }
+}
+
+pub fn QueueDropReports.record(mut r: QueueDropReports, media: str, count: u64) {
+    if count == 0 { return }
+    for i in 0..r.pending.len() {
+        if r.pending[i].media == media {
+            r.pending[i].count = r.pending[i].count.saturating_add(count)
+            return
+        }
+    }
+    r.pending.push(PendingDrops { media: media.clone(), count })
+}
+
+/// Sends one event per source, at most once a second. A count the queue refuses waits for the next
+/// flush; a final flush writes it to the log instead.
+pub fn QueueDropReports.flush(
+    mut r: QueueDropReports, output: EventSender, now: std.time.Instant, final_flush: bool,
+) needs { protocol.log.LogSink } {
+    if !final_flush && engine.time.since(r.last_flush, now) < FLUSH_INTERVAL { return }
+    r.last_flush = now
+    let kept: Vec<PendingDrops> = []
+    for drops in std.mem.replace(mut r.pending, []) {
+        let report = queue_drop_event(drops.media, drops.count)
+        let summary = if final_flush { protocol.log.message_summary(report) } else { "" }
+        if output.send(move report) { continue }
+        if final_flush {
+            protocol.log.log_line("WARN", "native-queue-drop", "$summary delivery=event-queue-unavailable")
+        } else {
+            kept.push(drops.clone())
+        }
+    }
+    r.pending = move kept
+}
+
+priv fn drop_unit(media: str) -> str {
+    match media {
+        "video" | "d3d11-video" | "d3d11-decode" | "present" | "linux-present" | "videotoolbox" => "frames"
+        "videotoolbox-hevc" | "videotoolbox-av1" | "video-decode" | "video-presentation" => "frames"
+        "audio-output" => "samples"
+        "audio" | "wasapi" | "linux-audio" | "coreaudio" => "packets"
+        _ => "items"
+    }
+}
+
+priv fn queue_drop_event(media: str, count: u64) -> std.json.Value {
+    let unit = drop_unit(media)
+    let out = engine.json.Object.new()
+    out.set_str("event", "queue-dropped")
+    out.set_str("media", media)
+    out.set_u64("count", count)
+    out.set_str("unit", unit)
+    out.set_str("level", "debug")
+    out.set_str("message", "Low-latency $media queues dropped $count stale $unit")
+    if unit == "samples" {
+        out.set_u64("sampleRate", 48000)
+        out.set_u64("channels", 2)
+    }
+    protocol.event("log", out.finish())
+}

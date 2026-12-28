@@ -1,0 +1,84 @@
+namespace webrtc.format
+
+/// `str::trim` of Rust: Unicode whitespace, where `std.text.trim` takes ASCII only.
+pub fn trim(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(d.c) { break }
+        from += d.len
+    }
+    let to = s.len()
+    while to > from {
+        let start = std.text.char_start_before(s, to)
+        if !std.text.is_whitespace(std.text.decode_char(s, start).c) { break }
+        to = start
+    }
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+/// Reads `key=value;key=value`, skipping parts without `=`.
+pub fn FormatParams.parse_line(line: str) -> FormatParams {
+    let pairs: Vec<(str, str)> = []
+    for part in line.split(";") {
+        let sides = part.split("=")
+        if sides.len() > 1 { pairs.push((trim(sides[0]), trim(sides[1]))) }
+    }
+    let p = FormatParams {}
+    for param in webrtc.sdp.FormatParam.parse_pairs(pairs) { p.set_param(param) }
+    p
+}
+
+pub fn FormatParams.set_param(mut p: FormatParams, param: webrtc.sdp.FormatParam) {
+    match param {
+        .MinPTime(v) => { p.min_p_time = .Some(v) }
+        .Stereo(v) => { p.stereo = .Some(v) }
+        .SpropStereo(v) => { p.sprop_stereo = .Some(v) }
+        .UseInbandFec(v) => { p.use_inband_fec = .Some(v) }
+        .UseDtx(v) => { p.use_dtx = .Some(v) }
+        .LevelAsymmetryAllowed(v) => { p.level_asymmetry_allowed = .Some(v) }
+        .PacketizationMode(v) => { p.packetization_mode = .Some(v) }
+        .ProfileLevelId(v) => { p.profile_level_id = .Some(v) }
+        .ProfileId(v) => { p.profile_id = .Some(v) }
+        .Profile(v) => { p.profile = .Some(v) }
+        .LevelIdx(v) => { p.level_idx = .Some(v) }
+        .Tier(v) => { p.tier = .Some(v) }
+        .H265ProfileTierLevel(v) => { p.h265_profile_tier_level = .Some(v) }
+        .H266ProfileTierLevel(v) => { p.h266_profile_tier_level = .Some(v) }
+        .SpropMaxDonDiff(v) => { p.sprop_max_don_diff = .Some(v) }
+        .Apt(_) => ()
+        .Unknown => ()
+    }
+}
+
+/// The values that are set, in the order they are written.
+pub fn FormatParams.to_format_param(p: FormatParams) -> Vec<webrtc.sdp.FormatParam> {
+    let r: Vec<webrtc.sdp.FormatParam> = []
+    if p.min_p_time is .Some(v) { r.push(.MinPTime(v)) }
+    if p.stereo is .Some(v) { r.push(.Stereo(v)) }
+    if p.sprop_stereo is .Some(v) { r.push(.SpropStereo(v)) }
+    if p.use_inband_fec is .Some(v) { r.push(.UseInbandFec(v)) }
+    if p.use_dtx is .Some(v) { r.push(.UseDtx(v)) }
+    if p.level_asymmetry_allowed is .Some(v) { r.push(.LevelAsymmetryAllowed(v)) }
+    if p.packetization_mode is .Some(v) { r.push(.PacketizationMode(v)) }
+    if p.profile_level_id is .Some(v) { r.push(.ProfileLevelId(v)) }
+    if p.profile_id is .Some(v) { r.push(.ProfileId(v)) }
+    if p.profile is .Some(v) { r.push(.Profile(v)) }
+    if p.level_idx is .Some(v) { r.push(.LevelIdx(v)) }
+    if p.tier is .Some(v) { r.push(.Tier(v)) }
+    if p.h265_profile_tier_level is .Some(v) { r.push(.H265ProfileTierLevel(v)) }
+    if p.h266_profile_tier_level is .Some(v) { r.push(.H266ProfileTierLevel(v)) }
+    if p.sprop_max_don_diff is .Some(v) { r.push(.SpropMaxDonDiff(v)) }
+    r
+}
+
+impl std.Show for FormatParams {
+    fn show(x: FormatParams, mut s: str) {
+        let params = x.to_format_param()
+        for i in 0..params.len() {
+            if i > 0 { s.push(";") }
+            s.push("${params[i]}")
+        }
+    }
+}

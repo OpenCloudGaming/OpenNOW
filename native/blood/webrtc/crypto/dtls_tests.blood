@@ -1,0 +1,74 @@
+namespace webrtc.crypto
+
+/// Moves every packet between two ends, with `keep` deciding which arrive.
+priv fn pump(mut a: webrtc.Dtls, mut b: webrtc.Dtls) needs { webrtc.Native } fails { DtlsError } {
+    loop {
+        let moved = false
+        while a.poll_packet() is .Some(p) { b.handle_receive(p)?; moved = true }
+        while b.poll_packet() is .Some(p) { a.handle_receive(p)?; moved = true }
+        if !moved { break }
+    }
+}
+
+test "two ends agree on keys, certificates and data" {
+    provide { webrtc.Native } {
+        let now: u64 = 1_000_000_000
+        let client = webrtc.Dtls.new(1150)?
+        defer client.free()
+        let server = webrtc.Dtls.new(1150)?
+        defer server.free()
+        server.start(false, now)?
+        assert !client.is_inited()
+        client.start(true, now)?
+        assert !client.send(b"early")?
+        assert client.poll_timeout(now) is .Some(_)
+        pump(mut client, mut server)?
+
+        let .Some(.PeerFingerprint(seen_by_client)) = client.poll_event() else { assert false; return }
+        assert seen_by_client[..] == server.local_fingerprint().bytes[..]
+        let .Some(.PeerFingerprint(seen_by_server)) = server.poll_event() else { assert false; return }
+        assert seen_by_server[..] == client.local_fingerprint().bytes[..]
+        let .Some(.KeyingMaterial { material: m1, profile: p1 }) = client.poll_event() else { assert false; return }
+        let .Some(.KeyingMaterial { material: m2, profile: p2 }) = server.poll_event() else { assert false; return }
+        assert p1 == 8 && p2 == 8
+        assert m1.len() == 88 && m1 == m2
+        assert client.poll_event() is .Some(.Connected)
+        assert server.poll_event() is .Some(.Connected)
+        assert client.poll_timeout(now).is_none()
+
+        assert client.send(b"one")?
+        assert client.send(b"two")?
+        pump(mut client, mut server)?
+        let .Some(.ApplicationData(one)) = server.poll_event() else { assert false; return }
+        let .Some(.ApplicationData(two)) = server.poll_event() else { assert false; return }
+        assert one[..] == b"one"[..] && two[..] == b"two"[..]
+
+        client.close()?
+        assert !client.is_closed()
+        pump(mut client, mut server)?
+        assert server.poll_event() is .Some(.CloseNotify)
+        assert client.is_closed() && server.is_closed()
+    }
+}
+
+test "damaged datagrams do not end a connection" {
+    provide { webrtc.Native } {
+        let client = webrtc.Dtls.new(1150)?
+        defer client.free()
+        let server = webrtc.Dtls.new(1150)?
+        defer server.free()
+        server.start(false, 1)?
+        client.start(true, 1)?
+        server.handle_receive(b"not dtls at all")?
+        pump(mut client, mut server)?
+        while server.poll_event() is .Some(_) {}
+        client.send(b"damaged")?
+        let .Some(p) = client.poll_packet() else { assert false; return }
+        p[p.len() - 1] ^= 1
+        server.handle_receive(p)?
+        assert server.poll_event().is_none()
+        client.send(b"fine")?
+        pump(mut client, mut server)?
+        assert server.poll_event() is .Some(.ApplicationData(_))
+    }
+}

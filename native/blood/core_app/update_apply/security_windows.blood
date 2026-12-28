@@ -1,0 +1,57 @@
+namespace core_app.update_apply
+
+priv const GENERIC_READ: u32 = 0x8000_0000
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+priv const BACKUP_SEMANTICS: u32 = 0x0200_0000
+priv const PERSISTENT_ACLS: u32 = 8
+priv const FILE_OBJECT: i32 = 1
+priv const OWNER_GROUP_AND_ACCESS: u32 = 7
+priv const PROTECTED_ACCESS: u32 = 0x8000_0000
+/// Full control for the owner, inherited by what is created inside, and nothing from above.
+priv const OWNER_ONLY: str = "D:P(A;OICI;FA;;;OW)"
+
+priv fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+/// Creates a directory whose access list lets in its owner alone, from the moment it exists.
+priv fn create_private_windows(path: str) needs { Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return }
+    let above = Sys.open_file(wide(parent(path, "Private update directory has no parent")?), GENERIC_READ, SHARE_ALL, 0, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+    if above == std.u64.MAX { fail last_windows_error() }
+    let flags: u32 = 0
+    let known = Sys.volume_flags(above, 0, 0, 0, 0, mut flags, 0, 0)
+    let problem = last_windows_error()
+    close_job(above)
+    if known == 0 { fail core_app.Failure.new("Cannot verify update volume ACL support: $problem") }
+    require_persistent_acls(flags)?
+    let descriptor: u64 = 0
+    if Sys.read_descriptor(wide(OWNER_ONLY), 1, mut descriptor, 0) == 0 { fail last_windows_error() }
+    let created = Sys.create_directory(wide(path), WindowsSecurityAttributes { size: 24, descriptor, inherit: 0 })
+    let refusal = last_windows_error()
+    let _ = Sys.free_local(descriptor)
+    if created == 0 { fail core_app.Failure.new("Cannot create private update directory: $refusal") }
+}
+
+priv fn require_persistent_acls(flags: u32) fails { core_app.Failure } {
+    if flags & PERSISTENT_ACLS == 0 {
+        fail core_app.Failure.new("Update staging requires a filesystem with persistent ACLs; FAT and exFAT cannot protect the transaction")
+    }
+}
+
+/// Gives `destination` the owner, group and effective access list of `source`, cut off from the directory above it.
+priv fn preserve_windows(source: str, destination: str) needs { Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return }
+    let owner: u64 = 0
+    let group: u64 = 0
+    let access: u64 = 0
+    let descriptor: u64 = 0
+    let found = Sys.security_of(wide(source), FILE_OBJECT, OWNER_GROUP_AND_ACCESS, mut owner, mut group, mut access, 0, mut descriptor)
+    if found != 0 { fail core_app.Failure.new("Cannot inspect user-data security descriptor: Windows error $found") }
+    let code = Sys.set_security(wide(destination), FILE_OBJECT, OWNER_GROUP_AND_ACCESS | PROTECTED_ACCESS, owner, group, access, 0)
+    let _ = Sys.free_local(descriptor)
+    if code != 0 { fail core_app.Failure.new("Cannot preserve the original effective user-data DACL and ownership: Windows error $code") }
+}

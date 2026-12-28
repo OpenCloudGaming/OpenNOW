@@ -1,0 +1,14 @@
+[package]
+name = "session-parity"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+opennow-streamer-platform-linux = { path = "../../../../opennow-streamer/crates/opennow-streamer-platform-linux", features = ["ffmpeg-bundled", "vaapi"] }
+
+[patch.crates-io]
+ffmpeg-sys-next = { path = "../../../../opennow-streamer/vendor/ffmpeg-sys-next" }
+cros-codecs-extended = { path = "../../../../opennow-streamer/vendor/cros-codecs-extended" }

@@ -1,0 +1,601 @@
+/// Tests from `frame_stage_timing.rs` and `presentation_timing.rs`. Times start at one minute so that
+/// a test can look back.
+namespace transport
+
+priv const T0: u64 = 60_000_000_000
+
+test "empty accumulator reports no stage instead of zero" {
+    let timings = FrameStageTimingsAccumulator {}.snapshot()
+    assert timings.is_empty() && !timings.has_progress()
+    assert timings.delivery_window_samples == 0 && timings.ack_window_samples == 0
+    assert timings.last_assembled_at is .None && timings.last_admitted_at is .None && timings.last_ack_queued_at is .None
+    assert timings.pending_deliveries == 0 && timings.unmatched_deliveries == 0 && timings.unmatched_admissions == 0
+}
+
+test "matched samples become measured stage percentiles" {
+    let a = FrameStageTimingsAccumulator {}
+    for frame in 1..21 {
+        a.record_assembly(frame.to_u32(), T0)
+        assert a.record_admission(frame.to_u32(), T0 + frame * MS) == .Some(T0)
+        a.record_ack_queued(.Some(T0), T0 + frame * MS, T0 + 100 * MS)
+    }
+    let timings = a.snapshot()
+    assert timings.delivery_to_admission == .Some(StageSummary { p50_ms: 10.0, p95_ms: 19.0, max_ms: 20.0 })
+    assert timings.admission_to_control_queue is .Some(ack) && ack.max_ms == 99.0 && ack.p50_ms == 89.0
+    assert timings.assembled_to_control_queue is .Some(age) && age.max_ms == 100.0 && age.p50_ms == 100.0
+    assert timings.delivery_window_samples == 20 && timings.ack_window_samples == 20
+    assert timings.assembled_frames_total == 20 && timings.admitted_frames_total == 20 && timings.queued_ack_frames_total == 20
+    assert timings.pending_deliveries == 0
+    assert timings.last_assembled_at == .Some(T0)
+    assert timings.last_admitted_at == .Some(T0 + 20 * MS)
+    assert timings.last_ack_queued_at == .Some(T0 + 100 * MS)
+    assert timings.has_progress()
+}
+
+test "admission without a delivery stamp is counted not estimated" {
+    let a = FrameStageTimingsAccumulator {}
+    assert a.record_admission(7, T0) is .None
+    let timings = a.snapshot()
+    assert timings.delivery_to_admission is .None
+    assert timings.unmatched_admissions == 1 && timings.pending_deliveries == 0
+}
+
+test "evicted delivery stamps are counted as unmatched" {
+    let a = FrameStageTimingsAccumulator {}
+    for frame in 0..DELIVERY_STAMP_CAPACITY + 1 { a.record_assembly(frame.to_u32(), T0) }
+    let timings = a.snapshot()
+    assert timings.unmatched_deliveries == 1
+    assert timings.pending_deliveries == DELIVERY_STAMP_CAPACITY
+    assert timings.delivery_to_admission is .None
+}
+
+test "repeated frame identifier retires the older stamp" {
+    let a = FrameStageTimingsAccumulator {}
+    a.record_assembly(5, T0)
+    a.record_assembly(5, T0 + 40 * MS)
+    assert a.snapshot().unmatched_deliveries == 1
+    assert a.record_admission(5, T0 + 50 * MS) == .Some(T0 + 40 * MS)
+    let timings = a.snapshot()
+    assert timings.delivery_to_admission is .Some(s) && s.p50_ms == 10.0
+    assert timings.pending_deliveries == 0
+}
+
+test "epoch reset retires pending stamps without fabricating a sample" {
+    let a = FrameStageTimingsAccumulator {}
+    a.record_assembly(7, T0)
+    a.reset_epoch(T0 + 5_000 * MS)
+    assert a.record_admission(7, T0 + 5_500 * MS) is .None
+    let stale = a.snapshot()
+    assert stale.delivery_to_admission is .None
+    assert stale.unmatched_deliveries == 1 && stale.unmatched_admissions == 1 && stale.pending_deliveries == 0
+    a.record_assembly(7, T0 + 6_000 * MS)
+    assert a.record_admission(7, T0 + 6_100 * MS) == .Some(T0 + 6_000 * MS)
+    let timings = a.snapshot()
+    assert timings.delivery_to_admission is .Some(s) && s.p50_ms == 100.0
+    assert timings.assembled_frames_total == 2 && timings.admitted_frames_total == 2
+}
+
+test "acks for pre epoch admissions report no cross epoch sample" {
+    let a = FrameStageTimingsAccumulator {}
+    a.record_assembly(3, T0)
+    let first = a.record_admission(3, T0 + 20 * MS)
+    a.reset_epoch(T0 + 4_000 * MS)
+    a.record_ack_queued(first, T0 + 20 * MS, T0 + 4_100 * MS)
+    let crossed = a.snapshot()
+    assert crossed.admission_to_control_queue is .None && crossed.assembled_to_control_queue is .None
+    assert crossed.queued_ack_frames_total == 1 && crossed.last_ack_queued_at == .Some(T0 + 4_100 * MS)
+    a.record_assembly(4, T0 + 4_200 * MS)
+    let second = a.record_admission(4, T0 + 4_250 * MS)
+    a.record_ack_queued(second, T0 + 4_250 * MS, T0 + 4_300 * MS)
+    assert a.snapshot().admission_to_control_queue is .Some(s) && s.p50_ms == 50.0
+}
+
+test "stage rings stay bounded under continued load" {
+    let a = FrameStageTimingsAccumulator {}
+    for frame in 0..STAGE_SAMPLE_CAPACITY * 3 {
+        a.record_assembly(frame.to_u32(), T0)
+        let assembled = a.record_admission(frame.to_u32(), T0 + MS)
+        a.record_ack_queued(assembled, T0 + MS, T0 + 2 * MS)
+    }
+    let timings = a.snapshot()
+    assert timings.delivery_window_samples == STAGE_SAMPLE_CAPACITY && timings.ack_window_samples == STAGE_SAMPLE_CAPACITY
+    assert timings.pending_deliveries == 0 && timings.unmatched_deliveries == 0
+    assert timings.assembled_frames_total == STAGE_SAMPLE_CAPACITY * 3
+    assert timings.queued_ack_frames_total == STAGE_SAMPLE_CAPACITY * 3
+}
+
+test "ack samples require admission and never use sender time" {
+    let a = FrameStageTimingsAccumulator {}
+    a.record_ack_queued(.None, T0, T0 + 3 * MS)
+    let timings = a.snapshot()
+    assert timings.admission_to_control_queue is .Some(s) && s.p50_ms == 3.0
+    assert timings.assembled_to_control_queue is .None
+}
+
+test "log line names stages and reports unavailable honestly" {
+    let empty = FrameStageTimings {}.log_line()
+    assert empty.contains("deliveryToAdmission[0]=unavailable")
+    assert empty.contains("unmatchedDelivery=0")
+    let a = FrameStageTimingsAccumulator {}
+    a.record_assembly(1, T0)
+    let _ = a.record_admission(1, T0 + 4 * MS)
+    a.record_ack_queued(.Some(T0), T0 + 4 * MS, T0 + 9 * MS)
+    let line = a.snapshot().log_line()
+    assert line.contains("deliveryToAdmission[1]=p50=4.00")
+    assert line.contains("assembledToControlQueue[1]=p50=9.00")
+}
+
+test "percentiles use nearest rank and never exceed the sample count" {
+    let a = FrameStageTimingsAccumulator {}
+    a.record_assembly(1, T0)
+    let _ = a.record_admission(1, T0 + 2 * MS)
+    assert a.snapshot().delivery_to_admission == .Some(StageSummary { p50_ms: 2.0, p95_ms: 2.0, max_ms: 2.0 })
+}
+
+priv fn estimator() -> PresentationEstimatorConfig {
+    PresentationEstimatorConfig {
+        jitter_mode: 1, jitter_n: 8, jitter_stddevs_x1000: 1_000, jitter_outlier_us: 50_000,
+        jitter_min_advance_us: 100, jitter_max_advance_us: 5_000,
+        render_mode: 1, render_n: 8, render_stddevs_x1000: 1_000, render_min_time_us: 500, render_max_time_us: 10_000,
+    }
+}
+
+priv fn collector() -> PresentationTimingState needs { protocol.log.LogSink } {
+    let timing = PresentationTimingState.new()
+    timing.configure_estimator(.Some(estimator()))
+    timing.activate(7, 120, true, 1, true)
+    timing
+}
+
+priv fn plain_timing() -> SenderFrameTiming { SenderFrameTiming { capture_time_us: 0 } }
+
+priv fn source_lookup(timing: PresentationTimingState, pts: u64, at: u64) -> Option<SenderFrameCorrelation> {
+    let config = timing.config()
+    timing.lookup_source(config.generation, config.scene_epoch, pts, .Linux, at)
+}
+
+priv fn register(timing: PresentationTimingState, frame: u32, pts: u64, at: u64) {
+    timing.register_source(7, .Some(frame), pts, 90_000, .Some(SenderFrameTiming { capture_time_us: 123, presentation_time_us: .Some(456) }), at)
+}
+
+priv fn presented(timing: PresentationTimingState, pts: u64) -> PresentationSample {
+    let config = timing.config()
+    PresentationSample {
+        generation: config.generation
+        scene_epoch: config.scene_epoch
+        presentation_time_ns: pts
+        render_duration_ns: 2 * MS
+        render_present_to_complete_ns: 5 * MS
+        completion_age_ns: 3 * MS
+        vsync_interval_ns: 0
+        completion_kind: PRESENTATION_PLATFORM_PRESENTED
+        valid_fields: PRESENTATION_REQUIRED_FIELDS
+    }
+}
+
+priv fn observe_present(timing: PresentationTimingState, frame: u32, tick: u64, present: u64) {
+    timing.admit(7, frame, tick, 90_000, present - 50 * MS)
+    assert timing.submit(presented(timing, tick * 10_000_000 / 90_000 * 100), present + 8 * MS)
+}
+
+priv fn warm(timing: PresentationTimingState, frame: u32, now: u64) {
+    for i in 0..3 { observe_present(timing, frame.wrapping_add(i.to_u32()), 900 + i * 900, now + i * 10 * MS) }
+}
+
+/// The report due at `now`, answered with `accept`.
+priv fn due(timing: PresentationTimingState, now: u64, accept: bool) -> Option<PresentationReport> {
+    let seen: Option<PresentationReport> = .None
+    let sent = timing.send_due(now, { report =>
+        seen = .Some(report)
+        accept
+    })
+    assert sent == (accept && seen is .Some(_))
+    seen
+}
+
+priv fn measured(timing: PresentationTimingState) -> bool { Shared.with_mutex(timing.state, { mut s => s.measured is .Some(_) }) }
+priv fn source_count(timing: PresentationTimingState) -> u64 { Shared.with_mutex(timing.state, { mut s => s.sources.len() }) }
+priv fn admission_count(timing: PresentationTimingState) -> u64 { Shared.with_mutex(timing.state, { mut s => s.admissions.len() }) }
+priv fn has_estimator(timing: PresentationTimingState) -> bool { Shared.with_mutex(timing.state, { mut s => s.estimator is .Some(_) }) }
+
+test "sender source uses rtp clock and preserves raw zero and nonzero values" {
+    provide { protocol.log.LogSink } {
+        let paces: [Option<u8>; 3] = [.None, .Some(0), .Some(7)]
+        for paced in paces {
+            let timing = collector()
+            defer PresentationTimingState.release(move timing)
+            let raw = SenderFrameTiming { capture_time_us: 0, sender_paced: paced, presentation_time_us: .Some(0) }
+            timing.register_source(7, .Some(0), 900, 90_000, .Some(raw), T0)
+            let config = timing.config()
+            assert config.sender_pacing == (if paced == .Some(7) { 2 } else { 1 })
+            assert config.cloud_gsync
+            assert source_lookup(timing, 10 * MS, T0) == .Some(SenderFrameCorrelation { generation: 7, scene_epoch: config.scene_epoch, frame_index: 0, timing: raw })
+            assert source_lookup(timing, 0, T0) is .None
+            assert source_lookup(timing, 123_000, T0) is .None
+        }
+    }
+}
+
+test "sender source matches only exact backend precision" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        register(timing, 9, 1, T0)
+        let epoch = timing.config().scene_epoch
+        let cases: [(PresentationTimestampPrecision, u64); 3] = [(.Windows, 11_100), (.Linux, 11_000), (.MacOs, 11_100)]
+        for case in cases {
+            assert timing.lookup_source(7, epoch, case.1, case.0, T0) is .Some(_)
+            assert timing.lookup_source(7, epoch, case.1 + 1, case.0, T0) is .None
+        }
+    }
+}
+
+test "duplicate and precision colliding source pts are quarantined" {
+    provide { protocol.log.LogSink } {
+        let twice = collector()
+        defer PresentationTimingState.release(move twice)
+        register(twice, 1, 900, T0)
+        register(twice, 2, 900, T0)
+        assert source_lookup(twice, 10 * MS, T0) is .None
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        timing.register_source(7, .Some(1), 1_000_000, 10_000_000, .Some(plain_timing()), T0)
+        timing.register_source(7, .Some(2), 1_000_001, 10_000_000, .Some(plain_timing()), T0)
+        assert source_lookup(timing, 100 * MS, T0) is .None
+        let epoch = timing.config().scene_epoch
+        assert timing.lookup_source(7, epoch, 100_000_000, .Windows, T0) is .Some(_)
+        assert timing.lookup_source(7, epoch, 100_000_100, .Windows, T0) is .Some(_)
+    }
+}
+
+test "absent sender or frame identifier cannot gain metadata" {
+    provide { protocol.log.LogSink } {
+        let cases: [(Option<u32>, Option<SenderFrameTiming>); 3] = [(.Some(1), .None), (.None, .Some(plain_timing())), (.None, .None)]
+        for case in cases {
+            let timing = collector()
+            defer PresentationTimingState.release(move timing)
+            timing.register_source(7, case.0, 900, 90_000, case.1, T0)
+            assert source_lookup(timing, 10 * MS, T0) is .None
+            assert timing.config().sender_pacing == (if case.1 is .Some(_) { 1 } else { 0 })
+        }
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        register(timing, 1, 900, T0)
+        timing.register_source(7, .Some(2), 900, 90_000, .None, T0)
+        assert source_lookup(timing, 10 * MS, T0) is .None
+        assert timing.config().sender_pacing == 0
+    }
+}
+
+test "sender mode changes reset sources epoch and feedback history" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        register(timing, 1, 90_000, T0)
+        warm(timing, 40, T0)
+        let old = timing.config()
+        assert measured(timing)
+        timing.register_source(7, .Some(2), 180_000, 90_000, .Some(SenderFrameTiming { capture_time_us: 0, sender_paced: .Some(9) }), T0)
+        assert timing.config().sender_pacing == 2
+        assert timing.config().scene_epoch > old.scene_epoch
+        assert !measured(timing)
+        assert source_lookup(timing, 1_000 * MS, T0) is .None
+        assert source_lookup(timing, 2_000 * MS, T0) is .Some(_)
+        assert timing.lookup_source(7, old.scene_epoch, 2_000 * MS, .Linux, T0) is .None
+    }
+}
+
+test "source bounds age and out of order pts cannot reuse old correlations" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        register(timing, 1, 900, T0)
+        register(timing, 2, 1800, T0)
+        register(timing, 3, 1000, T0)
+        assert source_lookup(timing, 10 * MS, T0) is .None
+        assert source_lookup(timing, 20 * MS, T0) is .None
+        register(timing, 4, 900, T0)
+        assert source_lookup(timing, 10 * MS, T0) is .None
+        register(timing, 5, 2700, T0)
+        assert source_lookup(timing, 30 * MS, T0) is .Some(_)
+        assert source_lookup(timing, 30 * MS, T0 + MAX_AGE_NS + 1) is .None
+        register(timing, 6, 2700, T0 + MAX_AGE_NS + 1_000 * MS)
+        assert source_lookup(timing, 30 * MS, T0 + MAX_AGE_NS + 1_000 * MS) is .None
+
+        let full = collector()
+        defer PresentationTimingState.release(move full)
+        register(full, 0, 900, T0)
+        let epoch = full.config().scene_epoch
+        for i in 1..CAPACITY + 1 { register(full, i.to_u32(), 900 + i, T0) }
+        assert source_count(full) <= CAPACITY
+        assert full.config().scene_epoch > epoch
+        assert source_lookup(full, 10 * MS, T0) is .None
+    }
+}
+
+test "scene feedback mode and session invalidation clear sources" {
+    provide { protocol.log.LogSink } {
+        for kind in 0..5 {
+            let timing = collector()
+            defer PresentationTimingState.release(move timing)
+            register(timing, 1, 900, T0)
+            let old = timing.config()
+            match kind {
+                0 => timing.invalidate_scene()
+                1 => timing.set_feedback_mode(0)
+                2 => timing.deactivate()
+                3 => timing.activate(8, 60, false, 0, false)
+                _ => timing.invalidate_generation(7)
+            }
+            assert source_lookup(timing, 10 * MS, T0) is .None
+            assert timing.lookup_source(7, old.scene_epoch, 10 * MS, .Linux, T0) is .None
+            if kind == 2 || kind == 3 { assert timing.config().sender_pacing == 0 }
+            timing.register_source(6, .Some(1), 900, 90_000, .Some(plain_timing()), T0)
+            assert source_lookup(timing, 10 * MS, T0) is .None
+        }
+    }
+}
+
+test "invalid clocks and pts clear sources without using sender capture clock" {
+    provide { protocol.log.LogSink } {
+        let cases: [(u64, u32); 4] = [(0, 90_000), (900, 0), (std.u64.MAX, 1), (900, std.u32.MAX)]
+        for case in cases {
+            let timing = collector()
+            defer PresentationTimingState.release(move timing)
+            register(timing, 1, 900, T0)
+            timing.register_source(7, .Some(2), case.0, case.1, .Some(SenderFrameTiming { capture_time_us: 900 }), T0)
+            assert source_lookup(timing, 10 * MS, T0) is .None
+        }
+    }
+}
+
+test "scene invalidation rejects reused backend precision even with larger raw pts" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        timing.register_source(7, .Some(1), 1_000_000, 10_000_000, .Some(plain_timing()), T0)
+        timing.invalidate_scene()
+        timing.register_source(7, .Some(2), 1_000_001, 10_000_000, .Some(plain_timing()), T0)
+        assert source_lookup(timing, 100 * MS, T0) is .None
+    }
+}
+
+test "age expiry does not allow reused backend precision to gain new metadata" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        timing.register_source(7, .Some(1), 1_000_000, 10_000_000, .Some(plain_timing()), T0)
+        let later = T0 + MAX_AGE_NS + 1
+        timing.register_source(7, .Some(2), 1_000_001, 10_000_000, .Some(plain_timing()), later)
+        assert source_lookup(timing, 100 * MS, later) is .None
+        timing.register_source(7, .Some(3), 1_000_010, 10_000_000, .Some(plain_timing()), later)
+        assert source_lookup(timing, 100_001_000, later) is .Some(_)
+    }
+}
+
+test "source history at 360 fps expires without resetting the scene" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        register(timing, 0, 90_000, T0)
+        let epoch = timing.config().scene_epoch
+        for i in 1..3600 { register(timing, i.to_u32(), 90_000 + i * 250, T0 + i * 1_000 * MS / 360) }
+        assert timing.config().scene_epoch == epoch
+        assert source_count(timing) <= 721
+        let last = T0 + 3599 * 1_000 * MS / 360
+        assert source_lookup(timing, 1_000 * MS, last) is .None
+        assert source_lookup(timing, 10_997_222_000, last) is .Some(found) && found.frame_index == 3599
+    }
+}
+
+test "forward rtp and frame id wrap start one fresh correlation epoch" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        let epochs: Vec<u64> = []
+        let stamps: [u64; 4] = [0xffff_ffff - 100, 900, 1800, 90_000]
+        for i in 0..4 {
+            let frame = (0xffff_ffffu32 - 1).wrapping_add(i.to_u32())
+            let at = T0 + i * 3_000 * MS
+            register(timing, frame, stamps[i], at)
+            let .Some(source) = source_lookup(timing, stamps[i] * 1_000_000 / 90_000 * 1000, at) else { fail std.NotFound {} }
+            assert source.frame_index == frame
+            epochs.push(source.scene_epoch)
+        }
+        assert epochs[1] == epochs[0] + 1 && epochs[2] == epochs[1] && epochs[3] == epochs[1]
+        assert source_lookup(timing, stamps[0] * 1_000_000 / 90_000 * 1000, T0 + 9_000 * MS) is .None
+    }
+}
+
+test "backward pts remain quarantined without resetting every frame" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        register(timing, 10, 90_000, T0)
+        register(timing, 11, 45_000, T0)
+        let epoch = timing.config().scene_epoch
+        assert source_lookup(timing, 500 * MS, T0) is .None
+        register(timing, 12, 45_001, T0)
+        assert timing.config().scene_epoch == epoch
+        assert source_lookup(timing, 500_011_000, T0) is .None
+        register(timing, 13, 90_001, T0)
+        assert source_lookup(timing, 1_000_011_000, T0) is .Some(_)
+    }
+}
+
+test "measured budget is jitter plus render not admission or present wait" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        warm(timing, 40, T0)
+        assert due(timing, T0 + 30 * MS, true) == .Some(PresentationReport {
+            stream_index: 0, frame_count: 1, first_frame: 42, processing_budget_us: 2_100, present_delay_us: 5_000, vsync_interval_us: 0,
+        })
+    }
+}
+
+test "unknown settings cadence or completion never send" {
+    provide { protocol.log.LogSink } {
+        let unknown = PresentationTimingState.new()
+        defer PresentationTimingState.release(move unknown)
+        unknown.activate(7, 120, true, 1, true)
+        warm(unknown, 40, T0)
+        assert due(unknown, T0 + 30 * MS, true) is .None
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        observe_present(timing, 40, 900, T0)
+        assert due(timing, T0 + 30 * MS, true) is .None
+        let unsupported = presented(timing, 10 * MS)
+        for kind in [0u32, 1, 2, 4] {
+            unsupported.completion_kind = kind
+            assert !timing.submit(unsupported, T0)
+        }
+        unsupported.completion_kind = PRESENTATION_PLATFORM_PRESENTED
+        unsupported.valid_fields = unsupported.valid_fields & ~PRESENTATION_VSYNC_INTERVAL
+        assert !timing.submit(unsupported, T0)
+    }
+}
+
+test "reports preserve sender gaps wrap and failed send baseline" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        warm(timing, 0xffff_ffffu32 - 2, T0)
+        assert due(timing, T0 + 30 * MS, true) is .Some(first) && first.first_frame == 0xffff_ffff
+        observe_present(timing, 2, 3600, T0 + 90 * MS)
+        assert due(timing, T0 + 100 * MS, false) is .Some(refused) && refused.first_frame == 0 && refused.frame_count == 3
+        assert due(timing, T0 + 100 * MS, true) is .Some(again) && again.first_frame == 0 && again.frame_count == 3
+        assert due(timing, T0 + 200 * MS, true) is .None
+    }
+}
+
+test "epochs and feedback mode changes discard late observations" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        warm(timing, 40, T0)
+        let old = presented(timing, 30 * MS)
+        timing.invalidate_scene()
+        assert !timing.submit(old, T0)
+        assert due(timing, T0 + 1_000 * MS, true) is .None
+        timing.set_feedback_mode(0)
+        warm(timing, 50, T0)
+        assert due(timing, T0 + 30 * MS, true) is .None
+        timing.set_feedback_mode(1)
+        warm(timing, 60, T0)
+        assert due(timing, T0 + 30 * MS, true) is .Some(_)
+        timing.deactivate()
+        assert !timing.submit(presented(timing, 30 * MS), T0)
+        timing.activate(8, 60, false, 1, true)
+        assert !timing.submit(old, T0)
+        assert timing.config().generation == 8 && !timing.config().cloud_gsync
+    }
+}
+
+test "exact windows rounding and ambiguous timestamp suppression" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        timing.admit(7, 4, 1, 90_000, T0)
+        let first = Shared.with_mutex(timing.state, { mut s => (s.admissions[0].timestamp_ns, s.admissions[0].ambiguous) })
+        assert first.0 == 11_100 && !first.1
+        timing.admit(7, 5, 1, 90_000, T0)
+        assert Shared.with_mutex(timing.state, { mut s => s.admissions[0].ambiguous })
+        assert timing.submit(presented(timing, 11_100), T0 + 12 * MS)
+        assert !measured(timing)
+        timing.admit(7, 6, 0, 90_000, T0)
+        timing.admit(7, 7, 1, 0, T0)
+        assert admission_count(timing) == 1
+    }
+}
+
+test "delayed admission matches original observation time" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        for i in 0..3 {
+            let present = T0 + i * 10 * MS
+            assert timing.submit(presented(timing, 10 * MS + i * 10 * MS), present + 8 * MS)
+            timing.admit(7, 40 + i.to_u32(), 900 + i * 900, 90_000, present - 50 * MS)
+        }
+        assert due(timing, T0 + 30 * MS, true) is .Some(report) && report.processing_budget_us == 2_100
+    }
+}
+
+test "bounds and stale data do not manufacture reports" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        warm(timing, 40, T0)
+        assert due(timing, T0 + 3_000 * MS, true) is .None
+        let invalid = presented(timing, 10 * MS)
+        invalid.render_present_to_complete_ns = std.u64.MAX
+        assert !timing.submit(invalid, T0)
+        for i in 0..CAPACITY * 2 { timing.admit(7, i.to_u32(), 90_000 + i, 90_000, T0) }
+        assert admission_count(timing) <= CAPACITY
+        assert timing.config().scene_epoch > 2
+    }
+}
+
+test "unsupported backend and quantile configuration are suppressed" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        timing.activate(7, 120, true, 1, false)
+        assert !timing.submit(presented(timing, 1), T0)
+        let config = estimator()
+        config.jitter_mode = 0
+        timing.configure_estimator(.Some(config))
+        timing.activate(7, 120, true, 1, true)
+        assert !has_estimator(timing)
+    }
+}
+
+test "supported maximum frame rate does not periodically invalidate observations" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        let epoch = timing.config().scene_epoch
+        for i in 0..3600 { timing.admit(7, i.to_u32(), 90_000 + i * 250, 90_000, T0 + i * 1_000 * MS / 360) }
+        assert timing.config().scene_epoch == epoch
+        assert admission_count(timing) <= 721
+    }
+}
+
+test "new session cannot reuse previous negotiated estimator" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        assert has_estimator(timing)
+        timing.activate(8, 120, true, 1, true)
+        assert !has_estimator(timing)
+    }
+}
+
+test "negotiated variance weights and clamps apply to measured histories" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        let cases: [(u64, u64, u64); 3] = [(0, 0, 2 * MS), (1, 30, 1 * MS), (2, 40, 3 * MS)]
+        for case in cases {
+            let present = T0 + case.1 * MS
+            timing.admit(7, 40 + case.0.to_u32(), 900 + case.0 * 900, 90_000, present - 50 * MS)
+            let sample = presented(timing, (case.0 + 1) * 10 * MS)
+            sample.render_duration_ns = case.2
+            assert timing.submit(sample, present + 8 * MS)
+        }
+        assert due(timing, T0 + 50 * MS, true) is .Some(report) && report.processing_budget_us == 8_000
+    }
+}
+
+test "reused pts after history expiry invalidates late draw epoch" {
+    provide { protocol.log.LogSink } {
+        let timing = collector()
+        defer PresentationTimingState.release(move timing)
+        timing.admit(7, 40, 900, 90_000, T0)
+        let old = presented(timing, 10 * MS)
+        timing.admit(7, 41, 1800, 90_000, T0 + 3_000 * MS)
+        timing.admit(7, 42, 900, 90_000, T0 + 3_000 * MS)
+        assert !timing.submit(old, T0 + 3_000 * MS)
+    }
+}

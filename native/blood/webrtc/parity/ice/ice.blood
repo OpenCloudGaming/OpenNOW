@@ -1,0 +1,275 @@
+/// Answers one line per input line, for the Rust program beside this file to compare with `is` 0.11.0.
+///
+/// The first half are calls without state. The rest drive numbered agents, so that `parity-ice` can put
+/// a Blood agent on one end of a simulated link and hold every answer against the Rust agent's.
+namespace webrtc.parity.ice
+
+priv struct Bad { line: str }
+
+pub fn run(_args: Vec<str>) -> u8 needs { webrtc.Native, std.sys.Stdio } {
+    let agents: Vec<webrtc.ice.IceAgent> = []
+    let input = std.bytes.Bytes.new()
+    while true {
+        let from = input.len()
+        let n = std.sys.Stdio.read_in(mut input) ?? 0
+        if n == 0 { return 0 }
+        let bytes = input.view_of()
+        let done: u64 = 0
+        let out = std.bytes.Bytes.new()
+        for i in from..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            let line = bytes[done..i].to_str() ?? ""
+            done = i + 1
+            out.push_str(answer(mut agents, line) catch { Bad { line } => "bad request: ${line}" })
+            out.push_byte('\n')
+        }
+        let _ = try std.sys.Stdio.write_out(out)
+        input.consume(done)
+    }
+    0
+}
+
+priv fn hex(b: [u8]) -> str {
+    let digits: view str = "0123456789abcdef"
+    let out = std.text.with_capacity(b.len() * 2)
+    for x in b {
+        out.push_byte(digits.byte((x >> 4).to_u64()) & 127)
+        out.push_byte(digits.byte((x & 15).to_u64()) & 127)
+    }
+    out
+}
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    for i in 0..s.len() / 2 {
+        let v: u8 = 0
+        for c in [s.byte(2 * i), s.byte(2 * i + 1)] { v = v << 4 | (if c <= '9' { c - '0' } else { c - 'a' + 10 }) }
+        out.push(v)
+    }
+    out
+}
+
+priv fn text(s: str) -> str { unhex(s).to_str() ?? "" }
+priv fn num(s: str) -> u64 fails { Bad } { std.num.parse_u64(s) catch { _ => fail Bad { line: "number ${s}" } } }
+priv fn flag(s: str) -> bool { s == "1" }
+priv fn addr(s: str) -> std.sys.SocketAddr fails { Bad } { std.sys.SocketAddr.parse(s) catch { _ => fail Bad { line: "address ${s}" } } }
+priv fn proto(s: str) -> webrtc.net.Protocol fails { Bad } {
+    let .Some(p) = webrtc.net.Protocol.parse(s) else { fail Bad { line: "protocol ${s}" } }
+    p
+}
+priv fn opt_num(v: Option<u64>) -> str { match v { .Some(n) => "${n}", .None => "-" } }
+priv fn opt_u32(v: Option<u32>) -> str { match v { .Some(n) => "${n}", .None => "-" } }
+priv fn opt_u16(v: Option<u16>) -> str { match v { .Some(n) => "${n}", .None => "-" } }
+priv fn opt_addr(v: Option<std.sys.SocketAddr>) -> str { match v { .Some(a) => "${a}", .None => "-" } }
+priv fn opt_hex(v: Option<[u8]>) -> str { match v { .Some(b) => "x${hex(b)}", .None => "-" } }
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn method_name(m: webrtc.ice.Method) -> str {
+    match m {
+        .Binding => "Binding", .Allocate => "Allocate", .Refresh => "Refresh", .Send => "Send", .Data => "Data",
+        .CreatePermission => "CreatePermission", .ChannelBind => "ChannelBind", .Unknown => "Unknown",
+    }
+}
+
+priv fn class_name(c: webrtc.ice.Class) -> str {
+    match c { .Request => "Request", .Indication => "Indication", .Success => "Success", .Failure => "Failure" }
+}
+
+priv fn state_name(s: webrtc.IceConnectionState) -> str {
+    match s { .New => "New", .Checking => "Checking", .Connected => "Connected", .Completed => "Completed", .Disconnected => "Disconnected" }
+}
+
+priv fn stun(password: [u8], data: [u8]) -> str needs { webrtc.Native } {
+    let m = webrtc.ice.StunMessage.parse(data) catch { e => return "err ${hex(std.bytes.of_str("${e}"))}" }
+    let a = m.attrs
+    let split = match m.split_username() { .Some((l, r)) => "${hex(l)}/${hex(r)}", .None => "-" }
+    let error = match a.error_code { .Some(e) => "${e.code}:${hex(e.reason)}", .None => "-" }
+    let cost = match a.network_cost { .Some((id, c)) => "${id}:${c}", .None => "-" }
+    let head = "ok ${method_name(m.method)} ${class_name(m.class)} ${hex(m.trans_id.bytes)} ${opt_hex(a.username)} ${split} ${error} ${opt_u16(a.channel_number)} ${opt_u32(a.lifetime)}"
+    let addrs = "${opt_addr(a.xor_peer_address)} ${opt_addr(a.xor_relayed_address)} ${opt_addr(a.xor_mapped_address)}"
+    let texts = "${opt_hex(a.data)} ${opt_hex(a.realm)} ${opt_hex(a.nonce)} ${opt_hex(a.software)}"
+    let rest = "${opt_u32(a.fingerprint)} ${opt_u32(a.priority)} ${bit(a.use_candidate)} ${opt_num(a.ice_controlled)} ${opt_num(a.ice_controlling)} ${cost}"
+    "${head} ${addrs} ${texts} ${rest} ${bit(m.verify(password))}"
+}
+
+priv fn write(w: Vec<str>) -> str needs { webrtc.Native } fails { Bad } {
+    let methods: [webrtc.ice.Method; 7] = [.Binding, .Allocate, .Refresh, .Send, .Data, .CreatePermission, .ChannelBind]
+    let classes: [webrtc.ice.Class; 4] = [.Request, .Indication, .Success, .Failure]
+    let id = webrtc.ice.TransId { bytes: [0; 12] }
+    let id_bytes = unhex(w[3])
+    for i in 0..12 { id.bytes[i] = id_bytes[i] }
+    // The attributes borrow, so every value has to be in place before the message is made.
+    let values: Vec<Vec<u8>> = []
+    for i in 6..w.len() {
+        let eq = w[i].find("=") ?? 0
+        let v: view str = w[i][eq + 1..]
+        let from = match try v.find(":") { .Ok(c) => if w[i].starts_with("ec=") { c + 1 } else { 0 }, .Err(_) => 0 }
+        let is_bytes = w[i].starts_with("user=") || w[i].starts_with("ec=") || w[i].starts_with("data=")
+            || w[i].starts_with("realm=") || w[i].starts_with("nonce=") || w[i].starts_with("soft=")
+        values.push(if is_bytes { unhex(v[from..]) } else { [] })
+    }
+    let m = webrtc.ice.StunMessage.new(methods[num(w[1])?], classes[num(w[2])?], id)
+    for i in 6..w.len() {
+        let eq = w[i].find("=") ?? 0
+        let key: view str = w[i][..eq]
+        let v: view str = w[i][eq + 1..]
+        let bytes = values[i - 6].view_of()
+        match key {
+            "user" => { m.attrs.username = .Some(bytes) }
+            "ec" => {
+                let c = v.find(":") ?? 0
+                m.attrs.error_code = .Some(webrtc.ice.ErrorCode { code: num(v[..c])?.to_u16(), reason: bytes })
+            }
+            "ch" => { m.attrs.channel_number = .Some(num(v)?.to_u16()) }
+            "life" => { m.attrs.lifetime = .Some(num(v)?.to_u32()) }
+            "peer" => { m.attrs.xor_peer_address = .Some(addr(v)?) }
+            "relay" => { m.attrs.xor_relayed_address = .Some(addr(v)?) }
+            "mapped" => { m.attrs.xor_mapped_address = .Some(addr(v)?) }
+            "data" => { m.attrs.data = .Some(bytes) }
+            "realm" => { m.attrs.realm = .Some(bytes) }
+            "nonce" => { m.attrs.nonce = .Some(bytes) }
+            "soft" => { m.attrs.software = .Some(bytes) }
+            "prio" => { m.attrs.priority = .Some(num(v)?.to_u32()) }
+            "uc" => { m.attrs.use_candidate = true }
+            "cd" => { m.attrs.ice_controlled = .Some(num(v)?) }
+            "cg" => { m.attrs.ice_controlling = .Some(num(v)?) }
+            _ => { fail Bad { line: "attribute ${key}" } }
+        }
+    }
+    let password = unhex(w[4])
+    let key: Option<[u8]> = if w[4] == "-" { .None } else { .Some(password) }
+    let out: Vec<u8> = Vec.filled(num(w[5])?, 0)
+    match try m.to_bytes(key, mut out) {
+        .Ok(n) => "ok ${hex(out[..n])}"
+        .Err(e) => "err ${hex(std.bytes.of_str("${e}"))}"
+    }
+}
+
+priv fn describe(c: webrtc.Candidate) -> str {
+    let tcp = match c.tcptype { .Some(t) => "${t}", .None => "-" }
+    "ok ${c.kind} ${c.proto} ${c.addr} ${c.local} ${c.priority()} ${tcp} ${hex(std.bytes.of_str(c.to_sdp_string()))}"
+}
+
+/// `host|srflx|relay ADDRESS OTHER PROTOCOL`, or `sdp HEX`.
+priv fn made(w: Vec<str>, at: u64) -> webrtc.Candidate fails { Bad, webrtc.IceError } {
+    match w[at] {
+        "sdp" => webrtc.Candidate.from_sdp_string(text(w[at + 1]))?,
+        "host" => webrtc.Candidate.host(addr(w[at + 1])?, proto(w[at + 3])?)?,
+        "srflx" => webrtc.Candidate.server_reflexive(addr(w[at + 1])?, addr(w[at + 2])?, proto(w[at + 3])?)?,
+        "relay" => webrtc.Candidate.relayed(addr(w[at + 1])?, addr(w[at + 2])?, proto(w[at + 3])?)?,
+        _ => { fail Bad { line: "candidate ${w[at]}" } }
+    }
+}
+
+priv fn candidate(w: Vec<str>) -> str fails { Bad } {
+    let c = made(w, 1) catch {
+        Bad { line } => fail Bad { line }
+        webrtc.IceError.BadCandidate(msg) => return "err ${hex(std.bytes.of_str("${webrtc.IceError.BadCandidate(msg)}"))}"
+    }
+    describe(c)
+}
+
+priv fn timing(w: Vec<str>) -> str fails { Bad } {
+    let t = webrtc.ice.StunTiming { initial_rto: num(w[1])?, max_rto: num(w[2])?, max_retransmits: num(w[3])? }
+    let out = "ok ${t.timeout()} ${t.last_resend_delay()}"
+    for n in 0..14 { out.push(" ${t.resend_delay(n)}") }
+    out
+}
+
+priv fn event(e: webrtc.ice.IceAgentEvent) -> str {
+    match e {
+        .IceRestart(c) => "restart/${c.ufrag}/${c.pass}",
+        .IceConnectionStateChange(s) => "state/${state_name(s)}",
+        .DiscoveredRecv { proto, source } => "recv/${proto}/${source}",
+        .NominatedSend { proto, source, destination } => "send/${proto}/${source}/${destination}",
+    }
+}
+
+/// Everything there is to see of an agent, after at most `max` datagrams are taken out.
+priv fn poll(mut a: webrtc.ice.IceAgent, max: u64) -> str {
+    let out = "tx"
+    for _ in 0..max {
+        let .Some(t) = a.poll_transmit() else { break }
+        out.push(" ${t.proto}/${t.source}/${t.destination}/${hex(t.contents)}")
+    }
+    out.push(" ev")
+    while a.poll_event() is .Some(e) { out.push(" ${event(e)}") }
+    let s = a.stats()
+    out.push(" at ${opt_num(a.poll_timeout())} ${state_name(a.state())} ${bit(a.controlling())} ${bit(a.ice_lite())}")
+    out.push(" ${s.bind_request_sent} ${s.bind_success_recv} ${s.bind_request_recv} ${s.discovered_recv_count} ${s.nomination_send_count}")
+    out.push(" ${opt_num(a.nominated_pair_rtt())} ${opt_num(a.nominated_pair_total_rtt())} ${opt_num(a.nominated_pair_responses_received())}")
+    out.push(" local")
+    for c in a.local_candidates() { out.push(" [${c}]") }
+    out.push(" remote")
+    for c in a.remote_candidates() {
+        out.push(" [${c}] ${bit(a.has_viable_remote_candidate(c.addr))}")
+    }
+    out
+}
+
+priv fn agent(mut a: webrtc.ice.IceAgent, w: Vec<str>) -> str needs { webrtc.Native } fails { Bad } {
+    match w[0] {
+        "creds" => { a.set_local_credentials(webrtc.IceCreds { ufrag: w[2].clone(), pass: w[3].clone() }) }
+        "peer" => { a.set_remote_credentials(webrtc.IceCreds { ufrag: w[2].clone(), pass: w[3].clone() }) }
+        "controlling" => { a.set_controlling(flag(w[2])) }
+        "lite" => { a.set_ice_lite(flag(w[2])) }
+        "rto" => { a.set_initial_stun_rto(num(w[2])?) }
+        "max-rto" => { a.set_max_stun_rto(num(w[2])?) }
+        "retransmits" => { a.set_max_stun_retransmits(num(w[2])?) }
+        "pairs" => { a.set_max_candidate_pairs(num(w[2])?) }
+        "advance" => { a.set_timing_advance(num(w[2])?) }
+        "tie" => { a.set_control_tie_breaker(num(w[2])?) }
+        "mtu" => { a.set_mtu(num(w[2])?, num(w[3])?) }
+        "local" => {
+            let c = made(w, 2) catch { Bad { line } => fail Bad { line }, _ => fail Bad { line: "candidate" } }
+            return match a.add_local_candidate(move c) { .Some(i) => "[${a.local_candidate(i)}]", .None => "-" }
+        }
+        "remote" => {
+            let c = made(w, 2) catch { Bad { line } => fail Bad { line }, _ => fail Bad { line: "candidate" } }
+            a.add_remote_candidate(move c)
+        }
+        "invalidate" => {
+            let c = made(w, 2) catch { Bad { line } => fail Bad { line }, _ => fail Bad { line: "candidate" } }
+            return bit(a.invalidate_candidate(c))
+        }
+        "restart" => { a.ice_restart(webrtc.IceCreds { ufrag: w[2].clone(), pass: w[3].clone() }, flag(w[4])) }
+        "recreate" => { a.recreate_candidate_pairs() }
+        "timeout" => { a.handle_timeout(num(w[2])?) }
+        "packet" => {
+            let data = unhex(w[6])
+            let .Ok(message) = try webrtc.ice.StunMessage.parse(data) else { return "unreadable" }
+            let accepted = a.accepts_message(message)
+            let packet = webrtc.ice.StunPacket { proto: proto(w[3])?, source: addr(w[4])?, destination: addr(w[5])?, message: move message }
+            return "${bit(accepted)}${bit(a.handle_packet(num(w[2])?, packet))}"
+        }
+        "poll" => { return poll(mut a, num(w[2])?) }
+        _ => { fail Bad { line: w[0].clone() } }
+    }
+    "ok"
+}
+
+priv fn answer(mut agents: Vec<webrtc.ice.IceAgent>, line: str) -> str needs { webrtc.Native } fails { Bad } {
+    let w = line.split(" ")
+    match w[0] {
+        "stun" => stun(unhex(w[1]), unhex(w[2])),
+        "write" => write(w)?,
+        "candidate" => candidate(w)?,
+        "preference" => {
+            let c = made(w, 2) catch { Bad { line } => fail Bad { line }, webrtc.IceError.BadCandidate(_) => return "err" }
+            "ok ${webrtc.ice.default_local_preference(c, num(w[1])?)}"
+        }
+        "timing" => timing(w)?,
+        "reset" => {
+            agents.clear()
+            "ok"
+        }
+        "new" => {
+            agents.push(webrtc.ice.IceAgent.new(webrtc.IceCreds { ufrag: w[2].clone(), pass: w[3].clone() }, webrtc.Rng.new(num(w[1])?)))
+            "ok"
+        }
+        _ => {
+            let i = num(w[1])?
+            agent(mut agents[i], w)?
+        }
+    }
+}

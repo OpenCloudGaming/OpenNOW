@@ -1,0 +1,34 @@
+namespace platform_linux
+
+priv fn message_of(result: Result<(), Error>) -> str {
+    match result { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "an audio config names what is wrong with it" {
+    let good = AudioConfig.default()
+    assert message_of(try good.validate()) == ""
+    for rate in [8_000u32, 12_000u32, 16_000u32, 24_000u32] {
+        assert message_of(try (AudioConfig { sample_rate: rate, ..good.clone() }).validate()) == ""
+    }
+    assert message_of(try (AudioConfig { sample_rate: 44_100, ..good.clone() }).validate()) == "invalid media format: Opus sample rate 44100 is unsupported"
+    for channels in [0u8, 3u8] {
+        assert message_of(try (AudioConfig { channels, ..good.clone() }).validate()) == "invalid media format: Opus audio must be mono or stereo"
+    }
+    for depth in [0u64, 257u64] {
+        assert message_of(try (AudioConfig { queue_depth: depth, ..good.clone() }).validate()) == "invalid media format: audio queue depth must be between 1 and 256"
+    }
+    for device in ["", " \t", "\u{a0}\u{2003}"] {
+        assert message_of(try (AudioConfig { alsa_device: device.clone(), ..good.clone() }).validate()) == "invalid media format: ALSA device name cannot be empty"
+    }
+    for device in ["unknown", "alsa:", "pipewire:", "alsa:a\u{0}b"] {
+        assert message_of(try (AudioConfig { output_device: device.clone(), ..good.clone() }).validate()) == "invalid media format: Audio output device must be a valid pipewire: or alsa: identifier"
+    }
+}
+
+test "a packet rejects an empty or oversized payload and a zero clock rate" {
+    assert (try AudioPacket.new([0xf8], 0, 48_000, 7)).is_ok()
+    assert (try AudioPacket.new([0xf8], 0, 0, 7)).is_err()
+    assert (try AudioPacket.new([], 0, 48_000, 7)).is_err()
+    assert (try AudioPacket.new(Vec.filled<u8>(1275, 0), 0, 48_000, 7)).is_ok()
+    assert (try AudioPacket.new(Vec.filled<u8>(1276, 0), 0, 48_000, 7)).is_err()
+}

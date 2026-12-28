@@ -1,0 +1,61 @@
+namespace core_app.update_manifest
+
+priv fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+priv fn seed_of(byte: u8) -> Vec<u8> { Vec.filled(32, byte) }
+
+priv fn unsigned(version: str) -> core_app.update_apply.UpdateManifest {
+    core_app.update_apply.UpdateManifest {
+        schema_version: 1
+        version: version.clone()
+        asset: "OpenNOW-Qt-$version.deb"
+        size: 42
+        sha256: "0".repeat(64)
+        signature: ""
+    }
+}
+
+priv fn is_accepted(manifest: core_app.update_apply.UpdateManifest, key: core_app.update_apply.VerifyingKey) -> bool needs { base.crypto.Native } {
+    (try core_app.update_apply.verify_manifest(manifest, key)).is_ok()
+}
+
+test "public key decoder rejects malformed and accepts the signing pair" {
+    provide { base.crypto.Native } {
+        assert (try verifying_key("not-base64")).is_err()
+        assert (try verifying_key(base64(Vec.filled(31, 0u8)))).is_err()
+        let public = base.crypto.ed25519_public(seed_of(7))?
+        assert verifying_key(base64(public))? == core_app.update_apply.decode_verifying_key(base64(public))?
+    }
+}
+
+test "canonical manifest signature verifies and detects tampering" {
+    provide { base.crypto.Native } {
+        let key = verifying_key(base64(base.crypto.ed25519_public(seed_of(9))?))?
+        let manifest = unsigned("1.2.3")
+        sign(mut manifest, seed_of(9))?
+        assert is_accepted(manifest, key)
+        manifest.size += 1
+        assert !is_accepted(manifest, key)
+    }
+}
+
+test "nightly signature binds the full version" {
+    provide { base.crypto.Native } {
+        let key = verifying_key(base64(base.crypto.ed25519_public(seed_of(9))?))?
+        let manifest = unsigned("1.0.0-nightly.123456.2")
+        sign(mut manifest, seed_of(9))?
+        assert is_accepted(manifest, key)
+        for version in ["1.0.0-nightly.123456.3", "1.0.0"] {
+            manifest.version = version.clone()
+            assert !is_accepted(manifest, key)
+        }
+    }
+}
+
+test "a written manifest is one the updater accepts" {
+    provide { base.crypto.Native } {
+        let manifest = unsigned("1.2.3")
+        sign(mut manifest, seed_of(9))?
+        assert core_app.update_apply.parse_manifest(manifest_text(manifest))? == manifest
+    }
+}

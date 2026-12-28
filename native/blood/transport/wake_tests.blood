@@ -1,0 +1,92 @@
+/// Tests of what ends a receive thread's wait, and of how long it may wait.
+namespace transport
+
+/// Whether a wait of two seconds ended within one, without a datagram.
+priv fn UdpReader.woken(mut r: UdpReader) -> bool needs { std.os.Libc, std.sys.Poll } {
+    let started = std.perf.now_ns()
+    r.next(2 * webrtc.NS_PER_SEC) is .None && std.perf.now_ns() - started < webrtc.NS_PER_SEC
+}
+
+/// Whether nothing ends a short wait.
+priv fn UdpReader.undisturbed(mut r: UdpReader) -> bool needs { std.os.Libc, std.sys.Poll } {
+    let started = std.perf.now_ns()
+    r.next(30 * MS) is .None && std.perf.now_ns() - started >= 29 * MS
+}
+
+test "a command ends the receive thread's wait" {
+    provide { std.os.Libc, std.sys.Poll.Live, protocol.log.LogSink } {
+        let reader = local_reader()?
+        defer reader.release()
+        let (commands, receiver) = waking_command_queue(reader.waker())
+        defer receiver.release()
+        assert reader.undisturbed()
+        assert (try commands.send(.Pause)).is_ok()
+        assert reader.woken()
+        match move receiver.try_recv() {
+            .Command { command } => {
+                assert command is .Pause
+                command.release()
+            }
+            .Empty | .Disconnected => { assert false }
+        }
+        assert reader.undisturbed()
+        commands.release()
+        assert reader.woken()
+    }
+}
+
+test "new requests about lost video end the bundle thread's wait once" {
+    provide { std.os.Libc, std.sys.Poll.Live, protocol.log.LogSink } {
+        let reader = local_reader()?
+        defer reader.release()
+        let feedback = SharedNvstFeedback.new(true, PresentationTimingState.new())
+        defer SharedNvstFeedback.release(move feedback)
+        feedback.wake_when_urgent(reader.waker())
+        feedback.wake_sender_if_urgent()
+        assert reader.undisturbed()
+        for _ in 0..2 { feedback.with({ mut f => f.request_nack(5, 7, std.perf.now_ns()) }) }
+        feedback.wake_sender_if_urgent()
+        assert reader.woken()
+        feedback.with({ mut f => f.request_nack(5, 7, std.perf.now_ns()) })
+        feedback.wake_sender_if_urgent()
+        assert reader.undisturbed()
+        feedback.with({ mut f => f.request_keyframe() })
+        feedback.wake_sender_if_urgent()
+        assert reader.woken()
+        feedback.with({ mut f => f.request_keyframe() })
+        feedback.wake_sender_if_urgent()
+        assert reader.undisturbed()
+    }
+}
+
+test "the wait ends when the next report is due and never spins on one that cannot go" {
+    let now = 60 * webrtc.NS_PER_SEC
+    let r = BundleReports.new(1_000, now)
+    assert r.next_due(now) == now + 10 * MS
+    r.awaiting_repair = true
+    r.last_recovery = now - MS
+    assert r.next_due(now) == now + 3 * MS
+    r.last_recovery = now - 20 * MS
+    assert r.next_due(now) == now + MS
+    r.awaiting_repair = false
+    r.batch.last_qos_send = .Some(now - 45 * MS)
+    assert r.next_due(now) == now + 10 * MS
+    r.partial_open = true
+    assert r.next_due(now) == now + 5 * MS
+    r.last_pacing = now + 2 * MS - FRAME_PACING_INTERVAL_NS
+    assert r.next_due(now) == now + 2 * MS
+    r.last_pacing = now - webrtc.NS_PER_SEC
+    r.batch.last_qos_send = .Some(now - webrtc.NS_PER_SEC)
+    assert r.next_due(now) == now + MS
+}
+
+test "the wait ends when the next audio packet is to be played" {
+    let buffer = AudioJitterBuffer.new(48_000)
+    assert buffer.next_due() is .None
+    buffer.push(AudioPacket { ssrc: 1, payload_type: 111, sequence_number: 1, timestamp: 960, received_at_us: 0, payload: [1u8] }, T0)
+    let .Some(due) = buffer.next_due() else { assert false; return }
+    assert due == T0 + buffer.target_ms() * MS
+    assert buffer.pop(due - 1).is_none()
+    assert buffer.pop(due).is_some()
+    assert buffer.next_due() is .None
+}

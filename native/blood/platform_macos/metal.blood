@@ -1,0 +1,189 @@
+/// Metal, CoreVideo texture and Foundation entry points shared by both video outputs.
+namespace platform_macos
+
+pub const PIXEL_R8: u64 = 10
+pub const PIXEL_R16: u64 = 20
+pub const PIXEL_RG8: u64 = 30
+pub const PIXEL_RG16: u64 = 60
+pub const PIXEL_RGBA8: u64 = 70
+pub const PIXEL_BGRA8: u64 = 80
+pub const PIXEL_RGB10A2: u64 = 90
+pub const PIXEL_RGBA16_FLOAT: u64 = 115
+pub const USAGE_SHADER_READ: u64 = 1
+pub const USAGE_RENDER_TARGET: u64 = 4
+pub const STORAGE_SHARED: u64 = 0
+pub const STORAGE_PRIVATE: u64 = 2
+pub const LOAD_DONT_CARE: u64 = 0
+pub const LOAD_CLEAR: u64 = 2
+pub const STORE: u64 = 1
+pub const TRIANGLE: u64 = 3
+pub const COMMAND_COMPLETED: u64 = 4
+pub const COMMAND_ERROR: u64 = 5
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct MtlViewport {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub near: f64 = 0.0
+    pub far: f64 = 1.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct MtlClearColor {
+    pub red: f64
+    pub green: f64
+    pub blue: f64
+    pub alpha: f64
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CfRange {
+    pub location: i64
+    pub length: i64
+}
+
+pub shareable extern service Metal {
+    fn system_device() -> Option<Ref> = "MTLCreateSystemDefaultDevice";
+    fn cache_create(allocator: Option<Ref>, cache_attributes: Option<Ref>, device: Ref, texture_attributes: Option<Ref>, mut cache: Option<Ref>) -> i32 = "CVMetalTextureCacheCreate";
+    fn cache_texture(allocator: Option<Ref>, cache: Ref, image: Ref, attributes: Option<Ref>, pixel_format: u64, width: u64, height: u64, plane: u64, mut texture: Option<Ref>) -> i32 = "CVMetalTextureCacheCreateTextureFromImage";
+    fn cache_flush(cache: Ref, options: u64) = "CVMetalTextureCacheFlush";
+    fn cv_texture(texture: Ref) -> Option<Ref> = "CVMetalTextureGetTexture";
+
+    @objc("newCommandQueue") fn new_queue(device: Ref) -> Option<Ref>;
+    @objc("newLibraryWithSource:options:error:") fn new_library(device: Ref, source: Ref, options: Option<Ref>, mut error: Option<Ref>) -> Option<Ref>;
+    @objc("newFunctionWithName:") fn new_function(library: Ref, name: Ref) -> Option<Ref>;
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn new_pipeline(device: Ref, descriptor: Ref, mut error: Option<Ref>) -> Option<Ref>;
+    @objc("newTextureWithDescriptor:") fn new_texture(device: Ref, descriptor: Ref) -> Option<Ref>;
+
+    @objc_class("MTLRenderPipelineDescriptor") fn pipeline_descriptor_class() -> Ref;
+    @objc_class("MTLRenderPassDescriptor") fn pass_descriptor_class() -> Ref;
+    @objc_class("MTLTextureDescriptor") fn texture_descriptor_class() -> Ref;
+    @objc("new") fn new_object(class: Ref) -> Option<Ref>;
+    @objc("renderPassDescriptor") fn pass_descriptor(class: Ref) -> Option<Ref>;
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn texture_descriptor(class: Ref, pixel_format: u64, width: u64, height: u64, mipmapped: u8) -> Option<Ref>;
+    @objc("setStorageMode:") fn set_storage_mode(descriptor: Ref, mode: u64);
+    @objc("setUsage:") fn set_usage(descriptor: Ref, usage: u64);
+    @objc("setVertexFunction:") fn set_vertex_function(descriptor: Ref, function: Ref);
+    @objc("setFragmentFunction:") fn set_fragment_function(descriptor: Ref, function: Ref);
+    @objc("colorAttachments") fn color_attachments(descriptor: Ref) -> Option<Ref>;
+    @objc("objectAtIndexedSubscript:") fn at(attachments: Ref, index: u64) -> Option<Ref>;
+    @objc("setPixelFormat:") fn set_pixel_format(target: Ref, pixel_format: u64);
+    @objc("setTexture:") fn set_texture(attachment: Ref, texture: Ref);
+    @objc("setLoadAction:") fn set_load_action(attachment: Ref, action: u64);
+    @objc("setStoreAction:") fn set_store_action(attachment: Ref, action: u64);
+    @objc("setClearColor:") fn set_clear_color(attachment: Ref, move color: MtlClearColor);
+
+    @objc("commandBuffer") fn command_buffer(queue: Ref) -> Option<Ref>;
+    @objc("renderCommandEncoderWithDescriptor:") fn render_encoder(command: Ref, pass: Ref) -> Option<Ref>;
+    @objc("setRenderPipelineState:") fn set_pipeline(encoder: Ref, pipeline: Ref);
+    @objc("setFragmentTexture:atIndex:") fn set_fragment_texture(encoder: Ref, texture: Ref, index: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn set_conversion(encoder: Ref, parameters: ConversionParameters, length: u64, index: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn set_controls(encoder: Ref, controls: SpatialControls, length: u64, index: u64);
+    @objc("setFragmentBytes:length:atIndex:") fn set_words(encoder: Ref, @ptr words: [u32], length: u64, index: u64);
+    @objc("setViewport:") fn set_viewport(encoder: Ref, move viewport: MtlViewport);
+    @objc("drawPrimitives:vertexStart:vertexCount:") fn draw(encoder: Ref, primitive: u64, start: u64, count: u64);
+    @objc("endEncoding") fn end_encoding(encoder: Ref);
+
+    @objc("addCompletedHandler:") fn on_completed(command: Ref, block: objc.ObjcBlock<fn(Ref) -> ()>);
+    @objc("commit") fn commit(command: Ref);
+    @objc("waitUntilCompleted") fn wait(command: Ref);
+    @objc("status") fn status(command: Ref) -> u64;
+    @objc("error") fn error(command: Ref) -> Option<Ref>;
+    @objc("width") fn width(texture: Ref) -> u64;
+    @objc("height") fn height(texture: Ref) -> u64;
+    @objc("pixelFormat") fn pixel_format(texture: Ref) -> u64;
+    @objc("name") fn name(device: Ref) -> Option<Ref>;
+    @objc("localizedDescription") fn description(error: Ref) -> Option<Ref>;
+    @objc("UTF8String") fn text(value: Ref) -> Option<str>;
+    @objc_block("repeatable") fn block(f: Ref -> ()) -> objc.ObjcBlock<fn(Ref) -> ()>;
+
+    fn new_list(allocator: Option<Ref>, capacity: i64, callbacks: std.ffi.Ptr<u8>) -> Option<Ref> = "CFArrayCreateMutable";
+    fn list_append(list: Ref, value: Ref) = "CFArrayAppendValue";
+    fn list_clear(list: Ref) = "CFArrayRemoveAllValues";
+    @c_symbol("kCFTypeArrayCallBacks") fn list_callbacks() -> std.ffi.Ptr<u8>;
+    fn attach(object: Ref, key: Ref, value: Ref, policy: u64) = "objc_setAssociatedObject";
+}
+
+priv const ASSOCIATION_RETAIN: u64 = 0x301
+
+/// A list that keeps what it holds alive as long as `command` lives. Emptying it when the GPU is
+/// done frees them sooner; a command buffer that is dropped without running frees them too.
+pub fn hold_for(command: Ref, objects: [Ref]) -> Ref needs { Cf, Metal } fails { BackendError } {
+    let .Some(list) = Metal.new_list(.None, 0, Metal.list_callbacks()) else { fail .Metal("failed to create the Metal frame resource list") }
+    for object in objects { Metal.list_append(list, object) }
+    Metal.attach(command, list, list, ASSOCIATION_RETAIN)
+    Cf.release(list)
+    list
+}
+
+/// Everything the Objective-C handles need: autorelease pools, blocks and class lookup.
+pub bundle ObjcHost = { objc.Runtime, objc.TryRuntime, objc.DarwinAutoreleasePool, objc.BlockSys, objc.DarwinBlockRuntime }
+
+/// An `NSError`'s description, or `fallback` when there is none.
+pub fn error_text(error: Option<Ref>, fallback: str) -> str needs { Metal } {
+    let .Some(object) = error else { return fallback.clone() }
+    let .Some(description) = Metal.description(object) else { return fallback.clone() }
+    Metal.text(description) ?? fallback.clone()
+}
+
+/// A render pipeline drawing one full-screen triangle with the two named functions.
+pub fn make_pipeline(device: Ref, library: Ref, vertex_name: str, fragment_name: str, pixel_format: u64) -> Ref needs { Cf, Metal } fails { BackendError } {
+    let vertex = shader_function(library, vertex_name)?
+    defer Cf.release(vertex)
+    let fragment = shader_function(library, fragment_name)?
+    defer Cf.release(fragment)
+    let .Some(descriptor) = Metal.new_object(Metal.pipeline_descriptor_class()) else { fail .Metal("failed to create Metal pipeline descriptor") }
+    defer Cf.release(descriptor)
+    Metal.set_vertex_function(descriptor, vertex)
+    Metal.set_fragment_function(descriptor, fragment)
+    Metal.set_pixel_format(first_attachment(descriptor)?, pixel_format)
+    let error: Option<Ref> = .None
+    let .Some(pipeline) = Metal.new_pipeline(device, descriptor, mut error) else { fail .Metal(error_text(error, "unknown error")) }
+    pipeline
+}
+
+priv fn shader_function(library: Ref, name: str) -> Ref needs { Cf, Metal } fails { BackendError } {
+    let text = make_string(name)?
+    defer Cf.release(text)
+    let .Some(function) = Metal.new_function(library, text) else { fail .Metal("$name shader is missing") }
+    function
+}
+
+pub fn first_attachment(descriptor: Ref) -> Ref needs { Metal } fails { BackendError } {
+    let .Some(attachments) = Metal.color_attachments(descriptor) else { fail .Metal("Metal descriptor has no color attachments") }
+    let .Some(attachment) = Metal.at(attachments, 0) else { fail .Metal("Metal descriptor has no color attachments") }
+    attachment
+}
+
+pub fn make_library(device: Ref, source: str) -> Ref needs { Cf, Metal } fails { BackendError } {
+    let text = make_string(source)?
+    defer Cf.release(text)
+    let error: Option<Ref> = .None
+    let .Some(library) = Metal.new_library(device, text, .None, mut error) else { fail .Metal(error_text(error, "failed to compile Metal shaders")) }
+    library
+}
+
+pub fn make_texture_cache(device: Ref) -> Ref needs { Metal } fails { BackendError } {
+    let cache: Option<Ref> = .None
+    let status = Metal.cache_create(.None, .None, device, .None, mut cache)
+    created("CVMetalTextureCacheCreate", status, cache)?
+}
+
+/// A `CVMetalTexture` over one plane of the frame's IOSurface: nothing is copied.
+pub fn make_plane_texture(cache: Ref, image: Ref, pixel_format: u64, width: u64, height: u64, plane: u64) -> Ref needs { Metal } fails { BackendError } {
+    let texture: Option<Ref> = .None
+    let status = Metal.cache_texture(.None, cache, image, .None, pixel_format, width, height, plane, mut texture)
+    created("CVMetalTextureCacheCreateTextureFromImage", status, texture)?
+}
+
+pub fn make_texture(device: Ref, pixel_format: u64, width: u64, height: u64, usage: u64, storage: u64) -> Option<Ref> needs { Metal } {
+    let .Some(descriptor) = Metal.texture_descriptor(Metal.texture_descriptor_class(), pixel_format, width, height, 0) else { return .None }
+    Metal.set_storage_mode(descriptor, storage)
+    Metal.set_usage(descriptor, usage)
+    Metal.new_texture(device, descriptor)
+}

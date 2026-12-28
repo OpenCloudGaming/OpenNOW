@@ -1,0 +1,74 @@
+/// Runs one update service after another for updater.py: a JSON request per line in, a JSON answer per line out.
+namespace core_app.updater_parity
+
+pub fn main() -> u8 fails { std.sys.IoError, core_app.Failure } {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, core_app.update_apply.Sys, base.net.WithHost } {
+        let input = std.bytes.Bytes.new()
+        while next_request(mut input)? is .Some(first) { serve(first.index("directory").str_or(""), mut input)? }
+    }
+    0
+}
+
+/// Serves requests until the next one that asks for a new service, which stays in `input`.
+fn serve(directory: str, mut input: std.bytes.Bytes) needs { core_app.updater.Host, std.sys.Stdio } fails { std.sys.IoError, core_app.Failure } {
+    let service = core_app.updater.UpdaterService.new(directory)?
+    defer core_app.updater.UpdaterService.release(move service)
+    reply(.Ok(core_app.json.null()), [])?
+    loop {
+        if starts_anew(mut input)? { return }
+        let .Some(request) = next_request(mut input)? else { return }
+        let events: Vec<core_app.json.Value> = []
+        let result = try answer(service, request, { state => events.push(state.clone()) })
+        reply(result, events)?
+        continue
+    }
+}
+
+fn answer(service: core_app.updater.UpdaterService, request: core_app.json.Value, on_progress: core_app.json.Value -> ()) -> core_app.json.Value needs { core_app.updater.Host } fails { core_app.Failure } {
+    let params = request.index("params").to_value()
+    match request.index("op").str_or("") {
+        "state" => service.state()
+        "highlights" => service.highlights()
+        "pending" => core_app.json.bool(service.installation_pending())
+        "failed" => {
+            service.request_failed(request.index("message").str_or(""))
+            core_app.json.null()
+        }
+        "check" => service.check(params)?
+        "download" => service.download(on_progress)?
+        _ => service.install(params)?
+    }
+}
+
+fn reply(result: Result<core_app.json.Value, core_app.Failure>, events: Vec<core_app.json.Value>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = core_app.json.Object.new().with("events", core_app.json.array(events.clone()))
+    match result {
+        .Ok(value) => out.put("ok", value.clone())
+        .Err(e) => out.put("error", core_app.json.string(e.message))
+    }
+    std.sys.Stdio.write_out("${core_app.json.Object.into_value(move out).to_text()}\n")?
+}
+
+/// Reads until `input` holds a whole line and answers its length, or `None` at the end.
+fn line_length(mut input: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let from: u64 = 0
+    loop {
+        for i in from..input.len() { if input.byte(i) == '\n' { return .Some(i) } }
+        from = input.len()
+        if std.sys.Stdio.read_in(mut input)? == 0 { return .None }
+        continue
+    }
+}
+
+fn starts_anew(mut input: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(length) = line_length(mut input)? else { return false }
+    let request = core_app.json.parse(input.view_range(0, length)) ?? core_app.json.null()
+    request.index("op").is_str("new")
+}
+
+fn next_request(mut input: std.bytes.Bytes) -> Option<core_app.json.Value> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(length) = line_length(mut input)? else { return .None }
+    let request = core_app.json.parse(input.view_range(0, length)) ?? core_app.json.null()
+    input.consume(length + 1)
+    .Some(request)
+}

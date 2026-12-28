@@ -1,0 +1,268 @@
+namespace base.http
+
+/// Where a client's connections go.
+@derive(Eq, Show)
+pub enum Proxy {
+    /// What the environment and the operating system ask for. The default, as in reqwest.
+    System
+    Direct
+    /// Every connection through this `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h` URL.
+    All(str)
+}
+
+@derive(Eq)
+priv struct Hop { scheme: str, host: str, port: u16, login: Option<(str, str)> }
+
+priv struct Rules { http: Option<Hop>, https: Option<Hop>, bypass: Vec<str> }
+
+priv fn rules_for(proxy: Proxy) -> Rules needs { std.sys.Env, base.net.SystemSettings } fails { Error } {
+    match proxy {
+        .Direct => Rules { http: .None, https: .None, bypass: [] }
+        .All(url) => {
+            let .Some(hop) = parse_hop(url) else { fail Error { stage: .Builder, cause: .Invalid("invalid proxy URL") } }
+            Rules { http: .Some(hop.clone()), https: .Some(hop), bypass: [] }
+        }
+        .System => system_rules()
+    }
+}
+
+priv fn system_rules() -> Rules needs { std.sys.Env, base.net.SystemSettings } {
+    // A CGI script's HTTP_PROXY comes from the client's Proxy header.
+    if std.sys.Env.var("REQUEST_METHOD").is_some() { return Rules { http: .None, https: .None, bypass: [] } }
+    let all = parse_hop(first_var("ALL_PROXY", "all_proxy"))
+    let machine = base.net.system_proxy()
+    let http = parse_hop(first_of(first_var("HTTP_PROXY", "http_proxy"), machine.http))
+    let https = parse_hop(first_of(first_var("HTTPS_PROXY", "https_proxy"), machine.https))
+    Rules {
+        http: if http.is_some() { http } else { all.clone() }
+        https: if https.is_some() { https } else { all }
+        bypass: bypass_list(first_of(first_var("NO_PROXY", "no_proxy"), machine.bypass))
+    }
+}
+
+priv fn first_var(upper: str, lower: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(upper) ?? std.sys.Env.var(lower) ?? ""
+}
+
+priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+priv fn parse_hop(text: str) -> Option<Hop> {
+    if text.is_empty() { return .None }
+    let full = if text.contains("://") { text.clone() } else { "http://$text" }
+    let .Ok(url) = try std.url.parse(full) else { return .None }
+    let port: u16 = match url.scheme {
+        "http" => 80
+        "https" => 443
+        "socks4" | "socks4a" | "socks5" | "socks5h" => 1080
+        _ => return .None
+    }
+    if url.host.is_empty() { return .None }
+    let login: Option<(str, str)> = if url.userinfo.is_empty() { .None } else { .Some((decode(url.username().to_owned()), decode(url.password().to_owned()))) }
+    .Some(Hop { scheme: url.scheme.clone(), host: url.host.clone(), port: url.port ?? port, login })
+}
+
+priv fn decode(text: str) -> str {
+    let out = ""
+    if (try std.url.decode_component(text, mut out)).is_ok() { out } else { text.clone() }
+}
+
+priv fn bypass_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let entry = std.text.trim(part)
+        if !entry.is_empty() { out.push(entry) }
+    }
+    out
+}
+
+/// Whether `host` matches a NO_PROXY entry: an address, a network, a domain with its subdomains, or `*`.
+/// `*` covers names only, as in reqwest.
+priv fn bypasses(list: Vec<str>, host: str) -> bool {
+    let bare = base.net.strip_brackets(host)
+    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) {
+        for entry in list { if network_contains(entry, ip) { return true } }
+        return false
+    }
+    let name = std.text.ascii_lower_str(bare)
+    for entry in list {
+        let is_address = (try std.sys.IpAddr.parse(entry)).is_ok()
+        if is_address || entry.contains("/") { continue }
+        let domain = std.text.ascii_lower_str(entry)
+        if domain == "*" { return true }
+        let suffix = if domain.starts_with(".") { domain.clone() } else { ".$domain" }
+        if name == suffix[1..] || name.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn network_contains(entry: str, ip: std.sys.IpAddr) -> bool {
+    let address = entry.clone()
+    let bits: Option<u64> = .None
+    if (try std.text.split_once(entry, "/")) is .Ok(pair) {
+        let n: Option<u64> = try std.num.parse_u64(pair.after)
+        if n.is_none() { return false }
+        address = pair.before.clone()
+        bits = n
+    }
+    let .Ok(net) = try std.sys.IpAddr.parse(address) else { return false }
+    let a = octets(net)
+    let b = octets(ip)
+    let width = a.len() * 8
+    let n = bits ?? width
+    if a.len() != b.len() || n > width { return false }
+    let whole = n / 8
+    if a[..whole] != b[..whole] { return false }
+    let rest = n % 8
+    if rest == 0 { return true }
+    ((a[whole] ^ b[whole]).to_u32() >> (8 - rest).to_u32()) == 0
+}
+
+priv fn octets(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip { .V4(a) => a.octets().to_vec(), .V6(a) => a.octets().to_vec() }
+}
+
+/// Asks an HTTP proxy to connect through to `host:port`. `host` keeps an IPv6 address's brackets.
+priv fn open_tunnel(mut s: base.net.Stream, hop: Hop, host: str, port: u16, agent: Option<str>, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    let text = "CONNECT $host:$port HTTP/1.1\r\nHost: $host:$port\r\n"
+    if hop.login is .Some((user, password)) { text.push("Proxy-Authorization: ${basic(user, password)}\r\n") }
+    if agent is .Some(a) { text.push("user-agent: $a\r\n") }
+    text.push("\r\n")
+    proxy_write(mut s, text, deadline, cancelled)?
+    let head = std.bytes.Bytes.new()
+    loop {
+        if find_head_end(head, 0) is .Some(end) {
+            let parsed = parse_head(head.view_range(0, end))?
+            if parsed.status == 407 { fail refused("proxy authorization required") }
+            if parsed.status != 200 { fail refused("unsuccessful") }
+            // Whatever follows the reply is dropped, as hyper does. A TLS server never speaks first.
+            return
+        }
+        if head.len() >= 8192 { fail refused("proxy response headers too long") }
+        proxy_read(mut s, mut head, 8192 - head.len(), deadline, cancelled)?
+    }
+}
+
+priv fn refused(why: str) -> Error { Error { stage: .Request, cause: .Proxy(why.clone()) } }
+
+priv fn proxy_write(mut s: base.net.Stream, data: [u8], deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    match try s.write_all(data, deadline, cancelled) { .Ok(_) => {}, .Err(e) => fail in_proxy(e) }
+}
+
+priv fn proxy_read(mut s: base.net.Stream, mut out: std.bytes.Bytes, max: u64, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    match try s.read(mut out, max, deadline, cancelled) {
+        .Ok(.Data(_)) => {}
+        .Ok(.Closed) => fail refused("unexpected end of file")
+        .Err(e) => fail in_proxy(e)
+    }
+}
+
+priv fn in_proxy(e: base.net.Error) -> Error {
+    let cause = match e { .Io(_) => Cause.Proxy("connection failed"), _ => cause_of(e) }
+    Error { stage: .Request, cause }
+}
+
+/// Reads exactly `n` more bytes, so nothing meant for the next layer is taken.
+priv fn proxy_take(mut s: base.net.Stream, n: u64, deadline: base.net.Deadline, cancelled: () -> bool) -> Vec<u8> needs { base.net.Online } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < n { proxy_read(mut s, mut out, n - out.len(), deadline, cancelled)? }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The target's address as SOCKS sends it. `socks4` and `socks5` resolve it here; `socks4a` and
+/// `socks5h` leave a name to the proxy.
+priv enum Target { Address(std.sys.IpAddr), Name(str) }
+
+priv fn socks_target(hop: Hop, host: str, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) -> Target needs { base.net.Online } fails { Error } {
+    let bare = base.net.strip_brackets(host)
+    if (try std.sys.IpAddr.parse(bare)) is .Ok(ip) { return .Address(ip) }
+    if hop.scheme == "socks4a" || hop.scheme == "socks5h" { return .Name(bare) }
+    let found = base.net.resolve(bare, port, deadline, cancelled) catch {
+        base.net.Error.TimedOut => fail Error { stage: .Request, cause: .TimedOut }
+        base.net.Error.Cancelled => fail Error { stage: .Request, cause: .Cancelled }
+        _ => fail refused("error resolving for socks proxy")
+    }
+    for a in found {
+        // SOCKS 4 has no IPv6 addresses.
+        if a is .V4 { ip, .. } { return .Address(.V4(ip)) }
+        if hop.scheme == "socks5" { if a is .V6 { ip, .. } { return .Address(.V6(ip)) } }
+    }
+    fail refused("IPV6 is not supported")
+}
+
+priv fn open_socks(mut s: base.net.Stream, hop: Hop, host: str, port: u16, lookup: base.net.Deadline, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    let target = socks_target(hop, host, port, lookup, cancelled)?
+    if hop.scheme.starts_with("socks4") {
+        open_socks4(mut s, target, port, deadline, cancelled)?
+    } else {
+        open_socks5(mut s, hop, target, port, deadline, cancelled)?
+    }
+}
+
+priv fn open_socks4(mut s: base.net.Stream, target: Target, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(4)
+    ask.push_byte(1)
+    ask.push_u16_be(port)
+    match target {
+        .Address(.V4(ip)) => {
+            ask.push_u32_be(ip.bits())
+            ask.push_byte(0)
+        }
+        .Address(.V6(_)) => fail refused("IPV6 is not supported")
+        .Name(name) => {
+            ask.push_u32_be(0xff)
+            ask.push_byte(0)
+            ask.push_str(name)
+            ask.push_byte(0)
+        }
+    }
+    proxy_write(mut s, ask, deadline, cancelled)?
+    let reply = proxy_take(mut s, 8, deadline, cancelled)?
+    if reply[0] != 0 { fail refused("invalid SOCKS reply") }
+    if reply[1] != 90 { fail refused("server failed to execute command") }
+}
+
+priv fn open_socks5(mut s: base.net.Stream, hop: Hop, target: Target, port: u16, deadline: base.net.Deadline, cancelled: () -> bool) needs { base.net.Online } fails { Error } {
+    let method: u8 = if hop.login.is_some() { 2 } else { 0 }
+    proxy_write(mut s, [5u8, 1, method], deadline, cancelled)?
+    let chosen = proxy_take(mut s, 2, deadline, cancelled)?
+    if chosen[0] != 5 { fail refused("invalid SOCKS reply") }
+    if chosen[1] != method { fail refused("no acceptable authentication method") }
+    if hop.login is .Some((user, password)) {
+        if user.len() > 255 || password.len() > 255 { fail refused("credentials too long") }
+        let login = std.bytes.Bytes.new()
+        login.push_byte(1)
+        login.push_byte(user.len().to_u8())
+        login.push_str(user)
+        login.push_byte(password.len().to_u8())
+        login.push_str(password)
+        proxy_write(mut s, login, deadline, cancelled)?
+        if proxy_take(mut s, 2, deadline, cancelled)?[1] != 0 { fail refused("credentials not accepted") }
+    }
+    let ask = std.bytes.Bytes.new()
+    ask.push_bytes([5u8, 1, 0])
+    match target {
+        .Address(ip) => {
+            ask.push_byte(if ip is .V4(_) { 1 } else { 4 })
+            ask.push_bytes(octets(ip))
+        }
+        .Name(name) => {
+            if name.len() > 255 { fail refused("host name too long") }
+            ask.push_byte(3)
+            ask.push_byte(name.len().to_u8())
+            ask.push_str(name)
+        }
+    }
+    ask.push_u16_be(port)
+    proxy_write(mut s, ask, deadline, cancelled)?
+    let reply = proxy_take(mut s, 4, deadline, cancelled)?
+    if reply[0] != 5 { fail refused("invalid SOCKS reply") }
+    if reply[1] != 0 { fail refused("server refused the connection") }
+    let address: u64 = match reply[3] {
+        1 => 4
+        3 => proxy_take(mut s, 1, deadline, cancelled)?[0].to_u64()
+        4 => 16
+        _ => fail refused("invalid SOCKS reply")
+    }
+    let _ = proxy_take(mut s, address + 2, deadline, cancelled)?
+}

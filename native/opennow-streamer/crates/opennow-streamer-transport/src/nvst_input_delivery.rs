@@ -17,6 +17,182 @@ pub(crate) enum NvstInputDeliveryError {
     Closed,
 }
 
+#[derive(Default)]
+pub(crate) struct NvstInputDelivery {
+    held: NvstInputHeldState,
+    pending: VecDeque<PendingInput>,
+    pending_messages: usize,
+    pending_bytes: usize,
+    pending_text_messages: usize,
+    pending_text_bytes: usize,
+    deferred_writes: u64,
+    dropped_motion: u64,
+}
+
+enum PendingInput {
+    Discrete(NvstEncodedInput),
+    Text {
+        reservation: UnicodeText,
+        messages: VecDeque<NvstEncodedInput>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NvstInputDeliverySnapshot {
+    pub(crate) pending_messages: usize,
+    pub(crate) pending_bytes: usize,
+    pub(crate) pending_text_messages: usize,
+    pub(crate) pending_text_bytes: usize,
+    pub(crate) deferred_writes: u64,
+    pub(crate) dropped_motion: u64,
+}
+
+impl NvstInputDelivery {
+    pub(crate) fn take_neutral_input(&mut self, timestamp_us: u64) -> Vec<NvstEncodedInput> {
+        std::mem::take(self).held.neutralize(timestamp_us)
+    }
+
+    pub(crate) fn snapshot(&self) -> NvstInputDeliverySnapshot {
+        NvstInputDeliverySnapshot {
+            pending_messages: self.pending_messages,
+            pending_bytes: self.pending_bytes,
+            pending_text_messages: self.pending_text_messages,
+            pending_text_bytes: self.pending_text_bytes,
+            deferred_writes: self.deferred_writes,
+            dropped_motion: self.dropped_motion,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(crate) fn submit(
+        &mut self,
+        codec: &mut NvstInputCodec,
+        bytes: &[u8],
+        timestamp_us: u64,
+        mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
+    ) -> Result<(), NvstInputDeliveryError> {
+        self.flush(&mut send)?;
+        let previous_codec = codec.clone();
+        let messages = match codec.encode(bytes, timestamp_us) {
+            Ok(messages) => messages,
+            Err(error) => {
+                *codec = previous_codec;
+                return Err(NvstInputDeliveryError::Encoding(error));
+            }
+        };
+        let only_motion = native_input_types(bytes).is_ok_and(|types| {
+            !types.is_empty() && types.into_iter().all(native_input_type_is_motion)
+        });
+        if only_motion {
+            if self.pending.is_empty() {
+                for message in messages {
+                    match send(&message) {
+                        NvstInputWrite::Sent => {}
+                        NvstInputWrite::Deferred => {
+                            self.deferred_writes = self.deferred_writes.saturating_add(1);
+                            self.dropped_motion = self.dropped_motion.saturating_add(1);
+                        }
+                        NvstInputWrite::Closed => return Err(NvstInputDeliveryError::Closed),
+                    }
+                }
+            } else {
+                self.dropped_motion = self.dropped_motion.saturating_add(messages.len() as u64);
+            }
+            return Ok(());
+        }
+        let total_bytes: usize = messages.iter().map(|message| message.bytes.len()).sum();
+        if self.pending_messages.saturating_add(messages.len()) > PENDING_INPUT_MESSAGES
+            || self.pending_bytes.saturating_add(total_bytes) > PENDING_INPUT_BYTES
+        {
+            *codec = previous_codec;
+            return Err(NvstInputDeliveryError::Exhausted);
+        }
+        self.pending_bytes += total_bytes;
+        self.pending_messages += messages.len();
+        self.pending
+            .extend(messages.into_iter().map(PendingInput::Discrete));
+        self.flush(send)
+    }
+
+    pub(crate) fn submit_text(
+        &mut self,
+        text: UnicodeText,
+        timestamp_us: u64,
+        mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
+    ) -> Result<(), NvstInputDeliveryError> {
+        self.flush(&mut send)?;
+        if text.is_cancelled() {
+            return Ok(());
+        }
+        if self.pending_text_messages != 0 {
+            return Err(NvstInputDeliveryError::Exhausted);
+        }
+        let messages = unicode_text_messages(&text, timestamp_us);
+        let bytes = messages.iter().map(|message| message.bytes.len()).sum();
+        if !text_batch_fits(0, bytes, TEXT_BATCH_GUARD) {
+            return Err(NvstInputDeliveryError::Exhausted);
+        }
+        self.pending_text_messages = messages.len();
+        self.pending_text_bytes = bytes;
+        self.pending.push_back(PendingInput::Text {
+            reservation: text,
+            messages: messages.into(),
+        });
+        self.flush(send)
+    }
+
+    pub(crate) fn flush(
+        &mut self,
+        mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
+    ) -> Result<(), NvstInputDeliveryError> {
+        while let Some(pending) = self.pending.front_mut() {
+            if let PendingInput::Text { reservation, .. } = pending
+                && reservation.is_cancelled()
+            {
+                self.pending_text_messages = 0;
+                self.pending_text_bytes = 0;
+                self.pending.pop_front();
+                continue;
+            }
+            let message = match pending {
+                PendingInput::Discrete(message) => message,
+                PendingInput::Text { messages, .. } => {
+                    messages.front().expect("pending text message")
+                }
+            };
+            match send(message) {
+                NvstInputWrite::Sent => {
+                    self.held.record_sent(message);
+                    match pending {
+                        PendingInput::Discrete(message) => {
+                            self.pending_bytes -= message.bytes.len();
+                            self.pending_messages -= 1;
+                            self.pending.pop_front();
+                        }
+                        PendingInput::Text { messages, .. } => {
+                            self.pending_text_bytes -=
+                                messages.pop_front().expect("sent text message").bytes.len();
+                            self.pending_text_messages -= 1;
+                            if messages.is_empty() {
+                                self.pending.pop_front();
+                            }
+                        }
+                    }
+                }
+                NvstInputWrite::Deferred => {
+                    self.deferred_writes = self.deferred_writes.saturating_add(1);
+                    return Ok(());
+                }
+                NvstInputWrite::Closed => return Err(NvstInputDeliveryError::Closed),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,181 +668,5 @@ mod tests {
             snapshot.pending_text_bytes
         );
         assert!(second.submit(b"retry").is_ok());
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct NvstInputDelivery {
-    held: NvstInputHeldState,
-    pending: VecDeque<PendingInput>,
-    pending_messages: usize,
-    pending_bytes: usize,
-    pending_text_messages: usize,
-    pending_text_bytes: usize,
-    deferred_writes: u64,
-    dropped_motion: u64,
-}
-
-enum PendingInput {
-    Discrete(NvstEncodedInput),
-    Text {
-        reservation: UnicodeText,
-        messages: VecDeque<NvstEncodedInput>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NvstInputDeliverySnapshot {
-    pub(crate) pending_messages: usize,
-    pub(crate) pending_bytes: usize,
-    pub(crate) pending_text_messages: usize,
-    pub(crate) pending_text_bytes: usize,
-    pub(crate) deferred_writes: u64,
-    pub(crate) dropped_motion: u64,
-}
-
-impl NvstInputDelivery {
-    pub(crate) fn take_neutral_input(&mut self, timestamp_us: u64) -> Vec<NvstEncodedInput> {
-        std::mem::take(self).held.neutralize(timestamp_us)
-    }
-
-    pub(crate) fn snapshot(&self) -> NvstInputDeliverySnapshot {
-        NvstInputDeliverySnapshot {
-            pending_messages: self.pending_messages,
-            pending_bytes: self.pending_bytes,
-            pending_text_messages: self.pending_text_messages,
-            pending_text_bytes: self.pending_text_bytes,
-            deferred_writes: self.deferred_writes,
-            dropped_motion: self.dropped_motion,
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    pub(crate) fn submit(
-        &mut self,
-        codec: &mut NvstInputCodec,
-        bytes: &[u8],
-        timestamp_us: u64,
-        mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
-    ) -> Result<(), NvstInputDeliveryError> {
-        self.flush(&mut send)?;
-        let previous_codec = codec.clone();
-        let messages = match codec.encode(bytes, timestamp_us) {
-            Ok(messages) => messages,
-            Err(error) => {
-                *codec = previous_codec;
-                return Err(NvstInputDeliveryError::Encoding(error));
-            }
-        };
-        let only_motion = native_input_types(bytes).is_ok_and(|types| {
-            !types.is_empty() && types.into_iter().all(native_input_type_is_motion)
-        });
-        if only_motion {
-            if self.pending.is_empty() {
-                for message in messages {
-                    match send(&message) {
-                        NvstInputWrite::Sent => {}
-                        NvstInputWrite::Deferred => {
-                            self.deferred_writes = self.deferred_writes.saturating_add(1);
-                            self.dropped_motion = self.dropped_motion.saturating_add(1);
-                        }
-                        NvstInputWrite::Closed => return Err(NvstInputDeliveryError::Closed),
-                    }
-                }
-            } else {
-                self.dropped_motion = self.dropped_motion.saturating_add(messages.len() as u64);
-            }
-            return Ok(());
-        }
-        let total_bytes: usize = messages.iter().map(|message| message.bytes.len()).sum();
-        if self.pending_messages.saturating_add(messages.len()) > PENDING_INPUT_MESSAGES
-            || self.pending_bytes.saturating_add(total_bytes) > PENDING_INPUT_BYTES
-        {
-            *codec = previous_codec;
-            return Err(NvstInputDeliveryError::Exhausted);
-        }
-        self.pending_bytes += total_bytes;
-        self.pending_messages += messages.len();
-        self.pending
-            .extend(messages.into_iter().map(PendingInput::Discrete));
-        self.flush(send)
-    }
-
-    pub(crate) fn submit_text(
-        &mut self,
-        text: UnicodeText,
-        timestamp_us: u64,
-        mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
-    ) -> Result<(), NvstInputDeliveryError> {
-        self.flush(&mut send)?;
-        if text.is_cancelled() {
-            return Ok(());
-        }
-        if self.pending_text_messages != 0 {
-            return Err(NvstInputDeliveryError::Exhausted);
-        }
-        let messages = unicode_text_messages(&text, timestamp_us);
-        let bytes = messages.iter().map(|message| message.bytes.len()).sum();
-        if !text_batch_fits(0, bytes, TEXT_BATCH_GUARD) {
-            return Err(NvstInputDeliveryError::Exhausted);
-        }
-        self.pending_text_messages = messages.len();
-        self.pending_text_bytes = bytes;
-        self.pending.push_back(PendingInput::Text {
-            reservation: text,
-            messages: messages.into(),
-        });
-        self.flush(send)
-    }
-
-    pub(crate) fn flush(
-        &mut self,
-        mut send: impl FnMut(&NvstEncodedInput) -> NvstInputWrite,
-    ) -> Result<(), NvstInputDeliveryError> {
-        while let Some(pending) = self.pending.front_mut() {
-            if let PendingInput::Text { reservation, .. } = pending
-                && reservation.is_cancelled()
-            {
-                self.pending_text_messages = 0;
-                self.pending_text_bytes = 0;
-                self.pending.pop_front();
-                continue;
-            }
-            let message = match pending {
-                PendingInput::Discrete(message) => message,
-                PendingInput::Text { messages, .. } => {
-                    messages.front().expect("pending text message")
-                }
-            };
-            match send(message) {
-                NvstInputWrite::Sent => {
-                    self.held.record_sent(message);
-                    match pending {
-                        PendingInput::Discrete(message) => {
-                            self.pending_bytes -= message.bytes.len();
-                            self.pending_messages -= 1;
-                            self.pending.pop_front();
-                        }
-                        PendingInput::Text { messages, .. } => {
-                            self.pending_text_bytes -=
-                                messages.pop_front().expect("sent text message").bytes.len();
-                            self.pending_text_messages -= 1;
-                            if messages.is_empty() {
-                                self.pending.pop_front();
-                            }
-                        }
-                    }
-                }
-                NvstInputWrite::Deferred => {
-                    self.deferred_writes = self.deferred_writes.saturating_add(1);
-                    return Ok(());
-                }
-                NvstInputWrite::Closed => return Err(NvstInputDeliveryError::Closed),
-            }
-        }
-        Ok(())
     }
 }

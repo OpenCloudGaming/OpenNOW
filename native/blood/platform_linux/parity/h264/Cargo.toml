@@ -1,0 +1,11 @@
+[package]
+name = "h264-parity"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+cros-codecs = { package = "cros-codecs-extended", path = "../../../../opennow-streamer/vendor/cros-codecs-extended", features = ["vaapi"] }

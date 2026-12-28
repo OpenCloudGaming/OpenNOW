@@ -1,0 +1,170 @@
+/// Answers the cases for diagnostics, signaling, the NVST answer, telemetry and both watchdogs.
+namespace engine.parity.session
+
+priv fn at(c: std.json.Value, i: u64) -> std.json.Value {
+    match c.at_view(i) { .Some(v) => v.to_owned(), .None => .Null }
+}
+
+priv fn text(c: std.json.Value, i: u64) -> str { at(c, i).as_str() ?? "" }
+
+priv fn number(c: std.json.Value, i: u64) -> u64 { at(c, i).as_u64() ?? 0 }
+
+priv fn flag(c: std.json.Value, i: u64) -> bool { at(c, i).as_bool() ?? false }
+
+const BASE_MS: u64 = 1000000
+
+priv fn ms(n: u64) -> std.time.Instant { std.time.Instant { ns: (BASE_MS + n) * 1000000 } }
+
+priv fn us(n: u64) -> std.time.Instant { std.time.Instant { ns: (BASE_MS * 1000 + n) * 1000 } }
+
+priv fn maybe(c: std.json.Value, i: u64) -> Option<std.time.Instant> {
+    let .Some(n) = at(c, i).as_u64() else { return .None }
+    .Some(ms(n))
+}
+
+priv fn members(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: move out }
+}
+
+priv fn optional(s: Option<str>) -> std.json.Value {
+    match s { .Some(v) => engine.json.text(v), .None => .Null }
+}
+
+priv fn failed(f: engine.webrtc.Failure) -> std.json.Value {
+    let o = engine.json.Object.new()
+    o.set_str("code", f.code)
+    o.set_str("message", f.message)
+    o.finish()
+}
+
+priv fn incoming(i: Option<engine.webrtc.Incoming>) -> std.json.Value {
+    let .Some(found) = i else { return .Null }
+    match found {
+        .Offer { sdp } => list([engine.json.text("offer"), engine.json.text(sdp)])
+        .Closed { detail } => list([engine.json.text("closed"), engine.json.text(detail)])
+        .Candidate { candidate } => {
+            let line: std.json.Value = match candidate.sdp_m_line_index { .Some(n) => std.json.Value.from_u64(n.to_u64()), .None => .Null }
+            list([engine.json.text("candidate"), engine.json.text(candidate.candidate), optional(candidate.sdp_mid), move line, optional(candidate.username_fragment)])
+        }
+    }
+}
+
+priv fn signal(c: std.json.Value) -> std.json.Value {
+    let p = engine.webrtc.Protocol.new(text(c, 1))
+    let out: Vec<std.json.Value> = [p.peer_info(1920, 1080)]
+    for message in members(at(c, 2)) {
+        let raw = message.as_str() ?? ""
+        match try p.receive(raw) {
+            .Ok(r) => out.push(list([list(r.replies.clone()), incoming(r.incoming)]))
+            .Err(f) => out.push(failed(f))
+        }
+        let echo = engine.json.Object.new()
+        echo.set_str("echo", raw)
+        out.push(p.peer_message(echo.finish()))
+    }
+    list(move out)
+}
+
+priv fn progress(c: std.json.Value) -> std.json.Value {
+    let p = engine.webrtc.Progress.new(ms(1000), at(c, 1).as_u64())
+    let out: Vec<std.json.Value> = []
+    for step in members(at(c, 2)) {
+        let now = ms(number(step, 2))
+        match text(step, 0) {
+            "published" => p.observe_published(at(step, 1).as_u64(), now)
+            "presented" => p.presented(now)
+            _ => p.observe_timings(maybe(step, 1))
+        }
+        match try p.poll(now) { .Ok(asked) => out.push(engine.json.boolean(asked)), .Err(f) => out.push(failed(f)) }
+    }
+    list(move out)
+}
+
+priv fn event(e: Option<engine.DecodeProgressEvent>) -> std.json.Value {
+    let .Some(found) = e else { return .Null }
+    let (name, idle, held) = match found {
+        .KeyframeRequested { idle_for, in_flight } => ("keyframe", idle_for, in_flight)
+        .RecoveryNeeded { idle_for, in_flight } => ("recovery", idle_for, in_flight)
+    }
+    list([engine.json.text(name), std.json.Value.from_u64(idle.ns.to_u64()), std.json.Value.from_u64(held)])
+}
+
+priv fn watchdog(c: std.json.Value) -> std.json.Value {
+    let w = engine.DecodeProgressWatchdog.new()
+    let policy = engine.DecodeProgressPolicy {
+        stall: std.time.seconds(8), keyframe_grace: std.time.seconds(4), recovery_grace: std.time.seconds(8)
+    }
+    let out: Vec<std.json.Value> = []
+    for r in members(at(c, 1)) {
+        let sample = engine.DecodeProgressSample {
+            epoch: number(r, 0), epoch_started_at: maybe(r, 1), in_flight: number(r, 2), oldest_in_flight_at: maybe(r, 3)
+            last_output_at: maybe(r, 4)
+        }
+        let found = event(w.poll(sample, flag(r, 5), maybe(r, 6), ms(number(r, 7)), policy))
+        let stage = match w.stage() { .Tracking => "Tracking", .KeyframePending => "KeyframePending", .RecoveryRequired => "RecoveryRequired" }
+        out.push(list([move found, engine.json.text(stage)]))
+    }
+    list(move out)
+}
+
+priv fn mouse(c: std.json.Value) -> std.json.Value {
+    let t = engine.MouseInputTimings.new()
+    let out: Vec<std.json.Value> = []
+    for r in members(at(c, 1)) {
+        t.record(if number(r, 0) == 0 { .Relative } else { .Absolute }, us(number(r, 1)), us(number(r, 2)))
+        if flag(r, 3) { out.push(t.take_report() ?? .Null) }
+    }
+    out.push(t.take_report() ?? .Null)
+    list(move out)
+}
+
+priv fn media(c: std.json.Value) -> std.json.Value {
+    let previous: u64 = 0
+    let peak: f64 = 0.0
+    let out: Vec<std.json.Value> = []
+    for r in members(at(c, 1)) {
+        let elapsed = std.time.millis(number(r, 0).to_i64())
+        let v = engine.media_telemetry(elapsed, number(r, 1), number(r, 2), at(r, 3).as_u64(), mut previous, mut peak)
+        out.push(list([v.finish(), std.json.Value.from_u64(previous)]))
+    }
+    list(move out)
+}
+
+priv fn sign_in(c: std.json.Value) -> std.json.Value {
+    let session = engine.json.with_member(engine.json.with_member(at(c, 1), "sessionId", at(c, 2)), "serverIp", engine.json.text(""))
+    let context = engine.json.Object.new()
+    context.set("session", move session)
+    context.set("settings", .Null)
+    context.set("shortcuts", .Null)
+    let .Ok(parsed) = try protocol.SessionContext.from_value(context.finish()) else { return engine.json.text("bad session") }
+    match try engine.webrtc.sign_in_url(parsed.session, text(c, 3)) { .Ok(url) => engine.json.text(url), .Err(f) => failed(f) }
+}
+
+pub fn answer(c: std.json.Value) -> std.json.Value {
+    match text(c, 0) {
+        "transport" => engine.json.text(engine.rtsp.summarize_transport(text(c, 1)))
+        "nvst" => {
+            let s = at(c, 3)
+            let stream = engine.webrtc.AnswerStream {
+                width: number(s, 0).to_u32(), height: number(s, 1).to_u32(), fps: number(s, 2).to_u32()
+                bitrate_bps: number(s, 3).to_u32(), bit_depth: number(s, 4).to_u8()
+            }
+            match try engine.webrtc.nvst_answer(text(c, 1), text(c, 2), stream) { .Ok(sdp) => engine.json.text(sdp), .Err(f) => failed(f) }
+        }
+        "signin" => sign_in(c)
+        "signal" => signal(c)
+        "progress" => progress(c)
+        "watchdog" => watchdog(c)
+        "mouse" => mouse(c)
+        "media" => media(c)
+        _ => engine.json.text("unknown")
+    }
+}

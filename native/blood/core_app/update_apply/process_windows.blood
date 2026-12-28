@@ -1,0 +1,75 @@
+namespace core_app.update_apply
+
+priv const QUERY_LIMITED: u32 = 0x1000
+priv const SET_QUOTA_AND_TERMINATE: u32 = 0x0101
+priv const INVALID_PARAMETER: u32 = 87
+priv const STILL_ACTIVE: u32 = 259
+
+priv fn last_windows_error() -> core_app.Failure needs { Sys } {
+    let code: u32 = if std.os.target() is .Windows { Sys.last_error() } else { 0 }
+    core_app.Failure.new(core_app.io_text(std.sys.win_error_to_io(code, "")))
+}
+
+priv fn capture_windows(pid: u32) -> Option<ProcessIdentity> needs { std.sys.Fs, Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return .None }
+    let process = Sys.open_process(QUERY_LIMITED, 0, pid)
+    if process == 0 {
+        if Sys.last_error() == INVALID_PARAMETER { return .None }
+        fail last_windows_error()
+    }
+    defer close_job(process)
+    let code: u32 = 0
+    if Sys.exit_code(process, mut code) == 0 { fail last_windows_error() }
+    if code != STILL_ACTIVE { return .None }
+    let created: u64 = 0
+    let ended: u64 = 0
+    let kernel: u64 = 0
+    let user: u64 = 0
+    if Sys.process_times(process, mut created, mut ended, mut kernel, mut user) == 0 { fail last_windows_error() }
+    let name: Vec<u16> = Vec.filled(32_768, 0)
+    let length: u32 = 32_768
+    if Sys.image_name(process, 0, mut name, mut length) == 0 { fail last_windows_error() }
+    .Some(ProcessIdentity { pid, started: created, executable: canonical(text_of_wide(name, length.to_u64())?)?, group: 0, boot_id: "" })
+}
+
+priv fn text_of_wide(units: [u16], length: u64) -> str fails { core_app.Failure } {
+    std.sys.utf16_slice_to_utf8(units[0..length]) catch { _ => fail core_app.Failure.new("invalid utf-16: lone surrogate found") }
+}
+
+priv fn close_job(handle: u64) needs { Sys } {
+    if std.os.target() is .Windows { let _ = Sys.close_handle(handle) }
+}
+
+/// Puts a started process into a new job, so that whatever it starts can be found and stopped.
+priv fn assign_job(pid: u32) -> u64 needs { Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return 0 }
+    let job = Sys.create_job(0, 0)
+    if job == 0 { fail last_windows_error() }
+    errdefer close_job(job)
+    let process = Sys.open_process(SET_QUOTA_AND_TERMINATE, 0, pid)
+    if process == 0 { fail last_windows_error() }
+    defer close_job(process)
+    if Sys.assign_job(job, process) == 0 { fail last_windows_error() }
+    job
+}
+
+priv fn job_contains(job: u64, pid: u32) -> bool needs { Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return false }
+    let process = Sys.open_process(QUERY_LIMITED, 0, pid)
+    if process == 0 { fail last_windows_error() }
+    defer close_job(process)
+    let member: i32 = 0
+    if Sys.is_in_job(process, job, mut member) == 0 { fail last_windows_error() }
+    member != 0
+}
+
+priv fn stop_job(job: u64) needs { Sys } fails { core_app.Failure } {
+    if std.os.target() is .Windows && Sys.end_job(job, 1) == 0 { fail last_windows_error() }
+}
+
+priv fn job_is_active(job: u64) -> bool needs { Sys } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return false }
+    let info = WindowsJobAccounting { times: [0; 4], page_faults: 0, total: 0, active: 0, terminated: 0 }
+    if Sys.query_job(job, 1, mut info, 48, 0) == 0 { fail last_windows_error() }
+    info.active != 0
+}

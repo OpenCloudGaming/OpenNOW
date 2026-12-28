@@ -1,0 +1,407 @@
+/// The running macOS backend: encoded media goes in through a `StreamSink`, video comes out in Qt's
+/// renderer or a window of our own, and sound goes to CoreAudio.
+namespace platform_macos
+
+priv const MAX_OPUS_PACKET_BYTES: u64 = 1_275
+
+@derive(Copy, Eq)
+pub enum SubmitOutcome { Accepted, ReplacedOldest, Backpressured, Paused }
+
+priv struct Switches { lifecycle: Lifecycle, paused: Atomic<bool> }
+
+/// Encoded media input. A handle that any thread may use; release each share.
+pub linear struct StreamSink {
+    priv switches: Shared<Switches>
+    priv telemetry: Telemetry
+    priv output: DecodedFrameOutput
+    priv video: Shared<Mutex<Option<VideoDecoder>>>
+    priv audio: Shared<Mutex<Option<AudioPipeline>>>
+    priv muted: Shared<Atomic<bool>>
+    priv audio_output_device: Option<str>
+    priv queues: QueueLimits
+}
+
+pub fn StreamSink.share(s: StreamSink) -> StreamSink {
+    StreamSink {
+        switches: s.switches.share()
+        telemetry: s.telemetry.share()
+        output: s.output.share()
+        video: s.video.share()
+        audio: s.audio.share()
+        muted: s.muted.share()
+        audio_output_device: s.audio_output_device.clone()
+        queues: s.queues
+    }
+}
+
+pub fn StreamSink.release(move s: StreamSink) needs { Host } {
+    let StreamSink { switches, telemetry, output, video, audio, muted, audio_output_device: _, queues: _ } = move s
+    Shared.release_mutex_with(move video) { move last => release_decoder(move last) }
+    Shared.release_mutex_with(move audio) { move last => release_pipeline(move last) }
+    DecodedFrameOutput.release(move output)
+    Shared.release_atomic(move muted)
+    Shared.release(move switches)
+    Telemetry.release(move telemetry)
+}
+
+priv fn release_decoder(move decoder: Option<VideoDecoder>) needs { Host } {
+    match move decoder {
+        .Some(held) => VideoDecoder.release(move held)
+        .None => ()
+    }
+}
+
+priv fn release_pipeline(move pipeline: Option<AudioPipeline>) needs { Host } {
+    match move pipeline {
+        .Some(held) => AudioPipeline.stop(move held)
+        .None => ()
+    }
+}
+
+/// Starts the decoder and the sound. Takes `output`, `telemetry` and `muted` even when it fails.
+priv fn StreamSink.open(video: VideoFormat, audio: AudioFormat, move device: Option<str>, queues: QueueLimits, move output: DecodedFrameOutput, move telemetry: Telemetry, move muted: Shared<Atomic<bool>>) -> StreamSink needs { Host } fails { BackendError } {
+    let sink = StreamSink {
+        switches: Shared.new(Switches { lifecycle: Lifecycle.running(), paused: Atomic.new(false) })
+        telemetry: move telemetry
+        output: move output
+        video: Shared.new_mutex(.None)
+        audio: Shared.new_mutex(.None)
+        muted: move muted
+        audio_output_device: move device
+        queues
+    }
+    let started: Result<(), BackendError> = try {
+        sink.replace_decoder(video)?
+        sink.replace_audio(audio)?
+    }
+    if started is .Err(error) {
+        StreamSink.release(move sink)
+        fail error
+    }
+    sink
+}
+
+pub fn StreamSink.state(s: StreamSink) -> BackendState { s.switches.with { w => w.lifecycle.state() } }
+
+priv fn StreamSink.require_running(s: StreamSink) fails { BackendError } {
+    if s.state() != .Running { fail .Stopped }
+}
+
+priv fn StreamSink.is_paused(s: StreamSink) -> bool { s.switches.with { w => w.paused.load(.Acquire) } }
+
+pub fn StreamSink.submit_h264(s: StreamSink, access_unit: [u8], framing: H264Framing, timing: FrameTiming) -> SubmitOutcome needs { Host } fails { BackendError } {
+    s.submit_nal_units(access_unit, framing, timing)?
+}
+
+pub fn StreamSink.submit_h265(s: StreamSink, access_unit: [u8], framing: H264Framing, timing: FrameTiming) -> SubmitOutcome needs { Host } fails { BackendError } {
+    s.submit_nal_units(access_unit, framing, timing)?
+}
+
+pub fn StreamSink.submit_av1(s: StreamSink, temporal_unit: [u8], timing: FrameTiming) -> SubmitOutcome needs { Host } fails { BackendError } {
+    if temporal_unit.len() == 0 { fail .Format(.EmptyAccessUnit) }
+    s.submit_packetized(temporal_unit, timing)?
+}
+
+priv fn StreamSink.submit_nal_units(s: StreamSink, access_unit: [u8], framing: H264Framing, timing: FrameTiming) -> SubmitOutcome needs { Host } fails { BackendError } {
+    let packetized = access_unit_to_avcc(access_unit, framing) catch { error => fail .Format(error) }
+    s.submit_packetized(packetized, timing)?
+}
+
+priv fn StreamSink.submit_packetized(s: StreamSink, access_unit: [u8], timing: FrameTiming) -> SubmitOutcome needs { Host } fails { BackendError } {
+    s.require_running()?
+    if s.is_paused() { return .Paused }
+    timing.validate() catch { error => fail .Format(error) }
+    let maximum = s.queues.max_video_access_unit_bytes
+    if access_unit.len() > maximum { fail .AccessUnitTooLarge { actual: access_unit.len(), maximum } }
+    let outcome: Result<SubmitOutcome, BackendError> = s.video.with_mutex { mut held => try s.submit_to(held, access_unit, timing) }
+    let accepted = outcome?
+    if accepted == .Accepted {
+        s.telemetry.counters.with { c =>
+            count(c.video_submitted, 1)
+            count(c.video_submitted_bytes, access_unit.len())
+        }
+    } else if accepted == .Backpressured {
+        s.telemetry.counters.with { c => count(c.video_backpressured, 1) }
+    }
+    accepted
+}
+
+/// Stop and pause are checked again because they may have happened while this waited for the decoder.
+priv fn StreamSink.submit_to(s: StreamSink, held: Option<VideoDecoder>, access_unit: [u8], timing: FrameTiming) -> SubmitOutcome needs { Host } fails { BackendError } {
+    s.require_running()?
+    if s.is_paused() { return .Paused }
+    match held {
+        .Some(decoder) => if decoder.submit(access_unit, timing)? { .Accepted } else { .Backpressured }
+        .None => fail .Stopped
+    }
+}
+
+pub fn StreamSink.submit_opus(s: StreamSink, packet: [u8]) -> SubmitOutcome needs { Host } fails { BackendError } {
+    if packet.len() == 0 { fail .EmptyOpusPacket }
+    if packet.len() > MAX_OPUS_PACKET_BYTES { fail .OpusPacketTooLarge(packet.len()) }
+    s.require_running()?
+    if s.is_paused() { return .Paused }
+    let copy = packet.to_vec()
+    let queued: Result<SubmitOutcome, BackendError> = s.audio.with_mutex { mut held => try s.queue_opus(held, move copy) }
+    let outcome = queued?
+    s.telemetry.counters.with { c =>
+        if outcome == .ReplacedOldest { count(c.opus_packets_dropped, 1) }
+        if outcome != .Paused { count(c.opus_submitted, 1) }
+    }
+    outcome
+}
+
+priv fn StreamSink.queue_opus(s: StreamSink, held: Option<AudioPipeline>, move packet: Vec<u8>) -> SubmitOutcome needs { Host } fails { BackendError } {
+    s.require_running()?
+    if s.is_paused() { return .Paused }
+    match held {
+        .Some(pipeline) => match pipeline.submit(move packet) {
+            .Pushed => .Accepted
+            .Replaced(_) => .ReplacedOldest
+            .Closed(_) => fail .Stopped
+        }
+        .None => fail .Stopped
+    }
+}
+
+pub fn StreamSink.reconfigure_h264(s: StreamSink, move format: H264Format) needs { Host } fails { BackendError } { s.reconfigure_video(.H264(format))? }
+pub fn StreamSink.reconfigure_h265(s: StreamSink, move format: H265Format) needs { Host } fails { BackendError } { s.reconfigure_video(.H265(format))? }
+pub fn StreamSink.reconfigure_av1(s: StreamSink, move format: Av1Format) needs { Host } fails { BackendError } { s.reconfigure_video(.Av1(format))? }
+
+priv fn StreamSink.reconfigure_video(s: StreamSink, format: VideoFormat) needs { Host } fails { BackendError } {
+    s.require_running()?
+    s.replace_decoder(format)?
+    s.drop_waiting_frames()
+}
+
+/// Opens the new decoder first, so a format this Mac refuses leaves the old one running.
+priv fn StreamSink.replace_decoder(s: StreamSink, format: VideoFormat) needs { Host } fails { BackendError } {
+    let next: Option<VideoDecoder> = .Some(move VideoDecoder.new(format, move s.output.share(), move s.telemetry.share(), s.queues.video_frames_in_flight)?)
+    let running = s.video.with_mutex { mut held =>
+        let live = s.state() == .Running
+        if live { std.mem.swap(mut held, mut next) }
+        live
+    }
+    release_decoder(move next)
+    if !running { fail .Stopped }
+}
+
+pub fn StreamSink.reconfigure_audio(s: StreamSink, format: AudioFormat) needs { Host } fails { BackendError } {
+    format.validate() catch { error => fail .Format(error) }
+    s.require_running()?
+    s.replace_audio(format)?
+}
+
+/// Stops the old sound before the new one starts: both would hold the output device.
+priv fn StreamSink.replace_audio(s: StreamSink, format: AudioFormat) needs { Host } fails { BackendError } {
+    let outcome: Result<(), BackendError> = s.audio.with_mutex { mut held => try s.replace_held_audio(mut held, format) }
+    outcome?
+}
+
+priv fn StreamSink.replace_held_audio(s: StreamSink, mut held: Option<AudioPipeline>, format: AudioFormat) needs { Host } fails { BackendError } {
+    s.require_running()?
+    let old: Option<AudioPipeline> = .None
+    std.mem.swap(mut held, mut old)
+    release_pipeline(move old)
+    let next: Option<AudioPipeline> = .Some(move AudioPipeline.start(format, s.audio_output_device.clone(), s.muted, s.queues.opus_packets, s.queues.pcm_milliseconds, s.telemetry)?)
+    std.mem.swap(mut held, mut next)
+    release_pipeline(move next)
+}
+
+priv fn StreamSink.drop_waiting_frames(s: StreamSink) needs { Host } {
+    let dropped = s.output.clear()
+    s.telemetry.counters.with { c => count(c.video_frames_dropped, dropped) }
+}
+
+priv fn StreamSink.set_paused(s: StreamSink, paused: bool) needs { Host } fails { BackendError } {
+    s.require_running()?
+    if paused { s.switches.with { w => w.paused.store(true, .Release) } }
+    s.drop_waiting_frames()
+    let outcome: Result<(), BackendError> = s.audio.with_mutex { mut held => try pause_held_audio(mut held, paused) }
+    outcome?
+    if !paused { s.switches.with { w => w.paused.store(false, .Release) } }
+}
+
+priv fn pause_held_audio(mut held: Option<AudioPipeline>, paused: bool) needs { Host } fails { BackendError } {
+    let taken: Option<AudioPipeline> = .None
+    std.mem.swap(mut held, mut taken)
+    match move taken {
+        .Some(pipeline) => {
+            let changed: Result<(), BackendError> = try pipeline.set_paused(paused)
+            let back: Option<AudioPipeline> = .Some(move pipeline)
+            std.mem.swap(mut held, mut back)
+            release_pipeline(move back)
+            changed?
+        }
+        .None => ()
+    }
+}
+
+/// Ends decoding and sound once. Later submits through any share fail with `Stopped`.
+priv fn StreamSink.stop(s: StreamSink) -> bool needs { Host } {
+    if !s.switches.with({ w => w.lifecycle.begin_stop() }) { return false }
+    let decoder: Option<VideoDecoder> = .None
+    s.video.with_mutex { mut held => std.mem.swap(mut held, mut decoder) }
+    release_decoder(move decoder)
+    s.drop_waiting_frames()
+    let pipeline: Option<AudioPipeline> = .None
+    s.audio.with_mutex { mut held => std.mem.swap(mut held, mut pipeline) }
+    release_pipeline(move pipeline)
+    true
+}
+
+pub fn StreamSink.stats(s: StreamSink) -> BackendStats { s.telemetry.stats() }
+pub fn StreamSink.pop_video_decode_loss(s: StreamSink) -> Option<VideoDecodeLoss> { s.telemetry.failures.pop_video_decode_loss() }
+pub fn StreamSink.fatal_failure(s: StreamSink) -> Option<BackendFailure> { s.telemetry.failures.fatal_failure() }
+
+priv linear enum Screen {
+    Window { surface: SurfaceOwner, presenter: PresenterHandle }
+    Embedded { producer: EmbeddedFrameProducer }
+}
+
+/// The owner of a running backend. With a window it belongs to AppKit's main thread.
+pub linear struct MacOsBackend {
+    priv sink: StreamSink
+    priv screen: Screen
+}
+
+/// Shows video in a window or view through our own presenter. Takes `audio_muted` even when it fails.
+pub fn MacOsBackend.start(move config: BackendConfig, move audio_muted: Shared<Atomic<bool>>) -> MacOsBackend needs { Host } fails { BackendError } {
+    let telemetry = Telemetry.new()
+    let queue: BoundedQueue<DecodedFrame> = BoundedQueue.new(std.num.max(config.queues.decoded_video_frames, 1))
+    let opened: Result<(SurfaceOwner, PresenterHandle), BackendError> = try open_window(config, queue, telemetry)
+    match move opened {
+        .Ok(window) => {
+            let (surface, presenter) = move window
+            let BackendConfig { surface: _, video, audio, audio_output_device, queues } = move config
+            match move (try StreamSink.open(video, audio, move audio_output_device, queues, .PresentationQueue(move queue), move telemetry, move audio_muted)) {
+                .Ok(sink) => MacOsBackend { sink: move sink, screen: .Window { surface: move surface, presenter: move presenter } }
+                .Err(error) => {
+                    PresenterHandle.stop(move presenter)
+                    SurfaceOwner.release(move surface)
+                    fail error
+                }
+            }
+        }
+        .Err(error) => {
+            release_frames(BoundedQueue.release(move queue))
+            Telemetry.release(move telemetry)
+            Shared.release_atomic(move audio_muted)
+            fail error
+        }
+    }
+}
+
+priv fn open_window(config: BackendConfig, queue: BoundedQueue<DecodedFrame>, telemetry: Telemetry) -> (SurfaceOwner, PresenterHandle) needs { Host } fails { BackendError } {
+    require_main_thread()?
+    config.validate() catch { error => fail .Format(error) }
+    let surface = SurfaceOwner.attach(config.surface)?
+    let presenter = PresenterHandle.start(surface.metal_layer(), move surface.visibility(), queue, telemetry) catch {
+        error => {
+            SurfaceOwner.release(move surface)
+            fail error
+        }
+    }
+    (move surface, move presenter)
+}
+
+/// Decodes for Qt's renderer: no window, layer, display link, Metal device or command queue of our
+/// own. `frame_ready` is signalled for each decoded frame; the newest waits in the producer.
+/// Takes `audio_muted` and `frame_ready` even when it fails.
+pub fn MacOsBackend.start_embedded(move config: EmbeddedBackendConfig, move audio_muted: Shared<Atomic<bool>>, move frame_ready: std.sync.Sink<()>) -> MacOsBackend needs { Host } fails { BackendError } {
+    let checked: Result<(), FormatError> = try config.validate()
+    if checked is .Err(error) {
+        Shared.release_atomic(move audio_muted)
+        std.sync.Sink.release(move frame_ready)
+        fail .Format(error)
+    }
+    let telemetry = Telemetry.new()
+    let mailbox: LatestMailbox<DecodedFrame> = LatestMailbox.new()
+    let producer = EmbeddedFrameProducer.new(move mailbox.share(), move telemetry.share())
+    let EmbeddedBackendConfig { video, audio, audio_output_device, queues } = move config
+    match move (try StreamSink.open(video, audio, move audio_output_device, queues, .EmbeddedMailbox { mailbox: move mailbox, frame_ready: .Some(move frame_ready) }, move telemetry, move audio_muted)) {
+        .Ok(sink) => MacOsBackend { sink: move sink, screen: .Embedded(move producer) }
+        .Err(error) => {
+            EmbeddedFrameProducer.release(move producer)
+            fail error
+        }
+    }
+}
+
+pub fn MacOsBackend.sink(b: MacOsBackend) -> StreamSink { b.sink.share() }
+
+/// `.None` when a window shows the video.
+pub fn MacOsBackend.frame_producer(b: MacOsBackend) -> Option<EmbeddedFrameProducer> { b.screen.producer() }
+pub fn MacOsBackend.native_surface(b: MacOsBackend) -> Option<NativeSurfaceHandle> { b.screen.native_surface() }
+
+priv fn Screen.producer(s: Screen) -> Option<EmbeddedFrameProducer> {
+    match s {
+        .Embedded(producer) => .Some(producer.share())
+        .Window { .. } => .None
+    }
+}
+
+priv fn Screen.native_surface(s: Screen) -> Option<NativeSurfaceHandle> {
+    match s {
+        .Window { surface, .. } => .Some(surface.native_handle())
+        .Embedded(_) => .None
+    }
+}
+
+/// Changes to the window's surface, which only AppKit's main thread may make.
+priv enum SurfaceChange {
+    Child { bounds: RendererRect, visible: bool }
+    Overlay { config: OwnedOverlayConfig }
+    Ordering
+}
+
+priv fn Screen.change(s: Screen, change: SurfaceChange) needs { Host } fails { BackendError } {
+    match s {
+        .Window { surface, .. } => match change {
+            .Child { bounds, visible } => surface.update_window_child(bounds, visible)?
+            .Overlay(config) => surface.update_owned_overlay(config.screen_rect, config.visible)?
+            .Ordering => surface.refresh_overlay_ordering()
+        }
+        .Embedded(_) => fail .Stopped
+    }
+}
+
+priv fn MacOsBackend.change_surface(b: MacOsBackend, change: SurfaceChange) needs { Host } fails { BackendError } {
+    require_main_thread()?
+    b.sink.require_running()?
+    b.screen.change(change)?
+}
+
+pub fn MacOsBackend.update_window_surface(mut b: MacOsBackend, bounds: RendererRect, visible: bool) needs { Host } fails { BackendError } {
+    b.change_surface(.Child { bounds, visible })?
+}
+
+pub fn MacOsBackend.update_owned_overlay(mut b: MacOsBackend, config: OwnedOverlayConfig) needs { Host } fails { BackendError } {
+    b.change_surface(.Overlay(config))?
+}
+
+pub fn MacOsBackend.refresh_overlay_ordering(mut b: MacOsBackend) needs { Host } fails { BackendError } { b.change_surface(.Ordering)? }
+
+pub fn MacOsBackend.state(b: MacOsBackend) -> BackendState { b.sink.state() }
+pub fn MacOsBackend.stats(b: MacOsBackend) -> BackendStats { b.sink.stats() }
+pub fn MacOsBackend.fatal_failure(b: MacOsBackend) -> Option<BackendFailure> { b.sink.fatal_failure() }
+
+pub fn MacOsBackend.set_paused(mut b: MacOsBackend, paused: bool) needs { Host } fails { BackendError } {
+    if b.screen.native_surface().is_some() { require_main_thread()? }
+    b.sink.set_paused(paused)?
+}
+
+/// Ends the stream. Shares of the sink and the producer stay valid and report `Stopped` or nothing.
+pub fn MacOsBackend.stop(move b: MacOsBackend) needs { Host } {
+    let MacOsBackend { sink, screen } = move b
+    let first = sink.stop()
+    match move screen {
+        .Window { surface, presenter } => {
+            PresenterHandle.stop(move presenter)
+            SurfaceOwner.release(move surface)
+        }
+        .Embedded(producer) => EmbeddedFrameProducer.release(move producer)
+    }
+    if first { sink.switches.with { w => w.lifecycle.finish_stop() } }
+    StreamSink.release(move sink)
+}

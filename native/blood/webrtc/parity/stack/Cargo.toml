@@ -1,0 +1,10 @@
+[package]
+name = "webrtc-stack-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+str0m = { path = "../../../../opennow-streamer/vendor/str0m", default-features = false, features = ["rust-crypto"] }

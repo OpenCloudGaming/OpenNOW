@@ -1,0 +1,152 @@
+namespace platform
+
+priv fn queued(id: u32, keyframe: bool, contiguous: bool = true) -> EncodedFrame {
+    EncodedFrame {
+        mid: "video", codec: .H264, data: [1], frame_index: .Some(id), timestamp: id.to_u64() * 750
+        clock_rate_hz: 90_000, keyframe, contiguous, ssrc: .None
+    }
+}
+
+priv fn pushed(q: VideoQueue, id: u32, keyframe: bool, contiguous: bool = true) -> VideoPush {
+    q.push(queued(id, keyframe, contiguous)) ?? VideoPush { dropped: 999, request_keyframe: false }
+}
+
+/// The next packet's frame index, generation and reset flag.
+priv fn popped(q: VideoQueue) -> (u32, u64, bool) {
+    let .Some(packet) = q.pop_packet() else { return (0, 0, false) }
+    (packet.frame.frame_index ?? 0, packet.generation, packet.reset_decoder)
+}
+
+test "an old keyframe cannot reopen a newer missing reference chain" {
+    let queue = VideoQueue.new(2)
+    let _ = pushed(queue, 1, true)
+    let (_, old, _) = popped(queue)
+    let _ = pushed(queue, 2, false)
+    let _ = pushed(queue, 3, false)
+    assert pushed(queue, 4, false) == VideoPush { dropped: 3, request_keyframe: true }
+    assert queue.submit_if_current(old, 0u64, { move _ => true }) == .None
+    assert pushed(queue, 5, false) == VideoPush { dropped: 1, request_keyframe: false }
+    let _ = pushed(queue, 6, true)
+    let _ = pushed(queue, 7, false)
+    let (id, fresh, reset) = popped(queue)
+    assert id == 6 && reset
+    assert queue.submit_if_current(fresh, 0u64, { move _ => true }) == .Some(true)
+    let (delta, _, delta_reset) = popped(queue)
+    assert delta == 7 && !delta_reset
+    queue.release()
+}
+
+test "a packet gap discards dependents and accepts a complete keyframe" {
+    let queue = VideoQueue.new(3)
+    let _ = pushed(queue, 1, true)
+    let _ = pushed(queue, 2, false)
+    assert pushed(queue, 4, true, false) == VideoPush { dropped: 2, request_keyframe: false }
+    let (id, _, reset) = popped(queue)
+    assert id == 4 && reset
+    queue.release()
+}
+
+test "a missing reference discards the chain until recovery" {
+    let queue = VideoQueue.new(3)
+    let _ = pushed(queue, 1, true)
+    let _ = pushed(queue, 2, false)
+    assert pushed(queue, 4, false, false) == VideoPush { dropped: 3, request_keyframe: true }
+    assert pushed(queue, 5, false) == VideoPush { dropped: 1, request_keyframe: false }
+    assert pushed(queue, 6, true).dropped == 0
+    let _ = pushed(queue, 7, false)
+    let (first, _, first_reset) = popped(queue)
+    assert first == 6 && first_reset
+    let (next, _, next_reset) = popped(queue)
+    assert next == 7 && !next_reset
+    queue.release()
+}
+
+test "a held keyframe request does not repeat for each delta" {
+    let queue = VideoQueue.new(2)
+    let _ = pushed(queue, 1, true)
+    queue.clear()
+    queue.hold_keyframe_request()
+    assert pushed(queue, 2, false) == VideoPush { dropped: 1, request_keyframe: false }
+    assert !pushed(queue, 3, true).request_keyframe
+    let (_, _, reset) = popped(queue)
+    assert reset
+    queue.release()
+}
+
+test "overflow keeps an incoming keyframe" {
+    let queue = VideoQueue.new(2)
+    let _ = pushed(queue, 1, true)
+    let _ = pushed(queue, 2, false)
+    assert pushed(queue, 3, true) == VideoPush { dropped: 2, request_keyframe: false }
+    let (id, _, _) = popped(queue)
+    assert id == 3
+    queue.release()
+}
+
+test "overflow preserves a queued reference and gates dependent frames" {
+    let queue = VideoQueue.new(3)
+    let _ = pushed(queue, 1, true)
+    let _ = pushed(queue, 2, false)
+    let _ = pushed(queue, 3, false)
+    assert pushed(queue, 4, false) == VideoPush { dropped: 1, request_keyframe: true }
+    assert pushed(queue, 5, false).dropped == 1
+    assert !pushed(queue, 6, false).request_keyframe
+    let (first, _, reset) = popped(queue)
+    assert first == 1 && reset
+    let (second, _, _) = popped(queue)
+    let (third, _, _) = popped(queue)
+    assert second == 2 && third == 3
+    let _ = pushed(queue, 7, true)
+    let (_, _, recovered) = popped(queue)
+    assert recovered
+    queue.release()
+}
+
+test "a recovery keyframe replaces the unconsumed chain after overflow" {
+    let queue = VideoQueue.new(2)
+    let _ = pushed(queue, 1, true)
+    let _ = pushed(queue, 2, false)
+    assert pushed(queue, 3, false).request_keyframe
+    let (_, old, _) = popped(queue)
+    assert pushed(queue, 4, true) == VideoPush { dropped: 1, request_keyframe: false }
+    assert queue.submit_if_current(old, 0u64, { move _ => true }) == .None
+    let (id, _, reset) = popped(queue)
+    assert id == 4 && reset
+    queue.release()
+}
+
+test "clear and close invalidate frames in flight" {
+    let queue = VideoQueue.new(2)
+    let _ = pushed(queue, 1, true)
+    let (_, old, _) = popped(queue)
+    queue.clear()
+    assert queue.submit_if_current(old, 0u64, { move _ => true }) == .None
+    assert pushed(queue, 2, false).request_keyframe
+    let _ = pushed(queue, 3, true)
+    let (_, new, _) = popped(queue)
+    queue.close()
+    assert queue.submit_if_current(new, 0u64, { move _ => true }) == .None
+    assert queue.pop_packet().is_none()
+    assert queue.push(queued(4, true)).is_none()
+    queue.release()
+}
+
+test "pop marks the first frame after a loss as a discontinuity" {
+    let queue = VideoQueue.new(2)
+    let _ = pushed(queue, 1, true)
+    let _ = pushed(queue, 2, false)
+    let .Some(first) = queue.pop() else { assert false; return }
+    let .Some(second) = queue.pop() else { assert false; return }
+    assert !first.contiguous && second.contiguous
+    queue.release()
+}
+
+test "a loss cannot interleave with downstream admission" {
+    let queue = VideoQueue.new(2)
+    let _ = pushed(queue, 1, true)
+    let (_, generation, _) = popped(queue)
+    assert queue.submit_if_current(generation, 0u64, { move _ => queue.state.with({ m => m.is_locked() }) }) == .Some(true)
+    queue.clear()
+    assert queue.submit_if_current(generation, 0u64, { move _ => true }) == .None
+    queue.release()
+}

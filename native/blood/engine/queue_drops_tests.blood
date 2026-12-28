@@ -1,0 +1,101 @@
+namespace engine
+
+priv fn at(seconds: u64) -> std.time.Instant { std.time.Instant { ns: seconds * 1000000000 } }
+
+priv fn counts(events: std.sync.Channel<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    while events.try_recv() is .Ok(value) {
+        let media = engine.json.str_at(value, "media") ?? "none"
+        let count = engine.json.u64_at(value, "count") ?? 0
+        out.push("$media $count")
+    }
+    out
+}
+
+test "source units preserve count and only describe known sample duration" {
+    let sources = [
+        ("video d3d11-video d3d11-decode present linux-present videotoolbox videotoolbox-hevc videotoolbox-av1 video-decode video-presentation", "frames")
+        ("audio wasapi linux-audio coreaudio", "packets")
+        ("audio-output", "samples")
+        ("unknown future-audio future-video", "items")
+    ]
+    for (names, unit) in sources {
+        for source in engine.text.words(names) {
+            let report = queue_drop_event(source, 37)
+            let rate = if unit == "samples" { r#","sampleRate":48000"# } else { "" }
+            let channels = if unit == "samples" { r#""channels":2,"# } else { "" }
+            assert std.json.encode(report) == "{$channels\"count\":37,\"event\":\"queue-dropped\",\"level\":\"debug\",\"media\":\"$source\",\"message\":\"Low-latency $source queues dropped 37 stale $unit\"$rate,\"type\":\"log\",\"unit\":\"$unit\"}"
+        }
+    }
+}
+
+test "periodic flush delivers idle sources and final flush is exact" {
+    provide { protocol.log.LogSink } {
+        let events = std.sync.Channel.unbounded<std.json.Value>()
+        let sender = EventSender.new(events.sink())
+        let reports = QueueDropReports.new(at(10))
+        reports.record("video", 3)
+        reports.record("video", 4)
+        reports.record("audio-output", 96000)
+        reports.record("audio", 2)
+        reports.record("unknown", 0)
+        reports.flush(sender, at(10), false)
+        assert counts(events).is_empty()
+        reports.flush(sender, at(11), false)
+        assert counts(events) == ["video 7", "audio-output 96000", "audio 2"]
+        reports.record("video", 5)
+        reports.flush(sender, at(11), true)
+        assert counts(events) == ["video 5"]
+        reports.flush(sender, at(12), true)
+        assert counts(events).is_empty()
+        sender.release()
+        std.sync.Channel.release(move events)
+    }
+}
+
+test "full event queue retains pending counts for retry" {
+    provide { protocol.log.LogSink } {
+        let events = std.sync.Channel.new<std.json.Value>(1)
+        let sender = EventSender.new(events.sink())
+        assert sender.send(protocol.event("telemetry", std.json.object().finish()))
+        let reports = QueueDropReports.new(at(10))
+        reports.record("video", 3)
+        reports.flush(sender, at(11), false)
+        assert counts(events) == ["none 0"]
+        reports.record("video", 4)
+        reports.flush(sender, at(12), false)
+        assert counts(events) == ["video 7"]
+        reports.flush(sender, at(13), false)
+        assert counts(events).is_empty()
+        sender.release()
+        std.sync.Channel.release(move events)
+    }
+}
+
+test "final flush does not wait for dispatcher capacity" {
+    provide { std.sys.Host, protocol.log.LogSink } {
+        let dir = std.r#test.TempDir.with_prefix("opennow-queue-drops")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("final.log")?
+        protocol.log.set_log_file(path)?
+        let events = std.sync.Channel.new<std.json.Value>(1)
+        let sender = EventSender.new(events.sink())
+        assert sender.send(protocol.event("telemetry", std.json.object().finish()))
+        let reports = QueueDropReports.new(at(10))
+        reports.record("audio-output", 96000)
+        reports.flush(sender, at(10), true)
+        assert reports.pending.is_empty()
+        reports.flush(sender, at(10), true)
+        assert counts(events) == ["none 0"]
+        sender.release()
+        std.sync.Channel.release(move events)
+        let found: Vec<str> = []
+        for line in std.text.lines(std.sys.Fs.read_text(path)?) {
+            if line.contains("delivery=event-queue-unavailable") { found.push(line.clone()) }
+        }
+        assert found.len() == 1
+        for field in ["event=queue-dropped", "media=audio-output", "unit=samples", "count=96000", "sampleRate=48000", "channels=2"] {
+            assert found[0].contains(field)
+        }
+    }
+}

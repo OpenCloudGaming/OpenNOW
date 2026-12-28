@@ -1,0 +1,204 @@
+/// Finds a stateless decoder that takes the V4L2 request API, before FFmpeg's `v4l2request` tries it.
+namespace platform_linux
+
+/// `NC12` and `Nc12`: 8-bit NV12 in the Raspberry Pi's 128-byte SAND columns.
+priv const V4L2_NC12: u32 = 0x3231_434e
+priv const V4L2_NC12_SPLIT: u32 = 0x3231_634e
+priv const MAX_DEVICE_NODES: u64 = 256
+priv const MAX_INTERFACES: u32 = 1024
+priv const MAX_FAILURES: u64 = 4
+
+pub struct V4l2RequestDevice {
+    pub detail: str
+    pub max_dimensions: Option<(u32, u32)>
+}
+
+/// The compressed format a stateless driver lists for `codec`: `S264`, `S265` or `AV1F`.
+fn coded_format(codec: VideoCodec) -> u32 {
+    match codec { .H264 => v4l2.fourcc(b"S264"), .H265 => v4l2.fourcc(b"S265"), .Av1 => v4l2.fourcc(b"AV1F") }
+}
+
+/// Failures to report, up to the first `MAX_FAILURES`.
+priv fn note_failure(mut failures: Vec<str>, path: str, reason: str) {
+    if failures.len() < MAX_FAILURES { failures.push("$path: $reason") }
+}
+
+pub fn probe_v4l2_request_device(codec: VideoCodec, width: u32, height: u32) -> V4l2RequestDevice needs { Host } fails { ProbeError } {
+    let coded = coded_format(codec)
+    let videos = device_paths("/dev", "video") catch { e => fail ProbeError { message: "enumerating /dev/video* failed: ${e.message()}" } }
+    let media = device_paths("/dev", "media") catch { e => fail ProbeError { message: "enumerating /dev/media* failed: ${e.message()}" } }
+    let failures: Vec<str> = []
+    let discovery_failures: Vec<str> = []
+    for path in videos {
+        let fd = match v4l2.Device.open(path) {
+            .Ok(fd) => fd,
+            .Err(code) => {
+                note_failure(mut discovery_failures, path, "open failed: ${sys.errno_text(code)}")
+                continue
+            },
+        }
+        defer v4l2.Device.close(fd)
+        let queues = match try request_queues(fd, coded) {
+            .Ok(.Some(queues)) => queues,
+            .Ok(.None) => continue,
+            .Err(e) => {
+                note_failure(mut discovery_failures, path, e.message)
+                continue
+            },
+        }
+        match try inspect_request_device(fd, queues, coded, width, height, media) {
+            .Ok(found) => return V4l2RequestDevice {
+                detail: "${codec.label()} request decode to ${v4l2.fourcc_name(found.0)} via $path and ${found.1}"
+                max_dimensions: max_frame_size(fd, coded)
+            },
+            .Err(e) => note_failure(mut failures, path, e.message),
+        }
+    }
+    let reported = if failures.is_empty() { discovery_failures } else { failures }
+    if reported.is_empty() {
+        fail ProbeError { message: "no accessible streaming ${codec.label()} stateless (${v4l2.fourcc_name(coded)}) decoder under /dev/video*" }
+    }
+    fail ProbeError { message: "${codec.label()} request discovery failed: ${std.text.join(reported, "; ")}" }
+}
+
+/// The nodes named `prefix` and a number in `directory`, in number order.
+fn device_paths(directory: str, prefix: str) -> Vec<str> needs { v4l2.Device } fails { v4l2.IoError } {
+    let names = match v4l2.Device.names(directory) {
+        .Ok(names) => names,
+        .Err(code) => fail .System { code },
+    }
+    let found: Vec<(u32, str)> = []
+    for name in names {
+        if !name.starts_with(prefix) { continue }
+        let digits: view str = name[prefix.len()..]
+        let all_digits = digits.len() > 0 && std.bytes.of_str(digits).all({ byte => byte >= '0' && byte <= '9' })
+        if !all_digits { continue }
+        let index = std.num.parse_u64(digits) ?? std.u64.MAX
+        if index > std.u32.MAX { continue }
+        if found.len() == MAX_DEVICE_NODES { fail .Other { text: "more than $MAX_DEVICE_NODES $prefix nodes" } }
+        found.push((index.to_u32(), "$directory/$name"))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    [entry.1.clone() for entry in found]
+}
+
+/// The queues of a streaming memory-to-memory node that takes `coded`, or `.None` for other nodes.
+priv fn request_queues(fd: i32, coded: u32) -> Option<v4l2.Queues> needs { Host } fails { ProbeError } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = v4l2.Capability {}.put(mut s)
+    let code = v4l2.Device.ioctl(fd, v4l2.VIDIOC_QUERYCAP, address)
+    if code != 0 { fail ProbeError { message: "VIDIOC_QUERYCAP failed: ${sys.errno_text(code)}" } }
+    let caps = v4l2.Capability.load(address).effective()
+    let m2m = caps & (v4l2.V4L2_CAP_VIDEO_M2M | v4l2.V4L2_CAP_VIDEO_M2M_MPLANE)
+    if caps & v4l2.V4L2_CAP_STREAMING == 0 || m2m == 0 { return .None }
+    let queues = v4l2.Queues.new(caps & v4l2.V4L2_CAP_VIDEO_M2M_MPLANE != 0)
+    let formats = v4l2.enum_formats(fd, queues.output) catch {
+        e => fail ProbeError { message: "VIDIOC_ENUM_FMT output failed: ${e.message()}" }
+    }
+    if formats.contains(coded) { .Some(queues) } else { .None }
+}
+
+/// The capture format to use and the media node that hands out requests for `fd`.
+priv fn inspect_request_device(fd: i32, queues: v4l2.Queues, coded: u32, width: u32, height: u32, media_paths: Vec<str>) -> (u32, str) needs { Host } fails { ProbeError } {
+    let name = v4l2.fourcc_name(coded)
+    let negotiated = V4l2Format.set(fd, queues.output, coded, width, height, .Some(1024 * 1024)) catch {
+        e => fail ProbeError { message: "VIDIOC_S_FMT $name failed: $e" }
+    }
+    if negotiated.width < width || negotiated.height < height {
+        fail ProbeError { message: "decoder limits $name to ${negotiated.width}x${negotiated.height}, below ${width}x$height" }
+    }
+    let formats = v4l2.enum_formats(fd, queues.capture) catch {
+        e => fail ProbeError { message: "VIDIOC_ENUM_FMT capture failed: ${e.message()}" }
+    }
+    let .Some(capture) = presentable_capture(formats) else {
+        fail ProbeError { message: "capture formats lack 8-bit NV12 or SAND128 NC12/Nc12" }
+    }
+    let (major, minor) = match v4l2.Device.number(fd) {
+        .Ok(number) => number,
+        .Err(code) => fail ProbeError { message: "fstat failed: ${sys.errno_text(code)}" },
+    }
+    let failures: Vec<str> = []
+    for path in media_paths {
+        match try allocate_request(path, major, minor) {
+            .Ok(true) => return (capture, path.clone()),
+            .Ok(false) => {},
+            .Err(e) => note_failure(mut failures, path, e.message),
+        }
+    }
+    if failures.is_empty() { fail ProbeError { message: "no /dev/media* topology contains video device $major:$minor" } }
+    fail ProbeError { message: std.text.join(failures, "; ") }
+}
+
+/// Whether the media node at `path` holds the video device and allocates a request.
+priv fn allocate_request(path: str, major: u32, minor: u32) -> bool needs { Host } fails { ProbeError } {
+    let media = match v4l2.Device.open(path) {
+        .Ok(fd) => fd,
+        .Err(code) => fail ProbeError { message: "open failed: ${sys.errno_text(code)}" },
+    }
+    defer v4l2.Device.close(media)
+    let present = media_contains_video(media, major, minor) catch {
+        e => fail ProbeError { message: "MEDIA_IOC_G_TOPOLOGY failed: ${e.message()}" }
+    }
+    if !present { return false }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = s.put_i32s([-1i32])
+    let code = v4l2.Device.ioctl(media, v4l2.MEDIA_IOC_REQUEST_ALLOC, address)
+    if code != 0 { fail ProbeError { message: "MEDIA_IOC_REQUEST_ALLOC failed: ${sys.errno_text(code)}" } }
+    let request = sys.load_i32(address)
+    if request < 0 { fail ProbeError { message: "MEDIA_IOC_REQUEST_ALLOC returned an invalid descriptor" } }
+    v4l2.Device.close(request)
+    true
+}
+
+/// Whether the media graph has an interface with the video node's device number. The graph can change
+/// between asking for its size and reading it, so this tries three times.
+fn media_contains_video(media: i32, major: u32, minor: u32) -> bool needs { Host } fails { v4l2.IoError } {
+    for _ in 0..3 {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let address = v4l2.MediaTopology {}.put(mut s)
+        v4l2.ioctl(media, v4l2.MEDIA_IOC_G_TOPOLOGY, address)?
+        let topology = v4l2.MediaTopology.load(address)
+        let count = topology.num_interfaces
+        if count > MAX_INTERFACES { fail .Other { text: "more than $MAX_INTERFACES media interfaces" } }
+        if count == 0 { return false }
+        let version = topology.topology_version
+        topology.ptr_interfaces = s.reserve(count.to_u64() * std.mem.size_of<v4l2.MediaInterface>())
+        topology.store(address)
+        match v4l2.Device.ioctl(media, v4l2.MEDIA_IOC_G_TOPOLOGY, address) {
+            0 => {},
+            v4l2.ENOSPC => continue,
+            code => fail .System { code },
+        }
+        let filled = v4l2.MediaTopology.load(address)
+        if filled.topology_version != version || filled.num_interfaces > count { continue }
+        let interfaces = v4l2.MediaInterface.load_all(topology.ptr_interfaces, filled.num_interfaces.to_u64())
+        return interfaces.any({ i => i.intf_type == v4l2.MEDIA_INTF_T_V4L_VIDEO && i.major == major && i.minor == minor })
+    }
+    fail .Other { text: "media topology changed during three attempts" }
+}
+
+/// The largest size the driver decodes `pixel_format` at, or `.None` when it does not say.
+fn max_frame_size(fd: i32, pixel_format: u32) -> Option<(u32, u32)> needs { Host } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = v4l2.FrameSizeEnum {}.put(mut s)
+    let width: u32 = 0
+    let height: u32 = 0
+    for index in 0..MAX_DEVICE_NODES {
+        v4l2.FrameSizeEnum { index: index.to_u32(), pixel_format }.store(address)
+        if v4l2.Device.ioctl(fd, v4l2.VIDIOC_ENUM_FRAMESIZES, address) != 0 { break }
+        let found = v4l2.FrameSizeEnum.load(address)
+        if found.kind != v4l2.V4L2_FRMSIZE_TYPE_DISCRETE { return .Some((found.sizes[1], found.sizes[4])) }
+        width = std.num.max(width, found.sizes[0])
+        height = std.num.max(height, found.sizes[1])
+    }
+    if width > 0 && height > 0 { .Some((width, height)) } else { .None }
+}
+
+/// The first 8-bit format the presenter can show.
+fn presentable_capture(formats: Vec<u32>) -> Option<u32> {
+    formats.find({ format => format is V4L2_NV12 | V4L2_NC12 | V4L2_NC12_SPLIT })
+}

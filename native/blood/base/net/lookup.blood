@@ -1,0 +1,79 @@
+/// DNS lookups that end at their deadline. The system's resolver cannot be interrupted, so each lookup
+/// runs on a thread of its own, which a caller that gives up leaves behind.
+namespace base.net
+
+/// Lets a thread nobody will join give its memory back when it ends.
+pub shareable extern service Detach {
+    @target(os = "linux", os = "macos") fn current() -> u64 = "pthread_self";
+    @target(os = "linux", os = "macos") fn detach(thread: u64) -> i32 = "pthread_detach";
+}
+
+/// Resolves a DNS name or an IP address (IPv6 with or without brackets).
+pub fn resolve(host: str, port: u16, deadline: Deadline, cancelled: () -> bool) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, Detach } fails { Error } {
+    let bare = strip_brackets(host)
+    if (try std.sys.SocketAddr.parse_ip(bare, port)) is .Ok(a) { return [a] }
+    let .Some(names) = look_up(bare, deadline, cancelled)? else { fail .Dns }
+    let found = try { std.sys.SocketAddr.from_dns(names, port)? } catch { _ => fail .Dns }
+    if found.is_empty() { fail .Dns }
+    found
+}
+
+priv linear struct Question { host: str, answer: std.sync.Sink<Option<Vec<str>>> }
+
+priv fn look_up(host: str, deadline: Deadline, cancelled: () -> bool) -> Option<Vec<str>> needs { std.sys.Dns, std.sys.Threads, std.sys.Clock, Detach } fails { Error } {
+    let answers = std.sync.Channel.new<Option<Vec<str>>>(1)
+    let options = std.sys.Thread.Options { name: .Some("opennow-dns"), stack_bytes: .Some(1_048_576) }
+    let spawned = std.sys.Thread.spawn<Question, ()>(Question { host: host.clone(), answer: answers.sink() }, options) { move q => ask(move q) }
+    let thread = match move spawned {
+        .Ok(t) => t
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let Question { answer, .. } = move arg
+            answer.release()
+            answers.release()
+            fail io(error)
+        }
+    }
+    let gave_up: Option<Error> = .None
+    let result: Option<Vec<str>> = .None
+    let answered = false
+    while !answered && gave_up.is_none() {
+        let left = std.num.min(deadline.left() ?? SLICE_NS, SLICE_NS)
+        match answers.recv_timeout(left) {
+            .Ok(found) => { result = found.clone(); answered = true }
+            .Err(.Closed) => { answered = true }
+            .Err(.Timeout) => {
+                if cancelled() { gave_up = .Some(.Cancelled) } else if deadline.passed() { gave_up = .Some(.TimedOut) }
+            }
+        }
+    }
+    if !answered {
+        // After this either the answer is in hand or the thread is sure to find the channel closed.
+        answers.close()
+        if answers.try_recv() is .Ok(found) { result = found.clone(); answered = true }
+    }
+    answers.release()
+    if answered {
+        std.sys.Thread.join(move thread)
+        return result
+    }
+    leave(move thread)
+    fail gave_up ?? Error.TimedOut
+}
+
+priv fn ask(move q: Question) needs { std.sys.Dns, Detach } {
+    let Question { host, answer } = move q
+    let found: Option<Vec<str>> = match try std.sys.Dns.resolve(host) { .Ok(names) => .Some(names), .Err(_) => .None }
+    let left_behind = answer.send(found) is .Err(_)
+    answer.release()
+    if left_behind && !(std.os.target() is .Windows) { let _ = Detach.detach(Detach.current()) }
+}
+
+/// Gives up a thread without waiting for it. Blood wants every thread joined, so the handle goes into a
+/// box that is never opened. That costs a few hundred bytes for each lookup that was given up.
+priv fn leave(move thread: std.sys.Thread<()>) {
+    match move std.hot.try_box_new<std.sys.Thread<()>>(move thread) {
+        .Ok(_) => {}
+        .Err(refused) => std.sys.Thread.join(move refused)
+    }
+}

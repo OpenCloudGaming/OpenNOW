@@ -1,0 +1,181 @@
+namespace core_services.discord
+
+const CLIENT_ID: str = "1479944467112001669"
+const MAX_FRAME_BYTES: u64 = 1024 * 1024
+const REPLY_TIMEOUT: std.time.Duration = std.time.seconds(2)
+const WRITE_TIMEOUT: std.time.Duration = std.time.seconds(3)
+
+const HANDSHAKE: u32 = 0
+const FRAME: u32 = 1
+const CLOSE: u32 = 2
+const PING: u32 = 3
+const PONG: u32 = 4
+
+@derive(Eq)
+priv enum Failure {
+    NotRunning
+    TimedOut
+    HandshakeRejected(str)
+    Rejected(str)
+    Lost(str)
+}
+
+/// What the caller of `discord.activity.sync` is told.
+priv fn status_of(f: Failure) -> core_app.json.Value {
+    match f {
+        .NotRunning => disconnected("Discord is not running")
+        .TimedOut => pending_status()
+        .HandshakeRejected(message) => refused(false, message)
+        .Rejected(message) => refused(true, message)
+        .Lost(message) => disconnected(message)
+    }
+}
+
+priv fn disconnected(message: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("connected", .Bool(false)).with("pending", .Bool(true)).with("message", core_app.json.string(message)).into_value()
+}
+
+priv fn refused(connected: bool, message: str) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("connected", .Bool(connected))
+        .with("applied", .Bool(false))
+        .with("pending", .Bool(true))
+        .with("message", core_app.json.string(message))
+        .into_value()
+}
+
+priv struct Frame {
+    opcode: u32
+    value: core_app.json.Value
+}
+
+/// A connection that finished Discord's handshake.
+priv linear struct Connection {
+    link: Link
+    input: std.bytes.Bytes
+}
+
+priv fn connect(directories: Vec<str>, stopping: () -> bool) -> Connection
+    needs { base.net.Online, std.os.Libc, Sys } fails { Failure } {
+    let link = open_link(directories) ?? fail .NotRunning
+    let c = Connection { link: move link, input: std.bytes.Bytes.new() }
+    match try greet(mut c, stopping) {
+        .Ok(_) => move c
+        .Err(failure) => {
+            close_connection(move c)
+            fail failure
+        }
+    }
+}
+
+priv fn close_connection(move c: Connection) needs { base.net.Online, Sys } {
+    let Connection { link, .. } = move c
+    close_link(move link)
+}
+
+priv fn greet(mut c: Connection, stopping: () -> bool) needs { base.net.Online, Sys } fails { Failure } {
+    send(mut c, HANDSHAKE, core_app.json.Object.new().with("v", core_app.json.u64(1)).with("client_id", core_app.json.string(CLIENT_ID)).into_value(), stopping)?
+    let deadline = base.net.Deadline.after(REPLY_TIMEOUT)
+    loop {
+        let frame = poll(mut c, deadline, stopping)? ?? fail .TimedOut
+        if frame.opcode == FRAME {
+            let event = frame.value.index("evt")
+            if event.is_str("READY") { return }
+            if event.is_str("ERROR") { fail .HandshakeRejected(protocol_error(frame.value, "Discord rejected the RPC handshake")) }
+        } else {
+            react(mut c, frame, stopping)?
+        }
+    }
+}
+
+/// Sets the activity, or removes it with `null`, and waits for Discord to confirm.
+priv fn set_activity(mut c: Connection, activity: core_app.json.Value, stopping: () -> bool)
+    needs { base.net.Online, Sys } fails { Failure } {
+    let nonce = std.text.to_hex(base.crypto.random_bytes(12))
+    let args = core_app.json.Object.new()
+        .with("pid", core_app.json.u64(std.os.current_pid().to_u64()))
+        .with("activity", activity.clone())
+    let command = core_app.json.Object.new()
+        .with("cmd", core_app.json.string("SET_ACTIVITY"))
+        .with("args", args.into_value())
+        .with("nonce", core_app.json.string(nonce))
+    send(mut c, FRAME, command.into_value(), stopping)?
+    let deadline = base.net.Deadline.after(REPLY_TIMEOUT)
+    loop {
+        let frame = poll(mut c, deadline, stopping)? ?? fail .TimedOut
+        if frame.opcode != FRAME {
+            react(mut c, frame, stopping)?
+            continue
+        }
+        let ours = frame.value.index("nonce").is_str(nonce)
+        if frame.value.index("evt").is_str("ERROR") {
+            if ours || !frame.value.index("nonce").is_string() {
+                fail .Rejected(protocol_error(frame.value, "Discord rejected the activity update"))
+            }
+        } else if ours && frame.value.index("cmd").is_str("SET_ACTIVITY") {
+            return
+        }
+    }
+}
+
+/// Answers a ping, and fails when Discord ends the connection or breaks the protocol.
+priv fn react(mut c: Connection, frame: Frame, stopping: () -> bool) needs { base.net.Online, Sys } fails { Failure } {
+    if frame.opcode == PING { send(mut c, PONG, frame.value, stopping)? }
+    else if frame.opcode == CLOSE { fail .Lost(close_message(frame.value)) }
+    else if frame.opcode != FRAME && frame.opcode != PONG { fail .Lost("Discord sent an unexpected RPC opcode") }
+}
+
+priv fn send(mut c: Connection, opcode: u32, value: core_app.json.Value, stopping: () -> bool)
+    needs { base.net.Online, Sys } fails { Failure } {
+    write_link(mut c.link, encode(opcode, value)?, base.net.Deadline.after(WRITE_TIMEOUT), stopping)?
+}
+
+/// The next frame, or `.None` once `deadline` has passed.
+priv fn poll(mut c: Connection, deadline: base.net.Deadline, stopping: () -> bool) -> Option<Frame>
+    needs { base.net.Online, Sys } fails { Failure } {
+    while !deadline.passed() {
+        if take_frame(mut c.input)? is .Some(frame) { return .Some(frame) }
+        if !read_link(mut c.link, mut c.input, deadline, stopping)? { return .None }
+    }
+    .None
+}
+
+priv fn encode(opcode: u32, value: core_app.json.Value) -> std.bytes.Bytes fails { Failure } {
+    let body = value.to_vec()
+    if body.len() > MAX_FRAME_BYTES { fail .Lost("Discord RPC frame is too large") }
+    let out = std.bytes.Bytes.with_capacity(8 + body.len())
+    out.push_u32_le(opcode)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// Takes the first frame out of `input` once all of it is there.
+priv fn take_frame(mut input: std.bytes.Bytes) -> Option<Frame> fails { Failure } {
+    if input.len() < 8 { return .None }
+    let opcode = u32_at(input, 0)
+    let length = u32_at(input, 4).to_u64()
+    if length > MAX_FRAME_BYTES { fail .Lost("Discord RPC response is too large") }
+    if input.len() < 8 + length { return .None }
+    let value = core_app.json.parse(input.view_range(8, 8 + length)) catch { _ => fail .Lost("Invalid Discord RPC response") }
+    input.consume(8 + length)
+    .Some(Frame { opcode, value: move value })
+}
+
+priv fn u32_at(input: std.bytes.Bytes, at: u64) -> u32 {
+    let value: u32 = 0
+    for i in 0u64..4 { value |= input.byte(at + i).to_u32() << (8 * i).to_u32() }
+    value
+}
+
+priv fn close_message(value: core_app.json.Value) -> str {
+    let code = value.index("code").as_u64() ?? 0
+    let message = value.index("message").str_or("")
+    if message.is_empty() { "Discord closed the connection (code $code)" } else { "Discord closed the connection (code $code: $message)" }
+}
+
+priv fn protocol_error(value: core_app.json.Value, fallback: str) -> str {
+    let data = value.index("data")
+    let message = data.index("message").str_or(fallback)
+    match data.index("code").as_u64() { .Some(code) => "$message (code $code)", .None => message }
+}

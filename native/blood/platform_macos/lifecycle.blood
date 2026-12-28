@@ -1,0 +1,29 @@
+/// One-way stop and detach transitions.
+namespace platform_macos
+
+@derive(Copy, Eq)
+pub enum BackendState { Running, Stopping, Stopped }
+
+pub struct Lifecycle { priv state: Atomic<u8> }
+
+pub fn Lifecycle.running() -> Lifecycle { Lifecycle { state: Atomic.new(1) } }
+
+pub fn Lifecycle.state(l: Lifecycle) -> BackendState {
+    match l.state.load(.Acquire) { 1 => .Running, 2 => .Stopping, _ => .Stopped }
+}
+
+/// True for the one caller that starts the stop.
+pub fn Lifecycle.begin_stop(l: Lifecycle) -> bool { l.state.compare_exchange(1, 2, .AcqRel, .Acquire).1 }
+
+pub fn Lifecycle.finish_stop(l: Lifecycle) { l.state.store(3, .Release) }
+
+pub struct AttachmentLifecycle { priv attached: bool = true }
+
+pub fn AttachmentLifecycle.attached() -> AttachmentLifecycle { AttachmentLifecycle {} }
+
+pub fn AttachmentLifecycle.begin_detach(mut l: AttachmentLifecycle) -> bool { std.mem.replace(mut l.attached, false) }
+
+/// A visible overlay is ordered in only while its parent application is frontmost.
+pub fn overlay_should_be_ordered(requested_visible: bool, parent_frontmost: bool) -> bool {
+    requested_visible && parent_frontmost
+}

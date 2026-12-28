@@ -1,0 +1,223 @@
+namespace core_gfn.cloudmatch
+
+/// The right to allocate one session. Only one exists at a time, so a second create is refused before
+/// it reaches the network. Use it with [[CreateAdmission.create]], and give it back with
+/// [[CreateAdmission.release]] afterwards.
+pub linear struct CreateAdmission { priv service: view CloudMatchService }
+
+/// Takes the right to allocate, unless an allocation is running or an earlier one is unsettled.
+pub fn CloudMatchService.admit_create(s: CloudMatchService) -> CreateAdmission from { s } needs { core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    if !claim_allocation(s) { fail allocation_in_progress() }
+    if (try check_unsettled(s)) is .Err(refusal) {
+        end_allocation(s)
+        fail refusal
+    }
+    CreateAdmission { service: s }
+}
+
+pub fn CreateAdmission.release(move admission: CreateAdmission) {
+    let CreateAdmission { service } = move admission
+    end_allocation(service)
+}
+
+priv fn claim_allocation(s: CloudMatchService) -> bool {
+    let (_, claimed) = s.allocating.compare_exchange(false, true, .AcqRel, .Acquire)
+    claimed
+}
+
+priv fn end_allocation(s: CloudMatchService) { s.allocating.store(false, .Release) }
+
+priv fn check_unsettled(s: CloudMatchService) -> () needs { core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    let .Some(retained) = s.retained_cleanup.try_with({ mut held => held.is_some() }) else { fail allocation_in_progress() }
+    if retained { fail error("session_cleanup_pending", "A cancelled allocation still needs cleanup. End that session before starting another game.") }
+    let .Some(fresh) = s.fresh.try_with({ mut held => needs_cleanup(held) }) else { fail allocation_in_progress() }
+    if fresh is .Some(cleanup) {
+        fail error(if cleanup { "session_cleanup_pending" } else { "session_update_busy" }, "The previous allocation is awaiting confirmation or cleanup. End that session before starting another game.")
+    }
+    let .Some(unresolved) = s.unresolved.try_with({ mut held => held.clone() }) else { fail allocation_in_progress() }
+    let .Some(record) = unresolved else { return }
+    let .Some(running) = s.active.try_with({ mut held => match held { .Some(session) => is_session(record, session.state.session_id), .None => false } }) else { fail allocation_in_progress() }
+    if running { fail allocation_in_progress() }
+    fail error("session_allocation_recovery_required", unresolved_allocation().message)
+}
+
+/// Whether the unsettled allocation, if there is one, already failed to be cleaned up.
+priv fn needs_cleanup(fresh: Option<FreshAllocation>) -> Option<bool> {
+    match fresh { .Some(allocation) => .Some(allocation.info.index("cleanupPending").is_true()), .None => .None }
+}
+
+/// Allocates a session. The shell then settles it with [[CloudMatchService.finish_create]].
+pub fn CreateAdmission.create(admission: CreateAdmission, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let service = admission.service
+    create_admitted(service, params, settings, auth, device_id, { => try create_connection(service, params, settings, auth, device_id) })?
+}
+
+/// `create` against a connection the caller opens once the admission is held.
+priv fn create_at(move admission: CreateAdmission, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, connection: () -> Result<(base.http.Client, std.url.Url), core_gfn.gfn.ServiceError>) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let CreateAdmission { service } = move admission
+    defer end_allocation(service)
+    create_admitted(service, params, settings, auth, device_id, connection)?
+}
+
+priv fn create_connection(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> (base.http.Client, std.url.Url) needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let client = settings_client(s, settings)?
+    if s.test_control_base is .Some(local) { return (move client, local.clone()) }
+    match move (try create_base(client, params, settings, auth, device_id)) {
+        .Ok(server) => (move client, server)
+        .Err(e) => {
+            base.http.Client.release(move client)
+            fail e
+        }
+    }
+}
+
+/// The endpoint to allocate at: the one the caller or the settings name, else the account's nearest
+/// region that is not a single zone.
+priv fn create_base(client: base.http.Client, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> std.url.Url needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let requested = requested_streaming_base(params, settings, auth)?
+    if explicit_create_base(params, settings) { return requested }
+    resolve_create_base(client, requested, session_token(auth), device_id, true)?
+}
+
+priv fn resolve_create_base(client: base.http.Client, requested: std.url.Url, token: str, device_id: str, prefer_regional: bool) -> std.url.Url needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let .Ok(url) = try requested.resolve("v2/serverInfo") else { return requested.clone() }
+    let request = request_to("GET", url, cloudmatch_headers(token, device_id)?)
+    let response = client.send(request) catch { base.http.Error { .. } => return requested.clone() }
+    let status = response.status
+    if status == 401 || status == 403 { fail refused("Session region discovery failed", move response) }
+    let reply = read_reply(move response)
+    if !is_success(status) { return requested.clone() }
+    let .Ok(payload) = reply.payload else { return requested.clone() }
+    for server in regional_bases(payload) { if !prefer_regional || !server.host.starts_with("np-") { return server.clone() } }
+    requested.clone()
+}
+
+priv fn log_network_test(result: core_app.json.Value) needs { std.sys.Stdio } {
+    let probes = at_text(result, "probes")
+    match result.index("status").str_or("") {
+        "measured" => std.sys.Stdio.eprintln("Network test measured path datagram ${at_text(result, "measuredDatagramBytes")} bytes in $probes probes")
+        "unmeasured" => std.sys.Stdio.eprintln("Network test confirmed no probe datagram in $probes probes")
+        "unavailable" => std.sys.Stdio.eprintln("Network test session unavailable: ${result.index("error").str_or("")}")
+        _ => {}
+    }
+}
+
+priv fn at_text(value: core_app.json.Value, key: str) -> str { copy_of(value, key).to_text() }
+
+priv fn create_admitted(s: CloudMatchService, params: core_app.json.Value, saved_settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, connection: () -> Result<(base.http.Client, std.url.Url), core_gfn.gfn.ServiceError>) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let settings = allocation_settings(saved_settings, auth)
+    let (client, server) = connection()?
+    defer base.http.Client.release(move client)
+    core_app.requests.check()?
+    let app_id = launch_app_id(params)?
+    s.conflict.with { mut conflict => { conflict = .None } }
+    let network_test = if requests_network_test(params, settings) { acquire_network_test_session(client, server, session_token(auth), device_id, params, settings) } else { json_status("not_requested") }
+    log_network_test(network_test)
+    core_app.requests.check()?
+    let session_params = params.clone()
+    session_params.set("networkTestSessionId", text_or_null(network_test.index("sessionId")))
+    let body = build_create_body(app_id, session_params, settings, device_id)
+    let url = server.resolve("v2/session") catch { _ => fail invalid("Invalid CloudMatch session URL") }
+    core_app.language.append_session_preferences(mut url, settings)
+    let headers = cloudmatch_headers(session_token(auth), device_id)?
+    apply_session_client_identity(auth, mut body, mut headers)
+    let record = UnresolvedAllocation {
+        owner: owner_of(auth)
+        provider_code: auth.provider.code.clone()
+        provider_base: core_gfn.gfn.effective_provider_url(auth.provider)
+        allocation_base: server.origin()
+        device_id: device_id.clone()
+        session_id: .None
+    }
+    if !record_valid(record) { fail invalid("Invalid allocation recovery identity") }
+    // The record has to be on disk before the request: after it, a crash would lose a paid seat.
+    if s.cleanup_path is .Some(path) {
+        save_record(sibling(path, UNRESOLVED_FILE), record_text(record)) catch {
+            _ => fail error("session_provenance_unavailable", "The allocation recovery record could not be saved. No session was requested.")
+        }
+    }
+    s.unresolved.with { mut unresolved => { unresolved = .Some(record.clone()) } }
+    let request = request_to("POST", url, headers)
+    request.json(body.to_text())
+    let response = client.send(request) catch { _ => fail unresolved_allocation() }
+    let payload = accepted_allocation(s, read_reply(move response), server, auth)?
+
+    let zone = params.index("zone").str_or("")
+    if is_blank(zone) { zone = server.host.clone() }
+    let info = session_info(payload, server, zone, app_id, device_id) catch { _ => fail unresolved_allocation() }
+    if !valid_session_id(info.index("sessionId").str_or("")) { fail unresolved_allocation() }
+    let session_id = info.index("sessionId").str_or("")
+    info.set("hdrDowngrade", copy_of(settings, "hdrDowngrade"))
+    info.set("catalogAppId", text_or_null(params.index("catalogAppId")))
+    let webrtc = settings.index("allianceWebrtcCompatibility").is_true()
+    info.set("transportMode", core_app.json.string(if webrtc { "webrtc" } else { "nvst" }))
+    select_webrtc_endpoint(mut info)
+    info.set("keyboardLayout", core_app.json.string(core_app.language.session_keyboard_layout(settings)))
+    if network_test.index("sessionId").is_string() { info.set("networkTestSessionId", copy_of(network_test, "sessionId")) }
+    info.set("networkTest", move network_test)
+    let control_base = trusted_base(info.index("streamingBaseUrl").str_or("")) ?? server.clone()
+    let fresh = FreshAllocation { info: info.clone(), server: control_base, client: client.share(), headers, owner: owner_of(auth) }
+    drop_fresh(s.fresh.with { mut held => std.mem.replace(mut held, .Some(move fresh)) })
+    record.session_id = .Some(session_id.clone())
+    if !s.unresolved.with({ mut unresolved => {
+        let kept = unresolved.is_some()
+        if kept { unresolved = .Some(record.clone()) }
+        kept
+    } }) { fail unresolved_allocation() }
+    if s.cleanup_path is .Some(path) { save_record(sibling(path, UNRESOLVED_FILE), record_text(record)) catch { _ => fail unresolved_allocation() } }
+    end_if_cancelled(s, session_id)?
+
+    preserve_session_profile(mut info, requested_session(info, body, settings))
+    end_if_cancelled(s, session_id)?
+    store_active(s, mut info, server, zone, app_id, client)?
+    remember_webrtc_allocation(s, info, auth)?
+    set_phase(mut info)
+    session_result(info)
+}
+
+/// The allocation's payload. A refusal proves that no seat exists, so the recovery record goes; any
+/// other failure leaves the outcome unknown and the record in place.
+priv fn accepted_allocation(s: CloudMatchService, move reply: Reply, server: std.url.Url, auth: core_gfn.gfn.AuthSession) -> core_app.json.Value needs { std.sys.Fs, std.sys.Clock } fails { core_gfn.gfn.ServiceError } {
+    let refused = reply.status >= 400 && reply.status <= 499
+    if reply.payload is .Ok(payload) {
+        if capture_session_conflict(s, reply.status, payload, server, auth) is .Some(conflict) {
+            clear_allocation_record(s, .None)?
+            fail conflict
+        }
+        let code = value_i64(request_status(payload).index("statusCode"))
+        if is_success(reply.status) && code.is_some() && code != .Some(1) && payload.index("session").is_null() { refused = true }
+    }
+    if refused { clear_allocation_record(s, .None)? }
+    match move (try checked_reply("Session creation failed", move reply, false)) {
+        .Ok(payload) => payload
+        .Err(e) => { if refused { fail e }; fail unresolved_allocation() }
+    }
+}
+
+/// Ends the new seat when the request was cancelled meanwhile.
+priv fn end_if_cancelled(s: CloudMatchService, session_id: str) -> () needs { Online } fails { core_gfn.gfn.ServiceError } {
+    if !core_app.requests.Current.cancelled() { return }
+    s.finish_create(session_id, false)?
+    fail cancelled_allocation()
+}
+
+/// What was asked for, as an earlier state of the session: it fills in what the server left out.
+priv fn requested_session(info: core_app.json.Value, body: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value {
+    let request = body.index("sessionRequestData")
+    let profile = negotiated_profile(request.index("clientRequestMonitorSettings").index_at(0), copy(request, "requestedStreamingFeatures"))
+    // The request no longer names a codec (the official client resolves it locally and announces it
+    // at RTSP time), so only claim request provenance when a codec value is actually present.
+    profile.set("codecSource", request_source(!profile.index("codec").is_null()))
+    if info.index("transportMode").is_str("webrtc") {
+        profile.set("codec", core_app.json.string(std.text.ascii_upper_str(setting_string(settings, "codec", "h264"))))
+        profile.set("codecSource", request_source(true))
+        profile.set("enableHdr", core_app.json.bool(false))
+        profile.set("enableHdrSource", request_source(true))
+    }
+    let asked = core_app.json.empty_object()
+    asked.set("sessionId", copy_of(info, "sessionId"))
+    asked.set("transportMode", copy_of(info, "transportMode"))
+    asked.set("negotiatedStreamProfile", move profile)
+    asked
+}

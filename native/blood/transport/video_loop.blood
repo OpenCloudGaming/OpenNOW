@@ -1,0 +1,267 @@
+/// The video thread: pings the server so that it sends here, and turns what comes back into frames.
+namespace transport
+
+priv struct VideoLoopCounters {
+    inbound: u64 = 0
+    handled_stun: u64 = 0
+    invalid_stun: u64 = 0
+    non_stun: u64 = 0
+    wrong_source: u64 = 0
+    receiver_reports: u64 = 0
+    port_unreachable: u64 = 0
+}
+
+/// `delivery_gap` stays set from a frame the decoder had no room for until the next one it takes, whose
+/// references are then incomplete.
+struct MediaDelivery { delivery_gap: bool = false }
+
+/// Hands one event on. False once nobody takes the frames any more.
+fn MediaDelivery.forward(mut d: MediaDelivery, w: ReceiverWorker, delivered_at: u64, move event: NvstReceiveEvent) -> bool {
+    let frame = match move event {
+        .Frame(frame) => frame
+        other => {
+            w.emit(move other)
+            return true
+        }
+    }
+    let index = frame.frame_index
+    let media = EncodedMediaFrame {
+        mid: "nvst-video-0"
+        codec: frame.codec.label()
+        payload: std.mem.replace(mut frame.bytes, [])
+        frame_index: .Some(index)
+        sender_timing: frame.sender_timing
+        rtp_timestamp: frame.timestamp.to_u64()
+        clock_rate_hz: 90_000
+        channels: .None
+        received_at_us: w.elapsed_us()
+        keyframe: frame.keyframe
+        contiguous: frame.contiguous && !d.delivery_gap
+        ssrc: .None
+    }
+    w.feedback.with({ mut f => f.publish_assembled_frame(index, delivered_at) })
+    let .Err(error) = try deliver_media_frame(w.media, move media) else {
+        d.delivery_gap = false
+        return true
+    }
+    w.feedback.with({ mut f => f.retire_undelivered_frame(index) })
+    let full = error == .MediaConsumerBackpressured
+    if full { d.delivery_gap = true }
+    w.emit(.Dropped { reason: if full { .MediaConsumerBackpressured } else { .MediaConsumerClosed } })
+    full
+}
+
+/// Hands on and empties `events`, up to the one nobody would take.
+fn MediaDelivery.forward_all(mut d: MediaDelivery, w: ReceiverWorker, delivered_at: u64, mut events: Vec<NvstReceiveEvent>) -> bool {
+    if events.is_empty() { return true }
+    for event in move std.mem.replace(mut events, []) {
+        if !d.forward(w, delivered_at, move event) { return false }
+    }
+    true
+}
+
+/// Reports packets that keep coming without a frame, and asks for a new session when that goes on.
+fn forward_frame_progress(w: ReceiverWorker, mut receiver: NvstVideoReceiver, now: u64) needs { protocol.log.LogSink } {
+    let limit = w.config.timeout_ns
+    match receiver.poll_frame_progress(now, NvstFrameProgressPolicy { stall: limit, keyframe_grace: limit }) {
+        .Some(.KeyframeRequested { idle_for, last_assembled_frame_index }) => {
+            protocol.log.log_async("WARN", "nvst-video", "produced-frame stall idle_for=${duration_text(idle_for)}; requested a keyframe")
+            w.emit(.FrameProgressStall { idle_for, last_assembled_frame_index, recovery_required: false })
+        }
+        .Some(.RecoveryNeeded { idle_for, last_assembled_frame_index }) => {
+            w.emit(.FrameProgressStall { idle_for, last_assembled_frame_index, recovery_required: true })
+            w.emit(.RecoveryNeeded { recovery: .FrameProgress { idle_for, last_assembled_frame_index } })
+        }
+        .None => {}
+    }
+}
+
+/// Nanoseconds as Rust's `Debug` prints a `Duration`, without trailing zeros: `5.0031s`, `250ms`.
+fn duration_text(ns: u64) -> str {
+    let unit: u64 = if ns >= webrtc.NS_PER_SEC { webrtc.NS_PER_SEC } else if ns >= NS_PER_MS { NS_PER_MS } else if ns >= webrtc.NS_PER_US { webrtc.NS_PER_US } else { 1 }
+    let name = if unit == webrtc.NS_PER_SEC { "s" } else if unit == NS_PER_MS { "ms" } else if unit == webrtc.NS_PER_US { "µs" } else { "ns" }
+    let out = "${ns / unit}"
+    let rest = ns % unit
+    if rest > 0 {
+        out.push(".")
+        while rest > 0 {
+            rest *= 10
+            out.push("${rest / unit}")
+            rest %= unit
+        }
+    }
+    "$out$name"
+}
+
+fn socket_cause(operation: str, error: UdpError) -> NvstStopCause { .Socket { operation: operation.clone(), kind: error.kind.clone(), os_code: error.os_code } }
+
+/// Runs until it is told to stop or cannot go on. `send_keepalive` sends the pings.
+fn run_nvst_video_receiver(mut w: ReceiverWorker, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } {
+    let local_port = w.reader.socket.port_or_zero()
+    log_udp_receiver_start("video", local_port, w.config.video_peer, w.config, w.config.ping_payload.len())
+    let receiver = NvstVideoReceiver.new(w.config.clone(), w.feedback.share(), std.perf.now_ns())
+    defer receiver.release()
+    let result = try video_loop(mut w, mut receiver, local_port, send_keepalive)
+    if move result is .Err(cause) { w.emit_optional(receiver.stop(cause, std.perf.now_ns())) }
+}
+
+/// Never returns normally; it fails with the reason it ended.
+priv fn video_loop(mut w: ReceiverWorker, mut receiver: NvstVideoReceiver, local_port: u16, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } fails { NvstStopCause } {
+    let peer = w.config.video_peer
+    let count = VideoLoopCounters {}
+    let delivery = MediaDelivery {}
+    let keepalive = UdpKeepaliveState {}
+    let events: Vec<NvstReceiveEvent> = []
+    let started = std.perf.now_ns()
+    let last_ping = started.saturating_sub(PING_INTERVAL_BEFORE_CONNECTION_NS)
+    let last_stats_log = started
+    let last_inbound_at: Option<u64> = .None
+    while true {
+        take_video_commands(w, mut receiver)?
+        let now = std.perf.now_ns()
+        let interval = if count.handled_stun > 0 { PING_INTERVAL_AFTER_CONNECTION_NS } else { PING_INTERVAL_BEFORE_CONNECTION_NS }
+        if webrtc.since(now, last_ping) >= interval {
+            send_video_ping(w, mut keepalive, local_port, now, send_keepalive)?
+            last_ping = now
+        }
+        match move try w.reader.receive(UDP_RECEIVE_POLL_INTERVAL_NS) {
+            .Ok(.Some(source)) => {
+                let received_at = std.perf.now_ns()
+                receive_video_datagram(mut w, mut receiver, mut count, mut keepalive, mut events, source, received_at, local_port)?
+                if !delivery.forward_all(w, received_at, mut events) { fail .MediaConsumerClosed }
+                last_inbound_at = .Some(std.perf.now_ns())
+            }
+            .Ok(.None) => {}
+            .Err(error) => {
+                if !error.is_idle() {
+                    log_udp_error("video-receive", local_port, error)
+                    fail socket_cause("video-receive", error)
+                }
+                if error.is_port_unreachable() {
+                    count.port_unreachable += 1
+                    if count.port_unreachable == 1 { log_udp_error("video-receive-port-unreachable", local_port, error) }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+        }
+        now = std.perf.now_ns()
+        if receiver.poll_receiver_report(now) is .Some(report) {
+            match move try w.reader.socket.send_to(report, peer) {
+                .Ok(_) => { count.receiver_reports += 1 }
+                .Err(error) => {
+                    if !error.is_port_unreachable() {
+                        protocol.log.LogSink.stderr("NVST receiver report send failed: $error")
+                        fail socket_cause("video-receiver-report-send", error)
+                    }
+                }
+            }
+        }
+        if webrtc.since(now, last_stats_log) >= 10 * webrtc.NS_PER_SEC {
+            last_stats_log = now
+            let stats = receiver.stats_line(webrtc.since(now, started))
+            protocol.log.log_async("INFO", "nvst-video", "$stats local_port=$local_port peer_port=${peer.port()} inbound=${count.inbound} pings=${keepalive.pings_sent} keepalive_deferred=${keepalive.deferred_total} rr=${count.receiver_reports} stun_ok=${count.handled_stun} stun_invalid=${count.invalid_stun} wrong_source=${count.wrong_source}")
+            protocol.log.LogSink.stderr("NVST rx-stats $stats inbound=${count.inbound} pings=${keepalive.pings_sent} rr=${count.receiver_reports}")
+        }
+        receiver.poll_recovery(now, mut events)
+        if !delivery.forward_all(w, now, mut events) { fail .MediaConsumerClosed }
+        if receiver.poll_timeout(now) is .Some(timeout) {
+            log_video_timeout(receiver, count, keepalive.pings_sent, local_port, peer, idle_ms(last_inbound_at, now), webrtc.since(now, started))
+            w.emit(timeout)
+        } else {
+            forward_frame_progress(w, mut receiver, now)
+        }
+        w.feedback.wake_sender_if_urgent()
+    }
+}
+
+priv fn take_video_commands(w: ReceiverWorker, mut receiver: NvstVideoReceiver) fails { NvstStopCause } {
+    for _ in 0..COMMANDS_PER_ITERATION {
+        let now = std.perf.now_ns()
+        match move w.commands.try_recv() {
+            .Command { command } => match move command {
+                .Pause => w.emit_optional(receiver.pause(now))
+                .Resume => w.emit_optional(receiver.resume(now))
+                .Recover => w.emit_optional(receiver.recover(now))
+                .Stop { cause } => fail cause
+                // This socket carries no input; releasing it answers whoever waits.
+                other => other.release()
+            }
+            .Disconnected => fail .ControllerClosed
+            .Empty => return
+        }
+    }
+}
+
+priv fn send_video_ping(w: ReceiverWorker, mut keepalive: UdpKeepaliveState, local_port: u16, now: u64, send_keepalive: |UdpSocket, [u8], std.sys.SocketAddr| -> Result<(), UdpError>) needs { Receiving } fails { NvstStopCause } {
+    let peer = w.config.video_peer
+    let .Some(credentials) = w.config.stun_credentials else {
+        let sent = send_keepalive(w.reader.socket, w.config.ping_payload, peer)
+        keepalive.record_send(move sent, .None, now, w.config.timeout_ns, "video-ping-send", local_port) catch { error => {
+            log_udp_error("video-ping-send", local_port, error)
+            protocol.log.LogSink.stderr("NVST ping send failed: $error")
+            fail socket_cause("video-ping-send", error)
+        } }
+        return
+    }
+    // A bare `PING` ahead of this one can make the server keep its old route and send no video.
+    let .Some(transaction) = random_transaction() else {
+        protocol.log.LogSink.stderr("NVST NATT transaction generation failed")
+        fail .RandomnessUnavailable
+    }
+    let ping = build_natt_hole_punch_request(credentials, w.config.ping_payload, transaction)
+    let sent_at = std.perf.now_ns()
+    let sent = send_keepalive(w.reader.socket, ping, peer)
+    keepalive.record_send(move sent, .Some(transaction), sent_at, w.config.timeout_ns, "video-natt-send", local_port) catch { error => {
+        log_udp_error("video-natt-send", local_port, error)
+        protocol.log.LogSink.stderr("NVST NATT send failed: $error")
+        fail socket_cause("video-natt-send", error)
+    } }
+}
+
+/// Takes in the datagram in `w.reader`: an answer to a ping, or video that ends up in `events`.
+priv fn receive_video_datagram(mut w: ReceiverWorker, mut receiver: NvstVideoReceiver, mut count: VideoLoopCounters, mut keepalive: UdpKeepaliveState, mut events: Vec<NvstReceiveEvent>, source: std.sys.SocketAddr, received_at: u64, local_port: u16) needs { Receiving } fails { NvstStopCause } {
+    let datagram = w.reader.datagram.view_of()
+    let length = datagram.len()
+    let expected = w.config.accepts_video_source(source)
+    count.inbound += 1
+    if count.inbound == 1 {
+        log_udp_first_inbound("video", local_port, expected, source, length, webrtc.since(received_at, w.origin))
+        protocol.log.LogSink.stderr("NVST raw-SRTP inbound first datagram: source=$source bytes=$length peer=${w.config.video_peer}")
+    }
+    let authenticated_before = receiver.media.last_authenticated_packet is .Some(_)
+    w.feedback.with({ mut f => f.record_socket_receive(.Video, expected, authenticated_before, length) })
+    if !expected { count.wrong_source += 1 }
+    if expected && w.config.stun_credentials is .Some(credentials) {
+        if keepalive.ping_tracker.receive(datagram, source, credentials, received_at) is .Some(elapsed) {
+            w.feedback.with({ mut f => f.publish_ping(.Video, received_at, elapsed) })
+        }
+        match handle_stun_datagram(datagram, source, credentials) {
+            .Handled(response) => {
+                count.handled_stun += 1
+                if response is .Some(answer) && (try w.reader.socket.send_to(answer, source)) is .Err(error) && !error.is_port_unreachable() {
+                    protocol.log.LogSink.stderr("NVST STUN response send failed: $error")
+                    fail socket_cause("video-stun-response-send", error)
+                }
+                return
+            }
+            .Invalid => {
+                count.invalid_stun += 1
+                return
+            }
+            .NotStun => { count.non_stun += 1 }
+        }
+    }
+    receiver.process_datagram(source, datagram, received_at, mut events)
+    if !authenticated_before {
+        let authenticated = receiver.media.last_authenticated_packet is .Some(_)
+        w.feedback.with({ mut f => f.record_socket_receive(.Video, expected, authenticated, length) })
+    }
+}
+
+priv fn log_video_timeout(receiver: NvstVideoReceiver, count: VideoLoopCounters, pings_sent: u64, local_port: u16, peer: std.sys.SocketAddr, rx_idle: str, elapsed: u64) needs { protocol.log.LogSink } {
+    protocol.log.log_async("WARN", "nvst-video", "media-timeout local_port=$local_port peer_port=${peer.port()} inbound=${count.inbound} rx_idle_ms=$rx_idle port_unreachable=${count.port_unreachable} pings=$pings_sent stun_ok=${count.handled_stun} wrong_source=${count.wrong_source} ${receiver.stats_line(elapsed)} firewall_status=unknown")
+    protocol.log.LogSink.stderr("NVST transport timeout counters: pings=$pings_sent, inbound=${count.inbound}, stunHandled=${count.handled_stun}, stunInvalid=${count.invalid_stun}, nonStun=${count.non_stun}, wrongSource=${count.wrong_source}")
+    if count.inbound == 0 {
+        protocol.log.diagnostic("WARN", "transport", "NVST video UDP path received no datagrams; audio/control may still work. Check firewall/VPN routing and UDP port ownership. No video has reached SRTP authentication or decoding.")
+    }
+}

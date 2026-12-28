@@ -1,0 +1,532 @@
+/// `opennow-acceptance-verify`: decides whether the evidence of a release candidate is complete.
+namespace core_app.acceptance_verify
+
+const MAX_JSON_BYTES: u64 = 4194304
+const REQUIRED_ATTESTATIONS: [str; 22] = [
+    "deviceLogin"
+    "accountSwitching"
+    "subscriptionRefresh"
+    "regionRefresh"
+    "guideVideoOrdering"
+    "keyboardInput"
+    "relativeMouseInput"
+    "controllerInput"
+    "controllerNeutralState"
+    "windowResize"
+    "fullscreen"
+    "displayMigration"
+    "highestRefreshRate"
+    "screenshotVisible"
+    "recordingPlayback"
+    "thumbnailGenerated"
+    "mediaReveal"
+    "networkRecovery"
+    "streamerRecovery"
+    "terminalErrorUsable"
+    "installUpgradeUninstall"
+    "desktopAndProtocolAssociations"
+]
+const REQUIRED_LIVE_CHECKS: [str; 15] = [
+    "streamingTenMinutes"
+    "firstFramePresented"
+    "nvstTransportActive"
+    "nativeInputReady"
+    "inputOwnershipExercised"
+    "allGuidePagesVisited"
+    "surfaceReconfigured"
+    "fullscreenControlExercised"
+    "statsControlExercised"
+    "recordingRoundTrip"
+    "mediaArtifactsComplete"
+    "networkRecoveryExercised"
+    "streamerRecoveryExercised"
+    "noTerminalMediaError"
+    "deviceRecoveryBalanced"
+]
+const USAGE: str = "Usage: opennow-acceptance-verify \\\n  --live <live.json> --performance-1080p <1080p.json> \\\n  --performance-4k <4k.json> --attestations <attestations.json> \\\n  --package <artifact> [--package <artifact> ...] --output <result.json>"
+
+struct Arguments {
+    live: str
+    performance_1080p: str
+    performance_4k: str
+    attestations: str
+    packages: Vec<str>
+    output: str
+}
+
+@derive(Copy)
+enum MatrixOs {
+    Windows
+    Macos
+    Linux
+}
+
+struct MatrixRow {
+    os: MatrixOs
+    architecture: str
+    window_system: Vec<str>
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, base.crypto.Native } { run()? }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, base.crypto.Native } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    for argument in std.os.args() {
+        if argument == "--help" || argument == "-h" {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            return 0
+        }
+    }
+    let arguments = parse_arguments(core_app.arguments() catch { e => return refused(e) }) catch { e => return refused(e) }
+    let passed = verify(arguments) catch {
+        e => {
+            std.sys.Stdio.eprintln("Acceptance verification could not run: $e")
+            return 2
+        }
+    }
+    let verdict = if passed { "passed" } else { "failed" }
+    std.sys.Stdio.write_out("Acceptance verification $verdict: ${arguments.output}\n")?
+    if passed { 0 } else { 1 }
+}
+
+priv fn refused(e: core_app.Failure) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$e\n\n$USAGE")
+    2
+}
+
+fn parse_arguments(arguments: Vec<str>) -> Arguments fails { core_app.Failure } {
+    let i: u64 = 0
+    while i < arguments.len() {
+        let flag: view str = arguments[i]
+        let known = flag == "--live" || flag == "--performance-1080p" || flag == "--performance-4k" || flag == "--attestations" || flag == "--package" || flag == "--output"
+        if !known { fail core_app.Failure.new("Unknown argument: $flag") }
+        if i + 1 == arguments.len() { fail core_app.Failure.new("Missing value for $flag") }
+        i += 2
+    }
+    let packages = values_of(arguments, "--package")
+    if packages.is_empty() { fail core_app.Failure.new("At least one --package is required") }
+    Arguments {
+        live: one(arguments, "--live")?
+        performance_1080p: one(arguments, "--performance-1080p")?
+        performance_4k: one(arguments, "--performance-4k")?
+        attestations: one(arguments, "--attestations")?
+        packages
+        output: one(arguments, "--output")?
+    }
+}
+
+priv fn values_of(arguments: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..arguments.len() / 2 {
+        if arguments[i * 2] == flag { out.push(arguments[i * 2 + 1].clone()) }
+    }
+    out
+}
+
+priv fn one(arguments: Vec<str>, flag: str) -> str fails { core_app.Failure } {
+    let found = values_of(arguments, flag)
+    if found.len() != 1 { fail core_app.Failure.new("$flag must be supplied exactly once") }
+    found[0].clone()
+}
+
+/// Checks the evidence and writes the report. Returns whether everything passed.
+fn verify(arguments: Arguments) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, base.crypto.Native } fails { core_app.Failure } {
+    if !core_app.update_apply.is_absolute(arguments.output) { fail core_app.Failure.new("--output must be an absolute path") }
+    let live = read_json(arguments.live)?
+    let performance_1080p = read_json(arguments.performance_1080p)?
+    let performance_4k = read_json(arguments.performance_4k)?
+    let attestations = read_json(arguments.attestations)?
+
+    let failures: Vec<str> = []
+    validate_live(live, mut failures)
+    validate_performance(performance_1080p, 1920, 1080, mut failures)
+    validate_performance(performance_4k, 3840, 2160, mut failures)
+    let matrix_name = attestations.index("matrixRow").str_or("")
+    let matrix = matrix_row(matrix_name)
+    require(matrix is .Some(_), "unsupported matrixRow", mut failures)
+    validate_attestations(attestations, mut failures)
+    validate_cross_report(live, performance_1080p, performance_4k, attestations, matrix, mut failures)
+    let packages = hash_packages(arguments.packages)?
+    validate_packages(attestations, matrix, packages, mut failures)
+    failures.sort_unstable()
+    failures.dedup()
+
+    let inputs = core_app.json.Object.new()
+    inputs.put("live", file_evidence(arguments.live)?)
+    inputs.put("performance1080p", file_evidence(arguments.performance_1080p)?)
+    inputs.put("performance4k", file_evidence(arguments.performance_4k)?)
+    inputs.put("attestations", file_evidence(arguments.attestations)?)
+    let evidence: Vec<core_app.json.Value> = []
+    for i in 0..packages.len() { evidence.push(packages.value_at(i).to_owned()) }
+    inputs.put("packages", core_app.json.array(move evidence))
+
+    let passed = failures.is_empty()
+    let report = core_app.json.Object.new()
+    report.put("schemaVersion", core_app.json.u64(1))
+    report.put("kind", core_app.json.string("opennow.acceptance-verification"))
+    report.put("pass", core_app.json.bool(passed))
+    report.put("matrixRow", if matrix is .Some(_) { core_app.json.string(matrix_name) } else { core_app.json.null() })
+    report.put("releaseCandidate", safe_output_label(attestations.index("releaseCandidate")))
+    report.put("applicationVersion", safe_output_label(live.index("applicationVersion")))
+    report.put("inputs", core_app.json.Object.into_value(move inputs))
+    report.put("failures", core_app.json.strings(failures))
+    report.put("policy", core_app.json.string("all-machine-observations-performance-reports-manual-attestations-packages"))
+    write_new_json(arguments.output, core_app.json.Object.into_value(move report))?
+    passed
+}
+
+fn read_json(path: str) -> core_app.json.Value needs { std.sys.Fs } fails { core_app.Failure } {
+    let stat = std.sys.Fs.lstat(path) catch { e => fail core_app.Failure.new("Could not inspect $path: ${core_app.io_text(e)}") }
+    if !(stat.kind is .File) { fail core_app.Failure.new("JSON input must be a regular non-symlink file: $path") }
+    if stat.len == 0 || stat.len > MAX_JSON_BYTES { fail core_app.Failure.new("JSON input size is invalid: $path") }
+    let bytes = core_app.files.read_bounded(path, std.u64.MAX) catch {
+        e => fail core_app.Failure.new("Could not read $path: ${core_app.io_text(e)}")
+    }
+    core_app.json.parse(bytes ?? std.bytes.Bytes.new()) catch { e => fail core_app.Failure.new("Invalid JSON in $path: ${e.message()}") }
+}
+
+fn validate_live(value: core_app.json.Value, mut failures: Vec<str>) {
+    require(is_one(value.index("schemaVersion")), "live schemaVersion must be 1", mut failures)
+    require(value.index("kind").is_str("opennow.live-acceptance"), "live kind is invalid", mut failures)
+    require(value.index("observedPass").is_true(), "live observedPass is false", mut failures)
+    require(value.index("scope").is_str("machine-observed-live-runtime"), "live scope is invalid", mut failures)
+    require(safe_label(value.index("applicationVersion").str_or("")), "live applicationVersion is missing or invalid", mut failures)
+    require(!contains_sensitive(value), "live evidence contains a sensitive key or value", mut failures)
+    let checks = value.index("checks")
+    require(checks.is_object(), "live checks object is missing", mut failures)
+    if checks.is_object() {
+        for name in REQUIRED_LIVE_CHECKS { require(checks.index(name).is_true(), "live check did not pass: $name", mut failures) }
+    }
+    let stream = value.index("stream")
+    require(stream.index("status").is_str("streaming"), "live stream was not active", mut failures)
+    require(stream.index("transport").is_str("nvst"), "live stream transport is not NVST", mut failures)
+    require((stream.index("sessionUptimeMs").as_u64() ?? 0) >= 600000, "live stream duration is under ten minutes", mut failures)
+    let recording = value.index("media").index("recording")
+    require_media_item(value.index("media").index("screenshot"), mut failures)
+    require_media_item(recording, mut failures)
+    require_media_item(recording.index("thumbnail"), mut failures)
+}
+
+priv fn require_media_item(value: core_app.json.Ref, mut failures: Vec<str>) {
+    require(value.is_object(), "live media artifact is missing", mut failures)
+    require(safe_file_name(value.index("fileName").str_or("")), "live media filename is invalid", mut failures)
+    require((value.index("sizeBytes").as_u64() ?? 0) > 0, "live media artifact is empty", mut failures)
+    require(valid_sha(value.index("sha256").str_or("")), "live media SHA-256 is invalid", mut failures)
+}
+
+fn validate_performance(value: core_app.json.Value, width: u64, height: u64, mut failures: Vec<str>) {
+    let prefix = "${width}x${height} performance"
+    require(is_one(value.index("schemaVersion")), "$prefix schemaVersion must be 1", mut failures)
+    require(value.index("kind").is_str("opennow.qt.performance"), "$prefix kind is invalid", mut failures)
+    require(value.index("pass").is_true(), "$prefix report did not pass", mut failures)
+    let reported = value.index("failures")
+    require(reported.is_array() && reported.len() == 0, "$prefix contains failures", mut failures)
+    let environment = value.index("environment")
+    for (field, expected) in [
+        ("requestedPhysicalWidth", width)
+        ("actualPhysicalWidth", width)
+        ("requestedPhysicalHeight", height)
+        ("actualPhysicalHeight", height)
+    ] {
+        require(environment.index(field).as_u64() == .Some(expected), "$prefix $field is wrong", mut failures)
+    }
+    require(environment.index("refreshRateOverrideHz").is_null(), "$prefix used a refresh override", mut failures)
+    require(safe_label(environment.index("machineLabel").str_or("")), "$prefix machineLabel is missing or invalid", mut failures)
+    require(!environment.index("screen").str_or("").is_empty(), "$prefix screen is missing", mut failures)
+    let platform = lower(environment.index("qtPlatform"))
+    require(
+        !(platform == "" || platform == "offscreen" || platform == "minimal")
+        "$prefix used a non-representative Qt platform"
+        mut failures
+    )
+    let graphics = lower(environment.index("graphicsApi"))
+    require(
+        !(graphics == "" || graphics == "software" || graphics == "null" || graphics == "unknown")
+        "$prefix used a non-hardware renderer"
+        mut failures
+    )
+    require((value.index("workload").index("cycles").as_u64() ?? 0) >= 3, "$prefix used fewer than three cycles", mut failures)
+    let steps = value.index("steps")
+    let count = if steps.is_array() { steps.len() } else { 0 }
+    require(count >= 27, "$prefix workload is incomplete", mut failures)
+    for i in 0..count {
+        let step = steps.index_at(i)
+        let name = step.index("name").str_or("")
+        require(safe_label(name), "$prefix contains an invalid step name", mut failures)
+        if !safe_label(name) { name = "<invalid>" }
+        require(step.index("accepted").is_true(), "$prefix rejected step $name", mut failures)
+        require(step.index("focusValid").is_true(), "$prefix invalid focus at $name", mut failures)
+        let first_frame = step.index("firstFrameMs").as_f64() ?? -1.0
+        require(first_frame.is_finite() && first_frame >= 0.0, "$prefix missing frame at $name", mut failures)
+    }
+}
+
+fn validate_attestations(value: core_app.json.Value, mut failures: Vec<str>) {
+    require(is_one(value.index("schemaVersion")), "attestations schemaVersion must be 1", mut failures)
+    require(value.index("kind").is_str("opennow.acceptance-attestations"), "attestations kind is invalid", mut failures)
+    require(safe_label(value.index("releaseCandidate").str_or("")), "releaseCandidate is missing or invalid", mut failures)
+    require(safe_label(value.index("machineLabel").str_or("")), "attestation machineLabel is missing or invalid", mut failures)
+    require(safe_label(value.index("applicationVersion").str_or("")), "attestation applicationVersion is missing or invalid", mut failures)
+    require(!contains_sensitive(value), "attestations contain a sensitive key or value", mut failures)
+    let checks = value.index("checks")
+    require(checks.is_object(), "attestation checks object is missing", mut failures)
+    if checks.is_object() {
+        for name in REQUIRED_ATTESTATIONS { require(checks.index(name).is_true(), "manual attestation did not pass: $name", mut failures) }
+    }
+    for name in ["hdr", "vrr"] {
+        let capability = value.index("displayCapabilities").index(name)
+        let status = capability.index("status")
+        require(status.is_str("passed") || status.is_str("not-supported"), "display capability $name has no valid status", mut failures)
+        require(!capability.index("evidence").str_or("").is_empty(), "display capability $name evidence is missing", mut failures)
+    }
+}
+
+priv fn validate_cross_report(live: core_app.json.Value, first: core_app.json.Value, second: core_app.json.Value, attestations: core_app.json.Value, matrix: Option<MatrixRow>, mut failures: Vec<str>) {
+    let environment = first.index("environment")
+    let other = second.index("environment")
+    let version = live.index("applicationVersion")
+    let machine = attestations.index("machineLabel")
+    require(
+        same(environment.index("machineLabel"), machine) && same(other.index("machineLabel"), machine)
+        "performance machineLabel differs from attestations"
+        mut failures
+    )
+    require(
+        same(environment.index("applicationVersion"), version) && same(other.index("applicationVersion"), version)
+        "application versions differ between live and performance evidence"
+        mut failures
+    )
+    require(same(attestations.index("applicationVersion"), version), "attestation applicationVersion differs from live evidence", mut failures)
+    require(same(environment.index("cpuArchitecture"), other.index("cpuArchitecture")), "performance CPU architectures differ", mut failures)
+    require(same(environment.index("qtPlatform"), other.index("qtPlatform")), "performance Qt platforms differ", mut failures)
+    let .Some(row) = matrix else { return }
+    let platform = live.index("platform")
+    require(
+        normalize_arch(platform.index("cpuArchitecture").str_or("")) == row.architecture
+        "live architecture does not match matrix row"
+        mut failures
+    )
+    require(
+        normalize_arch(environment.index("cpuArchitecture").str_or("")) == row.architecture
+        "performance architecture does not match matrix row"
+        mut failures
+    )
+    require(os_matches(row.os, platform.index("os").str_or("")), "live OS does not match matrix row", mut failures)
+    require(names_window_system(row, lower(environment.index("qtPlatform"))), "Qt platform does not match matrix row", mut failures)
+    require(names_window_system(row, lower(platform.index("windowSystem"))), "live window system does not match matrix row", mut failures)
+}
+
+priv fn names_window_system(row: MatrixRow, platform: str) -> bool {
+    for allowed in row.window_system { if platform.contains(allowed) { return true } }
+    false
+}
+
+priv fn validate_packages(value: core_app.json.Value, matrix: Option<MatrixRow>, supplied: core_app.json.Object, mut failures: Vec<str>) {
+    let declared = value.index("packages")
+    require(declared.is_array(), "attestation packages array is missing", mut failures)
+    let names: Vec<str> = []
+    let count = if declared.is_array() { declared.len() } else { 0 }
+    for i in 0..count {
+        let package = declared.index_at(i)
+        let name = package.index("fileName").str_or("")
+        names.push(name.clone())
+        require(safe_file_name(name), "declared package filename is invalid", mut failures)
+        let shown = if safe_file_name(name) { name.clone() } else { "<invalid>" }
+        require(supplied.contains_key(name), "declared package was not supplied: $shown", mut failures)
+        if supplied.contains_key(name) {
+            let actual = supplied.index(name)
+            require(same(package.index("sha256"), actual.index("sha256")), "package SHA-256 mismatch: $shown", mut failures)
+            require(same(package.index("sizeBytes"), actual.index("sizeBytes")), "package size mismatch: $shown", mut failures)
+        }
+        require(package.index("signingVerified").is_true(), "package signing was not verified: $shown", mut failures)
+        require(package.index("updateManifestVerified").is_true(), "update manifest was not verified: $shown", mut failures)
+    }
+    names.sort_unstable()
+    names.dedup()
+    let equal = names.len() == supplied.len()
+    for name in names { equal = equal && supplied.contains_key(name) }
+    require(equal, "supplied and declared package sets differ", mut failures)
+    let .Some(row) = matrix else { return }
+    match row.os {
+        .Windows => {
+            require(has_suffix(names, "-setup.exe"), "Windows setup.exe is missing", mut failures)
+            require(has_suffix(names, ".zip"), "Windows portable ZIP is missing", mut failures)
+        }
+        .Macos => {
+            require(has_suffix(names, ".dmg"), "macOS DMG is missing", mut failures)
+            require(has_suffix(names, ".zip"), "macOS ZIP is missing", mut failures)
+        }
+        .Linux => {
+            require(has_suffix(names, ".appimage"), "Linux AppImage is missing", mut failures)
+            require(has_suffix(names, ".deb"), "Linux DEB is missing", mut failures)
+        }
+    }
+}
+
+priv fn has_suffix(names: Vec<str>, suffix: str) -> bool {
+    for name in names { if std.text.ascii_lower_str(name).ends_with(suffix) { return true } }
+    false
+}
+
+/// The evidence of each package by file name.
+priv fn hash_packages(paths: Vec<str>) -> core_app.json.Object needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let out = core_app.json.Object.new()
+    for path in paths {
+        let evidence = file_evidence(path)?
+        let name = evidence.index("fileName").str_or("")
+        if out.contains_key(name) { fail core_app.Failure.new("Duplicate package filename: $name") }
+        out.put(name, move evidence)
+    }
+    out
+}
+
+fn file_evidence(path: str) -> core_app.json.Value needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let stat = std.sys.Fs.lstat(path) catch { e => fail core_app.Failure.new("Could not inspect $path: ${core_app.io_text(e)}") }
+    if !(stat.kind is .File) { fail core_app.Failure.new("Evidence must be a regular non-symlink file: $path") }
+    let name = core_app.update_apply.file_name(path) ?? ""
+    if !safe_file_name(name) { fail core_app.Failure.new("Unsafe evidence filename: $path") }
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail core_app.Failure.new("Could not open $path: ${core_app.io_text(e)}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (_, sha256) = core_app.update_apply.hash_file(fd, std.u64.MAX) catch { e => fail core_app.Failure.new("Could not hash $path: $e") }
+    let out = core_app.json.Object.new()
+    out.put("fileName", core_app.json.string(name))
+    out.put("sizeBytes", core_app.json.u64(stat.len))
+    out.put("sha256", core_app.json.string(sha256))
+    core_app.json.Object.into_value(move out)
+}
+
+priv fn write_new_json(path: str, value: core_app.json.Value) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    if core_app.files.exists(path) { fail core_app.Failure.new("Output already exists; choose a new path: $path") }
+    let .Some(parent) = core_app.update_apply.directory_of(path) else { fail core_app.Failure.new("Output has no parent directory") }
+    std.sys.Fs.make_dir_all(parent) catch { e => fail core_app.Failure.new("Could not create output directory: ${core_app.io_text(e)}") }
+    let name = core_app.update_apply.file_name(path) ?? "acceptance"
+    let temporary = core_app.update_apply.join(parent, ".$name.${std.sys.Process.pid()}.${std.sys.Clock.now()}.tmp")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 0o666) catch {
+        e => fail core_app.Failure.new("Could not create temporary output: ${core_app.io_text(e)}")
+    }
+    let written = try write_flushed(fd, "${value.to_text_pretty()}\n")
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(e) {
+        let _ = try core_app.files.remove_file(temporary)
+        fail core_app.Failure.new("Could not write output: ${core_app.io_text(e)}")
+    }
+    if (try std.sys.Fs.rename(temporary, path)) is .Err(e) {
+        let _ = try core_app.files.remove_file(temporary)
+        fail core_app.Failure.new("Could not commit output: ${core_app.io_text(e)}")
+    }
+}
+
+priv fn write_flushed(fd: std.os.Fd, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, text)?
+    core_app.files.sync_all(fd)?
+}
+
+fn matrix_row(name: str) -> Option<MatrixRow> {
+    match name {
+        "windows-x64" => .Some(MatrixRow { os: .Windows, architecture: "x64", window_system: ["windows"] })
+        "windows-arm64" => .Some(MatrixRow { os: .Windows, architecture: "arm64", window_system: ["windows"] })
+        "macos-apple-silicon" => .Some(MatrixRow { os: .Macos, architecture: "arm64", window_system: ["cocoa"] })
+        "macos-intel" => .Some(MatrixRow { os: .Macos, architecture: "x64", window_system: ["cocoa"] })
+        "linux-x64-x11" => .Some(MatrixRow { os: .Linux, architecture: "x64", window_system: ["xcb"] })
+        "linux-x64-wayland" => .Some(MatrixRow { os: .Linux, architecture: "x64", window_system: ["wayland"] })
+        "linux-arm64-native" => .Some(MatrixRow { os: .Linux, architecture: "arm64", window_system: ["xcb", "wayland"] })
+        _ => .None
+    }
+}
+
+fn normalize_arch(value: str) -> str {
+    match std.text.ascii_lower_str(value) {
+        "x86_64" => "x64"
+        "amd64" => "x64"
+        "x64" => "x64"
+        "aarch64" => "arm64"
+        "arm64" => "arm64"
+        _ => "unknown"
+    }
+}
+
+priv fn os_matches(expected: MatrixOs, value: str) -> bool {
+    let name = std.text.ascii_lower_str(value)
+    match expected {
+        .Windows => name.contains("windows")
+        .Macos => name.contains("macos") || name.contains("darwin")
+        .Linux => name.contains("linux")
+    }
+}
+
+/// Whether a key names something private, or a text looks like an address, an account or a home directory.
+fn contains_sensitive(value: core_app.json.Value) -> bool {
+    match value {
+        .Object(members) => {
+            for i in 0..members.len() {
+                if is_sensitive_key(members.key_at(i)) || contains_sensitive(members.value_at(i)) { return true }
+            }
+            false
+        }
+        .Array(items) => {
+            for i in 0..items.len() { if contains_sensitive(items[i]) { return true } }
+            false
+        }
+        .String(text) => is_sensitive_text(text)
+        _ => false
+    }
+}
+
+priv fn is_sensitive_key(key: str) -> bool {
+    let name = std.text.ascii_lower_str(key)
+    for needle in ["token", "authorization", "password", "secret", "sessionid", "processid", "executable", "filepath", "url"] {
+        if name.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn is_sensitive_text(text: str) -> bool {
+    if text.contains("@") { return true }
+    let start = std.text.ascii_lower_str(text)
+    for prefix in ["http://", "https://", "wss://", "/home/", "/users/", "c:\\users\\"] {
+        if start.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn is_plain(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_'
+}
+
+fn safe_file_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 255 || value == "." || value == ".." { return false }
+    for i in 0..value.len() { if !is_plain(value.byte(i)) && value.byte(i) != '+' { return false } }
+    true
+}
+
+fn safe_label(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() { if !is_plain(value.byte(i)) { return false } }
+    true
+}
+
+priv fn safe_output_label(value: core_app.json.Ref) -> core_app.json.Value {
+    let label = value.str_or("")
+    if safe_label(label) { core_app.json.string(label) } else { core_app.json.null() }
+}
+
+priv fn valid_sha(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64 {
+        let c = value.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn is_one(value: core_app.json.Ref) -> bool { value.as_i64() == .Some(1) }
+
+priv fn same(a: core_app.json.Ref, b: core_app.json.Ref) -> bool { a.to_value() == b.to_value() }
+
+priv fn lower(value: core_app.json.Ref) -> str { std.text.ascii_lower_str(value.str_or("")) }
+
+priv fn require(condition: bool, message: str, mut failures: Vec<str>) {
+    if !condition { failures.push(message.clone()) }
+}

@@ -1,0 +1,64 @@
+namespace platform_linux.av
+
+test "the shipped libraries load and name their failures" {
+    provide { std.Unsafe } { provide { platform_linux.Host } {
+        match try Library.load() {
+            .Err(e) => {
+                assert e.message().starts_with("Ffmpeg is unavailable: no FFmpeg beside the streamer (")
+                platform_linux.sys.log("SKIPPED an FFmpeg test: ${e.message()}")
+            },
+            .Ok(l) => {
+                assert Calls.version(l.avcodec_version) >> 16 == 63
+                assert l.error_text(AVERROR_EOF) == "End of file"
+                assert l.error_text(AVERROR_INVALIDDATA) == "Invalid data found when processing input"
+                assert l.error_text(ENOMEM) == "Cannot allocate memory"
+            },
+        }
+    } }
+}
+
+test "FFmpeg is taken from the streamer's folder first, else from the system, and never mixed" {
+    provide { std.Unsafe } { provide { platform_linux.Host } {
+        assert folder_of(0) == ""
+        assert own_folder().starts_with("/")
+        assert (open_all("/nonexistent")) is .Err(reason) && reason.contains("/nonexistent/libavutil.so.61")
+        let system = match open_all("") {
+            .Ok(opened) => opened,
+            .Err(reason) => {
+                platform_linux.sys.log("SKIPPED an FFmpeg test: $reason")
+                return
+            },
+        }
+        let folder = folder_of(platform_linux.sys.symbol(system.avcodec, c"avcodec_version"))
+        assert !folder.is_empty()
+        for from in [folder, "/nonexistent", ""] {
+            let opened = open_beside(from)?
+            assert opened.avutil == system.avutil && opened.avcodec == system.avcodec && opened.swscale == system.swscale
+        }
+    } }
+}
+
+priv extern service LogTest {
+    /// `av_log(NULL, level, format, value)`.
+    @indirect fn log(fp: u64, context: u64, level: i32, format: std.ffi.CStr, value: u64);
+}
+
+test "log lines reach the error text, the last eight only" {
+    provide { std.Unsafe } { provide { platform_linux.Host, LogTest } {
+        if (try Library.load()) is .Err(e) {
+            platform_linux.sys.log("SKIPPED an FFmpeg test: ${e.message()}")
+            return
+        }
+        let .Ok(avutil) = platform_linux.sys.open_library([c"libavutil.so.61"]) else { assert false; return }
+        let av_log = platform_linux.sys.symbol(avutil, c"av_log")
+        let _ = take_log()
+        LogTest.log(av_log, 0, AV_LOG_DEBUG, c"ignored %d\n", 1)
+        for i in 0..10 { LogTest.log(av_log, 0, AV_LOG_VERBOSE, c"capture probe %d failed\n", i) }
+        LogTest.log(av_log, 0, AV_LOG_VERBOSE, c"\n", 0)
+        let reason = with_log("open failed")
+        assert reason.starts_with("open failed (FFmpeg: capture probe 2 failed | ") && reason.ends_with("capture probe 9 failed)")
+        assert !reason.contains("ignored") && with_log("open failed") == "open failed"
+        LogTest.log(av_log, 0, AV_LOG_VERBOSE, c"%0900d", 7)
+        assert take_log().len() == 511
+    } }
+}

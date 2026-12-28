@@ -1,0 +1,149 @@
+/// Exact games, the account's library and the languages games support, from `gfn/catalog.rs`.
+namespace core_gfn.gfn
+
+const LANGUAGES_TTL_MS: u64 = 1_209_600_000
+
+/// One game with its launch metadata, named by `appId` or by one of its variants.
+pub fn GfnService.catalog_game(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let by_app = params.get("appId").is_some()
+    let app_id = if by_app { core_gfn.gfn.catalog.bounded_id(params, "appId", true)? } else { "" }
+    let by_variant = params.get("variantId").is_some()
+    let variant_id = if by_variant { core_gfn.gfn.catalog.bounded_id(params, "variantId", true)? } else { "" }
+    if by_app == by_variant { fail ServiceError.invalid("Provide exactly one appId or variantId") }
+    let lookup: core_gfn.gfn.catalog.GameLookup = if by_app { .App(app_id.clone()) } else {
+        match core_gfn.gfn.catalog_actions.positive_int(variant_id) {
+            .Some(number) => .Variant(number)
+            .None => fail ServiceError.invalid("variantId must be a positive GraphQL Int")
+        }
+    }
+    s.accounts.authenticated_read({ view => try exact_game(s, view, settings, lookup, app_id, variant_id) })?
+}
+
+/// `app_id` or `variant_id` is the empty one that was not asked for.
+priv fn exact_game(s: GfnService, view: AccountView, settings: core_app.json.Value, lookup: core_gfn.gfn.catalog.GameLookup, app_id: str, variant_id: str) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let revision = revision_of(s)
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let vpc = s.vpc_id(client, view, settings, true)?
+    let payload = s.catalog_document(client, view.session.tokens.service_token().to_owned(), core_gfn.gfn.catalog.exact_game_query(lookup), core_gfn.gfn.catalog.exact_game_variables(vpc, lookup))?
+    let games = core_gfn.gfn.catalog.complete_games(payload.index("data").index("apps").index("items"))?
+    let at: Option<u64> = .None
+    for i in 0..games.len() {
+        let wanted = if app_id.is_empty() { core_gfn.gfn.catalog_actions.selected_variant(games[i], variant_id).is_some() } else { games[i].index("id").is_str(app_id) }
+        if wanted { at = .Some(i); break }
+    }
+    let .Some(found) = at else { fail ServiceError.new("catalog_game_not_found", "The exact catalog game was not returned") }
+    s.accounts.check_scope(view)?
+    s.check_catalog_revision(revision)?
+    core_gfn.store_catalog_page.bounded_result(core_app.json.Object.new()
+        .with("catalogRevision", core_app.json.u64(revision))
+        .with("fetchedAt", core_app.json.u64(now_ms()))
+        .with("freshness", core_app.json.string("fresh"))
+        .with("game", games[found].clone())
+        .into_value())?
+}
+
+/// A page of the games the account owns. Later pages name the revision and context of the first, so
+/// that pages of two different catalogs are never joined.
+pub fn GfnService.library_catalog(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try library_page(s, view, params, settings) })?
+}
+
+priv fn library_page(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let page = core_gfn.store_catalog_page.PageRequest.parse(params)?
+    let traversal = core_gfn.gfn.catalog.bounded_id(params, "traversalId", false)?
+    let revision = revision_of(s)
+    if !page.cursor.is_empty() && params.index("catalogRevision").as_u64() != Option.Some(revision) { fail catalog_changed("The catalog changed. Restart the library refresh.") }
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let vpc = s.vpc_id(client, view, settings, false)?
+    let context = base.crypto.sha256_hex(std.bytes.of_str(core_app.json.array([
+        core_app.json.string(view.session.user.user_id)
+        view.session.provider.to_value()
+        core_app.json.u64(view.generation)
+        core_app.json.string(s.endpoints.graphql)
+        core_app.json.string(vpc)
+        core_app.json.opt_string(proxy_scope(settings)?)
+        core_app.json.u64(revision)
+        core_app.json.string("en_US")
+    ]).to_text()))
+    if !page.cursor.is_empty() && !params.index("catalogContext").is_str(context) { fail catalog_changed("The catalog route changed. Restart the library refresh.") }
+    let wanted = LibraryQuery { cursor: page.cursor, vpc, context, traversal, revision }
+    core_gfn.store_catalog_page.fetch_bounded_page(page.limit, { count => try library_games(s, client, view, wanted, count) })?
+}
+
+/// What one library page is asked with and marked with.
+priv struct LibraryQuery {
+    cursor: str
+    vpc: str
+    context: str
+    traversal: str
+    revision: u64
+}
+
+priv fn library_games(s: GfnService, client: base.http.Client, view: AccountView, wanted: LibraryQuery, count: u64) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.check_scope(view)?
+    s.check_catalog_revision(wanted.revision)?
+    let payload = s.catalog_document(client, view.session.tokens.service_token().to_owned(), core_gfn.gfn.catalog.LIBRARY_QUERY, core_gfn.gfn.catalog.library_variables(wanted.vpc, count, wanted.cursor))?
+    s.accounts.check_scope(view)?
+    s.check_catalog_revision(wanted.revision)?
+    let apps = payload.index("data").index("apps")
+    let page = core_gfn.store_catalog_page.page_result(wanted.cursor, core_gfn.gfn.catalog.complete_games(apps.index("items"))?, apps.index("pageInfo"), now_ms())?
+    page.set("source", core_app.json.string("account-library"))
+    page.set("freshness", core_app.json.string("fresh"))
+    page.set("catalogRevision", core_app.json.u64(wanted.revision))
+    page.set("catalogContext", core_app.json.string(wanted.context))
+    page.set("traversalId", core_app.json.string(wanted.traversal))
+    page
+}
+
+priv fn stale_catalog_scope() -> ServiceError { stale("The catalog context changed. Retry this request.") }
+
+/// The languages games support. The request names no account, yet its answer belongs to the one that
+/// was signed in.
+pub fn GfnService.catalog_languages(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let (generation, provider) = s.accounts.state.with { a =>
+        (a.generation, match a.session { .Some(session) => session.provider.to_value(), .None => core_app.json.null() })
+    }
+    let scope_value = core_app.json.array([
+        core_app.json.string("languages-v1")
+        core_app.json.string(s.endpoints.public_graphql)
+        provider.clone()
+        core_app.json.opt_string(proxy_scope(settings)?)
+    ])
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let policy = core_gfn.store_cache.CachePolicy { ttl_ms: LANGUAGES_TTL_MS, allow_stale: true }
+    let key = core_app.json.array([core_app.json.string("languages")])
+    let found = load_cached(s, scope_value, key, params.index("refresh").is_true(), policy, { => try fetch_languages(s, client, generation) })?
+    if s.accounts.generation() != generation { fail stale_catalog_scope() }
+    found.set("scopeGeneration", core_app.json.u64(generation))
+    found.set("source", core_app.json.string("overallGfnSupportedLanguages"))
+    if !found.index("languages").is_array() { found.set("languages", core_app.json.array([])) }
+    let languages = found.index("languages")
+    if languages.len() > 512 { fail core_gfn.catalog_types.invalid_metadata() }
+    for i in 0..languages.len() {
+        let .Some(language) = languages.index_at(i).as_str() else { fail core_gfn.catalog_types.invalid_metadata() }
+        if !core_app.language.valid_game_language(language) { fail core_gfn.catalog_types.invalid_metadata() }
+    }
+    found
+}
+
+priv fn fetch_languages(s: GfnService, client: base.http.Client, generation: u64) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let request = base.http.Request.post(s.endpoints.public_graphql)
+    request.header("accept", "application/json")
+    request.json(core_gfn.gfn.catalog.languages_body().to_text())
+    let payload = core_gfn.gfn.catalog.catalog_payload(s.requests.send(client, request, "Supported-language query failed")?, .None)?
+    let languages = core_gfn.gfn.catalog.supported_languages(payload)?
+    if s.accounts.generation() != generation { fail stale_catalog_scope() }
+    core_app.json.Object.new()
+        .with("languages", move languages)
+        .with("metadataKind", core_app.json.string("languages"))
+        .with("source", core_app.json.string("overallGfnSupportedLanguages"))
+        .into_value()
+}
+
+/// Sets `dlss` on every game in a response, or leaves the key out while there is no list.
+pub fn GfnService.annotate_dlss(s: GfnService, mut response: core_app.json.Value, settings: core_app.json.Value) needs { ServiceWork } {
+    s.dlss_games.annotate(mut response, settings)
+}

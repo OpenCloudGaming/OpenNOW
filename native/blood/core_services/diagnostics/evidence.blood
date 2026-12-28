@@ -1,0 +1,225 @@
+/// Allowlisted summaries of session, runtime and shell state for logs and exports.
+namespace core_services.diagnostics
+
+/// Whether `text` is one of `choices`.
+priv fn known(text: Option<view str>, choices: [str]) -> bool {
+    let .Some(found) = text else { return false }
+    for one in choices { if found == one { return true } }
+    false
+}
+
+/// The text when it is one of `choices`, else null.
+priv fn choice(value: core_app.json.Ref, choices: [str]) -> core_app.json.Value {
+    if known(value.as_str(), choices) { value.to_value() } else { .Null }
+}
+
+priv fn flag(value: core_app.json.Ref) -> core_app.json.Value {
+    if value.is_bool() { value.to_value() } else { .Null }
+}
+
+/// A `u16` written as a number or as text.
+priv fn small_number(value: core_app.json.Ref) -> core_app.json.Value {
+    let number = value.as_u64()
+    if value.as_str() is .Some(text) { number = parse_u64(text) }
+    match number {
+        .Some(n) if n <= 65_535 => core_app.json.u64(n)
+        _ => .Null
+    }
+}
+
+/// `str::parse::<u64>`.
+priv fn parse_u64(text: str) -> Option<u64> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text }
+    let bytes: [u8] = digits
+    if bytes.is_empty() { return .None }
+    let value: u64 = 0
+    for b in bytes {
+        if !std.text.is_ascii_digit(b) { return .None }
+        let digit = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+priv fn has_text(value: core_app.json.Ref) -> bool {
+    match value.as_str() { .Some(text) => !text.is_empty(), .None => false }
+}
+
+priv fn resource_kind(resource: str) -> str {
+    if resource.is_empty() { return "missing" }
+    if resource.starts_with("/") { return "relative" }
+    match try std.url.parse(resource) {
+        .Ok(url) => for name in ["wss", "https", "rtsps", "rtsp"] {
+            if url.scheme == name { return name.clone() }
+        }
+        .Err(_) => {}
+    }
+    "other"
+}
+
+/// The port of `raw`, or its scheme's default.
+priv fn url_port(raw: str) -> core_app.json.Value {
+    let .Ok(url) = try std.url.parse(raw) else { return .Null }
+    if url.port is .Some(port) { return core_app.json.u64(port.to_u64()) }
+    for (scheme, port) in [("https", 443u64), ("wss", 443), ("http", 80), ("ws", 80), ("ftp", 21)] {
+        if url.scheme == scheme { return core_app.json.u64(port) }
+    }
+    .Null
+}
+
+pub fn stream_endpoint_evidence(session: core_app.json.Value) -> core_app.json.Value {
+    let connections = session.index("connectionInfo")
+    let descriptors: Vec<core_app.json.Value> = []
+    if connections.as_array() is .Some(items) {
+        for i in 0..std.num.min(items.len(), 16) {
+            let connection: view core_app.json.Value = items[i]
+            let entry = core_app.json.Object.new()
+            for field in ["usage", "appLevelProtocol", "protocol", "port"] {
+                let _ = entry.insert(field, small_number(connection.index(field)))
+            }
+            let kind = resource_kind(connection.index("resourcePath").str_or(""))
+            let _ = entry.insert("resourceKind", core_app.json.string(kind))
+            let _ = entry.insert("hasAddress", core_app.json.bool(has_text(connection.index("ip"))))
+            descriptors.push(entry.into_value())
+        }
+    }
+    let signaling = session.index("signalingUrl")
+    let count = if connections.is_array() { connections.len() } else { 0 }
+    core_app.json.Object.new()
+        .with("transportMode", choice(session.index("transportMode"), ["nvst", "webrtc"]))
+        .with("connectionCount", core_app.json.u64(count))
+        .with("connections", core_app.json.array(move descriptors))
+        .with("hasSignalingUrl", core_app.json.bool(has_text(signaling)))
+        .with("signalingPort", url_port(signaling.str_or("")))
+        .with("reportedNativeTransport", flag(session.index("reportedNativeTransport")))
+        .into_value()
+}
+
+pub fn stream_profile_evidence(session: core_app.json.Value) -> core_app.json.Value {
+    let profile = session.index("negotiatedStreamProfile")
+    let evidence = core_app.json.Object.new()
+        .with("codec", choice(profile.index("codec"), ["H264", "H265", "HEVC", "AV1"]))
+        .with("codecSource", choice(profile.index("codecSource"), ["request", "server", "unreported"]))
+        .with("colorQuality", choice(profile.index("colorQuality"), ["8bit_420", "8bit_444", "10bit_420", "10bit_444"]))
+        .with("enableHdr", flag(profile.index("enableHdr")))
+    for section in ["requestedStreamingFeatures", "finalizedStreamingFeatures"] {
+        let fields = core_app.json.Object.new()
+        for field in ["codec", "bitDepth", "chromaFormat"] {
+            let .Some(value) = session.index(section).index(field).get() else { continue }
+            let number = value.as_i64()
+            if value.as_str() is .Some(text) { number = parse_integer(text) }
+            let _ = fields.insert(field, match number { .Some(n) => core_app.json.i64(n), .None => .Null })
+        }
+        let _ = evidence.insert(section, fields.into_value())
+    }
+    evidence.into_value()
+}
+
+/// Copies `field` when it is a boolean.
+priv fn keep_flag(mut out: core_app.json.Object, source: core_app.json.Value, field: str) {
+    let value = source.index(field)
+    if value.is_bool() { let _ = out.insert(field, value.to_value()) }
+}
+
+/// Copies `field` when it is text, redacted.
+priv fn keep_reason(mut out: core_app.json.Object, source: core_app.json.Value, field: str, mut redactor: Redactor) {
+    if source.index(field).as_str() is .Some(text) {
+        let _ = out.insert(field, core_app.json.string(redactor.failure_reason(text)))
+    }
+}
+
+pub fn native_runtime_evidence(capabilities: core_app.json.Value) -> core_app.json.Value {
+    let redactor = Redactor.new()
+    let evidence = core_app.json.Object.new()
+    for field in ["supportsVideoDecode", "supportsVideoPresent", "nativeHdrSupported"] {
+        keep_flag(mut evidence, capabilities, field)
+    }
+    if capabilities.index("protocolVersion").as_u64() is .Some(version) && version <= 0xFFFF_FFFF {
+        let _ = evidence.insert("protocolVersion", core_app.json.u64(version))
+    }
+    let backends: Vec<core_app.json.Value> = []
+    if capabilities.index("videoBackends").as_array() is .Some(items) {
+        for i in 0..std.num.min(items.len(), 16) {
+            if backend_evidence(items[i], mut redactor) is .Some(entry) { backends.push(entry.into_value()) }
+        }
+    }
+    let _ = evidence.insert("videoBackends", core_app.json.array(move backends))
+    if capabilities.index("graphicsAdapters").as_array() is .Some(items) && !items.is_empty() {
+        let adapters: Vec<core_app.json.Value> = []
+        for i in 0..std.num.min(items.len(), 8) { adapters.push(adapter_evidence(items[i], mut redactor)) }
+        let _ = evidence.insert("graphicsAdapters", core_app.json.array(move adapters))
+    }
+    evidence.into_value()
+}
+
+const BACKENDS: [str; 9] = [
+    "vulkan", "cuda", "vaapi", "v4l2", "d3d11", "d3d12", "videotoolbox", "software", "ffmpeg",
+]
+const CODECS: [str; 3] = ["h264", "h265", "av1"]
+
+priv fn backend_evidence(backend: core_app.json.Value, mut redactor: Redactor) -> Option<core_app.json.Object> {
+    let name = backend.index("backend")
+    if !known(name.as_str(), BACKENDS) { return .None }
+    let entry = core_app.json.Object.new().with("backend", name.to_value())
+    let platform = backend.index("platform")
+    if known(platform.as_str(), ["linux", "windows", "macos", "cross-platform"]) {
+        let _ = entry.insert("platform", platform.to_value())
+    }
+    keep_flag(mut entry, backend, "available")
+    keep_reason(mut entry, backend, "reason", mut redactor)
+    let codecs: Vec<core_app.json.Value> = []
+    if backend.index("codecs").as_array() is .Some(items) {
+        for i in 0..std.num.min(items.len(), 8) {
+            let codec: view core_app.json.Value = items[i]
+            let codec_name = codec.index("codec")
+            if !known(codec_name.as_str(), CODECS) { continue }
+            let item = core_app.json.Object.new().with("codec", codec_name.to_value())
+            keep_flag(mut item, codec, "available")
+            keep_flag(mut item, codec, "hdrSupported")
+            keep_reason(mut item, codec, "reason", mut redactor)
+            codecs.push(item.into_value())
+        }
+    }
+    let _ = entry.insert("codecs", core_app.json.array(move codecs))
+    .Some(entry)
+}
+
+priv fn adapter_evidence(adapter: core_app.json.Value, mut redactor: Redactor) -> core_app.json.Value {
+    let entry = core_app.json.Object.new()
+    keep_reason(mut entry, adapter, "name", mut redactor)
+    keep_flag(mut entry, adapter, "active")
+    keep_flag(mut entry, adapter, "h265Main10")
+    let codecs: Vec<core_app.json.Value> = []
+    if adapter.index("codecs").as_array() is .Some(items) {
+        for i in 0..items.len() {
+            let codec: view core_app.json.Value = items[i]
+            if codecs.len() == 4 { break }
+            if known(codec.as_str(), CODECS) { codecs.push(codec.to_owned()) }
+        }
+    }
+    let _ = entry.insert("codecs", core_app.json.array(move codecs))
+    keep_reason(mut entry, adapter, "reason", mut redactor)
+    entry.into_value()
+}
+
+const LARGEST_EXACT: f64 = 9_007_199_254_740_991.0
+
+/// The shell's drop counters, keeping only finite, non-negative numbers of the expected kind.
+pub fn embedded_drop_evidence(params: core_app.json.Value) -> core_app.json.Value {
+    let evidence = core_app.json.Object.new()
+    for section in ["embeddedStream", "lastSessionReport"] {
+        let source = params.index(section).index("drops")
+        if !source.is_object() { continue }
+        let drops = core_app.json.Object.new()
+        for field in ["videoDropCount", "audioDiscardedMs", "audioPacketDropCount", "callbackDropCount", "otherQueueDropCount"] {
+            let value = source.index(field)
+            let .Some(number) = value.as_f64() else { continue }
+            if number < 0.0 || number > LARGEST_EXACT { continue }
+            if field != "audioDiscardedMs" && number != std.f64.floor(number) { continue }
+            let _ = drops.insert(field, value.to_value())
+        }
+        let _ = evidence.insert(section, core_app.json.Object.new().with("drops", drops.into_value()).into_value())
+    }
+    evidence.into_value()
+}

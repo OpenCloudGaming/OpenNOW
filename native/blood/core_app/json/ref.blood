@@ -1,0 +1,92 @@
+namespace core_app.json
+
+/// What `value["key"]` names in Rust: a borrowed member that reads as null when it is absent.
+/// It answers the same questions as a `Value`, so lookups chain: `v.index("a").index("b").as_str()`.
+@derive(Copy)
+pub struct Ref {
+    priv at: Option<view Value>
+}
+
+/// The value itself, or `None` when it is absent. An explicit null is `Some`.
+pub fn Ref.get(r: Ref) -> Option<view Value> { r.at }
+
+/// An owned copy; null when absent.
+pub fn Ref.to_value(r: Ref) -> Value {
+    match r.at { .Some(v) => v.to_owned(), .None => .Null }
+}
+
+pub fn Ref.index(r: Ref, key: str) -> Ref from { r } {
+    match r.at { .Some(v) => v.index(key), .None => r }
+}
+
+pub fn Ref.index_at(r: Ref, i: u64) -> Ref from { r } {
+    match r.at { .Some(v) => v.index_at(i), .None => r }
+}
+
+pub fn Ref.is_null(r: Ref) -> bool {
+    match r.at { .Some(v) => v.is_null(), .None => true }
+}
+
+pub fn Ref.is_object(r: Ref) -> bool {
+    match r.at { .Some(v) => v.is_object(), .None => false }
+}
+
+pub fn Ref.is_array(r: Ref) -> bool {
+    match r.at { .Some(v) => v.is_array(), .None => false }
+}
+
+pub fn Ref.is_string(r: Ref) -> bool {
+    match r.at { .Some(v) => v.is_string(), .None => false }
+}
+
+pub fn Ref.is_number(r: Ref) -> bool {
+    match r.at { .Some(v) => v.is_number(), .None => false }
+}
+
+pub fn Ref.is_bool(r: Ref) -> bool {
+    match r.at { .Some(v) => v.is_bool(), .None => false }
+}
+
+pub fn Ref.is_true(r: Ref) -> bool {
+    match r.at { .Some(v) => v.is_true(), .None => false }
+}
+
+pub fn Ref.is_str(r: Ref, text: str) -> bool {
+    match r.at { .Some(v) => v.is_str(text), .None => false }
+}
+
+pub fn Ref.as_bool(r: Ref) -> Option<bool> {
+    match r.at { .Some(v) => v.as_bool(), .None => .None }
+}
+
+pub fn Ref.as_str(r: Ref) -> Option<view str> from { r } {
+    match r.at { .Some(v) => v.as_str(), .None => .None }
+}
+
+pub fn Ref.str_or(r: Ref, fallback: str) -> str {
+    match r.at { .Some(v) => v.str_or(fallback), .None => fallback.clone() }
+}
+
+pub fn Ref.as_u64(r: Ref) -> Option<u64> {
+    match r.at { .Some(v) => v.as_u64(), .None => .None }
+}
+
+pub fn Ref.as_i64(r: Ref) -> Option<i64> {
+    match r.at { .Some(v) => v.as_i64(), .None => .None }
+}
+
+pub fn Ref.as_f64(r: Ref) -> Option<f64> {
+    match r.at { .Some(v) => v.as_f64(), .None => .None }
+}
+
+pub fn Ref.as_array(r: Ref) -> Option<view Vec<Value>> from { r } {
+    match r.at { .Some(v) => v.as_array(), .None => .None }
+}
+
+pub fn Ref.as_object(r: Ref) -> Option<view Object> from { r } {
+    match r.at { .Some(v) => v.as_object(), .None => .None }
+}
+
+pub fn Ref.len(r: Ref) -> u64 {
+    match r.at { .Some(v) => v.len(), .None => 0 }
+}

@@ -1,0 +1,67 @@
+namespace core_app.settings
+
+const DEFAULTS: str = r#"{
+    "onboardingCompleted":false,
+    "resolution":"1920x1080", "aspectRatio":"16:9", "posterSizeScale":1.05,
+    "fps":60, "frameGeneration":"off", "frameGenerationMode":"off", "frameGenerationTargetFps":0, "frameGenerationDisplayHz":0, "frameGenerationProfiles":{}, "upscaling":"off", "upscalingSharpness":10, "upscalingDenoise":0,
+    "maxBitrateMbps":75, "saveBandwidth":false, "recordingBitrateMbps":null,
+    "recordingResolution":"720p", "recordingFps":30, "streamClientMode":"native",
+    "replayBufferEnabled":false, "replayBufferSeconds":30, "replayBufferMemoryMiB":256,
+    "nativeVideoBackend":"auto", "nativeStreamerExecutablePath":"", "audioOutputDevice":"",
+    "windowsGpuDeviceId":"",
+    "nativeCloudGsyncMode":"auto", "nativeD3dFullscreenMode":"auto",
+    "nativeExternalRenderer":false, "transportMode":"nvst", "allianceWebrtcCompatibility":false, "webrtcCompatibilityMode":"auto", "showNativeStreamerStats":false,
+    "codec":"auto", "fallbackCodec":"auto", "decoderPreference":"auto",
+    "encoderPreference":"auto", "colorQuality":"8bit_420", "enableHdr":false, "region":"", "regionProviderIdpId":"", "providerRegions":{},
+    "suppressTenBitWarning":false,
+    "sessionProxyEnabled":false, "sessionProxyUrl":"", "clipboardPaste":false, "networkTest":false,
+    "suppressAwdlWhileStreaming":false,
+    "enableGyroscopeControls":false, "steamControllerCompatibilityMode":false,
+    "nativeCursorOverlay":true, "macPointerLockEnabled":true, "mouseSensitivity":1, "mouseAcceleration":1,
+    "shortcutToggleStats":"Ctrl+N", "shortcutTogglePointerLock":"F8",
+    "shortcutToggleFullscreen":"F11", "shortcutStopStream":"Ctrl+Shift+Q",
+    "shortcutToggleAntiAfk":"Ctrl+Shift+K", "shortcutToggleMicrophone":"Ctrl+Shift+M",
+    "shortcutScreenshot":"Ctrl+F11", "shortcutToggleRecording":"F12",
+    "shortcutSaveClip":"Ctrl+F12", "shortcutToggleFrameGeneration":"Ctrl+Shift+G",
+    "microphoneMode":"disabled", "microphoneDeviceId":"", "hideStreamButtons":false,
+    "muteWhenOutOfFocus":false, "backgroundStreamReminder":false,
+    "showAntiAfkIndicator":true, "antiAfkReminderEveryMinutes":15,
+    "antiAfkReminderDurationSeconds":5, "showStatsOnLaunch":false,
+    "statsOverlayPosition":"top-right", "hideServerSelector":false, "hideQueueSelector":false,
+    "desktopUiScale":1.0, "statsOverlayScale":1.0, "statsOverlayOpacity":85,
+    "themeAccentOverride":false,
+    "statsShowFps":true, "statsShowRegion":true, "statsShowPing":true,
+    "statsShowBitrate":true, "statsShowJitter":true, "statsShowDrops":true,
+    "statsShowPacketLoss":true, "statsShowDecode":true, "statsShowLatency":true,
+    "statsShowVideo":true, "statsShowClock":true, "statsShowGraphs":true,
+    "appAccentColor":"green", "appTheme":"auto", "appLanguage":"system", "themePack":"nocturne", "translucentUI":false,
+    "showTileLabels":true,
+    "controllerMode":true, "controllerModePromptDismissed":false, "forwardFlightControls":true,
+    "swapControllerAB":false,
+    "controllerLeftStickDeadzone":5, "controllerRightStickDeadzone":5,
+    "controllerVibrationIntensity":100, "controllerProfiles":{},
+    "reducedMotion":false, "uiSoundsEnabled":true, "confirmQuitWhenIdle":true,
+    "launchInConsoleMode":false, "startAsLastUsedAccount":false,
+    "desktopRailCollapsed":true, "desktopSidebarHover":true, "desktopBackground":"art",
+    "desktopBackgroundImage":"", "desktopBackgroundOpacity":30,
+    "switchToConsoleOnPad":false, "leaveConsoleOnPointer":true,
+    "autoFullScreen":true, "favoriteGameIds":[], "hiddenGameIds":[], "hdrNoticeShownGameIds":[], "gameCollections":[], "homeTileSizes":{}, "sessionCounterEnabled":false,
+    "showSessionReport":true, "showSessionTimeRemainingInStatsOverlay":false,
+    "sessionClockShowEveryMinutes":60, "sessionClockShowDurationSeconds":30,
+    "windowX":null, "windowY":null, "windowWidth":1400, "windowHeight":900, "keyboardLayout":"en-US",
+    "gameLanguage":"en_US", "enablePersistingInGameSettings":true, "enableL4S":false,
+    "identifyAsSteamDeck":false, "steamBigPictureMode":false,
+    "enableCloudGsync":false, "discordRichPresence":false,
+    "autoCheckForUpdates":true, "autoDownloadUpdates":false,
+    "allowEscapeToExitFullscreen":false, "lastSeenReleaseHighlightsVersion":"",
+    "videoShader":{"enabled":false,"sharpen":40,"saturation":100,"contrast":100,"brightness":100,"vibrance":0,"filmGrain":0},
+    "frameInterpolation":{"enabled":false,"factor":2,"quality":480}
+}"#
+
+/// Every setting with its default. A saved file never adds a key that is missing here.
+priv fn defaults() -> core_app.json.Object {
+    let values = core_app.json.literal(DEFAULTS).into_object() ?? core_app.json.Object.new()
+    values.put("updateChannel", core_app.json.string(core_app.version.update_channel(core_app.version.APPLICATION_VERSION)))
+    values.put(core_gfn.dlss.SETTING, core_gfn.dlss.default_overrides())
+    values
+}

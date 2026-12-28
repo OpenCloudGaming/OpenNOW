@@ -1,0 +1,534 @@
+/// Copies between Blood values and C memory. Written by tools/memgen.py; run it again instead
+/// of changing this file.
+namespace platform_linux.v4l2
+
+pub shareable extern service Memory {
+    fn load_capability(mut to: Capability, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_capability(to: u64, from: Capability, bytes: u64) -> u64 = "memcpy";
+    fn load_capability_all(@ptr mut to: [Capability], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_capability_all(to: u64, @ptr from: [Capability], bytes: u64) -> u64 = "memcpy";
+    fn load_format_description(mut to: FormatDescription, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_format_description(to: u64, from: FormatDescription, bytes: u64) -> u64 = "memcpy";
+    fn load_format_description_all(@ptr mut to: [FormatDescription], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_format_description_all(to: u64, @ptr from: [FormatDescription], bytes: u64) -> u64 = "memcpy";
+    fn load_pix_format(mut to: PixFormat, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_pix_format(to: u64, from: PixFormat, bytes: u64) -> u64 = "memcpy";
+    fn load_pix_format_all(@ptr mut to: [PixFormat], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_pix_format_all(to: u64, @ptr from: [PixFormat], bytes: u64) -> u64 = "memcpy";
+    fn load_plane_pix_format(mut to: PlanePixFormat, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_plane_pix_format(to: u64, from: PlanePixFormat, bytes: u64) -> u64 = "memcpy";
+    fn load_plane_pix_format_all(@ptr mut to: [PlanePixFormat], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_plane_pix_format_all(to: u64, @ptr from: [PlanePixFormat], bytes: u64) -> u64 = "memcpy";
+    fn load_pix_format_mplane(mut to: PixFormatMplane, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_pix_format_mplane(to: u64, from: PixFormatMplane, bytes: u64) -> u64 = "memcpy";
+    fn load_pix_format_mplane_all(@ptr mut to: [PixFormatMplane], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_pix_format_mplane_all(to: u64, @ptr from: [PixFormatMplane], bytes: u64) -> u64 = "memcpy";
+    fn load_request_buffers(mut to: RequestBuffers, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_request_buffers(to: u64, from: RequestBuffers, bytes: u64) -> u64 = "memcpy";
+    fn load_request_buffers_all(@ptr mut to: [RequestBuffers], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_request_buffers_all(to: u64, @ptr from: [RequestBuffers], bytes: u64) -> u64 = "memcpy";
+    fn load_plane(mut to: Plane, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_plane(to: u64, from: Plane, bytes: u64) -> u64 = "memcpy";
+    fn load_plane_all(@ptr mut to: [Plane], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_plane_all(to: u64, @ptr from: [Plane], bytes: u64) -> u64 = "memcpy";
+    fn load_timecode(mut to: Timecode, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_timecode(to: u64, from: Timecode, bytes: u64) -> u64 = "memcpy";
+    fn load_timecode_all(@ptr mut to: [Timecode], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_timecode_all(to: u64, @ptr from: [Timecode], bytes: u64) -> u64 = "memcpy";
+    fn load_buffer(mut to: Buffer, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_buffer(to: u64, from: Buffer, bytes: u64) -> u64 = "memcpy";
+    fn load_buffer_all(@ptr mut to: [Buffer], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_buffer_all(to: u64, @ptr from: [Buffer], bytes: u64) -> u64 = "memcpy";
+    fn load_event(mut to: Event, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_event(to: u64, from: Event, bytes: u64) -> u64 = "memcpy";
+    fn load_event_all(@ptr mut to: [Event], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_event_all(to: u64, @ptr from: [Event], bytes: u64) -> u64 = "memcpy";
+    fn load_event_subscription(mut to: EventSubscription, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_event_subscription(to: u64, from: EventSubscription, bytes: u64) -> u64 = "memcpy";
+    fn load_event_subscription_all(@ptr mut to: [EventSubscription], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_event_subscription_all(to: u64, @ptr from: [EventSubscription], bytes: u64) -> u64 = "memcpy";
+    fn load_decoder_command(mut to: DecoderCommand, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_decoder_command(to: u64, from: DecoderCommand, bytes: u64) -> u64 = "memcpy";
+    fn load_decoder_command_all(@ptr mut to: [DecoderCommand], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_decoder_command_all(to: u64, @ptr from: [DecoderCommand], bytes: u64) -> u64 = "memcpy";
+    fn load_selection(mut to: Selection, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_selection(to: u64, from: Selection, bytes: u64) -> u64 = "memcpy";
+    fn load_selection_all(@ptr mut to: [Selection], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_selection_all(to: u64, @ptr from: [Selection], bytes: u64) -> u64 = "memcpy";
+    fn load_frame_size_enum(mut to: FrameSizeEnum, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_frame_size_enum(to: u64, from: FrameSizeEnum, bytes: u64) -> u64 = "memcpy";
+    fn load_frame_size_enum_all(@ptr mut to: [FrameSizeEnum], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_frame_size_enum_all(to: u64, @ptr from: [FrameSizeEnum], bytes: u64) -> u64 = "memcpy";
+    fn load_media_topology(mut to: MediaTopology, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_media_topology(to: u64, from: MediaTopology, bytes: u64) -> u64 = "memcpy";
+    fn load_media_topology_all(@ptr mut to: [MediaTopology], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_media_topology_all(to: u64, @ptr from: [MediaTopology], bytes: u64) -> u64 = "memcpy";
+    fn load_media_interface(mut to: MediaInterface, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_media_interface(to: u64, from: MediaInterface, bytes: u64) -> u64 = "memcpy";
+    fn load_media_interface_all(@ptr mut to: [MediaInterface], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_media_interface_all(to: u64, @ptr from: [MediaInterface], bytes: u64) -> u64 = "memcpy";
+}
+
+pub fn Capability.load(address: u64) -> Capability needs { Memory } {
+    let out = Capability {}
+    if address != 0 { let _ = Memory.load_capability(mut out, address, std.mem.size_of<Capability>()) }
+    out
+}
+
+pub fn Capability.load_all(address: u64, count: u64) -> Vec<Capability> needs { Memory } {
+    let out: Vec<Capability> = Vec.filled<Capability>(if address == 0 { 0 } else { count }, Capability {})
+    if out.len() > 0 { let _ = Memory.load_capability_all(mut out.view_of_mut(), address, count * std.mem.size_of<Capability>()) }
+    out
+}
+
+pub fn Capability.store(x: Capability, address: u64) needs { Memory } {
+    let _ = Memory.store_capability(address, x, std.mem.size_of<Capability>())
+}
+
+pub fn Capability.put(x: Capability, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<Capability>())
+    x.store(address)
+    address
+}
+
+pub fn Capability.put_all(xs: [Capability], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<Capability>())
+    let _ = Memory.store_capability_all(address, xs, xs.len() * std.mem.size_of<Capability>())
+    address
+}
+
+pub fn FormatDescription.load(address: u64) -> FormatDescription needs { Memory } {
+    let out = FormatDescription {}
+    if address != 0 { let _ = Memory.load_format_description(mut out, address, std.mem.size_of<FormatDescription>()) }
+    out
+}
+
+pub fn FormatDescription.load_all(address: u64, count: u64) -> Vec<FormatDescription> needs { Memory } {
+    let out: Vec<FormatDescription> = Vec.filled<FormatDescription>(if address == 0 { 0 } else { count }, FormatDescription {})
+    if out.len() > 0 { let _ = Memory.load_format_description_all(mut out.view_of_mut(), address, count * std.mem.size_of<FormatDescription>()) }
+    out
+}
+
+pub fn FormatDescription.store(x: FormatDescription, address: u64) needs { Memory } {
+    let _ = Memory.store_format_description(address, x, std.mem.size_of<FormatDescription>())
+}
+
+pub fn FormatDescription.put(x: FormatDescription, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<FormatDescription>())
+    x.store(address)
+    address
+}
+
+pub fn FormatDescription.put_all(xs: [FormatDescription], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<FormatDescription>())
+    let _ = Memory.store_format_description_all(address, xs, xs.len() * std.mem.size_of<FormatDescription>())
+    address
+}
+
+pub fn PixFormat.load(address: u64) -> PixFormat needs { Memory } {
+    let out = PixFormat {}
+    if address != 0 { let _ = Memory.load_pix_format(mut out, address, std.mem.size_of<PixFormat>()) }
+    out
+}
+
+pub fn PixFormat.load_all(address: u64, count: u64) -> Vec<PixFormat> needs { Memory } {
+    let out: Vec<PixFormat> = Vec.filled<PixFormat>(if address == 0 { 0 } else { count }, PixFormat {})
+    if out.len() > 0 { let _ = Memory.load_pix_format_all(mut out.view_of_mut(), address, count * std.mem.size_of<PixFormat>()) }
+    out
+}
+
+pub fn PixFormat.store(x: PixFormat, address: u64) needs { Memory } {
+    let _ = Memory.store_pix_format(address, x, std.mem.size_of<PixFormat>())
+}
+
+pub fn PixFormat.put(x: PixFormat, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PixFormat>())
+    x.store(address)
+    address
+}
+
+pub fn PixFormat.put_all(xs: [PixFormat], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PixFormat>())
+    let _ = Memory.store_pix_format_all(address, xs, xs.len() * std.mem.size_of<PixFormat>())
+    address
+}
+
+pub fn PlanePixFormat.load(address: u64) -> PlanePixFormat needs { Memory } {
+    let out = PlanePixFormat {}
+    if address != 0 { let _ = Memory.load_plane_pix_format(mut out, address, std.mem.size_of<PlanePixFormat>()) }
+    out
+}
+
+pub fn PlanePixFormat.load_all(address: u64, count: u64) -> Vec<PlanePixFormat> needs { Memory } {
+    let out: Vec<PlanePixFormat> = Vec.filled<PlanePixFormat>(if address == 0 { 0 } else { count }, PlanePixFormat {})
+    if out.len() > 0 { let _ = Memory.load_plane_pix_format_all(mut out.view_of_mut(), address, count * std.mem.size_of<PlanePixFormat>()) }
+    out
+}
+
+pub fn PlanePixFormat.store(x: PlanePixFormat, address: u64) needs { Memory } {
+    let _ = Memory.store_plane_pix_format(address, x, std.mem.size_of<PlanePixFormat>())
+}
+
+pub fn PlanePixFormat.put(x: PlanePixFormat, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PlanePixFormat>())
+    x.store(address)
+    address
+}
+
+pub fn PlanePixFormat.put_all(xs: [PlanePixFormat], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PlanePixFormat>())
+    let _ = Memory.store_plane_pix_format_all(address, xs, xs.len() * std.mem.size_of<PlanePixFormat>())
+    address
+}
+
+pub fn PixFormatMplane.load(address: u64) -> PixFormatMplane needs { Memory } {
+    let out = PixFormatMplane {}
+    if address != 0 { let _ = Memory.load_pix_format_mplane(mut out, address, std.mem.size_of<PixFormatMplane>()) }
+    out
+}
+
+pub fn PixFormatMplane.load_all(address: u64, count: u64) -> Vec<PixFormatMplane> needs { Memory } {
+    let out: Vec<PixFormatMplane> = Vec.filled<PixFormatMplane>(if address == 0 { 0 } else { count }, PixFormatMplane {})
+    if out.len() > 0 { let _ = Memory.load_pix_format_mplane_all(mut out.view_of_mut(), address, count * std.mem.size_of<PixFormatMplane>()) }
+    out
+}
+
+pub fn PixFormatMplane.store(x: PixFormatMplane, address: u64) needs { Memory } {
+    let _ = Memory.store_pix_format_mplane(address, x, std.mem.size_of<PixFormatMplane>())
+}
+
+pub fn PixFormatMplane.put(x: PixFormatMplane, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PixFormatMplane>())
+    x.store(address)
+    address
+}
+
+pub fn PixFormatMplane.put_all(xs: [PixFormatMplane], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PixFormatMplane>())
+    let _ = Memory.store_pix_format_mplane_all(address, xs, xs.len() * std.mem.size_of<PixFormatMplane>())
+    address
+}
+
+pub fn RequestBuffers.load(address: u64) -> RequestBuffers needs { Memory } {
+    let out = RequestBuffers {}
+    if address != 0 { let _ = Memory.load_request_buffers(mut out, address, std.mem.size_of<RequestBuffers>()) }
+    out
+}
+
+pub fn RequestBuffers.load_all(address: u64, count: u64) -> Vec<RequestBuffers> needs { Memory } {
+    let out: Vec<RequestBuffers> = Vec.filled<RequestBuffers>(if address == 0 { 0 } else { count }, RequestBuffers {})
+    if out.len() > 0 { let _ = Memory.load_request_buffers_all(mut out.view_of_mut(), address, count * std.mem.size_of<RequestBuffers>()) }
+    out
+}
+
+pub fn RequestBuffers.store(x: RequestBuffers, address: u64) needs { Memory } {
+    let _ = Memory.store_request_buffers(address, x, std.mem.size_of<RequestBuffers>())
+}
+
+pub fn RequestBuffers.put(x: RequestBuffers, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<RequestBuffers>())
+    x.store(address)
+    address
+}
+
+pub fn RequestBuffers.put_all(xs: [RequestBuffers], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<RequestBuffers>())
+    let _ = Memory.store_request_buffers_all(address, xs, xs.len() * std.mem.size_of<RequestBuffers>())
+    address
+}
+
+pub fn Plane.load(address: u64) -> Plane needs { Memory } {
+    let out = Plane {}
+    if address != 0 { let _ = Memory.load_plane(mut out, address, std.mem.size_of<Plane>()) }
+    out
+}
+
+pub fn Plane.load_all(address: u64, count: u64) -> Vec<Plane> needs { Memory } {
+    let out: Vec<Plane> = Vec.filled<Plane>(if address == 0 { 0 } else { count }, Plane {})
+    if out.len() > 0 { let _ = Memory.load_plane_all(mut out.view_of_mut(), address, count * std.mem.size_of<Plane>()) }
+    out
+}
+
+pub fn Plane.store(x: Plane, address: u64) needs { Memory } {
+    let _ = Memory.store_plane(address, x, std.mem.size_of<Plane>())
+}
+
+pub fn Plane.put(x: Plane, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<Plane>())
+    x.store(address)
+    address
+}
+
+pub fn Plane.put_all(xs: [Plane], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<Plane>())
+    let _ = Memory.store_plane_all(address, xs, xs.len() * std.mem.size_of<Plane>())
+    address
+}
+
+pub fn Timecode.load(address: u64) -> Timecode needs { Memory } {
+    let out = Timecode {}
+    if address != 0 { let _ = Memory.load_timecode(mut out, address, std.mem.size_of<Timecode>()) }
+    out
+}
+
+pub fn Timecode.load_all(address: u64, count: u64) -> Vec<Timecode> needs { Memory } {
+    let out: Vec<Timecode> = Vec.filled<Timecode>(if address == 0 { 0 } else { count }, Timecode {})
+    if out.len() > 0 { let _ = Memory.load_timecode_all(mut out.view_of_mut(), address, count * std.mem.size_of<Timecode>()) }
+    out
+}
+
+pub fn Timecode.store(x: Timecode, address: u64) needs { Memory } {
+    let _ = Memory.store_timecode(address, x, std.mem.size_of<Timecode>())
+}
+
+pub fn Timecode.put(x: Timecode, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<Timecode>())
+    x.store(address)
+    address
+}
+
+pub fn Timecode.put_all(xs: [Timecode], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<Timecode>())
+    let _ = Memory.store_timecode_all(address, xs, xs.len() * std.mem.size_of<Timecode>())
+    address
+}
+
+pub fn Buffer.load(address: u64) -> Buffer needs { Memory } {
+    let out = Buffer {}
+    if address != 0 { let _ = Memory.load_buffer(mut out, address, std.mem.size_of<Buffer>()) }
+    out
+}
+
+pub fn Buffer.load_all(address: u64, count: u64) -> Vec<Buffer> needs { Memory } {
+    let out: Vec<Buffer> = Vec.filled<Buffer>(if address == 0 { 0 } else { count }, Buffer {})
+    if out.len() > 0 { let _ = Memory.load_buffer_all(mut out.view_of_mut(), address, count * std.mem.size_of<Buffer>()) }
+    out
+}
+
+pub fn Buffer.store(x: Buffer, address: u64) needs { Memory } {
+    let _ = Memory.store_buffer(address, x, std.mem.size_of<Buffer>())
+}
+
+pub fn Buffer.put(x: Buffer, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<Buffer>())
+    x.store(address)
+    address
+}
+
+pub fn Buffer.put_all(xs: [Buffer], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<Buffer>())
+    let _ = Memory.store_buffer_all(address, xs, xs.len() * std.mem.size_of<Buffer>())
+    address
+}
+
+pub fn Event.load(address: u64) -> Event needs { Memory } {
+    let out = Event {}
+    if address != 0 { let _ = Memory.load_event(mut out, address, std.mem.size_of<Event>()) }
+    out
+}
+
+pub fn Event.load_all(address: u64, count: u64) -> Vec<Event> needs { Memory } {
+    let out: Vec<Event> = Vec.filled<Event>(if address == 0 { 0 } else { count }, Event {})
+    if out.len() > 0 { let _ = Memory.load_event_all(mut out.view_of_mut(), address, count * std.mem.size_of<Event>()) }
+    out
+}
+
+pub fn Event.store(x: Event, address: u64) needs { Memory } {
+    let _ = Memory.store_event(address, x, std.mem.size_of<Event>())
+}
+
+pub fn Event.put(x: Event, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<Event>())
+    x.store(address)
+    address
+}
+
+pub fn Event.put_all(xs: [Event], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<Event>())
+    let _ = Memory.store_event_all(address, xs, xs.len() * std.mem.size_of<Event>())
+    address
+}
+
+pub fn EventSubscription.load(address: u64) -> EventSubscription needs { Memory } {
+    let out = EventSubscription {}
+    if address != 0 { let _ = Memory.load_event_subscription(mut out, address, std.mem.size_of<EventSubscription>()) }
+    out
+}
+
+pub fn EventSubscription.load_all(address: u64, count: u64) -> Vec<EventSubscription> needs { Memory } {
+    let out: Vec<EventSubscription> = Vec.filled<EventSubscription>(if address == 0 { 0 } else { count }, EventSubscription {})
+    if out.len() > 0 { let _ = Memory.load_event_subscription_all(mut out.view_of_mut(), address, count * std.mem.size_of<EventSubscription>()) }
+    out
+}
+
+pub fn EventSubscription.store(x: EventSubscription, address: u64) needs { Memory } {
+    let _ = Memory.store_event_subscription(address, x, std.mem.size_of<EventSubscription>())
+}
+
+pub fn EventSubscription.put(x: EventSubscription, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<EventSubscription>())
+    x.store(address)
+    address
+}
+
+pub fn EventSubscription.put_all(xs: [EventSubscription], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<EventSubscription>())
+    let _ = Memory.store_event_subscription_all(address, xs, xs.len() * std.mem.size_of<EventSubscription>())
+    address
+}
+
+pub fn DecoderCommand.load(address: u64) -> DecoderCommand needs { Memory } {
+    let out = DecoderCommand {}
+    if address != 0 { let _ = Memory.load_decoder_command(mut out, address, std.mem.size_of<DecoderCommand>()) }
+    out
+}
+
+pub fn DecoderCommand.load_all(address: u64, count: u64) -> Vec<DecoderCommand> needs { Memory } {
+    let out: Vec<DecoderCommand> = Vec.filled<DecoderCommand>(if address == 0 { 0 } else { count }, DecoderCommand {})
+    if out.len() > 0 { let _ = Memory.load_decoder_command_all(mut out.view_of_mut(), address, count * std.mem.size_of<DecoderCommand>()) }
+    out
+}
+
+pub fn DecoderCommand.store(x: DecoderCommand, address: u64) needs { Memory } {
+    let _ = Memory.store_decoder_command(address, x, std.mem.size_of<DecoderCommand>())
+}
+
+pub fn DecoderCommand.put(x: DecoderCommand, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<DecoderCommand>())
+    x.store(address)
+    address
+}
+
+pub fn DecoderCommand.put_all(xs: [DecoderCommand], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<DecoderCommand>())
+    let _ = Memory.store_decoder_command_all(address, xs, xs.len() * std.mem.size_of<DecoderCommand>())
+    address
+}
+
+pub fn Selection.load(address: u64) -> Selection needs { Memory } {
+    let out = Selection {}
+    if address != 0 { let _ = Memory.load_selection(mut out, address, std.mem.size_of<Selection>()) }
+    out
+}
+
+pub fn Selection.load_all(address: u64, count: u64) -> Vec<Selection> needs { Memory } {
+    let out: Vec<Selection> = Vec.filled<Selection>(if address == 0 { 0 } else { count }, Selection {})
+    if out.len() > 0 { let _ = Memory.load_selection_all(mut out.view_of_mut(), address, count * std.mem.size_of<Selection>()) }
+    out
+}
+
+pub fn Selection.store(x: Selection, address: u64) needs { Memory } {
+    let _ = Memory.store_selection(address, x, std.mem.size_of<Selection>())
+}
+
+pub fn Selection.put(x: Selection, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<Selection>())
+    x.store(address)
+    address
+}
+
+pub fn Selection.put_all(xs: [Selection], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<Selection>())
+    let _ = Memory.store_selection_all(address, xs, xs.len() * std.mem.size_of<Selection>())
+    address
+}
+
+pub fn FrameSizeEnum.load(address: u64) -> FrameSizeEnum needs { Memory } {
+    let out = FrameSizeEnum {}
+    if address != 0 { let _ = Memory.load_frame_size_enum(mut out, address, std.mem.size_of<FrameSizeEnum>()) }
+    out
+}
+
+pub fn FrameSizeEnum.load_all(address: u64, count: u64) -> Vec<FrameSizeEnum> needs { Memory } {
+    let out: Vec<FrameSizeEnum> = Vec.filled<FrameSizeEnum>(if address == 0 { 0 } else { count }, FrameSizeEnum {})
+    if out.len() > 0 { let _ = Memory.load_frame_size_enum_all(mut out.view_of_mut(), address, count * std.mem.size_of<FrameSizeEnum>()) }
+    out
+}
+
+pub fn FrameSizeEnum.store(x: FrameSizeEnum, address: u64) needs { Memory } {
+    let _ = Memory.store_frame_size_enum(address, x, std.mem.size_of<FrameSizeEnum>())
+}
+
+pub fn FrameSizeEnum.put(x: FrameSizeEnum, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<FrameSizeEnum>())
+    x.store(address)
+    address
+}
+
+pub fn FrameSizeEnum.put_all(xs: [FrameSizeEnum], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<FrameSizeEnum>())
+    let _ = Memory.store_frame_size_enum_all(address, xs, xs.len() * std.mem.size_of<FrameSizeEnum>())
+    address
+}
+
+pub fn MediaTopology.load(address: u64) -> MediaTopology needs { Memory } {
+    let out = MediaTopology {}
+    if address != 0 { let _ = Memory.load_media_topology(mut out, address, std.mem.size_of<MediaTopology>()) }
+    out
+}
+
+pub fn MediaTopology.load_all(address: u64, count: u64) -> Vec<MediaTopology> needs { Memory } {
+    let out: Vec<MediaTopology> = Vec.filled<MediaTopology>(if address == 0 { 0 } else { count }, MediaTopology {})
+    if out.len() > 0 { let _ = Memory.load_media_topology_all(mut out.view_of_mut(), address, count * std.mem.size_of<MediaTopology>()) }
+    out
+}
+
+pub fn MediaTopology.store(x: MediaTopology, address: u64) needs { Memory } {
+    let _ = Memory.store_media_topology(address, x, std.mem.size_of<MediaTopology>())
+}
+
+pub fn MediaTopology.put(x: MediaTopology, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<MediaTopology>())
+    x.store(address)
+    address
+}
+
+pub fn MediaTopology.put_all(xs: [MediaTopology], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<MediaTopology>())
+    let _ = Memory.store_media_topology_all(address, xs, xs.len() * std.mem.size_of<MediaTopology>())
+    address
+}
+
+pub fn MediaInterface.load(address: u64) -> MediaInterface needs { Memory } {
+    let out = MediaInterface {}
+    if address != 0 { let _ = Memory.load_media_interface(mut out, address, std.mem.size_of<MediaInterface>()) }
+    out
+}
+
+pub fn MediaInterface.load_all(address: u64, count: u64) -> Vec<MediaInterface> needs { Memory } {
+    let out: Vec<MediaInterface> = Vec.filled<MediaInterface>(if address == 0 { 0 } else { count }, MediaInterface {})
+    if out.len() > 0 { let _ = Memory.load_media_interface_all(mut out.view_of_mut(), address, count * std.mem.size_of<MediaInterface>()) }
+    out
+}
+
+pub fn MediaInterface.store(x: MediaInterface, address: u64) needs { Memory } {
+    let _ = Memory.store_media_interface(address, x, std.mem.size_of<MediaInterface>())
+}
+
+pub fn MediaInterface.put(x: MediaInterface, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<MediaInterface>())
+    x.store(address)
+    address
+}
+
+pub fn MediaInterface.put_all(xs: [MediaInterface], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<MediaInterface>())
+    let _ = Memory.store_media_interface_all(address, xs, xs.len() * std.mem.size_of<MediaInterface>())
+    address
+}

@@ -1,0 +1,236 @@
+namespace webrtc.rtp
+
+priv const SENT_AT: u64 = 1_700_000_000_123_456_789
+
+priv fn report(ssrc: u32) -> ReceptionReport {
+    ReceptionReport { ssrc: Ssrc.new(ssrc), fraction_lost: 3, packets_lost: 1234, max_seq: 4000, jitter: 5, last_sr_time: 12, last_sr_delay: 1 }
+}
+
+priv fn rr(ssrc: u32) -> Rtcp { .ReceiverReport(ReceiverReport { sender_ssrc: Ssrc.new(42), reports: [report(ssrc)] }) }
+
+priv fn sr(ssrc: u32, ntp_time: u64) -> Rtcp {
+    .SenderReport(SenderReport {
+        sender_info: SenderInfo { ssrc: Ssrc.new(ssrc), ntp_time, rtp_time: webrtc.media.MediaTime.from_secs(4), sender_packet_count: 5, sender_octet_count: 6 }
+        reports: [report(2)]
+    })
+}
+
+priv fn queue_of(move items: Vec<Rtcp>) -> std.VecDeque<Rtcp> {
+    let q: std.VecDeque<Rtcp> = std.VecDeque.new()
+    for r in move items { q.push_back(move r) }
+    q
+}
+
+priv fn rtcp_bytes(mut q: std.VecDeque<Rtcp>, max: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled(max, 0)
+    let n = Rtcp.write_packet(mut q, mut buf)
+    buf.truncate(n)
+    buf
+}
+
+priv fn read(buf: [u8]) -> std.VecDeque<Rtcp> {
+    let q: std.VecDeque<Rtcp> = std.VecDeque.new()
+    Rtcp.read_packet(buf, mut q)
+    q
+}
+
+test "padding of rtcp" {
+    let q = queue_of([.Twcc(Twcc {
+        sender_ssrc: Ssrc.new(1), base_seq: 82, status_count: 3, reference_time: 25, feedback_count: 17
+        chunks: [.Run { status: .ReceivedSmallDelta, count: 3 }], delta: [.Small(0x7c), .Small(0x93), .Small(0x84)]
+    })])
+    assert rtcp_bytes(mut q, 1500) == [
+        0xaf, 0xcd, 0x00, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x52, 0x00, 0x03, 0x00, 0x00, 0x19, 0x11,
+        0x20, 0x03, 0x7c, 0x93, 0x84, 0x00, 0x00, 0x03,
+    ]
+}
+
+test "pack sr 4 rr" {
+    let q = queue_of([rr(3), rr(4), rr(5), sr(1, SENT_AT)])
+    pack(mut q, 350)
+    assert q.len() == 1
+    let .Some(.SenderReport(v)) = q.pop_front() else { assert false; return }
+    assert v.reports == [report(2), report(3), report(4), report(5)]
+}
+
+test "pack 4 rr" {
+    let q = queue_of([rr(1), rr(2), rr(3), rr(4)])
+    pack(mut q, 350)
+    assert q.len() == 1
+    let .Some(.ReceiverReport(v)) = q.pop_front() else { assert false; return }
+    assert v.reports == [report(1), report(2), report(3), report(4)]
+}
+
+test "roundtrip sr rr" {
+    let q = queue_of([sr(1, SENT_AT), rr(3), rr(4), rr(5)])
+    let parsed = read(rtcp_bytes(mut q, 1360))
+    assert parsed.len() == 1
+    let .Some(.SenderReport(v)) = parsed.pop_front() else { assert false; return }
+    let then = v.sender_info.ntp_time
+    assert webrtc.since(SENT_AT, then) < webrtc.NS_PER_MS && webrtc.since(then, SENT_AT) < webrtc.NS_PER_MS
+    let want = queue_of([sr(1, then), rr(3), rr(4), rr(5)])
+    pack(mut want, 1400)
+    assert want.pop_front() == .Some(.SenderReport(v))
+    assert want.is_empty()
+}
+
+test "fuzz failures" {
+    let cases: Vec<Vec<u8>> = [
+        [133, 201, 0, 0],
+        [191, 202, 54, 74],
+        [166, 202, 0, 2, 218, 54, 214, 222, 160, 2, 146, 0, 251],
+        [
+            151, 203, 0, 40, 88, 236, 217, 19, 82, 62, 73, 84, 112, 252, 69, 78, 38, 72, 43, 4, 21, 136, 90, 29, 89, 70, 90, 196, 149, 168,
+            54, 1, 57, 16, 128, 8, 53, 172, 192, 248, 175, 7, 92, 54, 82, 153, 179, 204, 181, 64, 94, 211, 67, 77, 110, 252, 181, 18, 53,
+            48, 180, 179, 205, 234, 139, 61, 179, 54, 19, 120, 79, 119, 232, 208, 210, 73, 78, 28, 242, 156, 242, 239, 19, 246, 183, 10, 49,
+            114, 216, 64, 105, 161, 50, 99, 156, 113, 153, 90, 207, 53, 145, 96, 158, 198, 224, 114, 9, 20, 30, 156, 220, 56, 151, 216, 164,
+            129, 156, 40, 85, 70, 189, 210, 146, 242, 242, 55, 70, 144, 113, 9, 44, 74, 22, 123, 180, 153, 18, 88, 1, 185, 85, 227, 200, 62,
+            53, 142, 89, 28, 37, 128, 223, 36, 248, 117, 26, 182, 173, 112, 42, 1, 2, 117, 203, 114, 179,
+        ],
+        [
+            150, 202, 0, 54, 0, 149, 201, 0, 0, 138, 201, 0, 0, 152, 201, 0, 0, 151, 201, 0, 0, 150, 201, 0, 0, 141, 201, 0, 0, 159, 201, 0,
+            0, 150, 201, 0, 0, 159, 201, 0, 0, 134, 201, 0, 0, 143, 201, 0, 0, 162, 201, 0, 0, 166, 201, 0, 0, 177, 201, 0, 0, 182, 201, 0,
+            0, 131, 201, 0, 0, 164, 201, 0, 0, 133, 201, 0, 0, 143, 201, 0, 0, 174, 201, 0, 0, 186, 201, 0, 0, 165, 201, 0, 0, 173, 201, 0,
+            0, 186, 201, 0, 0, 166, 201, 0, 0, 159, 201, 0, 0, 158, 201, 0, 0, 190, 201, 0, 0, 156, 201, 0, 0, 147, 201, 0, 0, 169, 201, 0,
+            0, 135, 201, 0, 0, 148, 201, 0, 0, 132, 201, 0, 0, 138, 201, 0, 0, 162, 201, 0, 0, 185, 201, 0, 0, 157, 201, 0, 0, 183, 201, 0,
+            0, 145, 201, 0, 0, 130, 201, 0, 0, 183, 201, 0, 0, 152, 201, 0, 0, 153, 201, 0, 0, 154, 201, 0, 0, 138, 201, 0, 0, 148, 201, 0,
+            0, 158, 201, 0, 0, 156, 201, 0, 0, 181, 201, 0, 0, 173, 201, 0, 0, 171, 201, 0, 0, 169, 201, 0, 0, 167, 201, 41, 216,
+        ],
+        [
+            143, 205, 0, 8, 143, 93, 208, 93, 201, 4, 131, 131, 131, 3, 0, 143, 1, 143, 0, 143, 0, 80, 143, 231, 231, 0, 143, 181, 202, 0,
+            143, 236, 242, 0, 238, 21,
+        ],
+    ]
+    for c in cases {
+        for n in 0..=c.len() { assert read(c[..n]).len() <= n / 4 }
+    }
+}
+
+test "lists from iter" {
+    let items: Vec<u32> = []
+    for i in 0..66u32 { items.push(i) }
+    let lists = split_reports(items)
+    assert lists.len() == 3
+    assert lists[0].len() == 31
+    assert lists[1].len() == 31
+    assert lists[2].len() == 4
+}
+
+test "a full list keeps every entry" {
+    let into: Vec<u64> = []
+    let from: Vec<u64> = []
+    for i in 1..=31u64 { from.push(i) }
+    assert take_reports(mut into, mut from, 100, { _ => 1 })
+    assert from.is_empty()
+    let sum: u64 = 0
+    for i in into { sum += i }
+    assert sum == 496
+}
+
+test "app specific feedback passes through rtcpfb" {
+    let q = queue_of([.AppSpecificFeedback(AppSpecificFeedback { sender_ssrc: Ssrc.new(100), media_ssrc: Ssrc.new(200), payload: [0xDE, 0xAD, 0xBE, 0xEF] })])
+    let out = RtcpFb.from_rtcp(mut q)
+    assert out.len() == 1
+    assert out[0] is .AppSpecificFeedback(_)
+    assert out[0].ssrc() == Ssrc.new(200)
+}
+
+test "app specific feedback write and parse round trip" {
+    let fb = Rtcp.AppSpecificFeedback(AppSpecificFeedback { sender_ssrc: Ssrc.new(1001), media_ssrc: Ssrc.new(2002), payload: [1, 0, 0, 0x44, 0xAA, 0xBB, 0xCC, 0xDD] })
+    let q = queue_of([fb.clone()])
+    let parsed = read(rtcp_bytes(mut q, 256))
+    assert parsed.len() == 1
+    assert parsed.pop_front() == .Some(fb)
+}
+
+test "app specific feedback is not confused with remb" {
+    let q = queue_of([.AppSpecificFeedback(AppSpecificFeedback { sender_ssrc: Ssrc.new(42), media_ssrc: Ssrc.new(0), payload: [1, 2, 3, 4] })])
+    let parsed = read(rtcp_bytes(mut q, 256))
+    assert parsed.len() == 1
+    let .Some(first) = parsed.pop_front() else { assert false; return }
+    assert first is .AppSpecificFeedback(_)
+}
+
+priv fn app_bytes(payload: [u8]) -> Vec<u8> {
+    let q = queue_of([.AppSpecificFeedback(AppSpecificFeedback { sender_ssrc: Ssrc.new(100), media_ssrc: Ssrc.new(200), payload: payload.to_vec() })])
+    rtcp_bytes(mut q, 256)
+}
+
+test "app specific feedback pads and stays whole" {
+    let out = app_bytes([0xAA, 0xBB, 0xCC])
+    assert out.len() == 16
+    assert out[1] == 206
+    let .Some(p) = AppSpecificFeedback.parse(out[4..]) else { assert false; return }
+    assert p == AppSpecificFeedback { sender_ssrc: Ssrc.new(100), media_ssrc: Ssrc.new(200), payload: [0xAA, 0xBB, 0xCC, 0] }
+    let empty = app_bytes([])
+    assert empty.len() == 12
+    let .Some(e) = AppSpecificFeedback.parse(empty[4..]) else { assert false; return }
+    assert e.payload.is_empty()
+    assert AppSpecificFeedback.parse([0, 0, 0, 0, 0, 0, 0]).is_none()
+}
+
+test "sdes size matches what is written" {
+    let buf: Vec<u8> = Vec.filled(1500, 0)
+    let name = ""
+    for i in 1..=255u64 {
+        name.push("a")
+        let s = Sdes { ssrc: Ssrc.new(1), values: [(.Cname, name.clone())] }
+        assert s.write(mut buf, 0) == s.word_size() * 4
+    }
+}
+
+test "cname there and back" {
+    let s = Sdes { ssrc: Ssrc.new(1), values: [(.Cname, "abc123")] }
+    let buf: Vec<u8> = Vec.filled(50, 0)
+    let n = s.write(mut buf, 0)
+    assert Sdes.parse(buf[..n]) == .Some(s)
+}
+
+test "nack entry names full sequence numbers" {
+    let entry = NackEntry { pid: (65_536u32 - 100).to_u16(), blp: 0b1000_0000_0000_1001 }
+    let out: Vec<SeqNo> = []
+    entry.seq_nos_into(SeqNo.new(65_536 * 3 + 10), mut out)
+    assert out == [SeqNo.new(196508), SeqNo.new(196509), SeqNo.new(196512), SeqNo.new(196524)]
+}
+
+priv const REMB: [u8; 24] = [143, 206, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 82, 69, 77, 66, 1, 26, 32, 223, 72, 116, 237, 22]
+
+priv fn remb_bytes(r: Remb) -> Vec<u8> {
+    let q = queue_of([.Remb(r.clone())])
+    rtcp_bytes(mut q, 1500)
+}
+
+test "remb marshals and unmarshals" {
+    let remb = Remb { sender_ssrc: Ssrc.new(1), bitrate: 8927168.0, ssrcs: [1215622422] }
+    assert remb_bytes(remb)[..] == REMB[..]
+    let .Some(p) = Remb.parse(REMB[4..]) else { assert false; return }
+    assert p == remb
+    assert p.bitrate == 8927168.0
+}
+
+test "remb rounds the bitrate down" {
+    let .Some(p) = Remb.parse(REMB[4..]) else { assert false; return }
+    let r = p.clone()
+    r.bitrate -= 1.0
+    let out = remb_bytes(r)
+    assert out == [143, 206, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0, 82, 69, 77, 66, 1, 26, 32, 222, 72, 116, 237, 22]
+    let .Some(again) = Remb.parse(out[4..]) else { assert false; return }
+    assert again.bitrate == 8927104.0
+}
+
+test "remb overflow" {
+    let top: Vec<u8> = [143, 206, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 82, 69, 77, 66, 0, 255, 255, 255]
+    assert remb_bytes(Remb { sender_ssrc: Ssrc.new(0), bitrate: std.f32.from_bits(0x7F7F_FFFF), ssrcs: [] }) == top
+    let .Some(p) = Remb.parse(top[4..]) else { assert false; return }
+    assert p.bitrate.to_bits() == 0x67FF_FFC0
+    assert remb_bytes(p) == top
+    let one_more: Vec<u8> = [143, 206, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 82, 69, 77, 66, 0, 188, 0, 0]
+    let .Some(q) = Remb.parse(one_more[4..]) else { assert false; return }
+    assert q.bitrate.to_bits() == 0x6280_0000
+}
+
+test "remb that counts more streams than it has is not remb" {
+    let short = REMB[4..].to_vec()
+    short[12] = 2
+    assert Remb.parse(short).is_none()
+}

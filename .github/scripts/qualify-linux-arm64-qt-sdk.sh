@@ -101,7 +101,7 @@ cmake -G Ninja -S "$repo/opennow-qt" -B "$root/app-build" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$app" -DCMAKE_INSTALL_LIBDIR=lib \
   "-DCMAKE_PREFIX_PATH=$qt;$sdl" "-DQt6_DIR=$qt/lib/cmake/Qt6" "-DSDL3_DIR=$sdl/lib/cmake/SDL3" \
   -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF \
-  -DBUILD_TESTING=OFF -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY=
+  -DBUILD_TESTING=OFF -DOPENNOW_BLOOD_BACKEND=OFF -DOPENNOW_UPDATE_ED25519_PUBLIC_KEY=
 python3 "$audit" cache "$root/app-build/CMakeCache.txt" "$qt" "$sdl"
 OPENNOW_FFMPEG_ARCHIVE="$archive" CARGO_BUILD_JOBS=2 \
   taskset --cpu-list "$cpus" cmake --build "$root/app-build" --parallel "$jobs"

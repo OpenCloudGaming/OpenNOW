@@ -150,7 +150,9 @@ struct Peer {
     controlling_checks: bool,
     controlled_checks: bool,
     last_ice_response: Option<(Vec<u8>, SocketAddr)>,
+    last_ice_request: Option<[u8; 12]>,
     drop_ice_responses: bool,
+    last_rtp: Option<(u8, u16)>,
 }
 
 impl Peer {
@@ -322,7 +324,9 @@ impl Peer {
             controlling_checks: false,
             controlled_checks: false,
             last_ice_response: None,
+            last_ice_request: None,
             drop_ice_responses: false,
+            last_rtp: None,
         };
         peer.until(|peer| peer.connected && peer.input_ready);
         peer
@@ -352,6 +356,10 @@ impl Peer {
                             continue;
                         }
                         self.rtp_transmits += 1;
+                        self.last_rtp = Some((
+                            packet.contents[1] & 0x7f,
+                            u16::from_be_bytes([packet.contents[2], packet.contents[3]]),
+                        ));
                         if self.hold_rtp_number == Some(self.rtp_transmits) {
                             self.hold_rtp_number = None;
                             self.held_rtp = Some((packet.contents.to_vec(), packet.destination));
@@ -398,6 +406,7 @@ impl Peer {
                     if buffer.get(..2) == Some(&[0, 1])
                         && buffer.get(4..8) == Some(&[0x21, 0x12, 0xa4, 0x42])
                     {
+                        self.last_ice_request = Some(buffer[8..20].try_into().unwrap());
                         self.controlling_checks |=
                             crate::nvst::find_stun_attribute(&buffer[..length], 0x802a).is_some();
                         self.controlled_checks |=
@@ -501,6 +510,13 @@ impl Peer {
             .stream_tx_by_mid(mid, None)
             .unwrap()
             .ssrc()
+    }
+
+    fn assert_video_still_flows(&mut self) {
+        self.pump();
+        let key = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
+        self.write(true, 90_000, &key);
+        assert_eq!(self.frame().payload.as_ref(), key);
     }
 
     fn frame(&mut self) -> EncodedMediaFrame {
@@ -861,6 +877,46 @@ fn unsolicited_udp_cannot_disconnect_an_authenticated_media_peer() {
     let key = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
     peer.write(true, 90_000, &key);
     assert_eq!(peer.frame().payload.as_ref(), key);
+}
+
+#[test]
+fn undersized_rtcp_is_dropped_without_ending_the_session() {
+    let mut peer = Peer::connect(4);
+    for length in 4..64 {
+        let mut packet = vec![0; length];
+        packet[..2].copy_from_slice(&[0x80, 201]);
+        peer.socket.send_to(&packet, peer.client_address).unwrap();
+    }
+    peer.assert_video_still_flows();
+}
+
+#[test]
+fn undersized_rtp_is_dropped_without_ending_the_session() {
+    let mut peer = Peer::connect(4);
+    let opus = [0xf8, 0xff, 0xfe];
+    let ssrc = peer.write(false, 48_000, &opus);
+    assert_eq!(peer.frame().payload.as_ref(), opus);
+    let (payload_type, sequence) = peer.last_rtp.unwrap();
+    for length in 12_usize..64 {
+        let mut packet = vec![0; length];
+        packet[..2].copy_from_slice(&[0x80, payload_type]);
+        packet[2..4].copy_from_slice(&sequence.wrapping_add(length as u16).to_be_bytes());
+        packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        peer.socket.send_to(&packet, peer.client_address).unwrap();
+    }
+    peer.assert_video_still_flows();
+}
+
+#[test]
+fn malformed_ice_error_response_is_dropped_without_ending_the_session() {
+    let mut peer = Peer::connect(4);
+    peer.until(|peer| peer.last_ice_request.is_some());
+    let mut packet = vec![0x01, 0x11, 0x00, 24, 0x21, 0x12, 0xa4, 0x42];
+    packet.extend_from_slice(&peer.last_ice_request.unwrap());
+    packet.extend_from_slice(&[0x00, 0x08, 0x00, 20]);
+    packet.extend_from_slice(&[0; 20]);
+    peer.socket.send_to(&packet, peer.client_address).unwrap();
+    peer.assert_video_still_flows();
 }
 
 #[test]

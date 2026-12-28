@@ -1,0 +1,346 @@
+/// Tests from `nvst_audio_jitter.rs`.
+namespace transport
+
+const ORIGIN: u64 = 1_000_000_000_000
+const RATE: u32 = 48_000
+
+fn audio_packet(sequence: u16, timestamp: u32) -> AudioPacket {
+    AudioPacket { ssrc: 42, payload_type: 111, sequence_number: sequence, timestamp, payload: [(sequence & 0xff).to_u8()], received_at_us: 1234 }
+}
+
+priv fn ms(offset: u64) -> u64 { ORIGIN + offset * NS_PER_MS }
+
+/// The sequence number of the packet due at `now`.
+priv fn popped(mut b: AudioJitterBuffer, now: u64) -> Option<u16> {
+    let .Some(packet) = b.pop(now) else { return .None }
+    .Some(packet.sequence_number)
+}
+
+test "timestamp ordering preserves sequence payload and arrival metadata" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    buffer.push(audio_packet(10, 2400), ORIGIN)
+    buffer.push(audio_packet(12, 2880), ORIGIN)
+    buffer.push(audio_packet(11, 2640), ms(20))
+    assert buffer.pop(ms(44)).is_none()
+    for (offset, sequence) in [(45u64, 10u16), (50, 11), (55, 12)] {
+        let .Some(frame) = buffer.pop(ms(offset)) else { assert false; return }
+        assert frame.sequence_number == sequence
+        assert frame.timestamp == sequence.to_u32() * 240
+        assert frame.received_at_us == 1234
+        assert frame.payload == [sequence.to_u8()]
+    }
+    assert buffer.stats.reordered == 1
+}
+
+test "audio sequence wraps duplicates and source change remain bounded" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    buffer.push(audio_packet(65535, 0xffff_ffff - 239), ORIGIN)
+    buffer.push(audio_packet(1, 240), ORIGIN)
+    buffer.push(audio_packet(0, 0), ORIGIN)
+    buffer.push(audio_packet(0, 0), ORIGIN)
+    for sequence in [65535u16, 0, 1] { assert popped(mut buffer, ms(55)) == .Some(sequence) }
+    buffer.push(audio_packet(0, 0), ORIGIN)
+    assert buffer.stats.stale == 2
+    let replacement = audio_packet(1, 0)
+    replacement.ssrc = 43
+    buffer.push(move replacement, ORIGIN)
+    assert buffer.stats.source_resets == 1
+    assert buffer.pop(ms(44)).is_none()
+    let .Some(frame) = buffer.pop(ms(45)) else { assert false; return }
+    assert frame.ssrc == 43
+}
+
+test "late bursts raise target in twenty millisecond steps up to ceiling" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    buffer.push(audio_packet(0, 0), ORIGIN)
+    assert buffer.pop(ms(45)).is_some()
+    for step in 1u64..21 {
+        let sequence = (step * 2 - 1).to_u16()
+        let timestamp = step.to_u32() * 48_000
+        let late = ms(step * 1_000 + buffer.target_ms() + 1)
+        buffer.push(audio_packet(sequence, timestamp), late)
+        assert buffer.target_ms() == std.num.min(45 + step * 20, 200)
+        assert buffer.pop(late + 20 * NS_PER_MS).is_some()
+        let timely = ms(step * 1_000 + 500)
+        buffer.push(audio_packet(sequence + 1, timestamp + 24_000), timely)
+        assert buffer.pop(timely + buffer.target_ms() * NS_PER_MS).is_some()
+    }
+    assert buffer.target_ms() == 200
+    assert buffer.stats.underflows == 20
+}
+
+test "clean network keeps the forty five millisecond floor" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    let delivered: u64 = 0
+    for tick in 0u64..1051 {
+        if tick <= 1000 && tick % 5 == 0 { buffer.push(audio_packet((tick / 5).to_u16(), tick.to_u32() * 48), ms(tick)) }
+        while buffer.pop(ms(tick)) is .Some(packet) {
+            assert tick == packet.timestamp.to_u64() / 48 + 45
+            delivered += 1
+        }
+        assert buffer.target_ms() == 45
+    }
+    assert delivered == 201
+    assert buffer.stats.underflows == 0
+    assert buffer.len() == 0
+}
+
+test "isolated late packet raises the target without reanchoring playout" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    let delivered: u16 = 0
+    for index in 0u64..40 {
+        // Steady 5 ms arrivals until one packet is 60 ms late and the stream keeps that shift.
+        let now = ms(index * 5 + if index >= 13 { 60u64 } else { 0u64 })
+        buffer.push(audio_packet(index.to_u16(), index.to_u32() * 240), now)
+        if index < 13 { assert buffer.target_ms() == 45 }
+        while popped(mut buffer, now) is .Some(sequence) {
+            assert sequence == delivered
+            delivered += 1
+        }
+    }
+    let end = ms(39 * 5 + 60 + buffer.target_ms())
+    while popped(mut buffer, end) is .Some(sequence) {
+        assert sequence == delivered
+        delivered += 1
+    }
+    assert delivered == 40
+    assert buffer.target_ms() == 65
+    assert buffer.anchor == .Some(AudioAnchor { ssrc: 42, timestamp: 0, at: ORIGIN })
+    assert buffer.stats.underflows == 1
+    assert buffer.stats.playout_resyncs == 0
+}
+
+test "full timestamp span bursts preserve the anchor at floor and ceiling" {
+    for target in [45u64, 200] {
+        let buffer = AudioJitterBuffer.new(RATE)
+        buffer.push(audio_packet(0, 0), ORIGIN)
+        buffer.target_ms = target
+        for back in 0u16..40 { buffer.push(audio_packet(40 - back, (40 - back).to_u32() * 240), ORIGIN) }
+        assert buffer.anchor == .Some(AudioAnchor { ssrc: 42, timestamp: 0, at: ORIGIN })
+        assert buffer.len() == 41
+        assert buffer.stats.overflow == 0
+        assert buffer.stats.underflows == 0
+        for sequence in 0u16..41 {
+            let due = ms(target + sequence.to_u64() * 5)
+            assert buffer.pop(due - 1_000).is_none()
+            let .Some(frame) = buffer.pop(due) else { assert false; return }
+            assert frame.sequence_number == sequence
+            assert frame.timestamp == sequence.to_u32() * 240
+        }
+    }
+}
+
+test "ceiling target preserves queued audio on a one millisecond early arrival" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    buffer.push(audio_packet(0, 0), ORIGIN)
+    buffer.target_ms = 200
+    for tick in 1u64..999 {
+        if tick % 5 == 0 { buffer.push(audio_packet((tick / 5).to_u16(), tick.to_u32() * 48), ms(tick)) }
+        while buffer.pop(ms(tick)).is_some() {}
+    }
+    assert buffer.len() == 40
+    buffer.push(audio_packet(200, 48_000), ms(999))
+    assert buffer.anchor == .Some(AudioAnchor { ssrc: 42, timestamp: 0, at: ORIGIN })
+    assert buffer.len() == 41
+    assert buffer.stats.overflow == 0
+    assert buffer.stats.underflows == 0
+    assert popped(mut buffer, ms(1000)) == .Some(160)
+}
+
+test "media time jumps beyond the span limit still reanchor" {
+    for target in [45u64, 200] {
+        let buffer = AudioJitterBuffer.new(RATE)
+        buffer.push(audio_packet(0, 0), ORIGIN)
+        buffer.target_ms = target
+        buffer.push(audio_packet(1, 2400), ORIGIN)
+        buffer.push(audio_packet(2, 201 * 48), ORIGIN)
+        assert buffer.anchor == .Some(AudioAnchor { ssrc: 42, timestamp: 201 * 48, at: ORIGIN })
+        assert buffer.len() == 1
+        assert buffer.stats.overflow == 2
+        assert buffer.pop(ms(target) - 1_000).is_none()
+        let .Some(frame) = buffer.pop(ms(target)) else { assert false; return }
+        assert frame.sequence_number == 2
+        assert frame.timestamp == 201 * 48
+    }
+}
+
+test "clock drift keeps playout moving across targets packet sizes and timestamp wrap" {
+    let start: u32 = 0xffff_ffff - 47_999
+    for target in [45u64, 165, 200] {
+        for packet_us in [2_500u64, 5_000] {
+            for clock_ratio in [9_999u64, 10_001] {
+                let buffer = AudioJitterBuffer.new(RATE)
+                let last_delivery: Option<u64> = .None
+                let delivered: u64 = 0
+                for index in 0u64..600_000_000 / packet_us {
+                    let media_us = index * packet_us
+                    let now = ORIGIN + media_us * clock_ratio / 10_000 * 1_000
+                    let frame = audio_packet((index & 0xffff).to_u16(), start.wrapping_add((media_us * 48 / 1_000).to_u32()))
+                    frame.received_at_us = media_us
+                    buffer.push(move frame, now)
+                    if index == 0 { buffer.target_ms = target }
+                    while buffer.pop(now) is .Some(due) {
+                        let sent_us = due.received_at_us
+                        assert due.sequence_number == (sent_us / packet_us & 0xffff).to_u16()
+                        assert due.timestamp == start.wrapping_add((sent_us * 48 / 1_000).to_u32())
+                        assert due.payload == [(due.sequence_number & 0xff).to_u8()]
+                        last_delivery = .Some(now)
+                        delivered += 1
+                    }
+                    if last_delivery is .Some(last) { assert now - last <= (MAX_TARGET_MS + 5) * NS_PER_MS }
+                    assert buffer.len() <= MAX_AUDIO_PACKETS
+                }
+                assert delivered > 100_000
+                assert buffer.stats.stale == 0
+                assert buffer.stats.overflow < 100
+                if clock_ratio < 10_000 && target >= 165 { assert buffer.stats.playout_resyncs > 0 }
+            }
+        }
+    }
+}
+
+test "slow sender clock reanchors playout to rebuild a bounded reserve" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    let delivered: u16 = 0
+    // 5 ms of audio arrives every 5.05 ms, so lateness grows by 50 µs per packet.
+    for index in 0u64..4_002 {
+        let now = ORIGIN + index * 5_050_000
+        buffer.push(audio_packet(index.to_u16(), index.to_u32() * 240), now)
+        while popped(mut buffer, now) is .Some(sequence) {
+            assert sequence == delivered
+            delivered += 1
+        }
+    }
+    assert delivered == 4_002
+    assert buffer.target_ms() == MAX_TARGET_MS
+    assert buffer.stats.underflows == 9
+    let now: u64 = ORIGIN + 4_002 * 5_050_000
+    buffer.push(audio_packet(4_002, 4_002 * 240), now)
+    assert buffer.pop(now).is_none()
+    let delayed = now + 15_050_000
+    buffer.push(audio_packet(4_003, 4_003 * 240), delayed)
+    assert buffer.pop(delayed).is_none()
+    let resumed = now + (buffer.target_ms() + 10) * NS_PER_MS
+    assert popped(mut buffer, resumed) == .Some(4_002)
+    assert popped(mut buffer, resumed) == .Some(4_003)
+    assert buffer.pop(resumed).is_none()
+    assert buffer.stats.playout_resyncs == 1
+}
+
+test "delivery pause after timestamp wrap recovers bounded ordered playout" {
+    let start: u32 = 0xffff_ffff - 47_999
+    let buffer = AudioJitterBuffer.new(RATE)
+    let delivered: u32 = 0
+    for index in 0u32..400 {
+        // The timestamp wraps at packet 200; packet 250 follows a 300 ms pause.
+        let now = ms(index.to_u64() * 5 + if index >= 250 { 300u64 } else { 0u64 })
+        buffer.push(audio_packet(index.to_u16(), start.wrapping_add(index * 240)), now)
+        if index == 251 { assert buffer.pop(now).is_none() }
+        while buffer.pop(now) is .Some(frame) {
+            assert frame.sequence_number.to_u32() == delivered && frame.timestamp == start.wrapping_add(delivered * 240)
+            delivered += 1
+        }
+        assert buffer.len() <= MAX_AUDIO_PACKETS
+    }
+    assert buffer.stats.underflows == 1
+    assert buffer.stats.playout_resyncs == 1
+    let end = ms(399 * 5 + 300 + buffer.target_ms())
+    while buffer.pop(end) is .Some(frame) {
+        assert frame.sequence_number.to_u32() == delivered && frame.timestamp == start.wrapping_add(delivered * 240)
+        delivered += 1
+    }
+    assert delivered == 400
+}
+
+test "reanchoring resets late burst so subsequent jitter raises target" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    buffer.push(audio_packet(0, 0), ORIGIN)
+    assert buffer.pop(ms(45)).is_some()
+
+    buffer.push(audio_packet(1, 240), ms(305))
+    assert buffer.stats.underflows == 1
+    assert buffer.target_ms() == 65
+    assert buffer.stats.playout_resyncs == 0
+    assert popped(mut buffer, ms(305)) == .Some(1)
+
+    let resynced = AudioAnchor { ssrc: 42, timestamp: 480, at: ms(310) }
+    buffer.push(audio_packet(2, 480), ms(310))
+    assert buffer.anchor == .Some(resynced)
+    assert buffer.stats.playout_resyncs == 1
+    assert !buffer.late_burst
+
+    buffer.push(audio_packet(3, 720), ms(390))
+    assert buffer.stats.underflows == 2
+    assert buffer.target_ms() == 85
+    assert buffer.stats.playout_resyncs == 1
+    assert buffer.anchor == .Some(resynced)
+
+    buffer.push(audio_packet(4, 960), ms(395))
+    assert buffer.stats.underflows == 2
+    assert buffer.stats.playout_resyncs == 1
+    assert !buffer.late_burst
+}
+
+test "delayed out of order packets do not reanchor behind newer queued audio" {
+    let first = AudioAnchor { ssrc: 42, timestamp: 0, at: ORIGIN }
+    let buffer = AudioJitterBuffer.new(RATE)
+    buffer.push(audio_packet(0, 0), ORIGIN)
+    assert buffer.pop(ms(45)).is_some()
+    for sequence in 30u16..41 { buffer.push(audio_packet(sequence, sequence.to_u32() * 240), ms(150 + (sequence - 30).to_u64() * 4)) }
+    assert buffer.len() == 11
+
+    buffer.push(audio_packet(1, 240), ms(190))
+    buffer.push(audio_packet(2, 480), ms(190))
+    assert buffer.anchor == .Some(first)
+    assert buffer.stats.underflows == 1
+    assert buffer.stats.playout_resyncs == 0
+    assert buffer.stats.overflow == 0
+    assert popped(mut buffer, ms(190)) == .Some(1)
+    assert popped(mut buffer, ms(190)) == .Some(2)
+    assert buffer.pop(ms(190)).is_none()
+
+    buffer.push(audio_packet(45, 45 * 240), ms(200))
+    assert buffer.stats.overflow == 0
+    assert buffer.stats.playout_resyncs == 0
+    assert buffer.anchor == .Some(first)
+    assert buffer.pop(ms(214)).is_none()
+    assert popped(mut buffer, ms(215)) == .Some(30)
+}
+
+test "raising target with early arrivals does not starve playout" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    let last_delivery: Option<u64> = .None
+    let delivered: u64 = 0
+    for tick in 0u64..10_001 {
+        let now = ms(tick)
+        if tick % 5 == 0 {
+            let timestamp: u32 = if tick == 0 { 0 } else { (tick + 50).to_u32() * 48 }
+            buffer.push(audio_packet((tick / 5).to_u16(), timestamp), now)
+            if tick == 0 { buffer.target_ms = 145 }
+        }
+        if tick == 5_000 { buffer.target_ms += UNDERFLOW_INCREASE_MS }
+        while buffer.pop(now).is_some() {
+            last_delivery = .Some(now)
+            delivered += 1
+        }
+        if last_delivery is .Some(last) { assert now - last <= (MAX_TARGET_MS + 5) * NS_PER_MS }
+    }
+    assert delivered > 1_900
+    assert buffer.stats.underflows == 0
+    assert buffer.stats.playout_resyncs == 1
+}
+
+test "audio packet count timestamp span and payload size are bounded" {
+    let buffer = AudioJitterBuffer.new(RATE)
+    for sequence in 0u16..200 {
+        buffer.push(audio_packet(sequence, sequence.to_u32() * 120), ORIGIN)
+        assert buffer.len() <= MAX_AUDIO_PACKETS
+    }
+    assert buffer.stats.overflow > 0
+    buffer.push(audio_packet(200, 48_000), ORIGIN)
+    assert buffer.len() == 1
+    let invalid = audio_packet(201, 48_120)
+    invalid.payload = Vec.filled(MAX_AUDIO_PAYLOAD_BYTES + 1, 0)
+    buffer.push(move invalid, ORIGIN)
+    assert buffer.stats.invalid == 1
+}

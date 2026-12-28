@@ -1,0 +1,114 @@
+/// Answers the same requests as `src/main.rs`, which runs the Rust sources, so `compare.py` can
+/// compare the two. Each line on stdin is `<operation> <hex input>`; each answer is a line of hex.
+namespace core_app.parity.network
+
+/// `run.sh` writes the `main` that calls this: only a package's entry may be a program root.
+pub fn run() -> u8 needs { std.sys.Stdio, base.crypto.Native } {
+    try {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let out = std.bytes.Bytes.new()
+        for line in input.lines() {
+            let space = line.find(" ")?
+            out.push_str(std.text.to_hex(std.bytes.of_str(answer(line[..space], std.text.from_hex(line[space + 1..])?)?)))
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2
+        std.Malformed { .. } => 3
+        NotFound { .. } => 4
+        core_app.json.Error { .. } => 5
+    }
+}
+
+priv fn answer(operation: str, input: [u8]) -> str needs { base.crypto.Native } fails { NotFound, std.Malformed, core_app.json.Error } {
+    if operation == "decode" { return show_message(try core_app.network_test.NetworkTestMessage.decode(input)) }
+    if operation == "decode-reply" { return show_message(try core_app.network_test.NetworkTestMessage.decode_reply(input)) }
+    if operation == "callback" { return core_app.account_connections.parity_callback(input) }
+    let text = std.text.from_utf8(input.to_vec())?
+    if operation == "proxy" || operation == "known-gap" { return show_proxy(try { .Some(core_app.proxy.normalize_proxy_url(text)?) }) }
+    if operation == "language" { return "${core_app.language.valid_game_language(text)}" }
+    if operation == "keyboards" { return core_app.language.keyboard_choices().to_text() }
+    if operation == "date" { return core_app.account_connections.parity_date(text) }
+    if operation == "query-pairs" {
+        let .Ok(url) = try core_app.network.parse_url(text) else { return "malformed" }
+        let pairs: Vec<core_app.json.Value> = []
+        for pair in core_app.network.query_pairs(url) { pairs.push(core_app.json.strings([pair.0.clone(), pair.1.clone()])) }
+        return core_app.json.array(move pairs).to_text()
+    }
+    if operation == "nettest-url" {
+        let .Ok(zone) = try core_app.network.parse_url(text) else { return "malformed" }
+        return match try core_app.network_test.nettest_url(zone) { .Ok(url) => url.text.clone(), .Err(error) => show_error(error) }
+    }
+    let value = core_app.json.parse(input)?
+    if operation == "proxy-settings" { return show_proxy(try core_app.proxy.config_from_settings(value)) }
+    if operation == "setting" {
+        return match try core_app.language.validate_setting(value.index_at(0).str_or(""), value.index_at(1).to_value()) {
+            .Ok(_) => "\"\""
+            .Err(error) => "\"${error.message}\""
+        }
+    }
+    if operation == "preferences" {
+        let .Ok(url) = try core_app.network.parse_url(value.index_at(0).str_or("")) else { return "malformed" }
+        core_app.language.append_session_preferences(mut url, value.index_at(1).to_value())
+        return url.text.clone()
+    }
+    if operation == "seal" {
+        let key = std.text.from_hex(value.index_at(0).str_or(""))?
+        let session = std.text.from_hex(value.index_at(1).str_or(""))?
+        let size = (value.index_at(2).as_u64() ?? 0).to_u32()
+        let message = core_app.network_test.NetworkTestMessage.mtu_probe(size, session, (value.index_at(3).as_u64() ?? 0).to_u32())
+        return match try message.seal(key) { .Ok(_) => std.text.to_hex(message.encode()), .Err(error) => show_error(error) }
+    }
+    if operation == "allocation" { return show_allocation(try core_app.network_test.parse_allocation(value)) }
+    if operation == "locations" { return core_app.persistent_storage.parity(value) }
+    core_app.account_connections.parity_json(operation, value)?
+}
+
+priv fn show_error(error: core_gfn.gfn.ServiceError) -> str { "${error.code}: ${error.message}" }
+
+priv fn show_proxy(config: Result<Option<core_app.proxy.ProxyConfig>, core_app.Failure>) -> str {
+    match config {
+        .Ok(.Some(found)) => "${found.normalized_url} ${found.cache_scope} ${found.has_credentials}"
+        .Ok(.None) => "none"
+        .Err(error) => error.message.clone()
+    }
+}
+
+priv fn show_message(message: Result<core_app.network_test.NetworkTestMessage, core_gfn.gfn.ServiceError>) -> str {
+    match message {
+        .Ok(found) => {
+            let size = match found.payload_size() { .Some(n) => "Some($n)", .None => "None" }
+            "${std.text.to_hex(found.encode())} ${found.message_type()} $size ${std.text.to_hex(found.session_id().to_vec())}"
+        }
+        .Err(error) => show_error(error)
+    }
+}
+
+priv fn show_allocation(session: Result<core_app.network_test.NetworkTestSession, core_gfn.gfn.ServiceError>) -> str {
+    match session {
+        .Ok(found) => {
+            let limits = found.thresholds
+            let bits = ""
+            for number in [limits.bandwidth_recommended_mbps, limits.bandwidth_limit_mbps, limits.latency_recommended_ms,
+                limits.latency_limit_ms, limits.packet_loss_recommended_pct, limits.packet_loss_limit_pct] {
+                let raw = number.to_bits()
+                let bytes: Vec<u8> = []
+                for i in 0..8u64 { bytes.push(((raw >> (56 - i * 8)) & 255).to_u8()) }
+                if !bits.is_empty() { bits.push(" ") }
+                bits.push(std.text.to_hex(bytes))
+            }
+            core_app.json.array([
+                core_app.json.string(found.session_id)
+                core_app.json.string(found.server_id)
+                core_app.json.string("${found.address}")
+                core_app.json.u64(found.port.to_u64())
+                core_app.json.bool(found.secure)
+                match found.hmac_key { .Some(key) => core_app.json.string(std.text.to_hex(key)), .None => .Null }
+                core_app.json.string(bits)
+            ]).to_text()
+        }
+        .Err(error) => show_error(error)
+    }
+}

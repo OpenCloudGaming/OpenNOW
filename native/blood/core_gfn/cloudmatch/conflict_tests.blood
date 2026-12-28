@@ -1,0 +1,320 @@
+namespace core_gfn.cloudmatch
+
+const LIMIT: str = r#""requestStatus":{"statusCode":11,"statusDescription":"SESSION_LIMIT_PER_DEVICE_EXCEEDED_STATUS 4AF1201E"}"#
+
+/// A refused create that names the seat already running, controlled at `host`.
+priv fn conflict_payload(host: str) -> core_app.json.Value {
+    filled(r#"{@,"otherUserSessions":[{"sessionId":"existing-seat","status":5,"sessionRequestData":{"appId":456},"sessionControlInfo":{"ip":"@"}}]}"#, [LIMIT, host])
+}
+
+test "create conflicts preserve resumable details for one discovery" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let auth = test_auth("NVIDIA")
+        let server = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        for status in [200u16, 400, 403, 409, 500] {
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            let refusal = capture_session_conflict(s, status, conflict_payload("seat.nvidiagrid.net"), server, auth) ?? error("none", "")
+            assert refusal.code == "session_conflict" && !refusal.message.contains("4AF1201E") && is_idle(s)
+            let found = rediscover(s, auth, "device", .None)?
+            assert at(found, "/sessions/0/sessionId") == "\"existing-seat\"" && at(found, "/sessions/0/appId") == "456"
+            assert at(found, "/sessions/0/status") == "5" && at(found, "/sessions/0/serverIp") == "\"seat.nvidiagrid.net\""
+            assert at(found, "/sessions/0/streamingBaseUrl") == "\"${server.origin()}\""
+            assert s.discovered_session("existing-seat").is_some()
+            assert take_conflict_sessions(s, auth).is_none()
+        }
+    }
+}
+
+test "conflict handoff claims the existing host instead of the create region" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let auth = test_auth("NVIDIA")
+        let region_base = trusted_cloudmatch_base("https://create.nvidiagrid.net")?
+        for host in ["other-region-seat.nvidiagrid.net", "80.84.160.10"] {
+            assert capture_session_conflict(s, 403, conflict_payload(host), region_base, auth).is_some()
+            let _ = rediscover(s, auth, "device", .None)?
+            assert claim_lookup_base(s.discovered_session("existing-seat"), region_base).text == "https://$host/"
+        }
+        let unusable: Vec<Option<core_app.json.Value>> = [.None, .Some(json("{}")), .Some(json(r#"{"serverIp":"localhost"}"#)), .Some(json(r#"{"serverIp":"https://127.0.0.1"}"#))]
+        for session in unusable { assert claim_lookup_base(session, region_base).text == region_base.text }
+        assert claim_lookup_base(.Some(json(r#"{"serverIp":"https://partner.example.com"}"#)), region_base).text == "https://partner.example.com/"
+    }
+}
+
+test "conflict handoff expires and is scoped to the account" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let auth = test_auth("NVIDIA")
+        let other = auth.clone()
+        other.user.user_id = "other-user"
+        let server = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        assert capture_session_conflict(s, 400, conflict_payload("seat.nvidiagrid.net"), server, auth).is_some()
+        assert take_conflict_sessions(s, other).is_none() && take_conflict_sessions(s, auth).is_none()
+        for (age, kept) in [(29_000u64, true), (31_000, false)] {
+            provide { std.sys.Clock.Test } {
+                let received = std.sys.Clock.now()
+                s.conflict.with { mut held => { held = .Some(SessionConflict { owner: owner_of(auth), received, sessions: [] }) } }
+                std.sys.Clock.Test.advance(std.time.millis(age.to_i64()))
+                assert take_conflict_sessions(s, auth).is_some() == kept
+                assert take_conflict_sessions(s, auth).is_none()
+            }
+        }
+    }
+}
+
+test "conflict detection supports vendor codes and preserves unauthorized responses" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let server = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        for text in [
+            r#"{"requestStatus":{"statusCode":"11"}}"#, r#"{"requestStatus":{"statusDescription":"SESSION_LIMIT_PER_DEVICE_EXCEEDED_STATUS"}}"#
+            r#"{"requestStatus":{"unifiedErrorCode":"4AF1201E"}}"#, r#"{"session":{"errorCode":1257316382}}"#
+        ] {
+            assert is_session_conflict(json(text))
+            assert capture_session_conflict(s, 401, json(text), server, test_auth("NVIDIA")).is_none()
+            assert refusal(401, text, false).code == "http_unauthorized"
+        }
+        assert !is_session_conflict(json(r#"{"requestStatus":{"statusCode":4,"statusDescription":"INTERNAL_ERROR_STATUS"}}"#))
+    }
+}
+
+test "forbidden session limit is a conflict but unrecognized forbidden is authentication" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let auth = test_auth("NVIDIA")
+        let server = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        let limited = json(r#"{"requestStatus":{"statusDescription":"SESSION_LIMIT_PER_DEVICE_EXCEEDED_STATUS 4AF1201E"}}"#)
+        assert (capture_session_conflict(s, 403, limited, server, auth) ?? error("none", "")).code == "session_conflict"
+        for text in [r#"{"requestStatus":{"statusDescription":"Forbidden"}}"#, "{}", "\"SESSION_LIMIT_PER_DEVICE_EXCEEDED_STATUS 4AF1201E\""] {
+            assert capture_session_conflict(s, 403, json(text), server, auth).is_none()
+            assert refusal(403, text, false).code == "authentication_required"
+        }
+        let (code, _) = exchange(rig, [(403, "Forbidden")], { =>
+            match move (try rig.client.send(base.http.Request.get(rig.url))) {
+                .Ok(response) => code_of(try checked_reply("create", read_reply(move response), false))
+                .Err(e) => e.message()
+            }
+        })
+        assert code == "authentication_required"
+    }
+}
+
+test "conflict handoff rejects unusable seats and accepts signaling resource paths" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let auth = test_auth("NVIDIA")
+        let server = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        for (key, value) in [("sessionId", "\"\""), ("status", "7"), ("sessionRequestData", r#"{"appId":0}"#), ("sessionControlInfo", r#"{"ip":"localhost"}"#)] {
+            let session = json(r#"{"sessionId":"existing-seat","status":5,"sessionRequestData":{"appId":456},"sessionControlInfo":{"ip":"seat.nvidiagrid.net"}}"#)
+            session.set(key, json(value))
+            let payload = filled(r#"{@,"otherUserSessions":[@]}"#, [LIMIT, session.to_text()])
+            assert capture_session_conflict(s, 400, payload, server, auth).is_some()
+            let kept = take_conflict_sessions(s, auth)
+            assert kept.is_some() && (kept ?? []).is_empty()
+        }
+        let payload = filled(r#"{@,"otherUserSessions":[{"sessionId":"existing-seat","status":5,"sessionRequestData":{"appId":456},"sessionControlInfo":null,"connectionInfo":[{"usage":14,"resourcePath":"wss://signal.nvidiagrid.net/nvst/"}]}]}"#, [LIMIT])
+        assert capture_session_conflict(s, 400, payload, server, auth).is_some()
+        assert (take_conflict_sessions(s, auth) ?? [])[0].index("serverIp").is_str("signal.nvidiagrid.net")
+    }
+}
+
+/// Rediscovers with a known seat against these replies: the outcome, and the paths requested.
+priv fn retried(replies: [(u16, str)]) -> (str, str) needs { Online, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError, std.Malformed } {
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    let s = plain_service(rig)
+    defer CloudMatchService.release(move s)
+    s.set_test_control_base("${rig.url}/")?
+    let (result, seen) = exchange(rig, replies, { =>
+        match rediscover(s, test_auth("NVIDIA"), "device", .Some("seat")) { .Ok(found) => found.to_text(), .Err(e) => e.code.clone() }
+    })
+    let paths: Vec<str> = []
+    for line in lines_of(seen) { paths.push(line.split(" ")[1].clone()) }
+    (result, std.text.join(paths, " "))
+}
+
+/// Server info whose nearest region is `server`.
+priv fn region_at(server: str) -> (u16, str) {
+    (200, "{\"metaData\":[{\"key\":\"local-region\",\"value\":\"NP-TEST-01\"},{\"key\":\"NP-TEST-01\",\"value\":\"$server\"}]}")
+}
+
+test "remote sessions retry transient failures over HTTP" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let first = retried([(503, "{}"), region_at("https://np-test-01.nvidiagrid.net/"), reply_listing("[]"), reply_listing("[]")])?
+        assert first == ("{\"sessions\":[]}", "/v2/serverInfo /v2/serverInfo /v2/session /v2/session")
+        // The selected endpoint is the only region, so requests are sequential.
+        assert retried([region_at(DEFAULT_STREAMING_BASE), (503, "{}"), reply_listing("[]")])? == ("{\"sessions\":[]}", "/v2/serverInfo /v2/session /v2/session")
+        // A 404 from region discovery and a rejected regional answer are final and fail closed.
+        assert retried([(404, "{}"), (200, r#"{"requestStatus":{"statusCode":4}}"#)])? == ("session_discovery_failed", "/v2/serverInfo /v2/session")
+    }
+}
+
+/// How a request fails whose server gives this answer, or none in time.
+priv fn kind_of(rig: Rig, answer: str, timeout_ms: i64) -> FailureKind needs { base.net.Online, std.tasks.Tasks } {
+    scope {
+        let serving = fork {
+            rig.server.answer(1) { _ =>
+                if answer == "silence" { std.sys.Clock.sleep(std.time.millis(600)); "" } else { answer.clone() }
+            }
+        }
+        let request = base.http.Request.get(rig.url)
+        request.timeout(std.time.millis(timeout_ms))
+        let kind: FailureKind = match move (try rig.client.send(request)) {
+            .Err(e) => failure_kind(e)
+            .Ok(response) => match read_reply(move response).payload { .Ok(_) => .Final, .Err(e) => body_failure_kind(e) }
+        }
+        let _ = serving.join_ok()
+        kind
+    }
+}
+
+test "failure kind tells closed connections from timeouts" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        assert kind_of(rig, "", 5_000) == .Transient
+        assert kind_of(rig, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\n{", 5_000) == .Transient
+        assert kind_of(rig, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n{", 5_000) == .Final
+        assert kind_of(rig, "silence", 100) == .Timeout
+    }
+}
+
+test "concrete create zones bypass local region but auto discovers it" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let auth = test_auth("NVIDIA")
+        for (params, settings, expected) in [
+            (r#"{"streamingBaseUrl":"https://chosen.partner.example/","zone":"chosen"}"#, "{}", "https://chosen.partner.example/")
+            ("{}", r#"{"region":"https://chosen.partner.example/"}"#, "https://chosen.partner.example/")
+            (r#"{"streamingBaseUrl":"https://np-queue.nvidiagrid.net/","zone":"np-queue"}"#, "{}", "https://np-queue.nvidiagrid.net/")
+        ] {
+            assert requested_streaming_base(json(params), json(settings), auth)?.text == expected
+            assert create_base(rig.client, json(params), json(settings), auth, "device")?.text == expected
+        }
+        let info = r#"{"metaData":[{"key":"local-region","value":"nearest"},{"key":"nearest","value":"https://nearest.partner.example/"},{"key":"gfn-regions","value":"queue"},{"key":"queue","value":"https://np-queue.nvidiagrid.net/"}]}"#
+        let local = std.url.parse("${rig.url}/")?
+        assert !explicit_create_base(json("{}"), json("{}"))
+        let (chosen, seen) = exchange(rig, [(200, info)], { =>
+            match try resolve_create_base(rig.client, local, "token", "device", true) { .Ok(url) => url.text.clone(), .Err(e) => e.code.clone() }
+        })
+        assert chosen == "https://nearest.partner.example/" && lines_of(seen) == ["GET /v2/serverInfo HTTP/1.1"]
+    }
+}
+
+/// Stores `session` as the active one: what it was completed to.
+priv fn stored(s: CloudMatchService, move session: core_app.json.Value) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    store_active(s, mut session, trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?, "auto", "123", s.client)?
+    assert s.active().index("session").to_value() == session
+    session
+}
+
+test "active updates use latest codec evidence and keep returned info in sync" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let initial = stored(s, json(r#"{"sessionId":"same-seat","negotiatedStreamProfile":{"codec":"H265","codecSource":"request"}}"#))?
+        let _ = stored(s, info(r#"{"sessionId":"same-seat","status":2,"negotiatedStreamProfile":{"codec":"AV1"}}"#)?)?
+        let stale = stored(s, initial)?
+        assert at(stale, "$PROFILE/codec") == "\"AV1\"" && at(stale, "$PROFILE/codecSource") == "\"server\""
+        let _ = stored(s, info(r#"{"sessionId":"same-seat","status":2,"negotiatedStreamProfile":{"codec":null}}"#)?)?
+        assert at(stored(s, info(r#"{"sessionId":"same-seat","status":2}"#)?)?, "$PROFILE/codec") == "null"
+    }
+}
+
+test "active keyboard layout survives polling but not a different session" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        for (session, layout) in [
+            (r#"{"sessionId":"seat-one","keyboardLayout":"fr-FR"}"#, "\"fr-FR\""), (r#"{"sessionId":"seat-one","status":2}"#, "\"fr-FR\"")
+            (r#"{"sessionId":"seat-one","keyboardLayout":"de-DE"}"#, "\"de-DE\""), (r#"{"sessionId":"seat-one","status":3}"#, "\"de-DE\"")
+            (r#"{"sessionId":"seat-two"}"#, "null")
+        ] { assert at(stored(s, json(session))?, "/keyboardLayout") == layout }
+    }
+}
+
+test "active queue position never rises for the same session" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        for (seat, position, shown) in [
+            ("seat-one", "96", "96"), ("seat-one", "13", "13"), ("seat-one", "96", "13"), ("seat-one", "null", "null")
+            ("seat-one", "96", "13"), ("seat-one", "4", "4"), ("seat-two", "96", "96")
+        ] {
+            assert at(stored(s, filled(r#"{"sessionId":"@","status":1,"queuePosition":@}"#, [seat, position]))?, "/queuePosition") == shown
+        }
+    }
+}
+
+test "known conflict enables retry without a cached seat" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let auth = test_auth("NVIDIA")
+        let elsewhere = trusted_cloudmatch_base("https://other.nvidiagrid.net")?
+        for known in [false, true] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let s = plain_service(rig)
+            defer CloudMatchService.release(move s)
+            s.set_test_control_base("${rig.url}/")?
+            let replies: Vec<(u16, str)> = [(200, r#"{"metaData":[]}"#), (503, "{}")]
+            if known {
+                replies.push(reply_listing(r#"[{"sessionId":"seat","status":5,"sessionControlInfo":{"ip":"seat.nvidiagrid.net"}}]"#))
+                assert capture_session_conflict(s, 409, json(r#"{"requestStatus":{"statusCode":11}}"#), elsewhere, auth).is_some()
+            }
+            let params = filled(r#"{"streamingBaseUrl":"@"}"#, [elsewhere.text])
+            let (result, seen) = exchange(rig, replies, { => try s.remote_sessions(params, json("{}"), auth, "device", .None) })
+            let paths = std.text.join(lines_of(seen), "|")
+            if known {
+                let found = value_or_null(result)
+                assert at(found, "/sessions/0/sessionId") == "\"seat\""
+                assert at(found, "/sessions/0/streamingBaseUrl") == "\"https://other.nvidiagrid.net\""
+                assert paths == "GET /v2/serverInfo HTTP/1.1|GET /v2/session HTTP/1.1|GET /v2/session HTTP/1.1"
+            } else {
+                assert code_of(result) == "session_discovery_failed"
+                assert paths == "GET /v2/serverInfo HTTP/1.1|GET /v2/session HTTP/1.1"
+            }
+        }
+    }
+}
+
+test "invalid or rejected regional answers are final" {
+    provide { Machine } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let server = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        let url = std.url.parse("${rig.url}/")?
+        for body in [r#"{"requestStatus":{"statusCode":4}}"#, ACCEPTED, "<html>"] {
+            let reply = body.clone()
+            let (result, _) = exchange(rig, [(200, reply)], { => fetch_region_sessions(rig.client, url, [], server, DISCOVERY_TIMEOUT_NS) })
+            match result {
+                .Ok(_) => assert false
+                .Err(e) => assert e.kind == .Final
+            }
+        }
+    }
+}

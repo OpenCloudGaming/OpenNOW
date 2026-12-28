@@ -1,0 +1,260 @@
+/// Finding the account's sessions in every region, and taking one over.
+namespace core_gfn.cloudmatch
+
+const CONFLICT_LIFETIME_NS: u64 = 30_000 * MILLISECOND
+
+/// The error for a create refused because a session already runs. The sessions the refusal names are
+/// kept for the next discovery, so that it can offer them at once.
+priv fn capture_session_conflict(s: CloudMatchService, status: u16, payload: core_app.json.Value, server: std.url.Url, auth: core_gfn.gfn.AuthSession) -> Option<core_gfn.gfn.ServiceError> needs { std.sys.Clock } {
+    if status == 401 || !is_session_conflict(payload) { return .None }
+    let named = items_of(payload, "otherUserSessions")
+    if payload.get("session") is .Some(own) { named.push(own.to_owned()) }
+    let sessions: Vec<core_app.json.Value> = []
+    for session in named {
+        if sessions.len() == 32 { break }
+        let .Some(info) = remote_session_info(session, server) else { continue }
+        if (value_i64(info.index("appId")) ?? 0) <= 0 { continue }
+        if trusted_learned_server_base(info.index("serverIp").str_or("")).is_none() { continue }
+        sessions.push(info)
+    }
+    let received = std.sys.Clock.now()
+    s.conflict.with { mut conflict => { conflict = .Some(SessionConflict { owner: owner_of(auth), received, sessions: sessions.clone() }) } }
+    .Some(error("session_conflict", "A GeForce NOW session is already active. Resume it or end it before starting another game."))
+}
+
+/// The sessions of a recent conflict, once, and only for the account it was reported to.
+priv fn take_conflict_sessions(s: CloudMatchService, auth: core_gfn.gfn.AuthSession) -> Option<Vec<core_app.json.Value>> needs { std.sys.Clock } {
+    let taken: Option<SessionConflict> = s.conflict.with { mut conflict => std.mem.replace(mut conflict, .None) }
+    let .Some(conflict) = taken else { return .None }
+    if conflict.owner != owner_of(auth) || std.sys.Clock.now() - conflict.received >= CONFLICT_LIFETIME_NS { return .None }
+    .Some(conflict.sessions.clone())
+}
+
+/// Every session of the account, from every region. `session_hint` names a seat worth a retry when
+/// the regions that answered do not list it.
+pub fn CloudMatchService.remote_sessions(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, session_hint: Option<str>) -> core_app.json.Value needs { Online, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
+    if !claim_allocation(s) { fail allocation_in_progress() }
+    defer end_allocation(s)
+    let client = settings_client(s, settings)?
+    defer base.http.Client.release(move client)
+    core_app.requests.check()?
+    let conflict = take_conflict_sessions(s, auth)
+    let retry: DiscoveryRetry = if conflict.is_some() { .Conflict } else { .Disabled }
+    if session_hint is .Some(id) { if valid_session_id(id) { retry = .Seat(id.clone()) } }
+    if conflict is .Some(sessions) {
+        if found_session(retry, sessions) {
+            store_discovered(s, sessions)
+            return sessions_result(sessions)
+        }
+    }
+    let deadline = std.sys.Clock.now() + DISCOVERY_TIMEOUT_NS
+    let requested = match recovery_region(s, params) { .Some(server) => server, .None => requested_streaming_base(params, settings, auth)? }
+    let headers = cloudmatch_headers(session_token(auth), device_id)?
+    let unresolved: Option<UnresolvedAllocation> = match s.unresolved.with({ mut held => held.clone() }) {
+        .Some(record) => if record_matches(record, auth, device_id) { .Some(record) } else { .None }
+        .None => .None
+    }
+    let bases: Vec<std.url.Url> = [requested.clone()]
+    if unresolved is .Some(record) { if record_base(record, auth) is .Some(server) { add_base(mut bases, server) } }
+    let url = requested.resolve("v2/serverInfo") catch { _ => fail invalid("Invalid server-info URL") }
+    let (sessions, complete, checked) = discover_remote_sessions(s, client, headers, bases, target(s, url), deadline, retry)?
+    if unresolved is .Some(record) { if complete { settle_absent(s, record, sessions, checked)? } }
+    let seen = verify_cleanup(s, owner_of(auth), sessions, client)
+    if complete && seen is .Some(absent) { let _ = complete_stop(s, absent)? }
+    if pending_cleanup(s, auth) is .Some(pending) { if !lists_session(sessions, pending) { sessions.push(pending) } }
+    store_discovered(s, sessions)
+    sessions_result(sessions)
+}
+
+priv fn sessions_result(sessions: Vec<core_app.json.Value>) -> core_app.json.Value {
+    let result = core_app.json.empty_object()
+    result.set("sessions", core_app.json.array(sessions.clone()))
+    result
+}
+
+/// The active session's own endpoint, when it is the one being recovered.
+priv fn recovery_region(s: CloudMatchService, params: core_app.json.Value) -> Option<std.url.Url> {
+    let current: Option<SessionState> = s.active.with { mut active => match active { .Some(session) => .Some(session.state.clone()), .None => .None } }
+    let .Some(state) = current else { return .None }
+    if !params.index("sessionId").is_str(state.session_id) { return .None }
+    if trusted_base(state.control_base) is .Some(server) { return .Some(server) }
+    trusted_base("https://${state.zone}")
+}
+
+priv fn add_base(mut bases: Vec<std.url.Url>, server: std.url.Url) {
+    for known in bases { if known.text == server.text { return } }
+    bases.push(server.clone())
+}
+
+/// Every region was asked, the allocation's own among them, and the seat is not there: it is gone.
+priv fn settle_absent(s: CloudMatchService, record: UnresolvedAllocation, sessions: [core_app.json.Value], checked: [std.url.Url]) -> () needs { base.net.Online, std.sys.Fs } fails { core_gfn.gfn.ServiceError } {
+    let covered = false
+    for server in checked { if server.origin() == record.allocation_base { covered = true } }
+    if !covered { return }
+    match record.session_id {
+        .None => if sessions.len() == 0 { clear_allocation_record(s, .None)? }
+        .Some(id) => {
+            for session in sessions { if session.index("sessionId").is_str(id) { return } }
+            let _ = complete_stop(s, id)?
+        }
+    }
+}
+
+/// Notes whether this account's pending cleanup was just seen, which is what allows ending it.
+/// Answers its ID when it was not.
+priv fn verify_cleanup(s: CloudMatchService, owner: Owner, sessions: [core_app.json.Value], client: base.http.Client) -> Option<str> needs { base.net.Online } {
+    let pending: Option<core_app.json.Value> = s.retained_cleanup.with { mut retained => retained.clone() }
+    let absent: Option<str> = .None
+    let seen: Option<core_app.json.Value> = .None
+    if pending is .Some(record) {
+        let id = record.index("sessionId").str_or("")
+        if copy_of(record, "owner") == owner_json(owner) && valid_session_id(id) {
+            for session in sessions { if seen.is_none() && session.index("sessionId").is_str(id) { seen = .Some(session.clone()) } }
+            if seen.is_none() { absent = .Some(id) }
+        }
+    }
+    let next: Option<VerifiedCleanup> = match seen { .Some(info) => .Some(VerifiedCleanup { owner: owner.clone(), info: info.clone(), client: client.share() }), .None => .None }
+    drop_verified(s.verified_cleanup.with { mut verified => std.mem.replace(mut verified, move next) })
+    absent
+}
+
+/// The sessions found, whether every region was checked, and the endpoints covered.
+priv fn discover_remote_sessions(s: CloudMatchService, client: base.http.Client, headers: Vec<(str, str)>, requested: Vec<std.url.Url>, server_info_url: std.url.Url, deadline: u64, retry: DiscoveryRetry) -> (Vec<core_app.json.Value>, bool, Vec<std.url.Url>) needs { Online, std.tasks.Tasks } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    let timeout = std.num.min(time_left(deadline), DISCOVERY_REQUEST_TIMEOUT_NS)
+    if timeout == 0 { fail discovery_failed() }
+    let server_info = fetch_server_info(client, server_info_url, headers, timeout)
+    core_app.requests.check()?
+    if server_info is .Err(failure) {
+        let delay = retry_delay([failure.kind])
+        if retry != .Disabled && is_transient(failure.kind) && has_retry_budget(deadline, delay) {
+            core_app.requests.sleep(delay)?
+            let retry_timeout = std.num.min(time_left(deadline), DISCOVERY_RETRY_REQUEST_TIMEOUT_NS)
+            if retry_timeout > 0 {
+                server_info = fetch_server_info(client, server_info_url, headers, retry_timeout)
+                core_app.requests.check()?
+            }
+        }
+    }
+    let bases = requested.clone()
+    let incomplete = false
+    match server_info {
+        .Err(failure) => {
+            if is_auth_failure(failure.error) { fail failure.error.clone() }
+            incomplete = true
+        }
+        .Ok(payload) => for server in regional_bases(payload) { add_base(mut bases, server) }
+    }
+    if bases.len() > MAX_DISCOVERY_REGIONS { incomplete = true }
+    bases.truncate(MAX_DISCOVERY_REGIONS)
+    let link = RegionLink { client: client.share(), headers: headers.clone(), test_control_base: s.test_control_base.clone() }
+    defer release_link(move link)
+    let (sessions, complete) = discover_sessions_with_status(bases.len(), deadline, incomplete, retry, { places, timeout => fetch_regions(link, bases, places, deadline, timeout) })?
+    (sessions, complete, bases)
+}
+
+priv fn release_link(move link: RegionLink) needs { base.net.Online } {
+    let RegionLink { client, .. } = move link
+    base.http.Client.release(move client)
+}
+
+/// Takes over a session: it is resumed when paused or running elsewhere, and then polled.
+pub fn CloudMatchService.claim(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    attach(s, params, settings, auth, device_id, false, { => try core_app.requests.check() })?
+}
+
+/// Adopts a session's current state without resuming it. `check` is asked before each step that
+/// changes anything, so that a caller whose account changed can stop it.
+pub fn CloudMatchService.reconcile(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, check: () -> Result<(), core_gfn.gfn.ServiceError>) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    attach(s, params, settings, auth, device_id, true, check)?
+}
+
+priv fn attach(s: CloudMatchService, params: core_app.json.Value, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, reconciling: bool, check: () -> Result<(), core_gfn.gfn.ServiceError>) -> core_app.json.Value needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let client = settings_client(s, settings)?
+    defer base.http.Client.release(move client)
+    let session_id = params.index("sessionId").str_or("")
+    if session_id.is_empty() { fail invalid("session.claim requires sessionId") }
+    check_allocation_owner(s, session_id, auth)?
+    let zone_base = requested_streaming_base(params, settings, auth)?
+    let headers = cloudmatch_headers(session_token(auth), device_id)?
+    let discovered = s.discovered_session(session_id)
+    let listed: Option<str> = match discovered { .Some(session) => text_of(session.index("streamingBaseUrl")), .None => .None }
+    if listed is .Some(url) { zone_base = trusted_cloudmatch_base(url)? }
+    else if text_of(params.index("streamingBaseUrl")) is .Some(url) { zone_base = trusted_cloudmatch_base(url)? }
+
+    let looked_up = try get_session_near(s, client, claim_lookup_base(discovered, zone_base), zone_base, session_id, headers)
+    if looked_up is .Err(e) {
+        if !reconciling || e.code != "session_not_found" { fail e.clone() }
+        check()?
+        return gone_result(session_id)
+    }
+    let (payload, initial_base) = looked_up?
+    core_app.requests.check()?
+    check()?
+    let session = copy_of(payload, "session")
+    if !session.index("sessionId").is_str(session_id) { fail upstream("CloudMatch returned a different session ID") }
+    let retained = retained_webrtc_allocation(s, session_id, auth)
+    if retained.is_some() && reported_native_session(session) {
+        fail error("session_transport_mismatch", "The saved WebRTC session now reports a native allocation. The session has been retained without changing its transport.")
+    }
+    let webrtc = reported_webrtc_session(session) || retained.is_some()
+    if webrtc && retained.is_none() && !webrtc_compatibility_enabled(settings, auth) {
+        fail error("session_transport_not_enabled", "This is a WebRTC session. Enable WebRTC compatibility before attaching; the cloud session has been retained.")
+    }
+    let status = value_i64(session.index("status")) ?? 0
+    let learned = first_string(session.index("sessionControlInfo").index("ip")) ?? ""
+    let control_base = trusted_learned_server_base(learned) ?? initial_base
+    let app_id = first_string(session.index("sessionRequestData").index("appId")) ?? first_string(params.index("appId")) ?? "0"
+    if status == 7 {
+        check()?
+        let _ = complete_stop(s, session_id)?
+        return session_result(session_info(payload, control_base, "", app_id, device_id)?)
+    }
+    let resumes = session_requires_resume(status)?
+    let zone = zone_base.host.clone()
+    let layout_applied = if resumes && !reconciling { resume_session(s, client, control_base, session, webrtc, app_id, settings, auth, device_id, headers, check)? } else { false }
+    // Neither the status before the claim nor the acknowledgement says the seat is ready. The shell
+    // polls until a fresh answer reports status 2 or 3 with native endpoints.
+    let info = session_info(payload, control_base, zone, app_id, device_id)?
+    if retained is .Some(record) { preserve_session_profile(mut info, record) }
+    if !reconciling {
+        if layout_applied { info.set("keyboardLayout", core_app.json.string(core_app.language.session_keyboard_layout(settings))) }
+        if webrtc && params.index("signalingReconnect").is_true() { info.set("signalingReconnect", core_app.json.bool(true)) }
+        info.set("resumePending", core_app.json.bool(true))
+        info.set("phase", core_app.json.string("resuming"))
+    }
+    if reconciling { check()? }
+    remember_webrtc_allocation(s, info, auth)?
+    core_app.requests.check()?
+    if !reconciling { check()? }
+    store_active(s, mut info, control_base, zone, app_id, client)?
+    session_result(info)
+}
+
+priv fn text_of(value: core_app.json.Ref) -> Option<str> { match value.as_str() { .Some(text) => .Some(text.to_owned()), .None => .None } }
+
+/// Asks CloudMatch to resume the seat with the settings it was allocated with. Answers whether it did,
+/// and so took the keyboard layout; a seat that was not paused keeps its own.
+priv fn resume_session(s: CloudMatchService, client: base.http.Client, control_base: std.url.Url, session: core_app.json.Value, webrtc: bool, app_id: str, settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession, device_id: str, headers: Vec<(str, str)>, check: () -> Result<(), core_gfn.gfn.ServiceError>) -> bool needs { Online } fails { core_gfn.gfn.ServiceError } {
+    let session_id = session.index("sessionId").str_or("")
+    let url = session_url(control_base, session_id, "Invalid CloudMatch claim URL")?
+    core_app.language.append_session_preferences(mut url, settings)
+    let known = session.clone()
+    if webrtc { known.set("transportMode", core_app.json.string("webrtc")) }
+    let transport: Option<core_app.json.Value> = s.active.with { mut active =>
+        match active { .Some(held) => if held.state.session_id == session_id { .Some(copy_of(held.state.info, "transportMode")) } else { .None }, .None => .None }
+    }
+    if transport is .Some(mode) { known.set("transportMode", mode.clone()) }
+    let body = build_resume_body(app_id, known, settings, device_id)
+    let resume_headers = headers.clone()
+    apply_session_client_identity(auth, mut body, mut resume_headers)
+    let target = target(s, url)
+    core_app.requests.check()?
+    check()?
+    let request = request_to("PUT", target, resume_headers)
+    request.json(body.to_text())
+    let response = client.send(request) catch { e => fail unanswered("Session claim failed", target, e) }
+    let payload = checked_reply("Session claim failed", read_reply(move response), true)?
+    std.sys.Stdio.eprintln("CloudMatch RESUME response received; awaiting fresh ready status and stream endpoints")
+    !is_session_not_paused(payload)
+}

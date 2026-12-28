@@ -1,0 +1,116 @@
+/// Codec and payload descriptions, mirroring `str0m::format`.
+namespace webrtc.format
+
+/// Every codec SDP can name. Only Opus, PCMU, PCMA, H264 and H265 have a (de)packetizer here;
+/// the others negotiate and pass through RTP mode, as OpenNOW needs.
+@derive(Copy, Eq, Hash)
+pub enum Codec { Opus, PCMU, PCMA, G722, CN, H264, H265, H266, Vp8, Vp9, Av1, Rtx, Null, Unknown }
+
+pub fn Codec.is_audio(c: Codec) -> bool { c is .Opus | .PCMU | .PCMA | .G722 | .CN }
+pub fn Codec.is_video(c: Codec) -> bool { c is .H266 | .H265 | .H264 | .Vp8 | .Vp9 | .Av1 }
+
+pub fn Codec.kind(c: Codec) -> webrtc.media.MediaKind { if c.is_audio() { .Audio } else { .Video } }
+
+/// Case-insensitive; anything unknown is [[Codec.Unknown]].
+pub fn Codec.from_str(s: str) -> Codec {
+    match s.ascii_lower_str() {
+        "opus" => .Opus, "pcmu" => .PCMU, "pcma" => .PCMA, "g722" => .G722, "cn" => .CN,
+        "h264" => .H264, "h265" => .H265, "h266" => .H266,
+        "vp8" => .Vp8, "vp9" => .Vp9, "av1" => .Av1, "rtx" => .Rtx, _ => .Unknown,
+    }
+}
+
+impl std.Show for Codec {
+    fn show(x: Codec, mut s: str) {
+        s.push(match x {
+            .Opus => "opus", .PCMU => "PCMU", .PCMA => "PCMA", .G722 => "G722", .CN => "CN",
+            .H264 => "H264", .H265 => "H265", .H266 => "H266", .Vp8 => "VP8", .Vp9 => "VP9",
+            .Av1 => "AV1", .Rtx => "rtx", .Null => "null", .Unknown => "unknown",
+        })
+    }
+}
+
+/// H.265 profile, tier and level by their SDP numbers, already validated.
+@derive(Copy, Eq, Hash)
+pub struct H265ProfileTierLevel { priv profile_id: u8, priv tier_flag: u8, priv level_id: u8 }
+
+/// H.266 profile, tier and level by their SDP numbers, already validated.
+@derive(Copy, Eq, Hash)
+pub struct H266ProfileTierLevel { priv profile_id: u8, priv tier_flag: u8, priv level_id: u8 }
+
+pub fn H265ProfileTierLevel.profile_id(p: H265ProfileTierLevel) -> u8 { p.profile_id }
+pub fn H265ProfileTierLevel.tier_flag(p: H265ProfileTierLevel) -> u8 { p.tier_flag }
+pub fn H265ProfileTierLevel.level_id(p: H265ProfileTierLevel) -> u8 { p.level_id }
+pub fn H266ProfileTierLevel.profile_id(p: H266ProfileTierLevel) -> u8 { p.profile_id }
+pub fn H266ProfileTierLevel.tier_flag(p: H266ProfileTierLevel) -> u8 { p.tier_flag }
+pub fn H266ProfileTierLevel.level_id(p: H266ProfileTierLevel) -> u8 { p.level_id }
+
+/// The `a=fmtp` values of one payload type.
+@derive(Copy, Eq)
+pub struct FormatParams {
+    pub min_p_time: Option<u8> = .None
+    pub stereo: Option<bool> = .None
+    pub sprop_stereo: Option<bool> = .None
+    pub use_inband_fec: Option<bool> = .None
+    pub use_dtx: Option<bool> = .None
+    pub level_asymmetry_allowed: Option<bool> = .None
+    pub packetization_mode: Option<u8> = .None
+    pub profile_level_id: Option<u32> = .None
+    pub profile_id: Option<u32> = .None
+    pub profile: Option<u8> = .None
+    pub level_idx: Option<u8> = .None
+    pub tier: Option<u8> = .None
+    pub h265_profile_tier_level: Option<H265ProfileTierLevel> = .None
+    pub h266_profile_tier_level: Option<H266ProfileTierLevel> = .None
+    pub sprop_max_don_diff: Option<u16> = .None
+}
+
+@derive(Copy, Eq)
+pub struct CodecSpec {
+    pub codec: Codec
+    pub clock_rate: webrtc.media.Frequency
+    pub channels: Option<u8> = .None
+    pub format: FormatParams = FormatParams {}
+}
+
+/// The rate RTP timestamps run at: G722 says 16 kHz in SDP but counts at 8 kHz.
+pub fn CodecSpec.rtp_clock_rate(s: CodecSpec) -> webrtc.media.Frequency {
+    if s.codec is .G722 { webrtc.media.Frequency.EIGHT_KHZ } else { s.clock_rate }
+}
+
+/// One negotiated payload type. `locked` is not part of equality.
+@derive(Copy)
+pub struct PayloadParams {
+    pub pt: webrtc.media.Pt
+    pub resend: Option<webrtc.media.Pt>
+    pub spec: CodecSpec
+    pub fb_transport_cc: bool = true
+    pub fb_nack: bool = false
+    pub fb_pli: bool = false
+    pub fb_fir: bool = false
+    pub fb_remb: bool = false
+    pub locked: bool = false
+}
+
+impl std.Eq for PayloadParams {
+    fn eq(a: PayloadParams, b: PayloadParams) -> bool {
+        a.pt == b.pt && a.resend == b.resend && a.spec == b.spec && a.fb_transport_cc == b.fb_transport_cc && a.fb_nack == b.fb_nack
+            && a.fb_pli == b.fb_pli && a.fb_fir == b.fb_fir && a.fb_remb == b.fb_remb
+    }
+}
+
+pub fn PayloadParams.new(pt: webrtc.media.Pt, resend: Option<webrtc.media.Pt>, spec: CodecSpec) -> PayloadParams {
+    let video = spec.codec.is_video()
+    PayloadParams { pt, resend, spec, fb_fir: video, fb_nack: video, fb_pli: video, fb_remb: video }
+}
+
+/// The codecs a session offers and accepts.
+pub struct CodecConfig { pub params: Vec<PayloadParams> }
+
+/// What the depacketizer learned about a frame.
+@derive(Copy, Eq)
+pub enum CodecExtra {
+    None
+    H264 { is_keyframe: bool }
+    H265 { is_keyframe: bool }
+}

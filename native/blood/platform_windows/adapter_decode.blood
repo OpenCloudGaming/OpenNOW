@@ -1,0 +1,96 @@
+namespace platform_windows
+
+/// Hardware decode profiles seen on one physical adapter.
+///
+/// High-performance order is kept. Automatic selection uses the first adapter with any profile, so a
+/// hybrid laptop whose discrete GPU cannot decode falls through to the integrated GPU that can.
+@derive(Eq, Show)
+pub struct AdapterDecodeIndex {
+    pub luid: u64
+    pub name: str
+    pub h264: bool = false
+    pub h265: bool = false
+    pub h265_main10: bool = false
+    pub av1: bool = false
+    pub reason: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum DecodeProfile { H264, H265Main, H265Main10, Av1, Other }
+
+pub fn AdapterDecodeIndex.named(luid: u64, name: str) -> AdapterDecodeIndex {
+    AdapterDecodeIndex { luid, name: sanitize_adapter_name(name) }
+}
+
+pub fn AdapterDecodeIndex.can_decode(a: AdapterDecodeIndex) -> bool { a.h264 || a.h265 || a.av1 }
+
+pub fn AdapterDecodeIndex.codec_names(a: AdapterDecodeIndex) -> Vec<str> {
+    let names: Vec<str> = []
+    if a.h264 { names.push("h264") }
+    if a.h265 { names.push("h265") }
+    if a.av1 { names.push("av1") }
+    names
+}
+
+pub fn AdapterDecodeIndex.apply_profile(mut a: AdapterDecodeIndex, profile: DecodeProfile, supported: bool) {
+    if !supported { return }
+    match profile {
+        .H264 => { a.h264 = true }
+        .H265Main => { a.h265 = true }
+        .H265Main10 => {
+            a.h265 = true
+            a.h265_main10 = true
+        }
+        .Av1 => { a.av1 = true }
+        .Other => {}
+    }
+}
+
+pub fn AdapterDecodeIndex.finish(mut a: AdapterDecodeIndex) {
+    if a.reason is .None && !a.can_decode() { a.reason = .Some("no supported hardware decoder profile") }
+}
+
+fn is_control(c: std.text.Char) -> bool {
+    c < 32 || (c >= 127 && c < 160)
+}
+
+pub fn sanitize_adapter_name(value: str) -> str {
+    let cleaned = ""
+    let pending = false
+    let taken: u64 = 0
+    for c in value.chars() {
+        if taken == 128 { break }
+        taken += 1
+        if is_control(c) || std.text.is_whitespace(c) {
+            pending = !cleaned.is_empty()
+        } else {
+            if pending { cleaned.push(" ") }
+            pending = false
+            cleaned.push_char(c)
+        }
+    }
+    if cleaned.is_empty() { "GPU" } else { cleaned }
+}
+
+pub fn report_adapter_decode(adapters: Vec<AdapterDecodeIndex>, active_luid: Option<u64>)
+    -> Vec<protocol.GraphicsAdapterCapability> {
+    let reported: Vec<protocol.GraphicsAdapterCapability> = []
+    for a in adapters {
+        if reported.len() == 8 { break }
+        reported.push(protocol.GraphicsAdapterCapability {
+            name: a.name.clone()
+            active: active_luid == .Some(a.luid)
+            codecs: a.codec_names()
+            h265_main10: a.h265_main10
+            reason: a.reason.clone()
+        })
+    }
+    reported
+}
+
+/// Lists every physical adapter's hardware decode profiles, probed once per process.
+pub fn graphics_adapter_capabilities(active_luid: Option<u64>) -> Vec<protocol.GraphicsAdapterCapability>
+    needs { Host } {
+    if !(std.os.target() is .Windows) { return [] }
+    report_adapter_decode(index_adapter_decode(), active_luid)
+}

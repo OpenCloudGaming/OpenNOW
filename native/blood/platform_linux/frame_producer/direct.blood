@@ -1,0 +1,138 @@
+/// Decoder output that already lives on Qt's Vulkan device.
+namespace platform_linux
+
+/// The semaphore values to wait for before reading a frame, one per semaphore.
+@derive(Eq)
+pub struct TimelineWaits { pub semaphores: Vec<u64>, pub values: Vec<u64> }
+
+/// Images that share a semaphore need only its highest value. The result is sorted by semaphore.
+pub fn VulkanVideoFrame.timeline_waits(f: VulkanVideoFrame) -> TimelineWaits fails { Error } {
+    let waits: Vec<(u64, u64)> = []
+    for image in f.images {
+        if image.semaphore == 0 || image.semaphore_value == 0 {
+            fail Error.unavailable(.Vulkan, "Vulkan decoder frame has no host-waitable timeline semaphore")
+        }
+        let known = false
+        for i in 0..waits.len() {
+            if waits[i].0 == image.semaphore {
+                waits[i].1 = std.num.max(waits[i].1, image.semaphore_value)
+                known = true
+            }
+        }
+        if !known { waits.push((image.semaphore, image.semaphore_value)) }
+    }
+    waits.sort_by({ a, b => std.Ord.cmp(a.0, b.0) })
+    TimelineWaits { semaphores: [w.0 for w in waits], values: [w.1 for w in waits] }
+}
+
+/// The `VkResult` of waiting up to `timeout_ns` for every decoder write.
+pub fn TimelineWaits.wait(w: TimelineWaits, device: vk.Device, timeout_ns: u64) -> i32 needs { Host } {
+    if w.semaphores.is_empty() { return vk.SUCCESS }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let info = vk.SemaphoreWaitInfo {
+        semaphore_count: w.semaphores.len().to_u32()
+        p_semaphores: s.put_u64s(w.semaphores)
+        p_values: s.put_u64s(w.values)
+    }
+    device.wait_semaphores(info, timeout_ns)
+}
+
+/// The `VkResult` of making `queue` wait for every decoder write before what it is given next.
+pub fn TimelineWaits.enqueue(w: TimelineWaits, device: vk.Device, queue: u64) -> i32 needs { Host } {
+    let count = w.semaphores.len()
+    if count == 0 { return vk.SUCCESS }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let timeline = vk.TimelineSemaphoreSubmitInfo {
+        wait_semaphore_value_count: count.to_u32()
+        p_wait_semaphore_values: s.put_u64s(w.values)
+    }
+    let submit = vk.SubmitInfo {
+        p_next: timeline.put(mut s)
+        wait_semaphore_count: count.to_u32()
+        p_wait_semaphores: s.put_u64s(w.semaphores)
+        p_wait_dst_stage_mask: s.put_u32s(Vec.filled<u32>(count, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT))
+    }
+    device.queue_submit(queue, [submit], 0) catch { vk.Failure { code } => return code }
+    vk.SUCCESS
+}
+
+/// Judges a zero-timeout wait. A frame that is not finished yet is not a render failure.
+pub fn TimelineWaits.readiness(code: i32) fails { Error } {
+    if code == vk.TIMEOUT { fail .FrameNotReady }
+    if code != vk.SUCCESS { fail RenderGpu.failure("check Vulkan decoder readiness", code) }
+}
+
+/// Whether Qt's device may sample the frame in place. Each refusal names what is missing.
+pub fn VulkanVideoFrame.validate_direct(f: VulkanVideoFrame, format: StreamFormat, render: VulkanRenderDevice) fails { Error } {
+    f.validate()?
+    if f.instance != render.instance || f.physical_device != render.physical_device || f.device != render.device {
+        fail Error.invalid("Vulkan decoded frame belongs to a different Qt device")
+    }
+    if f.image_usage & vk.IMAGE_USAGE_SAMPLED_BIT == 0 || f.image_usage & vk.IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR != 0 {
+        fail Error.invalid("direct Vulkan output must be sampleable and separate from decoder DPB images")
+    }
+    let exclusive = f.images.view_of().any({ image =>
+        image.queue_family != vk.QUEUE_FAMILY_IGNORED && image.queue_family != render.queue_family
+    })
+    if !f.queue_families.contains(render.queue_family) || exclusive {
+        fail Error.invalid("Vulkan output is not concurrently accessible by Qt's graphics family")
+    }
+    let blank = f.images.view_of().any({ image =>
+        image.layout == vk.IMAGE_LAYOUT_UNDEFINED || image.layout == vk.IMAGE_LAYOUT_PREINITIALIZED
+    })
+    if blank { fail Error.invalid("Vulkan output has no initialized image layout") }
+    let valid = if f.images.len() == 1 { f.one_image_matches(format)? } else { f.two_images_match(format) }
+    if !valid { fail Error.invalid("unsupported Vulkan YUV image format, extent, or plane layout") }
+    let _ = f.timeline_waits()?
+}
+
+priv fn VulkanVideoFrame.one_image_matches(f: VulkanVideoFrame, format: StreamFormat) -> bool fails { Error } {
+    let expected = match format.pixel_format {
+        .Nv12 => vk.FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        .P010 => vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        .Nv24 => vk.FORMAT_G8_B8R8_2PLANE_444_UNORM,
+        .P410 => vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16,
+        .I420 | .Bgra8 | .Rgba8 => fail Error.invalid("unsupported Vulkan YUV format"),
+    }
+    let image = f.images[0]
+    image.format == expected && image.width == format.width && image.height == format.height
+        && f.image_flags & vk.IMAGE_CREATE_MUTABLE_FORMAT_BIT != 0
+}
+
+priv fn VulkanVideoFrame.two_images_match(f: VulkanVideoFrame, format: StreamFormat) -> bool {
+    let luma = f.images[0]
+    let chroma = f.images[1]
+    let formats = if format.pixel_format.is_ten_bit() {
+        (luma.format == vk.FORMAT_R16_UNORM && chroma.format == vk.FORMAT_R16G16_UNORM)
+            || (luma.format == vk.FORMAT_R10X6_UNORM_PACK16 && chroma.format == vk.FORMAT_R10X6G10X6_UNORM_2PACK16)
+    } else {
+        luma.format == vk.FORMAT_R8_UNORM && chroma.format == vk.FORMAT_R8G8_UNORM
+    }
+    let divisor: u32 = if format.pixel_format.is_444() { 1 } else { 2 }
+    formats && luma.image != chroma.image
+        && luma.width == format.width && luma.height == format.height
+        && chroma.width == format.width / divisor && chroma.height == format.height / divisor
+}
+
+/// Views of the luma and chroma planes of a frame `validate_direct` accepted.
+pub fn RenderGpu.direct_views(g: RenderGpu, images: [VulkanImage]) -> (u64, u64) needs { Host } fails { Error } {
+    let context = "create embedded image view"
+    if images.len() == 1 {
+        let image = images[0]
+        let ten_bit = image.format == vk.FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+            || image.format == vk.FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+        let luma_format = if ten_bit { vk.FORMAT_R10X6_UNORM_PACK16 } else { vk.FORMAT_R8_UNORM }
+        let chroma_format = if ten_bit { vk.FORMAT_R10X6G10X6_UNORM_2PACK16 } else { vk.FORMAT_R8G8_UNORM }
+        let luma = g.create_view(image.image, luma_format, vk.IMAGE_ASPECT_PLANE_0_BIT, context)?
+        errdefer g.device.destroy_image_view(luma)
+        let chroma = g.create_view(image.image, chroma_format, vk.IMAGE_ASPECT_PLANE_1_BIT, context)?
+        return (luma, chroma)
+    }
+    if images.len() != 2 { fail Error.invalid("Vulkan YUV frame must contain one multiplanar or two plane images") }
+    let luma = g.create_view(images[0].image, images[0].format, vk.IMAGE_ASPECT_COLOR_BIT, context)?
+    errdefer g.device.destroy_image_view(luma)
+    let chroma = g.create_view(images[1].image, images[1].format, vk.IMAGE_ASPECT_COLOR_BIT, context)?
+    (luma, chroma)
+}

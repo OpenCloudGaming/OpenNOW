@@ -1,0 +1,15 @@
+/// The decoder backend a settings object asks for, shared by session preparation and frame rates.
+namespace core_gfn.streamer
+
+pub fn requested_embedded_backend(settings: core_app.json.Value) -> str {
+    let requested = lowercase_setting(settings, "nativeVideoBackend")
+    if !requested.is_empty() && requested != "auto" { return requested }
+    if lowercase_setting(settings, "decoderPreference") == "software" { "software" } else { "auto" }
+}
+
+/// A text setting trimmed and in ASCII lowercase; `auto` when it is not text.
+pub fn lowercase_setting(settings: core_app.json.Value, key: str) -> str {
+    let value = settings.index(key).str_or("auto")
+    let trimmed = core_services.text.trim(value).to_owned()
+    std.text.ascii_lower_str(trimmed).clone()
+}

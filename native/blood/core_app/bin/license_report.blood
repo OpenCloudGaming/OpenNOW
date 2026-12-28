@@ -1,0 +1,197 @@
+/// `opennow-license-report`: adds the licenses of the Rust packages in use to the third-party notices.
+namespace core_app.license_report
+
+const MAX_LICENSE_BYTES: u64 = 2097152
+
+@derive(std.Eq, std.Ord)
+struct Package {
+    name: str
+    version: str
+    license: str
+    source: str
+    directory: str
+    license_file: Option<str>
+}
+
+/// A package that ships `text`. Sorting puts packages with the same text together.
+@derive(std.Eq, std.Ord)
+priv struct Notice {
+    text: str
+    label: str
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}
+
+fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let .Err(e) = try write_report() else { return 0 }
+    std.sys.Stdio.eprintln("opennow-license-report: $e")
+    1
+}
+
+fn write_report() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { core_app.Failure } {
+    let arguments = core_app.arguments()?
+    if arguments.is_empty() { fail usage("missing base notice path") }
+    if arguments.len() == 1 { fail usage("missing output path") }
+    if arguments.len() == 2 { fail usage("at least one Cargo manifest is required") }
+    let packages: Vec<Package> = []
+    for i in 2..arguments.len() { packages.append_move(packages_for_manifest(arguments[i])?) }
+    let report = report_text(arguments[0], sorted_packages(move packages))?
+    publish(arguments[1], report)?
+}
+
+priv fn usage(message: str) -> core_app.Failure {
+    core_app.Failure.new("$message; usage: opennow-license-report BASE_NOTICE OUTPUT MANIFEST [MANIFEST ...]")
+}
+
+priv fn packages_for_manifest(manifest: str) -> Vec<Package> needs { std.sys.Env, std.sys.Process } fails { core_app.Failure } {
+    let cargo = std.sys.Env.var("CARGO") ?? "cargo"
+    let command = std.sys.command(cargo)
+    for argument in ["metadata", "--format-version", "1", "--manifest-path", manifest.clone()] { command.args.push(argument.clone()) }
+    let output = std.sys.Process.run_status(command) catch {
+        e => fail core_app.Failure.new("could not execute cargo metadata: ${core_app.io_text(e)}")
+    }
+    if !(output.status is .Code { code: 0 }) {
+        fail core_app.Failure.new("cargo metadata failed for $manifest: ${core_app.text.trim(output.stderr)}")
+    }
+    let metadata = core_app.json.parse_str(output.stdout) catch {
+        e => fail core_app.Failure.new("cargo metadata returned invalid JSON: ${e.message()}")
+    }
+    packages_in(metadata)?
+}
+
+fn packages_in(metadata: core_app.json.Value) -> Vec<Package> fails { core_app.Failure } {
+    let out: Vec<Package> = []
+    let .Some(values) = metadata.index("packages").as_array() else { return out }
+    for i in 0..values.len() {
+        let value: view core_app.json.Value = values[i]
+        let name = value.index("name").str_or("")
+        if name == "opennow-core" || name.starts_with("opennow-streamer") { continue }
+        let .Some(manifest) = value.index("manifest_path").as_str() else {
+            fail core_app.Failure.new("package $name has no manifest path")
+        }
+        let .Some(directory) = core_app.update_apply.directory_of(manifest) else {
+            fail core_app.Failure.new("package $name has an invalid manifest path")
+        }
+        let source = value.index("source").str_or("resolved local source")
+        source = value.index("homepage").str_or(source)
+        source = value.index("repository").str_or(source)
+        let license_file: Option<str> = match value.index("license_file").as_str() { .Some(path) => .Some(path.to_owned()), .None => .None }
+        out.push(Package {
+            name
+            version: value.index("version").str_or("unknown")
+            license: value.index("license").str_or("NOASSERTION")
+            source
+            directory
+            license_file
+        })
+    }
+    out
+}
+
+fn sorted_packages(move packages: Vec<Package>) -> Vec<Package> {
+    packages.sort_unstable()
+    packages.dedup()
+    packages
+}
+
+fn report_text(base: str, packages: Vec<Package>) -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    let notices: Vec<Notice> = []
+    let metadata_only = ""
+    for package in packages {
+        let label = "${package.name} ${package.version} — ${package.license} — ${package.source}"
+        let files = license_files(package)?
+        if files.is_empty() { metadata_only.push("- $label\n") }
+        for path in files { notices.push(Notice { text: read_text(path)?, label: label.clone() }) }
+    }
+    notices.sort_unstable()
+    notices.dedup()
+
+    let out = read_text(base)?
+    out.push("\n\nGenerated Rust dependency notices\n=================================\n\n")
+    out.push("This section is generated from the exact Cargo dependency graphs used by the OpenNOW application core and native streamer. Packages sharing identical license text are grouped together.\n")
+    let group: u64 = 0
+    for i in 0..notices.len() {
+        if i == 0 || notices[i].text != notices[i - 1].text {
+            group += 1
+            out.push("\nLicense text group $group\n---------------------\n")
+        }
+        out.push("- ${notices[i].label}\n")
+        if i + 1 == notices.len() || notices[i].text != notices[i + 1].text {
+            out.push("\n${core_app.text.trim(notices[i].text)}\n")
+        }
+    }
+    if !metadata_only.is_empty() {
+        out.push("\nSPDX metadata-only packages\n---------------------------\n")
+        out.push("These packages declared an SPDX expression but shipped no standalone license file in the resolved source archive:\n")
+        out.push(metadata_only)
+    }
+    out
+}
+
+fn license_files(package: Package) -> Vec<str> needs { std.sys.Fs } fails { core_app.Failure } {
+    let paths: Vec<str> = []
+    match package.license_file {
+        .Some(path) => paths.push(if path.is_empty() { "${package.directory}/" } else { core_app.update_apply.join(package.directory, path) })
+        .None => {
+            let entries = std.sys.Fs.list_lossless(package.directory) catch {
+                e => fail core_app.Failure.new("could not inspect ${package.directory}: ${core_app.io_text(e)}")
+            }
+            for entry in entries.entries {
+                let path = core_app.update_apply.join(package.directory, entry.name)
+                if is_license_name(entry.name) && is_file(path) { paths.push(path) }
+            }
+            paths.sort_unstable()
+        }
+    }
+    for path in paths { validate_license_file(path)? }
+    paths
+}
+
+priv fn is_license_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.starts_with("license") || lower.starts_with("copying") || lower.starts_with("notice") || lower.starts_with("copyright")
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    stat.kind is .File
+}
+
+priv fn validate_license_file(path: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => fail core_app.Failure.new("could not inspect $path: ${core_app.io_text(e)}")
+    }
+    if !(stat.kind is .File) || stat.len > MAX_LICENSE_BYTES { fail core_app.Failure.new("unusable license file: $path") }
+}
+
+/// `fs::read_to_string`.
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { core_app.Failure } {
+    let bytes = core_app.files.read_bounded(path, std.u64.MAX) catch {
+        e => fail core_app.Failure.new("could not read $path: ${core_app.io_text(e)}")
+    }
+    std.text.from_utf8_slice(bytes ?? std.bytes.Bytes.new()) catch {
+        std.Malformed => fail core_app.Failure.new("could not read $path: stream did not contain valid UTF-8")
+    }
+}
+
+priv fn publish(output: str, report: str) -> () needs { std.sys.Fs } fails { core_app.Failure } {
+    let .Some(parent) = core_app.update_apply.directory_of(output) else { fail core_app.Failure.new("output path has no parent directory") }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { e => fail core_app.Failure.new("could not create $parent: ${core_app.io_text(e)}") }
+    }
+    let temporary = core_app.update_apply.with_extension(output, "tmp")
+    write_text(temporary, report) catch { e => fail core_app.Failure.new("could not write $temporary: ${core_app.io_text(e)}") }
+    if core_app.files.exists(output) {
+        core_app.files.remove_file(output) catch { e => fail core_app.Failure.new("could not replace $output: ${core_app.io_text(e)}") }
+    }
+    std.sys.Fs.rename(temporary, output) catch { e => fail core_app.Failure.new("could not publish $output: ${core_app.io_text(e)}") }
+}
+
+priv fn write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}

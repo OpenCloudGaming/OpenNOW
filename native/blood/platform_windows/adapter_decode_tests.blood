@@ -1,0 +1,35 @@
+namespace platform_windows
+
+test "adapter names keep vendor text and drop controls" {
+    assert sanitize_adapter_name("Intel(R) HD Graphics 620") == "Intel(R) HD Graphics 620"
+    assert sanitize_adapter_name("NVIDIA GeForce MX110\nextra") == "NVIDIA GeForce MX110 extra"
+    assert sanitize_adapter_name(" \n\t ") == "GPU"
+}
+
+test "an MX110 without profiles is empty and an HD 620 lists H.264 and H.265" {
+    let mx110 = AdapterDecodeIndex.named(2, "NVIDIA GeForce MX110")
+    mx110.apply_profile(.H264, false)
+    mx110.apply_profile(.Av1, false)
+    mx110.finish()
+    assert mx110.codec_names().len() == 0
+    assert !mx110.can_decode()
+    assert mx110.reason == .Some("no supported hardware decoder profile")
+
+    let hd620 = AdapterDecodeIndex.named(1, "Intel(R) HD Graphics 620")
+    hd620.apply_profile(.H264, true)
+    hd620.apply_profile(.H265Main, true)
+    hd620.apply_profile(.H265Main10, true)
+    hd620.apply_profile(.Av1, false)
+    hd620.apply_profile(.Other, true)
+    hd620.finish()
+    assert hd620.codec_names() == ["h264", "h265"]
+    assert hd620.h265_main10
+    assert hd620.reason is .None
+
+    let reported = report_adapter_decode([mx110, hd620], .Some(1))
+    assert !reported[0].active
+    assert reported[0].codecs.len() == 0
+    assert reported[1].active
+    assert reported[1].codecs == ["h264", "h265"]
+    assert reported[1].h265_main10
+}

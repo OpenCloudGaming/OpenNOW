@@ -1,0 +1,164 @@
+/// The stream profile a session reports, and how it carries over between answers.
+namespace core_gfn.cloudmatch
+
+/// The accepted HDR mode wherever the session states it. An explicit null counts as stated.
+priv fn hdr_mode_value(session: core_app.json.Value) -> Option<core_app.json.Value> {
+    let request = session.index("sessionRequestData")
+    let places = [session.index("sdrHdrMode"), request.index("clientRequestMonitorSettings").index_at(0).index("sdrHdrMode"), request.index("sdrHdrMode")]
+    for place in places { if place.get().is_some() { return .Some(place.to_value()) } }
+    .None
+}
+
+/// 1 for HDR, 0 for any other stated mode.
+priv fn accepted_hdr_mode(session: core_app.json.Value) -> Option<i64> {
+    let .Some(mode) = hdr_mode_value(session) else { return .None }
+    match number_of(mode) { .Some(number) => .Some(if number == 1 { 1 } else { 0 }), .None => .None }
+}
+
+priv fn profile_color(depth: Option<i64>, chroma: Option<i64>) -> core_app.json.Value {
+    let .Some(bits) = depth else { return .Null }
+    let .Some(format) = chroma else { return .Null }
+    if (bits != 8 && bits != 10) || (format != 0 && format != 1) { return .Null }
+    core_app.json.string("${bits}bit_${if format == 0 { "420" } else { "444" }}")
+}
+
+priv fn codec_from_wire(value: core_app.json.Ref) -> core_app.json.Value {
+    match value_i64(value) {
+        .Some(1) => core_app.json.string("H264")
+        .Some(2) => core_app.json.string("H265")
+        .Some(3) => core_app.json.string("AV1")
+        _ => .Null
+    }
+}
+
+priv fn request_source(stated: bool) -> core_app.json.Value { core_app.json.string(if stated { "request" } else { "unreported" }) }
+
+/// Width and height travel beside `resolution` because the stream view sizes its video item from
+/// them; without them it stretches the picture to the window.
+priv fn negotiated_profile(monitor: core_app.json.Ref, features: core_app.json.Value) -> core_app.json.Value {
+    let bit_depth: Option<i64> = match value_i64(features.index("bitDepth")) {
+        .Some(0) | .Some(8) => .Some(8)
+        .Some(1) | .Some(10) => .Some(10)
+        _ => .None
+    }
+    let chroma: Option<i64> = match value_i64(features.index("chromaFormat")) { .Some(0) => .Some(0), .Some(1) => .Some(1), _ => .None }
+    let mode = value_i64(features.index("dynamicStreamingMode"))
+    if mode is .Some(number) { if number < 0 || number > 3 { mode = .None } }
+    core_app.json.Object.new()
+        .with("resolution", resolution_text(monitor))
+        .with("width", opt_i64(value_i64(monitor.index("widthInPixels"))))
+        .with("height", opt_i64(value_i64(monitor.index("heightInPixels"))))
+        .with("fps", opt_i64(value_i64(monitor.index("framesPerSecond"))))
+        .with("codec", codec_from_wire(features.index("codec")))
+        .with("colorQuality", profile_color(bit_depth, chroma))
+        .with("bitDepth", opt_i64(bit_depth))
+        .with("chromaFormat", opt_i64(chroma))
+        .with("bitDepthSource", request_source(features.get("bitDepth").is_some()))
+        .with("chromaFormatSource", request_source(features.get("chromaFormat").is_some()))
+        .with("dynamicStreamingMode", opt_i64(mode))
+        .with("enableL4S", copy_of(features, "enabledL4S"))
+        .with("enableCloudGsync", copy_of(features, "cloudGsync"))
+        .with("enableReflex", copy_of(features, "reflex"))
+        .into_value()
+}
+
+/// The codec a server profile names, in our spelling; null for one we do not know.
+priv fn named_codec(codec: core_app.json.Value) -> core_app.json.Value {
+    let name = core_services.text.trim(codec.str_or(""))
+    if name.eq_ignore_ascii_case("H264") || name.eq_ignore_ascii_case("AVC") { return core_app.json.string("H264") }
+    if name.eq_ignore_ascii_case("H265") || name.eq_ignore_ascii_case("HEVC") { return core_app.json.string("H265") }
+    if name.eq_ignore_ascii_case("AV1") { return core_app.json.string("AV1") }
+    .Null
+}
+
+priv fn server_source(stated: bool) -> core_app.json.Value { core_app.json.string(if stated { "server" } else { "unreported" }) }
+
+/// The profile a session payload states: requested features overlaid with the finalized ones.
+priv fn reported_profile(session: core_app.json.Value) -> core_app.json.Value {
+    let request = session.index("sessionRequestData")
+    let features = match request.index("requestedStreamingFeatures").as_object() { .Some(found) => found.to_owned(), .None => core_app.json.Object.new() }
+    let finalized = session.index("finalizedStreamingFeatures")
+    if finalized.as_object() is .Some(found) { features.extend(found) }
+    let codec = session.index("negotiatedStreamProfile").index("codec").get()
+    let codec_reported = codec.is_some() || features.contains_key("codec")
+    let profile = negotiated_profile(request.index("clientRequestMonitorSettings").index_at(0), features.into_value())
+    for key in ["bitDepth", "chromaFormat"] {
+        if finalized.index(key).get().is_some() { profile.set("${key}Source", core_app.json.string("finalized")) }
+    }
+    if codec is .Some(name) { profile.set("codec", named_codec(name)) }
+    profile.set("codecSource", server_source(codec_reported))
+    profile.set("enableHdr", match accepted_hdr_mode(session) { .Some(mode) => core_app.json.bool(mode == 1), .None => .Null })
+    profile.set("enableHdrSource", server_source(hdr_mode_value(session).is_some()))
+    profile
+}
+
+/// Fills what an answer for the same session left out from what is already known about it. A
+/// value the server states always wins.
+priv fn preserve_session_profile(mut info: core_app.json.Value, previous: core_app.json.Value) {
+    let session_id = info.index("sessionId").str_or("")
+    if session_id.is_empty() || !previous.index("sessionId").is_str(session_id) { return }
+    let known = previous.index("negotiatedStreamProfile")
+    for key in ["hdrDowngrade", "catalogAppId"] {
+        if info.index(key).is_null() { info.set(key, copy_of(previous, key)) }
+    }
+    let webrtc = previous.index("transportMode").is_str("webrtc")
+    if webrtc {
+        info.set("transportMode", core_app.json.string("webrtc"))
+        if previous.index("signalingReconnect").is_true() { info.set("signalingReconnect", core_app.json.bool(true)) }
+        select_webrtc_endpoint(mut info)
+    }
+    let profile = copy_of(info, "negotiatedStreamProfile")
+    if webrtc {
+        for key in ["resolution", "width", "height", "fps"] {
+            if profile.index(key).is_null() && !known.index(key).is_null() { profile.set(key, copy(known, key)) }
+        }
+    }
+    inherit_codec(mut profile, known)
+    for key in ["bitDepth", "chromaFormat", "enableHdr"] {
+        let source = "${key}Source"
+        let current = profile.index(source)
+        let known_source = known.index(source)
+        let finalized = known_source.is_str("finalized")
+        let open = current.is_str("unreported") || (current.is_str("request") && finalized)
+        if open && (finalized || known_source.is_str("request") || known_source.is_str("server")) {
+            profile.set(key, copy(known, key))
+            profile.set(source, known_source.to_value())
+        }
+    }
+    if profile.get("bitDepthSource").is_some() || profile.get("chromaFormatSource").is_some() {
+        profile.set("colorQuality", profile_color(profile.index("bitDepth").as_i64(), profile.index("chromaFormat").as_i64()))
+    }
+    info.set("negotiatedStreamProfile", move profile)
+}
+
+priv fn inherit_codec(mut profile: core_app.json.Value, known: core_app.json.Ref) {
+    let source = profile.index("codecSource")
+    let from_server = known.index("codecSource").is_str("server")
+    let open = source.is_str("unreported") || (source.is_str("request") && from_server)
+    let codec = known.index("codec")
+    let named = codec.is_str("H264") || codec.is_str("H265") || codec.is_str("AV1")
+    if open && named && (from_server || known.index("codecSource").is_str("request")) {
+        profile.set("codec", codec.to_value())
+        profile.set("codecSource", copy(known, "codecSource"))
+    }
+}
+
+priv fn session_requires_resume(status: i64) -> bool fails { core_gfn.gfn.ServiceError } {
+    if status >= 2 && status <= 5 { return true }
+    if status == 1 || status == 6 { return false }
+    fail upstream("This GeForce NOW session is no longer resumable. End it and launch again.")
+}
+
+/// A resumed session stays "resuming" until a fresh answer is ready and names stream endpoints.
+priv fn mark_resume_progress(mut info: core_app.json.Value) {
+    let status = info.index("status").as_i64() ?? 0
+    if status < 1 || status > 6 {
+        info.set("resumePending", core_app.json.bool(false))
+        info.set("phase", core_app.json.string(if status == 7 { "finished" } else { "failed" }))
+        return
+    }
+    let connected = if info.index("transportMode").is_str("webrtc") { has_webrtc_endpoint(info) } else { info.index("rtspsEndpoints").is_array() && info.index("rtspsEndpoints").len() > 0 }
+    let ready = (status == 2 || status == 3) && connected
+    info.set("resumePending", core_app.json.bool(!ready))
+    if !ready { info.set("phase", core_app.json.string("resuming")) }
+}

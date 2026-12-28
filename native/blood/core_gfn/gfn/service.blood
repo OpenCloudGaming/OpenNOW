@@ -1,0 +1,144 @@
+/// The GeForce NOW account, its sessions, its catalog and the caches they share.
+namespace core_gfn.gfn
+
+/// What the calls here need. Finding remote sessions also needs `std.tasks.Tasks`.
+pub bundle ServiceWork = { AccountWork, std.sys.Env }
+
+pub bundle SessionWork = { ServiceWork, std.tasks.Tasks }
+
+/// The public game list, for the session proxy it was fetched through.
+priv struct PublicGames {
+    games: Vec<core_app.json.Value>
+    proxy_scope: str
+}
+
+/// One account's update or launch of one game.
+@derive(Eq)
+pub struct CatalogActionKey {
+    pub provider_id: str
+    pub user_id: str
+    pub app_id: str
+}
+
+/// Which account the running session and the last discovery belong to.
+priv struct SessionRouting {
+    active_owner: Option<ActiveSeatOwner>
+    discovery_owner: Option<AccountIdentity>
+}
+
+/// Threads borrow it across a task scope. Call `release` when done.
+///
+/// Lock order: `routing` before the locks of `accounts`.
+pub struct GfnService {
+    pub client: base.http.Client
+    pub endpoints: Endpoints
+    pub accounts: Accounts
+    pub store_cache: Shared<core_gfn.store_cache.StoreCache>
+    pub requests: core_gfn.store_requests.StoreRequests
+    /// Changes whenever catalog answers read earlier no longer apply.
+    pub catalog_revision: std.sync.Atomic<u64>
+    /// The games a catalog update or a launch is running for, so that a second one is refused.
+    pub catalog_mutations: Mutex<Vec<CatalogActionKey>>
+    pub dlss_games: core_gfn.gfn.dlss_support.DlssCatalog
+    priv cloudmatch: core_gfn.cloudmatch.CloudMatchService
+    priv storage: core_app.persistent_storage.PersistentStorageService
+    priv vpcs: core_gfn.server_vpc_cache.ServerVpcCache
+    priv public_games: Mutex<PublicGames>
+    priv routing: Mutex<SessionRouting>
+}
+
+/// The client every request without a session proxy uses. It follows no redirect, so credentials
+/// never reach another host.
+priv fn service_client() -> base.http.Client needs { base.net.Online, std.sys.Env } fails { base.http.Error } {
+    base.http.Client.new(base.http.Options {
+        redirects: 0
+        connect_timeout: .Some(std.time.seconds(8))
+        timeout: .Some(std.time.seconds(20))
+        idle_timeout: std.time.seconds(60)
+    })?
+}
+
+/// Opens the service on `data_dir`, moving sign-ins of the Electron client into the vault.
+pub fn GfnService.new(data_dir: str) -> GfnService needs { ServiceWork } fails { base.http.Error } {
+    service_with(service_client()?, Endpoints {}, data_dir)
+}
+
+/// Without a kept device ID the service still opens, but refuses new sign-ins.
+priv fn service_with(move client: base.http.Client, endpoints: Endpoints, data_dir: str) -> GfnService needs { ServiceWork } {
+    let identity = try core_app.device_identity.load(data_dir, { => core_app.device_identity.legacy_id() })
+    let (device_id, identity_error) = match identity {
+        .Ok(id) => (id.clone(), Option<str>.None)
+        .Err(e) => (core_app.device_identity.legacy_id(), Option<str>.Some(e.message.clone()))
+    }
+    let vault = core_app.credential_vault.CredentialVault.new(data_dir)
+    match try vault.migrate_legacy_electron_sessions() {
+        .Ok(count) => if count > 0 { std.sys.Stdio.eprintln("auth: migrated $count Electron account session(s) into the OS credential store") }
+        .Err(e) => std.sys.Stdio.eprintln("auth: Electron account migration was deferred: ${e.message}")
+    }
+    let store_cache = Shared.new(core_gfn.store_cache.StoreCache.new(data_dir))
+    let revision = store_cache.with { cache => cache.catalog_revision() }
+    GfnService {
+        accounts: Accounts.new(
+            AuthApi { client: client.share(), endpoints: endpoints.clone(), device_id: device_id.clone() },
+            identity_error,
+            move vault,
+            core_services.console_profiles.ConsoleProfiles.load(data_dir),
+        )
+        cloudmatch: core_gfn.cloudmatch.CloudMatchService.with_cleanup_path(client.share(), core_app.files.join(data_dir, "pending-session-cleanup.json"))
+        storage: core_app.persistent_storage.PersistentStorageService.new(client)
+        dlss_games: core_gfn.gfn.dlss_support.DlssCatalog.new(client.share(), endpoints.dlss_games, store_cache.share())
+        client: move client
+        endpoints: endpoints.clone()
+        store_cache: move store_cache
+        requests: core_gfn.store_requests.StoreRequests.new()
+        catalog_revision: std.sync.Atomic.new(revision)
+        catalog_mutations: Mutex.new([])
+        vpcs: core_gfn.server_vpc_cache.ServerVpcCache.new()
+        public_games: Mutex.new(PublicGames { games: [], proxy_scope: "" })
+        routing: Mutex.new(SessionRouting { active_owner: .None, discovery_owner: .None })
+    }
+}
+
+pub fn GfnService.release(move s: GfnService) needs { base.net.Online } {
+    let GfnService { client, accounts, store_cache, catalog_mutations, dlss_games, requests, cloudmatch, storage, vpcs, public_games, routing, .. } = move s
+    core_app.persistent_storage.PersistentStorageService.release(move storage)
+    core_gfn.cloudmatch.CloudMatchService.release(move cloudmatch)
+    core_gfn.server_vpc_cache.ServerVpcCache.release(move vpcs)
+    core_gfn.store_requests.StoreRequests.release(move requests)
+    core_gfn.gfn.dlss_support.DlssCatalog.release(move dlss_games)
+    Shared.release_with(move store_cache) { move cache => core_gfn.store_cache.StoreCache.release(move cache) }
+    let _ = Mutex.into_inner(move catalog_mutations)
+    Accounts.release(move accounts)
+    let _ = Mutex.into_inner(move public_games)
+    let _ = Mutex.into_inner(move routing)
+    base.http.Client.release(move client)
+}
+
+/// A client for requests under `settings`: this service's own or one through their session proxy.
+pub fn GfnService.client_for(s: GfnService, settings: core_app.json.Value) -> base.http.Client needs { base.net.Online, std.sys.Env } fails { ServiceError } {
+    core_app.proxy.client_for_settings(s.client, settings) catch { core_app.Failure { message } => fail ServiceError.invalid(message) }
+}
+
+priv fn proxy_config(settings: core_app.json.Value) -> Option<core_app.proxy.ProxyConfig> needs { base.crypto.Native } fails { ServiceError } {
+    core_app.proxy.config_from_settings(settings) catch { core_app.Failure { message } => fail ServiceError.invalid(message) }
+}
+
+/// Makes every catalog answer read so far stale, in memory and on disk.
+pub fn GfnService.invalidate_catalog(s: GfnService) -> () needs { base.crypto.Native, std.sys.Clock, std.sys.Fs } fails { ServiceError } {
+    let revision = s.catalog_revision.fetch_add(1, .AcqRel) + 1
+    match move s.store_cache.with({ cache => try cache.invalidate(revision) }) { .Ok(_) => (), .Err(e) => fail e }
+}
+
+/// Forgets the public games and the login providers, so both are fetched again.
+pub fn GfnService.clear_cache(s: GfnService) -> core_app.json.Value {
+    let games = s.public_games.with { cached =>
+        let count = cached.games.len()
+        cached.games = []
+        count
+    }
+    core_app.json.Object.new()
+        .with("ok", core_app.json.bool(true))
+        .with("catalogEntries", core_app.json.u64(games))
+        .with("providerEntries", core_app.json.u64(s.accounts.clear_providers()))
+        .into_value()
+}

@@ -1,0 +1,219 @@
+/// The wire form of each header extension.
+namespace webrtc.rtp
+
+priv const ONE_BYTE_FORM: u16 = 0xBEDE
+priv const TWO_BYTE_FORM: u16 = 0x1000
+
+/// Whether an id is mapped that the one-byte form cannot hold; then every extension uses two bytes.
+pub fn ExtensionMap.needs_two_byte_form(m: ExtensionMap) -> bool {
+    for i in MAX_ID_ONE_BYTE_FORM.to_u64()..m.entries.len() { if m.entries[i].is_some() { return true } }
+    false
+}
+
+/// Reads what it can: an unmapped id is skipped, and a cut-off element ends the list.
+priv fn parse_extensions(m: ExtensionMap, buf: [u8], two_byte: bool, mut ev: ExtensionValues) {
+    let at: u64 = 0
+    while at < buf.len() {
+        let first = buf[at]
+        at += 1
+        if first == 0 { continue }
+        let id = first
+        let len: u64 = 0
+        if two_byte {
+            if at == buf.len() { return }
+            len = buf[at].to_u64()
+            at += 1
+        } else {
+            id = first >> 4
+            if id == 15 { return }
+            len = (first & 15).to_u64() + 1
+        }
+        if buf.len() - at < len { return }
+        if m.lookup(id) is .Some(ext) { parse_value(ext, buf[at..at + len], mut ev) }
+        at += len
+    }
+}
+
+priv fn parse_value(ext: Extension, b: [u8], mut ev: ExtensionValues) {
+    let n = b.len()
+    match ext {
+        .AbsoluteSendTime => {
+            if n < 3 { return }
+            let micros = webrtc.media.MediaTime.from_fixed_point_6_18(std.bytes.load_u24_be(b, 0).to_u64()).as_micros()
+            ev.abs_send_time = .Some(micros * webrtc.NS_PER_US)
+        }
+        .AbsoluteCaptureTime => {
+            if n < 8 { return }
+            let clock_offset: Option<i64> = if n >= 16 { .Some(std.bytes.load_i64_be(b, 8)) } else { .None }
+            ev.abs_capture_time = .Some(AbsCaptureTime { capture_time: webrtc.ntp_64_to_unix(std.bytes.load_u64_be(b, 0)), clock_offset })
+        }
+        .AudioLevel => {
+            if n < 1 { return }
+            ev.audio_level = .Some(-(b[0] & 127).to_i8())
+            ev.voice_activity = .Some(b[0] & 128 != 0)
+        }
+        .TransmissionTimeOffset => { if n >= 4 { ev.tx_time_offs = .Some(get_u32(b, 0)) } }
+        .VideoOrientation => {
+            if n < 1 { return }
+            ev.video_orientation = .Some(match b[0] & 3 { 1 => .Deg270, 2 => .Deg180, 3 => .Deg90, _ => .Deg0 })
+        }
+        .TransportSequenceNumber => { if n >= 2 { ev.transport_cc = .Some(get_u16(b, 0)) } }
+        .PlayoutDelay => {
+            if n < 3 { return }
+            let v = std.bytes.load_u24_be(b, 0).to_u64()
+            ev.play_delay_min = .Some(webrtc.media.MediaTime.from_hundredths(v >> 12))
+            ev.play_delay_max = .Some(webrtc.media.MediaTime.from_hundredths(v & 0xFFF))
+        }
+        .VideoContentType => { if n >= 1 { ev.video_content_type = .Some(b[0]) } }
+        .VideoTiming => {
+            if n < 9 { return }
+            ev.video_timing = .Some(VideoTiming {
+                flags: b[0], encode_start: get_u16(b, 1), encode_finish: get_u16(b, 3), packetize_complete: get_u16(b, 5), last_left_pacer: get_u16(b, 7)
+            })
+        }
+        .RtpStreamId => { if parse_rid(b) is .Some(rid) { ev.rid = .Some(rid) } }
+        .RepairedRtpStreamId => { if parse_rid(b) is .Some(rid) { ev.rid_repair = .Some(rid) } }
+        .RtpMid => {
+            let raw: [u8; 16] = [' '; 16]
+            if parse_id(b, mut raw) { ev.mid = .Some(webrtc.media.Mid.from_array(raw)) }
+        }
+        .FrameMarking => { if n >= 4 { ev.frame_mark = .Some(get_u32(b, 0)) } }
+        .ColorSpace | .UnknownUri(_) => {}
+    }
+}
+
+priv fn parse_rid(b: [u8]) -> Option<webrtc.media.Rid> {
+    let raw: [u8; 8] = [' '; 8]
+    if parse_id(b, mut raw) { .Some(webrtc.media.Rid.from_array(raw)) } else { .None }
+}
+
+/// One output byte per UTF-8 character, `_` for all but ASCII letters and digits. False when the
+/// input is not UTF-8.
+priv fn parse_id(b: [u8], mut out: [u8]) -> bool {
+    let ascii = true
+    for c in b { if c >= 128 { ascii = false } }
+    if !ascii && !std.bytes.is_valid_utf8(b) { return false }
+    let n: u64 = 0
+    for c in b {
+        if c & 0xC0 == 0x80 { continue }
+        if n == out.len() { break }
+        out[n] = if c < 128 && std.text.is_ascii_alnum(c) { c } else { '_' }
+        n += 1
+    }
+    true
+}
+
+/// Writes every mapped extension that has a value from `from` on, and returns where they end.
+priv fn write_extensions(m: ExtensionMap, mut buf: [u8], from: u64, ev: ExtensionValues, two_byte: bool) -> u64 {
+    let at = from
+    let head: u64 = if two_byte { 2 } else { 1 }
+    for i in 0..m.entries.len() {
+        if m.entries[i] is .Some(entry) {
+            if write_value(entry.ext, mut buf, at + head, ev) is .Some(n) {
+                if two_byte {
+                    buf[at] = i.to_u8() + 1
+                    buf[at + 1] = n.to_u8()
+                } else {
+                    // An empty id has no one-byte form; Rust panics on it.
+                    if n == 0 { continue }
+                    buf[at] = ((i.to_u8() + 1) << 4) | (n.to_u8() - 1)
+                }
+                at += head + n
+            }
+        }
+    }
+    at
+}
+
+/// Writes one value at `at` and returns its length, or `.None` when there is nothing to send.
+priv fn write_value(ext: Extension, mut b: [u8], at: u64, ev: ExtensionValues) -> Option<u64> {
+    match ext {
+        .AbsoluteSendTime => {
+            let v = webrtc.media.MediaTime.from_micros(ev.abs_send_time? / webrtc.NS_PER_US).rebase(webrtc.media.Frequency.FIXED_POINT_6_18).numer()
+            b[at] = (v >> 16).to_u8()
+            put_u16(mut b, at + 1, v.to_u16())
+            .Some(3)
+        }
+        .AbsoluteCaptureTime => {
+            let v = ev.abs_capture_time?
+            let len: u64 = if v.clock_offset.is_some() { 16 } else { 8 }
+            if b.len() < at + len { return .None }
+            put_u64(mut b, at, webrtc.unix_to_ntp_64(v.capture_time))
+            if v.clock_offset is .Some(offset) { put_u64(mut b, at + 8, offset.to_u64()) }
+            .Some(len)
+        }
+        .AudioLevel => {
+            let level = ev.audio_level?
+            let voice = ev.voice_activity?
+            b[at] = (if voice { 128 } else { 0 }) | (0 - (level & 127).to_i32()).to_u8()
+            .Some(1)
+        }
+        .TransmissionTimeOffset => {
+            put_u32(mut b, at, ev.tx_time_offs?)
+            .Some(4)
+        }
+        .VideoOrientation => {
+            b[at] = match ev.video_orientation? { .Deg0 => 0, .Deg270 => 1, .Deg180 => 2, .Deg90 => 3 }
+            .Some(1)
+        }
+        .TransportSequenceNumber => {
+            put_u16(mut b, at, ev.transport_cc?)
+            .Some(2)
+        }
+        .PlayoutDelay => {
+            let min = ev.play_delay_min?.rebase(webrtc.media.Frequency.HUNDREDTHS).numer() & 0xFFF
+            let max = ev.play_delay_max?.rebase(webrtc.media.Frequency.HUNDREDTHS).numer() & 0xFFF
+            b[at] = (min >> 4).to_u8()
+            put_u16(mut b, at + 1, ((min << 12) | max).to_u16())
+            .Some(3)
+        }
+        .VideoContentType => {
+            b[at] = ev.video_content_type?
+            .Some(1)
+        }
+        .VideoTiming => {
+            let v = ev.video_timing?
+            b[at] = v.flags
+            put_u16(mut b, at + 1, v.encode_start)
+            put_u16(mut b, at + 3, v.encode_finish)
+            put_u16(mut b, at + 5, v.packetize_complete)
+            put_u16(mut b, at + 7, v.last_left_pacer)
+            put_u32(mut b, at + 9, 0)
+            .Some(13)
+        }
+        .RtpStreamId => write_id(mut b, at, ev.rid?.raw),
+        .RepairedRtpStreamId => write_id(mut b, at, ev.rid_repair?.raw),
+        .RtpMid => write_id(mut b, at, ev.mid?.raw),
+        .FrameMarking => {
+            put_u32(mut b, at, ev.frame_mark?)
+            .Some(4)
+        }
+        .ColorSpace | .UnknownUri(_) => .None,
+    }
+}
+
+priv fn write_id(mut b: [u8], at: u64, raw: [u8]) -> Option<u64> {
+    let from: u64 = 0
+    let to = raw.len()
+    while from < to && raw[from] == ' ' { from += 1 }
+    while to > from && raw[to - 1] == ' ' { to -= 1 }
+    for i in from..to { b[at + i - from] = raw[i] }
+    .Some(to - from)
+}
+
+/// Turns the 0 to 64 seconds a packet carries into the latest Unix time in nanoseconds that ends
+/// that way and is not after `now_unix`. Call it once, on a packet just parsed.
+pub fn ExtensionValues.update_absolute_send_time(mut ev: ExtensionValues, now_unix: u64) {
+    let .Some(within) = ev.abs_send_time else { return }
+    let span: u64 = 64 * webrtc.NS_PER_SEC
+    let start = now_unix - now_unix / webrtc.NS_PER_US % 64_000_000 * webrtc.NS_PER_US
+    if start + within > now_unix { start = if start > span { start - span } else { 0 } }
+    ev.abs_send_time = .Some(start + within)
+}
+
+/// The sender's clock offset in seconds, if it sent one.
+pub fn AbsCaptureTime.clock_offset_secs(t: AbsCaptureTime) -> Option<f64> {
+    if t.clock_offset is .Some(v) { .Some(v.to_f64() / 4_294_967_296.0) } else { .None }
+}
+
+pub fn AbsCaptureTime.set_clock_offset(mut t: AbsCaptureTime, secs: f64) { t.clock_offset = .Some((secs * 4_294_967_296.0).to_i64()) }

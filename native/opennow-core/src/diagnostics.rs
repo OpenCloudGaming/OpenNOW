@@ -449,10 +449,6 @@ impl DiagnosticsService {
         })
     }
 
-    pub fn export(&self) -> io::Result<Value> {
-        self.export_with_runtime(None)
-    }
-
     pub fn export_with_runtime(&self, runtime: Option<&Value>) -> io::Result<Value> {
         fs::create_dir_all(&self.directory)?;
         // Serialize export with the live master writer so the copy sees one
@@ -686,7 +682,7 @@ mod tests {
         .unwrap();
         drop(worker);
 
-        let exported = service.export().unwrap();
+        let exported = service.export_with_runtime(None).unwrap();
         let log = fs::read_to_string(exported["masterLogPath"].as_str().unwrap()).unwrap();
         let entries = log.lines().skip(1).collect::<Vec<_>>();
         assert_eq!(
@@ -724,7 +720,7 @@ mod tests {
             )
             .unwrap();
         }
-        let exported = service.export().unwrap();
+        let exported = service.export_with_runtime(None).unwrap();
         let master = fs::read_to_string(exported["masterLogPath"].as_str().unwrap()).unwrap();
         let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
         assert_eq!(exported["sizeBytes"].as_u64().unwrap(), text.len() as u64);
@@ -989,7 +985,7 @@ mod tests {
         .unwrap();
         let tail = native_log_tail(&path).unwrap();
         assert!(tail.len() < 262_144);
-        let exported = service.export().unwrap();
+        let exported = service.export_with_runtime(None).unwrap();
         let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
         assert!(text.contains(&format!("undated [streamer] {}\n", "x".repeat(300_000))));
         assert!(text.contains("undated [streamer] decoder initialization failed"));
@@ -1007,7 +1003,7 @@ mod tests {
             "failure",
             "token=abc user@example.com https://example.com /home/alice/file",
         );
-        let exported = service.export().unwrap();
+        let exported = service.export_with_runtime(None).unwrap();
         let text = fs::read_to_string(exported["path"].as_str().unwrap()).unwrap();
         assert!(!text.contains("abc"));
         assert!(!text.contains("user@example.com"));

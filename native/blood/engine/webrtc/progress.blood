@@ -1,0 +1,67 @@
+/// `Progress` from `webrtc/mod.rs`: whether decoded video is still reaching the screen.
+namespace engine.webrtc
+
+const STARTUP_TIMEOUT: std.time.Duration = std.time.seconds(20)
+const VIDEO_TIMEOUT: std.time.Duration = std.time.seconds(8)
+const RECOVERY_GRACE: std.time.Duration = std.time.seconds(4)
+
+pub struct Progress {
+    priv started: std.time.Instant
+    priv has_presented: bool
+    priv last_decoded: Option<std.time.Instant>
+    priv requested_keyframe: Option<std.time.Instant>
+    priv published: Option<u64>
+    priv timings_observed: bool
+}
+
+pub fn Progress.new(started: std.time.Instant, published: Option<u64>) -> Progress {
+    Progress {
+        started, has_presented: false, last_decoded: .None, requested_keyframe: .None, published, timings_observed: false
+    }
+}
+
+/// Counts a change in the number of frames the graphics publisher has shown as decoded video.
+pub fn Progress.observe_published(mut p: Progress, published: Option<u64>, now: std.time.Instant) {
+    if p.published is .Some(before) && published is .Some(current) && before != current { p.decoded(now) }
+    p.published = published
+}
+
+/// An output from before this session does not count.
+pub fn Progress.observe_timings(mut p: Progress, last_output_at: Option<std.time.Instant>) {
+    p.timings_observed = true
+    if last_output_at is .Some(at) && at >= p.started { p.decoded(at) }
+}
+
+pub fn Progress.presented(mut p: Progress, at: std.time.Instant) {
+    p.has_presented = true
+    p.decoded(at)
+}
+
+fn Progress.decoded(mut p: Progress, at: std.time.Instant) {
+    let .Some(before) = p.last_decoded else {
+        p.last_decoded = .Some(at)
+        p.requested_keyframe = .None
+        return
+    }
+    if at <= before { return }
+    p.last_decoded = .Some(at)
+    p.requested_keyframe = .None
+}
+
+/// Whether to ask for a keyframe now. Fails once video never started, or stayed stopped after one.
+pub fn Progress.poll(mut p: Progress, now: std.time.Instant) -> bool fails { Failure } {
+    if !p.has_presented && engine.time.since(p.started, now) >= STARTUP_TIMEOUT {
+        fail Failure { code: "webrtc-video-startup-timeout", message: "WebRTC connected but no video frame was presented" }
+    }
+    if p.published.is_none() && !p.timings_observed { return false }
+    let .Some(last) = p.last_decoded else { return false }
+    if engine.time.since(last, now) < VIDEO_TIMEOUT { return false }
+    let .Some(requested) = p.requested_keyframe else {
+        p.requested_keyframe = .Some(now)
+        return true
+    }
+    if engine.time.since(requested, now) >= RECOVERY_GRACE {
+        fail Failure { code: "webrtc-video-stalled", message: "WebRTC video stopped decoding after a keyframe request" }
+    }
+    false
+}

@@ -1,0 +1,393 @@
+/// The stateful H.264 decoder behind a V4L2 memory-to-memory node, and finding such nodes.
+namespace platform_linux
+
+priv const OUTPUT_BUFFER_COUNT: u32 = 6
+priv const CAPTURE_BUFFER_COUNT: u32 = 8
+priv const MAX_VIDEO_DEVICES: u32 = 64
+priv const MILLISECOND: u64 = 1_000_000
+
+@derive(Eq)
+pub struct V4l2DeviceInfo {
+    pub path: str
+    pub driver: str
+    pub card: str
+    pub multiplanar: bool
+    pub capture_fourcc: u32
+}
+
+pub fn V4l2DeviceInfo.description(d: V4l2DeviceInfo) -> str {
+    "${d.path} (${d.driver}, ${d.card}, ${v4l2.fourcc_name(d.capture_fourcc)})"
+}
+
+/// Every `/dev/video*` node that decodes H.264 to NV12 or I420 on its own.
+pub fn probe_v4l2_devices() -> Vec<V4l2DeviceInfo> needs { Host } {
+    let found: Vec<V4l2DeviceInfo> = []
+    for index in 0..MAX_VIDEO_DEVICES {
+        if inspect_v4l2_device("/dev/video$index") is .Some(device) { found.push(device) }
+    }
+    found
+}
+
+/// `.None` for a node that is missing, busy or something else.
+fn inspect_v4l2_device(path: str) -> Option<V4l2DeviceInfo> needs { Host } {
+    let .Ok(fd) = v4l2.Device.open(path) else { return .None }
+    defer v4l2.Device.close(fd)
+    let s = sys.Scratch.new()
+    defer s.release()
+    let address = v4l2.Capability {}.put(mut s)
+    if v4l2.Device.ioctl(fd, v4l2.VIDIOC_QUERYCAP, address) != 0 { return .None }
+    let capability = v4l2.Capability.load(address)
+    let caps = capability.effective()
+    if caps & v4l2.V4L2_CAP_STREAMING == 0 { return .None }
+    let multiplanar = caps & v4l2.V4L2_CAP_VIDEO_M2M_MPLANE != 0
+    if !multiplanar && caps & v4l2.V4L2_CAP_VIDEO_M2M == 0 { return .None }
+    let queues = v4l2.Queues.new(multiplanar)
+    let output = (try v4l2.enum_formats(fd, queues.output)).ok() ?? []
+    if !output.contains(V4L2_H264) { return .None }
+    // Which capture formats a driver lists depends on the compressed format set before.
+    let accepted = try V4l2Format.set(fd, queues.output, V4L2_H264, 0, 0, .Some(compressed_buffer_size(0, 0)))
+    if accepted is .Err(_) { return .None }
+    let capture = (try v4l2.enum_formats(fd, queues.capture)).ok() ?? []
+    for capture_fourcc in [V4L2_NV12, V4L2_NV12M, V4L2_YUV420, V4L2_YUV420M] {
+        if capture.contains(capture_fourcc) {
+            return .Some(V4l2DeviceInfo {
+                path: path.clone()
+                driver: fixed_text(capability.driver)
+                card: fixed_text(capability.card)
+                multiplanar, capture_fourcc
+            })
+        }
+    }
+    .None
+}
+
+/// The text in a fixed-size field, up to its first NUL.
+fn fixed_text(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes[..bytes.find_byte(0, bytes.len(), 0)])
+}
+
+fn compressed_buffer_size(width: u32, height: u32) -> u32 {
+    std.num.clamp(width.to_u64() * height.to_u64(), 1024 * 1024, 16 * 1024 * 1024).to_u32()
+}
+
+/// Where the capture queue stands between a resolution change or drain and the last old picture.
+@derive(Copy)
+struct CaptureProgress { source_change_pending: bool = false, last_seen: bool = false }
+
+fn CaptureProgress.needs_reconfigure(p: CaptureProgress, streaming: bool) -> bool {
+    p.source_change_pending && (!streaming || p.last_seen)
+}
+
+fn CaptureProgress.can_dequeue(p: CaptureProgress, streaming: bool) -> bool { streaming && !p.last_seen }
+
+fn CaptureProgress.drain_complete(p: CaptureProgress, output_idle: bool) -> bool {
+    output_idle && p.last_seen && !p.source_change_pending
+}
+
+/// Whether the end of the queue belongs to a pending resolution change. The Raspberry Pi driver ends
+/// the old resolution with `EPIPE` and no buffer marked last.
+fn CaptureProgress.source_change_eof(mut p: CaptureProgress) -> bool {
+    if !p.source_change_pending { return false }
+    p.last_seen = true
+    true
+}
+
+pub linear struct V4l2Decoder {
+    fd: i32
+    arguments: u64
+    device: V4l2DeviceInfo
+    format: StreamFormat
+    stream_color_matrix: ColorMatrix
+    stream_color_range: ColorRange
+    output: V4l2Queue
+    capture: V4l2Queue
+    capture_format: Option<V4l2Format>
+    progress: CaptureProgress
+    submitted_input: bool
+    drained: bool
+    pending_format_change: Option<StreamFormat>
+}
+
+/// Opens the node at `requested`, or the first usable one.
+pub fn V4l2Decoder.open(format: StreamFormat, requested: Option<str>) -> V4l2Decoder needs { Host } fails { Error } {
+    if format.pixel_format != .Nv12 || format.color_transfer != .Sdr {
+        fail Error.unavailable(.V4l2, "V4L2 decoder supports only SDR NV12")
+    }
+    format.validate()?
+    let devices = probe_v4l2_devices()
+    let device = match requested {
+        .Some(path) => match devices.find({ d => d.path == path }) {
+            .Some(device) => device,
+            .None => fail Error.unavailable(.V4l2, "$path is not a usable stateful H.264 decoder"),
+        },
+        .None => match devices.get_cloned(0) {
+            .Some(device) => device,
+            .None => fail Error.unavailable(.V4l2, "no /dev/video* node advertises stateful H.264 M2M decode with NV12/I420 output"),
+        },
+    }
+    let fd = match v4l2.Device.open(device.path) {
+        .Ok(fd) => fd,
+        .Err(code) => fail Error.io(.V4l2, code),
+    }
+    let decoder = V4l2Decoder.on_device(fd, device, format)
+    if (try decoder.configure()) is .Err(e) {
+        decoder.release()
+        fail e
+    }
+    decoder
+}
+
+/// A decoder that owns `fd` and has not talked to it yet.
+fn V4l2Decoder.on_device(fd: i32, move device: V4l2DeviceInfo, format: StreamFormat) -> V4l2Decoder needs { Host } {
+    let queues = v4l2.Queues.new(device.multiplanar)
+    let arguments = sys.C.calloc(1, V4L2_ARGUMENT_BYTES)
+    assert arguments != 0
+    V4l2Decoder {
+        fd, arguments, device, format
+        stream_color_matrix: format.color_matrix
+        stream_color_range: format.color_range
+        output: V4l2Queue.new(fd, queues.output, arguments)
+        capture: V4l2Queue.new(fd, queues.capture, arguments)
+        capture_format: .None
+        progress: CaptureProgress {}
+        submitted_input: false
+        drained: false
+        pending_format_change: .None
+    }
+}
+
+priv fn V4l2Decoder.configure(mut d: V4l2Decoder) needs { Host } fails { Error } {
+    v4l2.EventSubscription { kind: v4l2.V4L2_EVENT_SOURCE_CHANGE }.store(d.arguments)
+    v4l2_ioctl(d.fd, v4l2.VIDIOC_SUBSCRIBE_EVENT, d.arguments)?
+    let size_image = compressed_buffer_size(d.format.width, d.format.height)
+    let _ = V4l2Format.set(d.fd, d.output.kind, V4L2_H264, 0, 0, .Some(size_image))?
+    d.output.allocate(OUTPUT_BUFFER_COUNT)?
+    d.output.start()?
+}
+
+/// Stops both queues, frees the driver's buffers and closes the node. Closing frees whatever a
+/// failed call leaves behind, so failures here change nothing.
+pub fn V4l2Decoder.release(move d: V4l2Decoder) needs { Host } {
+    let V4l2Decoder { fd, arguments, output, capture, .. } = move d
+    if output.streaming { let _ = output.request_stop() }
+    if capture.streaming { let _ = capture.request_stop() }
+    output.unmap()
+    capture.unmap()
+    let _ = output.free_buffers()
+    let _ = capture.free_buffers()
+    output.release()
+    capture.release()
+    sys.C.free(arguments)
+    v4l2.Device.close(fd)
+}
+
+fn V4l2Decoder.apply_negotiated_format(mut d: V4l2Decoder, negotiated: V4l2Format) needs { Host } fails { Error } {
+    if negotiated.width == 0 || negotiated.height == 0 || negotiated.width > 16_384 || negotiated.height > 16_384
+        || negotiated.visible_left + negotiated.visible_width > negotiated.width
+        || negotiated.visible_top + negotiated.visible_height > negotiated.height {
+        fail Error.invalid("V4L2 returned invalid coded or visible dimensions")
+    }
+    let previous = d.format
+    d.format.width = negotiated.visible_width
+    d.format.height = negotiated.visible_height
+    d.format.pixel_format = match negotiated.fourcc {
+        V4L2_NV12 | V4L2_NV12M => .Nv12,
+        V4L2_YUV420 | V4L2_YUV420M => .I420,
+        other => fail Error.invalid("V4L2 selected unsupported capture format ${v4l2.fourcc_name(other)}"),
+    }
+    d.format.color_matrix = negotiated.color_matrix ?? d.stream_color_matrix
+    d.format.color_range = negotiated.color_range ?? d.stream_color_range
+    d.format.validate()?
+    d.capture_format = .Some(negotiated.clone())
+    if d.format != previous { d.pending_format_change = .Some(d.format) }
+}
+
+/// Queues one access unit, collecting pictures while it waits for a free buffer.
+priv fn V4l2Decoder.submit(mut d: V4l2Decoder, frame: EncodedVideoFrame, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    if d.drained { fail Error.backend(.V4l2, "decoder has already been drained") }
+    let deadline = std.sys.Clock.now() + 100 * MILLISECOND
+    let index = loop {
+        d.drain_output()?
+        d.collect_frames(mut frames)?
+        if d.output.buffers.find_index({ b => !b.queued }) is .Some(free) { break free }
+        let now = std.sys.Clock.now()
+        if now > deadline { fail Error.backend(.V4l2, "decoder did not return an output buffer within 100ms") }
+        d.wait_for_progress(deadline - now, true)?
+    }
+    if d.output.buffers[index].planes.is_empty() { fail Error.backend(.V4l2, "output buffer has no planes") }
+    let plane = d.output.buffers[index].planes[0]
+    if frame.data.len() > plane.length {
+        fail Error.invalid("H.264 access unit is ${frame.data.len()} bytes but the V4L2 buffer is ${plane.length} bytes")
+    }
+    let _ = sys.C.copy_in(plane.address, frame.data, frame.data.len())
+    d.output.enqueue(index, .Some(frame.data.len()), frame.timestamp_us)?
+    d.submitted_input = true
+}
+
+/// Takes every finished picture, then follows a resolution change once the old one has ended.
+priv fn V4l2Decoder.collect_frames(mut d: V4l2Decoder, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    while d.progress.can_dequeue(d.capture.streaming) {
+        match try d.capture.dequeue() {
+            .Ok(dequeued) => d.take_capture(dequeued, mut frames)?,
+            .Err(e) => {
+                if e.is_code(v4l2.EAGAIN) { break }
+                if e.is_code(v4l2.EPIPE) {
+                    d.handle_events()?
+                    if d.progress.source_change_eof() { break }
+                }
+                fail e.into_error()
+            },
+        }
+    }
+    d.handle_events()?
+    if d.progress.needs_reconfigure(d.capture.streaming) { d.reconfigure_capture()? }
+}
+
+/// Copies one capture buffer out and gives it back to the driver, unless it was the last.
+priv fn V4l2Decoder.take_capture(mut d: V4l2Decoder, dequeued: V4l2Dequeued, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    let index = dequeued.index
+    if index >= d.capture.buffers.len() { fail Error.backend(.V4l2, "driver dequeued invalid capture buffer $index") }
+    d.capture.buffers[index].queued = false
+    let copied = try d.copy_capture(dequeued, mut frames)
+    if dequeued.flags & v4l2.V4L2_BUF_FLAG_LAST != 0 {
+        d.progress.last_seen = true
+    } else {
+        d.capture.enqueue(index, .None, 0)?
+    }
+    if copied is .Err(e) { fail e }
+}
+
+priv fn V4l2Decoder.copy_capture(d: V4l2Decoder, dequeued: V4l2Dequeued, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    if !dequeued.has_frame()? { return }
+    let .Some(geometry) = d.capture_format else { fail Error.backend(.V4l2, "capture format is unavailable") }
+    frames.push_linear(geometry.copy_frame(d.capture.buffers[dequeued.index], dequeued, d.format)?)
+}
+
+priv fn V4l2Decoder.drain_output(mut d: V4l2Decoder) needs { Host } fails { Error } {
+    loop {
+        match try d.output.dequeue() {
+            .Ok(dequeued) => {
+                if dequeued.index >= d.output.buffers.len() {
+                    fail Error.backend(.V4l2, "driver dequeued invalid output buffer ${dequeued.index}")
+                }
+                d.output.buffers[dequeued.index].queued = false
+                dequeued.check_error("output")?
+            },
+            .Err(e) => {
+                if e.is_code(v4l2.EAGAIN) { return }
+                fail e.into_error()
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout_ns`, in whole milliseconds, for an event, a picture or a free input buffer.
+priv fn V4l2Decoder.wait_for_progress(mut d: V4l2Decoder, timeout_ns: u64, wait_for_output: bool) needs { Host } fails { Error } {
+    let events = sys.POLLPRI
+    if d.progress.can_dequeue(d.capture.streaming) { events |= sys.POLLIN }
+    if wait_for_output { events |= sys.POLLOUT }
+    let ready = match v4l2.Device.poll(d.fd, events, (timeout_ns / MILLISECOND).to_i32()) {
+        .Ok(ready) => ready,
+        .Err(v4l2.EINTR) => return,
+        .Err(code) => fail Error.io(.V4l2, code),
+    }
+    let has_event = ready & sys.POLLPRI != 0
+    if has_event { d.handle_events()? }
+    // Without a capture queue a waiting decoder reports POLLERR, and so does one with news to read.
+    let failed = ready & sys.POLLERR != 0 && d.capture.streaming && !has_event
+    if ready & (sys.POLLHUP | sys.POLLNVAL) != 0 || failed {
+        let text = std.text.Builder.new()
+        text.push_hex(ready.to_u16().to_u64(), 0, .Lower)
+        fail .DeviceLost { subsystem: .V4l2, reason: "decoder poll failed with revents=0x${text.finish()}" }
+    }
+}
+
+fn V4l2Decoder.handle_events(mut d: V4l2Decoder) needs { Host } fails { Error } {
+    loop {
+        v4l2.Event {}.store(d.arguments)
+        match v4l2.Device.ioctl(d.fd, v4l2.VIDIOC_DQEVENT, d.arguments) {
+            0 => {},
+            v4l2.EAGAIN | v4l2.ENOENT => return,
+            code => fail Error.io(.V4l2, code),
+        }
+        let event = v4l2.Event.load(d.arguments)
+        if event.kind == v4l2.V4L2_EVENT_SOURCE_CHANGE && event.changes & v4l2.V4L2_EVENT_SRC_CH_RESOLUTION != 0 {
+            d.progress.source_change_pending = true
+            if d.progress.needs_reconfigure(d.capture.streaming) { d.reconfigure_capture()? }
+        }
+    }
+}
+
+/// Starts the capture queue again at the size the driver now reports.
+priv fn V4l2Decoder.reconfigure_capture(mut d: V4l2Decoder) needs { Host } fails { Error } {
+    if d.capture.streaming { d.capture.stop()? }
+    if !d.capture.buffers.is_empty() {
+        d.capture.unmap()
+        let code = d.capture.free_buffers()
+        if code != 0 { fail Error.io(.V4l2, code) }
+    }
+    let parsed = V4l2Format.get(d.fd, d.capture.kind)?
+    let negotiated = V4l2Format.set(d.fd, d.capture.kind, d.device.capture_fourcc, parsed.width, parsed.height, .None)?
+    negotiated.apply_visible_selection(d.fd, d.capture.kind)
+    d.apply_negotiated_format(negotiated)?
+    d.capture.allocate(CAPTURE_BUFFER_COUNT)?
+    for index in 0..d.capture.buffers.len() { d.capture.enqueue(index, .None, 0)? }
+    d.capture.start()?
+    d.progress = CaptureProgress {}
+}
+
+/// Submits one access unit and returns the pictures that are ready, which may be earlier ones.
+pub fn V4l2Decoder.decode(mut d: V4l2Decoder, frame: EncodedVideoFrame) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    d.submit(frame, mut frames)?
+    d.wait_for_progress(MILLISECOND, false)?
+    d.drain_output()?
+    d.collect_frames(mut frames)?
+    frames
+}
+
+pub fn V4l2Decoder.poll(mut d: V4l2Decoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    if !d.drained {
+        d.drain_output()?
+        d.collect_frames(mut frames)?
+    }
+    frames
+}
+
+/// Drains the decoder and returns the rest of its pictures. It takes no input afterwards.
+pub fn V4l2Decoder.flush(mut d: V4l2Decoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    if !d.drained && d.submitted_input { d.drain(mut frames)? }
+    frames
+}
+
+priv fn V4l2Decoder.drain(mut d: V4l2Decoder, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    let deadline = std.sys.Clock.now() + 250 * MILLISECOND
+    let stop_sent = false
+    while std.sys.Clock.now() < deadline {
+        d.drain_output()?
+        d.collect_frames(mut frames)?
+        let output_idle = !d.output.buffers.any({ b => b.queued })
+        if d.progress.drain_complete(output_idle) {
+            d.drained = true
+            return
+        }
+        if !stop_sent && d.capture.streaming && !d.progress.source_change_pending && !d.progress.last_seen {
+            v4l2.DecoderCommand { cmd: v4l2.V4L2_DEC_CMD_STOP }.store(d.arguments)
+            v4l2_ioctl(d.fd, v4l2.VIDIOC_DECODER_CMD, d.arguments)?
+            stop_sent = true
+        }
+        let now = std.sys.Clock.now()
+        let remaining = if now < deadline { deadline - now } else { 0 }
+        d.wait_for_progress(std.num.min(remaining, 10 * MILLISECOND), !output_idle)?
+    }
+    fail Error.backend(.V4l2, "decoder drain did not complete within 250ms")
+}
+
+pub fn V4l2Decoder.take_format_change(mut d: V4l2Decoder) -> Option<StreamFormat> {
+    std.mem.take(mut d.pending_format_change)
+}

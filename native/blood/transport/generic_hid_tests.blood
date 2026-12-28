@@ -1,0 +1,272 @@
+/// Wheels, sticks and panels between their queues and the control channel, from the
+/// `generic_hid_tests` module of `nvst.rs`.
+namespace transport
+
+priv const REJECTED: bool = false
+
+priv fn wheel(incarnation: u64, described: bool) -> hid.GenericDevice {
+    let descriptor: Vec<u8> = b"\x05\x01\x09\x04\xa1\x01\x05\x09\x19\x01\x29\x08\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x05\x01\x09\x30\x26\xff\x00\x75\x08\x95\x01\x81\x02\xc0"
+    if !described { descriptor.clear() }
+    hid.GenericDevice { slot: 0, incarnation, vendor: 0x044f, product: 0x0402, revision: 0x0100, interfaces: [hid.GenericInterface { number: 2, descriptor: move descriptor }] }
+}
+
+priv fn axis_report(axis: u8) -> hid.GenericReport {
+    hid.GenericReport { slot: 0, incarnation: 1, interface: 2, operation: 0, error: false, bytes: [0xff, axis] }
+}
+
+@derive(Eq)
+priv struct SentCommand { bytes: Vec<u8>, teardown: bool }
+
+/// One session with its device queue, and what it sent.
+linear struct WheelSession {
+    runtime: hid.GenericRuntime
+    session: hid.GenericSession
+    epoch: u64
+    sent: Vec<SentCommand>
+}
+
+priv fn wheel_session(described: bool) -> WheelSession {
+    let runtime = hid.GenericRuntime.new()
+    let w = WheelSession { runtime: move runtime, session: hid.GenericSession.new(1), epoch: 0, sent: [] }
+    w.plug([wheel(1, described)])
+    w.runtime.bind_session(1)
+    w.runtime.set_capture(true)
+    w
+}
+
+fn WheelSession.release(move w: WheelSession) {
+    let WheelSession { runtime, .. } = move w
+    (move runtime).release()
+}
+
+fn WheelSession.plug(w: WheelSession, move devices: Vec<hid.GenericDevice>) { assert (try w.runtime.replace_inventory(devices)).is_ok() }
+
+fn WheelSession.submit(w: WheelSession, axis: u8) { assert (try w.runtime.submit_report(axis_report(axis))).is_ok() }
+
+/// Sends what is waiting; the channel takes it or not. Afterwards `sent` holds only these commands.
+fn WheelSession.pump(mut w: WheelSession, accepted: bool) -> bool needs { std.sys.Stdio } {
+    let sent: Vec<SentCommand> = []
+    let done = pump_generic_hid_pending(w.runtime, mut w.session, mut w.epoch, { command, teardown =>
+        sent.push(SentCommand { bytes: command.to_vec(), teardown })
+        accepted
+    })
+    w.sent = move sent
+    done
+}
+
+fn WheelSession.receive(mut w: WheelSession, message: GenericHidMessage, bytes: [u8], accepted: bool) -> bool needs { std.sys.Stdio } {
+    let sent: Vec<SentCommand> = []
+    let done = store_generic_hid_message(mut w.session, w.runtime, message, bytes, { command, teardown =>
+        sent.push(SentCommand { bytes: command.to_vec(), teardown })
+        accepted
+    })
+    w.sent = move sent
+    done
+}
+
+fn WheelSession.act(mut w: WheelSession, actions: [hid.GenericOutbound]) -> bool needs { std.sys.Stdio } {
+    let sent: Vec<SentCommand> = []
+    let done = send_generic_hid_actions(mut w.session, actions, { command, teardown =>
+        sent.push(SentCommand { bytes: command.to_vec(), teardown })
+        true
+    })
+    w.sent = move sent
+    done
+}
+
+/// Everything sent was meant to let go, or nothing was.
+fn WheelSession.all_teardown(w: WheelSession, wanted: bool) -> bool {
+    for command in w.sent { if command.teardown != wanted { return false } }
+    true
+}
+
+fn WheelSession.body(w: WheelSession, at: u64) -> Vec<u8> { if at < w.sent.len() { w.sent[at].bytes.view_of()[12..].to_vec() } else { [] } }
+
+fn WheelSession.routes(mut w: WheelSession, id: u8) -> Option<u64> {
+    if w.session.output(id, 2, 0, [1]) is .Some(output) { .Some(output.incarnation) } else { .None }
+}
+
+fn WheelSession.status(w: WheelSession) -> Option<hid.GenericAdmission> {
+    let rows = w.runtime.admissions_snapshot()
+    if rows.len() == 1 { .Some(rows[0].admission) } else { .None }
+}
+
+fn WheelSession.admit(mut w: WheelSession) needs { std.sys.Stdio } {
+    assert w.pump(true) && w.all_teardown(false)
+    w.session.handle_response(10, 1, 0, 42)
+    assert w.routes(42) is .Some(_)
+}
+
+test "generic admission publication tracks server response and pause detach" {
+    provide { std.sys.Stdio.Null } {
+        let controls: [u8; 4] = [0, 1, 2, 255]
+        for control in controls {
+            let w = wheel_session(false)
+            defer WheelSession.release(move w)
+            assert w.pump(true)
+            assert w.status() == .Some(.Pending)
+            assert w.receive(.Response { request_id: 10, control, opaque: 0xffff_ffff, device_id: 42 }, [], true)
+            if control != 1 {
+                assert w.status() == .Some(.Declined)
+                continue
+            }
+            assert w.status() == .Some(.Admitted)
+            w.runtime.set_capture(false)
+            assert w.pump(true) && w.all_teardown(true)
+            assert w.runtime.admissions_snapshot()[0].incarnation == 1
+            assert w.status() == .Some(.Pending)
+            w.runtime.set_capture(true)
+            assert w.pump(true) && w.all_teardown(false)
+            assert w.status() == .Some(.Pending)
+        }
+    }
+}
+
+test "generic registration accepts only pending sent control one and rejects stale ack" {
+    provide { std.sys.Stdio.Null } {
+        let unsent = wheel_session(true)
+        assert !unsent.pump(REJECTED)
+        unsent.session.handle_response(10, 1, 0, 42)
+        assert unsent.routes(42) is .None
+        unsent.release()
+
+        let answers: [(u8, u8); 3] = [(3, 42), (1, 255), (1, 9)]
+        for (control, returned) in answers {
+            let w = wheel_session(true)
+            defer WheelSession.release(move w)
+            assert w.pump(true)
+            w.session.handle_response(99, 1, 0, 42)
+            assert w.routes(42) is .None
+            w.session.handle_response(10, control, 0, returned)
+            assert w.routes(returned) is .None
+        }
+
+        let w = wheel_session(true)
+        defer WheelSession.release(move w)
+        w.admit()
+        let actions = w.session.retire_all()
+        assert w.act(actions) && w.all_teardown(true)
+        w.plug([wheel(2, true)])
+        assert w.pump(true)
+        w.session.handle_response(10, 1, 0, 43)
+        assert w.routes(43) is .None
+        w.session.handle_response(11, 1, 0xf, 44)
+        assert w.routes(44) == .Some(2)
+    }
+}
+
+test "generic release uses last successful send and precedes collapsed capture reports" {
+    provide { std.sys.Stdio.Null } {
+        let w = wheel_session(true)
+        defer WheelSession.release(move w)
+        w.admit()
+        w.submit(0xa5)
+        assert w.pump(true)
+        w.submit(0x55)
+        assert !w.pump(REJECTED)
+        w.runtime.set_capture(false)
+        w.runtime.set_capture(true)
+        w.submit(0x66)
+        assert w.pump(true)
+        assert w.epoch == 1
+        assert w.sent.len() == 2
+        assert w.body(0) == [0, 0xa5] && w.sent[0].teardown
+        assert w.body(1) == [0xff, 0x66] && !w.sent[1].teardown
+        w.runtime.set_capture(false)
+        assert !w.pump(REJECTED)
+        assert w.epoch == 1
+    }
+}
+
+test "generic wire response and empty get error round trip without sony haptics" {
+    provide { std.sys.Stdio.Null } {
+        let w = wheel_session(true)
+        defer WheelSession.release(move w)
+        assert w.pump(true)
+        let response: Vec<u8> = b"\x06\x02\x0b\x00\x1a\x00\x00\x00\x0a\x01\x00\x00\x00\x0f\x2a"
+        for message in generic_hid_messages(response) { assert w.receive(message, response, true) }
+        assert w.routes(42) is .Some(_)
+        let get: Vec<u8> = b"\x06\x02\x0a\x00\x11\x00\x00\x00\x2a\x02\x03\x01\x00\x01"
+        for message in generic_hid_messages(get) { assert w.receive(message, get, true) }
+        let .Some(output) = w.runtime.take_output() else { assert false; return }
+        assert output.bytes == [1, 0, 1]
+        let refused = hid.GenericReport { slot: output.slot, incarnation: output.incarnation, interface: output.interface, operation: output.operation, error: true, bytes: [] }
+        assert (try w.runtime.submit_report(refused)).is_ok()
+        assert w.pump(true) && w.all_teardown(false)
+        assert w.sent.len() == 1
+        assert w.sent[0].bytes.view_of().eq(b"\x0d\x02\x08\x00\x22\x11\x00\x00\x00\x2a\x01\x03")
+        w.submit(0xa5)
+        assert w.pump(true)
+        w.runtime.set_capture(false)
+        assert w.pump(true) && w.all_teardown(true)
+        assert w.sent.len() == 1 && w.body(0) == [0, 0xa5]
+    }
+}
+
+test "generic drain is bounded and fault or inventory removal releases before detach" {
+    provide { std.sys.Stdio.Null } {
+        let w = wheel_session(true)
+        defer WheelSession.release(move w)
+        w.admit()
+        for _ in 0..40 { w.submit(0x77) }
+        assert w.pump(true)
+        assert w.sent.len() == 32
+        assert w.runtime.drain(32).len() == 8
+        for _ in 0..64 { w.submit(0x77) }
+        let overflow = try w.runtime.submit_report(axis_report(0x77))
+        assert overflow is .Err(error) && error == .Overflow
+        assert w.pump(true) && w.all_teardown(true)
+        assert w.sent.len() == 2
+        assert w.body(0) == [0, 0x77]
+        assert w.body(1).slice(0, 2) == [42, 3]
+        assert w.routes(42) is .None
+
+        w.plug([wheel(2, true)])
+        assert w.pump(true)
+        w.session.handle_response(11, 1, 0, 43)
+        w.plug([])
+        assert w.pump(true) && w.all_teardown(true)
+        assert w.sent.len() == 1
+        assert w.body(0).slice(0, 2) == [43, 3]
+    }
+}
+
+test "generic outputs are typed and overflow retires source or reports queue failure" {
+    provide { std.sys.Stdio.Null } {
+        let payload: Vec<u8> = [1, 0, 1]
+        let get: GenericHidMessage = .Output { device_id: 42, interface: 2, operation: 3, start: 0, end: 3 }
+        for accepted in [true, false] {
+            let w = wheel_session(true)
+            defer WheelSession.release(move w)
+            w.admit()
+            w.submit(0xa5)
+            assert w.pump(true)
+            for _ in 0..32 { assert w.receive(get, payload, accepted) && w.sent.is_empty() }
+            assert w.receive(get, payload, accepted) == accepted
+            assert w.all_teardown(true)
+            assert w.sent.len() == (if accepted { 2 } else { 1 })
+            assert w.routes(42) is .None
+            let .Some(output) = w.runtime.take_output() else { assert false; return }
+            assert output == hid.GenericOutput { slot: 0, incarnation: 1, interface: 2, operation: 3, bytes: [1, 0, 1] }
+        }
+    }
+}
+
+test "generic shutdown queues release and detach and invalid descriptor uses detach" {
+    provide { std.sys.Stdio.Null } {
+        for described in [true, false] {
+            let w = wheel_session(described)
+            defer WheelSession.release(move w)
+            w.admit()
+            w.submit(0xa5)
+            assert w.pump(true)
+            let actions = w.session.retire_all()
+            assert w.act(actions) && w.all_teardown(true)
+            assert w.sent.len() == (if described { 2 } else { 1 })
+            assert w.body(w.sent.len() - 1).slice(0, 2) == [42, 3]
+            w.runtime.unbind_session(1)
+            assert w.runtime.take_output() is .None
+            assert w.session.retire_all().is_empty()
+        }
+    }
+}

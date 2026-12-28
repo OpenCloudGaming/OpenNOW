@@ -1,0 +1,91 @@
+/// The `opennow-streamer` program. It is in this library so that the engine is compiled once: `launcher` opens the library
+/// and calls `opennow_streamer_program`, which is not in the C header. Qt's process never calls it, and nothing else here
+/// leads to the program's window or to OpenH264.
+namespace streamer_ffi
+
+/// What the guard runs: the program on the main thread, or its commands on a thread of their own.
+@repr(u32) @derive(Copy, Eq)
+enum Step { Main, Commands }
+
+/// Runs a step, and ends the process if it traps, as Blood does for a program of its own.
+shareable extern service ProgramGuard {
+    fn prepare() = "opennow_program_prepare";
+    fn run(step: Step, runtime: u64) -> i32 = "opennow_program_guard";
+}
+
+/// `launcher/launcher.c` has the same number. Raise both when the call changes.
+priv const PROGRAM_INTERFACE: u32 = 1
+
+/// The program from start to end, on the process's main thread. Returns its exit code.
+@export("opennow_streamer_program")
+pub fn c_program(program_interface: u32) -> i32 {
+    provide { ProgramGuard, protocol.log.LogSink } {
+        if program_interface != PROGRAM_INTERFACE {
+            protocol.log.LogSink.stderr("Error: the streamer library is from another version of OpenNOW")
+            return 1
+        }
+        ProgramGuard.prepare()
+        ProgramGuard.run(.Main, 0)
+    }
+}
+
+/// The guard's way back in. Only an exported function can give another thread the environment.
+@export("opennow_program_run")
+pub fn run_step(step: Step, runtime: u64) -> i32 {
+    provide { std.sys.Host, std.Unsafe } { provide { engine.Host, platform.StreamWindowCalls, ProgramGuard, std.sys.Env.Snapshot } {
+        match step {
+            .Main => run_program()
+            .Commands => answer_commands(runtime)
+        }
+    } }
+}
+
+priv fn run_program() -> i32 needs { streamer.Host, platform.StreamWindowCalls, ProgramGuard, std.sys.Env } {
+    // The core has no other way to see this program's log.
+    if std.sys.Env.var("OPENNOW_STREAMER_LOG_FILE") is .Some(path) { let _ = try protocol.log.set_log_file(path) }
+    let created = match move (try platform.create_runtime()) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            return 1
+        }
+    }
+    // The window system wants the main thread, so the commands get another.
+    let (host, runtime) = move created
+    let spawned = std.sys.Thread.spawn<platform.MediaRuntime, bool>(runtime.share(), std.sys.Thread.Options { name: .Some("opennow-protocol") }) { move shared =>
+        match move std.hot.try_box_new_shared<platform.MediaRuntime>(move shared) {
+            .Ok(raw) => ProgramGuard.run(.Commands, raw) == 0
+            .Err(refused) => {
+                refused.shutdown()
+                refused.release()
+                false
+            }
+        }
+    }
+    let answered = match move spawned {
+        .Ok(thread) => {
+            host.run()
+            std.sys.Thread.join(move thread)
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            std.sys.Stdio.eprintln("Error: $error")
+            arg.shutdown()
+            arg.release()
+            host.run()
+            false
+        }
+    }
+    runtime.release()
+    if answered { 0 } else { 1 }
+}
+
+/// Answers commands until they end, then ends the main thread's loop. Returns 0 if it could read and write.
+priv fn answer_commands(raw: u64) -> i32 needs { streamer.Host, std.sys.Env } {
+    let runtime = std.hot.box_into_inner<platform.MediaRuntime>(raw)
+    let result = try streamer.answer(runtime)
+    if result is .Err(e) { std.sys.Stdio.eprintln("Error: $e") }
+    runtime.shutdown()
+    runtime.release()
+    if result.is_ok() { 0 } else { 1 }
+}

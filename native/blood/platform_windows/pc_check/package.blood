@@ -1,0 +1,10 @@
+/// Runs platform_windows' hardware checks on a tester's PC. See ../README.md.
+Package {
+    name: "windows_pc_check"
+    entry: "windows_pc_check.main"
+    deps: [
+        Dep { name: "platform_windows", allow_ffi: true }
+        Dep { name: "protocol", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["@indirect"] }
+}

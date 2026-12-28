@@ -1,0 +1,53 @@
+namespace platform_windows
+
+/// The DXGI colour space of decoder output in `format`.
+fn input_color_space(format: VideoFormat) -> u32 fails { win.WinError } {
+    format.validate_color() catch { e => fail win.WinError { message: e.message() } }
+    // 4:4:4 has no subsampled chroma to place. DXGI still names one siting for each transfer function.
+    let siting = if format.chroma_format != .Cs444 {
+        format.chroma_siting
+    } else if format.transfer_function == .Hlg {
+        VideoChromaSiting.TopLeft
+    } else {
+        VideoChromaSiting.Left
+    }
+    match (format.transfer_function, siting, format.color_matrix, format.full_range) {
+        (.Pq, .Left, _, false) => win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+        (.Pq, .TopLeft, _, false) => win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020
+        (.Hlg, .TopLeft, _, true) => win.DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020
+        (.Hlg, .TopLeft, _, false) => win.DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020
+        (.Sdr, .Left, .Bt601, true) => win.DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+        (.Sdr, .Left, .Bt601, false) => win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+        (.Sdr, .Left, .Bt709, true) => win.DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+        (.Sdr, .Left, .Bt709, false) => win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+        (.Sdr, .Left, .Bt2020, true) => win.DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+        (.Sdr, .Left, .Bt2020, false) => win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020
+        (.Sdr, .TopLeft, .Bt2020, false) => win.DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_TOPLEFT_P2020
+        _ => fail win.WinError {
+            message: "no DXGI input color space for ${format.transfer_function} ${format.chroma_siting} ${format.color_matrix} fullRange=${format.full_range}",
+        }
+    }
+}
+
+fn output_color_space(transfer: VideoTransferFunction) -> u32 {
+    match transfer {
+        .Sdr => win.DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        .Pq | .Hlg => win.DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    }
+}
+
+/// The RGB format that keeps the decoder's precision.
+fn output_dxgi_format(format: VideoFormat) -> u32 {
+    if format.transfer_function != .Sdr || format.pixel_format.bit_depth() > 8 {
+        win.DXGI_FORMAT_R10G10B10A2_UNORM
+    } else {
+        win.DXGI_FORMAT_R8G8B8A8_UNORM
+    }
+}
+
+fn pixel_format_from_dxgi(format: u32) -> Option<VideoPixelFormat> {
+    for candidate in [VideoPixelFormat.Nv12, VideoPixelFormat.P010, VideoPixelFormat.Ayuv, VideoPixelFormat.Y410] {
+        if decoder_surface_format(candidate) == format { return .Some(candidate) }
+    }
+    .None
+}

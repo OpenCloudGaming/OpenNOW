@@ -1,0 +1,52 @@
+/// Memory of released pictures, kept for the next ones.
+namespace platform_linux
+
+/// Four pictures: as many as usually wait or show at once.
+priv const MOST_IDLE_PLANES: u64 = 8
+
+priv struct IdlePlanes { blocks: Vec<Vec<u8>>, closed: bool }
+
+/// Where a decoder that copies pictures gets their memory. The C library may give a picture's megabytes back
+/// to the system on release and fetch them again for the next one, which costs more than the copy.
+linear struct PlanePool { priv idle: Shared<Mutex<IdlePlanes>> }
+
+fn PlanePool.new() -> PlanePool { PlanePool { idle: Shared.new_mutex(IdlePlanes { blocks: [], closed: false }) } }
+
+fn PlanePool.share(p: PlanePool) -> PlanePool { PlanePool { idle: p.idle.share() } }
+
+fn PlanePool.release(move p: PlanePool) {
+    let PlanePool { idle } = move p
+    idle.release_mutex()
+}
+
+/// Frees the idle memory. Pictures still out free theirs when they are released.
+fn PlanePool.close(move p: PlanePool) {
+    p.idle.with_mutex { mut held =>
+        held.closed = true
+        held.blocks = []
+    }
+    p.release()
+}
+
+/// `bytes` bytes with any content.
+fn PlanePool.take(p: PlanePool, bytes: u64) -> Vec<u8> {
+    let found: Option<Vec<u8>> = p.idle.with_mutex { mut held =>
+        match held.blocks.find_index({ b => b.len() == bytes }) {
+            .Some(at) => (try held.blocks.remove(at)).ok(),
+            .None => .None,
+        }
+    }
+    match move found { .Some(block) => block, .None => Vec.filled<u8>(bytes, 0) }
+}
+
+fn PlanePool.give(p: PlanePool, move planes: Vec<FramePlane>) {
+    p.idle.with_mutex { mut held =>
+        if !held.closed {
+            planes.drain_with { move plane =>
+                let FramePlane { data, .. } = move plane
+                held.blocks.push(move data)
+            }
+            while held.blocks.len() > MOST_IDLE_PLANES { let _ = try held.blocks.remove(0) }
+        }
+    }
+}

@@ -85,6 +85,34 @@ class LinuxCrossBuildTest(unittest.TestCase):
         handoff.restore(self.archive, "0.1.0")
         self.assertEqual((original / "aarch64-unknown-linux-gnu/release/opennow-streamer").read_bytes(), ARM_ELF)
 
+    def test_blood_builds_carry_their_programs_and_package_links_but_not_their_workspace(self):
+        shutil.rmtree(self.build / "streamer-rust-target")
+        library = self.build / "blood-target/release/libopennow_streamer_ffi.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(ARM_ELF)
+        link = self.build / "blood-links/libopennow_streamer_ffi.so"
+        link.parent.mkdir()
+        link.symlink_to("../lib/libopennow_streamer_ffi.so")
+        workspace = self.build / "blood/workspace"
+        workspace.mkdir(parents=True)
+        (workspace / "host-tool").write_bytes(ARM_ELF[:18] + (62).to_bytes(2, "little"))
+        self.pack()
+        handoff.restore(self.archive, "0.1.0")
+        self.assertEqual(library.read_bytes(), ARM_ELF)
+        self.assertEqual(os.readlink(link), "../lib/libopennow_streamer_ffi.so")
+        self.assertFalse(workspace.exists())
+
+    def test_links_outside_the_package_are_rejected(self):
+        for name, target in (("build/opennow-qt-release/blood-links/a.so", "/usr/lib/a.so"),
+                             ("build/opennow-qt-release/blood-links/a.so", "../lib/b.so"),
+                             ("build/opennow-qt-release/blood-links/../a.so", "../lib/a.so"),
+                             ("build/a.so", "../lib/a.so")):
+            with self.subTest(name=name, target=target):
+                handoff.pack(self.archive, "0.1.0")
+                self.rewrite(lambda manifest: manifest.update(links={name: target}))
+                with self.assertRaisesRegex(ValueError, "Unsafe handoff link"):
+                    handoff.restore(self.archive, "0.1.0")
+
     def test_host_binaries_are_rejected_before_upload(self):
         (self.build / "opennow-qt").write_bytes(ARM_ELF[:18] + (62).to_bytes(2, "little"))
         with self.assertRaisesRegex(ValueError, "Not an ARM64 ELF"):

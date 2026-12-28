@@ -1,0 +1,241 @@
+/// Parses and decodes every stream on standard input and prints what it did, as `src/main.rs` does
+/// with cros-codecs. `compare.py` holds the two against each other.
+namespace platform_linux.parity.h264
+
+priv struct Out { text: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn Out.say(mut o: Out, line: str) {
+    o.text.push_str(line)
+    o.text.push_byte('\n')
+}
+
+priv fn flags(values: [bool]) -> str {
+    let out = ""
+    for i in 0..values.len() { out.push("${if i == 0 { "" } else { "," }}${number(values[i])}") }
+    out
+}
+
+priv fn numbers<T: std.Show>(values: [T]) -> str {
+    let out = ""
+    for i in 0..values.len() { out.push("${if i == 0 { "" } else { "," }}${values[i]}") }
+    out
+}
+
+priv fn number(x: bool) -> u8 { if x { 1 } else { 0 } }
+
+priv fn describe(p: platform_linux.h264.RefPicture) -> str {
+    let reference: u8 = match p.reference { .None => 0, .ShortTerm => 1, .LongTerm => 2 }
+    let shape: u8 = match p.field { .Frame => 0, .Top => 1, .Bottom => 2 }
+    "${p.picture ?? 0}:${p.frame_idx}:$reference:$shape:${p.top_field_order_cnt}:${p.bottom_field_order_cnt}"
+}
+
+priv fn describe_all(list: Vec<platform_linux.h264.RefPicture>) -> str { numbers([describe(p) for p in list]) }
+
+priv fn say_commands(mut o: Out, commands: Vec<platform_linux.h264.Command>) {
+    for command in commands {
+        match command {
+            .NewSequence { sps } => o.say("sequence ${sps.profile_idc} ${sps.width()}x${sps.height()}"),
+            .NewPicture { picture, timestamp } => o.say("new $picture $timestamp"),
+            .NewFieldPicture { picture, timestamp, first } => o.say("new $picture $timestamp into $first"),
+            .StartPicture { picture, current, references, pic_parameter_set_id, field_pic_flag, frame_num, is_reference } => {
+                let refs = describe_all(references)
+                o.say("start $picture pps $pic_parameter_set_id field ${number(field_pic_flag)} frame_num $frame_num ref ${number(is_reference)} is ${describe(current)} refs $refs")
+            },
+            .Slice { picture, nalu, list0, list1, .. } => {
+                o.say("slice $picture ${nalu.size} bytes l0 ${describe_all(list0)} l1 ${describe_all(list1)}")
+            },
+            .Submit { picture } => o.say("submit $picture"),
+        }
+    }
+}
+
+priv fn hrd(h: Option<platform_linux.h264.HrdParams>) -> str {
+    let .Some(p) = h else { return "-" }
+    let buffers = numbers(["${b.bit_rate_value_minus1}:${b.cpb_size_value_minus1}:${number(b.cbr_flag)}" for b in p.buffers])
+    "${p.bit_rate_scale}/${p.cpb_size_scale}/$buffers/${p.initial_cpb_removal_delay_length_minus1}/${p.cpb_removal_delay_length_minus1}/${p.dpb_output_delay_length_minus1}/${p.time_offset_length}"
+}
+
+priv fn lists(a: [[u8; 16]; 6], b: [[u8; 64]; 6]) -> str {
+    let small: Vec<u8> = []
+    for list in a { for x in list { small.push(x) } }
+    let large: Vec<u8> = []
+    for list in b { for x in list { large.push(x) } }
+    "${numbers(small)} ${numbers(large)}"
+}
+
+priv fn say_sps(mut o: Out, s: platform_linux.h264.Sps) {
+    let switches = flags([
+        s.constraint_set0_flag, s.constraint_set1_flag, s.constraint_set2_flag, s.constraint_set3_flag,
+        s.constraint_set4_flag, s.constraint_set5_flag, s.separate_colour_plane_flag,
+        s.qpprime_y_zero_transform_bypass_flag, s.seq_scaling_matrix_present_flag,
+        s.delta_pic_order_always_zero_flag, s.gaps_in_frame_num_value_allowed_flag, s.frame_mbs_only_flag,
+        s.mb_adaptive_frame_field_flag, s.direct_8x8_inference_flag, s.frame_cropping_flag, s.vui_parameters is .Some(_),
+    ])
+    let values: Vec<i64> = [
+        s.seq_parameter_set_id.to_i64(), s.profile_idc.to_i64(), s.level_idc.to_i64(), s.chroma_format_idc.to_i64(),
+        s.bit_depth_luma_minus8.to_i64(), s.bit_depth_chroma_minus8.to_i64(), s.log2_max_frame_num_minus4.to_i64(),
+        s.pic_order_cnt_type.to_i64(), s.log2_max_pic_order_cnt_lsb_minus4.to_i64(), s.offset_for_non_ref_pic.to_i64(),
+        s.offset_for_top_to_bottom_field.to_i64(), s.expected_delta_per_pic_order_cnt_cycle.to_i64(),
+        s.max_num_ref_frames.to_i64(), s.pic_width_in_mbs_minus1.to_i64(), s.pic_height_in_map_units_minus1.to_i64(),
+        s.frame_crop_left_offset.to_i64(), s.frame_crop_right_offset.to_i64(), s.frame_crop_top_offset.to_i64(),
+        s.frame_crop_bottom_offset.to_i64(),
+    ]
+    let shown = s.display_resolution()
+    o.say("sps $switches ${numbers(values)} ${numbers(s.offset_for_ref_frame)} ${lists(s.scaling_lists_4x4, s.scaling_lists_8x8)} shows ${shown.width}x${shown.height} dpb ${s.max_dpb_frames()} reorder ${s.max_num_order_frames()}")
+    let .Some(v) = s.vui_parameters else { return }
+    let vui_switches = flags([
+        v.aspect_ratio_info_present_flag, v.overscan_info_present_flag, v.overscan_appropriate_flag,
+        v.video_signal_type_present_flag, v.video_full_range_flag, v.colour_description_present_flag,
+        v.chroma_loc_info_present_flag, v.timing_info_present_flag, v.fixed_frame_rate_flag, v.low_delay_hrd_flag,
+        v.pic_struct_present_flag, v.bitstream_restriction_flag, v.motion_vectors_over_pic_boundaries_flag,
+    ])
+    let vui_values: Vec<u32> = [
+        v.aspect_ratio_idc.to_u32(), v.sar_width.to_u32(), v.sar_height.to_u32(), v.video_format.to_u32(),
+        v.colour_primaries.to_u32(), v.transfer_characteristics.to_u32(), v.matrix_coefficients.to_u32(),
+        v.chroma_sample_loc_type_top_field.to_u32(), v.chroma_sample_loc_type_bottom_field.to_u32(),
+        v.num_units_in_tick, v.time_scale, v.max_bytes_per_pic_denom, v.max_bits_per_mb_denom,
+        v.log2_max_mv_length_horizontal, v.log2_max_mv_length_vertical, v.max_num_reorder_frames,
+        v.max_dec_frame_buffering,
+    ]
+    o.say("vui $vui_switches ${numbers(vui_values)} ${hrd(v.nal_hrd_parameters)} ${hrd(v.vcl_hrd_parameters)}")
+}
+
+priv fn say_pps(mut o: Out, p: platform_linux.h264.Pps) {
+    let switches = flags([
+        p.entropy_coding_mode_flag, p.bottom_field_pic_order_in_frame_present_flag, p.weighted_pred_flag,
+        p.deblocking_filter_control_present_flag, p.constrained_intra_pred_flag, p.redundant_pic_cnt_present_flag,
+        p.transform_8x8_mode_flag, p.pic_scaling_matrix_present_flag,
+    ])
+    let values: Vec<i64> = [
+        p.pic_parameter_set_id.to_i64(), p.seq_parameter_set_id.to_i64(), p.num_ref_idx_l0_default_active_minus1.to_i64(),
+        p.num_ref_idx_l1_default_active_minus1.to_i64(), p.weighted_bipred_idc.to_i64(), p.pic_init_qp_minus26.to_i64(),
+        p.pic_init_qs_minus26.to_i64(), p.chroma_qp_index_offset.to_i64(), p.second_chroma_qp_index_offset.to_i64(),
+    ]
+    o.say("pps $switches ${numbers(values)} ${lists(p.scaling_lists_4x4, p.scaling_lists_8x8)}")
+}
+
+priv fn modifications(list: Vec<platform_linux.h264.RefPicListModification>) -> str {
+    numbers(["${m.modification_of_pic_nums_idc}:${m.abs_diff_pic_num_minus1}:${m.long_term_pic_num}" for m in list])
+}
+
+priv fn weights(w: platform_linux.h264.PredWeights) -> str {
+    let chroma: Vec<i16> = []
+    for pair in w.chroma_weight { for x in pair { chroma.push(x) } }
+    let offsets: Vec<i16> = []
+    for pair in w.chroma_offset { for x in pair { offsets.push(x) } }
+    "${numbers(w.luma_weight)} ${numbers(w.luma_offset)} ${numbers(chroma)} ${numbers(offsets)}"
+}
+
+priv fn say_slice(mut o: Out, h: platform_linux.h264.SliceHeader) {
+    let m = h.dec_ref_pic_marking.clone()
+    let switches = flags([
+        h.field_pic_flag, h.bottom_field_flag, h.direct_spatial_mv_pred_flag, h.num_ref_idx_active_override_flag,
+        h.ref_pic_list_modification_flag_l0, h.ref_pic_list_modification_flag_l1, h.sp_for_switch_flag,
+        m.no_output_of_prior_pics_flag, m.long_term_reference_flag, m.adaptive_ref_pic_marking_mode_flag,
+    ])
+    let values: Vec<i64> = [
+        h.first_mb_in_slice.to_i64(), h.slice_type.number().to_i64(), h.pic_parameter_set_id.to_i64(),
+        h.colour_plane_id.to_i64(), h.frame_num.to_i64(), h.idr_pic_id.to_i64(), h.pic_order_cnt_lsb.to_i64(),
+        h.delta_pic_order_cnt_bottom.to_i64(), h.delta_pic_order_cnt[0].to_i64(), h.delta_pic_order_cnt[1].to_i64(),
+        h.redundant_pic_cnt.to_i64(), h.num_ref_idx_l0_active_minus1.to_i64(), h.num_ref_idx_l1_active_minus1.to_i64(),
+        h.cabac_init_idc.to_i64(), h.slice_qp_delta.to_i64(), h.slice_qs_delta.to_i64(),
+        h.disable_deblocking_filter_idc.to_i64(), h.slice_alpha_c0_offset_div2.to_i64(),
+        h.slice_beta_offset_div2.to_i64(), h.max_pic_num.to_i64(), h.header_bit_size.to_i64(),
+    ]
+    let marking = numbers(["${x.memory_management_control_operation}:${x.difference_of_pic_nums_minus1}:${x.long_term_pic_num}:${x.long_term_frame_idx}:${x.max_long_term_frame_idx_plus1}" for x in m.inner])
+    o.say("header $switches ${numbers(values)} [${modifications(h.ref_pic_list_modification_l0)}] [${modifications(h.ref_pic_list_modification_l1)}] [$marking]")
+    let w = h.pred_weight_table
+    o.say("weights ${w.luma_log2_weight_denom} ${w.chroma_log2_weight_denom} ${weights(w.l0)} ${weights(w.l1)}")
+}
+
+priv fn parse_one(mut o: Out, mut p: platform_linux.h264.Parser, n: platform_linux.h264.Nalu, stream: [u8]) fails { platform_linux.h264.ParseError } {
+    match n.type_ {
+        .Sps => {
+            let id = p.parse_sps(n, stream)?
+            if p.sps(id) is .Some(s) { say_sps(mut o, s) }
+        },
+        .Pps => {
+            let id = p.parse_pps(n, stream)?
+            if p.pps(id) is .Some(q) { say_pps(mut o, q) }
+        },
+        .Slice | .SliceDpa | .SliceDpb | .SliceDpc | .SliceIdr => say_slice(mut o, p.parse_slice_header(n, stream)?),
+        _ => {},
+    }
+}
+
+priv fn parse(mut o: Out, stream: [u8]) {
+    let p = platform_linux.h264.Decoder.new().parser
+    let from: u64 = 0
+    loop {
+        match try platform_linux.h264.Nalu.next(stream, from) {
+            .Ok(n) => {
+                o.say("nalu ${n.type_} ${n.ref_idc} ${n.offset} ${n.size}")
+                try { parse_one(mut o, mut p, n, stream)? } catch { e => o.say("refused $e") }
+                from = n.resume()
+            },
+            .Err(e) => {
+                o.say("end $e")
+                return
+            },
+        }
+    }
+}
+
+priv fn events(mut o: Out, mut d: platform_linux.h264.Decoder) {
+    while d.next_event() is .Some(event) {
+        match event { .FrameReady(picture) => o.say("show $picture"), .FormatChanged => o.say("format") }
+    }
+}
+
+priv fn decode(mut o: Out, stream: [u8]) {
+    let d = platform_linux.h264.Decoder.new()
+    let at: u64 = 0
+    let retries: u64 = 0
+    while at < stream.len() {
+        let commands: Vec<platform_linux.h264.Command> = []
+        let result = try d.decode(at, stream[at..], mut commands)
+        say_commands(mut o, commands)
+        match result {
+            .Ok(taken) => {
+                at += taken
+                retries = 0
+            },
+            .Err(.CheckEvents) => {
+                retries += 1
+                if retries > 16 {
+                    o.say("stuck")
+                    return
+                }
+            },
+            .Err(e) => {
+                o.say("${if e is .ReferenceLost(_) { "lost" } else { "failed" }} $e")
+                return
+            },
+        }
+        events(mut o, mut d)
+    }
+    let commands: Vec<platform_linux.h264.Command> = []
+    let result = try d.flush(mut commands)
+    say_commands(mut o, commands)
+    match result { .Ok(_) => events(mut o, mut d), .Err(e) => o.say("failed $e") }
+}
+
+pub fn run() -> u8 needs { std.sys.Stdio } {
+    let all = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()
+    let input = all.into_vec()
+    let at: u64 = 0
+    while at + 4 <= input.len() {
+        let length: u64 = 0
+        for i in 0..4 { length = length << 8 | input[at + 3 - i].to_u64() }
+        let stream = input.view_of()[at + 4..at + 4 + length]
+        at += 4 + length
+        let o = Out {}
+        o.say("stream $length")
+        o.say("parse")
+        parse(mut o, stream)
+        o.say("decode")
+        decode(mut o, stream)
+        if !(try std.sys.Stdio.write_out(o.text)).is_ok() { return 2 }
+    }
+    0
+}

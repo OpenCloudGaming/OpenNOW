@@ -1,0 +1,72 @@
+/// Copies between Blood values and C memory. Written by tools/memgen.py; run it again instead
+/// of changing this file.
+namespace platform_linux
+
+pub shareable extern service Memory {
+    fn load_decode_caps(mut to: DecodeCaps, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_decode_caps(to: u64, from: DecodeCaps, bytes: u64) -> u64 = "memcpy";
+    fn load_decode_caps_all(@ptr mut to: [DecodeCaps], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_decode_caps_all(to: u64, @ptr from: [DecodeCaps], bytes: u64) -> u64 = "memcpy";
+    fn load_presenter_constants(mut to: PresenterConstants, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_presenter_constants(to: u64, from: PresenterConstants, bytes: u64) -> u64 = "memcpy";
+    fn load_presenter_constants_all(@ptr mut to: [PresenterConstants], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_presenter_constants_all(to: u64, @ptr from: [PresenterConstants], bytes: u64) -> u64 = "memcpy";
+}
+
+pub fn DecodeCaps.load(address: u64) -> DecodeCaps needs { Memory } {
+    let out = DecodeCaps {}
+    if address != 0 { let _ = Memory.load_decode_caps(mut out, address, std.mem.size_of<DecodeCaps>()) }
+    out
+}
+
+pub fn DecodeCaps.load_all(address: u64, count: u64) -> Vec<DecodeCaps> needs { Memory } {
+    let out: Vec<DecodeCaps> = Vec.filled<DecodeCaps>(if address == 0 { 0 } else { count }, DecodeCaps {})
+    if out.len() > 0 { let _ = Memory.load_decode_caps_all(mut out.view_of_mut(), address, count * std.mem.size_of<DecodeCaps>()) }
+    out
+}
+
+pub fn DecodeCaps.store(x: DecodeCaps, address: u64) needs { Memory } {
+    let _ = Memory.store_decode_caps(address, x, std.mem.size_of<DecodeCaps>())
+}
+
+pub fn DecodeCaps.put(x: DecodeCaps, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<DecodeCaps>())
+    x.store(address)
+    address
+}
+
+pub fn DecodeCaps.put_all(xs: [DecodeCaps], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<DecodeCaps>())
+    let _ = Memory.store_decode_caps_all(address, xs, xs.len() * std.mem.size_of<DecodeCaps>())
+    address
+}
+
+pub fn PresenterConstants.load(address: u64) -> PresenterConstants needs { Memory } {
+    let out = PresenterConstants {}
+    if address != 0 { let _ = Memory.load_presenter_constants(mut out, address, std.mem.size_of<PresenterConstants>()) }
+    out
+}
+
+pub fn PresenterConstants.load_all(address: u64, count: u64) -> Vec<PresenterConstants> needs { Memory } {
+    let out: Vec<PresenterConstants> = Vec.filled<PresenterConstants>(if address == 0 { 0 } else { count }, PresenterConstants {})
+    if out.len() > 0 { let _ = Memory.load_presenter_constants_all(mut out.view_of_mut(), address, count * std.mem.size_of<PresenterConstants>()) }
+    out
+}
+
+pub fn PresenterConstants.store(x: PresenterConstants, address: u64) needs { Memory } {
+    let _ = Memory.store_presenter_constants(address, x, std.mem.size_of<PresenterConstants>())
+}
+
+pub fn PresenterConstants.put(x: PresenterConstants, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PresenterConstants>())
+    x.store(address)
+    address
+}
+
+pub fn PresenterConstants.put_all(xs: [PresenterConstants], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PresenterConstants>())
+    let _ = Memory.store_presenter_constants_all(address, xs, xs.len() * std.mem.size_of<PresenterConstants>())
+    address
+}

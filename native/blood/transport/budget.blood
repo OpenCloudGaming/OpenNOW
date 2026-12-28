@@ -1,0 +1,20 @@
+/// How much may sit unsent in SCTP. Ordinary writes leave room for the release of held keys at
+/// shutdown.
+namespace transport
+
+pub const TRANSPORT_AGGREGATE_CAPACITY: u64 = 131_072
+pub const TEARDOWN_RESERVE: u64 = 65_536
+pub const NORMAL_BUDGET: u64 = 65_536
+pub const TEXT_BATCH_GUARD: u64 = 131_072
+
+@derive(Copy, Eq, Show)
+pub enum WriteClass { Normal, Teardown }
+
+@derive(Copy, Eq, Show)
+pub enum WriteAdmission { Admitted, OverBudget, EmptyWrite }
+
+pub fn admit_write(buffered_total: u64, candidate: u64, class: WriteClass) -> WriteAdmission {
+    if candidate == 0 { return .EmptyWrite }
+    let limit = match class { .Normal => NORMAL_BUDGET, .Teardown => TRANSPORT_AGGREGATE_CAPACITY }
+    if candidate <= limit && buffered_total <= limit - candidate { .Admitted } else { .OverBudget }
+}

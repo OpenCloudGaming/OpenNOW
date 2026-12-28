@@ -1,0 +1,74 @@
+/// Pixel-exact checks on a real GPU. Each one skips when the GPU has no decoder for its format.
+namespace platform_windows
+
+const FIXTURES: str = "../opennow-streamer/crates/opennow-streamer-platform-windows/fixtures/probe"
+
+/// Says why a check did not pass. Only a failure fails the test.
+fn passes_or_skips(check: HardwareCheck) -> bool needs { Host } {
+    match check.run() {
+        .Pass => true
+        .Skip { reason } => {
+            protocol.log.LogSink.stderr("SKIP ${check.title()}: $reason")
+            true
+        }
+        .Fail { reason } => {
+            protocol.log.LogSink.stderr("${check.title()}: $reason")
+            false
+        }
+    }
+}
+
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$FIXTURES/$name")? }
+
+test "hardware HDR decoding and conversion keep PQ precision" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert passes_or_skips(.HdrPrecision)
+    } }
+}
+
+test "hardware 4:4:4 decoding and conversion keep precision and chroma" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert passes_or_skips(.Precision444)
+        assert passes_or_skips(.HdrPrecision444)
+    } }
+}
+
+test "a 4:4:4 request takes 4:2:0 output without restarting the decoder" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert passes_or_skips(.ChromaFallback)
+    } }
+}
+
+test "padded frames are cropped and reuse their processor, views and slots" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        assert passes_or_skips(.Conversion)
+    } }
+}
+
+test "an adopted context gets multithread protection" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.Unsafe } { provide { Host } {
+        let (device, context) = win.create_device(0, DRIVER_WARP, win.D3D11_CREATE_DEVICE_BGRA_SUPPORT)?
+        defer win.Com.release(move device)
+        defer win.Com.release(move context)
+        let lock = win.Com.query<win.ID3D11DeviceContext, win.ID3D10Multithread>(context, win.IID_ID3D10MULTITHREAD)?
+        defer win.Com.release(move lock)
+        let _ = win.set_multithread_protected(lock, false)
+        assert !win.multithread_protected(lock)
+        enable_multithread_protection(context)?
+        assert win.multithread_protected(lock)
+    } }
+}
+
+test "the packed precision samples are the Rust crate's fixtures" {
+    provide { std.sys.Host } {
+        assert precision_sample(.HevcP010Pq)? == fixture("hevc-p010-pq-precision.hevc")?
+        assert precision_sample(.HevcP010PqLuma)? == fixture("hevc-p010-pq-precision-luma.bin")?
+        assert precision_sample(.HevcY410)? == fixture("hevc-y410-precision.hevc")?
+        assert precision_sample(.HevcY410Pq)? == fixture("hevc-y410-pq-precision.hevc")?
+    }
+}

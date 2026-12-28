@@ -1,0 +1,88 @@
+namespace platform_windows
+
+/// How far the decoder thread got with its first decoder.
+@derive(Eq, Show)
+enum Startup { Pending, Ready, Failed { message: str } }
+
+/// What the render thread, the transport and the decoder thread share. Each holds its own handle.
+linear struct DecodeLink {
+    encoded: BoundedQueue<EncodedVideoFrame>
+    events: BoundedQueue<BackendEvent>
+    decoded: std.sync.Shared<std.sync.Mutex<DecodedFrames>>
+    startup: std.sync.Shared<std.sync.Mutex<Startup>>
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+fn DecodeLink.new() -> DecodeLink {
+    DecodeLink {
+        encoded: BoundedQueue.new<EncodedVideoFrame>(ADAPTIVE_VIDEO_QUEUE_CAPACITY)
+        events: BoundedQueue.new<BackendEvent>(64)
+        decoded: std.sync.Shared.new_mutex(DecodedFrames.new())
+        startup: std.sync.Shared.new_mutex(Startup.Pending)
+        stopping: std.sync.Shared.new_atomic(false)
+    }
+}
+
+fn DecodeLink.share(l: DecodeLink) -> DecodeLink {
+    DecodeLink {
+        encoded: l.encoded.share(), events: l.events.share(), decoded: l.decoded.share()
+        startup: l.startup.share(), stopping: l.stopping.share()
+    }
+}
+
+fn DecodeLink.release(move l: DecodeLink) needs { Host } {
+    let DecodeLink { encoded, events, decoded, startup, stopping } = move l
+    BoundedQueue.release(move encoded)
+    BoundedQueue.release(move events)
+    std.sync.Shared.release_mutex_with(move decoded) { move frames => DecodedFrames.release(move frames) }
+    std.sync.Shared.release_mutex(move startup)
+    std.sync.Shared.release_atomic(move stopping)
+}
+
+fn DecodeLink.is_stopping(l: DecodeLink) -> bool { l.stopping.with { flag => flag.load(.Acquire) } }
+
+/// Tells the decoder thread to finish. It does not wait for it.
+fn DecodeLink.stop(l: DecodeLink) {
+    l.stopping.with { flag => flag.store(true, .Release) }
+    l.encoded.close()
+}
+
+/// Adds a decoded frame and returns the oldest one when the queue was full.
+fn DecodeLink.admit(l: DecodeLink, move frame: DecodedVideoFrame) -> Option<DecodedVideoFrame> {
+    l.decoded.with_mutex { mut frames => frames.admit(move frame) }
+}
+
+/// Takes every decoded frame. Releasing one can enter the graphics driver, so callers do that after
+/// the lock is free.
+fn DecodeLink.take_decoded(l: DecodeLink) -> DecodedFrames { l.decoded.with_mutex { mut frames => take_frames(mut frames) } }
+
+fn take_frames(mut frames: DecodedFrames) -> DecodedFrames { std.mem.replace(mut frames, DecodedFrames.new()) }
+
+fn DecodeLink.discard_decoded(l: DecodeLink) needs { Host } {
+    let old = l.take_decoded()
+    DecodedFrames.release(move old)
+}
+
+/// Whether the first decoder is ready. A failure is reported once.
+fn DecodeLink.poll_startup(l: DecodeLink, worker_gone: bool) -> bool fails { BackendError } {
+    let found = l.startup.with_mutex { mut state => take_startup(mut state, worker_gone) }
+    match found {
+        .Ready => true
+        .Failed(message) => fail .Startup { message: "Media Foundation decoder: $message" }
+        .Pending => {
+            if worker_gone { fail .Startup { message: "Decoder worker exited during startup" } }
+            false
+        }
+    }
+}
+
+fn take_startup(mut state: Startup, worker_gone: bool) -> Startup {
+    if state is .Pending && !worker_gone { return .Pending }
+    std.mem.replace(mut state, Startup.Ready)
+}
+
+fn DecodeLink.finish_startup(l: DecodeLink, result: Startup) {
+    l.startup.with_mutex { mut state => set_startup(mut state, result.clone()) }
+}
+
+fn set_startup(mut state: Startup, move value: Startup) { state = value }

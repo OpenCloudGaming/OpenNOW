@@ -215,7 +215,7 @@ TestCase {
 
     function test_completionFlagCannotBeSetThroughControls() {
         state.setSetting("onboardingCompleted", true)
-        state.setSetting("errorReportingConsent", "granted")
+        state.setSetting("discordRichPresence", true)
         compare(Object.keys(state.draft).length, 0)
         verify(state.needed)
     }

@@ -1,0 +1,113 @@
+/// What a live acceptance run reports about the shell, checked before it is trusted.
+namespace core_app.rpc
+
+const GUIDE_PAGES: [str; 4] = ["guide-controls", "guide-media", "guide-session", "guide-shortcuts"]
+const MAXIMUM_RECOVERIES: u64 = 100
+
+pub fn acceptance_window_system(params: core_app.json.Value) -> str fails { core_gfn.gfn.ServiceError } {
+    let named: str = params.index("windowSystem").str_or("")
+    let value = std.text.ascii_lower_str(core_app.text.trimmed(named))
+    let valid = if std.os.linux() { value == "xcb" || value == "wayland" }
+        else if std.os.windows() { value == "windows" }
+        else { std.os.macos() && value == "cocoa" }
+    if !valid { fail refusal("acceptance_platform_invalid", "Live acceptance requires the native X11, Wayland, Win32, or AppKit platform") }
+    value
+}
+
+pub fn acceptance_shell_evidence(params: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let source = params.index("shell")
+    if !source.is_object() { fail refusal("acceptance_shell_invalid", "Live acceptance requires bounded shell recovery and guide evidence") }
+    let streamer_recoveries = recovery_count(source, "streamerRecoveryCount")?
+    let session_recoveries = recovery_count(source, "sessionRecoveryCount")?
+    let .Some(pages) = source.index("guidePagesVisited").as_array() else {
+        fail refusal("acceptance_shell_invalid", "Live acceptance requires the visited guide page list")
+    }
+    let visited: Vec<core_app.json.Value> = []
+    for page in GUIDE_PAGES {
+        let seen = false
+        for named in pages.view_of() { if named.is_str(page) { seen = true } }
+        if seen { visited.push(core_app.json.string(page)) }
+    }
+    let complete = visited.len() == GUIDE_PAGES.len()
+    core_app.json.Object.new()
+        .with("streamerRecoveryCount", core_app.json.u64(streamer_recoveries))
+        .with("sessionRecoveryCount", core_app.json.u64(session_recoveries))
+        .with("guidePagesVisited", core_app.json.array(move visited))
+        .with("allGuidePagesVisited", core_app.json.bool(complete))
+        .into_value()
+}
+
+priv fn recovery_count(source: core_app.json.Ref, key: str) -> u64 fails { core_gfn.gfn.ServiceError } {
+    match source.index(key).as_u64() {
+        .Some(count) if count <= MAXIMUM_RECOVERIES => count
+        _ => fail refusal("acceptance_shell_invalid", "Live acceptance shell field $key is missing or out of range")
+    }
+}
+
+const REQUIRED_STREAMING_MS: u64 = 600_000
+
+/// Everything a live run showed, and whether each requirement was met.
+pub fn acceptance_manifest(window_system: str, move streamer: core_app.json.Value, move shell: core_app.json.Value, move media: core_app.json.Value, now_ms: u64) -> core_app.json.Value {
+    let checks = acceptance_checks(streamer, shell, media)
+    let passed = true
+    for i in 0..checks.len() { if !checks.value_at(i).is_true() { passed = false } }
+    core_app.json.Object.new()
+        .with("schemaVersion", core_app.json.u64(1))
+        .with("kind", core_app.json.string("opennow.live-acceptance"))
+        .with("generatedAtMs", core_app.json.string("$now_ms"))
+        .with("applicationVersion", core_app.json.string(core_app.version.APPLICATION_VERSION))
+        .with("platform", core_app.json.Object.new()
+            .with("os", core_app.json.string(core_app.version.os_name()))
+            .with("cpuArchitecture", core_app.json.string(core_app.version.arch_name()))
+            .with("windowSystem", core_app.json.string(window_system))
+            .into_value())
+        .with("stream", move streamer)
+        .with("shell", move shell)
+        .with("media", move media)
+        .with("checks", checks.into_value())
+        .with("observedPass", core_app.json.bool(passed))
+        .with("scope", core_app.json.string("machine-observed-live-runtime"))
+        .into_value()
+}
+
+priv fn counted(source: core_app.json.Value, key: str) -> u64 { source.index(key).as_u64() ?? 0 }
+
+priv fn acceptance_checks(streamer: core_app.json.Value, shell: core_app.json.Value, media: core_app.json.Value) -> core_app.json.Object {
+    let backend = streamer.index("mediaBackend")
+    let checks = core_app.json.Object.new()
+    checks.put("streamingTenMinutes", core_app.json.bool(streamer.index("status").is_str("streaming") && counted(streamer, "sessionUptimeMs") >= REQUIRED_STREAMING_MS))
+    checks.put("firstFramePresented", core_app.json.bool(streamer.index("firstFrameLatencyMs").is_number() && backend.is_string()))
+    checks.put("nvstTransportActive", core_app.json.bool(streamer.index("transport").is_str("nvst")))
+    checks.put("nativeInputReady", core_app.json.bool(streamer.index("inputReady").is_true()))
+    checks.put("inputOwnershipExercised", core_app.json.bool(counted(streamer, "inputPauseCount") > 0 && counted(streamer, "inputResumeCount") > 0))
+    checks.put("allGuidePagesVisited", core_app.json.bool(shell.index("allGuidePagesVisited").is_true()))
+    checks.put("surfaceReconfigured", core_app.json.bool(counted(streamer, "surfaceUpdateCount") > 0))
+    checks.put("fullscreenControlExercised", core_app.json.bool(counted(streamer, "fullscreenToggleCount") > 0))
+    checks.put("statsControlExercised", core_app.json.bool(counted(streamer, "statsToggleCount") > 0))
+    checks.put("recordingRoundTrip", core_app.json.bool(counted(streamer, "recordingStartCount") > 0 && counted(streamer, "recordingStopCount") > 0))
+    checks.put("mediaArtifactsComplete", core_app.json.bool(media.index("complete").is_true()))
+    checks.put("networkRecoveryExercised", core_app.json.bool(counted(shell, "sessionRecoveryCount") > 0))
+    checks.put("streamerRecoveryExercised", core_app.json.bool(counted(shell, "streamerRecoveryCount") > 0))
+    checks.put("noTerminalMediaError", core_app.json.bool(streamer.index("errorCode").is_null() && counted(streamer, "decoderErrorCount") == 0 && counted(streamer, "outputErrorCount") == 0))
+    checks.put("deviceRecoveryBalanced", core_app.json.bool(counted(streamer, "deviceLossCount") <= counted(streamer, "deviceRecoveryCount")))
+    checks
+}
+
+/// Whether nothing would be interrupted by replacing the application now.
+pub fn update_session_idle(session: core_app.json.Value, streamer: core_app.json.Value) -> bool {
+    let status = streamer.index("streamer").index("status")
+    session.get("session") is .Some(.Null) && (status.is_str("stopped") || status.is_str("error"))
+}
+
+/// The HTTP status in a message such as `Subscription request failed (404 Not Found)`.
+pub fn upstream_http_status(message: str) -> Option<u64> {
+    let .Ok(at) = try message.find(" (") else { return .None }
+    let detail = std.bytes.of_str(message)[at + 2..]
+    if detail.len() < 4 || (detail[3] != ' ' && detail[3] != ')') { return .None }
+    let status: u64 = 0
+    for i in 0..3 {
+        if detail[i] < '0' || detail[i] > '9' { return .None }
+        status = status * 10 + (detail[i] - '0').to_u64()
+    }
+    if status >= 100 && status <= 599 { .Some(status) } else { .None }
+}

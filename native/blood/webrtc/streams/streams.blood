@@ -1,0 +1,278 @@
+namespace webrtc.streams
+
+priv const RX_LOOKUP_CLEANUP_INTERVAL: u64 = 10 * webrtc.NS_PER_SEC
+priv const RX_LOOKUP_EXPIRY: u64 = 30 * webrtc.NS_PER_SEC
+
+@derive(Copy)
+priv struct RxLookup { ssrc: webrtc.rtp.Ssrc, mid: webrtc.media.Mid, main: webrtc.rtp.Ssrc, last_used: u64 }
+
+/// Every stream of a session, in the order they were declared; a session has only a handful. Reach one
+/// by the place `find_rx` or `find_tx` answers, which holds until a stream is added or removed.
+/// Mirrors `str0m::streams::Streams`.
+pub struct Streams {
+    pub rx: Vec<StreamRx>
+    pub tx: Vec<StreamTx>
+    priv rx_lookup: Vec<RxLookup>
+    priv last_rx_lookup_cleanup: u64
+    priv default_ssrc_tx: Option<webrtc.rtp.Ssrc>
+    priv enable_stats: bool
+}
+
+pub fn Streams.new(enable_stats: bool) -> Streams {
+    Streams { rx: [], tx: [], rx_lookup: [], last_rx_lookup_cleanup: webrtc.ALREADY_HAPPENED, default_ssrc_tx: .None, enable_stats }
+}
+
+pub fn Streams.find_rx(s: Streams, ssrc: webrtc.rtp.Ssrc) -> Option<u64> { s.rx.find_index(|x| x.ssrc == ssrc) }
+pub fn Streams.find_tx(s: Streams, ssrc: webrtc.rtp.Ssrc) -> Option<u64> { s.tx.find_index(|x| x.ssrc == ssrc) }
+pub fn Streams.find_rx_by_midrid(s: Streams, m: webrtc.media.MidRid) -> Option<u64> { s.rx.find_index(|x| m.special_equals(x.midrid)) }
+pub fn Streams.find_tx_by_midrid(s: Streams, m: webrtc.media.MidRid) -> Option<u64> { s.tx.find_index(|x| m.special_equals(x.midrid)) }
+
+/// Expects a stream on `ssrc`, or answers the one that is already there.
+pub fn Streams.expect_rx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, suppress_nack: bool) -> u64 {
+    let at = match s.find_rx(ssrc) {
+        .Some(i) => i,
+        .None => {
+            s.rx.push(StreamRx.new(ssrc, midrid, suppress_nack))
+            s.rx.len() - 1
+        }
+    }
+    if rtx is .Some(r) { s.rx[at].set_rtx(r) }
+    at
+}
+
+pub fn Streams.declare_tx(mut s: Streams, ssrc: webrtc.rtp.Ssrc, rtx: Option<webrtc.rtp.Ssrc>, midrid: webrtc.media.MidRid, cache_packets: u64, mut rng: webrtc.Rng) -> u64 {
+    if s.find_tx(ssrc) is .Some(i) { return i }
+    s.tx.push(StreamTx.new(ssrc, rtx, midrid, cache_packets, s.enable_stats, mut rng))
+    s.tx.len() - 1
+}
+
+pub fn Streams.remove_rx(mut s: Streams, ssrc: webrtc.rtp.Ssrc) -> bool {
+    let before = s.rx.len()
+    s.rx.retain(|x| x.ssrc != ssrc)
+    s.rx_lookup.retain(|l| l.ssrc != ssrc && l.main != ssrc)
+    s.rx.len() != before
+}
+
+pub fn Streams.remove_tx(mut s: Streams, ssrc: webrtc.rtp.Ssrc) -> bool {
+    let before = s.tx.len()
+    s.tx.retain(|x| x.ssrc != ssrc)
+    s.tx.len() != before
+}
+
+pub fn Streams.remove_by_mid(mut s: Streams, mid: webrtc.media.Mid) {
+    s.tx.retain(|x| x.midrid.mid != mid)
+    s.rx.retain(|x| x.midrid.mid != mid)
+    s.rx_lookup.retain(|l| l.mid != mid)
+}
+
+/// The media section and main SSRC an incoming packet belongs to.
+pub fn Streams.lookup_rx(mut s: Streams, now: u64, ssrc: webrtc.rtp.Ssrc) -> Option<(webrtc.media.Mid, webrtc.rtp.Ssrc)> {
+    for i in 0..s.rx_lookup.len() {
+        if s.rx_lookup[i].ssrc == ssrc {
+            s.rx_lookup[i].last_used = now
+            return .Some((s.rx_lookup[i].mid, s.rx_lookup[i].main))
+        }
+    }
+    for i in 0..s.rx.len() {
+        if s.rx[i].ssrc == ssrc || s.rx[i].rtx == .Some(ssrc) {
+            let found = RxLookup { ssrc, mid: s.rx[i].midrid.mid, main: s.rx[i].ssrc, last_used: now }
+            s.rx_lookup.push(found)
+            return .Some((found.mid, found.main))
+        }
+    }
+    .None
+}
+
+/// Ties an unknown SSRC to the stream its header names. `is_main` is false for a retransmission,
+/// which can only join a stream that is there. True when the stream moved to another main SSRC, and
+/// its frame assembly must start again.
+pub fn Streams.map_dynamic(mut s: Streams, ssrc: webrtc.rtp.Ssrc, midrid: webrtc.media.MidRid, is_main: bool, suppress_nack: bool) -> bool {
+    let known = s.find_rx_by_midrid(midrid)
+    let main = ssrc
+    let rtx: Option<webrtc.rtp.Ssrc> = .None
+    if known is .Some(i) {
+        if is_main { rtx = s.rx[i].rtx } else {
+            main = s.rx[i].ssrc
+            rtx = .Some(ssrc)
+        }
+    } else if !is_main { return false }
+    let moved = false
+    if known is .Some(i) {
+        let from = s.rx[i].ssrc
+        if from != main && s.rx[i].change_ssrc(main) {
+            moved = true
+            s.rx_lookup.retain(|l| l.ssrc != from && l.main != from)
+        }
+        if s.rx[i].rtx is .Some(old) {
+            if rtx is .Some(new) {
+                if old != new { s.rx_lookup.retain(|l| l.ssrc != old) }
+            }
+        }
+    }
+    let _ = s.expect_rx(main, rtx, midrid, suppress_nack)
+    moved
+}
+
+pub fn Streams.any_nack_enabled(s: Streams) -> bool { s.rx.any(|x| x.nack_enabled) }
+
+/// Fills in what the first timeout of an outgoing stream needs from its media section.
+pub fn Streams.set_tx_media(mut s: Streams, mid: webrtc.media.Mid, is_audio: bool, cname: str) {
+    for i in 0..s.tx.len() {
+        if s.tx[i].midrid.mid == mid && s.tx[i].media.is_none() { s.tx[i].media = .Some(TxMedia { is_audio, cname: cname.clone() }) }
+    }
+}
+
+/// The next instant a report or a pause check is due.
+pub fn Streams.poll_timeout(s: Streams, i: ReportIntervals) -> Option<u64> {
+    let at: Option<u64> = .None
+    for x in s.rx { at = webrtc.earliest(webrtc.earliest(at, .Some(x.receiver_report_at(i))), x.check_paused_at) }
+    for x in s.tx {
+        at = webrtc.earliest(at, .Some(x.sender_report_at(i)))
+        if x.need_timeout() { return .Some(webrtc.ALREADY_HAPPENED) }
+    }
+    at
+}
+
+/// Releases written packets, and adds the feedback that is due to `feedback`.
+pub fn Streams.handle_timeout(mut s: Streams, now: u64, now_unix: u64, sender_ssrc: webrtc.rtp.Ssrc, do_nack: bool, i: ReportIntervals, mut feedback: std.VecDeque<webrtc.rtp.Rtcp>) {
+    // A report that is due takes the other streams of its media section along.
+    let report: Vec<webrtc.media.Mid> = []
+    for x in s.rx { if x.need_rr(now, i) { report.push(x.midrid.mid) } }
+    for k in 0..s.rx.len() {
+        s.rx[k].push_keyframe_request(sender_ssrc, mut feedback)
+        if report.contains(s.rx[k].midrid.mid) { s.rx[k].push_receiver_report(now, now_unix, sender_ssrc, mut feedback) }
+        if do_nack { s.rx[k].push_nack(sender_ssrc, mut feedback) }
+        s.rx[k].handle_timeout(now)
+    }
+    report.clear()
+    for x in s.tx { if now >= x.sender_report_at(i) { report.push(x.midrid.mid) } }
+    for k in 0..s.tx.len() {
+        if report.contains(s.tx[k].midrid.mid) { s.tx[k].push_sender_report(now, now_unix, mut feedback) }
+        s.tx[k].released = s.tx[k].queue.len()
+    }
+    if now > webrtc.due(s.last_rx_lookup_cleanup, RX_LOOKUP_CLEANUP_INTERVAL) {
+        s.rx_lookup.retain(|l| webrtc.since(now, l.last_used) <= RX_LOOKUP_EXPIRY)
+        s.last_rx_lookup_cleanup = now
+    }
+}
+
+/// The stream whose turn it is: of those with a packet to send, the one that has waited longest.
+pub fn Streams.next_to_send(s: Streams) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_at = webrtc.NOT_HAPPENING
+    for i in 0..s.tx.len() {
+        if s.tx[i].is_ready() && (best.is_none() || s.tx[i].last_sent < best_at) {
+            best = .Some(i)
+            best_at = s.tx[i].last_sent
+        }
+    }
+    best
+}
+
+pub fn Streams.poll_keyframe_request(mut s: Streams) -> Option<webrtc.media.KeyframeRequest> {
+    for i in 0..s.tx.len() { if s.tx[i].poll_keyframe_request() is .Some(r) { return .Some(r) } }
+    .None
+}
+
+pub fn Streams.poll_sender_feedback(mut s: Streams) -> Option<webrtc.media.SenderFeedback> {
+    for i in 0..s.rx.len() { if s.rx[i].poll_sender_feedback() is .Some(f) { return .Some(f) } }
+    .None
+}
+
+pub fn Streams.poll_stream_paused(mut s: Streams) -> Option<webrtc.media.StreamPaused> {
+    for i in 0..s.rx.len() { if s.rx[i].poll_paused() is .Some(p) { return .Some(p) } }
+    .None
+}
+
+/// An SSRC no stream uses.
+pub fn Streams.new_ssrc(s: Streams, mut rng: webrtc.Rng) -> webrtc.rtp.Ssrc {
+    loop {
+        let ssrc = webrtc.rtp.Ssrc.random(mut rng)
+        let used = s.rx.any(|x| x.ssrc == ssrc || x.rtx == .Some(ssrc)) || s.tx.any(|x| x.ssrc == ssrc || x.rtx == .Some(ssrc))
+        if !used { return ssrc }
+    }
+}
+
+pub fn Streams.first_ssrc_remote(s: Streams) -> webrtc.rtp.Ssrc { if s.rx.is_empty() { webrtc.rtp.Ssrc.new(0) } else { s.rx[0].ssrc } }
+
+/// The SSRC our feedback comes from: the first outgoing stream's, or one made up for a session without.
+pub fn Streams.first_ssrc_local(mut s: Streams, mut rng: webrtc.Rng) -> webrtc.rtp.Ssrc {
+    if !s.tx.is_empty() { return s.tx[0].ssrc }
+    if s.default_ssrc_tx is .Some(ssrc) { return ssrc }
+    let ssrc = s.new_ssrc(mut rng)
+    s.default_ssrc_tx = .Some(ssrc)
+    ssrc
+}
+
+/// Every SSRC we send from, for the goodbye.
+pub fn Streams.local_sender_ssrcs(s: Streams) -> Vec<webrtc.rtp.Ssrc> {
+    let out: Vec<webrtc.rtp.Ssrc> = []
+    for x in s.tx {
+        out.push(x.ssrc)
+        if x.rtx is .Some(rtx) { out.push(rtx) }
+    }
+    out
+}
+
+pub fn Streams.reset_send_buffers(mut s: Streams, mid: Option<webrtc.media.Mid>) {
+    for i in 0..s.tx.len() { if mid.is_none() || mid == .Some(s.tx[i].midrid.mid) { s.tx[i].reset_buffers() } }
+}
+
+/// Forgets what arrived for `mid`. `highest` holds the highest number seen for each SSRC.
+pub fn Streams.reset_receive_buffers(mut s: Streams, mid: webrtc.media.Mid, highest: HighestSeq) {
+    for i in 0..s.rx.len() {
+        if s.rx[i].midrid.mid != mid { continue }
+        let rtx: Option<webrtc.rtp.SeqNo> = .None
+        if s.rx[i].rtx is .Some(r) { rtx = highest.get(r) }
+        s.rx[i].reset_buffers(highest.get(s.rx[i].ssrc), rtx)
+    }
+}
+
+@derive(Copy)
+priv struct HighestEntry { ssrc: webrtc.rtp.Ssrc, seq_no: webrtc.rtp.SeqNo }
+
+/// The highest sequence number seen for every SSRC, which outlives the streams.
+pub struct HighestSeq { priv entries: Vec<HighestEntry> }
+
+pub fn HighestSeq.new() -> HighestSeq { HighestSeq { entries: [] } }
+
+pub fn HighestSeq.get(h: HighestSeq, ssrc: webrtc.rtp.Ssrc) -> Option<webrtc.rtp.SeqNo> {
+    for e in h.entries { if e.ssrc == ssrc { return .Some(e.seq_no) } }
+    .None
+}
+
+pub fn HighestSeq.update(mut h: HighestSeq, ssrc: webrtc.rtp.Ssrc, seq_no: webrtc.rtp.SeqNo) {
+    for i in 0..h.entries.len() {
+        if h.entries[i].ssrc == ssrc {
+            if seq_no > h.entries[i].seq_no { h.entries[i].seq_no = seq_no }
+            return
+        }
+    }
+    h.entries.push(HighestEntry { ssrc, seq_no })
+}
+
+/// The statistics of every incoming stream, one entry for each mid and rid.
+pub fn Streams.ingress_stats(s: Streams, now: u64) -> Vec<webrtc.stats.MediaIngressStats> {
+    let out: Vec<webrtc.stats.MediaIngressStats> = []
+    for x in s.rx {
+        let .Some(one) = x.stats(now) else { continue }
+        if out.find_index(|o| o.mid == one.mid && o.rid == one.rid) is .Some(i) { out[i] = merged(out[i], one) } else { out.push(one) }
+    }
+    out
+}
+
+/// Sums the counters of two streams and keeps what `b` measured.
+priv fn merged(a: webrtc.stats.MediaIngressStats, b: webrtc.stats.MediaIngressStats) -> webrtc.stats.MediaIngressStats {
+    let sum = b
+    sum.bytes += a.bytes
+    sum.packets += a.packets
+    sum.firs += a.firs
+    sum.plis += a.plis
+    sum.nacks += a.nacks
+    match (a.remote, b.remote) {
+        (.Some(x), .Some(y)) => { sum.remote = .Some(webrtc.stats.RemoteEgressStats { bytes: x.bytes + y.bytes, packets: x.packets + y.packets }) }
+        (.Some(x), .None) => { sum.remote = .Some(x) }
+        _ => {}
+    }
+    sum
+}

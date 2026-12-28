@@ -1,0 +1,142 @@
+/// The system side of the helper: its directories, its journal and the interface flags.
+namespace awdl_helper
+
+/// Where the helper keeps its files, who must own them, and whose owner is the console user.
+pub struct Paths {
+    state_dir: str,
+    socket_dir: str,
+    console: str,
+    owner: u32,
+}
+
+pub fn Paths.system() -> Paths {
+    Paths { state_dir: "/var/db/opennow-awdl", socket_dir: "/var/run/opennow-awdl", console: "/dev/console", owner: 0 }
+}
+
+pub fn Paths.journal(paths: Paths) -> str { "${paths.state_dir}/restore" }
+
+pub fn Paths.lock(paths: Paths) -> str { "${paths.state_dir}/lock" }
+
+pub fn Paths.socket(paths: Paths) -> str { "${paths.socket_dir}/control.sock" }
+
+priv const S_IFMT: u16 = 0o170000
+priv const S_IFDIR: u16 = 0o040000
+priv const S_IFREG: u16 = 0o100000
+
+priv fn owned_with(st: std.sys.CStat, kind: u16, owner: u32, mode: u32) -> bool {
+    let bits = std.sys.stat_mode(st)
+    bits & S_IFMT == kind && std.sys.stat_uid(st) == owner && (bits & 0o777).to_u32() == mode
+}
+
+/// Creates `path` with exactly `mode`, or accepts one that already has that mode and owner.
+pub fn secure_directory(path: str, mode: u32, owner: u32) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    let made = try { std.os.mkdir(path, mode)?; true } catch {
+        std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
+    }
+    if made {
+        let dir = std.os.open(path, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+        defer std.os.close_quiet(move dir)
+        std.os.fchmod(dir.borrow().raw_fd(), mode)?
+    }
+    if !owned_with(std.os.lstat(path)?, S_IFDIR, owner, mode) { fail refused("unsafe helper directory") }
+}
+
+pub fn remove_if_present(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    try { std.os.unlink(path)? } catch {
+        std.os.Errno { code } => if code != std.os.ENOENT { fail std.os.Errno { code } }
+    }
+}
+
+priv fn sync_directory(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move dir)
+    std.os.sync(dir)?
+}
+
+priv fn journal_pending(paths: Paths) -> bool needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    let file = try { std.os.open(paths.journal(), std.os.O_RDONLY | std.os.o_nofollow(), 0)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return false }
+            fail std.os.Errno { code }
+        }
+    }
+    defer std.os.close_quiet(move file)
+    let st = file.fstat()?
+    if !owned_with(st, S_IFREG, paths.owner, 0o600) || std.sys.stat_size(st) != 1 { fail refused("unsafe recovery journal") }
+    let byte: [u8; 1] = [0]
+    if std.os.read(file, mut byte[..])? != 1 || byte[0] != 0x31 { fail refused("invalid recovery journal") }
+    true
+}
+
+priv fn journal_mark(paths: Paths) needs { std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.open(paths.journal(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600)?
+    {
+        defer std.os.close_quiet(move file)
+        std.os.write_all(file, b"1")?
+        std.os.sync(file)?
+    }
+    sync_directory(paths.state_dir)?
+}
+
+/// The journal on disk: a one-byte file that exists while a restore is owed.
+pub layer RecoveryStore.Journal(paths: view Paths): RecoveryStore needs { std.os.Libc } {
+    fn pending() -> bool fails { std.os.Errno, Refused } { journal_pending(paths)? }
+    fn mark() fails { std.os.Errno } { journal_mark(paths)? }
+    fn clear() fails { std.os.Errno } {
+        remove_if_present(paths.journal())?
+        sync_directory(paths.state_dir)?
+    }
+}
+
+/// Darwin's requests for a 32-byte `struct ifreq`: a 16-byte name, then the flags.
+priv const SIOCGIFFLAGS: u64 = 0xc0206911
+priv const SIOCSIFFLAGS: u64 = 0x80206910
+priv const IFREQ_FLAGS: u64 = 16
+priv const IFF_UP: u8 = 1
+
+pub fn interface_request(name: str) -> std.os.SockValue requires name.len() < 16 {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    for i in 0..name.len() { value.bytes[i] = name.byte(i) }
+    value
+}
+
+/// The request with its flags filled in by the system.
+pub fn interface_flags(socket: std.os.Fd, name: str) -> std.os.SockValue needs { std.os.Libc } fails { std.os.Errno } requires name.len() < 16 {
+    let value = interface_request(name)
+    let _ = std.os.Libc.ioctl(socket.borrow().raw_fd(), SIOCGIFFLAGS, mut value)?
+    value
+}
+
+pub fn flags_up(value: std.os.SockValue) -> bool { value.bytes[IFREQ_FLAGS] & IFF_UP != 0 }
+
+/// Changes the up bit and no other flag.
+pub fn with_up(value: std.os.SockValue, up: bool) -> std.os.SockValue {
+    let changed = value
+    let flags = value.bytes[IFREQ_FLAGS]
+    changed.bytes[IFREQ_FLAGS] = if up { flags | IFF_UP } else { flags & ~IFF_UP }
+    changed
+}
+
+/// awdl0, through `socket`. The name is fixed: no client can choose another interface.
+pub layer Interface.Awdl(socket: view std.os.Fd): Interface needs { std.os.Libc } {
+    fn is_up() -> bool fails { std.os.Errno } { flags_up(interface_flags(socket, "awdl0")?) }
+    fn set_up(up: bool) fails { std.os.Errno } {
+        let value = with_up(interface_flags(socket, "awdl0")?, up)
+        let _ = std.os.Libc.ioctl(socket.borrow().raw_fd(), SIOCSIFFLAGS, mut value)?
+    }
+}
+
+/// The user logged in at the screen: the owner of the console device, never root.
+pub fn console_uid(paths: Paths) -> Option<u32> needs { std.os.FdAtSys } {
+    let st = std.sys.zero_stat()
+    if (try std.os.FdAtSys.stat(paths.console, mut st)).is_err() { return .None }
+    let uid = std.sys.stat_uid(st)
+    if uid == 0 { .None } else { .Some(uid) }
+}
+
+pub fn open_socket(domain: i32, kind: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let socket = std.os.from_raw(std.os.Libc.socket(domain, kind, 0)?)
+    errdefer std.os.close_quiet(move socket)
+    let _ = std.os.Libc.fcntl(socket.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC)?
+    socket
+}

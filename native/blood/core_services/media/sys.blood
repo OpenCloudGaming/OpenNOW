@@ -1,0 +1,65 @@
+namespace core_services.media
+
+/// The file calls `std.sys.Fs` has no equivalent for.
+pub shareable extern service Sys {
+    @target(os = "linux")
+    fn statx(dir: i32, path: std.ffi.CStr, flags: i32, mask: u32, mut found: std.os.StatxBuf) -> i32 fails { std.os.Errno } = "statx";
+    @target(os = "windows")
+    fn file_attributes(@ptr path: [u16], level: i32, @ptr mut found: [u32]) -> i32 = "GetFileAttributesExW";
+    @target(os = "windows")
+    fn full_path(@ptr path: [u16], length: u32, @ptr mut full: [u16], file_part: u64) -> u32 = "GetFullPathNameW";
+}
+
+const CURRENT_DIR: i32 = -100
+
+/// When a directory entry was created, in nanoseconds since 1970, where the file system records it.
+/// A symbolic link answers for itself.
+priv fn created_ns(path: str) -> Option<i64> needs { std.os.Libc, Sys } {
+    match std.os.target() {
+        .Linux => {
+            let found = std.os.zero_statx()
+            let status = provide { std.mem.Arena } {
+                let name = std.ffi.CStr.from_str(path) ?? return .None
+                try Sys.statx(CURRENT_DIR, name, std.os.AT_SYMLINK_NOFOLLOW, std.os.STATX_BTIME, mut found)
+            }
+            if status.is_err() || (found.mask & std.os.STATX_BTIME) == 0 { return .None }
+            .Some(found.btime_sec * 1_000_000_000 + found.btime_nsec.to_i64())
+        }
+        .MacOs => {
+            let found: Option<std.sys.CStat> = try std.os.lstat(path)
+            let born = std.sys.stat_birth(found?)?
+            .Some(born.sec * 1_000_000_000 + born.nsec)
+        }
+        .Windows => {
+            let found: [u32; 9] = [0u32; 9]
+            let wide: Option<Vec<u16>> = try std.path.OsPath.from_str(path).to_win32_wide()
+            if Sys.file_attributes(wide?, 0, mut found) == 0 { return .None }
+            let ticks = (found[2].to_u64() << 32) | found[1].to_u64()
+            // From hundreds of nanoseconds since 1601.
+            .Some((ticks.to_i64() - 116_444_736_000_000_000) * 100)
+        }
+        _ => .None
+    }
+}
+
+/// `std::path::absolute`, which does not look at the file system.
+priv fn absolute(path: str) -> Option<str> needs { std.sys.Fs, Sys } {
+    if path.is_empty() { return .None }
+    if std.os.target() is .Windows {
+        let given = std.utf16.utf8_to_utf16(path)
+        given.push(0)
+        let full = Vec.filled<u16>(32_768, 0)
+        let length = Sys.full_path(given, full.len().to_u32(), mut full, 0).to_u64()
+        if length == 0 || length >= full.len() { return .None }
+        return .Some(std.utf16.utf16_to_utf8_lossy(full[..length]))
+    }
+    let from = path.clone()
+    if !path.starts_with("/") {
+        let current: Option<str> = try std.sys.Fs.resolve(".")
+        from = "${current?}/$path"
+    }
+    let out = if from.starts_with("//") && !from.starts_with("///") { "/" } else { "" }
+    for part in from.split("/") { if !part.is_empty() && part != "." { out.push("/$part") } }
+    if from.ends_with("/") { out.push("/") }
+    if out.is_empty() { .Some("/") } else { .Some(out) }
+}

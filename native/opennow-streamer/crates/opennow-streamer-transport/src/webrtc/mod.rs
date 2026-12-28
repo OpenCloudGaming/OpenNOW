@@ -1127,7 +1127,7 @@ impl TransportWorker {
             self.socket
                 .set_read_timeout(Some(wait))
                 .map_err(|error| error.to_string())?;
-            match self.socket.recv_from(&mut bytes) {
+            match crate::udp_receive::recv_from(&self.socket, &mut bytes) {
                 Ok((length, source)) => {
                     self.traffic.received.record(&bytes[..length]);
                     self.traffic.last_rx_port = Some(source.port());

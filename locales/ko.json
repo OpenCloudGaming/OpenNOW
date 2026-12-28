@@ -229,7 +229,7 @@
     "s34": "Keeps your place in the grid when the shell swaps",
     "s35": "Go fullscreen in console mode",
     "s36": "Recommended on a TV · hides the window chrome entirely",
-    "s37": "SHORTCUTS",
+    "s37": "단축키",
     "s38": "Search commands or bindings…",
     "s39": "Search shortcuts",
     "s40": "Reset all settings",
@@ -339,7 +339,8 @@
     "more": "more",
     "waitingForStream": "Waiting for stream",
     "barPanelOff": "bar / panel / off",
-    "copy": "copy"
+    "copy": "copy",
+    "videoBitrateLabel": "비디오 비트레이트"
   },
   "desktopRenewControls": {
     "scrollForMore": "Scroll for more",
@@ -3363,6 +3364,7 @@
     "session_resume_unknown_game": "Your running game",
     "session_resume_status": "Reconnecting to your game",
     "session_resume_unavailable_heading": "Your game is still running",
-    "session_resume_retry_unavailable": "Your previous game isn't available to reconnect yet. Wait a moment, then try again."
+    "session_resume_retry_unavailable": "Your previous game isn't available to reconnect yet. Wait a moment, then try again.",
+    "s_qt_backend_software": "소프트웨어(CPU)"
   }
 }

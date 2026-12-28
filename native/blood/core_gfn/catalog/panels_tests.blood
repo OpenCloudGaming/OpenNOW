@@ -1,0 +1,47 @@
+namespace core_gfn.gfn
+
+/// What a panels fetch sends to a server that gives `answers` in turn, and what it makes of them.
+priv fn fetch_with(answers: Vec<str>) -> (Vec<str>, str) needs { base.net.Online, core_app.requests.Current, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, base.http.Error } {
+    let server = base.fixture.Server.new()?
+    defer base.fixture.Server.release(move server)
+    let client = base.http.Client.new(base.http.Options { proxy: .Direct })?
+    defer base.http.Client.release(move client)
+    let requests = core_gfn.store_requests.StoreRequests.new()
+    defer core_gfn.store_requests.StoreRequests.release(move requests)
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    defer { let _ = std.sync.Atomic.into_inner(move next) }
+    scope {
+        let serving = fork { server.answer(answers.len()) { _ => answers[next.fetch_add(1, .Relaxed)].clone() } }
+        let variables = core_app.json.literal(r#"{"locale":"en_US"}"#)
+        let result = match try fetch_panels_document("${server.url()}/graphql", requests, client, "test-token", variables, "panels/Marquee", "abc", "query Q { a }") {
+            .Ok(document) => document.to_text()
+            .Err(error) => "${error.code}: ${error.message}"
+        }
+        (std.tasks.Task.join_ok(move serving), result)
+    }
+}
+
+test "a panels document falls back to its whole query once" {
+    provide { std.sys.Host, base.net.WithHost, core_app.requests.Current.Detached, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (known, document) = fetch_with([base.fixture.response(200, "", "{\"data\":{}}")])?
+        assert document == "{\"data\":{}}"
+        assert known.len() == 1
+        assert known[0].starts_with("GET /graphql?extensions=%7B%22persistedQuery%22%3A%7B%22sha256Hash%22%3A%22abc%22%7D%7D&huId=")
+        assert known[0].contains("&variables=%7B%22locale%22%3A%22en_US%22%7D&requestType=panels%2FMarquee HTTP/1.1\r\n")
+        assert known[0].contains("content-type: application/graphql\r\n")
+        assert !known[0].contains("application/json\r\n")
+        assert known[0].contains("authorization: GFNJWT test-token\r\n")
+
+        let (sent, found) = fetch_with([base.fixture.response(400, "", "{}"), base.fixture.response(200, "", "{\"data\":1}")])?
+        assert found == "{\"data\":1}"
+        assert sent.len() == 2
+        assert sent[1].contains("&requestType=panels%2FMarquee&query=query+Q+%7B+a+%7D HTTP/1.1\r\n")
+
+        let (_, refusal) = fetch_with([base.fixture.response(400, "", "{}"), base.fixture.response(400, "", "{\"error\":\"invalid_grant\"}")])?
+        assert refusal == "upstream_error: GFN storefront query failed (400 Bad Request): invalid_grant"
+        let (_, wrong) = fetch_with([base.fixture.response(200, "", "{\"errors\":[{\"message\":\"a\"},{\"message\":\"b\"}]}")])?
+        assert wrong == "graphql_error: a, b"
+        let (_, broken) = fetch_with([base.fixture.response(200, "", "not json")])?
+        assert broken == "network_error: Invalid GFN storefront query response: error decoding response body"
+    }
+}

@@ -1,0 +1,50 @@
+namespace engine.rtsp
+
+priv fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "transport diagnostics identify expected fields without their values" {
+    let summary = summarize_transport("unicast;source=192.0.2.10;X-GS-ServerPort=5004-5005")
+    assert summary == "bytes=51 input_truncated=false source_marker=true xgs_port_marker=true standard_port_marker=false field0=unicast field1=source:ipv4:key-spacing-false field2=xgs-port:valid-range:key-spacing-false fields_truncated=false"
+}
+
+test "transport diagnostics separate source and port incompatibilities" {
+    let cases = [
+        ("source=", "source:empty")
+        ("source=seat.example.test", "source:non-ip")
+        ("source=\"192.0.2.10\"", "source:quoted")
+        ("source=[2001:db8::1]", "source:bracketed-ip")
+        ("source=192.0.2.10:5004", "source:ip-with-port")
+        ("source=192.0.2.10 extra", "source:ip-with-trailing-data")
+        ("source =192.0.2.10", "source:ipv4:key-spacing-true")
+        ("server_port=5004", "standard-port:single-port")
+        ("X-GS-ServerPort=0", "xgs-port:start-out-of-range")
+        ("X-GS-ServerPort=65536", "xgs-port:start-out-of-range")
+        ("X-GS-ServerPort=not-a-port", "xgs-port:invalid-start")
+        ("X-GS-ServerPort=5004 - 5005", "xgs-port:internal-whitespace")
+        ("X-GS-ServerPort=\"5004\"", "xgs-port:quoted")
+        ("X-GS-ServerPort=5004-65535", "xgs-port:range-falls-back-to-start")
+    ]
+    for (value, expected) in cases { assert summarize_transport(value).contains(expected) }
+}
+
+test "transport diagnostics never echo unknown fields or sensitive values" {
+    let summary = summarize_transport("secret-flag;secret-key=secret-value;source=secret-host;X-GS-ServerPort=secret-port;token=Bearer-secret\r\nAuthorization: secret-auth")
+    for hidden in ["secret", "Bearer", "Authorization", "\r", "\n"] { assert !summary.contains(hidden) }
+}
+
+test "transport diagnostics bound input fields and unicode output" {
+    let summary = summarize_transport(repeated("source=secret;", 1000))
+    assert summary.contains("input_truncated=true")
+    assert summary.contains("fields_truncated=true")
+    assert !summary.contains("field16=")
+    assert summary.len() < 2048
+    let filler = repeated("a", 2047)
+    let unicode = summarize_transport("$filler🦀")
+    assert unicode.contains("input_truncated=true")
+    assert !unicode.contains("🦀")
+    assert unicode.len() < 2048
+}

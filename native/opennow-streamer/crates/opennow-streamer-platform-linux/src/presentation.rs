@@ -15,6 +15,7 @@ use raw_window_handle::{
     XlibDisplayHandle, XlibWindowHandle,
 };
 
+use crate::vulkan_device::device_queue;
 use crate::{
     ColorMatrix, ColorRange, DecodedVideoFrame, DmaBufFrame, DmaBufPlane, Error, PixelFormat,
     Result, Subsystem, VulkanVideoFrame,
@@ -322,24 +323,24 @@ impl VulkanPresenter {
                 }
             }
         };
-        let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
-        let (command_pool, command_buffer, image_available, in_flight) =
-            match create_command_resources(&device, queue_family) {
-                Ok(resources) => resources,
-                Err(error) => {
-                    unsafe {
-                        if owns_device {
-                            device.destroy_device(None);
-                        }
-                        surface_loader.destroy_surface(surface, None);
-                        if owns_device {
-                            instance.destroy_instance(None);
-                        }
+        let resources = device_queue(&device, queue_family, 0)
+            .and_then(|queue| Ok((queue, create_command_resources(&device, queue_family)?)));
+        let (queue, (command_pool, command_buffer, image_available, in_flight)) = match resources {
+            Ok(resources) => resources,
+            Err(error) => {
+                unsafe {
+                    if owns_device {
+                        device.destroy_device(None);
                     }
-                    return Err(error);
+                    surface_loader.destroy_surface(surface, None);
+                    if owns_device {
+                        instance.destroy_instance(None);
+                    }
                 }
-            };
+                return Err(error);
+            }
+        };
 
         let mut presenter = Self {
             _entry: entry,

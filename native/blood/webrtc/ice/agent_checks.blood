@@ -1,0 +1,209 @@
+/// The agent's STUN traffic, and what it concludes from it.
+namespace webrtc.ice
+
+/// Writes a message. `.None` when it does not fit, which takes a ufrag of the peer's that is too long:
+/// Rust panics there, and here the check is lost instead.
+priv fn encode(m: StunMessage, password: str, mtu: u64) -> Option<Vec<u8>> needs { webrtc.Native } {
+    let out: Vec<u8> = Vec.filled(std.num.min(m.encoded_len(true), mtu), 0)
+    let .Ok(_) = try m.to_bytes(.Some(password), mut out) else { return .None }
+    .Some(move out)
+}
+
+priv fn receive_request(mut a: IceAgent, now: u64, packet: StunPacket) needs { webrtc.Native } {
+    let m = packet.message
+    let .Some((_, remote)) = m.split_username() else { return }
+    let .Some(prio) = m.attrs.priority else { return }
+    let request = StunRequest {
+        now
+        proto: packet.proto
+        source: packet.source
+        destination: packet.destination
+        trans_id: m.trans_id
+        prio
+        use_candidate: m.attrs.use_candidate
+        remote_ufrag: remote.to_vec()
+        ice_controlling: m.attrs.ice_controlling
+        ice_controlled: m.attrs.ice_controlled
+    }
+    if a.remote_credentials.is_some() {
+        answer_request(mut a, request)
+        return
+    }
+    a.stun_server_queue.push_back(move request)
+    if a.stun_server_queue.len() > MAX_QUEUED_REQUESTS { let _ = a.stun_server_queue.pop_front() }
+}
+
+priv fn answer_request(mut a: IceAgent, req: StunRequest) needs { webrtc.Native } {
+    // A request that waited for the credentials has not been held against them yet.
+    let .Some(creds) = a.remote_credentials else { return }
+    if req.remote_ufrag != std.bytes.of_str(creds.ufrag) { return }
+
+    let .Some(local_idx) = a.receiving_candidate(req) else { return }
+
+    // RFC 8445 section 7.3.1.1.
+    let conflict = if a.controlling { req.ice_controlling } else { req.ice_controlled }
+    if conflict is .Some(peer) {
+        if a.control_tie_breaker >= peer {
+            let reply = StunMessage.binding_role_conflict_reply(req.trans_id)
+            a.send(reply, req.proto, req.destination, req.source)
+            return
+        }
+        a.switch_role(!a.controlling)
+    }
+    if req.use_candidate && a.controlling { return }
+    a.stats.bind_request_recv += 1
+
+    let .Some(remote_idx) = a.sending_candidate(req) else { return }
+    if a.pair_between(local_idx, remote_idx).is_none() {
+        if a.local_candidates[local_idx].discarded { return }
+        let pair = new_pair(mut a, local_idx, remote_idx)
+        a.candidate_pairs.push(move pair)
+        sort_pairs(mut a)
+    }
+    let .Some(i) = a.pair_between(local_idx, remote_idx) else { return }
+    a.candidate_pairs[i].increase_remote_binding_requests(req.now)
+    if !a.controlling && !a.candidate_pairs[i].is_nominated() && req.use_candidate {
+        a.candidate_pairs[i].nominate(a.ice_lite)
+    }
+    if a.controlling && a.candidate_pairs[i].state is .Succeeded { evaluate_nomination(mut a) }
+
+    let local = a.local_candidates[local_idx]
+    let (proto, source) = (local.proto, local.base_addr())
+    let destination = a.remote_candidates[remote_idx].addr
+    a.send(StunMessage.binding_reply(req.trans_id, req.source), proto, source, destination)
+}
+
+/// The candidate a request came in on. Only a host or relayed candidate has a socket behind it.
+priv fn IceAgent.receiving_candidate(a: IceAgent, req: StunRequest) -> Option<u64> {
+    for i in 0..a.local_candidates.len() {
+        let v = a.local_candidates[i]
+        if v.kind is .Host | .Relayed && v.addr == req.destination && v.proto == req.proto { return .Some(i) }
+    }
+    .None
+}
+
+/// The candidate a request came from, added when it is new. `.None` when it was invalidated.
+priv fn IceAgent.sending_candidate(mut a: IceAgent, req: StunRequest) -> Option<u64> {
+    let best: Option<u64> = .None
+    let discarded = false
+    for i in 0..a.remote_candidates.len() {
+        let c = a.remote_candidates[i]
+        if c.proto != req.proto || c.addr != req.source { continue }
+        if c.discarded {
+            discarded = true
+            continue
+        }
+        let better = match best { .Some(b) => c.priority() >= a.remote_candidates[b].priority(), .None => true }
+        if better { best = .Some(i) }
+    }
+    if best.is_some() || discarded { return best }
+    a.remote_candidates.push(peer_reflexive(req.proto, req.source, req.source, req.prio, .Some(DISCOVERED_FOUNDATION), a.local_credentials.ufrag))
+    .Some(a.remote_candidates.len() - 1)
+}
+
+priv fn IceAgent.pair_between(a: IceAgent, local_idx: u64, remote_idx: u64) -> Option<u64> {
+    for i in 0..a.candidate_pairs.len() {
+        if a.candidate_pairs[i].local_idx == local_idx && a.candidate_pairs[i].remote_idx == remote_idx { return .Some(i) }
+    }
+    .None
+}
+
+/// Queues a reply, which is signed with our own password.
+priv fn IceAgent.send(mut a: IceAgent, m: StunMessage, proto: webrtc.net.Protocol, source: std.sys.SocketAddr, destination: std.sys.SocketAddr) needs { webrtc.Native } {
+    let .Some(contents) = encode(m, a.local_credentials.pass, a.mtu) else { return }
+    a.transmit.push_back(webrtc.net.Transmit { proto, source, destination, contents: move contents })
+}
+
+/// Queues the next check of a pair, which is signed with the peer's password.
+priv fn send_request(mut a: IceAgent, now: u64, pair_idx: u64) needs { webrtc.Native } {
+    let local = a.local_candidates[a.candidate_pairs[pair_idx].local_idx]
+    let (proto, source, prio) = (local.proto, local.base_addr(), local.priority_prflx())
+    let destination = a.remote_candidates[a.candidate_pairs[pair_idx].remote_idx].addr
+    let use_candidate = a.controlling && a.candidate_pairs[pair_idx].is_nominated()
+    let id = a.candidate_pairs[pair_idx].new_attempt(now, a.timing, a.controlling, mut a.rng)
+    a.stats.bind_request_sent += 1
+
+    let .Some(creds) = a.remote_credentials else { return }
+    let username = "${creds.ufrag}:${a.local_credentials.ufrag}"
+    let m = StunMessage.binding_request(username, id, a.controlling, a.control_tie_breaker, prio, use_candidate)
+    let .Some(contents) = encode(m, creds.pass, a.mtu) else { return }
+    a.transmit.push_back(webrtc.net.Transmit { proto, source, destination, contents: move contents })
+}
+
+priv fn receive_error(mut a: IceAgent, m: StunMessage) {
+    let .Some(e) = m.attrs.error_code else { return }
+    if e.code != 487 { return }
+    let .Some(i) = pair_of(a, m.trans_id) else { return }
+    let .Some(attempt) = a.candidate_pairs[i].binding_attempt(m.trans_id) else { return }
+    // Checks sent before a role change are still answered with 487. Following those would flip back.
+    if attempt.controlling != a.controlling { return }
+    a.switch_role(!a.controlling)
+}
+
+priv fn IceAgent.switch_role(mut a: IceAgent, controlling: bool) {
+    a.controlling = controlling
+    for i in 0..a.candidate_pairs.len() {
+        let local = a.local_candidates[a.candidate_pairs[i].local_idx].priority()
+        let remote = a.remote_candidates[a.candidate_pairs[i].remote_idx].priority()
+        a.candidate_pairs[i].prio = pair_prio(controlling, remote, local)
+    }
+    sort_pairs(mut a)
+}
+
+priv fn receive_response(mut a: IceAgent, now: u64, m: StunMessage) {
+    a.stats.bind_success_recv += 1
+    let .Some(i) = pair_of(a, m.trans_id) else { return }
+    let .Some(mapped) = m.attrs.xor_mapped_address else { return }
+    let known = false
+    for c in a.local_candidates { if c.addr == mapped { known = true } }
+    if !known {
+        let sent_from = a.local_candidates[a.candidate_pairs[i].local_idx]
+        let c = peer_reflexive(sent_from.proto, mapped, sent_from.base_addr(), sent_from.priority_prflx(), .None, a.local_credentials.ufrag)
+        a.local_candidates.push(move c)
+    }
+    a.candidate_pairs[i].record_binding_response(now, m.trans_id)
+    if a.controlling { evaluate_nomination(mut a) }
+    evaluate_state(mut a, now)
+}
+
+/// Nominates the best pair, when it is not the nominated one already.
+priv fn evaluate_nomination(mut a: IceAgent) {
+    let best: Option<u64> = .None
+    for i in 0..a.candidate_pairs.len() {
+        let p = a.candidate_pairs[i]
+        let candidate = if a.controlling { p.state is .Succeeded } else { p.is_nominated() }
+        if !candidate { continue }
+        let better = match best { .Some(b) => p.prio >= a.candidate_pairs[b].prio, .None => true }
+        if better { best = .Some(i) }
+    }
+    let .Some(i) = best else { return }
+    if nominated_pair(a) is .Some(current) {
+        if a.candidate_pairs[current].prio == a.candidate_pairs[i].prio { return }
+    }
+    if !a.candidate_pairs[i].is_nominated() && (a.controlling || a.ice_lite) { a.candidate_pairs[i].nominate(a.ice_lite) }
+    a.nominated_send = .Some(a.candidate_pairs[i].id)
+    let local = a.local_candidates[a.candidate_pairs[i].local_idx]
+    let (proto, source) = (local.proto, local.base_addr())
+    let destination = a.remote_candidates[a.candidate_pairs[i].remote_idx].addr
+    emit(mut a, .NominatedSend { proto, source, destination })
+}
+
+priv fn set_state(mut a: IceAgent, state: webrtc.IceConnectionState) {
+    if a.state == state { return }
+    a.state = state
+    emit(mut a, .IceConnectionStateChange(state))
+}
+
+priv fn evaluate_state(mut a: IceAgent, now: u64) {
+    let nominated = false
+    // With no candidates on one side there is nothing to have failed.
+    let possible = a.remote_candidates.is_empty() || a.local_candidates.is_empty()
+    for p in a.candidate_pairs {
+        if p.is_nominated() { nominated = true } else if p.is_still_possible(now, a.timing) { possible = true }
+    }
+    let next: webrtc.IceConnectionState = if a.state is .New { .Checking }
+        else if nominated { if possible && (!a.ice_lite || a.state is .Connected) { .Connected } else { .Completed } }
+        else if possible { .Checking }
+        else { .Disconnected }
+    set_state(mut a, next)
+}

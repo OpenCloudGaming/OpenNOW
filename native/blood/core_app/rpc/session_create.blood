@@ -1,0 +1,57 @@
+/// Handing a newly created cloud session to the shell, or closing it when nobody takes it.
+namespace core_app.rpc
+
+const RECEIPT_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Answers `session.create` and reports how the allocation settled. A session the shell does not
+/// acknowledge in time is closed by `finish(session_id, accepted)`, so no seat stays open unseen.
+pub fn complete_session_create(
+    id: str,
+    token: core_app.requests.Cancellation,
+    move result: Result<Answer, core_gfn.gfn.ServiceError>,
+    output: Output,
+    finish: (str, bool) -> Result<core_gfn.gfn.SessionCreateOutcome, core_gfn.gfn.ServiceError>,
+) {
+    let outcome = match move result {
+        .Ok(answer) => {
+            let session: Option<str> = match answer.value.index("session").index("sessionId").as_str() { .Some(found) => .Some(found.to_owned()), .None => .None }
+            match session {
+                .Some(session_id) => {
+                    let delivered = !token.cancelled() && output.result(id, answer.value)
+                    let accepted = delivered && token.await_acceptance(RECEIPT_TIMEOUT_NS)
+                    match move finish(session_id, accepted) {
+                        .Ok(.HandedOff) => "handed-off"
+                        .Ok(.Cleaned) => "cleaned"
+                        .Err(e) => {
+                            let _ = output.event("session.cleanup.pending", core_app.json.Object.new()
+                                .with("sessionId", core_app.json.string(session_id))
+                                .with("code", core_app.json.string(e.code))
+                                .with("message", core_app.json.string("The cancelled cloud session could not be closed. End it before starting another game."))
+                                .into_value())
+                            "failed"
+                        }
+                    }
+                }
+                .None => {
+                    if !token.cancelled() { let _ = output.result(id, answer.value) }
+                    "failed"
+                }
+            }
+        }
+        .Err(e) => {
+            let unsettled = e.code == "session_cleanup_pending" || e.code == "session_provenance_unavailable" || e.code == "session_allocation_unresolved"
+            if unsettled {
+                let _ = output.event("session.cleanup.pending", core_app.json.Object.new()
+                    .with("code", core_app.json.string(e.code))
+                    .with("message", core_app.json.string(e.message))
+                    .into_value())
+            }
+            if !token.cancelled() { let _ = output.refuse(id, e.code, e.message) }
+            if unsettled { "failed" } else { "cleaned" }
+        }
+    }
+    let _ = output.event("session.allocation.settled", core_app.json.Object.new()
+        .with("requestId", core_app.json.string(id))
+        .with("outcome", core_app.json.string(outcome))
+        .into_value())
+}

@@ -1,0 +1,139 @@
+/// The window the standalone renderer draws in.
+namespace platform_windows
+
+const WINDOW_CLASS: str = "OpenNOWStreamerD3D11Surface"
+
+/// Either a window the caller owns, or an input-transparent one that closes with this value. Use it
+/// only on the thread that made it.
+linear struct RenderWindow {
+    handle: u64
+    owned: bool
+    parent: Option<WindowHandle>
+    visible: bool
+}
+
+fn RenderWindow.new(target: SurfaceTarget) -> RenderWindow needs { Host } fails { win.WinError } {
+    match target {
+        .Existing(window) => {
+            let handle = window.hwnd.get().to_u64()
+            if win.User.is_window(handle) == 0 {
+                fail win.WinError { message: "supplied HWND is not a live Win32 window" }
+            }
+            RenderWindow { handle, owned: false, parent: .None, visible: true }
+        }
+        .Owned(window) => RenderWindow {
+            handle: create_owned_window(window)?, owned: true, parent: window.parent, visible: window.visible
+        }
+    }
+}
+
+fn RenderWindow.release(move w: RenderWindow) needs { Host } {
+    let RenderWindow { handle, owned, .. } = move w
+    if owned { let _ = win.User.destroy_window(handle) }
+}
+
+/// Whether `target` is this same window, perhaps moved or resized.
+fn RenderWindow.can_update(w: RenderWindow, target: SurfaceTarget) -> bool {
+    match target {
+        .Existing(window) => !w.owned && window.hwnd.get().to_u64() == w.handle
+        .Owned(window) => w.owned && window.parent == w.parent
+    }
+}
+
+/// Moves the window to where `target` puts it. Call it only when `can_update` allows it.
+fn RenderWindow.update(mut w: RenderWindow, target: SurfaceTarget) needs { Host } fails { win.WinError } {
+    match target {
+        .Existing(_) => {
+            if win.User.is_window(w.handle) == 0 {
+                fail win.WinError { message: "supplied HWND is no longer a live Win32 window" }
+            }
+        }
+        .Owned(window) => {
+            position_owned_window(w.handle, window)?
+            w.visible = window.visible
+        }
+    }
+}
+
+/// The size to draw at, at least one pixel each way.
+fn RenderWindow.client_size(w: RenderWindow) -> (u32, u32) needs { Host } fails { win.WinError } {
+    let rect = win.Rect {}
+    if win.User.client_rect(w.handle, mut rect) == 0 { fail win.last_error().plain() }
+    (std.num.max(rect.right - rect.left, 1).to_u32(), std.num.max(rect.bottom - rect.top, 1).to_u32())
+}
+
+/// Handles the messages waiting for windows of this thread.
+fn pump_window_messages() needs { Host } {
+    let message = win.WindowMessage {}
+    while win.User.peek_message(mut message, 0, 0, 0, win.PM_REMOVE) != 0 {
+        let _ = win.User.translate_message(message)
+        let _ = win.User.dispatch_message(message)
+    }
+}
+
+fn create_owned_window(window: OwnedWindow) -> u64 needs { Host } fails { win.WinError } {
+    let instance = win.Kernel.module_handle(0)
+    if instance == 0 { fail win.last_error().plain() }
+    register_window_class(instance)?
+    let parent: u64 = if window.parent is .Some(p) { p.get().to_u64() } else { 0 }
+    let (style, extended) = owned_window_styles(window.parent is .Some(_))
+    let bounds = window.bounds
+    let handle = win.User.create_window(
+        extended, win.wide(WINDOW_CLASS), win.wide("OpenNOW Stream"), style, bounds.x, bounds.y,
+        bounds.width.to_i32(), bounds.height.to_i32(), parent, 0, instance, 0,
+    )
+    if handle == 0 { fail win.last_error().plain() }
+    errdefer { let _ = win.User.destroy_window(handle) }
+    position_owned_window(handle, window)?
+    handle
+}
+
+/// The style and extended style of an owned window. It never takes the focus or the mouse.
+fn owned_window_styles(has_parent: bool) -> (u32, u32) {
+    let clipping = win.WS_CLIPCHILDREN | win.WS_CLIPSIBLINGS
+    let passive = win.WS_EX_NOACTIVATE | win.WS_EX_TRANSPARENT
+    if has_parent {
+        (clipping | win.WS_CHILD, passive)
+    } else {
+        (clipping | win.WS_OVERLAPPEDWINDOW, passive | win.WS_EX_APPWINDOW)
+    }
+}
+
+fn position_owned_window(handle: u64, window: OwnedWindow) needs { Host } fails { win.WinError } {
+    let shown = if window.visible { win.SWP_SHOWWINDOW } else { win.SWP_HIDEWINDOW }
+    let flags = win.SWP_NOACTIVATE | win.SWP_NOZORDER | shown
+    let bounds = window.bounds
+    let moved = win.User.set_window_position(
+        handle, 0, bounds.x, bounds.y, bounds.width.to_i32(), bounds.height.to_i32(), flags,
+    )
+    if moved == 0 { fail win.last_error().plain() }
+}
+
+/// Registering twice is fine: the class lives as long as the process.
+fn register_window_class(instance: u64) needs { Host } fails { win.WinError } {
+    let name = win.wide(WINDOW_CLASS)
+    let registered = win.User.register_class(win.WindowClass {
+        style: win.CS_HREDRAW | win.CS_VREDRAW, procedure: win.Procedures.stream_window().raw(), instance
+        name: win.Memory.copy_out_u16(mut name.view_of_mut(), 0, 0)
+    })
+    let code = if registered == 0 { win.Kernel.last_error() } else { 0 }
+    win.keep_alive(name)
+    if registered == 0 && code != win.ERROR_CLASS_ALREADY_EXISTS {
+        fail win.WinError { message: "RegisterClassW failed: WIN32_ERROR($code)" }
+    }
+}
+
+/// The largest centred rectangle with the picture's shape.
+fn fit_rect(input_width: u32, input_height: u32, output_width: u32, output_height: u32) -> win.Rect {
+    let input_aspect = input_width.to_f64() / input_height.to_f64()
+    let output_aspect = output_width.to_f64() / output_height.to_f64()
+    if output_aspect > input_aspect {
+        let width = (output_height.to_f64() * input_aspect).round().to_i32()
+        let left = (output_width.to_i32() - width) / 2
+        win.Rect { left, top: 0, right: left + width, bottom: output_height.to_i32() }
+    } else {
+        let height = (output_width.to_f64() / input_aspect).round().to_i32()
+        let top = (output_height.to_i32() - height) / 2
+        win.Rect { left: 0, top, right: output_width.to_i32(), bottom: top + height }
+    }
+}

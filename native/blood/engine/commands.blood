@@ -1,0 +1,350 @@
+/// The engine behind the shell's commands: one session at a time, and what it takes to end it.
+namespace engine
+
+pub bundle Host = {
+    platform.Host, std.sys.SystemFs, std.os.Libc, platform.Rename, platform.DiskFiles, base.net.Live, webrtc.Native, transport.Native
+}
+
+/// Belongs to the thread that handles commands. Ending it with [[Engine.release]] ends its session.
+pub linear struct Engine {
+    priv cancellation: EngineCancellation
+    lifecycle: engine.session.SharedLifecycle
+    events: EventSender
+    runtime: Option<platform.MediaRuntime>
+    media: Option<platform.MediaSession>
+    /// Feeds `media` from the network.
+    consumer: Option<MediaConsumer> = .None
+    /// The decoder's reports, until the event loop takes them.
+    media_feedback: Option<std.sync.Channel<platform.MediaFeedback>> = .None
+    event_loop: Option<std.sys.Thread<engine.session.PendingMediaFeedback>> = .None
+    transports: Transports
+    /// Set in place of `transports` when the session runs over WebRTC. It may have ended by itself.
+    webrtc: Option<engine.webrtc.OwnedSession> = .None
+    /// Lets signaling go over a plain connection to this machine. Only tests set it.
+    loopback_signaling: bool = false
+    microphone: Option<MicrophoneController> = .None
+    recorder: Recorder
+    presentation: transport.PresentationTimingState
+    hid: hid.HidRuntime
+}
+
+/// The replies to one command. The engine takes no more once `running` is false.
+pub struct Handled {
+    pub replies: Vec<std.json.Value>
+    pub running: bool
+}
+
+/// An engine that cannot play anything, and says so.
+pub fn Engine.new(move events: EventSender) -> Engine { with_runtime(move events, .None) }
+
+pub fn Engine.with_media_runtime(move events: EventSender, move runtime: platform.MediaRuntime) -> Engine { with_runtime(move events, .Some(move runtime)) }
+
+priv fn with_runtime(move events: EventSender, move runtime: Option<platform.MediaRuntime>) -> Engine {
+    Engine {
+        cancellation: EngineCancellation.new(), lifecycle: engine.session.SharedLifecycle.new(engine.session.Lifecycle {}), events: move events
+        runtime: move runtime, media: .None, transports: Transports {}, recorder: Recorder.new()
+        presentation: transport.PresentationTimingState.new(), hid: hid.HidRuntime.new()
+    }
+}
+
+/// Uses `cancellation` from here on, so that another thread can stop a start.
+pub fn Engine.set_cancellation(mut e: Engine, move cancellation: EngineCancellation) { std.mem.replace(mut e.cancellation, move cancellation).release() }
+
+/// Uses the presentation timing the shell reads and reports to.
+pub fn Engine.set_presentation_timing(mut e: Engine, move presentation: transport.PresentationTimingState) {
+    std.mem.replace(mut e.presentation, move presentation).release()
+}
+
+/// Uses the controllers the shell reports to.
+pub fn Engine.set_hid_runtime(mut e: Engine, move runtime: hid.HidRuntime) { std.mem.replace(mut e.hid, move runtime).release() }
+
+pub fn Engine.release(move e: Engine) needs { Host } {
+    let _ = e.stop("process closed")
+    let Engine { cancellation, lifecycle, events, runtime, media, consumer, media_feedback, event_loop, transports, webrtc: compatible, microphone, recorder, presentation, hid: controllers, .. } = move e
+    match move microphone { .Some(controller) => controller.release(), .None => () }
+    match move compatible { .Some(session) => session.stop(), .None => () }
+    transports.release()
+    presentation.release()
+    controllers.release()
+    recorder.release()
+    match move media { .Some(session) => session.stop(), .None => () }
+    match move consumer { .Some(feeding) => feeding.join(), .None => () }
+    match move event_loop { .Some(thread) => thread.join().settle(events), .None => () }
+    match move media_feedback { .Some(channel) => std.sync.Channel.release(move channel), .None => () }
+    match move runtime { .Some(r) => r.release(), .None => () }
+    cancellation.release()
+    lifecycle.release()
+    events.release()
+}
+
+pub fn Engine.handle(mut e: Engine, command: protocol.Command) -> Handled needs { Host, std.sys.Env } {
+    let token = e.cancellation.token()
+    e.handle_with_startup_token(command, move token)
+}
+
+/// Handles a command that waited in a queue: `token` is from when it went in.
+pub fn Engine.handle_with_startup_token(mut e: Engine, command: protocol.Command, move token: StartupToken) -> Handled needs { Host, std.sys.Env } {
+    defer token.release()
+    let summary = protocol.log.message_summary(protocol.response(command.id, command.kind))
+    protocol.log.log_line("INFO", "engine-command", "begin $summary")
+    let stage = protocol.log.Stage.begin("engine.command")
+    let result = try e.run(command, token)
+    let accepted = result is .Ok(_)
+    if accepted { stage.complete() }
+    if command.kind != "shutdown" { protocol.log.log_line("INFO", "engine-command", "end $summary success=$accepted") }
+    stage.end()
+    Handled { replies: match result { .Ok(replies) => replies, .Err(refusal) => [refusal.reply.clone()] }, running: command.kind != "shutdown" }
+}
+
+priv fn Engine.run(mut e: Engine, command: protocol.Command, token: StartupToken) -> Vec<std.json.Value> needs { Host, std.sys.Env } fails { Refused } {
+    let id = command.id
+    match command.kind {
+        "hello" => [e.hello(command)?]
+        "audioDevices" => [e.audio_devices(id)?]
+        "setAudioMuted" => {
+            let muted = command.muted ?? fail refused(id, "missing-muted", "Audio mute command requires muted state")
+            let .Some(runtime) = e.runtime else { fail refused(id, "unsupported-command", "Native streamer has no audio playback runtime") }
+            runtime.set_audio_muted(muted)
+            [protocol.response(id, "ok")]
+        }
+        "nvst-bind" => [e.transports.bind(id)?]
+        "nvst-unbind" => {
+            if e.state() != .Idle || e.transports.bundle.is_some() || e.transports.mjolnir.is_some() {
+                fail refused(id, "nvst-unbind-in-use", "Cannot release an NVST UDP reservation after session start")
+            }
+            e.transports.release_reservation()
+            [protocol.response(id, "ok")]
+        }
+        "nvst-send" => {
+            e.transports.send(command)?
+            [protocol.response(id, "ok")]
+        }
+        "start" => [e.start(command, token)?]
+        "input-paused" => [e.set_paused(command)?]
+        "surface" => {
+            let .Some(runtime) = e.runtime else { fail refused(id, "unsupported-command", "Native streamer has no media runtime for surface") }
+            let surface = command.surface.clone() ?? fail refused(id, "missing-surface", "Surface command does not include a render surface")
+            if (try runtime.update_surface(surface)) is .Err(why) { fail refused(id, "media-host-unavailable", why.message) }
+            [protocol.response(id, "ok")]
+        }
+        "stats-toggle" => shell_action(id, "toggle-stats")
+        "fullscreen-toggle" => shell_action(id, "toggle-fullscreen")
+        "anti-afk-pulse" => {
+            let state = e.state()
+            if state != .Connected { fail invalid_state(id, "anti-afk-pulse", state, "Connected with an initialized input channel") }
+            if e.webrtc is .Some(session) {
+                webrtc_input(id, session.anti_afk())?
+            } else {
+                for pressed in [true, false] { e.press_nothing(id, pressed)? }
+            }
+            [protocol.response(id, "ok")]
+        }
+        "recording-start" => {
+            let media = e.control()
+            defer release_control(move media)
+            [e.recorder.start(id, command.output_path, media, e.events)?]
+        }
+        "recording-stop" => {
+            let media = e.control()
+            defer release_control(move media)
+            [e.recorder.stop_reply(id, media)?]
+        }
+        "clip-save" => {
+            let media = e.control()
+            defer release_control(move media)
+            let scope = engine.session.SessionScope.new(e.events.share(), e.lifecycle.share(), e.lifecycle.generation())
+            [e.recorder.save_clip(id, command.output_path, media, move scope)?]
+        }
+        "replay-stop" => {
+            e.stop_replay()
+            [protocol.response(id, "replay-stopped")]
+        }
+        "microphone-set" | "microphone-toggle" => {
+            let state = e.state()
+            if state != .Connected { fail invalid_state(id, command.kind, state, "Connected") }
+            let current: Option<bool> = match e.microphone { .Some(microphone) => .Some(microphone.is_enabled()), .None => .None }
+            let was_enabled = current ?? fail refused(id, "microphone-unavailable", "Microphone audio was not enabled and negotiated for this session")
+            let enabled = if command.kind == "microphone-toggle" { !was_enabled } else {
+                command.enabled ?? fail refused(id, "invalid-command", "microphone-set requires a boolean enabled value")
+            }
+            if e.switch_microphone(enabled) is .Err(why) { fail refused(id, "microphone-failed", why) }
+            [protocol.response(id, "ok")]
+        }
+        "bitrate" | "update-shortcuts" => fail refused(id, "unsupported-command", "Native streamer cannot apply the ${command.kind} command")
+        "stop" => {
+            if command.recovery { e.cut_recording() }
+            let out = engine.json.Object.new()
+            out.set_str("id", id)
+            out.set_str("type", "ok")
+            out.set("recording", e.stop(command.reason ?? "stopped"))
+            [out.finish()]
+        }
+        "shutdown" => {
+            let _ = e.stop(command.reason ?? "shutdown")
+            [protocol.response(id, "ok")]
+        }
+        other => fail refused(id, "unknown-command", "Unknown command: $other")
+    }
+}
+
+/// A key no game uses, so that the server sees a player.
+priv fn Engine.press_nothing(e: Engine, id: str, pressed: bool) needs { protocol.log.LogSink } fails { Refused } {
+    let packet = engine.session.captured_input_packet(.Key { virtual_key: 0x7c, modifiers: 0, pressed }, 0, engine.session.InputTuning {})
+    let sent: Result<(), transport.TransportError> = match e.transports.bundle { .Some(bundle) => try bundle.send_input(std.bytes.Bytes.into_vec(move packet)), .None => .Err(.Closed) }
+    if sent is .Err(why) { fail refused(id, why.code(), "$why") }
+}
+
+priv fn shell_action(id: str, action: str) -> Vec<std.json.Value> {
+    let out = engine.json.Object.new()
+    out.set_str("action", action)
+    out.set_str("source", "command")
+    [protocol.response(id, "ok"), protocol.event("shortcut-action", out.finish())]
+}
+
+fn invalid_state(id: str, command: str, state: engine.session.State, required: str) -> Refused {
+    let name = match state { .Idle => "Idle", .Connected => "Connected" }
+    refused(id, "invalid-state", "Cannot apply $command while lifecycle is $name; required state: $required")
+}
+
+fn Engine.state(e: Engine) -> engine.session.State { e.lifecycle.with({ mut current => current.state }) }
+
+fn Engine.control(e: Engine) -> Option<platform.MediaControl> { match e.media { .Some(session) => .Some(session.control()), .None => .None } }
+
+fn release_control(move media: Option<platform.MediaControl>) needs { platform.MediaHost } { match move media { .Some(control) => control.release(), .None => () } }
+
+priv fn Engine.hello(e: Engine, command: protocol.Command) -> std.json.Value needs { Host } fails { Refused } {
+    if command.protocol_version != .Some(protocol.PROTOCOL_VERSION) {
+        fail refused(command.id, "protocol-version-mismatch", "Native streamer requires protocol ${protocol.PROTOCOL_VERSION}")
+    }
+    let backends: Vec<protocol.VideoBackendCapability> = match e.runtime { .Some(runtime) => runtime.video_backends(), .None => [] }
+    let adapters: Vec<protocol.GraphicsAdapterCapability> = match e.runtime { .Some(runtime) => runtime.graphics_adapters(), .None => [] }
+    let media_ready = e.runtime.is_some()
+    let video_ready = media_ready && backends.any({ backend => backend.available })
+    protocol.log.log_line(
+        "INFO", "handshake",
+        "protocol=${protocol.PROTOCOL_VERSION} media_runtime=$media_ready video_available=$video_ready backend_count=${backends.len()} graphics_adapters=${adapters.len()}",
+    )
+    let capabilities = protocol.Capabilities {
+        protocol_version: protocol.PROTOCOL_VERSION, backend: "native", supports_input: media_ready, supports_video_decode: video_ready
+        supports_video_present: video_ready, supports_audio_decode: media_ready, supports_audio_output: media_ready, supports_microphone: media_ready
+        supports_owned_nvst_negotiation: media_ready, video_backends: backends, graphics_adapters: adapters
+    }
+    let described = match try protocol.parse_value(std.bytes.of_str(std.json.encode(capabilities))) {
+        .Ok(value) => value
+        .Err(bad) => fail refused(command.id, "invalid-capabilities", "$bad")
+    }
+    let out = engine.json.Object.new()
+    out.set_str("id", command.id)
+    out.set_str("type", "ready")
+    out.set_u64("processId", std.os.current_pid().to_u64())
+    out.set("capabilities", move described)
+    out.finish()
+}
+
+const MAX_DEVICE_LIST_BYTES: u64 = 512 * 1024
+
+priv fn Engine.audio_devices(e: Engine, id: str) -> std.json.Value fails { Refused } {
+    let .Some(runtime) = e.runtime else { fail refused(id, "audio-devices-unavailable", "Native media runtime is unavailable") }
+    let devices = match try runtime.audio_devices() { .Ok(found) => found, .Err(why) => fail refused(id, "audio-devices-unavailable", why.message) }
+    let listed = std.buf.new<std.json.Value>()
+    for device in devices {
+        let entry = engine.json.Object.new()
+        entry.set_str("id", device.id)
+        entry.set_str("name", device.name)
+        listed.push(entry.finish())
+    }
+    let out = engine.json.Object.new()
+    out.set_str("id", id)
+    out.set_str("type", "audioDevices")
+    out.set("devices", .List { items: move listed })
+    let reply = out.finish()
+    if std.json.encode(reply).len() > MAX_DEVICE_LIST_BYTES { fail refused(id, "audio-devices-unavailable", "Audio device list exceeds the response size limit") }
+    reply
+}
+
+priv fn webrtc_input(id: str, result: Result<(), str>) fails { Refused } { if result is .Err(why) { fail refused(id, "webrtc-input-unavailable", why) } }
+
+priv fn Engine.set_paused(e: Engine, command: protocol.Command) -> std.json.Value needs { Host } fails { Refused } {
+    if e.webrtc is .Some(session) {
+        let paused = command.paused ?? fail refused(command.id, "missing-paused", "Pause command does not include paused state")
+        webrtc_input(command.id, session.set_paused(paused))?
+        return protocol.response(command.id, "ok")
+    }
+    let .Some(runtime) = e.runtime else { fail refused(command.id, "unsupported-command", "Native streamer has no media runtime for input-paused") }
+    let paused = command.paused ?? fail refused(command.id, "missing-paused", "Pause command does not include paused state")
+    runtime.set_paused(paused)
+    if e.media is .Some(session) { session.set_paused(paused) }
+    if e.transports.bundle is .Some(session) { steered(command.id, if paused { try session.pause() } else { try session.resume() })? }
+    if e.transports.mjolnir is .Some(session) { steered(command.id, if paused { try session.pause() } else { try session.resume() })? }
+    protocol.response(command.id, "ok")
+}
+
+priv fn steered(id: str, result: Result<(), transport.NvstUdpReceiverError>) fails { Refused } {
+    if result is .Err(why) { fail refused(id, "nvst-control-failed", "$why") }
+}
+
+priv fn Engine.cut_recording(e: Engine) needs { Host } {
+    let media = e.control()
+    if media is .Some(control) { control.cut_recording(.Interrupted) }
+    release_control(move media)
+}
+
+priv fn Engine.stop_recording(mut e: Engine) needs { Host } {
+    let media = e.control()
+    let _ = e.recorder.stop(media)
+    release_control(move media)
+}
+
+priv fn Engine.stop_replay(e: Engine) needs { Host } {
+    // Under the lock, so that a clip finishing now is either told in full or not at all.
+    e.lifecycle.with { mut _ => e.recorder.cancel_clip() }
+    let media = e.control()
+    if media is .Some(control) { control.stop_replay() }
+    release_control(move media)
+}
+
+/// Ends the session, if there is one, and says how the last recording ended.
+fn Engine.stop(mut e: Engine, reason: str) -> std.json.Value needs { Host } {
+    e.presentation.deactivate()
+    e.recorder.cancel_clip()
+    let media = e.control()
+    if media is .Some(control) { control.unsubscribe_recording() }
+    release_control(move media)
+    if e.hid.session_generation() is .Some(generation) { e.hid.unbind_session(generation) }
+    let was_active = e.lifecycle.with({ mut current =>
+        let active = current.state != .Idle
+        current.generation = current.generation.wrapping_add(1)
+        current.context = .None
+        current.state = .Idle
+        active
+    })
+    e.stop_webrtc()
+    e.transports.stop_receivers()
+    e.transports.release_reservation()
+    e.stop_recording()
+    let recording = e.recorder.terminal.clone() ?? .Null
+    e.stop_media_resources()
+    if was_active {
+        let microphone = engine.json.Object.new()
+        microphone.set_str("state", "disabled")
+        microphone.set_bool("enabled", false)
+        let _ = e.events.send(protocol.event("microphone-state", microphone.finish()))
+        let status = engine.json.Object.new()
+        status.set_str("status", "stopped")
+        status.set_str("message", reason)
+        let _ = e.events.send(protocol.event("status", status.finish()))
+    }
+    recording
+}
+
+/// The receive threads must have stopped, or the thread that feeds the decoder waits for them.
+fn Engine.stop_media_resources(mut e: Engine) needs { Host } {
+    e.stop_replay()
+    e.release_microphone()
+    e.cut_recording()
+    e.stop_recording()
+    match move std.mem.replace(mut e.media, .None) { .Some(session) => session.stop(), .None => () }
+    match move std.mem.replace(mut e.consumer, .None) { .Some(consumer) => consumer.join(), .None => () }
+    match move std.mem.replace(mut e.media_feedback, .None) { .Some(channel) => std.sync.Channel.release(move channel), .None => () }
+    match move std.mem.replace(mut e.event_loop, .None) { .Some(thread) => thread.join().settle(e.events), .None => () }
+}

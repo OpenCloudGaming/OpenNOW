@@ -1,0 +1,370 @@
+/// A JSON value with the behaviour of `serde_json::Value` as opennow-core builds it: object keys
+/// sort bytewise, the last duplicate key wins, integers and floats stay apart, and a missing key
+/// reads as null through `index`.
+namespace core_app.json
+
+@derive(Copy)
+pub enum Number {
+    PosInt(u64)
+    /// Always below zero.
+    NegInt(i64)
+    /// Always finite.
+    Float(f64)
+}
+
+impl std.Eq for Number {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .PosInt(x) => match b { .PosInt(y) => x == y, _ => false }
+            .NegInt(x) => match b { .NegInt(y) => x == y, _ => false }
+            .Float(x) => match b { .Float(y) => x == y, _ => false }
+        }
+    }
+}
+
+@derive(Eq)
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(Number)
+    String(str)
+    Array(Vec<Value>)
+    Object(Object)
+}
+
+/// Members in ascending byte order of their keys, each key once.
+@derive(Eq)
+pub struct Object {
+    priv keys: Vec<str>
+    priv values: Vec<Value>
+}
+
+pub fn null() -> Value { .Null }
+
+pub fn bool(b: bool) -> Value { .Bool(b) }
+
+pub fn string(s: str) -> Value { .String(s.clone()) }
+
+pub fn u64(n: u64) -> Value { .Number(.PosInt(n)) }
+
+pub fn i64(n: i64) -> Value {
+    if n >= 0 { .Number(.PosInt(n.to_u64())) } else { .Number(.NegInt(n)) }
+}
+
+/// `serde_json::json!(f64)`: a non-finite float becomes null.
+pub fn f64(n: f64) -> Value {
+    if n.is_finite() { .Number(.Float(n)) } else { .Null }
+}
+
+pub fn array(move items: Vec<Value>) -> Value { .Array(move items) }
+
+pub fn empty_array() -> Value { .Array([]) }
+
+pub fn empty_object() -> Value { .Object(Object.new()) }
+
+pub fn strings(items: Vec<str>) -> Value {
+    let out: Vec<Value> = Vec.with_capacity(items.len())
+    for item in items { out.push(.String(item.clone())) }
+    .Array(move out)
+}
+
+/// `Some(s)` as text, `None` as null.
+pub fn opt_string(s: Option<str>) -> Value {
+    match s { .Some(text) => .String(text.clone()), .None => .Null }
+}
+
+pub fn Object.new() -> Object { Object { keys: [], values: [] } }
+
+pub fn Object.len(o: Object) -> u64 { o.keys.len() }
+
+pub fn Object.is_empty(o: Object) -> bool { o.keys.is_empty() }
+
+/// Keys in ascending order; `value_at(i)` belongs to `keys_view()[i]`.
+pub fn Object.keys_view(o: Object) -> [str] { o.keys.view_of() }
+
+pub fn Object.key_at(o: Object, i: u64) -> view str { o.keys[i] }
+
+pub fn Object.value_at(o: Object, i: u64) -> view Value { o.values[i] }
+
+/// The first index whose key is not below `key`.
+priv fn lower_bound(keys: Vec<str>, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = keys.len()
+    if hi == 0 || keys[hi - 1] < key { return hi }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keys[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn find(o: Object, key: str) -> Option<u64> {
+    let at = lower_bound(o.keys, key)
+    if at < o.keys.len() && o.keys[at] == key { .Some(at) } else { .None }
+}
+
+pub fn Object.contains_key(o: Object, key: str) -> bool { find(o, key).is_some() }
+
+pub fn Object.get(o: Object, key: str) -> Option<view Value> from { o } {
+    match find(o, key) { .Some(i) => .Some(o.values[i]), .None => .None }
+}
+
+/// The member, reading as null when absent.
+pub fn Object.index(o: Object, key: str) -> Ref from { o } { Ref { at: o.get(key) } }
+
+/// Stores `value` under `key` and returns the value it replaced.
+pub fn Object.insert(mut o: Object, key: str, move value: Value) -> Option<Value> {
+    let at = lower_bound(o.keys, key)
+    if at < o.keys.len() && o.keys[at] == key {
+        return .Some(std.mem.replace(mut o.values[at], move value))
+    }
+    if at == o.keys.len() {
+        o.keys.push(key.clone())
+        o.values.push(move value)
+    } else {
+        let _ = try o.keys.insert(at, key.clone())
+        let _ = try o.values.insert(at, move value)
+    }
+    .None
+}
+
+/// `insert` when the replaced value does not matter.
+pub fn Object.put(mut o: Object, key: str, move value: Value) { let _ = o.insert(key, move value) }
+
+/// `insert` that chains, for literals: `Object.new().with("ok", json.bool(true))`.
+pub fn Object.with(move o: Object, key: str, move value: Value) -> Object {
+    let _ = o.insert(key, move value)
+    o
+}
+
+pub fn Object.into_value(move o: Object) -> Value { .Object(move o) }
+
+pub fn Object.remove(mut o: Object, key: str) -> Option<Value> {
+    match find(o, key) {
+        .Some(i) => {
+            let _ = try o.keys.remove(i)
+            (try o.values.remove(i)).ok()
+        }
+        .None => .None
+    }
+}
+
+/// Runs `f` on the member in place; false when it is absent.
+pub fn Object.update(mut o: Object, key: str, f: (mut Value) -> ()) -> bool {
+    match find(o, key) {
+        .Some(i) => {
+            f(mut o.values[i])
+            true
+        }
+        .None => false
+    }
+}
+
+/// Copies every member of `other` in, replacing members of the same name.
+pub fn Object.extend(mut o: Object, other: Object) {
+    for i in 0..other.keys.len() { let _ = o.insert(other.keys[i], other.values[i].clone()) }
+}
+
+/// Builds from members in any order; the last of two equal keys wins.
+pub fn Object.from_pairs(move keys: Vec<str>, move values: Vec<Value>) -> Object {
+    let n = keys.len()
+    let sorted = true
+    for i in 1..n { if !(keys[i - 1] < keys[i]) { sorted = false; break } }
+    if sorted { return Object { keys: move keys, values: move values } }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        match keys[a].cmp(keys[b]) { .Equal => a.cmp(b), other => other }
+    }
+    let out = Object { keys: Vec.with_capacity(n), values: Vec.with_capacity(n) }
+    for i in 0..n {
+        let from = order[i]
+        if i + 1 < n && keys[order[i + 1]] == keys[from] { continue }
+        out.keys.push(std.mem.take(mut keys[from]))
+        out.values.push(std.mem.replace(mut values[from], .Null))
+    }
+    out
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+pub fn Value.is_bool(v: Value) -> bool { v is .Bool(_) }
+
+pub fn Value.is_number(v: Value) -> bool { v is .Number(_) }
+
+pub fn Value.is_string(v: Value) -> bool { v is .String(_) }
+
+pub fn Value.is_array(v: Value) -> bool { v is .Array(_) }
+
+pub fn Value.is_object(v: Value) -> bool { v is .Object(_) }
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v { .Bool(b) => .Some(b), _ => .None }
+}
+
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v { .String(s) => .Some(s), _ => .None }
+}
+
+/// The text, or `fallback` for any other kind of value: `as_str().unwrap_or(fallback)`.
+pub fn Value.str_or(v: Value, fallback: str) -> str {
+    match v { .String(s) => s.clone(), _ => fallback.clone() }
+}
+
+/// Whether this is the string `text`: Rust's `value == "text"`.
+pub fn Value.is_str(v: Value, text: str) -> bool {
+    match v { .String(s) => s == text, _ => false }
+}
+
+/// Whether this is `true`: Rust's `value == true`.
+pub fn Value.is_true(v: Value) -> bool { v is .Bool(true) }
+
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v { .Number(.PosInt(n)) => .Some(n), _ => .None }
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Number(.PosInt(n)) => if n <= std.i64.MAX.to_u64() { .Some(n.to_i64()) } else { .None }
+        .Number(.NegInt(n)) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Number(.PosInt(n)) => .Some(n.to_f64())
+        .Number(.NegInt(n)) => .Some(n.to_f64())
+        .Number(.Float(n)) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn Value.as_array(v: Value) -> Option<view Vec<Value>> {
+    match v { .Array(items) => .Some(items), _ => .None }
+}
+
+pub fn Value.as_object(v: Value) -> Option<view Object> {
+    match v { .Object(o) => .Some(o), _ => .None }
+}
+
+pub fn Value.into_array(move v: Value) -> Option<Vec<Value>> {
+    match move v { .Array(items) => .Some(items), _ => .None }
+}
+
+pub fn Value.into_object(move v: Value) -> Option<Object> {
+    match move v { .Object(o) => .Some(o), _ => .None }
+}
+
+pub fn Value.into_string(move v: Value) -> Option<str> {
+    match move v { .String(s) => .Some(s), _ => .None }
+}
+
+/// How many items or members it holds; zero for any other kind of value.
+pub fn Value.len(v: Value) -> u64 {
+    match v { .Array(items) => items.len(), .Object(o) => o.len(), _ => 0 }
+}
+
+/// The member, or `None` when absent or when this is not an object.
+pub fn Value.get(v: Value, key: str) -> Option<view Value> from { v } {
+    match v.as_object() { .Some(o) => o.get(key), .None => .None }
+}
+
+pub fn Value.get_at(v: Value, i: u64) -> Option<view Value> {
+    match v { .Array(items) => items.get_view(i), _ => .None }
+}
+
+/// Rust's `value["key"]`: null when absent or when this is not an object.
+pub fn Value.index(v: Value, key: str) -> Ref from { v } { Ref { at: v.get(key) } }
+
+/// Rust's `value[i]`: null when out of range or when this is not an array.
+pub fn Value.index_at(v: Value, i: u64) -> Ref from { v } { Ref { at: v.get_at(i) } }
+
+/// The whole value as a `Ref`, for code that reads members of any depth the same way.
+pub fn Value.root(v: Value) -> Ref from { v } { Ref { at: .Some(v) } }
+
+/// Takes the object out of `v` for editing, leaving null; `None` leaves `v` as it was.
+priv fn take_object(mut v: Value) -> Option<Object> {
+    if !v.is_object() { return .None }
+    std.mem.replace(mut v, .Null).into_object()
+}
+
+/// Rust's `value["key"] = value`. A null turns into an object first; any other kind that is not an
+/// object traps, as Rust panics.
+pub fn Value.set(mut v: Value, key: str, move value: Value) {
+    if v.is_null() { v = empty_object() }
+    assert v.is_object()
+    if take_object(mut v) is .Some(o) {
+        let _ = o.insert(key, move value)
+        v = .Object(move o)
+    }
+}
+
+pub fn Value.remove(mut v: Value, key: str) -> Option<Value> {
+    match move take_object(mut v) {
+        .Some(o) => {
+            let removed = o.remove(key)
+            v = .Object(move o)
+            removed
+        }
+        .None => .None
+    }
+}
+
+/// Runs `f` on the member in place; false when it is absent.
+pub fn Value.update(mut v: Value, key: str, f: (mut Value) -> ()) -> bool {
+    match move take_object(mut v) {
+        .Some(o) => {
+            let found = o.update(key, f)
+            v = .Object(move o)
+            found
+        }
+        .None => false
+    }
+}
+
+/// Appends to an array; false for any other kind of value.
+pub fn Value.push(mut v: Value, move item: Value) -> bool {
+    if !v.is_array() { return false }
+    match move std.mem.replace(mut v, .Null).into_array() {
+        .Some(items) => {
+            items.push(move item)
+            v = .Array(move items)
+            true
+        }
+        .None => false
+    }
+}
+
+/// RFC 6901 lookup, with serde_json's rule that an array index has no sign and no leading zero.
+pub fn Value.pointer(v: Value, pointer: str) -> Option<view Value> from { v } {
+    if pointer.is_empty() { return .Some(v) }
+    if !pointer.starts_with("/") { return .None }
+    pointer_from(v, pointer, 1)
+}
+
+priv fn pointer_from(v: Value, pointer: str, start: u64) -> Option<view Value> from { v } {
+    let end = pointer.find_from("/", start) ?? pointer.len()
+    match child(v, unescape_token(pointer, start, end)) {
+        .Some(next) => if end == pointer.len() { .Some(next) } else { pointer_from(next, pointer, end + 1) }
+        .None => .None
+    }
+}
+
+priv fn unescape_token(pointer: str, start: u64, end: u64) -> str {
+    let raw: str = pointer[start..end].clone()
+    let slashes = raw.replace("~1", "/")
+    slashes.replace("~0", "~")
+}
+
+priv fn child(v: Value, token: str) -> Option<view Value> from { v } {
+    if v.as_array() is .Some(items) {
+        return match array_index(token) { .Some(i) => items.get_view(i), .None => .None }
+    }
+    v.get(token)
+}
+
+priv fn array_index(token: str) -> Option<u64> {
+    if token.starts_with("+") || (token.starts_with("0") && token.len() != 1) { return .None }
+    (try std.num.parse_u64(token)).ok()
+}

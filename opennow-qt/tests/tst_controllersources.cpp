@@ -67,6 +67,13 @@ protected:
     }
 };
 
+static bool pollInput(ControllerInput &input)
+{
+    const bool polled = QMetaObject::invokeMethod(&input, "poll", Qt::DirectConnection);
+    QCoreApplication::sendPostedEvents();
+    return polled;
+}
+
 class ControllerSourcesTest final : public QObject
 {
     Q_OBJECT
@@ -160,6 +167,7 @@ private slots:
         snapshots.clear();
         QVERIFY(physical.button(true, SDL_GAMEPAD_BUTTON_GUIDE));
         QVERIFY(mapped.axis(24000));
+        QVERIFY(pollInput(input));
         QTest::qWait(150);
         QCOMPARE(actions.size(), 0);
         QVERIFY(!snapshots.isEmpty());
@@ -193,6 +201,7 @@ private slots:
         input.setShellCaptureEnabled(false);
         QVERIFY(first.button(true));
         QVERIFY(second.axis(24000));
+        QVERIFY(pollInput(input));
         QTest::qWait(100);
         snapshots.clear();
         input.setInputControllerId(second.id);
@@ -350,6 +359,7 @@ private slots:
         QVERIFY(reconnected.button(true));
         QVERIFY(reconnected.axis(-24000));
         QVERIFY(reconnected.button(true, SDL_GAMEPAD_BUTTON_GUIDE));
+        QVERIFY(pollInput(input));
         QTest::qWait(350);
         QCOMPARE(input.inputControllerId(), selectedId);
         QCOMPARE(input.controllerCount(), 0);
@@ -368,6 +378,7 @@ private slots:
         QCOMPARE(selectionChanges.size(), 1);
         if (shell) {
             QVERIFY(reconnected.button(false));
+            QVERIFY(pollInput(input));
             QTest::qWait(100);
             QVERIFY(reconnected.button(true));
             QTRY_COMPARE(sink.presses.value(Qt::Key_Return), 2);
@@ -459,15 +470,18 @@ private slots:
         QTRY_COMPARE(input.controllerCount(), 2);
         QVERIFY(first.button(true));
         QVERIFY(second.button(true));
+        QVERIFY(pollInput(input));
         QTest::qWait(100);
         QCOMPARE(sink.presses.value(Qt::Key_Return), 1);
         QVERIFY(first.button(false));
+        QVERIFY(pollInput(input));
         QTest::qWait(100);
         QCOMPARE(sink.releases.value(Qt::Key_Return), 0);
         input.setInputSuspended(true);
         QTRY_COMPARE(sink.releases.value(Qt::Key_Return), 1);
         input.setInputSuspended(false);
         QVERIFY(second.button(false));
+        QVERIFY(pollInput(input));
         QTest::qWait(100);
         QCOMPARE(sink.releases.value(Qt::Key_Return), 1);
         QVERIFY(second.button(true));

@@ -1,0 +1,318 @@
+/// A server for the session tests: one Blood connection on a real socket, stepped by the test. From
+/// `webrtc/tests.rs`.
+namespace transport.peer
+
+bundle Live = { transport.Receiving, std.sys.Threads }
+
+const KEY_FRAME: [u8; 8] = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]
+const DELTA_FRAME: [u8; 8] = [0, 0, 0, 1, 0x41, 0x88, 0x84, 0x21]
+const OPUS: [u8; 3] = [0xf8, 0xff, 0xfe]
+
+struct PeerOptions {
+    capacity: u64 = 8
+    /// One H264 profile to offer in place of the usual ones.
+    profile: Option<u32> = .None
+    /// A media section in front of the usual two.
+    extra: Option<(webrtc.media.MediaKind, webrtc.media.Direction)> = .None
+    ice_lite: bool = false
+    codec: NegotiatedVideoCodec = .H264
+}
+
+linear struct Peer {
+    rtc: webrtc.Rtc
+    reader: transport.UdpReader
+    video: webrtc.media.Mid
+    audio: webrtc.media.Mid
+    session: Option<TransportSession>
+    control: TransportControl
+    events: std.sync.Channel<TransportEvent>
+    drain_events: bool = true
+    media: std.sync.Channel<transport.EncodedMediaFrame>
+    connected: bool = false
+    input_ready: bool = false
+    disconnected: Option<str> = .None
+    received: Vec<Vec<u8>> = []
+    stats: Option<TransportStats> = .None
+    keyframe_requests: u64 = 0
+    input_channel: Option<webrtc.channel.ChannelId> = .None
+    client: std.sys.SocketAddr
+    answer_sdp: str
+    rtp_transmits: u64 = 0
+    drop_rtp_number: Option<u64> = .None
+    dropped_rtp: u64 = 0
+    drop_payload_types: Vec<u8> = []
+    hold_rtp_number: Option<u64> = .None
+    held_rtp: Option<(Vec<u8>, std.sys.SocketAddr)> = .None
+    controlling_checks: bool = false
+    controlled_checks: bool = false
+    last_ice_response: Option<(Vec<u8>, std.sys.SocketAddr)> = .None
+    drop_ice_responses: bool = false
+}
+
+fn local_session(extra: str) -> protocol.Session fails { std.json.Bad } {
+    protocol.SessionContext.parse(std.bytes.of_str(r#"{"session":{"sessionId":"local-peer","serverIp":"127.0.0.1"EXTRA},"settings":{},"shortcuts":{}}"#.replace("EXTRA", extra)))?.session
+}
+
+priv fn offering_config(o: PeerOptions) -> webrtc.RtcConfig {
+    let config = webrtc.RtcConfig.new().clear_codecs().enable_opus(true).set_ice_lite(o.ice_lite)
+    if offers_pcmu(o) { config.codec_config.enable_pcmu(true) }
+    if o.codec != .H264 {
+        for (payload, profile, tier) in [(100u8, 1u8, 0u8), (102u8, 2u8, 0u8), (104u8, 2u8, 1u8)] {
+            config.codec_config.add_h265(webrtc.media.Pt.new(payload), .Some(webrtc.media.Pt.new(payload + 1)), profile, tier, 153)
+        }
+    } else if o.profile is .Some(profile) {
+        config.codec_config.add_h264(webrtc.media.Pt.new(96), .Some(webrtc.media.Pt.new(97)), true, profile)
+        return config
+    }
+    config.enable_h264(true)
+}
+
+/// A microphone section in the one codec we never answer with.
+priv fn offers_pcmu(o: PeerOptions) -> bool { o.extra is .Some((kind, direction)) && kind == .Audio && direction == .RecvOnly }
+
+fn Peer.connect(o: PeerOptions) -> Peer needs { Live } fails { TransportError, webrtc.RtcError, transport.UdpError } {
+    let socket = bind_routed_socket(std.sys.SocketAddr.localhost(0).ip())?
+    let address = socket.address
+    let reader = transport.UdpReader.new(move socket)?
+    let rtc = offering_config(o).build(std.perf.now_ns()) catch { e => { reader.release(); fail e } }
+    let agreed: Option<Started> = try offer_to_client(mut rtc, address, o)
+    match move agreed {
+        .Some(started) => {
+            let Started { session, events, media, answer_sdp, client, video, audio } = move started
+            let peer = Peer { rtc: move rtc, reader: move reader, video, audio, control: session.control(), session: .Some(move session), events: move events, media: move media, client, answer_sdp }
+            let settled: Option<bool> = try peer.until({ p => p.connected && p.input_ready })
+            assert settled == .Some(true)
+            peer
+        }
+        .None => {
+            rtc.free()
+            reader.release()
+            fail .Offer("the client and the test server did not agree")
+        }
+    }
+}
+
+priv linear struct Started {
+    session: TransportSession
+    events: std.sync.Channel<TransportEvent>
+    media: std.sync.Channel<transport.EncodedMediaFrame>
+    answer_sdp: str
+    client: std.sys.SocketAddr
+    video: webrtc.media.Mid
+    audio: webrtc.media.Mid
+}
+
+priv fn offer_to_client(mut rtc: webrtc.Rtc, address: std.sys.SocketAddr, o: PeerOptions) -> Started needs { Live } fails { TransportError, webrtc.RtcError, webrtc.IceError, webrtc.sdp.SdpError, std.json.Bad } {
+    if o.ice_lite { rtc.start_dtls(false)? }
+    let _ = rtc.add_local_candidate(webrtc.Candidate.host(address, .Udp)?)
+    let changes = webrtc.change.SdpChange.new()
+    let extra: Option<webrtc.media.Mid> = if o.extra is .Some((kind, direction)) { .Some(rtc.add_media(mut changes, kind, direction, .None, .None)) } else { .None }
+    let video = rtc.add_media(mut changes, .Video, .SendOnly, .None, .None)
+    let audio = rtc.add_media(mut changes, .Audio, .SendOnly, .None, .None)
+    let _ = rtc.add_channel(mut changes, webrtc.channel.ChannelConfig { label: "server-bootstrap" })
+    let applied = rtc.apply(move changes)
+    assert applied.is_some()
+    let .Some((offer, pending)) = move applied else { fail TransportError.Closed }
+    if offers_pcmu(o) {
+        offer.sdp.media_lines[0].pts = [webrtc.media.Pt.new(0)]
+        offer.sdp.media_lines[0].attrs.retain({ a => !(a is .RtpMap { .. } | .Fmtp { .. } | .RtcpFb { .. }) })
+    }
+    let session = local_session(r#","mediaConnectionInfo":{"ip":"127.0.0.1","port":PORT,"usage":15},"iceServers":[{"urls":["turn:unused.invalid"],"username":"test","credential":"test"}]"#.replace("PORT", "${address.port()}"))?
+    let events = std.sync.Channel.new<TransportEvent>(8)
+    let media = std.sync.Channel.new<transport.EncodedMediaFrame>(o.capacity)
+    let negotiated = negotiate(offer.to_sdp_string(), session, o.codec, 300, events.sink(), media.sink()) catch { e => {
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move media)
+        fail e
+    } }
+    assert negotiated.video_mid == video
+    let (running, answer_sdp, local) = negotiated.into_parts()
+    assert answer_sdp.contains(if o.codec == .H264 { "H264/90000" } else { "H265/90000" })
+    assert answer_sdp.contains("opus/48000/2")
+    assert !answer_sdp.contains("VP8/90000")
+    if o.ice_lite { assert answer_sdp.contains("a=setup:active") }
+    let parsed: Option<webrtc.change.SdpAnswer> = try webrtc.change.SdpAnswer.from_sdp_string(answer_sdp)
+    assert parsed is .Some(_)
+    if move parsed is .Some(answer) {
+        let accepted = try rtc.accept_answer(move pending, move answer)
+        assert accepted is .Ok(_)
+    }
+    if extra is .Some(mid) {
+        let line = rtc.media(mid)
+        assert line is .Some(_)
+        if line is .Some(info) {
+            assert info.direction == .Inactive
+            if offers_pcmu(o) { assert info.disabled }
+        }
+        let sections: u64 = 0
+        for text in std.text.lines(answer_sdp) { if text.starts_with("m=") { sections += 1 } }
+        assert sections == 4
+    }
+    let candidate: Option<webrtc.Candidate> = parse_candidate(local.candidate, .None) ?? .None
+    let client = if candidate is .Some(c) { c.addr } else { address }
+    assert client != address
+    Started { session: move running, events: move events, media: move media, answer_sdp, client, video, audio }
+}
+
+fn Peer.stop_session(mut p: Peer) { if move p.session.take() is .Some(session) { session.stop() } }
+
+fn Peer.release(move p: Peer) needs { Live } {
+    p.stop_session()
+    let Peer { rtc, reader, session, control, events, media, .. } = move p
+    if move session is .Some(left) { left.stop() }
+    control.release()
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move media)
+    reader.release()
+    rtc.free()
+}
+
+/// True for a packet the test wants lost or held back.
+priv fn Peer.withholds(mut p: Peer, packet: [u8], to: std.sys.SocketAddr) -> bool {
+    if packet.len() >= 12 && packet[0] & 0xc0 == 0x80 && !(packet[1] >= 192 && packet[1] <= 223) {
+        if p.drop_payload_types.contains(packet[1] & 0x7f) { p.dropped_rtp += 1; return true }
+        p.rtp_transmits += 1
+        if p.hold_rtp_number == .Some(p.rtp_transmits) {
+            p.hold_rtp_number = .None
+            p.held_rtp = .Some((packet.to_vec(), to))
+            return true
+        }
+        if p.drop_rtp_number == .Some(p.rtp_transmits) {
+            p.drop_rtp_number = .None
+            p.dropped_rtp += 1
+            return true
+        }
+    }
+    if packet.len() >= 2 && packet[0] == 1 && packet[1] == 1 {
+        if p.drop_ice_responses { return true }
+        p.last_ice_response = .Some((packet.to_vec(), to))
+    }
+    false
+}
+
+priv fn Peer.handle(mut p: Peer, move event: webrtc.Event) fails { webrtc.RtcError } {
+    match move event {
+        .ChannelOpen { id, label } => {
+            if label != "input_channel_v1" { return }
+            p.input_channel = .Some(id)
+            assert p.rtc.channel_write(id, true, [0x0e, 0x02, 3, 0])?
+        }
+        .ChannelData(data) => p.received.push(std.mem.replace(mut data.data, []))
+        .KeyframeRequest(_) => p.keyframe_requests += 1
+        _ => {}
+    }
+}
+
+priv fn Peer.take_datagrams(mut p: Peer) needs { Live } fails { webrtc.RtcError, transport.UdpError } {
+    let own = p.reader.socket.address
+    loop {
+        let source = p.reader.receive(0) catch { e => { assert is_transient(e); continue } }
+        let .Some(from) = source else { return }
+        let contents = p.reader.datagram.view_of().to_vec()
+        if contents.len() >= 8 && contents[0] == 0 && contents[1] == 1 && std.bytes.load_u32_be(contents, 4) == 0x2112_a442 {
+            if transport.find_stun_attribute(contents, 0x802a) is .Some(_) { p.controlling_checks = true }
+            if transport.find_stun_attribute(contents, 0x8029) is .Some(_) { p.controlled_checks = true }
+        }
+        p.rtc.handle_receive(std.perf.now_ns(), webrtc.net.Receive { proto: .Udp, source: from, destination: own, contents })?
+    }
+}
+
+fn Peer.take_events(mut p: Peer) {
+    while p.events.try_recv() is .Ok(event) {
+        match event {
+            .Connected => p.connected = true
+            .Stats(stats) => p.stats = .Some(stats)
+            .InputReady(version) => {
+                assert version == 3
+                p.input_ready = true
+            }
+            .Disconnected(reason) => p.disconnected = .Some(reason.clone())
+            _ => {}
+        }
+    }
+}
+
+fn Peer.tick(mut p: Peer) needs { Live } fails { webrtc.RtcError, transport.UdpError } {
+    p.rtc.handle_timeout(std.perf.now_ns())?
+    loop {
+        match move p.rtc.poll_output()? {
+            .Timeout(_) => break
+            .Transmit(packet) => {
+                if p.withholds(packet.contents, packet.destination) { continue }
+                p.reader.socket.send_to(packet.contents, packet.destination) catch { e => { assert is_transient(e) } }
+            }
+            .Event(event) => p.handle(move event)?
+        }
+    }
+    p.take_datagrams()?
+    if p.drain_events {
+        p.take_events()
+        if p.session.is_some() { assert p.disconnected == .None }
+    }
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+/// Steps until `condition` holds. False after five seconds.
+fn Peer.until(mut p: Peer, condition: |Peer| -> bool) -> bool needs { Live } fails { webrtc.RtcError, transport.UdpError } {
+    let deadline = std.perf.now_ns() + 5 * webrtc.NS_PER_SEC
+    while !condition(p) {
+        if std.perf.now_ns() >= deadline { return false }
+        p.tick()?
+    }
+    true
+}
+
+fn Peer.pump(mut p: Peer) needs { Live } fails { webrtc.RtcError, transport.UdpError } { for _ in 0..30 { p.tick()? } }
+
+fn Peer.release_held_rtp(mut p: Peer) needs { Live } fails { transport.UdpError } {
+    let held = p.held_rtp.take()
+    assert held is .Some(_)
+    if held is .Some((bytes, to)) { p.reader.socket.send_to(bytes, to)? }
+}
+
+fn Peer.retransmission_payload_types(p: Peer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for params in p.rtc.writer_params(p.video) ?? [] { if params.resend is .Some(pt) { out.push(pt.value) } }
+    out
+}
+
+/// Sends one frame and answers its stream.
+fn Peer.write(mut p: Peer, video: bool, timestamp: u64, data: [u8]) -> u32 fails { webrtc.RtcError } {
+    let mid = if video { p.video } else { p.audio }
+    let pt: Option<webrtc.media.Pt> = .None
+    for params in p.rtc.writer_params(mid) ?? [] {
+        let codec = params.spec.codec
+        if pt.is_none() && (if video { codec is .H264 | .H265 } else { codec is .Opus }) { pt = .Some(params.pt) }
+    }
+    let .Some(chosen) = pt else { fail .NoSenderSource }
+    let time = if video { webrtc.media.MediaTime.from_90khz(timestamp) } else { webrtc.media.MediaTime.new(timestamp, webrtc.media.Frequency.FORTY_EIGHT_KHZ) }
+    p.rtc.write_media(mid, .None, chosen, std.perf.now_ns(), time, data.to_vec())?
+    let .Some(ssrc) = p.rtc.stream_tx_ssrc(mid, .None) else { fail .NoSenderSource }
+    ssrc.value
+}
+
+/// The next frame the client delivers. Traps after five seconds without one.
+fn Peer.frame(mut p: Peer) -> transport.EncodedMediaFrame needs { Live } fails { webrtc.RtcError, transport.UdpError } {
+    let deadline = std.perf.now_ns() + 5 * webrtc.NS_PER_SEC
+    loop {
+        if move p.media.try_recv() is .Ok(frame) { return frame }
+        assert std.perf.now_ns() < deadline
+        p.tick()?
+    }
+}
+
+fn Peer.has_no_frame(p: Peer) -> bool { p.media.len() == 0 }
+
+/// Whether a message ending in `body` arrived.
+fn Peer.got(p: Peer, body: [u8]) -> bool {
+    p.received.any({ m => m.len() >= body.len() && m[m.len() - body.len()..m.len()] == body })
+}
+
+fn Peer.fill_events(p: Peer) { for _ in 0..8 { assert p.events.try_send(.Log("full")) is .Ok(_) } }
+
+/// An input packet of `length` bytes of this kind.
+fn input_packet(kind: u32, length: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(length)
+    std.bytes.store_u32_le_slice(mut out, 0, kind)
+    out
+}

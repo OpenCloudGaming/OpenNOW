@@ -1,0 +1,143 @@
+namespace platform_windows
+
+/// The D3D12 objects under a D3D11-on-12 device.
+linear struct D3d12Owners {
+    device: win.Com<win.ID3D12Device>
+    queue: win.Com<win.ID3D12CommandQueue>
+    on12: win.Com<win.ID3D11On12Device>
+}
+
+/// The renderer's own graphics device, shared with Media Foundation.
+linear struct PresentDevice {
+    device: win.Com<win.ID3D11Device>
+    context: win.Com<win.ID3D11DeviceContext>
+    video_device: win.Com<win.ID3D11VideoDevice>
+    video_context: win.Com<win.ID3D11VideoContext>
+    color_context: Option<win.Com<win.ID3D11VideoContext1>>
+    manager: win.Com<win.IMFDXGIDeviceManager>
+    d3d12: Option<D3d12Owners>
+}
+
+/// A device on the adapter `luid` names, or on the default one.
+fn PresentDevice.new(media: win.MediaFoundation, api: WindowsGraphicsApi, luid: Option<WindowsAdapterLuid>)
+    -> PresentDevice needs { Host } fails { win.WinError } {
+    let adapter = resolve_adapter(luid)?
+    let address: u64 = if adapter is .Some(a) { a.raw() } else { 0 }
+    let made = match api {
+        .D3d11 => try PresentDevice.d3d11(media, address)
+        .D3d12 => try PresentDevice.d3d12(media, address)
+    }
+    if move adapter is .Some(a) { win.Com.release(move a) }
+    match move made { .Ok(device) => move device, .Err(e) => fail e }
+}
+
+fn PresentDevice.d3d11(media: win.MediaFoundation, adapter: u64) -> PresentDevice needs { Host } fails { win.WinError } {
+    let (device, context) = win.create_video_device(adapter) catch { e => fail e.plain() }
+    PresentDevice.finish(media, move device, move context, .None)?
+}
+
+fn PresentDevice.d3d12(media: win.MediaFoundation, adapter: u64) -> PresentDevice needs { Host } fails { win.WinError } {
+    let (owners, device, context) = D3d12Owners.new(adapter)?
+    PresentDevice.finish(media, move device, move context, .Some(move owners))?
+}
+
+fn D3d12Owners.new(adapter: u64) -> (D3d12Owners, win.Com<win.ID3D11Device>, win.Com<win.ID3D11DeviceContext>)
+    needs { Host } fails { win.WinError } {
+    let raw: u64 = 0
+    win.check(win.Graphics.d3d12_create_device(adapter, win.D3D_FEATURE_LEVEL_11_0, win.IID_ID3D12DEVICE, mut raw)) catch {
+        e => fail e.at("D3D12CreateDevice")
+    }
+    let d3d12 = win.Com.adopt<win.ID3D12Device>(raw) catch { e => fail e.at("D3D12CreateDevice") }
+    errdefer win.Com.release(move d3d12)
+    let queue_desc = win.CommandQueueDesc { kind: win.D3D12_COMMAND_LIST_TYPE_DIRECT }
+    let queue = win.create_command_queue(d3d12, queue_desc) catch { e => fail e.at("ID3D12Device::CreateCommandQueue") }
+    errdefer win.Com.release(move queue)
+    let (device, context) = win.create_device_on_12(d3d12, queue) catch { e => fail e.at("D3D11On12CreateDevice") }
+    errdefer win.Com.release(move device)
+    errdefer win.Com.release(move context)
+    let on12 = win.Com.query<win.ID3D11Device, win.ID3D11On12Device>(device, win.IID_ID3D11ON12DEVICE) catch {
+        e => fail e.at("D3D11-on-12 device interface")
+    }
+    (D3d12Owners { device: d3d12, queue, on12 }, device, context)
+}
+
+/// Consumes its arguments, also when it fails.
+fn PresentDevice.finish(
+    media: win.MediaFoundation, move device: win.Com<win.ID3D11Device>, move context: win.Com<win.ID3D11DeviceContext>,
+    move d3d12: Option<D3d12Owners>,
+) -> PresentDevice needs { Host } fails { win.WinError } {
+    errdefer release_d3d12(move d3d12)
+    errdefer win.Com.release(move device)
+    errdefer win.Com.release(move context)
+    let lock = win.Com.query<win.ID3D11DeviceContext, win.ID3D10Multithread>(context, win.IID_ID3D10MULTITHREAD) catch {
+        e => fail e.plain()
+    }
+    let _ = win.set_multithread_protected(lock, true)
+    win.Com.release(move lock)
+    let video_device = win.Com.query<win.ID3D11Device, win.ID3D11VideoDevice>(device, win.IID_ID3D11VIDEODEVICE) catch {
+        e => fail e.plain()
+    }
+    errdefer win.Com.release(move video_device)
+    let video_context = win.Com.query<win.ID3D11DeviceContext, win.ID3D11VideoContext>(context, win.IID_ID3D11VIDEOCONTEXT) catch {
+        e => fail e.plain()
+    }
+    errdefer win.Com.release(move video_context)
+    let (manager, token) = media.device_manager() catch { e => fail e.plain() }
+    errdefer win.Com.release(move manager)
+    win.reset_device(manager, device, token) catch { e => fail e.plain() }
+    let color_context: Option<win.Com<win.ID3D11VideoContext1>> = match move try win.Com.query<win.ID3D11VideoContext, win.ID3D11VideoContext1>(video_context, win.IID_ID3D11VIDEOCONTEXT1) {
+        .Ok(found) => .Some(move found)
+        .Err(_) => .None
+    }
+    PresentDevice { device, context, video_device, video_context, color_context, manager, d3d12 }
+}
+
+fn release_d3d12(move d3d12: Option<D3d12Owners>) needs { Host } {
+    if move d3d12 is .Some(owners) {
+        let D3d12Owners { device, queue, on12 } = move owners
+        win.Com.release(move on12)
+        win.Com.release(move queue)
+        win.Com.release(move device)
+    }
+}
+
+fn PresentDevice.release(move d: PresentDevice) needs { Host } {
+    let PresentDevice { device, context, video_device, video_context, color_context, manager, d3d12 } = move d
+    win.Com.release(move manager)
+    if move color_context is .Some(c) { win.Com.release(move c) }
+    win.Com.release(move video_context)
+    win.Com.release(move video_device)
+    win.Com.release(move context)
+    win.Com.release(move device)
+    release_d3d12(move d3d12)
+}
+
+fn PresentDevice.adapter_luid(d: PresentDevice) -> u64 needs { Host } fails { win.WinError } {
+    let dxgi = win.Com.query<win.ID3D11Device, win.IDXGIDevice>(d.device, win.IID_IDXGIDEVICE) catch { e => fail e.plain() }
+    defer win.Com.release(move dxgi)
+    let adapter = win.device_adapter(dxgi) catch { e => fail e.plain() }
+    defer win.Com.release(move adapter)
+    let desc = win.adapter_desc(adapter) catch { e => fail e.plain() }
+    win.luid_value(desc.luid_low, desc.luid_high)
+}
+
+/// The adapter the caller chose. It never falls back to another one when that adapter is gone.
+fn resolve_adapter(luid: Option<WindowsAdapterLuid>) -> Option<win.Com<win.IDXGIAdapter>>
+    needs { Host } fails { win.WinError } {
+    let .Some(chosen) = luid else { return .None }
+    let name = "adapter LUID ${hex16(chosen.get())}"
+    let factory = win.dxgi_factory() catch { e => fail e.at("create DXGI factory for $name") }
+    defer win.Com.release(move factory)
+    let finder = win.Com.query<win.IDXGIFactory1, win.IDXGIFactory4>(factory, win.IID_IDXGIFACTORY4) catch {
+        e => fail e.at("create DXGI factory for $name")
+    }
+    defer win.Com.release(move finder)
+    .Some(win.enum_adapter_by_luid(finder, chosen.get()) catch { e => fail e.at("selected $name is unavailable") })
+}
+
+/// `0x` and sixteen hexadecimal digits.
+fn hex16(value: u64) -> str {
+    let text = "0x"
+    for i in 0u64..16 { text.push("0123456789abcdef"[((value >> (60 - i * 4)) & 15)..][..1]) }
+    text
+}

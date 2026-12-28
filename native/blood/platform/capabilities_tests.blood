@@ -1,0 +1,142 @@
+namespace platform
+
+test "the decoder policy separates hardware, software and named decoders" {
+    assert backend_allowed("auto", "software") == !platform_linux.HARDWARE_ONLY
+    assert backend_allowed("software", "ffmpeg") == !platform_linux.HARDWARE_ONLY
+    assert backend_allowed("software", "software") == !platform_linux.HARDWARE_ONLY
+    assert !backend_allowed("software", "vulkan")
+    assert backend_allowed("hardware", "d3d11")
+    assert !backend_allowed("hardware", "software")
+    assert !backend_allowed("hardware", "ffmpeg")
+    assert backend_allowed("nvdec", "cuda")
+    assert !backend_allowed("nvdec", "vulkan")
+    assert backend_allowed("videotoolbox", "videotoolbox")
+}
+
+test "a hardware decoder is probed only when the policy leaves room for it" {
+    let open: [Option<str>; 5] = [.None, .Some("  "), .Some("Auto"), .Some("hardware"), .Some("d3d11")]
+    for policy in open { assert policy_allows(policy, "d3d11") }
+    assert !policy_allows(.Some("software"), "d3d11")
+    assert !policy_allows(.Some("d3d12"), "d3d11")
+}
+
+test "a decoder the policy turns off keeps no colours" {
+    let backends: Vec<protocol.VideoBackendCapability> = [mac_backend(MacDecoders { h264: true, h265: true, av1: false })]
+    backends[0].codecs[1].hdr_supported = .Some(true)
+    apply_policy(mut backends, .Some("software"))
+    let backend = backends[0]
+    assert !backend.available && backend.zero_copy_modes.is_empty()
+    assert backend.reason == .Some("video backend was disabled by decoder policy")
+    for codec in backend.codecs {
+        assert !codec.available && codec.hdr_supported == .Some(false)
+        assert codec.color_qualities == .Some([]) && codec.hdr_color_qualities == .Some([])
+    }
+}
+
+test "software stays on under every policy that names it" {
+    let policies: [Option<str>; 4] = [.None, .Some("auto"), .Some("software"), .Some("FFmpeg")]
+    for policy in policies {
+        let backends: Vec<protocol.VideoBackendCapability> = [bundled_software()]
+        apply_policy(mut backends, policy)
+        let expected = !platform_linux.HARDWARE_ONLY && setting_name(policy) != "ffmpeg"
+        assert backends[0].available == expected
+        assert backends[0].codecs[0].available == expected
+        assert !backends[0].codecs[1].available && !backends[0].codecs[2].available
+    }
+}
+
+test "an embedded Windows picture does not need a sound output" {
+    let probe = platform_windows.CapabilityProbe { h264_hardware_decode: true, h264_software_decode: true, d3d11_presentation: true }
+    let embedded = windows_backend(probe, "d3d11", "d3d11-nv12", true)
+    assert embedded.available && embedded.reason is .None && embedded.zero_copy_modes == ["d3d11-nv12"]
+    assert embedded.codecs[0].available && embedded.codecs[0].reason is .None && embedded.codecs[0].color_qualities == .Some(["8bit_420"])
+    for codec in embedded.codecs { assert codec.max_decode_dimensions == .Some(protocol.DecodeDimensions { width: 4096, height: 2304 }) }
+    assert !embedded.codecs[1].available && !embedded.codecs[2].available
+    let standalone = windows_backend(probe, "d3d11", "d3d11-nv12", false)
+    assert !standalone.available && standalone.zero_copy_modes.is_empty() && !standalone.codecs[0].available
+    probe.wasapi_render = true
+    assert std.json.encode(windows_backend(probe, "d3d11", "d3d11-nv12", true)) == std.json.encode(embedded)
+    assert windows_backend(probe, "d3d11", "d3d11-nv12", false).available
+}
+
+test "Windows lists only the colours and codecs its probe decoded" {
+    let probe = platform_windows.CapabilityProbe { h264_hardware_decode: true, h265_hardware_decode: true, h265_10bit: true, h265_hdr: true, d3d11_presentation: true }
+    let hdr = windows_backend(probe, "d3d11", "d3d11-nv12", true)
+    assert hdr.codecs[1].available && hdr.codecs[1].hdr_supported == .Some(true)
+    assert hdr.codecs[1].color_qualities == .Some(["8bit_420", "10bit_420"]) && hdr.codecs[1].hdr_color_qualities == .Some(["10bit_420"])
+    assert !hdr.codecs[2].available
+    probe.d3d11_presentation = false
+    for embedded in [true, false] {
+        let off = windows_backend(probe, "d3d11", "d3d11-nv12", embedded)
+        assert !off.available && off.reason is .Some(_) && off.zero_copy_modes.is_empty()
+        for codec in off.codecs {
+            assert !codec.available && codec.hdr_supported == .Some(false)
+            assert codec.color_qualities == .Some([]) && codec.hdr_color_qualities == .Some([])
+        }
+    }
+    let av1 = windows_backend(platform_windows.CapabilityProbe { av1_hardware_decode: true, d3d11_presentation: true }, "d3d11", "d3d11-nv12", true)
+    assert av1.available && !av1.codecs[0].available && av1.codecs[2].available
+}
+
+test "Windows software always decodes H.264" {
+    let bare = windows_software(platform_windows.CapabilityProbe { h265_software_decode: true })
+    assert bare.available && bare.codecs[0].available && !bare.codecs[1].available
+    let full = windows_software(platform_windows.CapabilityProbe { h265_software_decode: true, d3d11_presentation: true, wasapi_render: true })
+    assert full.codecs[1].available && !full.codecs[2].available
+}
+
+test "VA-API colours are listed in wire order" {
+    let colors: Vec<str> = []
+    assert !add_vaapi_colors(mut colors, platform_linux.VaapiColorSupport {}) && colors.is_empty()
+    assert add_vaapi_colors(mut colors, platform_linux.VaapiColorSupport { ten_bit_420: true }) && colors == ["10bit_420"]
+    let both: Vec<str> = []
+    assert add_vaapi_colors(mut both, platform_linux.VaapiColorSupport { eight_bit_420: true, ten_bit_420: true }) && both == ["8bit_420", "10bit_420"]
+}
+
+test "Vulkan without Qt's device decodes nothing" {
+    let backend = bundled_software()
+    backend.backend = "vulkan"
+    backend.zero_copy_modes = ["vulkan-video-same-device-nv12"]
+    let none: Option<platform_linux.SharedVulkanDevice> = .None
+    embed_vulkan(mut backend, none)
+    match move none { .Some(device) => foreign(move device), .None => () }
+    assert !backend.available && backend.zero_copy_modes.is_empty()
+    assert backend.reason == .Some("no compatible shared Vulkan decode device is attached")
+    for codec in backend.codecs { assert !codec.available && codec.color_qualities == .Some([]) }
+}
+
+test "HDR on Linux needs a 10-bit HEVC or AV1 output path" {
+    for (name, expected) in [("vaapi", true), ("vulkan", true), ("cuda", false)] {
+        let backend = mac_backend(MacDecoders { h264: true, h265: true, av1: false })
+        backend.backend = name.clone()
+        set_linux_hdr(mut backend)
+        assert backend.codecs[0].hdr_supported == .Some(false)
+        assert backend.codecs[1].hdr_supported == .Some(expected)
+        assert backend.codecs[1].hdr_color_qualities == .Some(if expected { ["10bit_420"] } else { [] })
+        assert backend.codecs[2].hdr_supported == .Some(false)
+    }
+}
+
+test "this machine's embedded decoders are the ones Qt can show" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let probes = VideoProbes.new()
+        defer probes.release()
+        let none: Option<platform_linux.SharedVulkanDevice> = .None
+        let backends = probes.embedded(none, .None)
+        match move none { .Some(device) => foreign(move device), .None => () }
+        let expected: Vec<str> = match std.os.target() {
+            .Linux => ["vulkan", "cuda", "vaapi", "v4l2", "ffmpeg"], .Windows => ["d3d11"], .MacOs => ["videotoolbox"], _ => []
+        }
+        let names: Vec<str> = []
+        for backend in backends {
+            names.push(backend.backend.clone())
+            assert !(backend.backend == "vulkan" && backend.available)
+            for codec in backend.codecs { assert codec.color_qualities is .Some(_) && codec.hdr_supported is .Some(_) }
+            std.sys.Stdio.eprintln("${backend.backend}: available=${backend.available} ${backend.reason ?? ""}")
+        }
+        assert names == expected
+        let standalone = probes.standalone()
+        let last = standalone[standalone.len() - 1]
+        assert last.backend == "software" && last.available == !platform_linux.HARDWARE_ONLY && last.codecs[0].available == last.available
+    } }
+}

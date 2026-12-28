@@ -1,0 +1,7 @@
+/// Port of opennow-awdl-helper.
+Package {
+    name: "awdl_helper"
+    entry: "awdl_helper.main"
+    test_caps: [.Stdio, .Clock, .Fs, .Process, .Env]
+    ffi: Ffi { symbols: ["poll", "socket"] }
+}

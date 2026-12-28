@@ -1,0 +1,82 @@
+/// Clock rates and media time, mirroring `str0m::media::{Frequency, MediaTime}`.
+namespace webrtc.media
+
+/// A clock rate in Hz; never zero.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Frequency { priv hz: u32 }
+
+pub const Frequency.MICROS: Frequency = Frequency { hz: 1_000_000 }
+pub const Frequency.FIXED_POINT_6_18: Frequency = Frequency { hz: 262_144 }
+pub const Frequency.NINETY_KHZ: Frequency = Frequency { hz: 90_000 }
+pub const Frequency.FORTY_EIGHT_KHZ: Frequency = Frequency { hz: 48_000 }
+pub const Frequency.SIXTEEN_KHZ: Frequency = Frequency { hz: 16_000 }
+pub const Frequency.EIGHT_KHZ: Frequency = Frequency { hz: 8_000 }
+pub const Frequency.MILLIS: Frequency = Frequency { hz: 1_000 }
+pub const Frequency.HUNDREDTHS: Frequency = Frequency { hz: 100 }
+pub const Frequency.SECONDS: Frequency = Frequency { hz: 1 }
+
+/// `.None` for zero.
+pub fn Frequency.new(hz: u32) -> Option<Frequency> { if hz == 0 { .None } else { .Some(Frequency { hz }) } }
+
+pub fn Frequency.get(f: Frequency) -> u32 { f.hz }
+
+impl std.Show for Frequency { fn show(x: Frequency, mut s: str) { s.push_u64(x.hz.to_u64()) } }
+
+/// A count of ticks at a clock rate. Values at different rates compare by the time they mean.
+@derive(Copy)
+pub struct MediaTime { priv ticks: u64, priv rate: Frequency }
+
+pub const MediaTime.ZERO: MediaTime = MediaTime { ticks: 0, rate: Frequency.SECONDS }
+
+pub fn MediaTime.new(numer: u64, denom: Frequency) -> MediaTime { MediaTime { ticks: numer, rate: denom } }
+pub fn MediaTime.from_micros(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.MICROS } }
+pub fn MediaTime.from_fixed_point_6_18(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.FIXED_POINT_6_18 } }
+pub fn MediaTime.from_90khz(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.NINETY_KHZ } }
+pub fn MediaTime.from_hundredths(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.HUNDREDTHS } }
+pub fn MediaTime.from_secs(v: u64) -> MediaTime { MediaTime { ticks: v, rate: Frequency.SECONDS } }
+
+/// A nanosecond length, kept to the microsecond as Rust's `From<Duration>` does.
+pub fn MediaTime.from_ns(ns: u64) -> MediaTime { MediaTime.from_micros(ns / webrtc.NS_PER_US) }
+
+pub fn MediaTime.numer(t: MediaTime) -> u64 { t.ticks }
+pub fn MediaTime.denom(t: MediaTime) -> u32 { t.rate.hz }
+pub fn MediaTime.frequency(t: MediaTime) -> Frequency { t.rate }
+pub fn MediaTime.as_seconds(t: MediaTime) -> f64 { t.ticks.to_f64() / t.rate.hz.to_f64() }
+pub fn MediaTime.as_micros(t: MediaTime) -> u64 { t.rebase(Frequency.MICROS).ticks }
+
+/// The same time as a nanosecond length, through microseconds as Rust does.
+pub fn MediaTime.to_ns(t: MediaTime) -> u64 { t.as_micros() * webrtc.NS_PER_US }
+
+/// The same time at another clock rate, rounded down.
+@overflow(wrap)
+pub fn MediaTime.rebase(t: MediaTime, denom: Frequency) -> MediaTime {
+    if denom.hz == t.rate.hz { return t }
+    let from = t.rate.hz.to_u64()
+    let to = denom.hz.to_u64()
+    MediaTime { ticks: (t.ticks / from) * to + (t.ticks % from) * to / from, rate: denom }
+}
+
+priv fn same_base(a: MediaTime, b: MediaTime) -> (MediaTime, MediaTime) {
+    let rate = std.num.max(a.rate, b.rate)
+    (a.rebase(rate), b.rebase(rate))
+}
+
+pub fn MediaTime.add(a: MediaTime, b: MediaTime) -> MediaTime {
+    let (x, y) = same_base(a, b)
+    MediaTime { ticks: x.ticks + y.ticks, rate: x.rate }
+}
+
+impl std.Eq for MediaTime {
+    fn eq(a: MediaTime, b: MediaTime) -> bool {
+        let (x, y) = same_base(a, b)
+        x.ticks == y.ticks
+    }
+}
+
+impl std.Ord for MediaTime {
+    fn cmp(a: MediaTime, b: MediaTime) -> std.Ordering {
+        let (x, y) = same_base(a, b)
+        x.ticks.cmp(y.ticks)
+    }
+    fn unordered(_v: MediaTime) -> bool { false }
+}

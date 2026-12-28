@@ -1,0 +1,87 @@
+/// Frame rates the service supports, and which of them a device and account may request.
+namespace core_gfn.frame_rate
+
+pub const SUPPORTED_FRAME_RATES: [i64; 8] = [30, 60, 90, 120, 144, 165, 240, 360]
+const BASE_FRAME_RATE_CEILING: i64 = 240
+
+pub fn snap_frame_rate(requested: i64) -> i64 {
+    if requested == 59 { return 60 }
+    let snapped: i64 = 30
+    for rate in SUPPORTED_FRAME_RATES { if rate <= requested { snapped = rate } }
+    snapped
+}
+
+pub fn resolution_ceiling(width: i64, height: i64) -> i64 {
+    if width == 1920 && (height == 1080 || height == 1200) { 360 } else { 240 }
+}
+
+priv fn resolution(settings: core_app.json.Value) -> (i64, i64) {
+    let text = settings.index("resolution").str_or("")
+    for i in 0..text.len() {
+        if text.byte(i) != 'x' && text.byte(i) != 'X' { continue }
+        let width: Option<i64> = try std.num.parse_i64(text[..i])
+        let height: Option<i64> = try std.num.parse_i64(text[i + 1..])
+        if width is .Some(w) { if height is .Some(h) { return (w, h) } }
+        break
+    }
+    (1920, 1080)
+}
+
+priv fn hardware_decode_available(settings: core_app.json.Value, backends: core_app.json.Ref) -> bool {
+    let requested_backend = core_gfn.streamer.requested_embedded_backend(settings)
+    let requested_codec = core_gfn.streamer.lowercase_setting(settings, "codec")
+    let any_codec = requested_codec.is_empty() || requested_codec == "auto"
+    if !backends.is_array() { return false }
+    for i in 0..backends.len() {
+        let backend = backends.index_at(i)
+        if !backend.index("available").is_true() { continue }
+        let name = backend.index("backend").str_or("")
+        if name == "software" || name == "ffmpeg" { continue }
+        if requested_backend != "auto" && requested_backend != name
+            && !(requested_backend == "nvdec" && name == "cuda") { continue }
+        let codecs = backend.index("codecs")
+        for j in 0..codecs.len() {
+            let entry = codecs.index_at(j)
+            if !entry.index("available").is_true() { continue }
+            let codec = entry.index("codec").str_or("")
+            if any_codec {
+                for known in ["h264", "h265", "av1"] { if std.text.eq_ignore_ascii_case(codec, known) { return true } }
+            } else if std.text.eq_ignore_ascii_case(codec, requested_codec) { return true }
+        }
+    }
+    false
+}
+
+pub fn request_frame_rate(settings: core_app.json.Value, params: core_app.json.Value, width: i64, height: i64) -> i64 {
+    let requested = std.num.clamp(settings.index("fps").as_i64() ?? 60, 30, 360)
+    let rate = std.num.min(requested, resolution_ceiling(width, height))
+    if rate > BASE_FRAME_RATE_CEILING {
+        let entitled = std.num.clamp(params.index("maxEntitledFps").as_i64() ?? 0, 0, 360)
+        if entitled < rate || !hardware_decode_available(settings, params.index("runtimeCapabilities").index("videoBackends")) {
+            rate = if entitled > 0 { std.num.min(entitled, BASE_FRAME_RATE_CEILING) } else { BASE_FRAME_RATE_CEILING }
+        }
+    }
+    snap_frame_rate(rate)
+}
+
+pub fn frame_rate_choices(settings: core_app.json.Value, capabilities: core_app.json.Value) -> core_app.json.Value {
+    let (width, height) = resolution(settings)
+    let top_tier_reason: Option<str> = .None
+    if resolution_ceiling(width, height) <= BASE_FRAME_RATE_CEILING {
+        top_tier_reason = .Some("360 FPS is offered at full HD (1920x1080 or 1920x1200) only. Choose a full HD resolution first.")
+    } else if !capabilities.index("videoBackends").is_array() {
+        top_tier_reason = .Some("360 FPS needs a confirmed hardware video decoder for the selected codec. This device has not reported one.")
+    } else if !hardware_decode_available(settings, capabilities.index("videoBackends")) {
+        top_tier_reason = .Some("360 FPS needs a hardware video decoder for the selected codec. This device has none available.")
+    }
+    let choices: Vec<core_app.json.Value> = []
+    for value in SUPPORTED_FRAME_RATES {
+        let reason: Option<str> = if value <= BASE_FRAME_RATE_CEILING { .None } else { top_tier_reason.clone() }
+        choices.push(core_app.json.Object.new()
+            .with("value", core_app.json.i64(value))
+            .with("disabled", core_app.json.bool(reason.is_some()))
+            .with("reason", core_app.json.opt_string(reason))
+            .into_value())
+    }
+    core_app.json.array(move choices)
+}

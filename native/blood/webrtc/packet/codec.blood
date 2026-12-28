@@ -1,0 +1,146 @@
+/// Picks the packetizer or depacketizer of a codec, mirroring `CodecPacketizer` and
+/// `CodecDepacketizer` of `str0m::packet`.
+namespace webrtc.packet
+
+pub enum CodecPacketizer { Opus, G711, H264(H264Packetizer), H265(H265Packetizer) }
+
+pub fn CodecPacketizer.new(codec: webrtc.format.Codec) -> CodecPacketizer fails { PacketError } {
+    match codec {
+        .Opus => .Opus,
+        .PCMU | .PCMA => .G711,
+        .H264 => .H264(H264Packetizer {}),
+        .H265 => .H265(H265Packetizer {}),
+        _ => { fail .UnsupportedCodec(codec) }
+    }
+}
+
+/// Cuts one frame into RTP payloads of at most `mtu` bytes.
+pub fn CodecPacketizer.packetize(mut p: CodecPacketizer, mtu: u64, data: [u8]) -> Vec<Vec<u8>> {
+    match move p {
+        .Opus => {
+            p = .Opus
+            packetize_audio(mtu, data)
+        }
+        .G711 => {
+            p = .G711
+            packetize_audio(mtu, data)
+        }
+        .H264(h) => {
+            let out = h.packetize(mtu, data)
+            p = .H264(move h)
+            out
+        }
+        .H265(h) => {
+            let out = h.packetize(mtu, data)
+            p = .H265(move h)
+            out
+        }
+    }
+}
+
+/// The marker bit of a packet; `last` is whether it is the frame's last one.
+pub fn CodecPacketizer.is_marker(p: CodecPacketizer, last: bool) -> bool {
+    match p { .Opus | .G711 => false, .H264(_) | .H265(_) => last }
+}
+
+/// Joins packets unchanged, with frame edges set by plain bytes. Only for testing the buffer, in place of
+/// Rust's `Boxed`. It holds no functions, because an `Rtc` must be able to move to another thread.
+@derive(Copy)
+pub struct FakeDepacketizer {
+    /// A frame starts where the first byte, masked with the first value, equals the second.
+    pub head: (u8, u8)
+    /// A frame ends at a packet holding this byte, or else at the RTP marker.
+    pub tail: Option<u8> = .None
+    /// A packet with this second byte is refused.
+    pub refused: Option<u8> = .None
+}
+
+priv fn FakeDepacketizer.is_partition_head(f: FakeDepacketizer, packet: [u8]) -> bool { !packet.is_empty() && packet[0] & f.head.0 == f.head.1 }
+priv fn FakeDepacketizer.is_partition_tail(f: FakeDepacketizer, marker: bool, packet: [u8]) -> bool {
+    match f.tail { .Some(last) => packet.any(|b| b == last), .None => marker }
+}
+priv fn FakeDepacketizer.refuses(f: FakeDepacketizer, packet: [u8]) -> bool { packet.len() > 1 && f.refused == .Some(packet[1]) }
+
+pub enum CodecDepacketizer { Opus, G711, H264(H264Depacketizer), H265(H265Depacketizer), Fake(FakeDepacketizer) }
+
+pub fn CodecDepacketizer.new(codec: webrtc.format.Codec) -> CodecDepacketizer fails { PacketError } {
+    match codec {
+        .Opus => .Opus,
+        .PCMU | .PCMA => .G711,
+        .H264 => .H264(H264Depacketizer {}),
+        .H265 => .H265(H265Depacketizer {}),
+        _ => { fail .UnsupportedCodec(codec) }
+    }
+}
+
+/// The depacketizer for a negotiated payload type, with H.265 decoding order numbers when agreed.
+pub fn CodecDepacketizer.for_spec(spec: webrtc.format.CodecSpec) -> CodecDepacketizer fails { PacketError } {
+    if spec.codec is .H265 {
+        let h = H265Depacketizer {}
+        h.with_donl((spec.format.sprop_max_don_diff ?? 0) > 0)
+        return .H265(move h)
+    }
+    CodecDepacketizer.new(spec.codec)?
+}
+
+/// How much room to reserve for the frame in packets of `packets_size` bytes together.
+pub fn CodecDepacketizer.out_size_hint(d: CodecDepacketizer, packets_size: u64) -> u64 {
+    match d {
+        .H264(_) | .H265(_) => packets_size.saturating_add((packets_size / 1200 + 1).saturating_mul(4)),
+        .Opus | .G711 | .Fake(_) => packets_size,
+    }
+}
+
+/// Appends the codec data in `packet` to `out` and notes in `extra` what it learned.
+pub fn CodecDepacketizer.depacketize(mut d: CodecDepacketizer, packet: [u8], mut out: Vec<u8>, mut extra: webrtc.format.CodecExtra) fails { PacketError } {
+    let result: Result<(), PacketError> = match move d {
+        .Opus => {
+            d = .Opus
+            out.push_bytes(packet)
+            .Ok(())
+        }
+        .G711 => {
+            d = .G711
+            out.push_bytes(packet)
+            .Ok(())
+        }
+        .H264(h) => {
+            let r = try h.depacketize(packet, mut out, mut extra)
+            d = .H264(move h)
+            r
+        }
+        .H265(h) => {
+            let r = try h.depacketize(packet, mut out, mut extra)
+            d = .H265(move h)
+            r
+        }
+        .Fake(f) => {
+            d = .Fake(f)
+            if f.refuses(packet) { .Err(.ErrShortPacket) } else {
+                out.push_bytes(packet)
+                .Ok(())
+            }
+        }
+    }
+    result?
+}
+
+/// Whether `packet` can start a frame.
+pub fn CodecDepacketizer.is_partition_head(d: CodecDepacketizer, packet: [u8]) -> bool {
+    match d {
+        .Opus | .G711 => true,
+        .H264(h) => h.is_partition_head(packet),
+        .H265(h) => h.is_partition_head(packet),
+        .Fake(f) => f.is_partition_head(packet),
+    }
+}
+
+/// Whether `packet`, whose RTP marker bit is `marker`, ends a frame.
+pub fn CodecDepacketizer.is_partition_tail(d: CodecDepacketizer, marker: bool, packet: [u8]) -> bool {
+    match d {
+        .Opus | .G711 => true,
+        .H264(_) => marker,
+        .H265(h) => h.is_partition_tail(marker, packet),
+        .Fake(f) => f.is_partition_tail(marker, packet),
+    }
+}

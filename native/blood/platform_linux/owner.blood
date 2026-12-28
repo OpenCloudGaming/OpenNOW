@@ -1,0 +1,52 @@
+/// Keeps the native memory behind a decoded frame alive for as long as anything shows it.
+namespace platform_linux
+
+priv struct NativeCell {
+    context: u64
+    release: u64
+}
+
+/// One counted reference to what a decoder must get back. Each kind of memory has its own variant;
+/// the last `release` frees it on the releasing thread.
+pub linear enum FrameOwner {
+    /// Nothing to free.
+    Nothing
+    /// Memory a C function frees, such as an `AVFrame`.
+    Native { cell: Shared<NativeCell> }
+    /// A GPU copy that goes back to its decoder's pool.
+    Snapshot { slot: Shared<Mutex<Snapshot>> }
+    /// DMA-BUF descriptors of a libva surface.
+    DmaBuf { export: Shared<Mutex<vaapi.Export>> }
+}
+
+/// `release` is a `@c_fn`, or a function native code handed over, that takes `context` back.
+pub fn FrameOwner.native(context: u64, release: u64) -> FrameOwner {
+    .Native { cell: Shared.new(NativeCell { context, release }) }
+}
+
+pub fn FrameOwner.share(o: FrameOwner) -> FrameOwner {
+    match o {
+        .Nothing => .Nothing,
+        .Native { cell } => .Native { cell: cell.share() },
+        .Snapshot { slot } => .Snapshot { slot: slot.share() },
+        .DmaBuf { export } => .DmaBuf { export: export.share() },
+    }
+}
+
+/// The address given to `native`, or 0.
+pub fn FrameOwner.context(o: FrameOwner) -> u64 {
+    match o {
+        .Nothing => 0,
+        .Native { cell } => cell.with { c => c.context },
+        .Snapshot { .. } | .DmaBuf { .. } => 0,
+    }
+}
+
+pub fn FrameOwner.release(move o: FrameOwner) needs { Host } {
+    match move o {
+        .Nothing => {},
+        .Native { cell } => Shared.release_with(move cell) { move last => sys.Callback.release(last.release, last.context) },
+        .Snapshot { slot } => release_snapshot(move slot),
+        .DmaBuf { export } => vaapi.release_export(move export),
+    }
+}

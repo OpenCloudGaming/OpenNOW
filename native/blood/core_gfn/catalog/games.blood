@@ -1,0 +1,308 @@
+/// GraphQL apps to the game documents the shell shows, from `gfn/catalog.rs`. Members are added in
+/// key order, which appends instead of shifting.
+namespace core_gfn.gfn.catalog
+
+const MAX_ID_BYTES: u64 = 256
+const MAX_VARIANTS: u64 = 128
+
+/// One GraphQL app as a game, or `None` when it has no usable id, title or variant.
+pub fn app_to_game(app: core_app.json.Value) -> Option<core_app.json.Value> {
+    let id = app.index("id").str_or("")
+    if id.is_empty() || id.len() > MAX_ID_BYTES { return .None }
+    let title = core_services.text.trim(app.index("title").str_or("")).to_owned()
+    if title.is_empty() { return .None }
+    let variants = app_variants(app.index("variants"))
+    if variants.is_empty() { return .None }
+    let selected = selected_index(variants)
+    let launch_id = numeric_id(variants, selected, id)
+
+    let stores: Vec<str> = Vec.with_capacity(variants.len())
+    let in_library = false
+    let last_played: Option<str> = .None
+    for variant in variants {
+        stores.push(variant.index("store").str_or(""))
+        if variant.index("inLibrary").is_true() { in_library = true }
+        if last_played.is_none() && variant.index("lastPlayedDate").is_string() {
+            last_played = .Some(variant.index("lastPlayedDate").str_or(""))
+        }
+    }
+    let genres = core_gfn.gfn.string_array(app.index("genres"))
+    let images = app.index("images")
+    let box_art = core_gfn.gfn.first_image(images, ["GAME_BOX_ART"], 900)
+    let image: Option<str> = if box_art is .Some(url) { .Some(url.clone()) }
+        else { core_gfn.gfn.first_image(images, ["KEY_IMAGE", "KEY_ART", "HERO_IMAGE", "TV_BANNER"], 900) }
+    let hero = core_gfn.gfn.first_image(images, ["MARQUEE_HERO_IMAGE", "HERO_IMAGE", "TV_BANNER", "FEATURE_IMAGE", "KEY_IMAGE", "KEY_ART"], 1920)
+    let screenshots = core_gfn.gfn.image_values(images.index("SCREENSHOTS"), 1200)
+
+    let words = title.clone()
+    for name in ["publisherName", "developerName"] {
+        if app.index(name).as_str() is .Some(text) {
+            words.push(" ")
+            words.push(text)
+        }
+    }
+    for word in stores {
+        words.push(" ")
+        words.push(word)
+    }
+    for word in genres {
+        words.push(" ")
+        words.push(word)
+    }
+    let gfn = app.index("gfn")
+    let tier = gfn.index("minimumMembershipTierLabel")
+
+    .Some(core_app.json.Object.new()
+        .with("availableStores", core_app.json.strings(stores))
+        .with("boxArtUrl", core_app.json.opt_string(box_art))
+        .with("campaignIds", app.index("itemMetadata").index("campaignIds").to_value())
+        .with("catalogSkuStrings", gfn.index("catalogSkuStrings").to_value())
+        .with("description", app.index("shortDescription").to_value())
+        .with("developerName", text_or_null(app.index("developerName")))
+        .with("favorited", app.index("library").index("favorited").to_value())
+        .with("genres", core_app.json.strings(genres))
+        .with("heroImageUrl", core_app.json.opt_string(hero))
+        .with("id", core_app.json.string(id))
+        .with("imageUrl", core_app.json.opt_string(image))
+        .with("isInLibrary", core_app.json.bool(in_library))
+        .with("keyArtUrl", core_app.json.opt_string(core_gfn.gfn.first_image(images, ["KEY_ART", "KEY_IMAGE"], 900)))
+        .with("lastPlayed", core_app.json.opt_string(last_played))
+        .with("launchAppId", core_app.json.opt_string(launch_id))
+        .with("membershipTierLabel", tier.to_value())
+        .with("paymentModels", app.index("computedValues").index("paymentModels").to_value())
+        .with("playType", gfn.index("playType").to_value())
+        .with("playabilityState", gfn.index("playabilityState").to_value())
+        .with("publisherName", text_or_null(app.index("publisherName")))
+        .with("requiresPaidMembership", core_app.json.bool(core_gfn.gfn.catalog_actions.is_paid_tier(tier)))
+        .with("screenshotUrl", if screenshots.is_empty() { .Null } else { core_app.json.string(screenshots[0]) })
+        .with("screenshotUrls", core_app.json.strings(screenshots))
+        .with("searchText", core_app.json.string(core_gfn.text.to_lowercase(words)))
+        .with("selectedVariantIndex", core_app.json.u64(selected))
+        .with("supportedControls", core_app.json.strings(core_gfn.gfn.string_array(app.index("supportedControls"))))
+        .with("title", core_app.json.string(title))
+        .with("uuid", core_app.json.string(id))
+        .with("variants", core_app.json.array(move variants))
+        .into_value())
+}
+
+priv fn text_or_null(value: core_app.json.Ref) -> core_app.json.Value {
+    if value.is_string() { value.to_value() } else { .Null }
+}
+
+/// The variants that have an id, the first of each id only.
+priv fn app_variants(listed: core_app.json.Ref) -> Vec<core_app.json.Value> {
+    let variants: Vec<core_app.json.Value> = []
+    if !listed.is_array() { return variants }
+    variants.reserve(listed.len())
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..listed.len() {
+        let variant = listed.index_at(i)
+        let .Some(id) = variant.index("id").as_str() else { continue }
+        if seen.insert(id.to_owned()) { variants.push(variant_value(variant, id)) }
+    }
+    variants
+}
+
+priv fn variant_value(variant: core_app.json.Ref, id: str) -> core_app.json.Value {
+    let gfn = variant.index("gfn")
+    let library = gfn.index("library")
+    let features = gfn.index("features")
+    let status = library.index("status")
+    let controls = variant.index("supportedControls")
+    let subscription = library.index("subscription")
+    let feature_names: core_app.json.Value = .Null
+    if features.is_array() || features.is_object() {
+        let names: Vec<str> = []
+        for feature in core_gfn.catalog_types.GameFeature.from_variant_features(features) { names.push(feature.name()) }
+        feature_names = core_app.json.strings(names)
+    }
+    let patch: core_app.json.Value = .Null
+    if gfn.index("stateDetails").get() is .Some(details) {
+        patch = core_gfn.catalog_types.patch_details(details) ?? core_app.json.null()
+    }
+    core_app.json.Object.new()
+        .with("features", move feature_names)
+        .with("gfnStatus", gfn.index("status").to_value())
+        .with("id", core_app.json.string(id))
+        .with("inLibrary", core_app.json.bool(status.is_str("MANUAL") || status.is_str("PLATFORM_SYNC") || status.is_str("IN_LIBRARY")))
+        .with("installed", library.index("installed").to_value())
+        .with("lastPlayedDate", library.index("lastPlayedDate").to_value())
+        .with("librarySelected", library.index("selected").to_value())
+        .with("libraryStatus", text_or_null(status))
+        .with("paymentModels", variant.index("paymentModels").to_value())
+        .with("playStatus", library.index("playStatus").to_value())
+        .with("stateDetails", move patch)
+        .with("store", core_app.json.string(variant.index("appStore").str_or("Unknown")))
+        .with("storeUrl", variant.index("storeUrl").to_value())
+        .with("subscription", if subscription.is_str("NONE") { .Null } else { subscription.to_value() })
+        .with("subscriptions", variant.index("subscriptions").to_value())
+        .with("supportedControls", if controls.is_array() { controls.to_value() } else { core_app.json.empty_array() })
+        .with("supportedLanguages", gfn.index("supportedLanguages").to_value())
+        .with("supportsInGameSettingsPersistence", core_app.json.bool(core_gfn.gfn.gfn_feature_enabled(features, "IN_GAME_SETTINGS_PERSISTENCE_ENABLED")))
+        .into_value()
+}
+
+/// The variant chosen for play, else the first owned one, else the first.
+priv fn selected_index(variants: Vec<core_app.json.Value>) -> u64 {
+    for key in ["librarySelected", "inLibrary"] {
+        for i in 0..variants.len() { if variants[i].index(key).is_true() { return i } }
+    }
+    0
+}
+
+/// The numeric id a launch needs: the selected variant's, else any variant's, else the app's.
+priv fn numeric_id(variants: Vec<core_app.json.Value>, selected: u64, app_id: str) -> Option<str> {
+    let chosen = variants[selected].index("id").str_or("")
+    if core_gfn.gfn.all_ascii_digits(chosen) { return .Some(move chosen) }
+    for variant in variants {
+        let id = variant.index("id").str_or("")
+        if core_gfn.gfn.all_ascii_digits(id) { return .Some(move id) }
+    }
+    if core_gfn.gfn.all_ascii_digits(app_id) { .Some(app_id.clone()) } else { .None }
+}
+
+/// Every app of a page as a game. One bad app refuses the page, so no game goes missing silently.
+/// An app listed twice keeps its first place, its later fields and the variants of both.
+pub fn complete_games(items: core_app.json.Ref) -> Vec<core_app.json.Value> fails { core_gfn.gfn.ServiceError } {
+    if !items.is_array() { fail core_gfn.gfn.ServiceError.new("invalid_upstream_response", "Catalog response has no games array") }
+    let games: Vec<core_app.json.Value> = Vec.with_capacity(items.len())
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..items.len() {
+        let .Some(item) = items.index_at(i).get() else { continue }
+        if !has_usable_variants(item.index("variants")) { fail core_gfn.catalog_types.invalid_metadata() }
+        let game: core_app.json.Value = match move app_to_game(item) {
+            .Some(found) => found
+            .None => fail core_gfn.gfn.ServiceError.new("invalid_upstream_response", "Catalog page contains an invalid game identity")
+        }
+        let id = game.index("id").str_or("")
+        if places.get_cloned(id) is .Some(place) {
+            let existing = std.mem.replace(mut games[place], .Null)
+            games[place] = merge_games(move existing, move game)
+        } else {
+            places.insert(move id, games.len())
+            games.push(move game)
+        }
+    }
+    games
+}
+
+priv fn has_usable_variants(variants: core_app.json.Ref) -> bool {
+    if !variants.is_array() || variants.len() == 0 || variants.len() > MAX_VARIANTS { return false }
+    for i in 0..variants.len() {
+        let .Some(id) = variants.index_at(i).index("id").as_str() else { return false }
+        if id.is_empty() || id.len() > MAX_ID_BYTES { return false }
+    }
+    true
+}
+
+priv fn take_variants(mut game: core_app.json.Value) -> Vec<core_app.json.Value> {
+    match move game.remove("variants") {
+        .Some(listed) => match move listed.into_array() { .Some(variants) => variants, .None => [] }
+        .None => []
+    }
+}
+
+priv fn position_of(variants: Vec<core_app.json.Value>, id: str) -> Option<u64> {
+    for i in 0..variants.len() { if variants[i].index("id").is_str(id) { return .Some(i) } }
+    .None
+}
+
+priv fn merge_games(move existing: core_app.json.Value, move game: core_app.json.Value) -> core_app.json.Value {
+    let variants = take_variants(mut existing)
+    let added = take_variants(mut game)
+    let selected = added[game.index("selectedVariantIndex").as_u64() ?? 0].index("id").str_or("")
+    for variant in move added {
+        match position_of(variants, variant.index("id").str_or("")) {
+            .Some(place) => variants[place] = move variant
+            .None => variants.push(move variant)
+        }
+    }
+    let stores: Vec<core_app.json.Value> = Vec.with_capacity(variants.len())
+    let in_library = false
+    for variant in variants {
+        stores.push(variant.index("store").to_value())
+        if variant.index("inLibrary").is_true() { in_library = true }
+    }
+    game.set("selectedVariantIndex", core_app.json.u64(position_of(variants, selected) ?? 0))
+    game.set("availableStores", core_app.json.array(move stores))
+    game.set("isInLibrary", core_app.json.bool(in_library))
+    game.set("variants", core_app.json.array(move variants))
+    game
+}
+
+/// A required or optional identifier parameter: 1 to 256 bytes without control characters.
+pub fn bounded_id(params: core_app.json.Value, key: str, required: bool) -> str fails { core_gfn.gfn.ServiceError } {
+    let .Some(value) = params.get(key) else {
+        if !required { return "" }
+        fail unbounded_id(key)
+    }
+    let .Some(text) = value.as_str() else { fail unbounded_id(key) }
+    if text.is_empty() || text.len() > MAX_ID_BYTES { fail unbounded_id(key) }
+    for c in text.chars() { if core_services.text.is_control(c) { fail unbounded_id(key) } }
+    text.to_owned()
+}
+
+priv fn unbounded_id(key: str) -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.invalid("$key must be a bounded nonempty identifier")
+}
+
+const THURSDAY_SECTION: str = "section-cbc43218-6ad6-4ff3-8538-bc84f90c796c-"
+const MAX_NEW_GAMES: u64 = 8
+
+/// Store panels cut down for the shell: the GFN Thursday games that have hero art for
+/// `newlyAdded`, else every shelf with its game count instead of its games.
+pub fn store_panel_projection(move result: core_app.json.Value, section: str) -> core_app.json.Value {
+    if section == "newlyAdded" {
+        // The Android client uses the editorial GFN Thursday section for its Home hero.
+        let games = thursday_games(result.index("items"))
+        result.set("items", core_app.json.array(move games))
+        result.set("section", core_app.json.string(section))
+        return result
+    }
+    let _ = result.update("items", { mut panels =>
+        each_item(mut panels, { mut panel =>
+            let _ = panel.update("sections", { mut shelves => each_item(mut shelves, { mut shelf => count_games(mut shelf) }) })
+        })
+    })
+    result
+}
+
+priv fn each_item(mut list: core_app.json.Value, edit: (mut core_app.json.Value) -> ()) {
+    if !list.is_array() { return }
+    match move std.mem.replace(mut list, .Null).into_array() {
+        .Some(items) => {
+            for item in mut items { edit(mut item) }
+            list = core_app.json.array(move items)
+        }
+        .None => ()
+    }
+}
+
+priv fn count_games(mut shelf: core_app.json.Value) {
+    let games = shelf.index("games")
+    let count = if games.is_array() { games.len() } else { 0 }
+    shelf.set("totalCount", core_app.json.u64(count))
+    shelf.set("games", core_app.json.empty_array())
+}
+
+priv fn thursday_games(panels: core_app.json.Ref) -> Vec<core_app.json.Value> {
+    let games: Vec<core_app.json.Value> = []
+    if !panels.is_array() { return games }
+    for p in 0..panels.len() {
+        let shelves = panels.index_at(p).index("sections")
+        if !shelves.is_array() { continue }
+        for s in 0..shelves.len() {
+            let shelf = shelves.index_at(s)
+            let titled = std.text.eq_ignore_ascii_case(shelf.index("title").str_or(""), "GFN Thursday")
+            if !titled && !shelf.index("id").str_or("").starts_with(THURSDAY_SECTION) { continue }
+            let listed = shelf.index("games")
+            if !listed.is_array() { return games }
+            for g in 0..listed.len() {
+                if games.len() == MAX_NEW_GAMES { break }
+                if listed.index_at(g).index("heroImageUrl").is_string() { games.push(listed.index_at(g).to_value()) }
+            }
+            return games
+        }
+    }
+    games
+}

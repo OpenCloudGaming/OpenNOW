@@ -141,6 +141,7 @@ def build_app(work, arch):
         f"-DCMAKE_PROJECT_OpenNOWQt_INCLUDE={Path(__file__).with_name('windows_sdk_check.cmake').as_posix()}",
         f"-DQUALIFICATION_TARGET={target.as_posix()}",
         f"-DCMAKE_INSTALL_PREFIX={payload.as_posix()}",
+        "-DOPENNOW_BLOOD_BACKEND=OFF",
         f"-DBUILD_TESTING={'ON' if arch == 'x64' else 'OFF'}",
     ]
     if arch == "arm64":

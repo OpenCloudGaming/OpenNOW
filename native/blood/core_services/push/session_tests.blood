@@ -1,0 +1,396 @@
+namespace core_services.push
+
+bundle Real = {
+    base.net.Live,
+    base.tls.Issuer,
+    std.sys.Env.Empty,
+    std.sys.SystemFs,
+    std.tasks.PoolTasks,
+}
+
+const SAVED_AS: str = "registration:nvidia:user"
+
+priv fn who(user_id: str) -> core_gfn.gfn.AccountIdentity {
+    core_gfn.gfn.AccountIdentity { user_id: user_id.clone(), provider_idp_id: "nvidia", generation: 7 }
+}
+
+/// An account that a test can change while the worker runs.
+priv layer Account.Changing(signed_in: view Mutex<Option<core_gfn.gfn.AccountIdentity>>): Account {
+    fn identity() -> Option<core_gfn.gfn.AccountIdentity> { signed_in.with { mut current => current.clone() } }
+}
+
+/// Google and NVIDIA on this computer.
+priv struct World {
+    web: base.fixture.Server
+    messages: base.fixture.Server
+    registry: PushRegistry
+    keyring: core_app.keyring.Memory
+    signed_in: Mutex<Option<core_gfn.gfn.AccountIdentity>>
+    events: std.sync.Channel<core_app.json.Value>
+    /// What the message server has read of its connection so far, after every read.
+    heard: std.sync.Channel<str>
+}
+
+priv fn open_world() -> World needs { base.net.Online, base.tls.Issuer, std.sys.Env } fails { std.sys.IoError, base.tls.Error, core_app.Failure } {
+    let id = base.tls.self_signed("DNS:localhost")?
+    let registry = PushRegistry.with_roots("", .Pem(id.cert.clone()))?
+    errdefer PushRegistry.release(move registry)
+    let web = base.fixture.Server.new()?
+    errdefer base.fixture.Server.release(move web)
+    let messages = base.fixture.Server.new_tls(id)?
+    World { web: move web, messages: move messages, registry: move registry, keyring: core_app.keyring.Memory.new(), signed_in: Mutex.new(.Some(who("user"))), events: std.sync.Channel.new(16), heard: std.sync.Channel.new(64) }
+}
+
+priv fn with_world(body: (World) -> () fails E) needs { base.net.Online, base.tls.Issuer, std.sys.Env } fails { std.sys.IoError, base.tls.Error, core_app.Failure, E } {
+    let w = open_world()?
+    defer World.release(move w)
+    w.registry.want(.Some(w.config()))
+    body(w)?
+}
+
+priv fn World.release(move w: World) needs { base.net.Online } {
+    let World { web, messages, registry, keyring, signed_in, events, heard } = move w
+    base.fixture.Server.release(move web)
+    base.fixture.Server.release(move messages)
+    PushRegistry.release(move registry)
+    core_app.keyring.Memory.release(move keyring)
+    let _ = Mutex.into_inner(move signed_in)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move heard)
+}
+
+priv fn World.config(w: World) -> Config {
+    let url = w.web.url()
+    Config {
+        endpoints: Endpoints {
+            checkin: "$url/checkin", c2dm: "$url/c2dm", fis: "$url/fis/", fcm_registration: "$url/fcm", fcm_send: "$url/send"
+            messages_host: "localhost", messages_port: w.messages.port, pns: "$url/pns", pns_client_id: "client"
+        }
+        identity: Identity { project_id: "project", api_key: "key", sender_id: "1 2", app_id: "app", firebase_app_id: "1:1:web:abc", vapid_key: "vapid" }
+        provider_id: "nvidia"
+        device_id: "device"
+        timing: Timing { collect_ms: 50, first_retry_ms: 10, last_retry_ms: 40 }
+    }
+}
+
+/// Runs the worker until the test shuts it down.
+priv fn World.work(w: World) needs { base.net.Online } {
+    provide { core_app.keyring.Keyring.Memory(w.keyring.share()), Account.Changing(w.signed_in) } {
+        w.registry.run({ expected => .Some("token-of-${expected.user_id}") }) { event => { let _ = w.events.try_send(event.clone()) } }
+    }
+}
+
+priv fn World.saved(w: World) -> Option<Registration> { read_registration(w.keyring.peek(SERVICE, SAVED_AS)?) }
+
+/// A registration that needs no renewing.
+priv fn World.save_registration(w: World) -> Registration needs { base.crypto.Native, std.sys.Clock } {
+    let r = Registration {
+        android_id: 42, security_token: 7, gcm_token: "g", fcm_token: "old-token", endpoint: "e", keys: Keys.generate(), received_ids: []
+        created_at_s: core_services.now_ms() / 1000, fingerprint: fingerprint_of(w.config(), "nvidia:user")
+    }
+    w.keyring.put(SERVICE, SAVED_AS, registration_text(r))
+    r
+}
+
+/// Google's and NVIDIA's answers to a registration.
+priv fn accept(request: str) -> str {
+    if request.starts_with("POST /checkin ") {
+        let body = std.bytes.Bytes.new()
+        for (field, value) in [(7u64, 42u64), (8u64, 7u64)] {
+            push_varint(mut body, field << 3 | FIXED64)
+            body.push_u64_le(value)
+        }
+        return base.fixture.response(200, "", std.text.from_utf8_lossy(body.view_of()))
+    }
+    if request.starts_with("POST /c2dm ") { return base.fixture.response(200, "", "token=gcm-token") }
+    if request.starts_with("POST /fis/projects/project/installations ") { return base.fixture.response(200, "", "{\"authToken\":{\"token\":\"fis-token\"}}") }
+    if request.starts_with("POST /fcm/projects/project/registrations ") { return base.fixture.response(200, "", "{\"token\":\"fcm-token\"}") }
+    base.fixture.response(204, "", "")
+}
+
+/// One connection: reads the login, sends `frames` and returns what came in until the client left.
+priv fn World.serve_messages(w: World, frames: Vec<std.bytes.Bytes>) -> str needs { base.net.Online } {
+    let .Ok(stream) = move try w.messages.accept() else { return "no connection" }
+    let seen = std.bytes.Bytes.new()
+    let deadline = base.net.Deadline.after(std.time.seconds(10))
+    let _ = try stream.read(mut seen, READ_BYTES, deadline, { => false })
+    let _ = try stream.write_all([MCS_VERSION], deadline, { => false })
+    for one in frames { let _ = try stream.write_all(one.view_of(), deadline, { => false }) }
+    while (try stream.read(mut seen, READ_BYTES, deadline, { => false })) is .Ok(.Data(_)) {
+        let _ = w.heard.try_send(std.enc.hex_str(seen.view_of()))
+    }
+    base.net.Stream.close(move stream)
+    std.enc.hex_str(seen.view_of())
+}
+
+/// Waits until the message server has read something that ends with `ending`.
+priv fn World.has_heard(w: World, ending: str) -> bool {
+    loop {
+        match w.heard.recv_timeout(10_000_000_000) {
+            .Ok(heard) => if heard.ends_with(ending) { return true }
+            .Err(_) => return false
+        }
+    }
+}
+
+priv fn login_answer(error_code: u64) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    if error_code != 0 {
+        let error = std.bytes.Bytes.new()
+        push_number(mut error, 1, error_code)
+        push_bytes(mut payload, 3, error.view_of())
+    }
+    frame_bytes(LOGIN_RESPONSE, payload.view_of())
+}
+
+/// A message that says the library changed, sealed for `keys` with the older scheme.
+priv fn library_change(keys: Keys, id: str) -> std.bytes.Bytes needs { base.crypto.Native } fails { base.crypto.InvalidPoint, Undecryptable, base.crypto.InvalidKey } {
+    let theirs = Keys.generate()
+    let salt = base.crypto.random_bytes(SECRET_BYTES)
+    let secret = base.crypto.p256_ecdh(theirs.private_key, keys.public_key)?
+    let input_key = derive(keys.auth_secret, secret, "Content-Encoding: auth\0", 32)?
+    let key = derive(salt, input_key, legacy_info("aesgcm", keys.public_key, theirs.public_key).view_of(), 16)?
+    let nonce = derive(salt, input_key, legacy_info("nonce", keys.public_key, theirs.public_key).view_of(), 12)?
+    let cipher = base.crypto.AesGcm.new(key)?
+    defer base.crypto.AesGcm.release(move cipher)
+    let payload = std.bytes.Bytes.new()
+    for (name, value) in [("crypto-key", "dh=${std.enc.base64_str(theirs.public_key, .UrlNoPad)}"), ("encryption", "salt=${std.enc.base64_str(salt, .UrlNoPad)}")] {
+        let property = std.bytes.Bytes.new()
+        push_bytes(mut property, 1, name)
+        push_bytes(mut property, 2, value)
+        push_bytes(mut payload, 7, property.view_of())
+    }
+    push_bytes(mut payload, 21, cipher.seal(nonce, "", "\0\0{\"data\":{\"messageType\":\"LIBRARY_CHANGE\",\"changedIds\":\"[\\\"$id\\\"]\"}}"))
+    frame_bytes(DATA_MESSAGE, payload.view_of())
+}
+
+test "a new installation registers, listens and publishes what changed" {
+    provide { Real } {
+        with_world { w =>
+            scope {
+                let web = fork { w.web.answer(5, accept) }
+                let messages = fork { w.serve_messages([login_answer(0), frame_bytes(HEARTBEAT_PING, "")]) }
+                let worker = fork { w.work() }
+                let requests = std.tasks.Task.join_ok(move web)
+                let answered = w.has_heard("01021002")
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let seen = std.tasks.Task.join_ok(move messages)
+                assert answered
+                // The version and a login, the answer to the ping as the second frame, and the close.
+                assert seen.starts_with("2902") && seen.ends_with("010210020400")
+                assert requests[1].contains("app=org.chromium.linux&X-subtype=app&device=42&sender=1%202") && requests[1].contains("authorization: AidLogin 42:7")
+                assert requests[3].contains("/send/gcm-token") && requests[3].contains("FIS fis-token") && requests[3].contains("\"application_pub_key\":\"vapid\"")
+                assert requests[4].starts_with("POST /pns/registrations ") && requests[4].contains("authorization: GFNJWT token-of-user") && requests[4].contains("\"previousRegistrationTokens\":[]")
+                let .Some(saved) = w.saved() else { assert false; return }
+                assert saved.android_id == 42 && saved.security_token == 7 && saved.fcm_token == "fcm-token" && is_usable(saved, fingerprint_of(w.config(), "nvidia:user"))
+            }
+        }?
+    }
+}
+
+test "a saved registration is used again and changes are collected into one event" {
+    provide { Real } {
+        with_world { w =>
+            let saved = w.save_registration()
+            let frames: Vec<std.bytes.Bytes> = [login_answer(0), library_change(saved.keys, "a")?, library_change(Keys.generate(), "other")?, library_change(saved.keys, "b")?]
+            scope {
+                let messages = fork { w.serve_messages(frames) }
+                let worker = fork { w.work() }
+                let event = w.events.recv_timeout(10_000_000_000)
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let _ = std.tasks.Task.join_ok(move messages)
+                assert event is .Ok(found) && found == core_app.json.literal("{\"type\":\"event\",\"name\":\"account.push.changed\",\"payload\":{\"generation\":7,\"kind\":\"library\",\"changedIds\":[\"a\",\"b\"]}}")
+                assert w.events.try_recv().is_err() && w.saved() == .Some(saved)
+            }
+        }?
+    }
+}
+
+test "a refused login renews the registration of the same device" {
+    provide { Real } {
+        with_world { w =>
+            let old = w.save_registration()
+            scope {
+                let web = fork { w.web.answer(5, accept) }
+                let messages = fork {
+                    let first = w.serve_messages([login_answer(3)])
+                    (first, w.serve_messages([login_answer(0), frame_bytes(HEARTBEAT_PING, "")]))
+                }
+                let worker = fork { w.work() }
+                let requests = std.tasks.Task.join_ok(move web)
+                let answered = w.has_heard("01021002")
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let _ = std.tasks.Task.join_ok(move messages)
+                assert answered && (w.saved() ?? old).fcm_token == "fcm-token"
+                assert requests[0].contains("\u{10}*\"") && requests[4].contains("\"previousRegistrationTokens\":[\"old-token\"]")
+            }
+        }?
+    }
+}
+
+test "changes for an account that left are not published" {
+    provide { Real } {
+        with_world { w =>
+            let saved = w.save_registration()
+            let frames: Vec<std.bytes.Bytes> = [login_answer(0), library_change(saved.keys, "a")?, frame_bytes(HEARTBEAT_PING, "")]
+            scope {
+                let messages = fork { w.serve_messages(frames) }
+                let worker = fork { w.work() }
+                let answered = w.has_heard("01021003")
+                w.signed_in.with { mut current => current = .None }
+                let _ = std.tasks.Task.join_ok(move messages)
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                assert answered && w.events.try_recv().is_err()
+            }
+        }?
+    }
+}
+
+test "shutdown ends a wait for a silent server at once" {
+    provide { Real } {
+        with_world { w =>
+            let _ = w.save_registration()
+            scope {
+                let worker = fork { w.work() }
+                let silent = try w.messages.accept()
+                let started = std.sys.Clock.now()
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let reached = silent.is_ok()
+                if move silent is .Ok(stream) { base.net.Stream.close(move stream) }
+                assert reached
+                assert std.sys.Clock.now() - started < 2_000_000_000
+            }
+        }?
+    }
+}
+
+/// Sends a change every few milliseconds until the client leaves.
+priv fn World.serve_steadily(w: World, keys: Keys) needs { base.net.Online } {
+    let .Ok(stream) = move try w.messages.accept() else { return }
+    let seen = std.bytes.Bytes.new()
+    let deadline = base.net.Deadline.after(std.time.seconds(10))
+    let _ = try stream.read(mut seen, READ_BYTES, deadline, { => false })
+    let _ = try stream.write_all([MCS_VERSION], deadline, { => false })
+    let _ = try stream.write_all(login_answer(0).view_of(), deadline, { => false })
+    let sent: u64 = 0
+    while !deadline.passed() {
+        let change: Option<std.bytes.Bytes> = try library_change(keys, "$sent")
+        let .Some(bytes) = change else { break }
+        if (try stream.write_all(bytes.view_of(), deadline, { => false })).is_err() { break }
+        sent += 1
+        match try stream.read(mut seen, READ_BYTES, base.net.Deadline.after(std.time.millis(5)), { => false }) {
+            .Ok(.Data(_)) | .Err(.TimedOut) => {}
+            _ => break
+        }
+    }
+    base.net.Stream.close(move stream)
+}
+
+/// The changed ids of the next event.
+priv fn World.next_ids(w: World) -> core_app.json.Value {
+    match w.events.recv_timeout(8_000_000_000) { .Ok(event) => event.index("payload").index("changedIds").to_value(), .Err(_) => .Null }
+}
+
+test "changes that keep coming do not hold an event back" {
+    provide { Real } {
+        with_world { w =>
+            let saved = w.save_registration()
+            scope {
+                let messages = fork { w.serve_steadily(saved.keys) }
+                let worker = fork { w.work() }
+                let (first, second) = (w.next_ids(), w.next_ids())
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                std.tasks.Task.join_ok(move messages)
+                assert first.index_at(0).is_str("0") && second.index_at(0).is_str("${first.len()}")
+            }
+        }?
+    }
+}
+
+/// Answers as [[accept]] does, except that the first two device registrations are too large to read.
+priv fn accept_after_large(request: str, asked: std.sync.Atomic<u64>) -> str {
+    if !request.starts_with("POST /c2dm ") { return accept(request) }
+    let token = "token=${std.text.repeat("x", MAXIMUM_RESPONSE_BYTES)}"
+    match asked.fetch_add(1, .Relaxed) {
+        0 => "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n$token"
+        1 => "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n${std.text.fmt_hex_u64(token.len(), 1)}\r\n$token\r\n0\r\n\r\n"
+        _ => accept(request)
+    }
+}
+
+test "an answer of unknown length is given up once it is too large" {
+    provide { Real } {
+        with_world { w =>
+            let asked = std.sync.Atomic.new(0u64)
+            scope {
+                let web = fork { w.web.answer(9) { request => accept_after_large(request, asked) } }
+                let messages = fork { w.serve_messages([login_answer(0), frame_bytes(HEARTBEAT_PING, "")]) }
+                let worker = fork { w.work() }
+                let requests = std.tasks.Task.join_ok(move web)
+                let answered = w.has_heard("01021002")
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let _ = std.tasks.Task.join_ok(move messages)
+                assert answered && requests.len() == 9
+                for at in [0u64, 2, 4] { assert requests[at].starts_with("POST /checkin ") && requests[at + 1].starts_with("POST /c2dm ") }
+                assert requests[8].starts_with("POST /pns/")
+            }
+        }?
+    }
+}
+
+test "a server that never finishes the handshake is given up and tried again" {
+    provide { Real } {
+        with_world { w =>
+            let _ = w.save_registration()
+            let config = w.config()
+            // This server does not speak TLS.
+            config.endpoints.messages_port = w.web.port
+            // `localhost` may be `::1` first, and the next address is tried after 300 ms.
+            config.timing.connect_ms = 1_000
+            w.registry.want(.Some(config))
+            scope {
+                let worker = fork { w.work() }
+                let first = try w.web.accept()
+                let second = try w.web.accept()
+                w.registry.shutdown()
+                std.tasks.Task.join_ok(move worker)
+                let reached = first.is_ok() && second.is_ok()
+                if move first is .Ok(stream) { base.net.Stream.close(move stream) }
+                if move second is .Ok(stream) { base.net.Stream.close(move stream) }
+                assert reached
+            }
+        }?
+    }
+}
+
+priv fn PushRegistry.wants(p: PushRegistry) -> str {
+    p.wanted.with { mut wanted => match wanted { .Some(config) => "${config.provider_id} ${config.device_id} ${config.identity.project_id}", .None => "nothing" } }
+}
+
+test "what to listen for follows the account and the file" {
+    provide { Real } {
+        std.r#test.with_temp_dir("opennow-push") { dir =>
+            let p = PushRegistry.new(dir)?
+            defer PushRegistry.release(move p)
+            let bundled = bundled_config("", "").identity.project_id
+            p.reconcile(.None, "device")
+            assert p.wants() == "nothing"
+            p.reconcile(.Some(who("user")), "device")
+            assert p.wants() == "nvidia device $bundled"
+            p.reconcile(.Some(core_gfn.gfn.AccountIdentity { provider_idp_id: "alliance", ..who("user") }), "device")
+            assert p.wants() == "alliance device $bundled"
+            p.reconcile(.None, "device")
+            assert p.wants() == "nothing"
+            core_services.files.write(core_services.files.join(dir, FILE_NAME), "{\"enabled\":false}")?
+            p.reconcile(.Some(who("user")), "device")
+            assert p.wants() == "nothing"
+        }?
+    }
+}

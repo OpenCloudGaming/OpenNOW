@@ -1,0 +1,144 @@
+/// `accounts.json`: who is signed in on this device, without any secret.
+namespace core_app.credential_vault
+
+@derive(Eq)
+priv struct SavedIdentity {
+    user_id: str
+    display_name: str
+    email: Option<str>
+    avatar_url: Option<str>
+    membership_tier: str
+    provider_code: str
+    provider_name: Option<str>
+    provider_idp_id: Option<str>
+    needs_sign_in: bool
+}
+
+@derive(Eq)
+priv struct Metadata {
+    active_user_id: Option<str> = .None
+    accounts: Vec<SavedIdentity> = []
+    /// Accounts signed out here whose secrets may still have to be removed.
+    suppressed: Vec<str> = []
+    /// Accounts whose Electron sessions must never come back.
+    legacy_discarded: Vec<str> = []
+}
+
+priv fn some_text(text: str, keep: bool) -> Option<str> { if keep { .Some(text.clone()) } else { .None } }
+
+priv fn identity_of(session: core_gfn.gfn.AuthSession) -> SavedIdentity {
+    let name = session.provider.display_name
+    let idp = session.provider.idp_id
+    SavedIdentity {
+        user_id: session.user.user_id.clone()
+        display_name: session.user.display_name.clone()
+        email: session.user.email.clone()
+        avatar_url: session.user.avatar_url.clone()
+        membership_tier: session.user.membership_tier.clone()
+        provider_code: session.provider.code.clone()
+        provider_name: some_text(name, !core_app.text.trim(name).is_empty())
+        provider_idp_id: some_text(idp, !idp.is_empty())
+        needs_sign_in: false
+    }
+}
+
+priv fn identity_members(identity: SavedIdentity) -> Members {
+    let m = members()
+    add_text(mut m, "userId", identity.user_id)
+    add_text(mut m, "displayName", identity.display_name)
+    add(mut m, "email", core_app.json.opt_string(identity.email))
+    add(mut m, "avatarUrl", core_app.json.opt_string(identity.avatar_url))
+    add_text(mut m, "membershipTier", identity.membership_tier)
+    add_text(mut m, "providerCode", identity.provider_code)
+    add_if_text(mut m, "providerName", identity.provider_name)
+    add_if_text(mut m, "providerIdpId", identity.provider_idp_id)
+    add(mut m, "needsSignIn", core_app.json.bool(identity.needs_sign_in))
+    m
+}
+
+/// What the shell sees of an account.
+priv fn identity_value(identity: SavedIdentity) -> core_app.json.Value {
+    let m = identity_members(identity)
+    core_app.json.Object.from_pairs(move m.names, move m.values).into_value()
+}
+
+priv fn identity_from(at: core_app.json.Ref) -> SavedIdentity fails { Misshapen } {
+    need_object(at)?
+    SavedIdentity {
+        user_id: need_text(at.index("userId"))?
+        display_name: need_text(at.index("displayName"))?
+        email: text_if_any(at.index("email"))?
+        avatar_url: text_if_any(at.index("avatarUrl"))?
+        membership_tier: need_text(at.index("membershipTier"))?
+        provider_code: need_text(at.index("providerCode"))?
+        provider_name: text_if_any(at.index("providerName"))?
+        provider_idp_id: text_if_any(at.index("providerIdpId"))?
+        needs_sign_in: flag_or_false(at.index("needsSignIn"))?
+    }
+}
+
+priv fn flag_or_false(at: core_app.json.Ref) -> bool fails { Misshapen } {
+    if at.get().is_none() { return false }
+    match at.as_bool() { .Some(flag) => flag, .None => fail Misshapen {} }
+}
+
+priv fn texts_or_none(at: core_app.json.Ref) -> Vec<str> fails { Misshapen } {
+    let out: Vec<str> = []
+    if at.get().is_none() { return out }
+    if !at.is_array() { fail Misshapen {} }
+    for i in 0..at.len() { out.push(need_text(at.index_at(i))?) }
+    out
+}
+
+priv fn metadata_from(at: core_app.json.Ref) -> Metadata fails { Misshapen } {
+    need_object(at)?
+    let listed = at.index("accounts")
+    if !listed.is_array() { fail Misshapen {} }
+    let accounts: Vec<SavedIdentity> = []
+    for i in 0..listed.len() { accounts.push(identity_from(listed.index_at(i))?) }
+    Metadata {
+        active_user_id: text_if_any(at.index("activeUserId"))?
+        accounts
+        suppressed: texts_or_none(at.index("suppressed"))?
+        legacy_discarded: texts_or_none(at.index("legacyDiscarded"))?
+    }
+}
+
+/// The file's text, laid out as serde_json's pretty printer does.
+priv fn metadata_text(metadata: Metadata) -> str {
+    let accounts: Vec<str> = []
+    for identity in metadata.accounts {
+        let m = identity_members(identity)
+        let lines: Vec<str> = []
+        for i in 0..m.names.len() { lines.push("      \"${m.names[i]}\": ${m.values[i].to_text()}") }
+        accounts.push("    {\n${std.text.join(lines, ",\n")}\n    }")
+    }
+    let active = core_app.json.opt_string(metadata.active_user_id).to_text()
+    "{\n  \"activeUserId\": $active,\n  \"accounts\": ${pretty_list(accounts)},\n  \"suppressed\": ${pretty_texts(metadata.suppressed)},\n  \"legacyDiscarded\": ${pretty_texts(metadata.legacy_discarded)}\n}"
+}
+
+priv fn pretty_texts(texts: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    for text in texts { lines.push("    ${core_app.json.string(text).to_text()}") }
+    pretty_list(lines)
+}
+
+priv fn pretty_list(lines: Vec<str>) -> str {
+    if lines.is_empty() { return "[]" }
+    "[\n${std.text.join(lines, ",\n")}\n  ]"
+}
+
+priv fn contains(ids: Vec<str>, user_id: str) -> bool {
+    for id in ids { if id == user_id { return true } }
+    false
+}
+
+/// The accounts to try at start, the active one first.
+priv fn candidate_user_ids(metadata: Metadata) -> Vec<str> {
+    let ids: Vec<str> = []
+    if metadata.active_user_id is .Some(active) { if !active.is_empty() { ids.push(active.clone()) } }
+    for account in metadata.accounts {
+        if !account.user_id.is_empty() && !contains(ids, account.user_id) { ids.push(account.user_id.clone()) }
+    }
+    ids
+}

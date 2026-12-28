@@ -1,0 +1,80 @@
+/// Audio settings and the Opus packets a session takes.
+namespace platform_linux
+
+@derive(Copy, Eq, Show)
+pub enum AudioBackend { PipeWire, Alsa }
+
+@derive(Copy, Eq, Show)
+pub enum AudioBackendPreference { PipeWireThenAlsa, AlsaThenPipeWire, PipeWireOnly, AlsaOnly }
+
+@derive(Eq)
+pub struct AudioConfig {
+    pub sample_rate: u32
+    pub channels: u8
+    pub queue_depth: u64
+    pub preference: AudioBackendPreference
+    pub alsa_device: str
+    /// `pipewire:` or `alsa:` and a device name, or empty for the system default.
+    pub output_device: str
+}
+
+pub fn AudioConfig.default() -> AudioConfig {
+    AudioConfig {
+        sample_rate: 48_000
+        channels: 2
+        queue_depth: 12
+        preference: .PipeWireThenAlsa
+        alsa_device: "default"
+        output_device: ""
+    }
+}
+
+/// The device name after `prefix` in `output_device`, or `.None` when another backend owns it.
+fn AudioConfig.output_name(c: AudioConfig, prefix: str) -> Option<str> {
+    if !c.output_device.starts_with(prefix) { return .None }
+    .Some(c.output_device[prefix.len()..c.output_device.len()].clone())
+}
+
+pub fn AudioConfig.validate(c: AudioConfig) fails { Error } {
+    if !c.output_device.is_empty() {
+        let name = c.output_name("pipewire:") ?? (c.output_name("alsa:") ?? "")
+        if !valid_device_id(c.output_device) || name.is_empty() {
+            fail Error.invalid("Audio output device must be a valid pipewire: or alsa: identifier")
+        }
+    }
+    if !(c.sample_rate is 8_000 | 12_000 | 16_000 | 24_000 | 48_000) {
+        fail Error.invalid("Opus sample rate ${c.sample_rate} is unsupported")
+    }
+    if !(c.channels is 1 | 2) { fail Error.invalid("Opus audio must be mono or stereo") }
+    if c.queue_depth == 0 || c.queue_depth > 256 {
+        fail Error.invalid("audio queue depth must be between 1 and 256")
+    }
+    if is_blank(c.alsa_device) { fail Error.invalid("ALSA device name cannot be empty") }
+}
+
+priv fn is_blank(text: str) -> bool {
+    for c in text.chars() { if !std.text.is_whitespace(c) { return false } }
+    true
+}
+
+/// Whether `id` can name an audio output device.
+fn valid_device_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 1024 && !std.bytes.of_str(id).contains(0)
+}
+
+pub const MAX_OPUS_PACKET: u64 = 1275
+
+@derive(Eq)
+pub struct AudioPacket { pub data: Vec<u8>, pub rtp_timestamp: u32, pub clock_rate_hz: u32, pub ssrc: u32 }
+
+pub fn AudioPacket.new(move data: Vec<u8>, rtp_timestamp: u32, clock_rate_hz: u32, ssrc: u32) -> AudioPacket fails { Error } {
+    let packet = AudioPacket { data, rtp_timestamp, clock_rate_hz, ssrc }
+    packet.validate()?
+    packet
+}
+
+pub fn AudioPacket.validate(p: AudioPacket) fails { Error } {
+    if p.data.is_empty() { fail Error.invalid("Opus packet is empty") }
+    if p.data.len() > MAX_OPUS_PACKET { fail Error.invalid("Opus packet exceeds the maximum packet size") }
+    if p.clock_rate_hz == 0 { fail Error.invalid("Opus RTP clock rate cannot be zero") }
+}

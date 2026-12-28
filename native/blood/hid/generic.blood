@@ -1,0 +1,483 @@
+/// Passing allowlisted wheels, sticks and panels through as they are: which of them one session has
+/// registered with the remote PC, and how to let go of one safely.
+///
+/// A device ID the remote PC hands out stays unusable until the detach that retired it has been
+/// sent, so output meant for an old device can never reach its replacement.
+namespace hid
+
+pub const MAX_GENERIC_SOURCES: u64 = 8
+pub const MAX_GENERIC_INTERFACES: u64 = 16
+priv const FIRST_REQUEST_ID: u16 = 10
+priv const LAST_REQUEST_ID: u16 = 254
+
+@derive(Eq)
+pub struct GenericDevice {
+    pub slot: u8
+    pub incarnation: u64
+    pub vendor: u16
+    pub product: u16
+    pub revision: u16
+    pub interfaces: Vec<GenericInterface>
+}
+
+@derive(Eq)
+pub struct GenericInterface {
+    pub number: u8
+    pub descriptor: Vec<u8>
+}
+
+@derive(Eq)
+pub struct GenericReport {
+    pub slot: u8
+    pub incarnation: u64
+    pub interface: u8
+    pub operation: u8
+    pub error: bool
+    pub bytes: Vec<u8>
+}
+
+@derive(Eq)
+pub struct GenericOutput {
+    pub slot: u8
+    pub incarnation: u64
+    pub interface: u8
+    pub operation: u8
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum GenericError {
+    InvalidSlot
+    InvalidIncarnation
+    DuplicateSlot
+    DuplicateInterface
+    TooManyInterfaces
+    DescriptorTooLarge
+    NotAllowlisted
+    StaleSource
+    UnknownInterface
+    InvalidOperation
+    InvalidPayload
+    Unbound
+    Inactive
+    Overflow
+    Faulted
+}
+
+pub fn GenericError.message(e: GenericError) -> str {
+    let name = match e {
+        .InvalidSlot => "InvalidSlot"
+        .InvalidIncarnation => "InvalidIncarnation"
+        .DuplicateSlot => "DuplicateSlot"
+        .DuplicateInterface => "DuplicateInterface"
+        .TooManyInterfaces => "TooManyInterfaces"
+        .DescriptorTooLarge => "DescriptorTooLarge"
+        .NotAllowlisted => "NotAllowlisted"
+        .StaleSource => "StaleSource"
+        .UnknownInterface => "UnknownInterface"
+        .InvalidOperation => "InvalidOperation"
+        .InvalidPayload => "InvalidPayload"
+        .Unbound => "Unbound"
+        .Inactive => "Inactive"
+        .Overflow => "Overflow"
+        .Faulted => "Faulted"
+    }
+    "generic HID: $name"
+}
+
+priv fn has_interface(d: GenericDevice, number: u8) -> bool {
+    for entry in d.interfaces { if entry.number == number { return true } }
+    false
+}
+
+priv fn validate_inventory(devices: [GenericDevice]) fails { GenericError } {
+    let slots: u64 = 0
+    for device in devices {
+        if device.slot >= MAX_GENERIC_SOURCES { fail GenericError.InvalidSlot }
+        if device.incarnation == 0 { fail GenericError.InvalidIncarnation }
+        let one: u64 = 1
+        let bit = one << device.slot
+        if slots & bit != 0 { fail GenericError.DuplicateSlot }
+        slots |= bit
+        if !generic_hid_allowed(device.vendor, device.product) { fail GenericError.NotAllowlisted }
+        if device.interfaces.is_empty() || device.interfaces.len() > MAX_GENERIC_INTERFACES { fail GenericError.TooManyInterfaces }
+        for at in 0..device.interfaces.len() {
+            let number = device.interfaces[at].number
+            if number == std.u8.MAX { fail GenericError.UnknownInterface }
+            for earlier in 0..at { if device.interfaces[earlier].number == number { fail GenericError.DuplicateInterface } }
+            if device.interfaces[at].descriptor.len() > MAX_DESCRIPTOR_BYTES { fail GenericError.DescriptorTooLarge }
+        }
+    }
+}
+
+priv fn validate_operation(operation: u8, bytes: [u8], output: bool) fails { GenericError } {
+    if operation > 4 { fail GenericError.InvalidOperation }
+    if bytes.is_empty() || bytes.len() > MAX_REPORT_BYTES { fail GenericError.InvalidPayload }
+    if output && (operation == 2 || operation == 3) {
+        if bytes.len() != 3 { fail GenericError.InvalidPayload }
+        let requested = bytes[1].to_u64() | (bytes[2].to_u64() << 8)
+        if requested == 0 || requested > MAX_REPORT_BYTES { fail GenericError.InvalidPayload }
+    }
+}
+
+/// A refused control request answers with no payload; every other report carries one.
+priv fn validate_report(report: GenericReport) fails { GenericError } {
+    if report.error && report.operation >= 1 && report.operation <= 4 && report.bytes.is_empty() { return }
+    validate_operation(report.operation, report.bytes, false)?
+}
+
+@derive(Eq)
+pub enum GenericOutbound {
+    Attach { request_id: u8, device: GenericDevice }
+    Detach(u8)
+    Report { device_id: u8, interface: u8, operation: u8, error: bool, bytes: Vec<u8>, slot: u8, incarnation: u64, release: bool }
+}
+
+@derive(Copy, Eq)
+priv enum Admission {
+    Dormant
+    AwaitingDetach(u8)
+    Pending(u8)
+    Admitted(u8)
+    Refused
+}
+
+@derive(Copy, Eq, Show)
+pub enum GenericAdmission {
+    Pending
+    Admitted
+    Declined
+}
+
+@derive(Copy, Eq, Show)
+pub struct GenericAdmissionStatus {
+    pub slot: u8
+    pub incarnation: u64
+    pub admission: GenericAdmission
+}
+
+priv struct ParsedInterface {
+    number: u8
+    descriptor: ReportDescriptor
+}
+
+/// `forwarded` holds the last input report sent for each interface and report ID, keyed so that it
+/// is walked in that order. `detach_fallback` means a report cannot be let go bit by bit, so the
+/// whole device is detached instead.
+priv struct Source {
+    device: GenericDevice
+    admission: Admission
+    descriptors: Vec<ParsedInterface>
+    forwarded: std.BTreeMap<u16, Vec<u8>>
+    detach_fallback: bool
+}
+
+priv fn hex4(value: u16) -> str { std.enc.hex_str([(value >> 8).to_u8(), value.to_u8()]) }
+
+priv fn device_name(d: GenericDevice) -> str { "${hex4(d.vendor)}:${hex4(d.product)}" }
+
+priv fn new_source(move device: GenericDevice, admission: Admission) -> Source needs { std.sys.Stdio } {
+    let descriptors: Vec<ParsedInterface> = []
+    for interface in device.interfaces {
+        match move (try ReportDescriptor.parse(interface.descriptor)) {
+            .Ok(descriptor) => descriptors.push(ParsedInterface { number: interface.number, descriptor })
+            .Err(_) => {}
+        }
+    }
+    let detach_fallback = descriptors.len() != device.interfaces.len()
+    if detach_fallback {
+        std.sys.Stdio.eprintln("generic HID ${device_name(device)} slot ${device.slot}: descriptor unavailable or unsafe; capture release will detach")
+    }
+    Source { device, admission, descriptors, forwarded: std.BTreeMap.new(), detach_fallback }
+}
+
+priv fn descriptor_at(s: Source, interface: u8) -> Option<u64> {
+    for at in 0..s.descriptors.len() { if s.descriptors[at].number == interface { return .Some(at) } }
+    .None
+}
+
+/// Lets go of every report this device has forwarded, or detaches it when that cannot be done.
+priv fn release_source(mut s: Source, mut out: Vec<GenericOutbound>) needs { std.sys.Stdio } {
+    let .Admitted(device_id) = s.admission else { return }
+    let start = out.len()
+    if !s.detach_fallback {
+        for entry in s.forwarded.entries_cloned() {
+            let interface = (entry.0 >> 8).to_u8()
+            let released: Option<Vec<u8>> = .None
+            if descriptor_at(s, interface) is .Some(at) { released = (try s.descriptors[at].descriptor.release(entry.1)).ok() }
+            match move released {
+                .Some(bytes) => out.push(.Report {
+                    device_id, interface, operation: 0, error: false, bytes, slot: s.device.slot, incarnation: s.device.incarnation, release: true
+                })
+                .None => {
+                    s.detach_fallback = true
+                    std.sys.Stdio.eprintln("generic HID slot ${s.device.slot}: report cannot be safely released; detaching")
+                    break
+                }
+            }
+        }
+    }
+    if s.detach_fallback {
+        out.truncate(start)
+        out.push(.Detach(device_id))
+        s.admission = .AwaitingDetach(device_id)
+        s.forwarded.clear()
+    }
+}
+
+/// `sent` is where in the send order the attach left, once it has.
+@derive(Copy)
+priv enum Request {
+    Pending { slot: u8, incarnation: u64, sent: Option<u64> }
+    RetiredPending
+    Tombstone
+}
+
+pub struct GenericSession {
+    priv generation: u64
+    /// Kept in slot order.
+    priv sources: Vec<Source>
+    priv requests: Map<u8, Request>
+    priv used_device_ids: Set<u8>
+    priv retired_server_ids_eligible: Map<u8, u64>
+    priv send_order: u64
+    priv next_request: u16
+    priv capture: bool
+    priv cleanup: std.BTreeSet<u8>
+}
+
+pub fn GenericSession.new(generation: u64) -> GenericSession {
+    GenericSession {
+        generation
+        sources: []
+        requests: Map.new()
+        used_device_ids: Set.new()
+        retired_server_ids_eligible: Map.new()
+        send_order: 0
+        next_request: FIRST_REQUEST_ID
+        capture: false
+        cleanup: std.BTreeSet.new()
+    }
+}
+
+pub fn GenericSession.generation(s: GenericSession) -> u64 { s.generation }
+
+pub fn GenericSession.admission(s: GenericSession, device: GenericDevice) -> GenericAdmission {
+    let .Some(at) = source_at(s, device.slot) else { return .Pending }
+    if s.sources[at].device != device { return .Pending }
+    match s.sources[at].admission {
+        .Admitted(_) => .Admitted
+        .Refused => .Declined
+        .Dormant | .AwaitingDetach(_) | .Pending(_) => .Pending
+    }
+}
+
+priv fn source_at(s: GenericSession, slot: u8) -> Option<u64> {
+    for at in 0..s.sources.len() { if s.sources[at].device.slot == slot { return .Some(at) } }
+    .None
+}
+
+priv fn admitted_at(s: GenericSession, device_id: u8) -> Option<u64> {
+    for at in 0..s.sources.len() { if s.sources[at].admission == .Admitted(device_id) { return .Some(at) } }
+    .None
+}
+
+priv fn insert_source(mut s: GenericSession, move source: Source) {
+    s.sources.push(move source)
+    s.sources.sort_by { a, b => a.device.slot.cmp(b.device.slot) }
+}
+
+priv fn attach_source(mut s: GenericSession, slot: u8, mut out: Vec<GenericOutbound>) needs { std.sys.Stdio } {
+    let .Some(at) = source_at(s, slot) else { return }
+    if s.sources[at].admission != .Dormant || !s.capture { return }
+    if s.next_request > LAST_REQUEST_ID {
+        s.sources[at].admission = .Refused
+        std.sys.Stdio.eprintln("generic HID slot $slot: registration IDs exhausted; a new session is required")
+        return
+    }
+    let request_id = s.next_request.to_u8()
+    s.next_request += 1
+    s.sources[at].admission = .Pending(request_id)
+    s.requests.insert(request_id, Request.Pending { slot, incarnation: s.sources[at].device.incarnation, sent: .None })
+    out.push(.Attach { request_id, device: s.sources[at].device.clone() })
+}
+
+priv fn retire_source(mut s: GenericSession, slot: u8, mut out: Vec<GenericOutbound>) needs { std.sys.Stdio } {
+    let .Some(at) = source_at(s, slot) else { return }
+    let source = s.sources.remove(at) catch { NotFound {} => return }
+    if source.admission is .Pending(request_id) {
+        let sent = s.requests.get_cloned(request_id) is .Some(.Pending { sent: .Some(_), .. })
+        s.requests.insert(request_id, if sent { Request.RetiredPending } else { Request.Tombstone })
+    }
+    release_source(mut source, mut out)
+    if source.admission is .Admitted(device_id) { out.push(.Detach(device_id)) }
+}
+
+priv fn push_cleanup(mut s: GenericSession, mut out: Vec<GenericOutbound>) {
+    s.cleanup.for_each { device_id => out.push(.Detach(device_id)) }
+    s.cleanup.clear()
+}
+
+/// Brings the session in line with the devices present, and says what to send for it.
+pub fn GenericSession.reconcile(mut s: GenericSession, inventory: [GenericDevice], capture_active: bool) -> Vec<GenericOutbound> needs { std.sys.Stdio } {
+    let out: Vec<GenericOutbound> = []
+    push_cleanup(mut s, mut out)
+    if (try validate_inventory(inventory)).is_err() {
+        retire_every_source(mut s, mut out)
+        return out
+    }
+    let removed: Vec<u8> = []
+    for source in s.sources {
+        let present = false
+        for device in inventory { if device == source.device { present = true } }
+        if !present { removed.push(source.device.slot) }
+    }
+    for slot in removed { retire_source(mut s, slot, mut out) }
+    change_capture(mut s, capture_active, mut out)
+    for device in inventory {
+        if source_at(s, device.slot).is_none() { insert_source(mut s, new_source(device.clone(), .Dormant)) }
+        attach_source(mut s, device.slot, mut out)
+    }
+    out
+}
+
+pub fn GenericSession.release_all(mut s: GenericSession) -> Vec<GenericOutbound> needs { std.sys.Stdio } {
+    let out: Vec<GenericOutbound> = []
+    for source in mut s.sources { release_source(mut source, mut out) }
+    out
+}
+
+pub fn GenericSession.set_capture(mut s: GenericSession, active: bool) -> Vec<GenericOutbound> needs { std.sys.Stdio } {
+    let out: Vec<GenericOutbound> = []
+    change_capture(mut s, active, mut out)
+    out
+}
+
+priv fn change_capture(mut s: GenericSession, active: bool, mut out: Vec<GenericOutbound>) needs { std.sys.Stdio } {
+    if s.capture == active { return }
+    s.capture = active
+    if !active {
+        for source in mut s.sources { release_source(mut source, mut out) }
+        return
+    }
+    let slots = [source.device.slot for source in s.sources]
+    for slot in slots { attach_source(mut s, slot, mut out) }
+}
+
+/// Takes the remote PC's answer to an attach. Answers to requests never sent, already answered or
+/// abandoned change nothing except which IDs still need detaching.
+pub fn GenericSession.handle_response(mut s: GenericSession, request_id: u8, control: u8, _opaque: u32, device_id: u8) needs { std.sys.Stdio } {
+    let .Some(request) = s.requests.get_cloned(request_id) else { return }
+    if request is .Tombstone || request is .Pending { sent: .None, .. } { return }
+    s.requests.insert(request_id, Request.Tombstone)
+    let valid = control == 1 && device_id >= FIRST_REQUEST_ID && device_id <= LAST_REQUEST_ID
+    let active_id = admitted_at(s, device_id).is_some()
+    let .Pending { slot, incarnation, sent: .Some(sent_order) } = request else {
+        if valid && !active_id {
+            let _ = s.used_device_ids.insert(device_id)
+            let _ = s.cleanup.insert(device_id)
+        }
+        return
+    }
+    let eligible = s.retired_server_ids_eligible.get_cloned(device_id)
+    let not_yet_free = match eligible { .Some(detach_order) => detach_order > sent_order, .None => true }
+    let reused_id = (s.used_device_ids.contains(device_id) && not_yet_free) || s.cleanup.contains(device_id)
+    let .Some(at) = source_at(s, slot) else { return }
+    if s.sources[at].device.incarnation != incarnation || s.sources[at].admission != .Pending(request_id) { return }
+    let accepted = valid && !active_id && !reused_id
+    let next: Admission = .Refused
+    if accepted {
+        let _ = s.used_device_ids.insert(device_id)
+        let _ = s.retired_server_ids_eligible.remove(device_id)
+        next = .Admitted(device_id)
+    } else if valid && !active_id {
+        if eligible.is_some() && !s.cleanup.contains(device_id) {
+            next = .Dormant
+        } else {
+            let _ = s.cleanup.insert(device_id)
+            next = .AwaitingDetach(device_id)
+        }
+    }
+    let verdict = if accepted { "accepted" } else { "refused" }
+    std.sys.Stdio.eprintln("generic HID ${device_name(s.sources[at].device)} slot $slot: registration $verdict")
+    if accepted && !s.capture && s.sources[at].detach_fallback {
+        let _ = s.cleanup.insert(device_id)
+        next = .AwaitingDetach(device_id)
+    }
+    s.sources[at].admission = next
+}
+
+pub fn GenericSession.report(s: GenericSession, move report: GenericReport) -> Option<GenericOutbound> {
+    if (try validate_report(report)).is_err() || !s.capture { return .None }
+    let at = source_at(s, report.slot)?
+    let .Admitted(device_id) = s.sources[at].admission else { return .None }
+    if s.sources[at].device.incarnation != report.incarnation || !has_interface(s.sources[at].device, report.interface) { return .None }
+    let GenericReport { slot, incarnation, interface, operation, error, bytes } = move report
+    .Some(.Report { device_id, interface, operation, error, bytes, slot, incarnation, release: false })
+}
+
+/// Records that `outbound` really left. Only then does an attach expect an answer, a detached ID
+/// become free again, or a report need letting go.
+pub fn GenericSession.sent(mut s: GenericSession, outbound: GenericOutbound) needs { std.sys.Stdio } {
+    match outbound {
+        .Detach(device_id) => {
+            if admitted_at(s, device_id).is_some() { return }
+            if s.used_device_ids.contains(device_id) {
+                s.send_order += 1
+                s.retired_server_ids_eligible.insert(device_id, s.send_order)
+            }
+            let _ = s.cleanup.remove(device_id)
+            for source in mut s.sources { if source.admission == .AwaitingDetach(device_id) { source.admission = .Dormant } }
+        }
+        .Attach { request_id, device } => {
+            if s.requests.get_cloned(request_id) is .Some(.Pending { slot, incarnation, sent: .None }) && slot == device.slot && incarnation == device.incarnation {
+                s.send_order += 1
+                s.requests.insert(request_id, Request.Pending { slot, incarnation, sent: .Some(s.send_order) })
+            }
+        }
+        .Report { device_id, interface, operation, error, bytes, slot, incarnation, .. } => {
+            if operation != 0 || error { return }
+            let .Some(at) = source_at(s, slot) else { return }
+            if s.sources[at].device.incarnation != incarnation || s.sources[at].admission != .Admitted(device_id) { return }
+            let id: Option<u8> = .None
+            if descriptor_at(s.sources[at], interface) is .Some(parsed) { id = (try s.sources[at].descriptors[parsed].descriptor.report_id(bytes)).ok() }
+            if id is .Some(report_id) {
+                s.sources[at].forwarded.insert((interface.to_u16() << 8) | report_id.to_u16(), bytes.clone())
+            } else if !s.sources[at].detach_fallback {
+                s.sources[at].detach_fallback = true
+                std.sys.Stdio.eprintln("generic HID slot $slot: report does not match its descriptor; capture release will detach")
+            }
+        }
+    }
+}
+
+/// Gives up on a device after a bounded queue overflowed. It stays refused until it is replugged.
+pub fn GenericSession.fault(mut s: GenericSession, slot: u8, incarnation: u64) -> Vec<GenericOutbound> needs { std.sys.Stdio } {
+    let out: Vec<GenericOutbound> = []
+    let .Some(at) = source_at(s, slot) else { return out }
+    if s.sources[at].device.incarnation != incarnation { return out }
+    std.sys.Stdio.eprintln("generic HID slot $slot: retiring source after a bounded input/output failure")
+    let device = s.sources[at].device.clone()
+    retire_source(mut s, slot, mut out)
+    insert_source(mut s, new_source(move device, .Refused))
+    out
+}
+
+pub fn GenericSession.output(s: GenericSession, device_id: u8, interface: u8, operation: u8, bytes: [u8]) -> Option<GenericOutput> {
+    if (try validate_operation(operation, bytes, true)).is_err() || !s.capture { return .None }
+    let at = admitted_at(s, device_id)?
+    if !has_interface(s.sources[at].device, interface) { return .None }
+    .Some(GenericOutput { slot: s.sources[at].device.slot, incarnation: s.sources[at].device.incarnation, interface, operation, bytes: bytes.to_vec() })
+}
+
+pub fn GenericSession.retire_all(mut s: GenericSession) -> Vec<GenericOutbound> needs { std.sys.Stdio } {
+    let out: Vec<GenericOutbound> = []
+    push_cleanup(mut s, mut out)
+    retire_every_source(mut s, mut out)
+    out
+}
+
+priv fn retire_every_source(mut s: GenericSession, mut out: Vec<GenericOutbound>) needs { std.sys.Stdio } {
+    let slots = [source.device.slot for source in s.sources]
+    for slot in slots { retire_source(mut s, slot, mut out) }
+}

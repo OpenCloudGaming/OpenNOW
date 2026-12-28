@@ -1,0 +1,53 @@
+/// Datagrams in and out, mirroring `str0m::net`.
+namespace webrtc.net
+
+pub const DATAGRAM_MTU_TARGET: u64 = 1150
+pub const DATAGRAM_MTU_WARN: u64 = 1280
+
+@derive(Copy, Eq, Hash)
+pub enum Protocol { Udp, Tcp, SslTcp, Tls }
+
+@derive(Copy, Eq, Hash)
+pub enum TcpType { Active, Passive, So }
+
+pub fn Protocol.as_text(p: Protocol) -> str {
+    match p { .Udp => "udp", .Tcp => "tcp", .SslTcp => "ssltcp", .Tls => "tls" }
+}
+
+pub fn Protocol.parse(s: str) -> Option<Protocol> {
+    if s.eq_ignore_ascii_case("udp") { .Some(.Udp) }
+    else if s.eq_ignore_ascii_case("tcp") { .Some(.Tcp) }
+    else if s.eq_ignore_ascii_case("ssltcp") { .Some(.SslTcp) }
+    else if s.eq_ignore_ascii_case("tls") { .Some(.Tls) }
+    else { .None }
+}
+
+pub fn TcpType.as_text(t: TcpType) -> str {
+    match t { .Active => "active", .Passive => "passive", .So => "so" }
+}
+
+pub fn TcpType.parse(s: str) -> Option<TcpType> {
+    if s.eq_ignore_ascii_case("active") { .Some(.Active) }
+    else if s.eq_ignore_ascii_case("passive") { .Some(.Passive) }
+    else if s.eq_ignore_ascii_case("so") { .Some(.So) }
+    else { .None }
+}
+
+impl std.Show for Protocol { fn show(x: Protocol, mut s: str) { s.push(x.as_text()) } }
+impl std.Show for TcpType { fn show(x: TcpType, mut s: str) { s.push(x.as_text()) } }
+
+/// A datagram to send.
+pub struct Transmit {
+    pub proto: Protocol
+    pub source: std.sys.SocketAddr
+    pub destination: std.sys.SocketAddr
+    pub contents: Vec<u8>
+}
+
+/// A datagram that arrived. `contents` is owned by the caller and only read here.
+pub struct Receive {
+    pub proto: Protocol
+    pub source: std.sys.SocketAddr
+    pub destination: std.sys.SocketAddr
+    pub contents: Vec<u8>
+}

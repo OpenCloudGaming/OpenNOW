@@ -1,0 +1,209 @@
+/// Public queue data for NVIDIA zones, and which zone to recommend.
+namespace core_gfn.queue_servers
+
+const MAX_ENTRIES: u64 = 256
+const MAX_ZONES: u64 = 128
+const MAX_AGE_SECONDS: u64 = 900
+const MAX_CLOCK_SKEW_SECONDS: u64 = 60
+const HIGH_PING_MS: u64 = 100
+
+priv struct Location {
+    zone_id: str
+    title: str
+    area: str
+    queue_position: u64
+    eta_ms: Option<u64>
+    last_updated: u64
+    ping_ms: Option<u64>
+    streaming_base_url: str
+    alternate_count: u64
+}
+
+priv fn queue_error(message: str) -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.new("queue_servers_failed", message)
+}
+
+/// The streaming URL of an NVIDIA zone such as `NP-LAX-03`; `None` for any other text, alliance
+/// zones included, so queue data can never choose another host.
+pub fn zone_url(zone: str) -> Option<str> {
+    let parts = zone.split("-")
+    if parts.len() != 3 || parts[0] != "NP" { return .None }
+    let site: [u8] = parts[1]
+    let number: [u8] = parts[2]
+    if site.len() < 3 || site.len() > 8 || number.len() != 2 { return .None }
+    if !std.text.is_ascii_upper(site[0]) { return .None }
+    for b in site { if !std.text.is_ascii_upper(b) && !std.text.is_ascii_digit(b) { return .None } }
+    for b in number { if !std.text.is_ascii_digit(b) { return .None } }
+    .Some("https://${std.text.ascii_lower_str(zone)}.cloudmatchbeta.nvidiagrid.net/")
+}
+
+priv fn payload_data(payload: core_app.json.Value) -> view core_app.json.Object from { payload } fails { core_gfn.gfn.ServiceError } {
+    if !payload.index("status").is_true() { fail queue_error("Queue data did not report success") }
+    let .Some(found) = payload.get("data") else { fail queue_error("Queue data is missing its data object") }
+    let .Some(data) = found.as_object() else { fail queue_error("Queue data is missing its data object") }
+    if data.len() > MAX_ENTRIES { fail queue_error("Queue data contains too many entries") }
+    data
+}
+
+/// Trimmed text of a sensible length without control characters.
+priv fn label(value: core_app.json.Ref) -> Option<str> {
+    let .Some(raw) = value.as_str() else { return .None }
+    let text = core_services.text.trim(raw).to_owned()
+    if text.is_empty() || text.len() > 128 { return .None }
+    for c in text.chars() { if core_services.text.is_control(c) { return .None } }
+    .Some(text)
+}
+
+priv fn continent(code: str) -> str {
+    match code {
+        "US" => "North America"
+        "CA" => "Canada"
+        "EU" => "Europe"
+        "JP" => "Japan"
+        "KR" => "South Korea"
+        "THAI" => "Southeast Asia"
+        "MY" => "Malaysia"
+        _ => code.clone()
+    }
+}
+
+/// The fresh, usable NVIDIA zones of a queue payload, named by the mapping when it has them.
+priv fn parse_zones(queue: core_app.json.Value, mapping: core_app.json.Value, now: u64) -> Vec<Location> fails { core_gfn.gfn.ServiceError } {
+    let data = payload_data(queue)?
+    let named = (try payload_data(mapping)).is_ok()
+    let zones: Vec<Location> = []
+    for i in 0..data.len() {
+        let zone_id = data.key_at(i).to_owned()
+        let raw = data.value_at(i)
+        let .Some(streaming_base_url) = zone_url(zone_id) else { continue }
+        let entry: core_app.json.Value = if named { mapping.index("data").index(zone_id).to_value() } else { .Null }
+        if entry.index("nuked").is_true() { continue }
+        let .Some(queue_position) = raw.index("QueuePosition").as_u64() else { continue }
+        let .Some(last_updated) = raw.index("Last Updated").as_u64() else { continue }
+        let .Some(area) = label(raw.index("Region")) else { continue }
+        if last_updated == 0 || last_updated > now.saturating_add(MAX_CLOCK_SKEW_SECONDS)
+            || now.saturating_sub(last_updated) > MAX_AGE_SECONDS { continue }
+        zones.push(Location {
+            title: label(entry.index("title")) ?? zone_id.clone()
+            area: label(entry.index("region")) ?? continent(area)
+            zone_id: move zone_id
+            queue_position
+            eta_ms: raw.index("eta").as_u64()
+            last_updated
+            ping_ms: .None
+            streaming_base_url: move streaming_base_url
+            alternate_count: 0
+        })
+    }
+    if zones.len() > MAX_ZONES { fail queue_error("Queue data contains too many usable zones") }
+    if zones.is_empty() { fail queue_error("Queue data has no fresh usable NVIDIA zones") }
+    zones
+}
+
+priv fn score(zone: Location, max_ping: u64, max_queue: u64) -> f64 {
+    0.75 * (zone.ping_ms ?? max_ping).to_f64() / max_ping.to_f64() + 0.25 * zone.queue_position.to_f64() / max_queue.to_f64()
+}
+
+/// Whether `a` comes before `b` by ping, then queue, then zone.
+priv fn is_nearer(a: Location, b: Location) -> bool {
+    match (a.ping_ms, b.ping_ms) {
+        (.Some(x), .Some(y)) => if x != y { return x < y }
+        (.None, .Some(_)) => return true
+        (.Some(_), .None) => return false
+        (.None, .None) => ()
+    }
+    if a.queue_position != b.queue_position { return a.queue_position < b.queue_position }
+    a.zone_id < b.zone_id
+}
+
+/// The index of the zone to use: mostly by ping and partly by queue, but by ping alone when even
+/// the winner is far away. Zones without a ping only count while none has one.
+priv fn best(zones: Vec<Location>) -> u64 {
+    let measured = zones.any({ zone => zone.ping_ms.is_some() })
+    let max_ping: u64 = 1
+    let max_queue: u64 = 1
+    for zone in zones {
+        if measured && zone.ping_ms.is_none() { continue }
+        max_ping = std.num.max(max_ping, zone.ping_ms ?? 1)
+        max_queue = std.num.max(max_queue, zone.queue_position)
+    }
+    let selected: Option<u64> = .None
+    let nearest: Option<u64> = .None
+    for i in 0..zones.len() {
+        if measured && zones[i].ping_ms.is_none() { continue }
+        if selected is .Some(at) {
+            let new = score(zones[i], max_ping, max_queue)
+            let old = score(zones[at], max_ping, max_queue)
+            if new < old || (new == old && is_nearer(zones[i], zones[at])) { selected = .Some(i) }
+        } else { selected = .Some(i) }
+        if nearest is .Some(at) {
+            if is_nearer(zones[i], zones[at]) { nearest = .Some(i) }
+        } else { nearest = .Some(i) }
+    }
+    let winner = selected ?? 0
+    if (zones[winner].ping_ms ?? 0) > HIGH_PING_MS { nearest ?? winner } else { winner }
+}
+
+priv fn location_value(location: Location) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("zoneId", core_app.json.string(location.zone_id))
+        .with("title", core_app.json.string(location.title))
+        .with("region", core_app.json.string(location.area))
+        .with("queuePosition", core_app.json.u64(location.queue_position))
+        .with("etaMs", opt_u64(location.eta_ms))
+        .with("lastUpdated", core_app.json.u64(location.last_updated))
+        .with("pingMs", opt_u64(location.ping_ms))
+        .with("streamingBaseUrl", core_app.json.string(location.streaming_base_url))
+        .with("alternateCount", core_app.json.u64(location.alternate_count))
+        .into_value()
+}
+
+priv fn opt_u64(value: Option<u64>) -> core_app.json.Value {
+    match value { .Some(n) => core_app.json.u64(n), .None => .Null }
+}
+
+/// One entry per area and title, the recommended one first and the rest by name.
+priv fn locations(move zones: Vec<Location>) -> core_app.json.Value {
+    zones.sort_by { a, b =>
+        match a.area.cmp(b.area) {
+            .Equal => match a.title.cmp(b.title) { .Equal => a.zone_id.cmp(b.zone_id), other => other }
+            other => other
+        }
+    }
+    let primaries: Vec<Location> = []
+    let from: u64 = 0
+    while from < zones.len() {
+        let to = from + 1
+        while to < zones.len() && zones[to].area == zones[from].area && zones[to].title == zones[from].title { to += 1 }
+        let group = zones.slice(from, to)
+        let primary = group[best(group)].clone()
+        primary.alternate_count = group.len() - 1
+        primaries.push(move primary)
+        from = to
+    }
+    let recommended: Option<u64> = if primaries.is_empty() { .None } else { .Some(best(primaries)) }
+    let values: Vec<core_app.json.Value> = []
+    if recommended is .Some(first) { values.push(location_value(primaries[first])) }
+    for i in 0..primaries.len() { if recommended != .Some(i) { values.push(location_value(primaries[i])) } }
+    let recommended_id: core_app.json.Value = match recommended { .Some(first) => core_app.json.string(primaries[first].zone_id), .None => .Null }
+    core_app.json.Object.new()
+        .with("locations", core_app.json.array(move values))
+        .with("recommendedZoneId", move recommended_id)
+        .into_value()
+}
+
+/// The answer to `queue.servers.list` for downloaded queue data. `measure` returns one ping per
+/// streaming URL, in order.
+pub fn rank(
+    queue: core_app.json.Value
+    mapping: core_app.json.Value
+    now: u64
+    measure: Vec<str> -> Vec<Option<u64>>
+) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let zones = parse_zones(queue, mapping, now)?
+    let urls: Vec<str> = []
+    for zone in zones { urls.push(zone.streaming_base_url.clone()) }
+    let pings = measure(urls)
+    for i in 0..zones.len() { zones[i].ping_ms = pings[i] }
+    locations(move zones)
+}

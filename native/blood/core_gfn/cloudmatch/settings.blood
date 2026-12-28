@@ -1,0 +1,59 @@
+/// Settings an allocation actually uses, as opposed to the ones the person saved.
+namespace core_gfn.cloudmatch
+
+priv fn webrtc_compatibility_enabled(settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession) -> bool {
+    let provider = core_services.text.trim(auth.provider.code)
+    let mode = settings.index("webrtcCompatibilityMode")
+    if mode.is_str("on") { return true }
+    if mode.is_str("off") { return false }
+    if mode.is_str("auto") {
+        return !auth.provider.idp_id.is_empty() && !provider.is_empty() && !provider.eq_ignore_ascii_case("NVIDIA")
+    }
+    settings.index("allianceWebrtcCompatibility").is_true()
+}
+
+/// The settings narrowed to what the chosen transport can carry.
+pub fn allocation_settings(settings: core_app.json.Value, auth: core_gfn.gfn.AuthSession) -> core_app.json.Value {
+    let enabled = webrtc_compatibility_enabled(settings, auth)
+    let out = settings.clone()
+    out.set("allianceWebrtcCompatibility", core_app.json.bool(enabled))
+    if !enabled { return out }
+    let hevc = codec_wire(setting_string(settings, "codec", "auto")) == 2
+    let color = settings.index("colorQuality")
+    let ten_bit = hevc && (color.is_str("10bit_420") || color.is_str("10bit_444"))
+    let (width, height) = parse_resolution(setting_string(settings, "resolution", "1920x1080"))
+    let fps = settings.index("fps").as_u64() ?? 0
+    out.set("codec", core_app.json.string(if hevc { "h265" } else { "h264" }))
+    out.set("colorQuality", core_app.json.string(if ten_bit { "10bit_420" } else { "8bit_420" }))
+    out.set("enableHdr", core_app.json.bool(false))
+    out.set("nativeHdrSupported", core_app.json.bool(false))
+    out.set("microphoneMode", core_app.json.string("disabled"))
+    out.set("enableCloudGsync", core_app.json.bool(false))
+    out.set("nativeCloudGsyncMode", core_app.json.string("disabled"))
+    if !hevc && (width > 1920 || height > 1080) { out.set("resolution", core_app.json.string("1920x1080")) }
+    out.set("fps", core_app.json.u64(std.num.clamp(if fps > 0 { fps } else { 60 }, 30, if hevc { 360 } else { 60 })))
+    out
+}
+
+/// Turns HDR off for one session when the launched variant lists its features without HDR.
+pub fn catalog_hdr_settings(settings: core_app.json.Value, runtime: core_app.json.Value, variant: core_app.json.Value) -> core_app.json.Value {
+    let display_hdr = match runtime.get("nativeHdrSupported") {
+        .Some(value) => value.is_true()
+        .None => settings.index("nativeHdrSupported").is_true()
+    }
+    let out = settings.clone()
+    let .Some(features) = variant.index("features").as_array() else { return out }
+    let declares_hdr = features.any({ feature => feature.is_str("hdr") })
+    if setting_bool(settings, "enableHdr", false) && display_hdr && !declares_hdr {
+        out.set("enableHdr", core_app.json.bool(false))
+        out.set("hdrDowngrade", core_app.json.string("game-unsupported"))
+    }
+    out
+}
+
+priv fn resolved_cloud_gsync(settings: core_app.json.Value) -> bool {
+    let mode = settings.index("nativeCloudGsyncMode")
+    if mode.is_str("disabled") { return false }
+    if mode.is_str("forced") { return true }
+    setting_bool(settings, "enableCloudGsync", false)
+}

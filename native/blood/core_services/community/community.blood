@@ -1,0 +1,171 @@
+/// Queue times, server names and proxies from the community services.
+namespace core_services.community
+
+const QUEUE_URL: str = "https://api.printedwaste.com/gfn/queue/"
+const SERVER_MAPPING_URL: str = "https://remote.printedwaste.com/config/GFN_SERVERID_TO_REGION_MAPPING"
+const PROVISION_URL: str = "https://opennow-proxy-production.up.railway.app/api/public/proxy"
+const COMMUNITY_PROXY_HOST: str = "altaria.proxy.rlwy.net"
+const COMMUNITY_PROXY_PORT: u16 = 51_545
+const MAXIMUM_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
+const RETRY_DELAY_MS: u64 = 1_500
+
+pub struct CommunityService { priv client: base.http.Client }
+
+pub fn CommunityService.new() -> CommunityService needs { base.net.Online, std.sys.Env } fails { core_app.Failure } {
+    let options = base.http.Options {
+        connect_timeout: .Some(std.time.seconds(8))
+        timeout: .Some(std.time.seconds(45))
+        idle_timeout: std.time.seconds(30)
+    }
+    CommunityService { client: base.http.Client.new(options) catch { error => fail core_app.Failure.new(error.message()) } }
+}
+
+pub fn CommunityService.release(move c: CommunityService) needs { base.net.Online } {
+    let CommunityService { client } = move c
+    base.http.Client.release(move client)
+}
+
+pub fn CommunityService.queue(c: CommunityService) -> core_app.json.Value needs { base.net.Online } fails { core_app.Failure } {
+    normalize_queue(get_json(c, QUEUE_URL)?)?
+}
+
+pub fn CommunityService.server_mapping(c: CommunityService) -> core_app.json.Value needs { base.net.Online } fails { core_app.Failure } {
+    normalize_server_mapping(get_json(c, SERVER_MAPPING_URL)?)?
+}
+
+/// A proxy for this device, as `{"proxyUrl": ..}`.
+pub fn CommunityService.provision_proxy(c: CommunityService, client_id: str) -> core_app.json.Value
+    needs { base.net.Online } fails { core_app.Failure } {
+    provision_from(c, PROVISION_URL, client_id)?
+}
+
+priv fn provision_from(c: CommunityService, url: str, client_id: str) -> core_app.json.Value
+    needs { base.net.Online } fails { core_app.Failure } {
+    if client_id.len() < 16 || client_id.len() > 128 { fail core_app.Failure.new("Stable device identity is invalid") }
+    let answer = provision_request(c, url, client_id)?
+    if answer.status is 408 | 425 | 429 | 500 | 502 | 503 | 504 {
+        std.sys.Clock.sleep(std.time.millis(RETRY_DELAY_MS.to_i64()))
+        answer = provision_request(c, url, client_id)?
+    }
+    if answer.status < 200 || answer.status >= 300 { fail core_app.Failure.new("Community proxy provision failed (${answer.status})") }
+    if answer.too_large { fail core_app.Failure.new("Community proxy response exceeded the size limit") }
+    proxy_from(answer.body)?
+}
+
+/// The proxy named by a provision answer, as a URL or as credentials for the community host.
+priv fn proxy_from(body: Option<str>) -> core_app.json.Value fails { core_app.Failure } {
+    let parsed: Option<core_app.json.Value> = try core_app.json.parse_str(body ?? "")
+    let payload = parsed ?? .Null
+    let valid = payload.is_object()
+    for key in ["proxyUrl", "username", "password"] {
+        if !payload.index(key).is_null() && !payload.index(key).is_string() { valid = false }
+    }
+    if !valid { fail core_app.Failure.new("Community proxy provision returned invalid JSON") }
+    let url = if payload.index("proxyUrl").is_string() {
+        normalize_community_proxy_url(payload.index("proxyUrl").str_or(""))?
+    } else {
+        if !payload.index("username").is_string() || !payload.index("password").is_string() {
+            fail core_app.Failure.new("Community proxy response omitted credentials")
+        }
+        build_community_proxy_url(payload.index("username").str_or(""), payload.index("password").str_or(""))?
+    }
+    core_app.json.Object.new().with("proxyUrl", core_app.json.string(url)).into_value()
+}
+
+priv struct Answer {
+    status: u16
+    too_large: bool
+    /// `.None` when it could not be read to the end.
+    body: Option<str>
+}
+
+priv fn read_answer(move response: base.http.Response) -> Answer needs { base.net.Online } {
+    let status = response.status
+    if (response.content_length() ?? 0) > MAXIMUM_RESPONSE_BYTES {
+        base.http.Response.release(move response)
+        return Answer { status, too_large: true, body: .None }
+    }
+    let body: Option<str> = try base.http.Response.text(move response)
+    Answer { status, too_large: false, body }
+}
+
+priv fn get_json(c: CommunityService, url: str) -> core_app.json.Value needs { base.net.Online } fails { core_app.Failure } {
+    let request = base.http.Request.get(url)
+    request.timeout(std.time.seconds(7))
+    request.header("user-agent", "opennow/${core_app.version.APPLICATION_VERSION}")
+    request.header("accept", "application/json")
+    let answer = read_answer(move c.client.send(request) catch {
+        _ => fail core_app.Failure.new("Community service is unavailable right now")
+    })
+    if answer.status < 200 || answer.status >= 300 { fail core_app.Failure.new("Community service returned HTTP ${answer.status}") }
+    if answer.too_large { fail core_app.Failure.new("Community response exceeded the size limit") }
+    core_app.json.parse_str(answer.body ?? "") catch { _ => fail core_app.Failure.new("Community service returned invalid JSON") }
+}
+
+priv fn provision_request(c: CommunityService, url: str, client_id: str) -> Answer needs { base.net.Online } fails { core_app.Failure } {
+    let request = base.http.Request.post(url)
+    request.header("user-agent", "OpenNOW-DesktopClient/${core_app.version.APPLICATION_VERSION}")
+    request.header("accept", "application/json")
+    request.json(core_app.json.Object.new().with("clientId", core_app.json.string(client_id)).into_value().to_text())
+    read_answer(move c.client.send(request) catch {
+        _ => fail core_app.Failure.new("Community proxy provisioning is unavailable right now")
+    })
+}
+
+/// The `data` object of an answer whose `status` is true.
+priv fn data_object(payload: core_app.json.Value, context: str) -> core_app.json.Object fails { core_app.Failure } {
+    if !payload.index("status").is_true() { fail core_app.Failure.new("$context returned status:false") }
+    payload.index("data").to_value().into_object() ?? fail core_app.Failure.new("$context response omitted its data object")
+}
+
+/// The zones with a position, an update time and a region. The rest are dropped.
+pub fn normalize_queue(payload: core_app.json.Value) -> core_app.json.Value fails { core_app.Failure } {
+    let data = data_object(payload, "PrintedWaste queue")?
+    let zones = core_app.json.Object.new()
+    for i in 0..data.len() {
+        let zone = data.value_at(i)
+        let place = zone.index("Region").str_or("")
+        let (position, updated) = (zone.index("QueuePosition").as_f64(), zone.index("Last Updated").as_f64())
+        if place.is_empty() || position.is_none() || updated.is_none() { continue }
+        let normalized = core_app.json.Object.new()
+            .with("QueuePosition", core_app.json.f64(position ?? 0.0))
+            .with("Last Updated", core_app.json.f64(updated ?? 0.0))
+            .with("Region", core_app.json.string(place))
+        if zone.index("eta").as_f64() is .Some(eta) { normalized.put("eta", core_app.json.f64(eta)) }
+        zones.put(data.key_at(i).to_owned(), normalized.into_value())
+    }
+    if zones.is_empty() { fail core_app.Failure.new("PrintedWaste queue returned no valid zones") }
+    zones.into_value()
+}
+
+/// The known fields of each server, where they have the right type.
+pub fn normalize_server_mapping(payload: core_app.json.Value) -> core_app.json.Value fails { core_app.Failure } {
+    let data = data_object(payload, "PrintedWaste server mapping")?
+    let zones = core_app.json.Object.new()
+    for i in 0..data.len() {
+        let zone = data.value_at(i)
+        if !zone.is_object() { continue }
+        let normalized = core_app.json.Object.new()
+        for key in ["title", "region"] { if zone.index(key).is_string() { normalized.put(key, zone.index(key).to_value()) } }
+        for key in ["is4080Server", "is5080Server", "nuked"] { if zone.index(key).is_bool() { normalized.put(key, zone.index(key).to_value()) } }
+        zones.put(data.key_at(i).to_owned(), normalized.into_value())
+    }
+    zones.into_value()
+}
+
+pub fn build_community_proxy_url(username: str, password: str) -> str fails { core_app.Failure } {
+    if username.is_empty() { fail core_app.Failure.new("Community proxy response omitted credentials") }
+    let login = core_services.text.percent_encode(username, core_services.text.USERINFO)
+    if !password.is_empty() { login.push(":${core_services.text.percent_encode(password, core_services.text.USERINFO)}") }
+    "http://$login@$COMMUNITY_PROXY_HOST:$COMMUNITY_PROXY_PORT/"
+}
+
+/// Accepts only the community host, with a user name and password and nothing after them.
+pub fn normalize_community_proxy_url(raw: str) -> str fails { core_app.Failure } {
+    let url = std.url.parse(raw) catch { _ => fail core_app.Failure.new("Community proxy returned an invalid URL") }
+    let trusted = url.scheme == "http" && url.host == COMMUNITY_PROXY_HOST && url.port == .Some(COMMUNITY_PROXY_PORT)
+    let complete = !url.username().is_empty() && !url.password().is_empty()
+    let bare = (url.path.is_empty() || url.path == "/") && url.query.is_none() && url.fragment.is_none()
+    if !trusted || !complete || !bare { fail core_app.Failure.new("Community proxy returned an invalid URL") }
+    url.href()
+}

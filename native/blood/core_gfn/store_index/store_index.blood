@@ -1,0 +1,383 @@
+/// Compact local title/facet index. Full game records stay in the page cache; only the selected
+/// page is materialized for Qt or the command palette.
+namespace core_gfn.store_index
+
+const MAX_ENTRIES: u64 = 12000
+const MAX_PAGES: u64 = 100
+const MAX_PAGE_GAMES: u64 = 60
+const MAX_TOKENS: u64 = 8
+const MAX_FILTER_BYTES: u64 = 256
+const TYPO_CHARS: u64 = 64
+const OWNED_BONUS: u32 = 300
+
+priv struct Entry {
+    id: str
+    title: str
+    words: Vec<str>
+    acronym: str
+    owned: bool
+    genres: Vec<str>
+    stores: Vec<str>
+    categories: Vec<str>
+    /// The cache key of the page holding the game, and where in that page it is.
+    key: core_app.json.Value
+    pointer: str
+}
+
+pub struct StoreIndex {
+    priv entries: Vec<Entry>
+    priv identities: Map<str, u64>
+    pub categories: Vec<core_app.json.Value>
+    pub complete: bool
+    pub next_upstream: str
+    pub pages: u64
+}
+
+pub fn StoreIndex.new() -> StoreIndex {
+    StoreIndex { entries: [], identities: Map.new(), categories: [], complete: false, next_upstream: "", pages: 0 }
+}
+
+/// Lowercase words of letters and digits, one space apart.
+priv fn normalized(text: str) -> str {
+    let lower = core_gfn.text.to_lowercase(text)
+    let out = ""
+    let gap = false
+    let at: u64 = 0
+    while at < lower.len() {
+        let decoded = std.text.decode_char(lower, at)
+        let next = at + decoded.len
+        if std.text.is_alphanumeric(decoded.c) {
+            if gap && !out.is_empty() { out.push(" ") }
+            gap = false
+            out.push(lower[at..next])
+        } else { gap = true }
+        at = next
+    }
+    out
+}
+
+priv fn strings(value: core_app.json.Ref) -> Vec<str> {
+    let out: Vec<str> = []
+    if !value.is_array() { return out }
+    for i in 0..value.len() {
+        if value.index_at(i).as_str() is .Some(text) { out.push(text.to_owned()) }
+    }
+    out
+}
+
+priv fn holds(items: Vec<str>, text: str) -> bool {
+    for item in items { if item == text { return true } }
+    false
+}
+
+priv fn holds_ignoring_case(items: Vec<str>, text: str) -> bool {
+    for item in items { if std.text.eq_ignore_ascii_case(item, text) { return true } }
+    false
+}
+
+priv fn add_once(mut items: Vec<str>, text: str) { if !holds(items, text) { items.push(text.clone()) } }
+
+pub fn StoreIndex.add(mut index: StoreIndex, game: core_app.json.Value, key: core_app.json.Value, pointer: str, category: Option<str>) {
+    let id = game.index("id").str_or("")
+    if id.is_empty() { return }
+    if index.identities.get_view(id) is .Some(known) {
+        let at: u64 = known.to_owned()
+        if category is .Some(name) { add_once(mut index.entries[at].categories, name) }
+        return
+    }
+    if index.entries.len() >= MAX_ENTRIES { return }
+    let title = normalized(game.index("title").str_or(""))
+    let words: Vec<str> = if title.is_empty() { [] } else { title.split(" ") }
+    let acronym = ""
+    for word in words { acronym.push(word[..std.text.decode_char(word, 0).len]) }
+    let categories = strings(game.index("storeCategories"))
+    if category is .Some(name) { add_once(mut categories, name) }
+    if game.index("freeToPlay").is_true() || game.index("storeFree").is_true()
+        || core_gfn.text.to_uppercase(game.index("playType").str_or("")).contains("FREE") {
+        add_once(mut categories, "free")
+    }
+    let state = normalized(game.index("playabilityState").str_or(""))
+    if state.contains("coming") || state.contains("unreleased") { add_once(mut categories, "coming") }
+    for tech in strings(game.index("nvidiaTech")) {
+        if core_gfn.text.to_lowercase(tech).contains("rtx") { add_once(mut categories, "rtx") }
+    }
+    let stores = strings(game.index("availableStores"))
+    let variants = game.index("variants")
+    if variants.is_array() {
+        for i in 0..variants.len() {
+            if variants.index_at(i).index("store").as_str() is .Some(store) { add_once(mut stores, store.to_owned()) }
+        }
+    }
+    index.identities.insert(id.clone(), index.entries.len())
+    index.entries.push(Entry {
+        id: move id
+        title: move title
+        words: move words
+        acronym: move acronym
+        owned: game.index("isInLibrary").is_true() || game.index("storeOwned").is_true()
+        genres: strings(game.index("genres"))
+        stores: move stores
+        categories: move categories
+        key: key.clone()
+        pointer: pointer.clone()
+    })
+}
+
+/// The shared category a shelf's title places its games in.
+priv fn shelf_alias(title: str) -> Option<str> {
+    let lower = core_gfn.text.to_lowercase(title)
+    if lower.contains("thursday") || lower.contains("new") || lower.contains("recent") { return .Some("new") }
+    if lower.contains("rtx") { return .Some("rtx") }
+    if lower.contains("free") { return .Some("free") }
+    if lower.contains("coming") { return .Some("coming") }
+    .None
+}
+
+pub fn StoreIndex.add_panels(mut index: StoreIndex, panels: core_app.json.Value, key: core_app.json.Value) {
+    let items = panels.index("items")
+    if !items.is_array() { return }
+    for p in 0..items.len() {
+        let sections = items.index_at(p).index("sections")
+        if !sections.is_array() { continue }
+        for s in 0..sections.len() {
+            let section = sections.index_at(s)
+            let games = section.index("games").as_array() ?? { continue }
+            if games.is_empty() { continue }
+            let category = "shelf:$p:$s"
+            let title = section.index("title").str_or("Games")
+            let alias = shelf_alias(title)
+            for g in 0..games.len() {
+                let pointer = "/items/$p/sections/$s/games/$g"
+                index.add(games[g], key, pointer, .Some(category.clone()))
+                if alias.is_some() { index.add(games[g], key, pointer, alias) }
+            }
+            index.categories.push(core_app.json.Object.new()
+                .with("id", core_app.json.string(category))
+                .with("label", core_app.json.string(title))
+                .with("count", core_app.json.u64(games.len()))
+                .into_value())
+        }
+    }
+}
+
+priv fn invalid_cursor() -> core_gfn.gfn.ServiceError {
+    core_gfn.gfn.ServiceError.invalid("Local Store cursor does not match its search and filters")
+}
+
+/// Where a cursor says to continue: how many matches were consumed, their digest and how many
+/// upstream pages were indexed then.
+priv struct Continuation {
+    offset: u64
+    digest: str
+    pages: u64
+}
+
+priv fn cursor_number(text: str, max: u64) -> u64 fails { core_gfn.gfn.ServiceError } {
+    let digits: [u8] = text
+    for b in digits { if b < '0' || b > '9' { fail invalid_cursor() } }
+    let number: Option<u64> = try std.num.parse_u64(text)
+    match number {
+        .Some(n) => if n <= max { n } else { fail invalid_cursor() }
+        .None => fail invalid_cursor()
+    }
+}
+
+priv fn parse_cursor(cursor: str, prefix: str) -> Continuation fails { core_gfn.gfn.ServiceError } {
+    if !cursor.starts_with(prefix) { fail invalid_cursor() }
+    let rest: str = cursor[prefix.len()..].clone()
+    let parts = rest.split(":")
+    if parts.len() != 3 || parts[1].len() != 64 { fail invalid_cursor() }
+    let digest: [u8] = parts[1]
+    for b in digest { if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { fail invalid_cursor() } }
+    Continuation { offset: cursor_number(parts[0], MAX_ENTRIES)?, digest: parts[1].clone(), pages: cursor_number(parts[2], MAX_PAGES)? }
+}
+
+priv fn filter_text(params: core_app.json.Value, name: str) -> str fails { core_gfn.gfn.ServiceError } {
+    let .Some(value) = params.get(name) else { return "" }
+    if value.as_str() is .Some(text) { if text.len() <= MAX_FILTER_BYTES { return text.to_owned() } }
+    fail core_gfn.gfn.ServiceError.invalid("Invalid local Store filter")
+}
+
+@derive(Copy)
+priv struct Match {
+    at: u64
+    score: u32
+}
+
+priv fn cursor_digest(index: StoreIndex, matches: Vec<Match>, count: u64) -> str needs { base.crypto.Native } {
+    let hasher = base.crypto.Hasher.new(.Sha256)
+    for i in 0..count {
+        let id: view str = index.entries[matches[i].at].id
+        let len = id.len()
+        let prefix: [u8; 8] = [0; 8]
+        for b in 0..8u64 { prefix[b] = (len >> (8 * b)).to_u8() }
+        hasher.update(prefix)
+        hasher.update(id)
+    }
+    hasher.finish_hex()
+}
+
+/// One page of matches. `read` loads the cached page stored under a key.
+pub fn StoreIndex.query(
+    index: StoreIndex
+    params: core_app.json.Value
+    read: core_app.json.Value -> Option<core_app.json.Value>
+) -> core_app.json.Value needs { base.crypto.Native, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    let page = core_gfn.store_catalog_page.PageRequest.parse(params)?
+    let query = normalized(page.search)
+    let genre = filter_text(params, "genre")?
+    let store = filter_text(params, "store")?
+    let category = filter_text(params, "categoryId")?
+    let fingerprint = base.crypto.sha256_hex(core_app.json.strings([query.clone(), genre.clone(), store.clone(), category.clone()]).to_vec())
+    let prefix = "local:${fingerprint[..16]}:"
+    let continuation: Option<Continuation> = .None
+    if !page.cursor.is_empty() { continuation = .Some(parse_cursor(page.cursor, prefix)?) }
+
+    let matches = index.find_matches(query, genre, store, category)
+    let offset: u64 = 0
+    let replace = false
+    if continuation is .Some(from) {
+        if from.pages > index.pages || from.offset > matches.len() || from.digest != cursor_digest(index, matches, from.offset) {
+            replace = true
+        } else { offset = from.offset }
+    }
+    let limit = std.num.min(page.limit, MAX_PAGE_GAMES)
+    let selected: Vec<core_app.json.Value> = []
+    let loaded: Map<str, Option<core_app.json.Value>> = Map.new()
+    for i in offset..std.num.min(offset + limit, matches.len()) {
+        let entry: view Entry = index.entries[matches[i].at]
+        let key = entry.key.to_text()
+        if !loaded.contains(key) { loaded.insert(key.clone(), read(entry.key)) }
+        match stored_game(loaded.get_view(key), entry) {
+            .Some(game) => selected.push(move game)
+            .None => fail core_gfn.gfn.ServiceError.new("store_cache_changed", "Saved Store data changed. Refresh the results.")
+        }
+    }
+    let facets: core_app.json.Value = if offset == 0 { index.facets() } else { .Null }
+    core_gfn.store_catalog_page.fetch_bounded_page(limit, { allowed =>
+        let count = std.num.min(selected.len(), allowed)
+        let next = offset + count
+        let local_more = next < matches.len()
+        let more = local_more || !index.complete
+        let next_cursor = if more { "$prefix$next:${cursor_digest(index, matches, next)}:${index.pages}" } else { "" }
+        let games: Vec<core_app.json.Value> = []
+        for i in 0..count { games.push(selected[i].clone()) }
+        .Ok(core_app.json.Object.new()
+            .with("games", core_app.json.array(move games))
+            .with("count", core_app.json.u64(count))
+            .with("totalCount", core_app.json.u64(matches.len()))
+            .with("catalogTotalCount", core_app.json.u64(index.entries.len()))
+            .with("hasNextPage", core_app.json.bool(more))
+            .with("nextCursor", core_app.json.string(next_cursor))
+            .with("replace", core_app.json.bool(replace))
+            .with("source", core_app.json.string("store-local"))
+            .with("cacheHit", core_app.json.bool(true))
+            .with("cacheComplete", core_app.json.bool(index.complete))
+            .with("localHasNextPage", core_app.json.bool(local_more))
+            .with("upstreamCoverage", core_app.json.string(if index.complete { "complete-traversal" } else { "partial" }))
+            .with("facetsSource", core_app.json.string("local-cache"))
+            .with("upstreamCursor", core_app.json.string(index.next_upstream))
+            .with("facets", facets.clone())
+            .into_value())
+    })?
+}
+
+/// The entry's game in its page, unless the page is gone or now holds something else there.
+priv fn stored_game(document: Option<view Option<core_app.json.Value>>, entry: Entry) -> Option<core_app.json.Value> {
+    let .Some(found) = document else { return .None }
+    match found {
+        .Some(page) => match page.pointer(entry.pointer) {
+            .Some(game) => if game.index("id").is_str(entry.id) { .Some(game.to_owned()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Matching entries in catalog order, or by descending score when there is a query.
+priv fn StoreIndex.find_matches(index: StoreIndex, query: str, genre: str, store: str, category: str) -> Vec<Match> {
+    let tokens: Vec<str> = if query.is_empty() { [] } else { query.split(" ") }
+    tokens.truncate(MAX_TOKENS)
+    let initials = query.replace(" ", "")
+    let any_category = category.is_empty() || category == "featured" || category == "all"
+    let matches: Vec<Match> = []
+    for at in 0..index.entries.len() {
+        let entry: view Entry = index.entries[at]
+        if !genre.is_empty() && !holds_ignoring_case(entry.genres, genre) { continue }
+        if !store.is_empty() && !holds_ignoring_case(entry.stores, store) { continue }
+        if !any_category && !holds(entry.categories, category) { continue }
+        if score(entry, query, initials, tokens) is .Some(found) { matches.push(Match { at, score: found }) }
+    }
+    if !query.is_empty() {
+        matches.sort_by { a, b => match b.score.cmp(a.score) { .Equal => a.at.cmp(b.at), other => other } }
+    }
+    matches
+}
+
+priv fn StoreIndex.facets(index: StoreIndex) -> core_app.json.Value {
+    let genres: Vec<str> = []
+    let stores: Vec<str> = []
+    for entry in index.entries {
+        for genre in entry.genres { add_once(mut genres, genre) }
+        for store in entry.stores { add_once(mut stores, store) }
+    }
+    genres.sort()
+    stores.sort()
+    core_app.json.Object.new()
+        .with("genres", core_app.json.strings(genres))
+        .with("stores", core_app.json.strings(stores))
+        .with("categories", core_app.json.array(index.categories.clone()))
+        .into_value()
+}
+
+priv fn score(entry: Entry, query: str, initials: str, tokens: Vec<str>) -> Option<u32> {
+    if query.is_empty() { return .Some(0) }
+    let bonus: u32 = if entry.owned { OWNED_BONUS } else { 0 }
+    if entry.title == query { return .Some(12000 + bonus) }
+    if entry.acronym == initials { return .Some(11000 + bonus) }
+    let total: u32 = if entry.title.starts_with(query) { 9000 } else if entry.title.contains(query) { 7000 } else { 4000 }
+    for token in tokens {
+        let best: u32 = 0
+        for word in entry.words { best = std.num.max(best, word_score(word, token)) }
+        if best == 0 { return .None }
+        total += best
+    }
+    .Some(total + bonus)
+}
+
+/// How well a title word answers a query token; zero when it does not.
+priv fn word_score(word: str, token: str) -> u32 {
+    if word == token { 300 }
+    else if word.starts_with(token) { 200 }
+    else if token.len() >= 3 && word.contains(token) { 100 }
+    else if token.len() >= 4 && one_typo(word, token) { 30 }
+    else { 0 }
+}
+
+priv fn leading_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() && out.len() < TYPO_CHARS {
+        let decoded = std.text.decode_char(s, at)
+        let c: u32 = decoded.c
+        out.push(c)
+        at += decoded.len
+    }
+    out
+}
+
+/// Bounded edit-distance-one matcher, including adjacent transpositions. It tolerates common
+/// typing errors without broad substring/subsequence noise.
+priv fn one_typo(left: str, right: str) -> bool {
+    let a = leading_chars(left)
+    let b = leading_chars(right)
+    let shorter = std.num.min(a.len(), b.len())
+    if std.num.max(a.len(), b.len()) - shorter > 1 { return false }
+    let first: u64 = 0
+    while first < shorter && a[first] == b[first] { first += 1 }
+    if first == shorter { return true }
+    if a.len() > b.len() { return a[first + 1..] == b[first..] }
+    if a.len() < b.len() { return a[first..] == b[first + 1..] }
+    a[first + 1..] == b[first + 1..]
+        || (first + 1 < a.len() && a[first] == b[first + 1] && a[first + 1] == b[first] && a[first + 2..] == b[first + 2..])
+}

@@ -1,0 +1,130 @@
+namespace core_app.update_apply
+
+priv const MAX_ENTRIES: u64 = 100_000
+priv const MAX_EXPANDED_BYTES: u64 = 12_884_901_888
+
+priv const TYPE_MASK: u32 = 0o170000
+priv const TYPE_LINK: u32 = 0o120000
+
+priv struct Link {
+    path: str
+    target: str
+}
+
+/// Unpacks a ZIP into the new directory `destination`, which is removed again when anything is refused.
+pub fn extract_zip(package: str, destination: str, allow_links: bool) needs { std.sys.Fs } fails { core_app.Failure } {
+    create_dir(destination)?
+    errdefer remove_quietly(destination)
+    let data = map_file(package)?
+    defer unmap(move data)
+    let entries = core_app.zip.read_directory(data.view_of()) catch { e => fail core_app.Failure.new("Invalid update ZIP: $e") }
+    if entries.len() > MAX_ENTRIES { fail core_app.Failure.new("Update archive has too many entries") }
+    let links = write_entries(entries, data.view_of(), destination, allow_links)?
+    if links.is_empty() { return }
+    if std.os.windows() { fail core_app.Failure.new("Update symlinks are unsupported on this platform") }
+    for link in links {
+        create_dir_all(parent(link.path, "Invalid symlink path")?)?
+        std.sys.Fs.symlink(link.target, link.path) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    }
+    let root = canonical(destination)?
+    for link in links {
+        let real = canonical(link.path) catch { e => fail core_app.Failure.new("Invalid update symlink: $e") }
+        if !is_within(real, root) { fail core_app.Failure.new("Update symlink escapes the package") }
+    }
+}
+
+priv fn write_entries(entries: [core_app.zip.Entry], data: [u8], destination: str, allow_links: bool) -> Vec<Link> needs { std.sys.Fs } fails { core_app.Failure } {
+    let seen: std.Set<str> = std.Set.new()
+    let expanded: u64 = 0
+    let links: Vec<Link> = []
+    for entry in entries {
+        let stored = entry.open(data)?
+        let relative = archive_path(entry.name_text())?
+        if !seen.insert(path_key(relative)) { fail core_app.Failure.new("Update archive contains duplicate paths") }
+        if entry.size > std.u64.MAX - expanded { fail core_app.Failure.new("Update archive size overflow") }
+        expanded += entry.size
+        if expanded > MAX_EXPANDED_BYTES || entry.size > MAXIMUM_UPDATE_BYTES {
+            fail core_app.Failure.new("Expanded update exceeds its size limit")
+        }
+        let mode = entry.mode ?? 0o100644
+        let output = join(destination, relative)
+        let kind = mode & TYPE_MASK
+        if kind == TYPE_LINK {
+            if !allow_links || entry.size > 4096 { fail core_app.Failure.new("Unsupported update archive symlink") }
+            let bytes = entry.decode(stored)?
+            let target = std.bytes.to_str(bytes) catch { std.Malformed => fail core_app.Failure.new("stream did not contain valid UTF-8") }
+            validate_link(relative, target)?
+            links.push(Link { path: output, target })
+            continue
+        }
+        if kind != 0 && kind != 0o040000 && kind != 0o100000 {
+            fail core_app.Failure.new("Update archive contains a special file")
+        }
+        if entry.is_directory() {
+            create_dir_all(output)?
+            continue
+        }
+        create_dir_all(parent(output, "Invalid archive path")?)?
+        write_new(output, entry, stored, if mode & 0o111 != 0 { 0o755 } else { 0o644 })?
+    }
+    links
+}
+
+priv fn write_new(path: str, entry: core_app.zip.Entry, stored: [u8], mode: u32) needs { std.sys.Fs } fails { core_app.Failure } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = entry.decode(stored)?
+    if bytes.len() != entry.size { fail core_app.Failure.new("Update ZIP entry has an invalid expanded size") }
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        if !std.os.windows() { std.sys.set_file_mode(fd, mode)? }
+    } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+}
+
+/// The path without its letter case, for finding two entries that would be one file on Windows or macOS.
+/// Rust's `to_lowercase` spells a final sigma differently; here all three sigmas are one letter.
+pub fn path_key(path: str) -> str {
+    std.text.lower(path.replace("\u{130}", "i\u{307}")).replace("\u{3c2}", "\u{3c3}")
+}
+
+/// The relative path an archive may write to, refusing what leaves the directory or means something else
+/// on Windows.
+priv fn archive_path(value: str) -> str fails { core_app.Failure } {
+    if value.is_empty() || value.contains("\\") || value.contains(":") || value.contains("\0") || value.starts_with("/") {
+        fail core_app.Failure.new("Unsafe update archive path")
+    }
+    let end = value.len()
+    while end > 0 && value.byte(end - 1) == '/' { end -= 1 }
+    let path = value[..end].clone()
+    for part in path.split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") || is_device_name(part) {
+            fail core_app.Failure.new("Unsafe update archive component")
+        }
+    }
+    path
+}
+
+/// Whether Windows opens a device for this name, whatever extension follows.
+priv fn is_device_name(part: str) -> bool {
+    let end: u64 = 0
+    while end < part.len() && part.byte(end) != '.' { end += 1 }
+    let stem = std.text.ascii_upper_str(part[..end].clone())
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" { return true }
+    stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.byte(3) >= '0' && stem.byte(3) <= '9'
+}
+
+priv fn validate_link(path: str, target: str) fails { core_app.Failure } {
+    if target.is_empty() || target.contains("\\") || target.contains(":") || target.contains("\0") || target.starts_with("/") {
+        fail core_app.Failure.new("Unsafe update symlink target")
+    }
+    let depth = components(path).len() - 1
+    for part in components(target) {
+        if part != ".." {
+            if part != "." { depth += 1 }
+            continue
+        }
+        if depth == 0 { fail core_app.Failure.new("Update symlink escapes the package") }
+        depth -= 1
+    }
+}

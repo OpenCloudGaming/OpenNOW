@@ -1,0 +1,24 @@
+/// The one program of this package: the Blood side of the comparisons with the Rust code. The first
+/// argument names the part. Blood lets only a package's `entry` provide a C library, so the parts
+/// cannot each have a `main`.
+namespace platform_linux.parity
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let part = if args.is_empty() { "" } else { args[0].clone() }
+    provide { std.Unsafe } { provide { platform_linux.Host } {
+        match part {
+            "audio" => platform_linux.parity.audio.run(),
+            "decoders" => platform_linux.parity.decoders.run(),
+            "frames" => platform_linux.parity.frames.run(),
+            "h264" => platform_linux.parity.h264.run(),
+            "mediacodec-smoke" => platform_linux.parity.smoke.run(args[1..]),
+            "vaapi" => platform_linux.vaapi_parity(),
+            "session" => platform_linux.parity.session.run(),
+            _ => {
+                std.sys.Stdio.eprintln("usage: parity audio|decoders|frames|h264|mediacodec-smoke|vaapi|session")
+                2
+            },
+        }
+    } }
+}

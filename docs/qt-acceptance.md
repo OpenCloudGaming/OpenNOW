@@ -265,7 +265,12 @@ budget) in case the rig's video streamer is still starting. Pure rejections
 still fail fast without retries. If no round yields a peer but the seat
 advertises a CloudMatch bundle peer, negotiation proceeds with it (logged as
 `video-peer-fallback`) instead of failing a seat whose signaling is otherwise
-healthy; without one, `missing-video-peer` remains the terminal negotiation
+healthy. When CloudMatch also maps each port on its own, as YES does, video
+(usage 2) keeps its own socket and the bundle goes to the port the offer's
+`clientBundlePortUsage` selects, by default UDP control (usage 1) and not
+BUNDLE (usage 17). That bundle runs without ICE (`bundle_ice=false`): the DTLS
+ClientHello is its first datagram, and no STUN is sent on that port. Without a
+bundle peer, `missing-video-peer` remains the terminal negotiation
 error, not a reason to repeatedly reclaim the same seat. Unsupported legacy
 transport is also terminal. Transient network failures retain the existing
 bounded session recovery.
@@ -563,8 +568,8 @@ that hotplug, stick drift and held navigation repeats do not emit fresh activity
 
 Run `ctest --test-dir build/opennow-qt -R qml-settings-motion --output-on-failure`
 for windowed/fullscreen and normal/reduced-motion coverage. These cases verify that
-Account activity-sharing and crash-report controls are visible with Advanced closed
-(without changing either preference), inline pickers and Advanced sections have
+the Account activity-sharing control is visible with Advanced closed
+(without changing the preference), inline pickers and Advanced sections have
 intermediate frames, rapid reversals settle at the correct height, and section/page
 changes finish fully opaque without fading the shell. Shortcuts must expand inline.
 Reduced motion must settle immediately. In the native app, also check resolution,

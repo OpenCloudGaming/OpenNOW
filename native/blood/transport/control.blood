@@ -1,0 +1,142 @@
+/// Control-channel messages the client sends. Each is a code, a length and a payload, little-endian.
+namespace transport
+
+pub const FRAME_ACK_CODE: u16 = 0x204
+pub const FRAME_PACING_CODE: u16 = 0x203
+pub const QOS_REPORT_CODE: u16 = 0x207
+pub const FRAME_INVALIDATION_CODE: u16 = 0x301
+pub const IDR_REQUEST_CODE: u16 = 0x302
+pub const NACK_V2_CODE: u16 = 0x317
+pub const MAX_NACK_PACKET_COUNT: u64 = 64
+
+pub const FRAME_ACK_PAYLOAD_LEN: u64 = 102
+pub const FRAME_PACING_PAYLOAD_LEN: u64 = 28
+pub const QOS_REPORT_PAYLOAD_LEN: u64 = 52
+pub const FRAME_INVALIDATION_PAYLOAD_LEN: u64 = 24
+pub const FRAME_PACING_INTERVAL_NS: u64 = 55_556_000
+pub const QOS_REPORT_INTERVAL_NS: u64 = 50_000_000
+const MINUS_ONE_F32: u32 = 0xbf80_0000
+
+/// An encoded message. [[NvstControlCommand.payload]] skips the header.
+@derive(Eq)
+pub struct NvstControlCommand { pub encoded: Vec<u8> }
+
+/// `payload_len` zero bytes behind a filled-in header.
+priv fn command(code: u16, payload_len: u64) -> NvstControlCommand requires payload_len <= 65_535 {
+    let encoded: Vec<u8> = Vec.filled(4 + payload_len, 0)
+    encoded.put_u16_le(0, code)
+    encoded.put_u16_le(2, payload_len.to_u16())
+    NvstControlCommand { encoded: move encoded }
+}
+
+pub fn NvstControlCommand.code(c: NvstControlCommand) -> u16 { std.bytes.load_u16_le(c.encoded, 0) }
+
+pub fn NvstControlCommand.payload(c: NvstControlCommand) -> [u8] from { c } { c.encoded.view_of()[4..] }
+
+/// `None` for no packets or more than [[MAX_NACK_PACKET_COUNT]]. Each record is a sequence number and
+/// a bitmap of the 64 after it.
+pub fn nack_v2(stream_index: u8, missing: [u16]) -> Option<NvstControlCommand> {
+    if missing.len() == 0 || missing.len() > MAX_NACK_PACKET_COUNT { return .None }
+    let encoded: Vec<u8> = Vec.with_capacity(7 + missing.len() * 10)
+    encoded.push_u16_le(NACK_V2_CODE)
+    encoded.push_u16_le(0)
+    encoded.push(2)
+    encoded.push(stream_index)
+    encoded.push(0)
+    let records: u8 = 1
+    let base = missing[0]
+    let bitmap: u64 = 0
+    for i in 1..missing.len() {
+        let distance = missing[i].wrapping_sub(base).to_u64()
+        if distance == 0 { continue }
+        if distance <= 64 {
+            bitmap |= 1u64 << (distance - 1)
+        } else {
+            encoded.push_u16_le(base)
+            encoded.push_u64_le(bitmap)
+            records += 1
+            base = missing[i]
+            bitmap = 0
+        }
+    }
+    encoded.push_u16_le(base)
+    encoded.push_u64_le(bitmap)
+    encoded[6] = records
+    encoded.put_u16_le(2, (encoded.len() - 4).to_u16())
+    .Some(NvstControlCommand { encoded: move encoded })
+}
+
+/// Stage timings this client does not measure go out as -1, never as an estimate.
+pub fn frame_ack(frame_number: u32, first_packet_time_ms: Option<f64>, frame_bytes: u32) -> NvstControlCommand {
+    let c = command(FRAME_ACK_CODE, FRAME_ACK_PAYLOAD_LEN)
+    c.encoded.put_u16_le(4, 1)
+    c.encoded.put_u16_le(6, 9)
+    c.encoded.put_u32_le(8, frame_number)
+    if first_packet_time_ms is .Some(ms) { c.encoded.put_u64_le(16, ms.to_bits()) }
+    for i in 0..8 { c.encoded.put_u32_le(24 + 4 * i, MINUS_ONE_F32) }
+    c.encoded.put_u32_le(76, frame_bytes)
+    c.encoded.put_u32_le(98, MINUS_ONE_F32)
+    c.encoded.put_u32_le(102, MINUS_ONE_F32)
+    c
+}
+
+pub fn frame_pacing_report(report: PresentationReport) -> NvstControlCommand {
+    let c = command(FRAME_PACING_CODE, FRAME_PACING_PAYLOAD_LEN)
+    c.encoded.put_u32_le(4, 5)
+    c.encoded.put_u32_le(8, report.stream_index)
+    c.encoded.put_u32_le(12, report.frame_count)
+    c.encoded.put_u32_le(16, report.first_frame)
+    c.encoded.put_u32_le(20, report.processing_budget_us)
+    c.encoded.put_u32_le(24, report.present_delay_us)
+    c.encoded.put_u32_le(28, report.vsync_interval_us)
+    c
+}
+
+@derive(Copy, Eq)
+pub struct QosPacketSnapshot {
+    pub ssrc: u32
+    pub base: u32
+    pub highest: u32
+    pub received: u32
+}
+
+@derive(Copy)
+pub struct QosReport {
+    pub sequence: u32 = 0
+    pub sender_frame_number: u32 = 0
+    pub bytes_received: u32 = 0
+    pub loss_per_ten_thousand: u16 = 0
+    pub client_time_90khz: u32 = 0
+    pub packet_snapshot: Option<QosPacketSnapshot> = .None
+    pub bandwidth: BandwidthFeedback = BandwidthFeedback {}
+}
+
+pub fn QosReport.command(q: QosReport) -> NvstControlCommand {
+    let c = command(QOS_REPORT_CODE, QOS_REPORT_PAYLOAD_LEN)
+    c.encoded.put_u32_le(4, 7)
+    c.encoded.put_u32_le(12, q.sequence)
+    c.encoded.put_u32_le(16, q.sender_frame_number)
+    c.encoded.put_u32_le(20, q.bandwidth.minimum_server_time)
+    c.encoded.put_u32_le(24, q.bandwidth.queue_delay_us)
+    c.encoded.put_u16_le(28, q.bandwidth.jitter_us)
+    c.encoded.put_u16_le(30, q.loss_per_ten_thousand)
+    c.encoded[32] = q.bandwidth.utilization_percent
+    c.encoded.put_u16_le(34, 1_000)
+    c.encoded.put_u16_le(36, 1_000)
+    c.encoded.put_u32_le(40, q.client_time_90khz)
+    c.encoded.put_u32_le(44, q.bandwidth.lossy_frames)
+    c.encoded.put_u32_le(48, q.bandwidth.estimate_kbps)
+    c.encoded.put_u32_le(52, q.bandwidth.median_server_time)
+    c
+}
+
+pub fn idr_request() -> NvstControlCommand { command(IDR_REQUEST_CODE, 2) }
+
+/// Inclusive sender frame range, then the stream index, as GameStream's `IDX_INVALIDATE_REF_FRAMES`.
+pub fn frame_invalidation_range(first_frame: u64, last_frame: u64, stream_index: u16) -> NvstControlCommand {
+    let c = command(FRAME_INVALIDATION_CODE, FRAME_INVALIDATION_PAYLOAD_LEN)
+    c.encoded.put_u64_le(4, first_frame)
+    c.encoded.put_u64_le(12, last_frame)
+    c.encoded.put_u64_le(20, stream_index.to_u64())
+    c
+}

@@ -15,6 +15,8 @@ runs:
       shell: bash
       env:
         APPIMAGE_EXTRACT_AND_RUN: "1"
+        # linuxdeploy's own strip cannot read what Blood links. The installation below strips instead.
+        NO_STRIP: "1"
         EXTRA_QT_MODULES: waylandcompositor
         LINUXDEPLOY_ARCH: ${{ inputs.arch }}
         LINUXDEPLOY_SHA256: ${{ inputs.arch == 'aarch64' && '620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff' || 'c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d' }}
@@ -23,10 +25,10 @@ runs:
         BUILD_CHANNEL: ${{ inputs.channel }}
         PACKAGE_ARCH: ${{ inputs.arch == 'aarch64' && 'arm64' || 'x64' }}
       run: |
-        export LD_LIBRARY_PATH="$RUNNER_TEMP/SDL-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$RUNNER_TEMP/SDL-install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         mkdir -p build/qt-packages
         cmake --install build/opennow-qt-release --config Release \
-          --prefix "$PWD/build/AppDir/usr"
+          --prefix "$PWD/build/AppDir/usr" --strip
         python3 opennow-qt/packaging/verify_linux_package.py build/AppDir/usr/bin --libdir lib
         curl --fail --location --retry 3 \
           "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
@@ -59,22 +61,23 @@ runs:
           -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
         export EXTRA_PLATFORM_PLUGINS
         EXTRA_PLATFORM_PLUGINS=$(cat "$platform_plugins_file")
-        QMAKE="$QT_ROOT_DIR/bin/qmake" \
-        QML_SOURCES_PATHS="$PWD/opennow-qt/qml" \
+        deploy=("build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage"
+          --appdir build/AppDir
+          --desktop-file build/AppDir/usr/share/applications/io.github.opencloudgaming.OpenNOW.desktop
+          --icon-file build/AppDir/usr/share/icons/hicolor/scalable/apps/io.github.opencloudgaming.OpenNOW.svg
+          --exclude-library 'libva.so.*'
+          --exclude-library 'libva-drm.so.*'
+          --exclude-library libglib-2.0.so.0
+          --exclude-library libgthread-2.0.so.0
+          --exclude-library libgobject-2.0.so.0
+          --exclude-library libgio-2.0.so.0
+          --exclude-library libgmodule-2.0.so.0)
+        QMAKE="$QT_ROOT_DIR/bin/qmake" QML_SOURCES_PATHS="$PWD/opennow-qt/qml" "${deploy[@]}" --plugin qt
+        # The Qt plugin ignores the exclusions. Video drivers bring the system's GLib libraries, which fail with an older GLib.
+        rm -f build/AppDir/usr/lib/libglib-2.0.so.0 build/AppDir/usr/lib/libgthread-2.0.so.0
         LDAI_RUNTIME_FILE="$PWD/build/appimage-runtime-${LINUXDEPLOY_ARCH}" \
         LDAI_OUTPUT="OpenNOW-Qt-${OPENNOW_BUILD_VERSION}-Linux-${{ inputs.arch == 'aarch64' && 'arm64' || 'x64' }}.AppImage" \
-          "build/linuxdeploy-${LINUXDEPLOY_ARCH}.AppImage" \
-            --appdir build/AppDir \
-            --desktop-file build/AppDir/usr/share/applications/io.github.opencloudgaming.OpenNOW.desktop \
-            --icon-file build/AppDir/usr/share/icons/hicolor/scalable/apps/io.github.opencloudgaming.OpenNOW.svg \
-            --exclude-library 'libva.so.*' \
-            --exclude-library 'libva-drm.so.*' \
-            --exclude-library libglib-2.0.so.0 \
-            --exclude-library libgobject-2.0.so.0 \
-            --exclude-library libgio-2.0.so.0 \
-            --exclude-library libgmodule-2.0.so.0 \
-            --plugin qt \
-            --output appimage
+          "${deploy[@]}" --output appimage
         cmake "-DQT_PLUGINS_DIR=$qt_plugins" "-DOPENNOW_PLUGINS_DIR=$PWD/build/AppDir/usr/plugins" \
           -P opennow-qt/packaging/SelectLinuxWaylandPlugins.cmake
         LD_LIBRARY_PATH="$PWD/build/AppDir/usr/lib:$LD_LIBRARY_PATH" \

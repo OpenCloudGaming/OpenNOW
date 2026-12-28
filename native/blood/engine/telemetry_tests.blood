@@ -1,0 +1,38 @@
+namespace engine
+
+priv fn us(n: u64) -> std.time.Instant { std.time.Instant { ns: 5000000000 + n * 1000 } }
+
+test "mouse input timings distinguish modes and measure queue delay" {
+    let timings = MouseInputTimings.new()
+    assert timings.take_report().is_none()
+    for micros in [250u64, 750, 16750] { timings.record(.Relative, us(0), us(micros)) }
+    timings.record(.Absolute, us(0), us(2000))
+    let .Some(report) = timings.take_report() else { fail NotFound {} }
+    assert std.json.encode(report) == r#"{"absolute":{"captureToTransportSubmitMs":{"max":2.0,"p50":2.0,"p95":2.0},"submitted":1,"windowSamples":1},"relative":{"captureToTransportSubmitMs":{"max":16.75,"p50":0.75,"p95":16.75},"submitted":3,"windowSamples":3}}"#
+    assert timings.take_report().is_none()
+}
+
+test "mouse input timing storage is bounded and never invents measurements" {
+    let timings = MouseInputTimings.new()
+    timings.record(.Relative, us(1000), us(0))
+    assert timings.take_report().is_none()
+    for micros in 1..1001 { timings.record(.Relative, us(0), us(micros)) }
+    assert timings.relative.samples_us.len() == 256
+    let .Some(report) = timings.take_report() else { fail NotFound {} }
+    assert std.json.encode(report) == r#"{"absolute":null,"relative":{"captureToTransportSubmitMs":{"max":1.0,"p50":0.872,"p95":0.988},"submitted":1000,"windowSamples":256}}"#
+    assert timings.take_report().is_none()
+}
+
+test "media telemetry reports the rates of one interval" {
+    let previous: u64 = 0
+    let peak: f64 = 0.0
+    let first = media_telemetry(std.time.seconds(2), 120, 2500000, .Some(3000000), mut previous, mut peak)
+    assert std.json.encode(first.finish()) == r#"{"bitrateMbps":10.0,"framesPerSecond":60.0,"peakBitrateMbps":10.0,"receiveBitrateMbps":12.0}"#
+    assert previous == 3000000
+    let second = media_telemetry(std.time.seconds(1), 30, 125000, .Some(10), mut previous, mut peak)
+    assert std.json.encode(second.finish()) == r#"{"bitrateMbps":1.0,"framesPerSecond":30.0,"peakBitrateMbps":10.0,"receiveBitrateMbps":null}"#
+    assert previous == 10
+    let third = media_telemetry(std.time.seconds(1), 0, 0, .None, mut previous, mut peak)
+    assert std.json.encode(third.finish()) == r#"{"bitrateMbps":0.0,"framesPerSecond":0.0,"peakBitrateMbps":10.0,"receiveBitrateMbps":null}"#
+    assert previous == 10
+}

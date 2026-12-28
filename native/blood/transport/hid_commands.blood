@@ -1,0 +1,132 @@
+/// Wire form of controllers that are passed through whole: Sony pads and allowlisted wheels, sticks
+/// and panels.
+namespace transport
+
+const RI_TYPE_HID_REPORT: u32 = 0x11
+const RI_TYPE_DEVICE_CHANGE: u32 = 0x12
+const RI_TYPE_DEVICE_RESPONSE: u32 = 0x1a
+const HID_REPORT_MARKER: u8 = 0x22
+const SONY_DEVICE_CHANGE_FLAGS: u32 = 1
+const GENERIC_DEVICE_CHANGE_FLAGS: u32 = 0xf
+const FIRST_GENERIC_ID: u8 = 10
+const LAST_GENERIC_ID: u8 = 254
+
+@derive(Copy, Eq, Show)
+pub enum HidDeviceControl { Attach, Removal }
+
+priv fn device_change(control: HidDeviceControl, id: u8, flags: u32, identity: [u16]) -> Vec<u8> requires identity.len() == 4 {
+    let body: Vec<u8> = Vec.with_capacity(14)
+    body.push(id)
+    body.push(match control { .Attach => 1, .Removal => 3 })
+    body.push_u32_be(flags)
+    for word in identity { body.push_u16_be(word) }
+    bare_remote_input(RI_TYPE_DEVICE_CHANGE, body)
+}
+
+priv fn hid_report(id: u8, interface_or_error: u8, operation: u8, report: [u8]) -> Vec<u8> requires report.len() <= hid.MAX_REPORT_BYTES {
+    let bytes = empty_command(COMMAND_GAMEPAD, 8 + report.len())
+    bytes[4] = HID_REPORT_MARKER
+    bytes.put_u32_le(5, RI_TYPE_HID_REPORT)
+    bytes[9] = id
+    bytes[10] = interface_or_error
+    bytes[11] = operation
+    bytes.copy_from_slice(12, report, 0, report.len())
+    bytes
+}
+
+/// Whether `low_id` is one of the ids set aside for Sony pads.
+pub fn sony_low_id_in_range(low_id: u8) -> bool {
+    low_id >= hid.DS4_LOW_ID_BASE && (low_id - hid.DS4_LOW_ID_BASE).to_u64() < hid.MAX_SOURCES
+}
+
+pub fn sony_device_change_command(control: HidDeviceControl, low_id: u8) -> Option<Vec<u8>> {
+    if !sony_low_id_in_range(low_id) { return .None }
+    .Some(device_change(control, low_id, SONY_DEVICE_CHANGE_FLAGS, [0u16, 0u16, 0u16, 0u16]))
+}
+
+pub fn sony_report_command(low_id: u8, report: [u8; 64]) -> Option<Vec<u8>> {
+    if !sony_low_id_in_range(low_id) { return .None }
+    .Some(hid_report(low_id, hid.DS4_INTERFACE, 0, report))
+}
+
+/// `.None` when the device id, operation or length is one the server does not accept.
+pub fn generic_hid_command(outbound: hid.GenericOutbound) -> Option<Vec<u8>> {
+    match outbound {
+        .Attach { request_id, device } => {
+            if request_id < FIRST_GENERIC_ID || request_id > LAST_GENERIC_ID { return .None }
+            .Some(device_change(.Attach, request_id, GENERIC_DEVICE_CHANGE_FLAGS, [device.vendor, device.product, device.revision, 0u16]))
+        }
+        .Detach(id) => {
+            if id < FIRST_GENERIC_ID || id > LAST_GENERIC_ID { return .None }
+            .Some(device_change(.Removal, id, GENERIC_DEVICE_CHANGE_FLAGS, [0u16, 0u16, 0u16, 0u16]))
+        }
+        .Report { device_id, interface, operation, error, bytes, .. } => {
+            if device_id < FIRST_GENERIC_ID || device_id > LAST_GENERIC_ID || operation > 4 || bytes.len() > hid.MAX_REPORT_BYTES { return .None }
+            if operation == 0 && error { return .None }
+            if bytes.is_empty() && !error { return .None }
+            let second: u8 = if operation == 0 { interface } else if error { 1 } else { 0 }
+            .Some(hid_report(device_id, second, operation, bytes))
+        }
+    }
+}
+
+/// Where a Sony output report lies in the bytes that were searched.
+@derive(Copy, Eq, Show)
+pub struct SonyOutput { pub low_id: u8, pub start: u64, pub end: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum GenericHidMessage {
+    Response { request_id: u8, control: u8, opaque: u32, device_id: u8 }
+    /// The payload is `start..end` of the bytes that were searched.
+    Output { device_id: u8, interface: u8, operation: u8, start: u64, end: u64 }
+}
+
+@derive(Copy)
+struct CommandSpan { start: u64, end: u64 }
+
+/// The payloads of the remote-input commands in `bytes`, up to the first that is cut short.
+priv fn remote_input_payloads(bytes: [u8]) -> Vec<CommandSpan> {
+    let spans: Vec<CommandSpan> = []
+    let at: u64 = 0
+    while bytes.len() - at >= 4 {
+        let end = at + 4 + std.bytes.load_u16_le(bytes, at + 2).to_u64()
+        if end > bytes.len() { break }
+        if std.bytes.load_u16_le(bytes, at) == COMMAND_REMOTE_INPUT { spans.push(CommandSpan { start: at + 4, end }) }
+        at = end
+    }
+    spans
+}
+
+pub fn sony_outputs(bytes: [u8]) -> Vec<SonyOutput> {
+    let outputs: Vec<SonyOutput> = []
+    for span in remote_input_payloads(bytes) {
+        let payload = bytes[span.start..span.end]
+        if payload.len() < 13 || std.bytes.load_u32_le(payload, 0) != RI_TYPE_HID_REPORT || !sony_low_id_in_range(payload[4]) { continue }
+        outputs.push(SonyOutput { low_id: payload[4], start: span.start + 7, end: span.end })
+    }
+    outputs
+}
+
+pub fn generic_hid_messages(bytes: [u8]) -> Vec<GenericHidMessage> {
+    let messages: Vec<GenericHidMessage> = []
+    for span in remote_input_payloads(bytes) {
+        let payload = bytes[span.start..span.end]
+        if payload.len() < 4 { continue }
+        let kind = std.bytes.load_u32_le(payload, 0)
+        if kind == RI_TYPE_DEVICE_RESPONSE && payload.len() == 11 {
+            messages.push(.Response { request_id: payload[4], control: payload[5], opaque: std.bytes.load_u32_be(payload, 6), device_id: payload[10] })
+        } else if kind == RI_TYPE_HID_REPORT && valid_generic_output(payload) {
+            messages.push(.Output { device_id: payload[4], interface: payload[5], operation: payload[6], start: span.start + 7, end: span.end })
+        }
+    }
+    messages
+}
+
+priv fn valid_generic_output(payload: [u8]) -> bool {
+    if payload.len() < 7 || payload.len() > 7 + hid.MAX_REPORT_BYTES { return false }
+    if payload[4] < FIRST_GENERIC_ID || payload[4] > LAST_GENERIC_ID || payload[6] > 4 { return false }
+    if payload[6] != 2 && payload[6] != 3 { return true }
+    if payload.len() != 10 { return false }
+    let requested = std.bytes.load_u16_le(payload, 8).to_u64()
+    requested >= 1 && requested <= hid.MAX_REPORT_BYTES
+}

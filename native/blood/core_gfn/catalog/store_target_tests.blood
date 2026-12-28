@@ -1,0 +1,19 @@
+/// The tests of `store_launch_tests.rs` that need no server, under their Rust names.
+namespace core_gfn.gfn.store_launch
+
+test "store launch never borrows a registered launch target" {
+    let game = core_app.json.literal(r#"{"id":"platform-steam","title":"Steam","variants":[{"id":"12345","store":"STEAM","gfnStatus":"AVAILABLE"}]}"#)
+    let subscription = core_app.json.literal(r#"{"storageAddon":{"type":"PERMANENT_STORAGE"},"isGamePlayAllowed":true}"#)
+    let access = core_app.json.literal(r#"{"definitions":{"stores":{"status":"success"}},
+        "accounts":[{"provider":"STEAM","isRequired":false,"supportsLinking":true,"isConnected":true}],"subscriptions":[]}"#)
+    assert store_launch_decision(game, "platform-steam", "999", "STEAM", subscription, access, false).status == .MetadataUnconfirmed
+    assert store_launch_decision(game, "other-app", "12345", "STEAM", subscription, access, false).status == .MetadataUnconfirmed
+    let games: Vec<core_app.json.Value> = [
+        core_app.json.literal(r#"{"id":"platform-epic","variants":[{"id":"999","store":"EPIC","gfnStatus":"AVAILABLE"}]}"#)
+        core_app.json.literal(r#"{"id":"platform-steam","variants":[{"id":"12345","store":"STEAM","gfnStatus":"AVAILABLE"}]}"#)
+    ]
+    assert eligible_store_target(games, "STEAM") == .Some(StoreTarget { game: 1, variant: 0 })
+    assert eligible_store_target(games, "XBOX").is_none()
+    assert store_launch_decision(game, "platform-steam", "12345", "EPIC", subscription, access, false).status == .MetadataUnconfirmed
+    assert store_launch_decision(game, "platform-steam", "12345", "STEAM", subscription, access, false).status == .Ready
+}

@@ -1,0 +1,145 @@
+/// When VideoToolbox has to start, or start again, for the parameter sets or sequence header in a stream.
+namespace platform
+
+/// What to do with a compressed frame.
+@derive(Eq)
+enum MacStep {
+    /// Drop it. A keyframe was already asked for.
+    Skip
+    /// Drop it and ask for a keyframe. `note` is for the log, or empty.
+    Wait { reason: str, note: str }
+    /// Drop it, report `message`, and ask for a keyframe.
+    Refused { reason: str, message: str }
+    Start(platform_macos.VideoFormat)
+    Update(platform_macos.VideoFormat)
+    Submit
+}
+
+/// Once a decoder runs, only a complete set from one access unit replaces its format: a damaged unit must
+/// not pair a new sequence set with an old picture set, which VideoToolbox rejects.
+struct MacFormats {
+    stream: MediaStreamConfig
+    committed: Option<platform_macos.VideoFormat> = .None
+    /// Sets that arrived in separate access units before the first decoder.
+    early: Vec<Option<Vec<u8>>> = []
+    framing: platform_macos.H264Framing = .AnnexB
+}
+
+fn MacFormats.new(stream: MediaStreamConfig) -> MacFormats { MacFormats { stream: stream.clone() } }
+
+/// Records that VideoToolbox took `format`.
+fn MacFormats.commit(mut f: MacFormats, move format: platform_macos.VideoFormat) {
+    f.committed = .Some(format)
+    f.early = []
+}
+
+fn MacFormats.step(mut f: MacFormats, frame: EncodedFrame, desynced: bool) -> MacStep {
+    if f.stream.codec == .Av1 { return f.av1_step(frame, desynced) }
+    let name = f.stream.codec.standard()
+    let found = f.observe(frame.data) catch { e => return .Refused { reason: "invalid $name framing", message: e.message } }
+    if desynced && !frame.keyframe { return .Skip }
+    let .Some(known) = f.committed else {
+        let sets = if f.stream.codec == .H264 { "SPS/PPS" } else { "VPS/SPS/PPS" }
+        return if found is .Some(format) { .Start(format) } else { .Wait { reason: "VideoToolbox is waiting for $name $sets", note: "" } }
+    }
+    let wanted = found ?? known.clone()
+    let again = f.stream.codec == .H264 && (desynced || !frame.contiguous)
+    if frame.keyframe && (again || wanted != known) { .Update(wanted) } else { .Submit }
+}
+
+priv fn MacFormats.av1_step(f: MacFormats, frame: EncodedFrame, desynced: bool) -> MacStep {
+    if desynced && !frame.keyframe { return .Skip }
+    let header: Option<Vec<u8>> = if frame.keyframe { try av1_codec_private(frame.data) } else { .None }
+    let .Some(configuration) = header else {
+        return if f.committed.is_some() { .Submit } else { .Wait { reason: "VideoToolbox is waiting for an AV1 sequence-header keyframe", note: "" } }
+    }
+    let (space, transfer) = f.stream.mac_color()
+    match try platform_macos.Av1Format.new(configuration, f.stream.width, f.stream.height, space) {
+        .Ok(plain) => {
+            let format = platform_macos.VideoFormat.Av1(plain.with_transfer(transfer))
+            match f.committed { .None => .Start(format), .Some(known) => if known == format { .Submit } else { .Update(format) } }
+        }
+        .Err(e) => if f.committed.is_some() {
+            .Wait { reason: "rejected AV1 configuration update; waiting for a clean keyframe", note: "Rejected AV1 configuration update: ${e.message()}" }
+        } else {
+            .Refused { reason: "invalid AV1 VideoToolbox configuration", message: "invalid AV1 VideoToolbox format: ${e.message()}" }
+        },
+    }
+}
+
+/// The format in `access_unit`, or the one the early sets now add up to.
+priv fn MacFormats.observe(mut f: MacFormats, access_unit: [u8]) -> Option<platform_macos.VideoFormat> fails { MediaError } {
+    let (framing, sets) = parameter_sets_in(access_unit, f.stream.codec)?
+    f.framing = framing
+    if !sets.any({ set => set.is_none() }) { return .Some(f.format_of(sets)?) }
+    if f.committed.is_some() { return .None }
+    if f.early.is_empty() { f.early = sets } else {
+        for at in 0..sets.len() { if sets[at].is_some() { f.early[at] = sets[at].clone() } }
+    }
+    if f.early.any({ set => set.is_none() }) { return .None }
+    .Some(f.format_of(f.early)?)
+}
+
+priv fn MacFormats.format_of(f: MacFormats, sets: Vec<Option<Vec<u8>>>) -> platform_macos.VideoFormat fails { MediaError } {
+    let all: Vec<Vec<u8>> = []
+    for set in sets { if set is .Some(bytes) { all.push(bytes.clone()) } }
+    let made: Result<platform_macos.VideoFormat, platform_macos.FormatError> = try {
+        if f.stream.codec == .H264 { .H264(platform_macos.H264Format.new(platform_macos.H264ParameterSets.new(all[0], all[1])?, .Bt709)) }
+        else { .H265(f.stream.mac_h265_format(platform_macos.H265ParameterSets.new(all[0], all[1], all[2])?)) }
+    }
+    match made { .Ok(format) => format, .Err(e) => fail MediaError { message: "invalid ${f.stream.codec.standard()} parameter sets: ${e.message()}" } }
+}
+
+priv fn MediaVideoCodec.standard(c: MediaVideoCodec) -> str { match c { .H264 => "H.264", .H265 => "H.265", .Av1 => "AV1" } }
+
+/// The last parameter set of each kind in an access unit, in the order a decoder wants them.
+fn parameter_sets_in(access_unit: [u8], codec: MediaVideoCodec) -> (platform_macos.H264Framing, Vec<Option<Vec<u8>>>) fails { MediaError } {
+    let unit = "${codec.standard()} access unit"
+    let kinds: Vec<u8> = if codec == .H264 { [7, 8] } else { [32, 33, 34] }
+    let sets: Vec<Option<Vec<u8>>> = []
+    for _ in kinds { sets.push(.None) }
+    let nals = nal_units(access_unit)
+    let framing: platform_macos.H264Framing = if nals.is_empty() { .Avcc } else { .AnnexB }
+    if nals.is_empty() { nals = length_prefixed_units(access_unit, unit, if codec == .H264 { "AVCC" } else { "HVCC" })? }
+    else if access_unit[..nals[0].start].any({ byte => byte != 0 }) { fail MediaError { message: "$unit has invalid Annex B framing" } }
+    for nal in nals {
+        // The zero before `00 00 01` belongs to a four-byte start code.
+        let long = framing == .AnnexB && nal.next > nal.from && nal.next < access_unit.len && access_unit[nal.next - 1] == 0
+        let end = if long { nal.next - 1 } else { nal.next }
+        if nal.from == end { fail MediaError { message: "$unit contains an empty NAL unit" } }
+        let header = access_unit[nal.from]
+        let kind = if codec == .H264 { h264_kind(header) } else { h265_kind(header) }
+        for at in 0..kinds.len() { if kinds[at] == kind { sets[at] = .Some(access_unit[nal.from..end].to_vec()) } }
+    }
+    (framing, sets)
+}
+
+priv fn length_prefixed_units(access_unit: [u8], unit: str, framing: str) -> Vec<Nal> fails { MediaError } {
+    let units: Vec<Nal> = []
+    let at: u64 = 0
+    while at < access_unit.len {
+        if access_unit.len - at < 4 { fail MediaError { message: "$unit has truncated $framing framing" } }
+        let length: u64 = 0
+        for byte in access_unit[at..at + 4] { length = (length << 8) | byte.to_u64() }
+        let from = at + 4
+        if length > access_unit.len - from { fail MediaError { message: "$unit has invalid $framing framing" } }
+        units.push(Nal { start: at, from, to: from + length, next: from + length })
+        at = from + length
+    }
+    if units.is_empty() { fail MediaError { message: "$unit is empty" } }
+    units
+}
+
+/// The colours the server accepted. Bit depth alone does not mean HDR.
+fn MediaStreamConfig.mac_color(s: MediaStreamConfig) -> (platform_macos.VideoColorSpace, platform_macos.VideoTransfer) {
+    if s.hdr { (.Bt2020, .Pq) } else { (.Bt709, .Sdr) }
+}
+
+fn MediaStreamConfig.mac_h265_format(s: MediaStreamConfig, move sets: platform_macos.H265ParameterSets) -> platform_macos.H265Format {
+    let (space, transfer) = s.mac_color()
+    let format = platform_macos.H265Format.new(move sets, space)
+    format.bit_depth = if s.color_quality.bit_depth() == 10 { .Ten } else { .Eight }
+    format.chroma = if s.color_quality.is_444() { .Yuv444 } else { .Yuv420 }
+    format.transfer = transfer
+    format
+}

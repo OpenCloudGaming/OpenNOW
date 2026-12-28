@@ -1,0 +1,49 @@
+namespace core_app.update_apply
+
+const FLATPAK_MESSAGE: str = "OpenNOW is managed by Flatpak. Update it through your software manager or run `flatpak update io.github.opencloudgaming.OpenNOW` on the host, then restart OpenNOW."
+
+/// Why something else updates this installation, or `None` when OpenNOW updates itself.
+pub fn external_update_message() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !std.os.linux() { return .None }
+    if is_flatpak_installation(is_set("FLATPAK_ID"), "/.flatpak-info") { .Some(FLATPAK_MESSAGE) } else { .None }
+}
+
+/// Whether the variable exists and is not empty, even when it is not UTF-8.
+priv fn is_set(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_bytes(name) { .Some(value) => !value.is_empty(), .None => false }
+}
+
+priv fn is_flatpak_installation(has_flatpak_id: bool, info_path: str) -> bool needs { std.sys.Fs } {
+    has_flatpak_id || core_app.files.exists(info_path)
+}
+
+/// Why Windows Installer, which registered this installation, has to replace it first.
+pub fn windows_installer_replacement_message() -> Option<str> needs { Host } fails { core_app.Failure } {
+    if !(std.os.target() is .Windows) { return .None }
+    let .Ok(.Some(path)) = try environment_path("OPENNOW_APP_EXECUTABLE") else { return .None }
+    let .Ok(executable) = try canonical_file(path) else { return .None }
+    let .Ok(root) = try installation_target(.WindowsMsi, executable) else { return .None }
+    if windows_managed(root)? { .Some(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE) } else { .None }
+}
+
+priv fn require_native_updates() -> () needs { std.sys.Env, std.sys.Fs } fails { core_app.Failure } {
+    if external_update_message() is .Some(message) { fail core_app.Failure.new(message) }
+}
+
+/// The file extension of the release package that fits this installation.
+pub fn compatible_package_extension() -> str needs { Host } fails { core_app.Failure } {
+    require_native_updates()?
+    match std.os.target() {
+        .Linux => if is_set("APPIMAGE") { "appimage" } else { "deb" }
+        .MacOs => "dmg"
+        _ => {
+            let path = environment_path("OPENNOW_APP_EXECUTABLE")? ?? fail core_app.Failure.new("Missing trusted application executable")
+            windows_package_extension(windows_managed(installation_target(.WindowsMsi, canonical_file(path)?)?)?)?
+        }
+    }
+}
+
+priv fn windows_package_extension(msi_registered: bool) -> str fails { core_app.Failure } {
+    if msi_registered { fail core_app.Failure.new(WINDOWS_INSTALLER_REPLACEMENT_MESSAGE) }
+    "zip"
+}

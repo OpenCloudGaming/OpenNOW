@@ -1,0 +1,161 @@
+namespace platform_linux
+
+priv const MS: u64 = 1_000_000
+priv const BASE: u64 = 5_000 * MS
+
+priv fn at(ms: u64) -> u64 { BASE + ms * MS }
+priv fn when(ms: u64) -> Option<std.time.Instant> { .Some(std.time.Instant { ns: at(ms) }) }
+
+/// The percentiles of a stage that must have samples.
+priv fn stage(measured: Option<DecodeStagePercentiles>) -> DecodeStagePercentiles {
+    measured ?? DecodeStagePercentiles { p50_us: 0, p95_us: 0, max_us: 0 }
+}
+
+test "an empty probe reports no measured stage" {
+    let t = Accumulator.new().snapshot()
+    assert t.is_empty() && !t.has_progress() && !t.has_observable_state()
+    assert t.last_submission_at is .None && t.last_output_at is .None && t.in_flight == 0
+}
+
+test "calls that only submit are not reported as decode time" {
+    let a = Accumulator.new()
+    a.record_call(300_000, false)
+    a.record_call(2_500_000, true)
+    let t = a.snapshot()
+    assert stage(t.call).p50_us == 2_500
+    assert t.call_window_samples == 1 && t.output_calls_total == 1
+}
+
+test "a residence sample is the time from submission to its own output" {
+    let a = Accumulator.new()
+    a.record_submission(1_000, at(0))
+    a.record_output(1_000, at(4))
+    let t = a.snapshot()
+    assert t.residence == .Some(DecodeStagePercentiles { p50_us: 4_000, p95_us: 4_000, max_us: 4_000 })
+    assert t.in_flight == 0 && t.unmatched_outputs == 0
+}
+
+test "earlier in flight submissions survive a later output" {
+    let a = Accumulator.new()
+    a.record_submission(1_000, at(0))
+    a.record_submission(2_000, at(1))
+    a.record_output(2_000, at(5))
+    let t = a.snapshot()
+    assert stage(t.residence).p50_us == 4_000
+    assert t.in_flight == 1 && t.unmatched_submissions == 0
+    a.record_output(1_000, at(30))
+    let later = a.snapshot()
+    assert stage(later.residence).max_us == 30_000
+    assert later.in_flight == 0 && later.outputs_total == 2
+}
+
+test "out of order outputs match their own submissions" {
+    let a = Accumulator.new()
+    for timestamp in [1_000u64, 2_000, 3_000] { a.record_submission(timestamp, at(0)) }
+    a.record_output(3_000, at(10))
+    a.record_output(1_000, at(20))
+    a.record_output(2_000, at(30))
+    let t = a.snapshot()
+    assert t.in_flight == 0 && t.unmatched_outputs == 0 && t.outputs_total == 3
+    assert t.residence == .Some(DecodeStagePercentiles { p50_us: 20_000, p95_us: 30_000, max_us: 30_000 })
+}
+
+test "unmatched outputs still count as decoder progress" {
+    let a = Accumulator.new()
+    a.record_output(9_000, at(0))
+    let t = a.snapshot()
+    assert t.unmatched_outputs == 1 && t.outputs_total == 1
+    assert t.last_output_at == when(0)
+    assert t.residence is .None && t.has_progress()
+}
+
+test "duplicate identifiers are reported and matched oldest first" {
+    let a = Accumulator.new()
+    a.record_submission(3_000, at(0))
+    a.record_submission(3_000, at(10))
+    a.record_output(3_000, at(20))
+    let t = a.snapshot()
+    assert t.duplicate_timestamps == 1
+    assert stage(t.residence).p50_us == 20_000
+    assert t.in_flight == 1
+}
+
+test "in flight queue stays bounded and reports evictions" {
+    let a = Accumulator.new()
+    for timestamp in 0..IN_FLIGHT_CAPACITY + 4 { a.record_submission(timestamp, at(0)) }
+    let t = a.snapshot()
+    assert t.in_flight == IN_FLIGHT_CAPACITY && t.unmatched_submissions == 4
+}
+
+test "clear starts a new epoch and accounts retired submissions" {
+    let a = Accumulator.new()
+    a.record_submission(700, at(0))
+    a.record_output(700, at(3))
+    a.record_call(2 * MS, true)
+    a.record_submission(800, at(0))
+    assert a.snapshot().epoch == 0
+    a.clear(at(5))
+    let t = a.snapshot()
+    assert t.in_flight == 0 && t.oldest_in_flight_at is .None
+    assert t.epoch == 1 && t.epoch_started_at == when(5)
+    assert t.unmatched_submissions == 1
+    assert t.call_window_samples == 1 && t.residence_window_samples == 1 && t.outputs_total == 1
+    a.record_output(800, at(9))
+    assert a.snapshot().unmatched_outputs == 1
+}
+
+test "a decoder hung on its first submission is still observable" {
+    let a = Accumulator.new()
+    a.record_submission(1_000, at(0))
+    let t = a.snapshot()
+    assert t.is_empty() && !t.has_progress() && t.has_observable_state()
+    assert t.submissions_total == 1 && t.outputs_total == 0 && t.in_flight == 1
+    assert t.progress_reference() == when(0)
+}
+
+test "progress reference ignores outputs from before the epoch" {
+    let a = Accumulator.new()
+    a.record_submission(1_000, at(0))
+    a.record_output(1_000, at(50))
+    a.clear(at(55))
+    assert a.snapshot().progress_reference() is .None
+    a.record_submission(2_000, at(60))
+    assert a.snapshot().progress_reference() == when(60)
+}
+
+test "progress reference is absent without outputs or outstanding work" {
+    assert Accumulator.new().snapshot().progress_reference() is .None
+}
+
+test "stage rings stay bounded under continued load" {
+    let a = Accumulator.new()
+    for timestamp in 0..STAGE_SAMPLE_CAPACITY * 2 {
+        a.record_submission(timestamp, at(0))
+        a.record_output(timestamp, at(1))
+        a.record_call(MS / 2, true)
+    }
+    let t = a.snapshot()
+    assert t.call_window_samples == STAGE_SAMPLE_CAPACITY && t.residence_window_samples == STAGE_SAMPLE_CAPACITY
+    assert t.unmatched_outputs == 0 && t.unmatched_submissions == 0
+    assert t.outputs_total == STAGE_SAMPLE_CAPACITY * 2 && t.submissions_total == STAGE_SAMPLE_CAPACITY * 2
+}
+
+test "percentiles use nearest rank measured values" {
+    let a = Accumulator.new()
+    for ms in 1..=20u64 { a.record_call(ms * MS, true) }
+    a.record_call(500 * MS, false)
+    assert a.snapshot().call == .Some(DecodeStagePercentiles { p50_us: 10_000, p95_us: 19_000, max_us: 20_000 })
+}
+
+test "every handle on a probe sees the same timings" {
+    provide { std.sys.Clock.Live } {
+        let probe = DecodeTimingProbe.new()
+        let worker = probe.share()
+        worker.record_submission(1)
+        worker.record_output(1)
+        worker.release()
+        let t = probe.snapshot()
+        probe.release()
+        assert t.outputs_total == 1 && t.residence is .Some(_)
+    }
+}

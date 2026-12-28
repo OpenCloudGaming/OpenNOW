@@ -1,0 +1,464 @@
+/// Stream formats, their validation, and H.264/H.265 access unit framing.
+namespace platform_macos
+
+priv const MAX_PARAMETER_SET_BYTES: u64 = 65_536
+priv const MAX_AV1_CONFIGURATION_BYTES: u64 = 65_536
+
+@derive(Copy, Eq)
+pub enum H264Framing { AnnexB, Avcc }
+
+@derive(Copy, Eq)
+pub enum VideoColorSpace { Bt601, Bt709, Bt2020 }
+
+@derive(Copy, Eq)
+pub enum VideoChroma { Yuv420, Yuv444 }
+
+@derive(Copy, Eq)
+pub enum VideoTransfer { Sdr, Pq }
+
+@derive(Copy, Eq)
+pub enum VideoBitDepth { Eight, Ten }
+
+@derive(Copy, Eq)
+pub enum MetalFrameFormat { Rgba8Unorm, Rgb10a2Unorm, Rgba16Float }
+
+@derive(Copy, Eq)
+pub enum FormatError {
+    InvalidAudioOutputDevice
+    EmptyParameterSet
+    ParameterSetTooLarge
+    UnexpectedNalType { expected: u8, actual: u8 }
+    UnexpectedH265NalType { expected: u8, actual: u8 }
+    MultipleParameterSets
+    EmptyAccessUnit
+    EmptyNalUnit
+    InvalidAvcc
+    NalUnitTooLarge
+    InvalidAv1Configuration
+    UnsupportedVideoBitDepth { depth: i32 }
+    UnsupportedVideoChroma
+    InvalidVideoDimensions
+    InvalidTimescale
+    InvalidDuration
+    UnsupportedOpusSampleRate { rate: u32 }
+    UnsupportedChannelCount { channels: u8 }
+    ZeroQueueLimit
+    QueueTooLarge
+    InvalidScreenRect
+    InvalidRendererRect
+}
+
+pub fn FormatError.message(e: FormatError) -> str {
+    match e {
+        .InvalidAudioOutputDevice => "audio output device must be a nonempty coreaudio: UID of at most 1024 bytes without NUL"
+        .EmptyParameterSet => "video parameter set is empty"
+        .ParameterSetTooLarge => "video parameter set exceeds the supported size"
+        .UnexpectedNalType { expected, actual } => "expected H.264 NAL type $expected, got $actual"
+        .UnexpectedH265NalType { expected, actual } => "expected H.265 NAL type $expected, got $actual"
+        .MultipleParameterSets => "multiple NAL units were supplied where one parameter set was expected"
+        .EmptyAccessUnit => "H.264 access unit has no NAL units"
+        .EmptyNalUnit => "H.264 access unit contains an empty NAL unit"
+        .InvalidAvcc => "H.264 access unit has invalid AVCC framing"
+        .NalUnitTooLarge => "H.264 NAL unit is too large for AVCC framing"
+        .InvalidAv1Configuration => "AV1 codec configuration is not a bounded version-1 av1C record"
+        .UnsupportedVideoBitDepth(depth) => "unsupported video bit depth $depth"
+        .UnsupportedVideoChroma => "unsupported video chroma subsampling"
+        .InvalidVideoDimensions => "encoded video dimensions must fit positive signed 32-bit values"
+        .InvalidTimescale => "frame timescale must be positive"
+        .InvalidDuration => "frame duration must not be negative"
+        .UnsupportedOpusSampleRate(rate) => "unsupported Opus sample rate $rate"
+        .UnsupportedChannelCount(channels) => "unsupported Opus channel count $channels"
+        .ZeroQueueLimit => "queue limits must be non-zero"
+        .QueueTooLarge => "queue configuration is too large"
+        .InvalidScreenRect => "absolute screen bounds must be finite with positive dimensions"
+        .InvalidRendererRect => "renderer-relative surface bounds must be finite with non-negative dimensions"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FrameTiming {
+    pub presentation_value: i64
+    pub duration_value: i64
+    pub timescale: i32
+}
+
+pub fn FrameTiming.from_90khz(presentation_value: i64, duration_value: i64) -> FrameTiming {
+    FrameTiming { presentation_value, duration_value, timescale: 90_000 }
+}
+
+pub fn FrameTiming.validate(t: FrameTiming) fails { FormatError } {
+    if t.timescale <= 0 { fail .InvalidTimescale }
+    if t.duration_value < 0 { fail .InvalidDuration }
+}
+
+@derive(Eq)
+pub struct H264ParameterSets {
+    priv sequence: Vec<u8>
+    priv picture: Vec<u8>
+}
+
+pub fn H264ParameterSets.new(sequence: [u8], picture: [u8]) -> H264ParameterSets fails { FormatError } {
+    H264ParameterSets {
+        sequence: normalize_parameter_set(sequence, 7, false)?
+        picture: normalize_parameter_set(picture, 8, false)?
+    }
+}
+
+pub fn H264ParameterSets.sequence(p: H264ParameterSets) -> [u8] { p.sequence.view_of() }
+pub fn H264ParameterSets.picture(p: H264ParameterSets) -> [u8] { p.picture.view_of() }
+
+@derive(Eq)
+pub struct H265ParameterSets {
+    priv video: Vec<u8>
+    priv sequence: Vec<u8>
+    priv picture: Vec<u8>
+}
+
+pub fn H265ParameterSets.new(video: [u8], sequence: [u8], picture: [u8]) -> H265ParameterSets fails { FormatError } {
+    H265ParameterSets {
+        video: normalize_parameter_set(video, 32, true)?
+        sequence: normalize_parameter_set(sequence, 33, true)?
+        picture: normalize_parameter_set(picture, 34, true)?
+    }
+}
+
+pub fn H265ParameterSets.video(p: H265ParameterSets) -> [u8] { p.video.view_of() }
+pub fn H265ParameterSets.sequence(p: H265ParameterSets) -> [u8] { p.sequence.view_of() }
+pub fn H265ParameterSets.picture(p: H265ParameterSets) -> [u8] { p.picture.view_of() }
+
+@derive(Eq)
+pub struct H264Format {
+    pub parameter_sets: H264ParameterSets
+    pub color_space: VideoColorSpace
+    pub bit_depth: VideoBitDepth
+    pub chroma: VideoChroma
+    pub transfer: VideoTransfer
+}
+
+pub fn H264Format.new(move parameter_sets: H264ParameterSets, color_space: VideoColorSpace) -> H264Format {
+    H264Format { parameter_sets, color_space, bit_depth: .Eight, chroma: .Yuv420, transfer: .Sdr }
+}
+
+@derive(Eq)
+pub struct H265Format {
+    pub parameter_sets: H265ParameterSets
+    pub color_space: VideoColorSpace
+    pub bit_depth: VideoBitDepth
+    pub chroma: VideoChroma
+    pub transfer: VideoTransfer
+}
+
+pub fn H265Format.new(move parameter_sets: H265ParameterSets, color_space: VideoColorSpace) -> H265Format {
+    H265Format { parameter_sets, color_space, bit_depth: .Eight, chroma: .Yuv420, transfer: .Sdr }
+}
+
+@derive(Eq)
+pub struct Av1Format {
+    priv codec_configuration: Vec<u8>
+    priv width: i32
+    priv height: i32
+    priv bit_depth: VideoBitDepth
+    pub color_space: VideoColorSpace
+    priv chroma: VideoChroma
+    pub transfer: VideoTransfer
+}
+
+pub fn Av1Format.new(codec_configuration: [u8], width: u32, height: u32, color_space: VideoColorSpace) -> Av1Format fails { FormatError } {
+    let length = codec_configuration.len()
+    if length < 4 || codec_configuration[0] != 0x81 || length > MAX_AV1_CONFIGURATION_BYTES {
+        fail .InvalidAv1Configuration
+    }
+    let flags = codec_configuration[2]
+    let bit_depth: VideoBitDepth = match flags & 0x60 {
+        0 => .Eight
+        0x40 => .Ten
+        0x60 => fail .UnsupportedVideoBitDepth(12)
+        _ => fail .InvalidAv1Configuration
+    }
+    if width == 0 || width > 0x7fff_ffff || height == 0 || height > 0x7fff_ffff { fail .InvalidVideoDimensions }
+    let chroma: VideoChroma = match flags & 0x1c {
+        0x0c => .Yuv420
+        0 => .Yuv444
+        _ => fail .UnsupportedVideoChroma
+    }
+    Av1Format {
+        codec_configuration: codec_configuration.to_vec()
+        width: width.to_i32()
+        height: height.to_i32()
+        bit_depth
+        color_space
+        chroma
+        transfer: .Sdr
+    }
+}
+
+pub fn Av1Format.codec_configuration(f: Av1Format) -> [u8] { f.codec_configuration.view_of() }
+pub fn Av1Format.width(f: Av1Format) -> i32 { f.width }
+pub fn Av1Format.height(f: Av1Format) -> i32 { f.height }
+
+pub fn Av1Format.with_transfer(move f: Av1Format, transfer: VideoTransfer) -> Av1Format {
+    f.transfer = transfer
+    f
+}
+
+@derive(Eq)
+pub enum VideoFormat {
+    H264 { format: H264Format }
+    H265 { format: H265Format }
+    Av1 { format: Av1Format }
+}
+
+pub fn VideoFormat.chroma(v: VideoFormat) -> VideoChroma {
+    match v { .H264(f) => f.chroma, .H265(f) => f.chroma, .Av1(f) => f.chroma }
+}
+
+pub fn VideoFormat.transfer(v: VideoFormat) -> VideoTransfer {
+    match v { .H264(f) => f.transfer, .H265(f) => f.transfer, .Av1(f) => f.transfer }
+}
+
+pub fn VideoFormat.bit_depth(v: VideoFormat) -> VideoBitDepth {
+    match v { .H264(f) => f.bit_depth, .H265(f) => f.bit_depth, .Av1(f) => f.bit_depth }
+}
+
+pub fn VideoFormat.color_space(v: VideoFormat) -> VideoColorSpace {
+    match v { .H264(f) => f.color_space, .H265(f) => f.color_space, .Av1(f) => f.color_space }
+}
+
+pub fn VideoFormat.destination_bit_depth(v: VideoFormat, bitstream_depth: Option<i32>) -> VideoBitDepth fails { FormatError } {
+    match bitstream_depth {
+        .Some(10) => .Ten
+        .Some(8) | .None => v.bit_depth()
+        .Some(depth) => fail .UnsupportedVideoBitDepth(depth)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct AudioFormat {
+    pub sample_rate: u32
+    pub channels: u8
+}
+
+pub fn AudioFormat.validate(f: AudioFormat) fails { FormatError } {
+    match f.sample_rate {
+        8_000 | 12_000 | 16_000 | 24_000 | 48_000 => ()
+        rate => fail .UnsupportedOpusSampleRate(rate)
+    }
+    match f.channels {
+        1 | 2 => ()
+        channels => fail .UnsupportedChannelCount(channels)
+    }
+}
+
+/// Bounds for every media queue. Sixteen decoded frames hold one measured 50 to 60 ms burst at
+/// 120 Hz with headroom, without building material latency.
+@derive(Copy, Eq)
+pub struct QueueLimits {
+    pub video_frames_in_flight: u64 = 8
+    pub decoded_video_frames: u64 = 16
+    pub opus_packets: u64 = 12
+    pub pcm_milliseconds: u32 = 120
+    pub max_video_access_unit_bytes: u64 = 8_388_608
+}
+
+pub fn QueueLimits.default() -> QueueLimits { QueueLimits {} }
+
+pub fn QueueLimits.validate(q: QueueLimits) fails { FormatError } {
+    if q.video_frames_in_flight == 0 || q.decoded_video_frames == 0 || q.opus_packets == 0 || q.pcm_milliseconds == 0 || q.max_video_access_unit_bytes == 0 {
+        fail .ZeroQueueLimit
+    }
+    if q.pcm_milliseconds > 5_000 { fail .QueueTooLarge }
+}
+
+/// Absolute screen bounds in the shell's top-left, device-independent coordinate space.
+@derive(Copy, Eq)
+pub struct ScreenRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn ScreenRect.validate(r: ScreenRect) fails { FormatError } {
+    if !finite(r.x, r.y, r.width, r.height) || r.width <= 0.0 || r.height <= 0.0 { fail .InvalidScreenRect }
+}
+
+@derive(Copy, Eq)
+pub struct OwnedOverlayConfig {
+    pub screen_rect: ScreenRect
+    pub visible: bool
+}
+
+/// A live `NSView` of this process, dedicated to video: its backing layer is replaced until the
+/// backend stops. Create and use it on AppKit's main thread.
+@derive(Copy, Eq)
+pub struct BorrowedNsView { priv raw: u64 }
+
+pub fn BorrowedNsView.from_raw(view: u64) -> Option<BorrowedNsView> {
+    if view == 0 { .None } else { .Some(BorrowedNsView { raw: view }) }
+}
+pub fn BorrowedNsView.as_ptr(v: BorrowedNsView) -> u64 { v.raw }
+
+/// A live `NSWindow` of this process. Its content view and layer are kept; the backend adds a
+/// passive child view.
+@derive(Copy, Eq)
+pub struct BorrowedNsWindow { priv raw: u64 }
+
+pub fn BorrowedNsWindow.from_raw(window: u64) -> Option<BorrowedNsWindow> {
+    if window == 0 { .None } else { .Some(BorrowedNsWindow { raw: window }) }
+}
+pub fn BorrowedNsWindow.as_ptr(w: BorrowedNsWindow) -> u64 { w.raw }
+
+/// A rectangle in renderer-relative, top-left AppKit points. Negative origins clip.
+@derive(Copy, Eq)
+pub struct RendererRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn RendererRect.validate(r: RendererRect) fails { FormatError } {
+    if !finite(r.x, r.y, r.width, r.height) || r.width < 0.0 || r.height < 0.0 { fail .InvalidRendererRect }
+}
+
+pub fn RendererRect.to_parent_coordinates(r: RendererRect, parent: RendererRect, parent_is_flipped: bool) -> RendererRect {
+    let y = if parent_is_flipped { parent.y + r.y } else { parent.y + parent.height - r.y - r.height }
+    RendererRect { x: parent.x + r.x, y, width: r.width, height: r.height }
+}
+
+@derive(Copy, Eq)
+pub struct WindowSurfaceConfig {
+    pub window: BorrowedNsWindow
+    pub bounds: RendererRect
+    pub visible: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum SurfaceTarget {
+    /// A borderless, non-activating, mouse-ignoring overlay owned by this process.
+    OwnedOverlay { config: OwnedOverlayConfig }
+    /// A caller-owned view dedicated to video. Its layer is replaced and later restored.
+    NsView { view: BorrowedNsView }
+    /// A passive child view added to the supplied window's content view.
+    NsWindow { config: WindowSurfaceConfig }
+}
+
+pub struct BackendConfig {
+    pub surface: SurfaceTarget
+    pub video: VideoFormat
+    pub audio: AudioFormat
+    pub audio_output_device: Option<str>
+    pub queues: QueueLimits
+}
+
+pub fn BackendConfig.validate(c: BackendConfig) fails { FormatError } {
+    validate_audio_output_device(c.audio_output_device)?
+    c.audio.validate()?
+    c.queues.validate()?
+    match c.surface {
+        .OwnedOverlay(overlay) => overlay.screen_rect.validate()?
+        .NsWindow(window) => window.bounds.validate()?
+        .NsView(_) => ()
+    }
+}
+
+pub struct EmbeddedBackendConfig {
+    pub video: VideoFormat
+    pub audio: AudioFormat
+    pub audio_output_device: Option<str>
+    pub queues: QueueLimits
+}
+
+pub fn EmbeddedBackendConfig.validate(c: EmbeddedBackendConfig) fails { FormatError } {
+    validate_audio_output_device(c.audio_output_device)?
+    c.audio.validate()?
+    c.queues.validate()?
+}
+
+priv fn finite(a: f64, b: f64, c: f64, d: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.is_finite(c) && std.f64.is_finite(d)
+}
+
+pub fn access_unit_to_avcc(bytes: [u8], framing: H264Framing) -> Vec<u8> fails { FormatError } {
+    match framing {
+        .AnnexB => annex_b_to_avcc(bytes)?
+        .Avcc => {
+            validate_avcc(bytes)?
+            bytes.to_vec()
+        }
+    }
+}
+
+priv fn normalize_parameter_set(input: [u8], expected: u8, h265: bool) -> Vec<u8> fails { FormatError } {
+    let bytes = input[start_code_length(input, 0)..input.len()]
+    if bytes.len() == 0 { fail .EmptyParameterSet }
+    if bytes.len() > MAX_PARAMETER_SET_BYTES { fail .ParameterSetTooLarge }
+    if find_start_code(bytes, 1).is_some() { fail .MultipleParameterSets }
+    if h265 {
+        let actual = (bytes[0] >> 1) & 0x3f
+        if actual != expected { fail .UnexpectedH265NalType { expected, actual } }
+    } else {
+        let actual = bytes[0] & 0x1f
+        if actual != expected { fail .UnexpectedNalType { expected, actual } }
+    }
+    bytes.to_vec()
+}
+
+/// 3 or 4 when a start code begins at `at`, otherwise 0.
+priv fn start_code_length(bytes: [u8], at: u64) -> u64 {
+    if at + 3 > bytes.len() || bytes[at] != 0 || bytes[at + 1] != 0 { return 0 }
+    if bytes[at + 2] == 1 { return 3 }
+    if bytes[at + 2] == 0 && at + 4 <= bytes.len() && bytes[at + 3] == 1 { return 4 }
+    0
+}
+
+/// The offset and length of the first start code at or after `from`.
+priv fn find_start_code(bytes: [u8], from: u64) -> Option<(u64, u64)> {
+    let at = from
+    while at + 3 <= bytes.len() {
+        let third = bytes[at + 2]
+        if third > 1 {
+            at += 3
+            continue
+        }
+        let length = start_code_length(bytes, at)
+        if length != 0 { return .Some((at, length)) }
+        at += 1
+    }
+    .None
+}
+
+priv fn annex_b_to_avcc(bytes: [u8]) -> Vec<u8> fails { FormatError } {
+    let .Some(first) = find_start_code(bytes, 0) else { fail .EmptyAccessUnit }
+    for i in 0..first.0 {
+        if bytes[i] != 0 { fail .EmptyAccessUnit }
+    }
+    let output: Vec<u8> = Vec.with_capacity(bytes.len() + 8)
+    let start = first.0 + first.1
+    loop {
+        let next = find_start_code(bytes, start)
+        let end = if next is .Some(found) { found.0 } else { bytes.len() }
+        if end == start { fail .EmptyNalUnit }
+        let length = end - start
+        if length > 0xffff_ffff { fail .NalUnitTooLarge }
+        output.push((length >> 24).to_u8())
+        output.push((length >> 16).to_u8())
+        output.push((length >> 8).to_u8())
+        output.push(length.to_u8())
+        output.push_bytes(bytes[start..end])
+        let .Some(found) = next else { return output }
+        start = found.0 + found.1
+    }
+}
+
+priv fn validate_avcc(bytes: [u8]) fails { FormatError } {
+    if bytes.len() == 0 { fail .EmptyAccessUnit }
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        if bytes.len() - offset < 4 { fail .InvalidAvcc }
+        let length = (bytes[offset].to_u64() << 24) | (bytes[offset + 1].to_u64() << 16) | (bytes[offset + 2].to_u64() << 8) | bytes[offset + 3].to_u64()
+        if length == 0 { fail .EmptyNalUnit }
+        offset += 4 + length
+        if offset > bytes.len() { fail .InvalidAvcc }
+    }
+}

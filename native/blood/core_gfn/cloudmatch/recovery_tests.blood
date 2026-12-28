@@ -1,0 +1,220 @@
+namespace core_gfn.cloudmatch
+
+const SEAT: str = r#"{"sessionId":"seat"}"#
+
+/// `remote_sessions` with nothing chosen, as every test here calls it.
+priv fn rediscover(s: CloudMatchService, auth: core_gfn.gfn.AuthSession, device_id: str, hint: Option<str>) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> needs { Online, std.tasks.Tasks } {
+    try s.remote_sessions(json("{}"), json("{}"), auth, device_id, hint)
+}
+
+/// Rediscovers with a stored allocation whose outcome is unknown, and checks whether it is settled.
+priv fn recover(scenario: str) needs { Online, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let kept = records_path(dir)
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    let queued = scenario.starts_with("queue-") && scenario != "queue-non-nvidia"
+    let auth = test_auth("NVIDIA")
+    if queued { auth.provider.idp_id = core_gfn.gfn.DEFAULT_IDP_ID }
+    let record = UnresolvedAllocation {
+        owner: owner_of(auth)
+        provider_code: auth.provider.code.clone()
+        provider_base: core_gfn.gfn.effective_provider_url(auth.provider)
+        allocation_base: if scenario == "forged-route" { "https://attacker.example" }
+            else if scenario.starts_with("queue-") { "https://np-usw-01.cloudmatchbeta.nvidiagrid.net" }
+            else { std.url.parse(DEFAULT_STREAMING_BASE)?.origin() }
+        device_id: "device"
+        session_id: if scenario.starts_with("known-") { .Some("seat") } else { .None }
+    }
+    save_record(sibling(kept, UNRESOLVED_FILE), record_text(record))?
+    let sessions = match scenario {
+        "other-seat" | "known-absent-among-other-seats" => r#"[{"sessionId":"unrelated-seat","status":3}]"#
+        "known-present" | "queue-present" => r#"[{"sessionId":"seat","status":3}]"#
+        "malformed" => r#"[{"sessionId":"missing-status"}]"#
+        _ => "[]"
+    }
+    let status: u16 = if scenario == "partial" { 503 } else { 200 }
+    let replies: Vec<(u16, str)> = [(status, r#"{"metaData":[]}"#), reply_listing(sessions)]
+    if queued { replies.push(if scenario == "queue-unreachable" { (503, reply_listing("[]").1) } else { reply_listing("[]") }) }
+    let s = kept_service(rig, kept)
+    defer CloudMatchService.release(move s)
+    s.set_test_control_base("${rig.url}/")?
+    let current = auth.clone()
+    if scenario == "wrong-account" || scenario == "known-wrong-account" { current.user.user_id = "other" }
+    if scenario == "wrong-provider" { current.provider.idp_id = "other" }
+    let device = if scenario == "wrong-device" { "other-device" } else { "device" }
+    let (result, seen) = exchange(rig, replies, { => code_of(rediscover(s, current, device, .None)) })
+    let fails = scenario == "partial" || scenario == "malformed" || scenario == "queue-unreachable"
+    assert result == (if fails { "session_discovery_failed" } else { "ok" })
+    assert seen.len() == replies.len()
+    for request in seen { assert request.starts_with("GET ") }
+    let resolved = scenario == "absent" || scenario == "known-absent-among-other-seats" || scenario == "queue-absent"
+    assert (admission(s) == "ok") == resolved
+    assert is_there(sibling(kept, UNRESOLVED_FILE)) == !resolved
+}
+
+test "unresolved recovery requires matching identity live route and complete absence" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for scenario in [
+            "absent", "known-absent-among-other-seats", "known-present", "known-wrong-account", "other-seat"
+            "wrong-account", "wrong-device", "wrong-provider", "forged-route", "queue-absent", "queue-present"
+            "queue-unreachable", "queue-non-nvidia", "partial", "malformed"
+        ] { recover(scenario)? }
+    }
+}
+
+/// A stored cleanup that must survive one failed attempt and go away with the next complete one.
+priv fn keep_cleanup(scenario: str) needs { Online, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let kept = records_path(dir)
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    let auth = test_auth("NVIDIA")
+    let record = r#"{"sessionId":"seat","streamingBaseUrl":"https://attacker.example/","owner":["provider","test-user"],"cleanupPending":true}"#
+    save_record(kept, record)?
+    let s = kept_service(rig, kept)
+    defer CloudMatchService.release(move s)
+    s.set_test_control_base("${rig.url}/")?
+    let complete: Vec<(u16, str)> = [(200, r#"{"metaData":[]}"#), reply_listing("[]")]
+    if scenario == "remove-failure" {
+        std.sys.Fs.remove(kept)?
+        std.sys.Fs.make_dir_all(kept)?
+        let (result, _) = exchange(rig, complete, { => code_of(rediscover(s, auth, "device", .None)) })
+        assert result == "session_cleanup_pending"
+        std.sys.Fs.remove(kept)?
+        save_record(kept, record)?
+    } else {
+        let regions = r#"{"metaData":[{"key":"gfn-regions","value":"other"},{"key":"other","value":"https://other.nvidiagrid.net/"}]}"#
+        let partial: Vec<(u16, str)> = [(200, regions), reply_listing(r#"[{"sessionId":"unrelated","status":3}]"#), (503, "{}")]
+        let (result, _) = exchange(rig, partial, { => value_or_null(rediscover(s, auth, "device", .None)) })
+        let pending = false
+        for session in items_of(result, "sessions") {
+            if session.index("sessionId").is_str("seat") && session.index("cleanupPending").is_true() { pending = true }
+        }
+        assert pending
+    }
+    assert is_there(kept) && admission(s) == "session_cleanup_pending"
+    let (settled, seen) = exchange(rig, complete, { => code_of(rediscover(s, auth, "device", .None)) })
+    assert settled == "ok" && !is_there(kept) && admission(s) == "ok"
+    for request in seen { assert request.starts_with("GET ") }
+}
+
+test "cleanup absence requires complete discovery and durable record removal" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        keep_cleanup("partial")?
+        keep_cleanup("remove-failure")?
+    }
+}
+
+test "cleanup record reader bounds consumption before parsing" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = records_path(dir)
+        let padded = "{}${" ".repeat(MAX_CLEANUP_RECORD_BYTES - 2)}"
+        std.sys.write_text(path, padded)?
+        assert (read_record(path) ?? core_app.json.null()).to_text() == "{}"
+        std.sys.write_text(path, "$padded ")?
+        assert read_record(path).is_none()
+        std.sys.write_text(path, "not JSON")?
+        assert read_record(path).is_none()
+    }
+}
+
+test "stopping discovered B keeps active A and other discovered sessions" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let server = std.url.parse("${rig.url}/")?
+        store_active(s, mut json(r#"{"sessionId":"A","status":3}"#), server, "", "123", rig.client)?
+        s.seed_discovered_sessions([json(r#"{"sessionId":"B"}"#), json(r#"{"sessionId":"C"}"#)])
+        let url = server.resolve("v2/session/B")?
+        let (result, seen) = exchange(rig, [(204, "")], { => value_or_null(try stop_at(s, "B", rig.client, url, [])) })
+        assert at(result, "/session/sessionId") == "\"A\"" && result.index("stopped").is_true()
+        assert at(s.active(), "/session/sessionId") == "\"A\""
+        assert s.discovered_session("B").is_none() && s.discovered_session("C").is_some()
+        assert lines_of(seen) == ["DELETE /v2/session/B HTTP/1.1"]
+    }
+}
+
+test "deletion rejection does not forget the active seat" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let s = plain_service(rig)
+        defer CloudMatchService.release(move s)
+        let server = std.url.parse("${rig.url}/")?
+        store_active(s, mut json(r#"{"sessionId":"A","status":3}"#), server, "", "123", rig.client)?
+        let url = server.resolve("v2/session/A")?
+        let (result, seen) = exchange(rig, [(200, r#"{"requestStatus":{"statusCode":4}}"#)], { => code_of(try stop_at(s, "A", rig.client, url, [])) })
+        assert result == "session_error"
+        assert at(s.active(), "/session/sessionId") == "\"A\""
+        assert lines_of(seen) == ["DELETE /v2/session/A HTTP/1.1"]
+    }
+}
+
+test "pending cleanup survives restart and is scoped to original account" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(kept, "{\"sessionId\":\"cancelled\",\"appId\":\"123\",\"status\":1,\"phase\":\"preparing\",\"streamingBaseUrl\":\"$DEFAULT_STREAMING_BASE\",\"cleanupPending\":true,\"owner\":[\"provider\",\"test-user\"]}")?
+        let s = kept_service(rig, kept)
+        defer CloudMatchService.release(move s)
+        let auth = test_auth("NVIDIA")
+        let pending = pending_cleanup(s, auth) ?? core_app.json.null()
+        assert pending.index("sessionId").is_str("cancelled") && pending.get("owner").is_none()
+        assert s.cleanup_session(auth, "cancelled").is_some() && s.cleanup_session(auth, "other").is_none()
+        let other = auth.clone()
+        other.user.user_id = "other"
+        assert pending_cleanup(s, other).is_none()
+        assert admission(s) == "session_cleanup_pending"
+        clear_cleanup(s, "other-seat")?
+        assert is_there(kept)
+        clear_cleanup(s, "cancelled")?
+        assert !is_there(kept) && pending_cleanup(s, auth).is_none()
+    }
+}
+
+test "persisted cleanup cannot redirect token to unverified partner host" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let kept = records_path(dir)
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        std.sys.write_text(kept, r#"{"sessionId":"seat","streamingBaseUrl":"https://attacker.example/","owner":["provider","test-user"]}"#)?
+        let s = kept_service(rig, kept)
+        defer CloudMatchService.release(move s)
+        let pending = pending_cleanup(s, test_auth("NVIDIA")) ?? core_app.json.null()
+        assert pending.index("sessionId").is_str("seat")
+        assert pending.index("streamingBaseUrl").is_null() && pending.index("cleanupEndpointUnverified").is_true()
+        assert admission(s) == "session_cleanup_pending"
+    }
+}
+
+test "persisted cleanup stop never uses marker or synthetic endpoint" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        for (id, marker) in [("seat", DEFAULT_STREAMING_BASE), ("seat/other?forged=1", "https://attacker.example/")] {
+            let dir = std.r#test.TempDir.with_prefix("cloudmatch")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let kept = records_path(dir)
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            std.sys.write_text(kept, "{\"sessionId\":\"$id\",\"streamingBaseUrl\":\"$marker\",\"owner\":[\"provider\",\"test-user\"]}")?
+            let s = kept_service(rig, kept)
+            defer CloudMatchService.release(move s)
+            s.seed_discovered_sessions([filled(r#"{"sessionId":"@","serverIp":"seat.nvidiagrid.net","streamingBaseUrl":"@"}"#, [id, marker])])
+            let params = core_app.json.empty_object()
+            params.set("sessionId", core_app.json.string(id))
+            assert code_of(try s.stop(params, json("{}"), test_auth("NVIDIA"), "device")) == "session_cleanup_pending"
+            assert is_there(kept) && admission(s) == "session_cleanup_pending"
+        }
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "platform-linux-audio-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+libc = "0.2"
+libloading = "0.8"
+serde_json = "1"
+thiserror = "2"

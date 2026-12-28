@@ -1,0 +1,762 @@
+/// Converts decoded pictures to RGBA in Qt's command buffer, one output image per in-flight frame.
+namespace platform_linux
+
+pub const DEFAULT_FRAME_SLOTS: u32 = 3
+pub const MAX_FRAME_SLOTS: u32 = 8
+/// Bytes of the fragment shader's push constants: `vec2 texture_scale`, `vec2 chroma_offset`,
+/// `uint color_matrix`, `uint full_range`, `uint sample_bits`, `float last_chroma_row`.
+pub const CONVERSION_CONSTANTS_BYTES: u32 = 32
+
+/// The Vulkan handles Qt renders with.
+@derive(Copy, Eq, Show)
+pub struct VulkanRenderDevice {
+    pub instance: u64
+    pub physical_device: u64
+    pub device: u64
+    pub queue: u64
+    pub queue_family: u32
+    pub dmabuf_import_enabled: bool
+    pub dmabuf_buffer_import_enabled: bool
+}
+
+pub fn VulkanRenderDevice.validate(d: VulkanRenderDevice) fails { Error } {
+    if d.instance == 0 || d.physical_device == 0 || d.device == 0 || d.queue == 0 {
+        fail Error.invalid("Qt Vulkan render device contains a null handle")
+    }
+}
+
+/// What the converted texture holds. HDR transfers stay encoded for Qt to handle.
+@derive(Copy, Eq, Show)
+pub enum LinuxTextureColorSpace { Sdr709, Pq2020, Hlg2020 }
+
+pub fn LinuxTextureColorSpace.from_format(format: StreamFormat) -> LinuxTextureColorSpace fails { Error } {
+    format.validate()?
+    match (format.color_transfer, format.color_primaries) {
+        (.Sdr, .Bt709) => .Sdr709,
+        (.Pq, .Bt2020) => .Pq2020,
+        (.Hlg, .Bt2020) => .Hlg2020,
+        _ => fail Error.unavailable(.Vulkan, "unsupported source transfer/primaries combination"),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuTextureFormat { Rgba8, Rgb10A2, Rgba16Float }
+
+pub fn GpuTextureFormat.for_stream_format(format: StreamFormat) -> GpuTextureFormat fails { Error } {
+    match LinuxTextureColorSpace.from_format(format)? {
+        .Sdr709 => GpuTextureFormat.for_pixel_format(format.pixel_format)?,
+        .Pq2020 | .Hlg2020 => .Rgba16Float,
+    }
+}
+
+pub fn GpuTextureFormat.for_pixel_format(format: PixelFormat) -> GpuTextureFormat fails { Error } {
+    match format {
+        .Nv12 | .Nv24 => .Rgba8,
+        .P010 | .P410 => .Rgb10A2,
+        .I420 | .Bgra8 | .Rgba8 => fail Error.invalid("unsupported embedded conversion source format ${debug_name(format)}"),
+    }
+}
+
+pub fn GpuTextureFormat.vulkan_format(f: GpuTextureFormat) -> i32 {
+    match f {
+        .Rgba8 => vk.FORMAT_R8G8B8A8_UNORM,
+        .Rgb10A2 => vk.FORMAT_A2B10G10R10_UNORM_PACK32,
+        .Rgba16Float => vk.FORMAT_R16G16B16A16_SFLOAT,
+    }
+}
+
+priv fn GpuTextureFormat.vulkan_name(f: GpuTextureFormat) -> str {
+    match f {
+        .Rgba8 => "R8G8B8A8_UNORM",
+        .Rgb10A2 => "A2B10G10R10_UNORM_PACK32",
+        .Rgba16Float => "R16G16B16A16_SFLOAT",
+    }
+}
+
+pub fn GpuTextureFormat.validate_features(f: GpuTextureFormat, features: u32) fails { Error } {
+    let required = vk.FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vk.FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vk.FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+    if features & required != required {
+        fail Error.unavailable(.Vulkan, "embedded ${debug_name(f)} output (${f.vulkan_name()}) requires optimal-tiling color attachment and linearly filtered sampling support; available features: ${format_feature_names(features)}")
+    }
+}
+
+/// The bits of `VkFormatFeatureFlagBits` in the order `ash` prints them, with their names.
+priv const FORMAT_FEATURE_BITS: [u32; 31] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 25, 26, 29, 13, 24, 30, 27, 28, 14, 15, 17, 18, 19, 20, 21, 22, 23, 16,
+]
+priv const FORMAT_FEATURE_NAMES: [str; 31] = [
+    "SAMPLED_IMAGE", "STORAGE_IMAGE", "STORAGE_IMAGE_ATOMIC", "UNIFORM_TEXEL_BUFFER", "STORAGE_TEXEL_BUFFER",
+    "STORAGE_TEXEL_BUFFER_ATOMIC", "VERTEX_BUFFER", "COLOR_ATTACHMENT", "COLOR_ATTACHMENT_BLEND",
+    "DEPTH_STENCIL_ATTACHMENT", "BLIT_SRC", "BLIT_DST", "SAMPLED_IMAGE_FILTER_LINEAR", "VIDEO_DECODE_OUTPUT_KHR",
+    "VIDEO_DECODE_DPB_KHR", "ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR", "SAMPLED_IMAGE_FILTER_CUBIC_EXT",
+    "FRAGMENT_DENSITY_MAP_EXT", "FRAGMENT_SHADING_RATE_ATTACHMENT_KHR", "VIDEO_ENCODE_INPUT_KHR",
+    "VIDEO_ENCODE_DPB_KHR", "TRANSFER_SRC", "TRANSFER_DST", "MIDPOINT_CHROMA_SAMPLES",
+    "SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER",
+    "SAMPLED_IMAGE_YCBCR_CONVERSION_SEPARATE_RECONSTRUCTION_FILTER",
+    "SAMPLED_IMAGE_YCBCR_CONVERSION_CHROMA_RECONSTRUCTION_EXPLICIT",
+    "SAMPLED_IMAGE_YCBCR_CONVERSION_CHROMA_RECONSTRUCTION_EXPLICIT_FORCEABLE", "DISJOINT",
+    "COSITED_CHROMA_SAMPLES", "SAMPLED_IMAGE_FILTER_MINMAX",
+]
+
+/// The set bits by name, joined with ` | `. Bit 31, which has no name, prints in binary.
+pub fn format_feature_names(features: u32) -> str {
+    let names: Vec<str> = []
+    for i in 0..31u64 {
+        if features & (1u32 << FORMAT_FEATURE_BITS[i]) != 0 { names.push(FORMAT_FEATURE_NAMES[i].clone()) }
+    }
+    if features >> 31 != 0 { names.push("10000000000000000000000000000000") }
+    std.text.join(names, " | ")
+}
+
+/// A converted frame: Qt samples `image_view` in the command buffer it recorded into.
+@derive(Copy, Eq, Show)
+pub struct RecordedGpuFrame {
+    pub slot: u32
+    pub generation: u64
+    pub image: u64
+    pub image_view: u64
+    pub texture_format: GpuTextureFormat
+    pub width: u32
+    pub height: u32
+    pub timestamp_us: u64
+    pub color_space: LinuxTextureColorSpace
+}
+
+/// Gives up one share of a decoded frame.
+pub fn DecodedVideoFrame.release_shared(move source: Shared<Mutex<DecodedVideoFrame>>) needs { Host } {
+    Shared.release_mutex_with(move source) { move last => last.release() }
+}
+
+/// What `prepare` found on the GPU for a frame, without the frame itself.
+priv linear enum FrameInput {
+    Vulkan
+    Known { frame: Shared<Mutex<ImportedNv12Frame>> }
+    DmaBuf { import: Nv12Import }
+    Sand { import: SandImport }
+    Cpu
+}
+
+/// A frame ready to convert. It keeps the decoder's memory until the slot showing it is reused.
+pub linear enum PreparedLinuxFrame {
+    Vulkan { source: Shared<Mutex<DecodedVideoFrame>> }
+    DmaBuf { frame: Shared<Mutex<ImportedNv12Frame>> }
+    Sand { import: SandImport, source: Shared<Mutex<DecodedVideoFrame>> }
+    Cpu { source: Shared<Mutex<DecodedVideoFrame>> }
+}
+
+pub fn PreparedLinuxFrame.release(move f: PreparedLinuxFrame, gpu: RenderGpu) needs { Host } {
+    match move f {
+        .Vulkan { source } => DecodedVideoFrame.release_shared(move source),
+        .DmaBuf { frame } => gpu.release_nv12(move frame),
+        .Sand { import, source } => {
+            gpu.destroy_sand_buffers(import.buffers)
+            DecodedVideoFrame.release_shared(move source)
+        },
+        .Cpu { source } => DecodedVideoFrame.release_shared(move source),
+    }
+}
+
+/// The pipeline that writes one output format.
+pub struct ConversionRenderer {
+    pub texture_format: GpuTextureFormat
+    pub render_pass: u64
+    pub set_layout: u64
+    pub pipeline_layout: u64
+    pub pipeline: u64
+    pub descriptor_pool: u64
+    pub descriptor_sets: Vec<u64>
+    pub sampler: u64
+}
+
+/// The images one in-flight frame owns.
+@derive(Copy)
+pub struct SlotResources {
+    pub width: u32
+    pub height: u32
+    pub texture_format: GpuTextureFormat
+    pub output: GpuImage
+    pub output_initialized: bool = false
+    pub framebuffer: u64
+    pub cpu: Option<CpuUpload> = .None
+    pub sand: Option<SandImages> = .None
+    /// Views made for a direct Vulkan frame, or 0.
+    pub input_views: [u64; 2] = [0; 2]
+}
+
+pub fn SlotResources.reusable(r: SlotResources, width: u32, height: u32, texture_format: GpuTextureFormat) -> bool {
+    r.width == width && r.height == height && r.texture_format == texture_format
+}
+
+pub linear struct FrameSlot { pub resources: Option<SlotResources>, pub frame: Option<PreparedLinuxFrame> }
+
+/// Records conversions on a device Qt owns. Every call must come from Qt's render thread, and
+/// `release` must run before Qt destroys the device.
+pub linear struct LinuxFrameProducer {
+    pub gpu: RenderGpu
+    pub render: VulkanRenderDevice
+    pub renderers: Vec<ConversionRenderer>
+    pub slots: Vec<FrameSlot>
+    pub generation: u64
+    pub device_lost: bool
+}
+
+pub fn LinuxFrameProducer.validate_slot_count(slot_count: u32) fails { Error } {
+    if slot_count == 0 || slot_count > MAX_FRAME_SLOTS {
+        fail Error.invalid("embedded Vulkan frame slot count must be between 1 and 8")
+    }
+}
+
+pub fn LinuxFrameProducer.new(render: VulkanRenderDevice) -> LinuxFrameProducer needs { Host } fails { Error } {
+    LinuxFrameProducer.new_with_slots(render, DEFAULT_FRAME_SLOTS)?
+}
+
+/// `slot_count` is the most frames Qt has in flight. `render.queue` must be Qt's alone.
+pub fn LinuxFrameProducer.new_with_slots(render: VulkanRenderDevice, slot_count: u32) -> LinuxFrameProducer needs { Host } fails { Error } {
+    render.validate()?
+    LinuxFrameProducer.validate_slot_count(slot_count)?
+    let entry = match vk.Entry.load() {
+        .Ok(loaded) => loaded,
+        .Err(reason) => fail Error.unavailable(.Vulkan, "load Vulkan entry: $reason"),
+    }
+    let instance = entry.instance(render.instance)
+    if !physical_device_allowed(instance.get_physical_device_properties(render.physical_device).device_type) {
+        fail Error.unavailable(.Vulkan, "hardware-only build forbids software Vulkan devices")
+    }
+    let device = instance.device(render.device)
+    let slots = Vec.new_linear<FrameSlot>()
+    for _ in 0..slot_count { slots.push_linear(FrameSlot { resources: .None, frame: .None }) }
+    LinuxFrameProducer {
+        gpu: RenderGpu { instance, physical: render.physical_device, device }
+        render
+        renderers: []
+        slots: move slots
+        generation: 0
+        device_lost: false
+    }
+}
+
+/// Converts `source` into `command`, which must be recording outside a render pass. The frame stays
+/// alive until the slot is used again, which Qt allows only once the GPU has finished with it.
+pub fn LinuxFrameProducer.record_frame(
+    mut p: LinuxFrameProducer, source: Shared<Mutex<DecodedVideoFrame>>, command: u64, slot: u32,
+) -> RecordedGpuFrame needs { Host } fails { Error } {
+    if command == 0 { fail Error.invalid("Qt supplied a null Vulkan command buffer") }
+    if slot.to_u64() >= p.slots.len_linear() { fail Error.invalid("invalid QRhi frame slot $slot") }
+    let (format, timestamp_us) = source.with_mutex { mut f => (f.format, f.timestamp_us) }
+    let color_space = LinuxTextureColorSpace.from_format(format)?
+    let texture_format = GpuTextureFormat.for_stream_format(format)?
+    let prepared = p.prepare(source.share())?
+    let output = match try p.record_prepared(slot.to_u64(), command, prepared, format, texture_format) {
+        .Ok(image) => image,
+        .Err(e) => {
+            prepared.release(p.gpu)
+            fail e
+        },
+    }
+    p.set_slot_frame(slot.to_u64(), .Some(move prepared))
+    p.generation += 1
+    RecordedGpuFrame {
+        slot
+        generation: p.generation
+        image: output.image
+        image_view: output.view
+        texture_format
+        width: format.width
+        height: format.height
+        timestamp_us
+        color_space
+    }
+}
+
+/// Checks the frame and brings it to the GPU without recording anything.
+pub fn LinuxFrameProducer.prepare(mut p: LinuxFrameProducer, move source: Shared<Mutex<DecodedVideoFrame>>) -> PreparedLinuxFrame needs { Host } fails { Error } {
+    let input = source.with_mutex { mut frame => try p.import_input(frame) }
+    match move input {
+        .Err(e) => {
+            DecodedVideoFrame.release_shared(move source)
+            fail e
+        },
+        .Ok(.Vulkan) => .Vulkan { source: move source },
+        .Ok(.Known { frame }) => {
+            DecodedVideoFrame.release_shared(move source)
+            .DmaBuf { frame: move frame }
+        },
+        .Ok(.DmaBuf { import }) => .DmaBuf { frame: Shared.new_mutex(ImportedNv12Frame { import, source: move source }) },
+        .Ok(.Sand { import }) => .Sand { import: move import, source: move source },
+        .Ok(.Cpu) => .Cpu { source: move source },
+    }
+}
+
+priv fn LinuxFrameProducer.import_input(mut p: LinuxFrameProducer, frame: DecodedVideoFrame) -> FrameInput needs { Host } fails { Error } {
+    frame.validate()?
+    let _ = LinuxTextureColorSpace.from_format(frame.format)?
+    if p.device_lost { fail RenderGpu.failure("embedded Vulkan device is lost", vk.ERROR_DEVICE_LOST) }
+    if !(frame.format.pixel_format is .Nv12 | .P010 | .Nv24 | .P410) {
+        fail Error.invalid("embedded Linux presentation requires NV12, P010, NV24 or P410, received ${debug_name(frame.format.pixel_format)}")
+    }
+    if frame.vulkan is .Some(vulkan) {
+        vulkan.validate_direct(frame.format, p.render)?
+        // The publisher thread already waited. This only checks, for frames from another owner.
+        let code = vulkan.timeline_waits()?.wait(p.gpu.device, 0)
+        if code == vk.ERROR_DEVICE_LOST { p.device_lost = true }
+        TimelineWaits.readiness(code)?
+        return .Vulkan
+    }
+    let route = frame.dmabuf_import_route(p.render)?
+    if frame.dmabuf is .Some(dmabuf) {
+        if route == .Sand { return .Sand { import: p.gpu.import_sand(dmabuf, frame.format)? } }
+        let key = dmabuf.key(frame.format)?
+        if p.find_import(key) is .Some(known) { return .Known { frame: move known } }
+        return .DmaBuf { import: p.gpu.import_nv12(dmabuf, frame.format, key)? }
+    }
+    // CPU planes come only from a decoder that chose the CPU, never in place of a failed GPU import.
+    if frame.planes.len() == 2 && frame.format.pixel_format == .Nv12 && frame.format.color_transfer == .Sdr { return .Cpu }
+    fail Error.unavailable(.Vulkan, "decoded frame carries neither a GPU surface nor CPU NV12 SDR planes; implicit CPU readback is disabled")
+}
+
+/// The import another slot still holds for the same picture, as when Qt redraws a frame.
+priv fn LinuxFrameProducer.find_import(p: LinuxFrameProducer, key: Nv12ImportKey) -> Option<Shared<Mutex<ImportedNv12Frame>>> {
+    for i in 0..p.slots.len_linear() {
+        if p.slots[i].frame is .Some(.DmaBuf { frame }) {
+            let same = frame.with_mutex { mut f => f.import.key == key }
+            if same { return .Some(frame.share()) }
+        }
+    }
+    .None
+}
+
+pub fn LinuxFrameProducer.renderer_index(p: LinuxFrameProducer, texture_format: GpuTextureFormat) -> Option<u64> {
+    for i in 0..p.renderers.len() {
+        if p.renderers[i].texture_format == texture_format { return .Some(i) }
+    }
+    .None
+}
+
+priv fn RenderGpu.shader_module(g: RenderGpu, words: [u32], context: str, mut s: sys.Scratch) -> u64 needs { Host } fails { Error } {
+    g.device.create_shader_module(vk.ShaderModuleCreateInfo { code_size: words.len() * 4, p_code: s.put_u32s(words) }) catch {
+        vk.Failure { code } => fail RenderGpu.failure(context, code)
+    }
+}
+
+/// Builds the pipeline for `texture_format` the first time it is needed.
+pub fn LinuxFrameProducer.ensure_renderer(mut p: LinuxFrameProducer, texture_format: GpuTextureFormat) needs { Host } fails { Error } {
+    if p.renderer_index(texture_format) is .Some(_) { return }
+    let properties = p.gpu.instance.get_physical_device_format_properties(p.gpu.physical, texture_format.vulkan_format())
+    texture_format.validate_features(properties.optimal_tiling_features)?
+    let renderer = p.gpu.create_renderer(texture_format, p.slots.len_linear())?
+    p.renderers.push(move renderer)
+}
+
+priv fn RenderGpu.create_renderer(g: RenderGpu, texture_format: GpuTextureFormat, slots: u64) -> ConversionRenderer needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    let attachment = vk.AttachmentDescription {
+        format: texture_format.vulkan_format()
+        samples: vk.SAMPLE_COUNT_1_BIT
+        load_op: vk.ATTACHMENT_LOAD_OP_DONT_CARE
+        store_op: vk.ATTACHMENT_STORE_OP_STORE
+        stencil_load_op: vk.ATTACHMENT_LOAD_OP_DONT_CARE
+        stencil_store_op: vk.ATTACHMENT_STORE_OP_DONT_CARE
+        initial_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        final_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    }
+    let subpass = vk.SubpassDescription {
+        pipeline_bind_point: vk.PIPELINE_BIND_POINT_GRAPHICS
+        color_attachment_count: 1
+        p_color_attachments: vk.AttachmentReference { layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }.put(mut s)
+    }
+    let render_pass = g.device.create_render_pass(vk.RenderPassCreateInfo {
+        attachment_count: 1
+        p_attachments: attachment.put(mut s)
+        subpass_count: 1
+        p_subpasses: subpass.put(mut s)
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create embedded NV12 render pass", code) }
+    errdefer g.device.destroy_render_pass(render_pass)
+    let sampled = vk.DescriptorSetLayoutBinding {
+        descriptor_type: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        descriptor_count: 1
+        stage_flags: vk.SHADER_STAGE_FRAGMENT_BIT
+    }
+    let bindings = [sampled, vk.DescriptorSetLayoutBinding { binding: 1, ..sampled }]
+    let set_layout = g.device.create_descriptor_set_layout(vk.DescriptorSetLayoutCreateInfo {
+        binding_count: 2
+        p_bindings: vk.DescriptorSetLayoutBinding.put_all(bindings, mut s)
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create embedded NV12 descriptor layout", code) }
+    errdefer g.device.destroy_descriptor_set_layout(set_layout)
+    let push = vk.PushConstantRange { stage_flags: vk.SHADER_STAGE_FRAGMENT_BIT, size: CONVERSION_CONSTANTS_BYTES }
+    let pipeline_layout = g.device.create_pipeline_layout(vk.PipelineLayoutCreateInfo {
+        set_layout_count: 1
+        p_set_layouts: s.put_u64s([set_layout])
+        push_constant_range_count: 1
+        p_push_constant_ranges: push.put(mut s)
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create embedded NV12 pipeline layout", code) }
+    errdefer g.device.destroy_pipeline_layout(pipeline_layout)
+    let pipeline = g.create_conversion_pipeline(render_pass, pipeline_layout, mut s)?
+    errdefer g.device.destroy_pipeline(pipeline)
+    let sampler = g.device.create_sampler(vk.SamplerCreateInfo {
+        mag_filter: vk.FILTER_LINEAR
+        min_filter: vk.FILTER_LINEAR
+        mipmap_mode: vk.SAMPLER_MIPMAP_MODE_NEAREST
+        address_mode_u: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        address_mode_v: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        address_mode_w: vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create embedded NV12 sampler", code) }
+    errdefer g.device.destroy_sampler(sampler)
+    let pool_size = vk.DescriptorPoolSize {
+        kind: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        descriptor_count: slots.to_u32() * 2
+    }
+    let descriptor_pool = g.device.create_descriptor_pool(vk.DescriptorPoolCreateInfo {
+        max_sets: slots.to_u32()
+        pool_size_count: 1
+        p_pool_sizes: pool_size.put(mut s)
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create embedded NV12 descriptor pool", code) }
+    errdefer g.device.destroy_descriptor_pool(descriptor_pool)
+    let sets = s.reserve(slots * 8)
+    g.device.allocate_descriptor_sets(vk.DescriptorSetAllocateInfo {
+        descriptor_pool
+        descriptor_set_count: slots.to_u32()
+        p_set_layouts: s.put_u64s(Vec.filled<u64>(slots, set_layout))
+    }, sets) catch { vk.Failure { code } => fail RenderGpu.failure("allocate embedded NV12 descriptor sets", code) }
+    ConversionRenderer {
+        texture_format, render_pass, set_layout, pipeline_layout, pipeline, descriptor_pool, sampler
+        descriptor_sets: sys.load_u64_all(sets, slots)
+    }
+}
+
+/// One triangle over the whole target, shaded by the YUV conversion.
+priv fn RenderGpu.create_conversion_pipeline(g: RenderGpu, render_pass: u64, layout: u64, mut s: sys.Scratch) -> u64 needs { Host } fails { Error } {
+    let vertex = g.shader_module(shaders.NV12_VERT, "create embedded NV12 vertex shader", mut s)?
+    defer g.device.destroy_shader_module(vertex)
+    let fragment = g.shader_module(shaders.EMBEDDED_YUV_FRAG, "create embedded NV12 fragment shader", mut s)?
+    defer g.device.destroy_shader_module(fragment)
+    let entry = s.put_str("main")
+    let stages = [
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_VERTEX_BIT, module: vertex, p_name: entry },
+        vk.PipelineShaderStageCreateInfo { stage: vk.SHADER_STAGE_FRAGMENT_BIT, module: fragment, p_name: entry },
+    ]
+    let rasterization = vk.PipelineRasterizationStateCreateInfo {
+        polygon_mode: vk.POLYGON_MODE_FILL
+        cull_mode: vk.CULL_MODE_NONE
+        front_face: vk.FRONT_FACE_COUNTER_CLOCKWISE
+        line_width: 1.0
+    }
+    let blend = vk.PipelineColorBlendStateCreateInfo {
+        attachment_count: 1
+        p_attachments: vk.PipelineColorBlendAttachmentState { color_write_mask: vk.COLOR_COMPONENT_RGBA }.put(mut s)
+    }
+    let dynamic = vk.PipelineDynamicStateCreateInfo {
+        dynamic_state_count: 2
+        p_dynamic_states: s.put_i32s([vk.DYNAMIC_STATE_VIEWPORT, vk.DYNAMIC_STATE_SCISSOR])
+    }
+    let info = vk.GraphicsPipelineCreateInfo {
+        stage_count: 2
+        p_stages: vk.PipelineShaderStageCreateInfo.put_all(stages, mut s)
+        p_vertex_input_state: vk.PipelineVertexInputStateCreateInfo {}.put(mut s)
+        p_input_assembly_state: vk.PipelineInputAssemblyStateCreateInfo { topology: vk.PRIMITIVE_TOPOLOGY_TRIANGLE_LIST }.put(mut s)
+        p_viewport_state: vk.PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1 }.put(mut s)
+        p_rasterization_state: rasterization.put(mut s)
+        p_multisample_state: vk.PipelineMultisampleStateCreateInfo { rasterization_samples: vk.SAMPLE_COUNT_1_BIT }.put(mut s)
+        p_color_blend_state: blend.put(mut s)
+        p_dynamic_state: dynamic.put(mut s)
+        layout
+        render_pass
+    }
+    let out = s.reserve(8)
+    g.device.create_graphics_pipelines(0, [info], out) catch {
+        vk.Failure { code } => fail RenderGpu.failure("create embedded NV12 pipeline", code)
+    }
+    sys.load_u64(out)
+}
+
+/// Gives the slot an output image of this size and format, keeping the one it has when it fits.
+pub fn LinuxFrameProducer.ensure_slot(mut p: LinuxFrameProducer, slot: u64, width: u32, height: u32, texture_format: GpuTextureFormat) needs { Host } fails { Error } {
+    if p.slots[slot].resources is .Some(resources) {
+        if resources.reusable(width, height, texture_format) { return }
+    }
+    let format = texture_format.vulkan_format()
+    let name = debug_name(texture_format)
+    let usage = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT
+    let limits = p.gpu.instance.get_physical_device_image_format_properties(p.gpu.physical, format, vk.IMAGE_TYPE_2D, vk.IMAGE_TILING_OPTIMAL, usage, 0) catch {
+        vk.Failure { code } => fail RenderGpu.failure("query embedded $name output support", code)
+    }
+    if width > limits.max_extent.width || height > limits.max_extent.height || limits.sample_counts & vk.SAMPLE_COUNT_1_BIT == 0 {
+        fail Error.unavailable(.Vulkan, "embedded $name output does not support ${width}x$height single-sample images")
+    }
+    p.clear_slot(slot)
+    let .Some(index) = p.renderer_index(texture_format) else { fail Error.backend(.Vulkan, "embedded $name renderer is missing") }
+    let output = p.gpu.create_image(width, height, format, usage)?
+    errdefer p.gpu.destroy_image(output)
+    let framebuffer = p.gpu.create_framebuffer(p.renderers[index].render_pass, output.view, width, height)?
+    p.slots[slot].resources = .Some(SlotResources { width, height, texture_format, output, framebuffer })
+}
+
+pub fn RenderGpu.create_framebuffer(g: RenderGpu, render_pass: u64, view_handle: u64, width: u32, height: u32) -> u64 needs { Host } fails { Error } {
+    let s = sys.Scratch.new()
+    defer s.release()
+    g.device.create_framebuffer(vk.FramebufferCreateInfo {
+        render_pass
+        attachment_count: 1
+        p_attachments: s.put_u64s([view_handle])
+        width, height
+        layers: 1
+    }) catch { vk.Failure { code } => fail RenderGpu.failure("create embedded RGBA framebuffer", code) }
+}
+
+/// Destroys what the slot holds and lets go of its frame.
+pub fn LinuxFrameProducer.clear_slot(mut p: LinuxFrameProducer, slot: u64) needs { Host } {
+    if std.mem.take(mut p.slots[slot].resources) is .Some(r) {
+        p.gpu.destroy_input_views(r.input_views)
+        if r.cpu is .Some(cpu) { p.gpu.destroy_cpu_upload(cpu) }
+        p.gpu.device.destroy_framebuffer(r.framebuffer)
+        p.gpu.destroy_image(r.output)
+        if r.sand is .Some(sand) { p.gpu.destroy_sand_images(sand) }
+    }
+    p.set_slot_frame(slot, .None)
+}
+
+priv fn RenderGpu.destroy_input_views(g: RenderGpu, views: [u64; 2]) needs { Host } {
+    for handle in views {
+        if handle != 0 { g.device.destroy_image_view(handle) }
+    }
+}
+
+/// Puts `frame` in the slot and lets go of the one it showed.
+pub fn LinuxFrameProducer.set_slot_frame(mut p: LinuxFrameProducer, slot: u64, move frame: Option<PreparedLinuxFrame>) needs { Host } {
+    let previous = std.mem.replace(mut p.slots[slot].frame, move frame)
+    if move previous is .Some(shown) { shown.release(p.gpu) }
+}
+
+/// Everything after `prepare`: returns the slot's output image.
+fn LinuxFrameProducer.record_prepared(
+    mut p: LinuxFrameProducer, slot: u64, command: u64, prepared: PreparedLinuxFrame, format: StreamFormat, texture_format: GpuTextureFormat,
+) -> GpuImage needs { Host } fails { Error } {
+    p.ensure_renderer(texture_format)?
+    p.ensure_slot(slot, format.width, format.height, texture_format)?
+    p.set_slot_frame(slot, .None)
+    let .Some(resources) = p.slots[slot].resources else { fail Error.backend(.Vulkan, "embedded frame slot is missing") }
+    p.gpu.destroy_input_views(resources.input_views)
+    resources.input_views = [0; 2]
+    p.slots[slot].resources = .Some(resources)
+    let views = p.record_input(command, prepared, mut resources, format)
+    p.slots[slot].resources = .Some(resources)
+    let (luma, chroma) = views?
+    p.update_descriptors(slot, luma, chroma)
+    if prepared is .Vulkan { source } {
+        let waits = source.with_mutex { mut f => f.direct_waits() }
+        let code = waits?.enqueue(p.gpu.device, p.render.queue)
+        if code != vk.SUCCESS {
+            if code == vk.ERROR_DEVICE_LOST { p.device_lost = true }
+            p.gpu.destroy_input_views(resources.input_views)
+            resources.input_views = [0; 2]
+            p.slots[slot].resources = .Some(resources)
+            fail RenderGpu.failure("enqueue Qt Vulkan decoder timeline wait", code)
+        }
+    }
+    p.record_conversion(slot, command, prepared, format)
+    resources.output
+}
+
+priv fn DecodedVideoFrame.direct_images(f: DecodedVideoFrame) -> Vec<VulkanImage> {
+    if f.vulkan is .Some(vulkan) { vulkan.images.clone() } else { [] }
+}
+
+priv fn DecodedVideoFrame.direct_waits(f: DecodedVideoFrame) -> Result<TimelineWaits, Error> {
+    if f.vulkan is .Some(vulkan) { return try vulkan.timeline_waits() }
+    .Ok(TimelineWaits { semaphores: [], values: [] })
+}
+
+/// Records whatever copies the frame needs and returns the views to sample. `resources` keeps what
+/// was created even when a later step fails.
+priv fn LinuxFrameProducer.record_input(
+    p: LinuxFrameProducer, command: u64, prepared: PreparedLinuxFrame, mut resources: SlotResources, format: StreamFormat,
+) -> Result<(u64, u64), Error> needs { Host } {
+    match prepared {
+        .Vulkan { source } => {
+            let images = source.with_mutex { mut f => f.direct_images() }
+            let views = try p.gpu.direct_views(images)
+            if views is .Ok(made) { resources.input_views = [made.0, made.1] }
+            move views
+        },
+        .DmaBuf { frame } => .Ok(frame.with_mutex { mut f => (f.import.luma_view, f.import.chroma_view) }),
+        .Sand { import, .. } => {
+            let images = match resources.sand {
+                .Some(existing) => existing,
+                .None => match try p.gpu.create_sand_images(format.width, format.height) {
+                    .Ok(created) => created,
+                    .Err(e) => return .Err(e),
+                },
+            }
+            p.gpu.record_sand(command, p.render.queue_family, mut images, import)
+            resources.sand = .Some(images)
+            .Ok((images.luma.view, images.chroma.view))
+        },
+        .Cpu { source } => {
+            let upload = match resources.cpu {
+                .Some(existing) => existing,
+                .None => match try p.gpu.create_cpu_upload(format.width, format.height) {
+                    .Ok(created) => created,
+                    .Err(e) => return .Err(e),
+                },
+            }
+            let uploaded = source.with_mutex { mut f =>
+                try p.gpu.upload_nv12(command, mut upload, f.planes[0], f.planes[1], format.width, format.height)
+            }
+            resources.cpu = .Some(upload)
+            if move uploaded is .Err(e) { return .Err(e) }
+            .Ok((upload.luma.view, upload.chroma.view))
+        },
+    }
+}
+
+/// Points the slot's two samplers at the frame's planes.
+pub fn LinuxFrameProducer.update_descriptors(p: LinuxFrameProducer, slot: u64, luma_view: u64, chroma_view: u64) needs { Host } {
+    let .Some(resources) = p.slots[slot].resources else { return }
+    let .Some(index) = p.renderer_index(resources.texture_format) else { return }
+    let renderer = p.renderers[index]
+    let s = sys.Scratch.new()
+    defer s.release()
+    let luma = vk.DescriptorImageInfo {
+        sampler: renderer.sampler
+        image_view: luma_view
+        image_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    }
+    let write = vk.WriteDescriptorSet {
+        dst_set: renderer.descriptor_sets[slot]
+        descriptor_count: 1
+        descriptor_type: vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+        p_image_info: luma.put(mut s)
+    }
+    let chroma = vk.DescriptorImageInfo { image_view: chroma_view, ..luma }
+    p.gpu.device.update_descriptor_sets([write, vk.WriteDescriptorSet { dst_binding: 1, p_image_info: chroma.put(mut s), ..write }], [])
+}
+
+/// The barriers that take the decoder's images for sampling and give them back.
+priv fn LinuxFrameProducer.source_barriers(p: LinuxFrameProducer, prepared: PreparedLinuxFrame, acquire: bool) -> Vec<vk.ImageMemoryBarrier> {
+    let any_access = vk.ACCESS_MEMORY_READ_BIT | vk.ACCESS_MEMORY_WRITE_BIT
+    let sampled = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    let barrier = vk.ImageMemoryBarrier {
+        src_access_mask: if acquire { any_access } else { vk.ACCESS_SHADER_READ_BIT }
+        dst_access_mask: if acquire { vk.ACCESS_SHADER_READ_BIT } else { any_access }
+        subresource_range: GPU_COLOR_RANGE
+    }
+    match prepared {
+        .Vulkan { source } => [vk.ImageMemoryBarrier {
+            old_layout: if acquire { image.layout } else { sampled }
+            new_layout: if acquire { sampled } else { image.layout }
+            src_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+            dst_queue_family_index: vk.QUEUE_FAMILY_IGNORED
+            image: image.image
+            ..barrier
+        } for image in source.with_mutex { mut f => f.direct_images() }],
+        .DmaBuf { frame } => {
+            // The decoder is V4L2 or VA-API, not another Vulkan device, so ownership moves to and from
+            // the foreign queue family. `EXTERNAL` would promise a release that never happens and leave
+            // the contents undefined.
+            barrier.old_layout = if acquire { vk.IMAGE_LAYOUT_GENERAL } else { sampled }
+            barrier.new_layout = if acquire { sampled } else { vk.IMAGE_LAYOUT_GENERAL }
+            barrier.src_queue_family_index = if acquire { vk.QUEUE_FAMILY_FOREIGN_EXT } else { p.render.queue_family }
+            barrier.dst_queue_family_index = if acquire { p.render.queue_family } else { vk.QUEUE_FAMILY_FOREIGN_EXT }
+            if acquire { barrier.src_access_mask = vk.ACCESS_MEMORY_WRITE_BIT }
+            let (image, chroma_image) = frame.with_mutex { mut f => (f.import.image, f.import.chroma_image) }
+            let barriers = [vk.ImageMemoryBarrier { image, ..barrier }].to_vec()
+            if chroma_image != 0 { barriers.push(vk.ImageMemoryBarrier { image: chroma_image, ..barrier }) }
+            move barriers
+        },
+        .Sand { .. } | .Cpu { .. } => [],
+    }
+}
+
+/// How the shader reads the planes: bits per sample, and the coded height when it is known.
+priv fn PreparedLinuxFrame.sampling(f: PreparedLinuxFrame, format: StreamFormat) -> (u32, Option<u32>) {
+    match f {
+        .Vulkan { source } => {
+            let r16 = source.with_mutex { mut v => v.direct_images()[0].format == vk.FORMAT_R16_UNORM }
+            let bits: u32 = if !format.pixel_format.is_ten_bit() { 8 } else if r16 { 16 } else { 10 }
+            (bits, .None)
+        },
+        .DmaBuf { frame } => frame.with_mutex { mut i =>
+            let bits: u32 = if !i.import.key.ten_bit { 8 } else if i.import.chroma_image != 0 { 16 } else { 10 }
+            (bits, .Some(i.import.coded_height))
+        },
+        .Sand { .. } | .Cpu { .. } => (8, .None),
+    }
+}
+
+/// Stores the push constants for `format` and returns their address.
+pub fn StreamFormat.put_conversion_constants(f: StreamFormat, sample_bits: u32, coded_height: Option<u32>, mut s: sys.Scratch) -> u64 needs { Host } {
+    let coded = coded_height ?? 0
+    let scale: f32 = if coded > 0 { f.height.to_f32() / coded.to_f32() } else { 1.0 }
+    let offset = f.chroma_offset(coded_height)
+    let matrix: u32 = match f.color_matrix { .Bt601 => 0, .Bt709 => 1, .Bt2020 => 2 }
+    let full_range: u32 = if f.color_range == .Full { 1 } else { 0 }
+    let address = s.reserve(CONVERSION_CONSTANTS_BYTES.to_u64())
+    let _ = sys.C.store_f32(address, [1.0, scale, offset[0], offset[1]], 16)
+    let _ = sys.C.store_u32(address + 16, [matrix, full_range, sample_bits], 12)
+    let _ = sys.C.store_f32(address + 28, [f.last_chroma_row(coded_height)], 4)
+    address
+}
+
+/// Draws the frame into the slot's output image and leaves that ready to sample.
+pub fn LinuxFrameProducer.record_conversion(mut p: LinuxFrameProducer, slot: u64, command: u64, prepared: PreparedLinuxFrame, format: StreamFormat) needs { Host } {
+    let .Some(resources) = p.slots[slot].resources else { return }
+    let .Some(index) = p.renderer_index(resources.texture_format) else { return }
+    let s = sys.Scratch.new()
+    defer s.release()
+    let device = p.gpu.device
+    let renderer = p.renderers[index]
+    let output = vk.ImageMemoryBarrier { image: resources.output.image, subresource_range: GPU_COLOR_RANGE }
+    let acquire = p.source_barriers(prepared, true)
+    acquire.push(vk.ImageMemoryBarrier {
+        old_layout: if resources.output_initialized { vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } else { vk.IMAGE_LAYOUT_UNDEFINED }
+        new_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        src_access_mask: if resources.output_initialized { vk.ACCESS_SHADER_READ_BIT } else { 0 }
+        dst_access_mask: vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+        ..output
+    })
+    let drawing = vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+    p.gpu.image_barriers(command, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, drawing, acquire)
+    let area = vk.Rect2D { extent: vk.Extent2D { width: format.width, height: format.height } }
+    device.cmd_begin_render_pass(command, vk.RenderPassBeginInfo {
+        render_pass: renderer.render_pass
+        framebuffer: resources.framebuffer
+        render_area: area
+    }, vk.SUBPASS_CONTENTS_INLINE)
+    device.cmd_set_viewport(command, 0, [vk.Viewport { width: format.width.to_f32(), height: format.height.to_f32(), max_depth: 1.0 }])
+    device.cmd_set_scissor(command, 0, [area])
+    device.cmd_bind_pipeline(command, vk.PIPELINE_BIND_POINT_GRAPHICS, renderer.pipeline)
+    device.cmd_bind_descriptor_sets(command, vk.PIPELINE_BIND_POINT_GRAPHICS, renderer.pipeline_layout, 0, [renderer.descriptor_sets[slot]], [])
+    let (sample_bits, coded_height) = prepared.sampling(format)
+    let constants = format.put_conversion_constants(sample_bits, coded_height, mut s)
+    device.cmd_push_constants(command, renderer.pipeline_layout, vk.SHADER_STAGE_FRAGMENT_BIT, 0, CONVERSION_CONSTANTS_BYTES, constants)
+    device.cmd_draw(command, 3, 1, 0, 0)
+    device.cmd_end_render_pass(command)
+    let release = p.source_barriers(prepared, false)
+    release.push(vk.ImageMemoryBarrier {
+        old_layout: vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        new_layout: vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        src_access_mask: vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+        dst_access_mask: vk.ACCESS_SHADER_READ_BIT
+        ..output
+    })
+    p.gpu.image_barriers(command, drawing, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, release)
+    resources.output_initialized = true
+    p.slots[slot].resources = .Some(resources)
+}
+
+pub fn LinuxFrameProducer.release(move p: LinuxFrameProducer) needs { Host } {
+    for slot in 0..p.slots.len_linear() { p.clear_slot(slot) }
+    let LinuxFrameProducer { gpu, renderers, slots, .. } = move p
+    Vec.drain_with(move slots) { move slot =>
+        let FrameSlot { frame, .. } = move slot
+        if move frame is .Some(shown) { shown.release(gpu) }
+    }
+    for r in renderers {
+        gpu.device.destroy_descriptor_pool(r.descriptor_pool)
+        gpu.device.destroy_sampler(r.sampler)
+        gpu.device.destroy_pipeline(r.pipeline)
+        gpu.device.destroy_pipeline_layout(r.pipeline_layout)
+        gpu.device.destroy_descriptor_set_layout(r.set_layout)
+        gpu.device.destroy_render_pass(r.render_pass)
+    }
+}

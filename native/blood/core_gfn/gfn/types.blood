@@ -1,0 +1,84 @@
+/// Shared service error and account types, the public surface of `gfn.rs` other packages use.
+namespace core_gfn.gfn
+
+pub const DEFAULT_IDP_ID: str = "PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg"
+pub const DEFAULT_STREAMING_URL: str = "https://prod.cloudmatchbeta.nvidiagrid.net/"
+
+/// The Rust `ServiceError`: a stable machine code and a message people can read.
+@derive(Eq, Show)
+pub struct ServiceError {
+    pub code: str
+    pub message: str
+}
+
+pub fn ServiceError.new(code: str, message: str) -> ServiceError {
+    ServiceError { code: code.clone(), message: message.clone() }
+}
+
+/// An `invalid_params` error.
+pub fn ServiceError.invalid(message: str) -> ServiceError {
+    ServiceError { code: "invalid_params", message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct LoginProvider {
+    pub idp_id: str
+    pub code: str
+    pub display_name: str
+    pub streaming_service_url: str
+    pub priority: i64
+}
+
+pub fn LoginProvider.default_nvidia() -> LoginProvider {
+    LoginProvider {
+        idp_id: DEFAULT_IDP_ID
+        code: "NVIDIA"
+        display_name: "NVIDIA"
+        streaming_service_url: DEFAULT_STREAMING_URL
+        priority: 0
+    }
+}
+
+/// Account tokens. There is no `Show`: a token must never reach a log.
+@derive(Eq)
+pub struct AuthTokens {
+    pub access_token: str
+    pub refresh_token: Option<str>
+    pub id_token: Option<str>
+    pub id_token_expires_at: Option<u64>
+    pub expires_at: u64
+    pub auth_client_id: str
+    pub client_token: Option<str>
+    pub client_token_expires_at: Option<u64>
+    pub client_token_lifetime_ms: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct AuthUser {
+    pub user_id: str
+    pub display_name: str
+    pub email: Option<str>
+    pub avatar_url: Option<str>
+    pub membership_tier: str
+}
+
+@derive(Eq)
+pub struct AuthSession {
+    pub provider: LoginProvider
+    pub tokens: AuthTokens
+    pub user: AuthUser
+}
+
+/// Which credential a request needs to outlive its call.
+@derive(Copy, Eq)
+pub enum TokenPurpose {
+    StarfleetAccess
+    ServiceId
+}
+
+/// How `finish_session_create` left the allocation.
+@derive(Copy, Eq, Show)
+pub enum SessionCreateOutcome {
+    HandedOff
+    Cleaned
+}

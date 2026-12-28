@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,49 @@ class FlatpakTests(unittest.TestCase):
         self.assertEqual(archive["sha256"], "ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da")
         patches = ROOT / "native/opennow-streamer/vendor/ffmpeg-sys-next/patches/v4l2-request"
         self.assertTrue(sorted(patches.glob("*.patch")))
+
+    def test_blood_sources_match_the_versions_the_other_builds_use(self):
+        manifest = json.loads((PACKAGING / "io.github.opencloudgaming.OpenNOW.json").read_text())
+        application = manifest["modules"][-1]
+        sources = {(source["dest-filename"] if "dest-filename" in source else source.get("dest"),
+                    *source.get("only-arches", [])): source for source in application["sources"]}
+        blood = ROOT / "native/blood"
+        action = (ROOT / ".github/actions/setup-blood/action.yml").read_text()
+        versions = set(re.findall(r'BLOOD_VERSION: "([^"]+)"', action))
+        self.assertEqual(len(versions), 1)
+        version = versions.pop()
+        for arch, name in (("x86_64", "x86_64"), ("aarch64", "arm64")):
+            self.assertEqual(sources["blood-toolchain", arch]["url"],
+                             "https://github.com/anomalyco/blood/releases/download/"
+                             f"v{version}/blood-{version}-linux-{name}.tar.gz")
+        lock = (blood / "package.lock").read_text()
+        packages = sources["blood-packages",]
+        self.assertEqual(set(re.findall(r'url: "([^"]+)"', lock)), {packages["url"]})
+        self.assertEqual(set(re.findall(r'commit: "([^"]+)"', lock)), {packages["commit"]})
+        self.assertEqual(set(re.findall(r'ref: "([^"]+)"', lock)), {f"refs/tags/{packages['tag']}"})
+        self.assertEqual(packages["tag"], f"v{version}")
+        openssl = (blood / "base/openssl/build.sh").read_text()
+        self.assertIn(f"\nversion={sources['openssl-source.tar.gz',]['url'].split('openssl-')[-1][:-7]}\n", openssl)
+        self.assertIn(f"\nsha256={sources['openssl-source.tar.gz',]['sha256']}\n", openssl)
+        libraries = (blood / "platform/libraries/CMakeLists.txt").read_text()
+        self.assertIn(f"SHA256={sources['openh264-source',]['sha256']} ", libraries)
+        self.assertIn(f'"SDL {sources["sdl2-source",]["url"].split("SDL2-")[-1][:-7]}, or empty', libraries)
+        environment = application["build-options"]["env"]
+        self.assertEqual(environment["BLOOD_OFFLINE"], "1")
+        for variable, source in (("BLOOD_PKG_OFFICIAL_REPO", "blood-packages"),
+                                 ("OPENNOW_OPENSSL_ARCHIVE", "openssl-source.tar.gz"),
+                                 ("OPENNOW_SDL2_SOURCE", "sdl2-source"),
+                                 ("OPENNOW_OPENH264_SOURCE", "openh264-source")):
+            self.assertEqual(environment[variable], f"/run/build/opennow/{source}")
+
+    def test_every_downloaded_source_is_pinned(self):
+        manifest = json.loads((PACKAGING / "io.github.opencloudgaming.OpenNOW.json").read_text())
+        for module in manifest["modules"]:
+            for source in module["sources"]:
+                if "url" in source:
+                    with self.subTest(url=source["url"]):
+                        kind, length = ("commit", 40) if source["type"] == "git" else ("sha256", 64)
+                        self.assertRegex(source[kind], rf"\A[0-9a-f]{{{length}}}\Z")
 
     def test_sdl3_uses_the_pinned_release_archive(self):
         manifest = json.loads((PACKAGING / "io.github.opencloudgaming.OpenNOW.json").read_text())

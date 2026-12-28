@@ -1,0 +1,216 @@
+namespace engine
+
+const POLICY: DecodeProgressPolicy = DecodeProgressPolicy {
+    stall: std.time.seconds(8), keyframe_grace: std.time.seconds(4), recovery_grace: std.time.seconds(8),
+}
+
+priv fn sec(n: u64) -> std.time.Instant { std.time.Instant { ns: n * 1000000000 } }
+
+priv fn timings(epoch: u64, epoch_started_at: Option<std.time.Instant>) -> DecodeProgressSample {
+    DecodeProgressSample { epoch, epoch_started_at, in_flight: 0, oldest_in_flight_at: .None, last_output_at: .None }
+}
+
+priv fn single_pending_submission(base: u64) -> DecodeProgressSample {
+    DecodeProgressSample {
+        epoch: 1, epoch_started_at: .Some(sec(base)), in_flight: 1, oldest_in_flight_at: .Some(sec(base)),
+        last_output_at: .None,
+    }
+}
+
+priv fn event_name(event: Option<DecodeProgressEvent>) -> str {
+    let .Some(e) = event else { return "none" }
+    match e {
+        .KeyframeRequested { in_flight, .. } => "KeyframeRequested $in_flight"
+        .RecoveryNeeded { in_flight, .. } => "RecoveryNeeded $in_flight"
+    }
+}
+
+test "no outstanding work never reports a decode stall" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = timings(1, .Some(sec(base)))
+    assert watchdog.poll(report, false, .None, sec(base + 60), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+}
+
+test "arriving video without decoder submissions requests recovery" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = timings(1, .Some(sec(base)))
+    report.last_output_at = .Some(sec(base))
+    assert watchdog.poll(report, false, .Some(sec(base + 1)), sec(base + 1), POLICY) == .None
+    for second in 2..9 {
+        assert watchdog.poll(report, false, .Some(sec(base + second)), sec(base + second), POLICY) == .None
+    }
+    assert event_name(watchdog.poll(report, false, .Some(sec(base + 9)), sec(base + 9), POLICY)) == "KeyframeRequested 0"
+    assert event_name(watchdog.poll(report, false, .Some(sec(base + 13)), sec(base + 13), POLICY)) == "RecoveryNeeded 0"
+}
+
+test "stale assembly and resumed output do not trigger recovery" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = timings(1, .Some(sec(base)))
+    report.last_output_at = .Some(sec(base))
+    assert watchdog.poll(report, false, .Some(sec(base + 1)), sec(base + 1), POLICY) == .None
+    assert watchdog.poll(report, false, .Some(sec(base + 1)), sec(base + 10), POLICY) == .None
+    report.last_output_at = .Some(sec(base + 11))
+    assert watchdog.poll(report, false, .Some(sec(base + 12)), sec(base + 12), POLICY) == .None
+    assert watchdog.poll(report, false, .Some(sec(base + 19)), sec(base + 19), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+}
+
+test "upstream stall restarts the unsubmitted frame grace period" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = timings(1, .Some(sec(base)))
+    assert watchdog.poll(report, false, .Some(sec(base)), sec(base), POLICY) == .None
+    assert watchdog.poll(report, true, .Some(sec(base + 7)), sec(base + 7), POLICY) == .None
+    assert watchdog.poll(report, false, .Some(sec(base + 10)), sec(base + 10), POLICY) == .None
+    assert event_name(watchdog.poll(report, false, .Some(sec(base + 18)), sec(base + 18), POLICY)) == "KeyframeRequested 0"
+}
+
+test "one pending submission with a stale assembly timestamp still escalates" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    assert watchdog.poll(report, false, .None, sec(base + 7), POLICY) == .None
+    assert event_name(watchdog.poll(report, false, .None, sec(base + 8), POLICY)) == "KeyframeRequested 1"
+    assert event_name(watchdog.poll(report, false, .None, sec(base + 12), POLICY)) == "RecoveryNeeded 1"
+    assert watchdog.poll(report, false, .None, sec(base + 60), POLICY) == .None
+}
+
+test "fresh output clears a pending keyframe episode" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    assert event_name(watchdog.poll(report, false, .None, sec(base + 8), POLICY)) == "KeyframeRequested 1"
+    report.last_output_at = .Some(sec(base + 9))
+    report.oldest_in_flight_at = .Some(sec(base + 9))
+    assert watchdog.poll(report, false, .None, sec(base + 9), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+    for second in 10..40 {
+        report.last_output_at = .Some(sec(base + second))
+        report.oldest_in_flight_at = .Some(sec(base + second))
+        assert watchdog.poll(report, false, .None, sec(base + second), POLICY) == .None
+    }
+    assert watchdog.stage() == .Tracking
+}
+
+test "zero work clears a pending episode and later work starts fresh" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    assert event_name(watchdog.poll(report, false, .None, sec(base + 8), POLICY)) == "KeyframeRequested 1"
+    report.in_flight = 0
+    report.oldest_in_flight_at = .None
+    assert watchdog.poll(report, false, .None, sec(base + 9), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+
+    let later = base + 100
+    report.in_flight = 1
+    report.oldest_in_flight_at = .Some(sec(later))
+    assert watchdog.poll(report, false, .None, sec(later + 1), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+    assert event_name(watchdog.poll(report, false, .None, sec(later + 8), POLICY)) == "KeyframeRequested 1"
+}
+
+test "upstream ownership suppresses until the transport stage resolves" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    assert watchdog.poll(report, true, .None, sec(base + 30), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+    assert event_name(watchdog.poll(report, false, .None, sec(base + 31), POLICY)) == "KeyframeRequested 1"
+}
+
+test "idle outputs before the epoch do not mask a stall" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = timings(2, .Some(sec(base + 10)))
+    report.last_output_at = .Some(sec(base))
+    report.in_flight = 1
+    report.oldest_in_flight_at = .Some(sec(base + 10))
+    assert event_name(watchdog.poll(report, false, .None, sec(base + 19), POLICY)) == "KeyframeRequested 1"
+}
+
+test "decoder epoch change resets a terminal episode" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    let _ = watchdog.poll(report, false, .None, sec(base + 8), POLICY)
+    let _ = watchdog.poll(report, false, .None, sec(base + 12), POLICY)
+    assert watchdog.stage() == .RecoveryRequired
+
+    let restarted = timings(2, .Some(sec(base + 20)))
+    restarted.in_flight = 1
+    restarted.oldest_in_flight_at = .Some(sec(base + 20))
+    assert watchdog.poll(restarted, false, .None, sec(base + 27), POLICY) == .None
+    assert event_name(watchdog.poll(restarted, false, .None, sec(base + 28), POLICY)) == "KeyframeRequested 1"
+}
+
+test "same epoch output rearms recovery for a later stall" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    assert event_name(watchdog.poll(report, false, .None, sec(base + 8), POLICY)) == "KeyframeRequested 1"
+    let recovery_at = base + 8 + 4
+    assert event_name(watchdog.poll(report, false, .None, sec(recovery_at), POLICY)) == "RecoveryNeeded 1"
+    report.last_output_at = .Some(sec(recovery_at - 1))
+    assert watchdog.poll(report, false, .None, sec(recovery_at), POLICY) == .None
+    assert watchdog.stage() == .RecoveryRequired
+
+    let resumed_at = recovery_at + 1
+    report.last_output_at = .Some(sec(resumed_at))
+    report.in_flight = 0
+    report.oldest_in_flight_at = .None
+    assert watchdog.poll(report, false, .None, sec(resumed_at), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+
+    report.in_flight = 1
+    report.oldest_in_flight_at = .Some(sec(resumed_at))
+    let stalled_at = resumed_at + 8
+    assert event_name(watchdog.poll(report, false, .None, sec(stalled_at), POLICY)) == "KeyframeRequested 1"
+    assert event_name(watchdog.poll(report, false, .None, sec(stalled_at + 4), POLICY)) == "RecoveryNeeded 1"
+}
+
+test "outstanding work changes do not rearm without recovered output" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    let _ = watchdog.poll(report, false, .None, sec(base + 8), POLICY)
+    let recovery_at = base + 8 + 4
+    assert event_name(watchdog.poll(report, false, .None, sec(recovery_at), POLICY)) == "RecoveryNeeded 1"
+    for second in 1..30 {
+        let now = recovery_at + second
+        report.in_flight = second % 2
+        report.oldest_in_flight_at = if second % 2 == 0 { .None } else { .Some(sec(now)) }
+        assert watchdog.poll(report, false, .Some(sec(now)), sec(now), POLICY) == .None
+        assert watchdog.stage() == .RecoveryRequired
+    }
+}
+
+test "recovering epoch does not escalate from a prior epoch output" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = single_pending_submission(base)
+    report.last_output_at = .Some(sec(base - 30))
+    report.epoch = 4
+    report.epoch_started_at = .Some(sec(base))
+    assert watchdog.poll(report, false, .None, sec(base + 1), POLICY) == .None
+    assert watchdog.stage() == .Tracking
+}
+
+test "advancing decode output keeps the watchdog tracking" {
+    let watchdog = DecodeProgressWatchdog.new()
+    let base: u64 = 1000
+    let report = timings(1, .Some(sec(base)))
+    report.in_flight = 2
+    report.oldest_in_flight_at = .Some(sec(base))
+    report.last_output_at = .Some(sec(base))
+    for second in 1..20 {
+        report.last_output_at = .Some(sec(base + second))
+        report.oldest_in_flight_at = .Some(sec(base + second))
+        assert watchdog.poll(report, false, .None, sec(base + second + 1), POLICY) == .None
+    }
+    assert watchdog.stage() == .Tracking
+}

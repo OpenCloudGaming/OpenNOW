@@ -1,0 +1,15 @@
+namespace core_services.files
+
+test "file URLs encode path segments as the url crate does" {
+    assert file_url_in(.Posix, "/a b/%#?.png") == .Some("file:///a%20b/%25%23%3F.png")
+    assert file_url_in(.Posix, "//é/./x\\y/../^") == .Some("file:///%C3%A9/x%5Cy/../%5E")
+    assert file_url_in(.Posix, "/") == .Some("file:///")
+    assert file_url_in(.Posix, "a").is_none() && file_url_in(.Posix, "").is_none()
+}
+
+test "file URLs of Windows paths have a drive or a server" {
+    assert file_url_in(.Windows, "c:\\Users\\A B\\x.png") == .Some("file:///C:/Users/A%20B/x.png")
+    assert file_url_in(.Windows, "\\\\?\\C:\\x") == .Some("file:///C:/x")
+    assert file_url_in(.Windows, "\\\\Server\\share\\x") == .Some("file://server/share/x")
+    assert file_url_in(.Windows, "x\\y").is_none() && file_url_in(.Windows, "C:x").is_none()
+}

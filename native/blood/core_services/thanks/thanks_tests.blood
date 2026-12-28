@@ -1,0 +1,44 @@
+namespace core_services.thanks
+
+bundle Real = { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.PoolTasks }
+
+test "bots are left out and contributors are sorted" {
+    let people = parse_contributors("""
+        [{"login":"b","avatar_url":"https://avatars.githubusercontent.com/u/1","html_url":"https://github.com/b","contributions":3,"type":"User"},
+        {"login":"a","avatar_url":"https://avatars.githubusercontent.com/u/2","html_url":"https://github.com/a","contributions":3},
+        {"login":"c","avatar_url":"https://avatars.githubusercontent.com/u/3","html_url":"https://github.com/c","contributions":9},
+        {"login":"dependabot[bot]","avatar_url":"https://avatars.githubusercontent.com/u/4","html_url":"https://github.com/x","contributions":30},
+        {"login":"x","avatar_url":"https://evil.example/a.png","html_url":"https://github.com/x"},
+        {"login":"Claude-1","avatar_url":"https://avatars.githubusercontent.com/u/5","html_url":"https://github.com/x"}]
+        """)?
+    let names = ""
+    for person in people { names.push(person.index("login").str_or("")) }
+    assert names == "cab"
+    assert (try parse_contributors("[{\"contributions\":-1}]")).is_err() && (try parse_contributors("{}")).is_err()
+}
+
+test "supporters are read from the sponsors page" {
+    let people = parse_supporters("<div class=\"d-flex mb-1 mr-1\"><a href=\"/player\"><img alt=\"@player\" src=\"https://avatars.githubusercontent.com/u/2\"></a></div><div class=\"d-flex mb-1 mr-1\" x>Private Sponsor</div>")
+    assert people.len() == 2
+    assert people[0].to_text() == "{\"avatarUrl\":\"https://avatars.githubusercontent.com/u/2\",\"isPrivate\":false,\"name\":\"player\",\"profileUrl\":\"https://github.com/player\",\"source\":\"github\"}"
+    assert people[1].to_text() == "{\"avatarUrl\":null,\"isPrivate\":true,\"name\":\"Private\",\"profileUrl\":null,\"source\":\"private\"}"
+    assert merge_supporters([people[0].clone(), people[0].clone(), people[1].clone()]).len() == 3
+}
+
+test "a failed list leaves the other one and an error" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let service = ThanksService.new()?
+        defer ThanksService.release(move service)
+        let result = scope {
+            let server = fork { s.answer(1) { _ => base.fixture.response(500, "connection: close\r\n", "") } }
+            let result = data_from(service, s.url(), "http://127.0.0.1:9")
+            let _ = std.tasks.Task.join_ok(move server)
+            result
+        }
+        assert result.index("contributors").len() == 0 && result.index("supporters").len() == 1
+        assert result.index("contributorsError").is_str("GitHub contributors request failed (500)")
+        assert result.index("supportersError").is_str("Unable to load supporters right now")
+    }
+}

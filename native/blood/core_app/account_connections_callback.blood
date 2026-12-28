@@ -1,0 +1,115 @@
+namespace core_app.account_connections
+
+const CALLBACK_WAIT_NS: u64 = 300_000_000_000
+const CALLBACK_IO_NS: u64 = 2_000_000_000
+const CALLBACK_SLICE_NS: u64 = 25_000_000
+const CALLBACK_BYTES: u64 = 8192
+
+/// What one request to the callback listener means for the link attempt.
+@derive(Eq, Show)
+priv enum Callback {
+    /// A favicon or a bare visit: answer 204 and keep listening.
+    Ignored
+    /// Fails the attempt. The browser is sent to the failure page only when `redirect` is set.
+    Failed { message: str, redirect: bool }
+    Linked { display_name: Option<str>, expires_in: Option<str> }
+}
+
+priv fn read_callback(request: [u8], provider: str) -> Callback {
+    let text = std.text.from_utf8_lossy(request)
+    let line = text[..text.find("\n") ?? text.len()]
+    let at: u64 = 0
+    let _ = core_services.text.next_word(line, mut at)
+    let target = match core_services.text.next_word(line, mut at) { .Some(found) => line[found.0..found.1].clone(), .None => "/" }
+    let .Ok(url) = try core_app.network.parse_url("http://localhost$target") else {
+        return .Failed { message: "Invalid account-link callback", redirect: false }
+    }
+    let pairs = core_app.network.query_pairs(url)
+    if !pairs.any({ pair => pair.0 == "platform" || pair.0 == "error" || pair.0 == "display_name" || pair.0 == "expires_in" }) {
+        return .Ignored
+    }
+    if core_app.network.query_value(url, "error") is .Some(message) { return .Failed { message: message.clone(), redirect: true } }
+    let .Some(platform) = core_app.network.query_value(url, "platform") else {
+        return .Failed { message: "Account-link callback did not include a provider", redirect: false }
+    }
+    if normalize_provider(platform) != provider {
+        return .Failed { message: "Account-link callback provider mismatch", redirect: true }
+    }
+    .Linked { display_name: core_app.network.query_value(url, "display_name"), expires_in: core_app.network.query_value(url, "expires_in") }
+}
+
+/// The HTTP response for `callback`, or nothing when the connection just closes.
+priv fn callback_response(callback: Callback, provider: str) -> str {
+    let failed = match callback {
+        .Ignored => return "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        .Failed { redirect, .. } => {
+            if !redirect { return "" }
+            "&error=accountlink_fail"
+        }
+        .Linked { .. } => ""
+    }
+    "HTTP/1.1 302 Found\r\nLocation: https://static-als.nvidia.com/result?platform=$provider&ui_locales=en_US$failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+}
+
+priv fn linked_value(provider: str, display_name: Option<str>, expires_in: Option<str>) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("platform", core_app.json.string(provider))
+        .with("displayName", core_app.json.opt_string(display_name))
+        .with("expiresIn", core_app.json.opt_string(expires_in))
+        .into_value()
+}
+
+/// Waits until `poller` reports something. False at the deadline or once `cancelled` is set.
+priv fn wait_ready(mut poller: std.sys.Poller, deadline_ns: u64, cancelled: std.sync.WaitFlag) -> bool needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns || cancelled.is_set() { return false }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min<u64>(deadline_ns - now, CALLBACK_SLICE_NS)))? > 0 { return true }
+    }
+}
+
+/// Serves `listener` until the browser comes back from the store's sign-in, for five minutes at most.
+priv fn wait_for_callback(listener: std.os.Fd, provider: str, cancelled: std.sync.WaitFlag) -> core_app.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { core_app.Failure } {
+    serve_callback(listener, provider, cancelled) catch {
+        core_app.Failure { message } => fail core_app.Failure.new(message)
+        std.sys.IoError { kind, path } => fail core_app.Failure.new(core_app.io_text(std.sys.IoError { kind, path }))
+    }
+}
+
+priv fn serve_callback(listener: std.os.Fd, provider: str, cancelled: std.sync.WaitFlag) -> core_app.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { core_app.Failure, std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let deadline = std.sys.Clock.now() + CALLBACK_WAIT_NS
+    while wait_ready(mut poller, deadline, cancelled)? {
+        let connection = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock { continue }
+                fail core_app.Failure.new(core_app.io_text(std.sys.IoError { kind, path }))
+            }
+        }
+        defer std.sys.Net.close_quiet(move connection)
+        let callback = read_callback(read_request(connection, cancelled)?, provider)
+        let response = callback_response(callback, provider)
+        if !response.is_empty() { let _ = try std.sys.Net.send(connection, std.bytes.of_str(response)) }
+        match callback {
+            .Ignored => {}
+            .Failed { message, .. } => fail core_app.Failure.new(message)
+            .Linked { display_name, expires_in } => return linked_value(provider, display_name, expires_in)
+        }
+    }
+    fail core_app.Failure.new("Timed out waiting for account-linking callback")
+}
+
+/// One read, which is all the request line needs.
+priv fn read_request(connection: std.os.Fd, cancelled: std.sync.WaitFlag) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { core_app.Failure, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(connection), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let request = std.bytes.Bytes.with_capacity(CALLBACK_BYTES)
+    if !wait_ready(mut poller, std.sys.Clock.now() + CALLBACK_IO_NS, cancelled)? { fail core_app.Failure.new("Timed out reading the account-link callback") }
+    let _ = std.sys.Net.recv_upto(connection, mut request, CALLBACK_BYTES)?
+    request
+}

@@ -1,0 +1,25 @@
+/// Secrets in the operating system's credential store, in the items the Rust `keyring` crate wrote.
+namespace core_app.keyring
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The store is missing, locked or refused the request.
+    Unavailable
+    /// More than one item matches.
+    Ambiguous
+    /// The saved secret is not text.
+    NotText
+}
+
+pub shareable service Keyring {
+    /// The secret saved for `account` under `service`, or `None` when there is none.
+    fn get(service: str, account: str) -> Option<str> fails { Error }
+    /// Saves a secret, replacing the one already there.
+    fn set(service: str, account: str, secret: str) fails { Error }
+    /// Removes a secret; one that is not there is not an error.
+    fn delete(service: str, account: str) fails { Error }
+    /// `get` that fails on a locked store instead of asking the person to unlock it.
+    fn get_unlocked(service: str, account: str) -> Option<str> fails { Error }
+    /// `delete` that fails on a locked store instead of asking the person to unlock it.
+    fn delete_unlocked(service: str, account: str) fails { Error }
+}

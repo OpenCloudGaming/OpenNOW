@@ -1,0 +1,176 @@
+/// One data channel endpoint, driven by the commands `rust/endpoint.rs` also reads. The channel
+/// bookkeeping follows `Rtc`.
+namespace webrtc.parity.sctp
+
+priv const START: u64 = 1_000_000_000
+
+priv struct Endpoint { sctp: webrtc.sctp.RtcSctp, chan: webrtc.channel.ChannelHandler, hold: bool, inputs: u32 }
+
+priv fn endpoint() needs { std.sys.Stdio, webrtc.Native } fails { std.sys.IoError, std.Malformed } {
+    let e = Endpoint { sctp: new_sctp(1200, 1, 1, []), chan: webrtc.channel.ChannelHandler.new(), hold: false, inputs: 0 }
+    let input = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut input)? == 0 { return }
+        let bytes: [u8] = input.view_of()
+        let done: u64 = 0
+        let out = std.bytes.Bytes.new()
+        for i in 0..bytes.len() {
+            if bytes[i] != '\n' { continue }
+            command(mut e, std.bytes.to_str(bytes[done..i])?, mut out)
+            out.push_str(".\n")
+            done = i + 1
+        }
+        if done == 0 { continue }
+        std.sys.Stdio.write_out(out)?
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[done..])
+        input = rest
+    }
+}
+
+priv fn new_sctp(mtu: u64, tag: u32, initial_tsn: u32, move cookie: Vec<u8>) -> webrtc.sctp.RtcSctp {
+    webrtc.sctp.RtcSctp.with_secrets(mtu, webrtc.sctp.proto.Secrets { tag, initial_tsn, cookie })
+}
+
+priv fn number(text: view str) -> u64 { std.text.parse_u64(text) ?? 0 }
+
+priv fn at(text: view str) -> u64 { START + number(text) }
+
+priv fn instant(t: Option<u64>) -> str { match t { .Some(ns) => "${webrtc.since(ns, START)}", .None => "-" } }
+
+priv fn hash(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in data { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+priv fn payload(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { out.push_byte((seed * 31 + i * 7 + (i >> 8)).to_u8()) }
+    out
+}
+
+priv fn text_of(hex: view str) -> str { std.bytes.to_str(unhex(hex)) ?? "" }
+
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn negotiated(id: u16) -> webrtc.channel.ChannelConfig { webrtc.channel.ChannelConfig { negotiated: .Some(id) } }
+
+priv fn command(mut e: Endpoint, line: str, mut out: std.bytes.Bytes) needs { webrtc.Native } {
+    let w: Vec<str> = []
+    for part in line.split(" ") { w.push(part.clone()) }
+    if w[0] == "new" {
+        e = Endpoint { sctp: new_sctp(number(w[1]), number(w[2]).to_u32(), number(w[3]).to_u32(), unhex(w[4])), chan: webrtc.channel.ChannelHandler.new(), hold: false, inputs: 0 }
+    } else if w[0] == "init" {
+        let max: Option<u32> = if w[3] == "-" { Option.None } else { Option.Some(number(w[3]).to_u32()) }
+        e.sctp.init(w[1] == "1", at(w[2]), max) catch { x => out.push_str("failed $x\n") }
+    } else if w[0] == "open" {
+        let value = number(w[3]).to_u16()
+        let config = webrtc.channel.ChannelConfig {
+            ordered: w[1] == "1"
+            reliability: if w[2] == "0" { .Reliable } else if w[2] == "1" { .MaxRetransmits(value) } else { .MaxPacketLifetime(value) }
+            negotiated: if w[4] == "-" { Option.None } else { Option.Some(number(w[4]).to_u16()) }
+            label: text_of(w[5])
+            protocol: text_of(w[6])
+        }
+        let id = e.chan.new_channel(config)
+        e.chan.confirm(id, config)
+    } else if w[0] == "openstream" {
+        e.sctp.open_stream(number(w[1]).to_u16(), negotiated(number(w[1]).to_u16()))
+    } else if w[0] == "closestream" {
+        if e.chan.channel_id_by_stream_id(number(w[1]).to_u16()) is .Some(id) { e.chan.close_channel(id, mut e.sctp) }
+    } else if w[0] == "close" {
+        e.sctp.close() catch { x => out.push_str("failed $x\n") }
+    } else if w[0] == "write" {
+        let id = number(w[1]).to_u16()
+        if e.sctp.is_open(id) {
+            let data = payload(number(w[3]), number(w[4]))
+            match try e.sctp.write(id, w[2] == "1", data) {
+                .Ok(len) => { out.push_str("wrote $len ${hash(data)}\n") }
+                .Err(x) => { out.push_str("failed $x\n") }
+            }
+        } else {
+            out.push_str("notopen\n")
+        }
+    } else if w[0] == "low" {
+        let id = number(w[1]).to_u16()
+        if e.sctp.is_open(id) { e.sctp.set_buffered_amount_low_threshold(id, number(w[2])) }
+    } else if w[0] == "input" {
+        e.inputs += 1
+        e.sctp.set_next_secrets(webrtc.sctp.proto.Secrets { tag: 0x5EED_0000 + e.inputs, initial_tsn: e.inputs, cookie: Vec.filled(32, e.inputs.to_u8()) })
+        e.sctp.handle_input(at(w[1]), unhex(w[2]))
+    } else if w[0] == "timeout" {
+        e.sctp.handle_timeout(at(w[1]))
+        e.chan.handle_timeout(mut e.sctp)
+    } else if w[0] == "available" {
+        out.push_str("available ${e.sctp.available()}\n")
+    } else if w[0] == "hold" {
+        e.hold = true
+    } else if w[0] == "poll" {
+        poll(mut e, mut out)
+    }
+}
+
+priv fn poll(mut e: Endpoint, mut out: std.bytes.Bytes) {
+    loop {
+        match move e.sctp.poll() {
+            .Some(event) => { report(mut e, move event, mut out) }
+            .None => { break }
+        }
+    }
+    let flags = "${bit(e.sctp.is_inited())}${bit(e.sctp.is_closing())}${bit(e.sctp.is_closed())}"
+    out.push_str("state ${instant(e.sctp.poll_timeout())} ${instant(e.chan.poll_timeout(e.sctp))} $flags ${e.sctp.available()}\n")
+}
+
+priv fn report(mut e: Endpoint, move event: webrtc.sctp.SctpEvent, mut out: std.bytes.Bytes) {
+    match move event {
+        .Transmit(packets) => {
+            if e.hold {
+                e.hold = false
+                let now = packets.len() / 2
+                let rest: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+                let send: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+                while packets.pop_front() is .Some(p) { if send.len() < now { send.push_back(p) } else { rest.push_back(p) } }
+                out.push_str("held ${rest.len()}\n")
+                e.sctp.push_back_transmit(move rest)
+                packets = send
+            }
+            while packets.pop_front() is .Some(p) {
+                out.push_str("tx ")
+                push_hex(mut out, p)
+                out.push_byte('\n')
+            }
+        }
+        .Open { id, label } => {
+            e.chan.ensure_channel_id_for(id)
+            let channel: str = match e.chan.channel_id_by_stream_id(id) { .Some(c) => "${c.value}", .None => "-" }
+            out.push_str("open $id ChannelId($channel) ")
+            push_hex(mut out, label)
+            out.push_byte('\n')
+            if e.sctp.config(id) is .Some(c) {
+                let limit: str = match c.reliability { .Reliable => "0 0", .MaxRetransmits(n) => "1 $n", .MaxPacketLifetime(n) => "2 $n" }
+                out.push_str("config ${bit(c.ordered)} $limit ")
+                push_hex(mut out, c.protocol)
+                out.push_byte('\n')
+            }
+        }
+        .Close { id, reset_pending } => {
+            if e.chan.channel_id_by_stream_id(id) is .Some(channel) { e.chan.remove_channel(channel, reset_pending) }
+            out.push_str("closed $id ${bit(reset_pending)}\n")
+        }
+        .StreamResetComplete(id) => {
+            e.chan.stream_reset_complete(id)
+            out.push_str("reset $id\n")
+        }
+        .Data { id, binary, data } => { out.push_str("data $id ${bit(binary)} ${data.len()} ${hash(data)}\n") }
+        .BufferedAmountLow(id) => { out.push_str("low $id\n") }
+        .Restarted => {
+            e.chan.association_lost()
+            out.push_str("restarted\n")
+        }
+        .AssociationLost => {
+            e.chan.association_lost()
+            out.push_str("lost\n")
+        }
+    }
+}

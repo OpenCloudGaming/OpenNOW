@@ -1288,10 +1288,12 @@ impl CloudMatchService {
         let owner = (auth.provider.idp_id.clone(), auth.user.user_id.clone());
         if let Some(record) = unresolved
             && complete
-            && record.session_id.as_ref().map_or_else(
-                || sessions.is_empty(),
-                |id| !sessions.iter().any(|session| session["sessionId"] == *id),
-            )
+            && record
+                .session_id
+                .as_ref()
+                .map_or(sessions.is_empty(), |id| {
+                    !sessions.iter().any(|session| session["sessionId"] == *id)
+                })
             && bases
                 .iter()
                 .any(|base| base.origin().ascii_serialization() == record.allocation_base)

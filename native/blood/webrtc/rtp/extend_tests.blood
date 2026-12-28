@@ -1,0 +1,52 @@
+namespace webrtc.rtp
+
+test "extend u16 wrap around" {
+    assert extend_u16(.None, 0) == 0
+    assert extend_u16(.Some(0), 1) == 1
+    assert extend_u16(.Some(65_535), 0) == 65_536
+    assert extend_u16(.Some(65_500), 2) == 65_538
+    assert extend_u16(.Some(2), 1) == 1
+    assert extend_u16(.Some(65_538), 1) == 65_537
+    assert extend_u16(.Some(3), 3) == 3
+    assert extend_u16(.Some(65_500), 65_500) == 65_500
+}
+
+test "extend u16 with 0 prev" {
+    assert extend_u16(.Some(0), 32_769) == std.u64.MAX - (65_535 - 32_769)
+}
+
+test "extend u32 wrap around" {
+    let max: u64 = 0x1_0000_0000
+    assert extend_u32(.None, 0) == 0
+    assert extend_u32(.Some(0), 1) == 1
+    assert extend_u32(.Some(max - 1), 0) == max
+    assert extend_u32(.Some(max - 32), 2) == max + 2
+    assert extend_u32(.Some(2), 1) == 1
+    assert extend_u32(.Some(max + 2), 1) == max + 1
+    assert extend_u32(.Some(3), 3) == 3
+    assert extend_u32(.Some(max - 32), (max - 32).to_u32()) == max - 32
+}
+
+test "extend u32 with 0 prev" {
+    assert extend_u32(.Some(0), 0x8000_0001) == std.u64.MAX - (0xFFFF_FFFF - 0x8000_0001)
+}
+
+test "extend u7 wrap around" {
+    assert extend_u7(.None, 0) == 0
+    assert extend_u7(.None, 1) == 1
+    assert extend_u7(.None, 127) == 127
+    assert extend_u7(.None, 128) == 0
+    assert extend_u7(.Some(0), 63) == 63
+    assert extend_u7(.Some(0), 64) == 64
+    assert extend_u7(.Some(0), 65) == std.u64.MAX - (127 - 65)
+}
+
+test "extend u15 wrap around" {
+    assert extend_u15(.None, 0) == 0
+    assert extend_u15(.None, 1) == 1
+    assert extend_u15(.None, 32_767) == 32_767
+    assert extend_u15(.None, 32_768) == 0
+    assert extend_u15(.Some(0), 16_383) == 16_383
+    assert extend_u15(.Some(0), 16_384) == 16_384
+    assert extend_u15(.Some(0), 16_385) == std.u64.MAX - (32_767 - 16_385)
+}

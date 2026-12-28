@@ -1,0 +1,104 @@
+/// The VPC each provider account routes to, kept for a few minutes and fetched once at a time.
+namespace core_gfn.server_vpc_cache
+
+const FRESHNESS_NS: u64 = 300_000_000_000
+const FAILURE_BACKOFF_NS: u64 = 30_000_000_000
+const MAX_SCOPES: u64 = 16
+
+priv struct Entry {
+    result: Result<str, core_gfn.gfn.ServiceError>
+    expires: u64
+}
+
+/// One account's entry. Its lock is held while the lookup runs, so callers share one fetch.
+priv struct Slot {
+    scope: str
+    entry: Shared<Mutex<Option<Entry>>>
+}
+
+pub struct ServerVpcCache {
+    priv slots: Mutex<Vec<Slot>>
+}
+
+pub fn ServerVpcCache.new() -> ServerVpcCache { ServerVpcCache { slots: Mutex.new(Vec.new_linear<Slot>()) } }
+
+pub fn ServerVpcCache.release(move cache: ServerVpcCache) {
+    let ServerVpcCache { slots } = move cache
+    Vec.drain_with(Mutex.into_inner(move slots)) { move slot => slot_release(move slot) }
+}
+
+priv fn slot_release(move slot: Slot) {
+    let Slot { entry, .. } = move slot
+    Shared.release_mutex(move entry)
+}
+
+/// Drops the slots no lookup is using.
+priv fn drop_idle(mut slots: Vec<Slot>) {
+    let i: u64 = 0
+    while i < slots.len() {
+        if slots[i].entry.strong_count() > 1 { i += 1; continue }
+        match move (try slots.swap_remove(i)) { .Ok(slot) => slot_release(move slot), .Err(_) => () }
+    }
+}
+
+priv fn slot_for(mut slots: Vec<Slot>, scope: str) -> Option<Shared<Mutex<Option<Entry>>>> {
+    for slot in slots { if slot.scope == scope { return .Some(slot.entry.share()) } }
+    if slots.len() >= MAX_SCOPES { drop_idle(mut slots) }
+    if slots.len() >= MAX_SCOPES { return .None }
+    let entry = Shared.new_mutex<Option<Entry>>(.None)
+    slots.push_linear(Slot { scope: scope.clone(), entry: entry.share() })
+    .Some(move entry)
+}
+
+/// The account's VPC, from the cache or from `fetch`.
+pub fn ServerVpcCache.resolve(
+    cache: ServerVpcCache
+    provider: str
+    account: str
+    token: str
+    fetch: () -> Result<Option<str>, core_gfn.gfn.ServiceError>
+) -> str needs { base.crypto.Native, core_app.requests.Current, std.sys.Clock } fails { core_gfn.gfn.ServiceError } {
+    let scope = base.crypto.sha256_hex(core_app.json.strings([provider.clone(), account.clone(), token.clone()]).to_vec())
+    match move core_gfn.store_requests.lock(cache.slots, { mut slots => slot_for(mut slots, scope) })? {
+        .Some(entry) => {
+            let outcome = entry.with { mutex =>
+                try core_gfn.store_requests.lock(mutex, { mut cached => refresh(mut cached, fetch) })
+            }
+            Shared.release_mutex(move entry)
+            match move outcome {
+                .Ok(result) => match move result { .Ok(vpc) => vpc, .Err(error) => fail error }
+                .Err(error) => fail error
+            }
+        }
+        .None => fail core_gfn.gfn.ServiceError.new("routing_busy", "Too many provider lookups are in progress")
+    }
+}
+
+priv fn refresh(
+    mut cached: Option<Entry>
+    fetch: () -> Result<Option<str>, core_gfn.gfn.ServiceError>
+) -> Result<str, core_gfn.gfn.ServiceError> needs { core_app.requests.Current, std.sys.Clock } {
+    if cached is .Some(entry) { if entry.expires > std.sys.Clock.now() { return entry.result.clone() } }
+    let result = verified(fetch())
+    if core_app.requests.Current.cancelled() {
+        return .Err(core_gfn.gfn.ServiceError.new("cancelled", "Request cancelled"))
+    }
+    if result is .Err(error) {
+        if error.code == "http_unauthorized" || error.code == "rate_limited" || error.code == "cancelled" || error.code == "stale_account" {
+            return result
+        }
+    }
+    let freshness = if result.is_ok() { FRESHNESS_NS } else { FAILURE_BACKOFF_NS }
+    cached = .Some(Entry { result: result.clone(), expires: std.sys.Clock.now() + freshness })
+    result
+}
+
+priv fn verified(move fetched: Result<Option<str>, core_gfn.gfn.ServiceError>) -> Result<str, core_gfn.gfn.ServiceError> {
+    match move fetched {
+        .Ok(found) => {
+            if found is .Some(vpc) { if !core_services.text.trim(vpc).is_empty() { return .Ok(vpc.clone()) } }
+            .Err(core_gfn.gfn.ServiceError.new("invalid_upstream_response", "Server info did not include a verified VPC"))
+        }
+        .Err(error) => .Err(error)
+    }
+}

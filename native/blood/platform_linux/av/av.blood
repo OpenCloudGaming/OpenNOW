@@ -1,0 +1,362 @@
+/// The FFmpeg libraries OpenNOW ships, opened at run time.
+namespace platform_linux.av
+
+/// FFmpeg's functions, by the address `Library.load` found.
+pub shareable extern service Calls {
+    @indirect fn version(fp: u64) -> u32;
+    @indirect fn strerror(fp: u64, code: i32, buffer: u64, bytes: u64) -> i32;
+    @indirect fn find_by_name(fp: u64, name: std.ffi.CStr) -> u64;
+    @indirect fn find_by_id(fp: u64, id: i32) -> u64;
+    @indirect fn device_type_by_name(fp: u64, name: std.ffi.CStr) -> i32;
+    /// Every allocator without arguments.
+    @indirect fn make(fp: u64) -> u64;
+    @indirect fn alloc_context(fp: u64, codec: u64) -> u64;
+    /// `av_frame_free` and the like: takes the address of a pointer and clears that pointer.
+    @indirect fn clear(fp: u64, slot: u64);
+    @indirect fn retain(fp: u64, object: u64) -> u64;
+    @indirect fn on(fp: u64, object: u64) -> i32;
+    @indirect fn on_void(fp: u64, object: u64);
+    /// `av_frame_ref(to, from)`, `avcodec_send_packet(context, packet)` and the like.
+    @indirect fn pair(fp: u64, first: u64, second: u64) -> i32;
+    @indirect fn open(fp: u64, context: u64, codec: u64, options: u64) -> i32;
+    @indirect fn new_packet(fp: u64, packet: u64, bytes: i32) -> i32;
+    @indirect fn hw_config(fp: u64, codec: u64, index: i32) -> u64;
+    @indirect fn dict_set(fp: u64, slot: u64, key: std.ffi.CStr, value: std.ffi.CStr, flags: i32) -> i32;
+    @indirect fn device_create(fp: u64, slot: u64, kind: i32, device: u64, options: u64, flags: i32) -> i32;
+    @indirect fn move_frame(fp: u64, to: u64, from: u64, flags: i32) -> i32;
+    @indirect fn pixel_descriptor(fp: u64, format: i32) -> u64;
+    @indirect fn scaler_new(fp: u64, from_width: i32, from_height: i32, from_format: i32, to_width: i32, to_height: i32, to_format: i32, flags: i32, from_filter: u64, to_filter: u64, parameters: u64) -> u64;
+    @indirect fn scale(fp: u64, scaler: u64, data: u64, strides: u64, from: i32, rows: i32, to: u64, to_strides: u64) -> i32;
+    /// `av_log_format_line2`. A `va_list` parameter is a pointer on x86-64 and aarch64 Linux alike.
+    @indirect fn format_line(fp: u64, context: u64, level: i32, format: u64, arguments: u64, line: u64, bytes: i32, prefix: u64) -> i32;
+    @indirect fn number(fp: u64) -> i32;
+    /// `lock_frame` and `unlock_frame` of a Vulkan frame pool.
+    @indirect fn frame_lock(fp: u64, frames: u64, frame: u64);
+
+    /// `cuCtxPushCurrent`, `cuCtxPopCurrent` and `cuvidGetDecoderCaps` go through `on`.
+    @indirect fn va_display(fp: u64, fd: i32) -> u64;
+    @indirect fn va_initialize(fp: u64, display: u64, major: u64, minor: u64) -> i32;
+    @indirect fn va_entrypoints(fp: u64, display: u64, profile: i32, out: u64, count: u64) -> i32;
+    @indirect fn va_attributes(fp: u64, display: u64, profile: i32, entrypoint: i32, attributes: u64, count: i32) -> i32;
+}
+
+/// The parts written in C, in `state.c`.
+@target(os: "linux")
+pub shareable extern service State {
+    fn set_log_functions(format_line: u64, get_level: u64) = "opennow_linux_av_set_log_functions";
+    /// `format_line` for 0, `get_level` for 1.
+    fn log_function(index: u32) -> u64 = "opennow_linux_av_log_function";
+    fn log_push(line: [u8]) = "opennow_linux_av_log_push";
+    fn log_take(mut out: [u8]) -> u64 = "opennow_linux_av_log_take";
+    fn mark(bits: u32) -> u32 = "opennow_linux_av_mark";
+    /// The processors this process may run on.
+    fn processors() -> i32 = "opennow_linux_av_processors";
+    /// Runs a `@c_fn` on a thread nobody joins. Returns 0 when it started.
+    fn detach(entry: u64, context: u64) -> i32 = "opennow_linux_av_detach";
+}
+
+@derive(Copy)
+pub struct Library {
+    pub avcodec_version: u64 = 0
+    pub avutil_configuration: u64 = 0
+    pub strerror: u64 = 0
+    pub find_decoder: u64 = 0
+    pub find_decoder_by_name: u64 = 0
+    pub get_hw_config: u64 = 0
+    pub alloc_context: u64 = 0
+    pub free_context: u64 = 0
+    pub open: u64 = 0
+    pub send_packet: u64 = 0
+    pub receive_frame: u64 = 0
+    pub flush_buffers: u64 = 0
+    pub packet_alloc: u64 = 0
+    pub packet_free: u64 = 0
+    pub new_packet: u64 = 0
+    pub frame_alloc: u64 = 0
+    pub frame_free: u64 = 0
+    pub frame_ref: u64 = 0
+    pub buffer_ref: u64 = 0
+    pub buffer_unref: u64 = 0
+    pub dict_set: u64 = 0
+    pub dict_free: u64 = 0
+    pub hwdevice_find_type: u64 = 0
+    pub hwdevice_create: u64 = 0
+    pub hwframe_transfer: u64 = 0
+    pub hwframe_map: u64 = 0
+    pub pix_fmt_desc: u64 = 0
+    pub scaler_new: u64 = 0
+    pub scaler_free: u64 = 0
+    pub scale: u64 = 0
+}
+
+/// `libavutil`, `libavcodec` and `libswscale`, opened. libavutil goes first: the other two need it and
+/// find the copy that is already open by its name.
+@derive(Copy)
+struct Opened { avutil: u64, avcodec: u64, swscale: u64 }
+
+/// The folder of the program or library this code is in, or "" when the loader does not know it.
+fn own_folder() -> str needs { platform_linux.sys.C, Symbols } { folder_of(Symbols.release_frame().raw()) }
+
+/// The folder of the library that holds `address`.
+fn folder_of(address: u64) -> str needs { platform_linux.sys.C } {
+    let s = platform_linux.sys.Scratch.new()
+    defer s.release()
+    // `Dl_info` is four pointers, the file name first.
+    let info = s.reserve(32)
+    if platform_linux.sys.C.dladdr(address, info) == 0 { return "" }
+    let path = platform_linux.sys.c_string(platform_linux.sys.load_u64(info))
+    match try std.text.rfind(path, "/") { .Ok(at) => path[0..at].clone(), .Err(_) => "" }
+}
+
+/// All three libraries from `folder`, or from where the loader looks when it is "". Never a mix, which
+/// could pair libraries from two builds.
+fn open_all(folder: str) -> Result<Opened, str> needs { platform_linux.sys.C } {
+    let s = platform_linux.sys.Scratch.new()
+    defer s.release()
+    let handles: Vec<u64> = []
+    for name in ["libavutil.so.$LIBAVUTIL_VERSION_MAJOR", "libavcodec.so.$LIBAVCODEC_VERSION_MAJOR", "libswscale.so.$LIBSWSCALE_VERSION_MAJOR"] {
+        let path = if folder.is_empty() { name } else { "$folder/$name" }
+        let handle = platform_linux.sys.C.dlopen_path(s.put_str(path), platform_linux.sys.RTLD_NOW | platform_linux.sys.RTLD_LOCAL)
+        if handle == 0 {
+            let reason = platform_linux.sys.c_string(platform_linux.sys.C.dlerror())
+            for opened in handles { let _ = platform_linux.sys.C.dlclose(opened) }
+            return .Err(reason)
+        }
+        handles.push(handle)
+    }
+    .Ok(Opened { avutil: handles[0], avcodec: handles[1], swscale: handles[2] })
+}
+
+/// The libraries in `folder`, else the system's.
+fn open_beside(folder: str) -> Opened needs { platform_linux.sys.C } fails { platform_linux.Error } {
+    let missing = "the streamer's folder is unknown"
+    if !folder.is_empty() {
+        match open_all(folder) {
+            .Ok(opened) => return opened,
+            .Err(reason) => { missing = reason.clone() },
+        }
+    }
+    match open_all("") {
+        .Ok(opened) => opened,
+        .Err(reason) => fail unavailable("no FFmpeg beside the streamer ($missing) or on the system ($reason)"),
+    }
+}
+
+/// Opens FFmpeg and starts recording its log. The libraries stay open for the life of the process. Fails
+/// when one is missing or has other struct layouts than `generated.blood`.
+pub fn Library.load() -> Library needs { platform_linux.Host } fails { platform_linux.Error } {
+    let Opened { avutil, avcodec, swscale } = open_beside(own_folder())?
+    major(avcodec, c"avcodec_version", LIBAVCODEC_VERSION_MAJOR)?
+    major(avutil, c"avutil_version", LIBAVUTIL_VERSION_MAJOR)?
+    major(swscale, c"swscale_version", LIBSWSCALE_VERSION_MAJOR)?
+    let library = Library {
+        avcodec_version: need(avcodec, c"avcodec_version")?
+        avutil_configuration: need(avutil, c"avutil_configuration")?
+        strerror: need(avutil, c"av_strerror")?
+        find_decoder: need(avcodec, c"avcodec_find_decoder")?
+        find_decoder_by_name: need(avcodec, c"avcodec_find_decoder_by_name")?
+        get_hw_config: need(avcodec, c"avcodec_get_hw_config")?
+        alloc_context: need(avcodec, c"avcodec_alloc_context3")?
+        free_context: need(avcodec, c"avcodec_free_context")?
+        open: need(avcodec, c"avcodec_open2")?
+        send_packet: need(avcodec, c"avcodec_send_packet")?
+        receive_frame: need(avcodec, c"avcodec_receive_frame")?
+        flush_buffers: need(avcodec, c"avcodec_flush_buffers")?
+        packet_alloc: need(avcodec, c"av_packet_alloc")?
+        packet_free: need(avcodec, c"av_packet_free")?
+        new_packet: need(avcodec, c"av_new_packet")?
+        frame_alloc: need(avutil, c"av_frame_alloc")?
+        frame_free: need(avutil, c"av_frame_free")?
+        frame_ref: need(avutil, c"av_frame_ref")?
+        buffer_ref: need(avutil, c"av_buffer_ref")?
+        buffer_unref: need(avutil, c"av_buffer_unref")?
+        dict_set: need(avutil, c"av_dict_set")?
+        dict_free: need(avutil, c"av_dict_free")?
+        hwdevice_find_type: need(avutil, c"av_hwdevice_find_type_by_name")?
+        hwdevice_create: need(avutil, c"av_hwdevice_ctx_create")?
+        hwframe_transfer: need(avutil, c"av_hwframe_transfer_data")?
+        hwframe_map: need(avutil, c"av_hwframe_map")?
+        pix_fmt_desc: need(avutil, c"av_pix_fmt_desc_get")?
+        scaler_new: need(swscale, c"sws_getContext")?
+        scaler_free: need(swscale, c"sws_freeContext")?
+        scale: need(swscale, c"sws_scale")?
+    }
+    if State.mark(MARK_LOG) & MARK_LOG == 0 {
+        State.set_log_functions(need(avutil, c"av_log_format_line2")?, need(avutil, c"av_log_get_level")?)
+        Calls.on_void(need(avutil, c"av_log_set_callback")?, Symbols.record_log().raw())
+    }
+    library
+}
+
+/// Bits for `State.mark`. The low four belong to unsupported color metadata.
+pub const MARK_LOG: u32 = 16
+pub const MARK_DECODE_QUEUE_KNOWN: u32 = 32
+pub const MARK_DECODE_QUEUE: u32 = 64
+
+priv fn unavailable(move reason: str) -> platform_linux.Error { platform_linux.Error.unavailable(.Ffmpeg, reason) }
+
+priv fn need(library: u64, name: std.ffi.CStr) -> u64 needs { platform_linux.sys.C } fails { platform_linux.Error } {
+    let address = platform_linux.sys.symbol(library, name)
+    if address == 0 { fail unavailable("FFmpeg lacks ${name_text(name)}") }
+    address
+}
+
+pub fn name_text(name: std.ffi.CStr) -> str { name.to_str() ?? "a function" }
+
+priv fn major(library: u64, name: std.ffi.CStr, wanted: i32) needs { platform_linux.sys.C, Calls } fails { platform_linux.Error } {
+    let found = Calls.version(need(library, name)?) >> 16
+    if found != wanted.to_u32() {
+        fail unavailable("${name_text(name)} is $found but this build needs $wanted")
+    }
+}
+
+/// `AVERROR(errno)`.
+pub const EAGAIN: i32 = -11
+pub const EIO: i32 = -5
+pub const ENOMEM: i32 = -12
+
+/// What FFmpeg calls the failure `code`.
+pub fn Library.error_text(l: Library, code: i32) -> str needs { platform_linux.sys.C, Calls } {
+    let buffer = platform_linux.sys.C.calloc(1, 256)
+    let known = Calls.strerror(l.strerror, code, buffer, 255) >= 0
+    let text = platform_linux.sys.c_string(if known { buffer } else { platform_linux.sys.C.strerror_r(-code, buffer, 255) })
+    platform_linux.sys.C.free(buffer)
+    text
+}
+
+pub fn Library.failure(l: Library, operation: str, code: i32) -> platform_linux.Error needs { platform_linux.sys.C, Calls } {
+    platform_linux.Error.backend(.Ffmpeg, "$operation: ${l.error_text(code)}")
+}
+
+/// The lines FFmpeg logged on this thread since the last call.
+pub fn take_log() -> str needs { State } {
+    let lines: Vec<u8> = Vec.filled<u8>(8 * 515, 0)
+    let used = State.log_take(mut lines.view_of_mut())
+    lines.truncate(used)
+    std.text.from_utf8_lossy(lines)
+}
+
+pub fn with_log(move reason: str) -> str needs { State } {
+    let log = take_log()
+    if log.is_empty() { reason } else { "$reason (FFmpeg: $log)" }
+}
+
+/// Clears one of FFmpeg's owned pointers with `free`, which takes the pointer's address.
+pub fn dispose(free: u64, object: u64) needs { platform_linux.sys.C, Calls } {
+    if object == 0 { return }
+    let slot = platform_linux.sys.C.malloc(8)
+    platform_linux.sys.store_u64(slot, object)
+    Calls.clear(free, slot)
+    platform_linux.sys.C.free(slot)
+}
+
+/// An `AVFrame` this code owns.
+pub linear struct Frame { pub raw: u64, priv free: u64 }
+
+pub fn Library.new_frame(l: Library) -> Frame needs { Calls } {
+    let raw = Calls.make(l.frame_alloc)
+    assert raw != 0
+    Frame { raw, free: l.frame_free }
+}
+
+/// A second reference to the picture in `frame`, or `.None` when FFmpeg refuses.
+pub fn Library.retain_frame(l: Library, frame: u64) -> Result<Frame, i32> needs { platform_linux.sys.C, Calls } {
+    let kept = l.new_frame()
+    let code = Calls.pair(l.frame_ref, kept.raw, frame)
+    if code < 0 {
+        kept.release()
+        return .Err(code)
+    }
+    .Ok(kept)
+}
+
+pub fn Frame.release(move f: Frame) needs { platform_linux.sys.C, Calls } {
+    let Frame { raw, free } = move f
+    dispose(free, raw)
+}
+
+/// Gives up ownership without freeing.
+pub fn Frame.into_raw(move f: Frame) -> u64 {
+    let Frame { raw, .. } = move f
+    raw
+}
+
+/// Hands the frame to a `FrameOwner`, which frees it.
+pub fn Frame.into_owner(move f: Frame) -> platform_linux.FrameOwner needs { platform_linux.sys.C, Symbols } {
+    let Frame { raw, free } = move f
+    let cell = platform_linux.sys.C.malloc(16)
+    platform_linux.sys.store_u64(cell, raw)
+    platform_linux.sys.store_u64(cell + 8, free)
+    platform_linux.FrameOwner.native(cell, Symbols.release_frame().raw())
+}
+
+pub shareable extern service Symbols {
+    @c_symbol("opennow_linux_release_frame")
+    fn release_frame() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("opennow_linux_record_log")
+    fn record_log() -> std.ffi.CFn<fn(u64, i32, u64, u64)>;
+    @c_symbol("opennow_linux_select_format")
+    fn select_format() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("opennow_linux_retire_copy")
+    fn retire_copy() -> std.ffi.CFn<fn(u64)>;
+}
+
+/// `cell` holds a frame and the address of `av_frame_free`.
+@target(os: "linux")
+@c_fn("opennow_linux_release_frame")
+priv fn release_frame(cell: u64) {
+    provide { std.Unsafe } { provide { platform_linux.sys.C, Calls } {
+        Calls.clear(platform_linux.sys.load_u64(cell + 8), cell)
+        platform_linux.sys.C.free(cell)
+    } }
+}
+
+priv const LOG_LINE_BYTES: u64 = 512
+
+/// `av_log_set_callback`'s callback. FFmpeg calls it on whichever thread logs.
+@target(os: "linux")
+@c_fn("opennow_linux_record_log")
+priv fn record_log(context: u64, level: i32, format: u64, arguments: u64) {
+    if level > AV_LOG_VERBOSE { return }
+    provide { std.Unsafe } { provide { platform_linux.sys.C, Calls, State } {
+        let s = platform_linux.sys.Scratch.new()
+        let line = s.reserve(LOG_LINE_BYTES)
+        let prefix = s.put_i32s([1])
+        if Calls.format_line(State.log_function(0), context, level, format, arguments, line, LOG_LINE_BYTES.to_i32(), prefix) >= 0 {
+            let text = std.text.trim_end(platform_linux.sys.c_string(line))
+            if !text.is_empty() {
+                if level <= Calls.number(State.log_function(1)) { platform_linux.sys.log(text) }
+                State.log_push(std.bytes.of_str(text))
+            }
+        }
+        s.release()
+    } }
+}
+
+/// `get_format`: the hardware format the context's `opaque` points at, or none. libavcodec would
+/// otherwise fall back to software decoding.
+@target(os: "linux")
+@c_fn("opennow_linux_select_format")
+priv fn select_format(context: u64, formats: u64) -> i32 {
+    provide { platform_linux.sys.C } {
+        if context == 0 || formats == 0 { return AV_PIX_FMT_NONE }
+        let opaque = platform_linux.sys.load_u64(context + AVCODECCONTEXT_OPAQUE)
+        if opaque == 0 { return AV_PIX_FMT_NONE }
+        let wanted = platform_linux.sys.load_i32(opaque)
+        let at = formats
+        while platform_linux.sys.load_i32(at) != AV_PIX_FMT_NONE {
+            if platform_linux.sys.load_i32(at) == wanted { return wanted }
+            at += 4
+        }
+        AV_PIX_FMT_NONE
+    }
+}
+
+/// `AVVulkanDeviceQueueFamily`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct QueueFamily {
+    pub idx: i32 = 0,
+    pub num: i32 = 0,
+    pub flags: u32 = 0,
+    pub video_caps: u32 = 0,
+}

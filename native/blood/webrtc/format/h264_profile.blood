@@ -1,0 +1,83 @@
+/// H.264 `profile-level-id` values, after RFC 6184 table 5.
+namespace webrtc.format
+
+@derive(Copy, Eq)
+pub enum H264Profile {
+    Baseline
+    ConstrainedBaseline
+    Main
+    Extended
+    High
+    ConstrainedHigh
+    High10
+    High422
+    High444Predictive
+    High10Intra
+    High422Intra
+    High444Intra
+    CAVLC444Intra
+}
+
+/// `level` is the level_idc, with 0 for level 1b.
+@derive(Copy, Eq)
+pub struct H264ProfileLevel { pub profile: H264Profile, pub level: u8 }
+
+/// What a missing `profile-level-id` means. RFC 6184 says level 1; libwebrtc uses 3.1, and so does str0m.
+pub const H264ProfileLevel.FALLBACK: H264ProfileLevel = H264ProfileLevel { profile: H264Profile.Baseline, level: 31 }
+
+/// The levels in ascending order; 1b sits between 1 and 1.1.
+priv const H264_LEVELS: [u8; 17] = [10, 0, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52]
+
+priv fn position(ids: [u8], id: u8) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `iop` has the bits of `pattern`, where `x` takes either value.
+priv fn iop_matches(pattern: [u8; 8], iop: u8) -> bool {
+    for i in 0..8 {
+        let bit: u8 = '0' + ((iop >> (7 - i.to_u8())) & 1)
+        if pattern[i] != 'x' && pattern[i] != bit { return false }
+    }
+    true
+}
+
+priv fn h264_profile(idc: u8, iop: u8) -> Option<H264Profile> {
+    match idc {
+        0x42 => {
+            if iop_matches(b"x1xx0000", iop) { .Some(.ConstrainedBaseline) }
+            else if iop_matches(b"x0xx0000", iop) { .Some(.Baseline) }
+            else { .None }
+        }
+        0x4D => {
+            if iop_matches(b"1xxx0000", iop) { .Some(.ConstrainedBaseline) }
+            else if iop_matches(b"0x0x0000", iop) { .Some(.Main) }
+            else { .None }
+        }
+        0x58 => {
+            if iop_matches(b"11xx0000", iop) { .Some(.ConstrainedBaseline) }
+            else if iop_matches(b"10xx0000", iop) { .Some(.Baseline) }
+            else if iop_matches(b"00xx0000", iop) { .Some(.Extended) }
+            else { .None }
+        }
+        0x64 => match iop { 0x00 => .Some(.High), 0x0C => .Some(.ConstrainedHigh), _ => .None }
+        0x6E => match iop { 0x00 => .Some(.High10), 0x10 => .Some(.High10Intra), _ => .None }
+        0x7A => match iop { 0x00 => .Some(.High422), 0x10 => .Some(.High422Intra), _ => .None }
+        0xF4 => match iop { 0x00 => .Some(.High444Predictive), 0x10 => .Some(.High444Intra), _ => .None }
+        0x2C => if iop == 0x10 { .Some(.CAVLC444Intra) } else { .None }
+        _ => .None
+    }
+}
+
+/// Reads the three low bytes: profile_idc, profile-iop and level_idc. `.None` when they name no profile or level.
+pub fn H264ProfileLevel.from_id(id: u32) -> Option<H264ProfileLevel> {
+    let level = (id & 0xFF).to_u8()
+    if position(H264_LEVELS, level) is .None { return .None }
+    let .Some(profile) = h264_profile(((id >> 16) & 0xFF).to_u8(), ((id >> 8) & 0xFF).to_u8()) else { return .None }
+    .Some(H264ProfileLevel { profile, level })
+}
+
+/// The level's place among all levels.
+pub fn H264ProfileLevel.level_ordinal(p: H264ProfileLevel) -> u64 { position(H264_LEVELS, p.level) ?? 0 }

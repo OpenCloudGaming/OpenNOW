@@ -1,0 +1,98 @@
+/// What a WebSocket failure reads as in Rust.
+namespace engine
+
+/// `tungstenite::Error` as text.
+pub fn socket_error_text(e: base.ws.Error) -> str {
+    match e {
+        .ConnectionClosed => "Connection closed normally"
+        .AlreadyClosed => "Trying to work with closed connection"
+        .Net(cause) => "IO error: ${network_text(cause)}"
+        .Capacity { size, limit } => "Space limit exceeded: Message too long: $size > $limit"
+        .Protocol(name) => "WebSocket protocol error: ${protocol_text(name)}"
+        .WriteBufferFull => "Write buffer is full"
+        .Utf8 => "UTF-8 encoding error: invalid utf-8 sequence"
+        .Url => "URL error: URL scheme not supported"
+        .Http { status, .. } => "HTTP error: $status"
+        .HttpFormat => "HTTP format error: invalid format"
+    }
+}
+
+/// Names the cause of a WebSocket failure for logs, without addresses, URLs or server text.
+pub fn socket_error_detail(e: base.ws.Error) -> str {
+    match e {
+        .ConnectionClosed => "connection-closed"
+        .AlreadyClosed => "already-closed"
+        .Net(cause) => "io ${network_detail(cause)}"
+        .Capacity { .. } => "capacity"
+        .Protocol(name) => "protocol=$name"
+        .WriteBufferFull => "write-buffer-full"
+        .Utf8 => "utf8"
+        .Url => "url"
+        .Http { status, .. } => "http status=$status"
+        .HttpFormat => "http-format"
+    }
+}
+
+/// `std::io::ErrorKind` and the OS code, as Rust prints them.
+priv fn network_detail(e: base.net.Error) -> str {
+    match e {
+        .TimedOut => "kind=TimedOut os_code=none"
+        .Cancelled => "kind=Interrupted os_code=none"
+        .Dns => "kind=Uncategorized os_code=none"
+        .Tls(_) => "kind=InvalidData os_code=none"
+        .Connect(kind) | .Io(kind) => match kind {
+            .TimedOut => "kind=TimedOut os_code=none"
+            .WouldBlock => "kind=WouldBlock os_code=none"
+            .UnexpectedEof => "kind=UnexpectedEof os_code=none"
+            .Denied => "kind=PermissionDenied os_code=${std.os.EACCES}"
+            .Invalid => "kind=InvalidInput os_code=${std.os.EINVAL}"
+            .BrokenPipe => "kind=BrokenPipe os_code=${std.os.EPIPE}"
+            .Other { code } => "kind=${code_kind(code)} os_code=$code"
+            _ => "kind=Uncategorized os_code=none"
+        }
+    }
+}
+
+/// The kinds Rust gives the socket errors that Blood leaves unnamed.
+priv fn code_kind(code: i32) -> str {
+    let down = match std.os.target() { .Linux => 100i32, .Windows => 10050i32, _ => 50i32 }
+    let named = [
+        (std.os.ECONNREFUSED, "ConnectionRefused"), (std.os.ECONNRESET, "ConnectionReset"), (std.os.ECONNABORTED, "ConnectionAborted"),
+        (std.os.ENOTCONN, "NotConnected"), (std.os.ENETUNREACH, "NetworkUnreachable"), (std.os.EHOSTUNREACH, "HostUnreachable"),
+        (down, "NetworkDown"), (std.os.EADDRNOTAVAIL, "AddrNotAvailable"), (std.os.EADDRINUSE, "AddrInUse"),
+    ]
+    for (known, name) in named { if code == known { return name.clone() } }
+    "Uncategorized"
+}
+
+priv fn network_text(e: base.net.Error) -> str {
+    match e {
+        .TimedOut => "timed out"
+        .Cancelled => "operation interrupted"
+        .Dns => "failed to lookup address information"
+        .Connect(kind) | .Io(kind) => std.sys.IoKind.message(kind)
+        .Tls(why) => why.clone()
+    }
+}
+
+priv fn protocol_text(name: str) -> str {
+    match name {
+        "MissingConnectionUpgradeHeader" => "No \"Connection: upgrade\" header"
+        "MissingUpgradeWebSocketHeader" => "No \"Upgrade: websocket\" header"
+        "SecWebSocketAcceptKeyMismatch" => "Key mismatch in \"Sec-WebSocket-Accept\" header"
+        "SecWebSocketSubProtocolError" => "SubProtocol error"
+        "SendAfterClosing" => "Sending after closing is not allowed"
+        "ReceivedAfterClosing" => "Remote sent after having closed"
+        "NonZeroReservedBits" => "Reserved bits are non-zero"
+        "UnmaskedFrameFromClient" => "Received an unmasked frame from client"
+        "MaskedFrameFromServer" => "Received a masked frame from server"
+        "FragmentedControlFrame" => "Fragmented control frame"
+        "ControlFrameTooBig" => "Control frame too big (payload must be 125 bytes or less)"
+        "UnexpectedContinueFrame" => "Continue frame but nothing to continue"
+        "ExpectedFragment" => "While waiting for more fragments received"
+        "ResetWithoutClosingHandshake" => "Connection reset without closing handshake"
+        "InvalidOpcode" => "Encountered invalid opcode"
+        "InvalidCloseSequence" => "Invalid close sequence"
+        _ => name.clone()
+    }
+}

@@ -1,0 +1,99 @@
+/// What the child streamer's messages change in the report.
+namespace core_gfn.streamer
+
+/// An owned copy of a text member; `None` when it is absent or not text.
+priv fn text_at(message: core_app.json.Value, key: str) -> Option<str> {
+    match message.index(key).as_str() { .Some(text) => .Some(text.to_owned()), .None => .None }
+}
+
+const SHORTCUT_ACTIONS: [str; 7] = [
+    "toggle-stats", "toggle-fullscreen", "stop-stream", "toggle-anti-afk", "toggle-microphone",
+    "screenshot", "toggle-recording",
+]
+
+/// Applies one message of a running stream; fails when it ends the stream.
+priv fn apply_event(mut s: Snapshot, message: core_app.json.Value) -> () fails { StreamerError } {
+    apply_telemetry(mut s, message)
+    let kind = message.index("type").str_or("")
+    if kind == "status" {
+        if text_at(message, "status") is .Some(value) { s.status = value.clone() }
+        if text_at(message, "message") is .Some(value) { s.message = value.clone() }
+    } else if kind == "error" {
+        fail child_error(message, "Native NVST media error")
+    } else if kind == "overlay-request" {
+        s.overlay_request_generation = s.overlay_request_generation.wrapping_add(1)
+    } else if kind == "screenshot-request" {
+        s.screenshot_request_generation = s.screenshot_request_generation.wrapping_add(1)
+    } else if kind == "recording-toggle-request" {
+        s.recording_toggle_request_generation = s.recording_toggle_request_generation.wrapping_add(1)
+    } else if kind == "shortcut-action" {
+        apply_shortcut(mut s, message.index("action").str_or(""))?
+    } else if kind == "microphone-state" {
+        apply_microphone(mut s, message)
+    }
+}
+
+priv fn apply_shortcut(mut s: Snapshot, action: str) -> () fails { StreamerError } {
+    let known = false
+    for name in SHORTCUT_ACTIONS { if name == action { known = true } }
+    if !known {
+        fail StreamerError.new("streamer_protocol_error", "Native streamer emitted an invalid shortcut action")
+    }
+    s.shortcut_action_generation = s.shortcut_action_generation.wrapping_add(1)
+    if action == "toggle-stats" { s.stats_toggle_count = s.stats_toggle_count.saturating_add(1) }
+    if action == "toggle-fullscreen" { s.fullscreen_toggle_count = s.fullscreen_toggle_count.saturating_add(1) }
+    s.shortcut_action = .Some(action.clone())
+}
+
+priv fn apply_microphone(mut s: Snapshot, message: core_app.json.Value) {
+    s.microphone_state = message.index("state").str_or("unavailable")
+    s.microphone_enabled = message.index("enabled").is_true()
+    s.microphone_message = text_at(message, "message")
+}
+
+/// A reading between zero and `maximum`; anything else is ignored.
+priv fn metric(message: core_app.json.Value, key: str, maximum: f64) -> Option<f64> {
+    let .Some(value) = message.index(key).as_f64() else { return .None }
+    if value >= 0.0 && value <= maximum { .Some(value) } else { .None }
+}
+
+priv fn apply_telemetry(mut s: Snapshot, message: core_app.json.Value) {
+    let kind = message.index("type").str_or("")
+    if kind == "input-ready" {
+        s.input_ready = true
+        s.input_unavailable_reason = .None
+    } else if kind == "input-unavailable" {
+        s.input_ready = false
+        s.input_unavailable_reason = text_at(message, "reason")
+    } else if kind == "telemetry" {
+        if metric(message, "framesPerSecond", 1_000.0) is .Some(value) { s.frames_per_second = .Some(value) }
+        if metric(message, "bitrateMbps", 10_000.0) is .Some(value) { s.bitrate_mbps = .Some(value) }
+        if metric(message, "peakBitrateMbps", 10_000.0) is .Some(value) { s.peak_bitrate_mbps = .Some(value) }
+    }
+    let event = message.index("event").str_or("")
+    if event == "first-frame" {
+        if s.first_frame_latency_ms.is_none() {
+            if s.started_at is .Some(at) { s.first_frame_latency_ms = .Some(elapsed_ms(at)) }
+        }
+        s.media_backend = text_at(message, "backend")
+    } else if event == "backend-fallback" {
+        s.backend_fallback_count = s.backend_fallback_count.saturating_add(1)
+    } else if event == "decoder-error" {
+        s.decoder_error_count = s.decoder_error_count.saturating_add(1)
+    } else if event == "output-error" {
+        s.output_error_count = s.output_error_count.saturating_add(1)
+    } else if event == "device-state" {
+        if message.index("recovered").is_true() {
+            s.device_recovery_count = s.device_recovery_count.saturating_add(1)
+        } else {
+            s.device_loss_count = s.device_loss_count.saturating_add(1)
+        }
+    } else if event == "queue-dropped" {
+        s.queue_drop_count = s.queue_drop_count.saturating_add(message.index("count").as_u64() ?? 0)
+    }
+}
+
+/// The child's own message, or `fallback` when it sent none.
+priv fn child_error(message: core_app.json.Value, fallback: str) -> StreamerError {
+    StreamerError.new("native_stream_error", message.index("message").str_or(fallback))
+}

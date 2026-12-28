@@ -1,0 +1,48 @@
+namespace core_app.retired_data
+
+priv fn put(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = core_app.files.join(dir, name)
+    std.sys.Fs.make_dir_all(core_app.files.parent(path) ?? "")?
+    std.sys.Fs.write(path, std.bytes.of_str("{\"account\":{\"reporter\":\"player@example.com\"}}"))?
+}
+
+test "queued reports and events are deleted on every start" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("retired") { dir =>
+            remove(dir)?
+            for _ in 0..2 {
+                for name in ["reports/pending/0000000000001-0a0b0c0d.json", "reports/pending/0000000000001-0a0b0c0d.log.gz", "reports/pending/0000000000002-0a0b0c0d.json.tmp", "analytics/spool.jsonl", "analytics/spool.jsonl.tmp"] { put(dir, name)? }
+                remove(dir)?
+                assert std.sys.Fs.list(dir)?.is_empty()
+                remove(dir)?
+            }
+        }?
+    }
+}
+
+test "unrelated files survive the cleanup" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("retired") { dir =>
+            let kept = ["settings.json", "diagnostics/current.log", "reports/mine.txt", "analytics/mine.txt"]
+            for name in kept { put(dir, name)? }
+            put(dir, "reports/pending/0000000000001-0a0b0c0d.json")?
+            remove(dir)?
+            for name in kept { assert core_app.files.exists(core_app.files.join(dir, name)) }
+            assert !core_app.files.exists(core_app.files.join(dir, "reports/pending"))
+        }?
+    }
+}
+
+test "one queue that cannot be deleted does not keep the others" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("retired") { dir =>
+            put(dir, "analytics/spool.jsonl/inside")?
+            put(dir, "analytics/spool.jsonl.tmp")?
+            put(dir, "reports/pending/0000000000001-0a0b0c0d.json")?
+            assert (try remove(dir)) is .Err(e) && e.kind == .IsDir
+            assert core_app.files.exists(core_app.files.join(dir, "analytics/spool.jsonl/inside"))
+            assert !core_app.files.exists(core_app.files.join(dir, "analytics/spool.jsonl.tmp"))
+            assert !core_app.files.exists(core_app.files.join(dir, "reports"))
+        }?
+    }
+}

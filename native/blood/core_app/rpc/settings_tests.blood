@@ -1,0 +1,130 @@
+namespace core_app.rpc
+
+const WAIT_NS: u64 = 5_000_000_000
+
+priv struct Shell {
+    settings: Mutex<core_app.settings.SettingsStore>
+    messages: std.sync.Channel<core_app.json.Value>
+    output: Output
+}
+
+priv fn Shell.open(dir: str) -> Shell needs { std.sys.Fs } fails { core_app.Failure } {
+    let store = core_app.settings.SettingsStore.load(dir)?
+    let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+    let output = Output.to(messages)
+    Shell { settings: Mutex.new(move store), messages: move messages, output: move output }
+}
+
+priv fn Shell.close(move s: Shell) {
+    let Shell { settings, messages, output } = move s
+    let _ = Mutex.into_inner(move settings)
+    output.release()
+    messages.release()
+}
+
+priv fn Shell.all(s: Shell) -> core_app.json.Value { s.settings.with { mut store => store.all() } }
+
+priv fn Shell.next(s: Shell) -> core_app.json.Value {
+    match move s.messages.recv_timeout(WAIT_NS) { .Ok(message) => message, .Err(_) => .Null }
+}
+
+priv fn Shell.request(s: Shell, id: str, method: str, params: core_app.json.Value) -> Answer needs { std.sys.Fs, base.crypto.Native } fails { core_gfn.gfn.ServiceError } {
+    settings_request(s.settings, method, params, { answer => s.output.publish(id, .Ok(answer.clone())) })?
+}
+
+/// Saves `first`, starts saving `second` while the first answer is still being sent, and checks
+/// that a shell which only follows the events ends up with the saved settings.
+priv fn publishes_in_order(first: str, second: str) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, base.crypto.Native } fails { std.sys.IoError, core_app.Failure, core_gfn.gfn.ServiceError } {
+    let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let shell = Shell.open(dir)?
+    defer shell.close()
+    let seen = shell.all()
+    let one = core_app.json.literal(first)
+    let two = core_app.json.literal(second)
+    let committed = std.sync.WaitFlag.new()
+    let released = std.sync.WaitFlag.new()
+    scope {
+        let slow = fork {
+            (try settings_request(shell.settings, "settings.set", one, { answer =>
+                committed.notify_all()
+                assert released.wait_timeout(WAIT_NS)
+                shell.output.publish("first", .Ok(answer.clone()))
+            })).is_ok()
+        }
+        assert committed.wait_timeout(WAIT_NS)
+        assert shell.settings.is_locked()
+        let quick = fork { (try shell.request("second", "settings.set", two)).is_ok() }
+        released.notify_all()
+        assert slow.join_ok()
+        assert quick.join_ok()
+    }
+    assert shell.messages.len() == 4
+    for id in ["first", "second"] {
+        let event = shell.next()
+        let response = shell.next()
+        assert event.index("name").is_str("settings.changed")
+        assert response.index("id").is_str(id) && response.index("ok").is_true()
+        let payload = event.index("payload")
+        assert response.index("result").to_value() == payload.to_value()
+        assert payload.index("key").to_value() == (if id == "first" { one } else { two }).index("key").to_value()
+        seen.set(payload.index("key").str_or(""), payload.index("value").to_value())
+        if payload.index("changes").as_object() is .Some(changes) {
+            for i in 0..changes.len() {
+                let name: str = changes.key_at(i).to_owned()
+                seen.set(name, changes.value_at(i).to_owned())
+            }
+        }
+    }
+    assert seen == shell.all()
+    assert seen == core_app.settings.SettingsStore.load(dir)?.all()
+    let _ = shell.request("read", "settings.get", core_app.json.empty_object())?
+    assert shell.next().index("result").index("settings").to_value() == seen
+}
+
+test "concurrent theme and accent changes are published in the order they were saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, base.crypto.Native } {
+        let theme = r#"{"key":"themePack","value":"bone"}"#
+        let accent = r#"{"key":"appAccentColor","value":"violet"}"#
+        publishes_in_order(theme, accent)?
+        publishes_in_order(accent, theme)?
+    }
+}
+
+test "concurrent compatibility changes are published in the order they were saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, base.crypto.Native } {
+        let mode = r#"{"key":"webrtcCompatibilityMode","value":"on"}"#
+        let legacy = r#"{"key":"allianceWebrtcCompatibility","value":false}"#
+        publishes_in_order(mode, legacy)?
+        publishes_in_order(legacy, mode)?
+    }
+}
+
+test "a failed settings request changes nothing and publishes only its error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let shell = Shell.open(dir)?
+        defer shell.close()
+        let before = shell.all()
+        std.sys.Fs.create_dir("$dir/settings.json.tmp")?
+        let cases = [
+            ("settings.set", r#"{"key":"themePack"}"#, "invalid_params")
+            ("settings.set", r#"{"value":true}"#, "invalid_params")
+            ("settings.set", r#"{"key":"unknown","value":true}"#, "invalid_setting")
+            ("settings.set", r#"{"key":"themePack","value":"bone"}"#, "invalid_setting")
+            ("settings.shortcuts.update", r#"{"bindings":{"shortcutToggleStats":"F8"}}"#, "invalid_setting")
+            ("settings.reset", "{}", "settings_write_failed")
+        ]
+        for (method, params, code) in cases {
+            let result = try shell.request("error", method, core_app.json.literal(params))
+            assert shell.messages.len() == 0
+            assert shell.all() == before
+            shell.output.publish("error", move result)
+            let response = shell.next()
+            assert response.index("type").is_str("response") && !response.index("ok").is_true()
+            assert response.index("error").index("code").is_str(code)
+            assert shell.messages.len() == 0
+        }
+    }
+}

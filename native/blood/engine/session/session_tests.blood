@@ -1,0 +1,310 @@
+namespace engine.session
+
+const SECOND: u64 = 1_000_000_000
+
+/// The loop on its own thread, as the engine runs it.
+linear struct Running {
+    bench: Bench
+    transport: std.sync.Sink<transport.NvstReceiveEvent>
+    media: std.sync.Sink<platform.MediaFeedback>
+    queue: platform.CapturedInputQueue
+    worker: std.sys.Thread<PendingMediaFeedback>
+}
+
+priv linear struct Job { scope: SessionScope, probe: Probe, events: SessionEvents }
+
+priv fn work(move job: Job) -> PendingMediaFeedback needs { std.sys.Clock, protocol.log.LogSink } {
+    let Job { scope, probe, events } = move job
+    provide { SessionLink.Fake(move probe) } {
+        let left = scope.run(move events)
+        scope.release()
+        left
+    }
+}
+
+priv fn start(move b: Bench) -> Running needs { std.sys.Threads, std.sys.Clock, protocol.log.LogSink } {
+    let nvst = std.sync.Channel.unbounded<transport.NvstReceiveEvent>()
+    let media = std.sync.Channel.unbounded<platform.MediaFeedback>()
+    let queue = platform.CapturedInputQueue.new()
+    let (transport_sink, media_sink) = (nvst.sink(), media.sink())
+    let events = SessionEvents { start_id: "loop", nvst_events: move nvst, media_feedback: .Some(move media), captured_input: .Some(queue.share()), tuning: InputTuning {} }
+    let job = Job { scope: b.scope.share(), probe: b.probe.share(), events: move events }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => work(move j) }) {
+        .Ok(worker) => Running { bench: move b, transport: move transport_sink, media: move media_sink, queue: move queue, worker: move worker }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            release_pending(work(move arg))
+            assert false
+        }
+    }
+}
+
+priv fn release_pending(move p: PendingMediaFeedback) {
+    let PendingMediaFeedback { receiver, .. } = move p
+    match move receiver { .Some(channel) => std.sync.Channel.release(move channel), .None => () }
+}
+
+/// Replaces the session, which ends the loop, and gives back what it left.
+priv fn Running.stop(move r: Running) -> Bench {
+    let Running { bench, transport, media, queue, worker } = move r
+    bench.scope.lifecycle.with({ mut current => current.generation += 1 })
+    release_pending((move worker).join())
+    transport.release()
+    media.release()
+    queue.release()
+    bench
+}
+
+priv fn Running.send(r: Running, move event: transport.NvstReceiveEvent) { let _ = r.transport.send(move event) }
+
+priv fn Running.next(r: Running) -> std.json.Value {
+    match r.bench.events.recv_timeout(3 * SECOND) { .Ok(value) => value, .Err(_) => .Null }
+}
+
+/// Collects events until `done` holds, giving the loop `report` every 100 ms as a decoder would.
+priv fn Running.collect(r: Running, report: Option<platform.DecodeTimingsReport>, seconds: u64, mut out: Vec<std.json.Value>, done: |Seen, Vec<std.json.Value>| -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    let resend: u64 = 0
+    while std.sys.Clock.now() < deadline {
+        if report is .Some(timings) && std.sys.Clock.now() >= resend {
+            let _ = r.media.send(.DecodeTimings(timings.clone()))
+            resend = std.sys.Clock.now() + SECOND / 10
+        }
+        if r.bench.events.recv_timeout(SECOND / 100) is .Ok(value) { out.push(move value) }
+        if r.bench.probe.with({ mut seen => done(seen, out) }) { return true }
+    }
+    false
+}
+
+/// The inputs sent so far, once there are `count`.
+priv fn Running.inputs(r: Running, count: u64) -> Vec<Vec<u8>> needs { std.sys.Clock } {
+    let seen: Vec<std.json.Value> = []
+    let _ = r.collect(.None, 3, mut seen, { s, _ => s.inputs.len() >= count })
+    r.bench.probe.with({ mut s => s.inputs.clone() })
+}
+
+priv fn mentions(events: Vec<std.json.Value>, text: str) -> bool {
+    for value in events { if said(value, "message").contains(text) { return true } }
+    false
+}
+
+priv fn stopped(events: Vec<std.json.Value>) -> u64 {
+    let count: u64 = 0
+    for value in events { if said(value, "status") == "stopped" { count += 1 } }
+    count
+}
+
+bundle Threads = { Quiet, std.sys.Threads.Live }
+
+test "inputs wait for the channel in order, and the media goes on" {
+    provide { Threads } {
+        let r = start(bench(0, Seen { not_ready: 42 })?)
+        r.send(.InputReady { version: 2 })
+        assert said(r.next(), "type") == "input-ready"
+        let captured_at = engine.time.now()
+        for pressed in [true, false] { r.queue.push_sample(platform.CapturedInputSample { input: .Key { virtual_key: 0x41, modifiers: 0, pressed }, captured_at }) }
+        let sent = r.inputs(2)
+        assert sent.len() == 2
+        assert sent[0][0] == 3 && sent[1][0] == 4 && sent[0].view_range(10, 18) == sent[1].view_range(10, 18)
+        assert r.bench.probe.with({ mut s => s.not_ready }) == 0 && r.bench.state() == .Connected
+        let b = r.stop()
+        for value in b.drain() { assert said(value, "type") != "error" && said(value, "type") != "status" }
+        b.release()
+    }
+}
+
+test "mouse settings go out on a change and after the channel reopens" {
+    provide { Threads } {
+        let r = start(bench(0, Seen {})?)
+        r.queue.set_mouse_settings(platform.UNACCELERATED_MOUSE)
+        r.send(.InputReady { version: 2 })
+        assert r.inputs(1).len() == 1
+        r.queue.set_mouse_settings(platform.UNACCELERATED_MOUSE)
+        r.queue.push(.MouseMove { delta_x: 1, delta_y: 0 }, engine.time.now())
+        assert r.inputs(2).len() == 2
+        r.queue.set_mouse_settings(platform.MouseSettings { acceleration: true, speed: 14 })
+        assert r.inputs(3).len() == 3
+        r.send(.InputReady { version: 2 })
+        let sent = r.inputs(4)
+        let seen: Vec<(u8, u8, u8)> = []
+        for packet in sent { seen.push((packet[0], packet[7], packet[11])) }
+        assert seen == [(25, 0, 10), (7, 0, 0), (25, 1, 14), (25, 1, 14)]
+        r.stop().release()
+    }
+}
+
+test "a closed input channel ends the session" {
+    provide { Threads } {
+        let r = start(bench(0, Seen { closed: true })?)
+        r.send(.InputReady { version: 2 })
+        assert said(r.next(), "type") == "input-ready"
+        r.queue.push(.Key { virtual_key: 0x41, modifiers: 0, pressed: false }, engine.time.now())
+        let error = r.next()
+        assert said(error, "code") == "native-input-capture-failed"
+        assert said(error, "message") == "Native window input capture failed: transport worker is no longer running"
+        assert said(r.next(), "status") == "stopped"
+        assert r.bench.state() == .Idle && r.bench.probe.counts() == (0, 0, 1)
+        r.stop().release()
+    }
+}
+
+test "an overflowed input queue ends the session rather than leave a key down" {
+    provide { Threads } {
+        let r = start(bench(0, Seen { not_ready: std.u64.MAX })?)
+        r.send(.InputReady { version: 2 })
+        assert said(r.next(), "type") == "input-ready"
+        for _ in 0..600 { r.queue.push(.Key { virtual_key: 0x41, modifiers: 0, pressed: true }, engine.time.now()) }
+        assert said(r.next(), "code") == "native-input-capture-overflow"
+        r.stop().release()
+    }
+}
+
+test "a closed event channel ends the session" {
+    let b = bench(0, Seen {})?
+    let nvst = std.sync.Channel.unbounded<transport.NvstReceiveEvent>()
+    nvst.close()
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        release_pending(b.scope.run(SessionEvents { start_id: "", nvst_events: move nvst, media_feedback: .None, captured_input: .None, tuning: InputTuning {} }))
+    }
+    assert said(b.drain()[0], "code") == "nvst-event-channel-closed"
+    b.release()
+}
+
+test "dropped frames are reported without another drop" {
+    provide { Threads } {
+        let r = start(bench(0, Seen {})?)
+        let _ = r.media.send(.QueueDropped { media: "video", count: 5 })
+        let report = r.next()
+        assert said(report, "event") == "queue-dropped" && shown(report, "count") == "5"
+        let b = r.stop()
+        assert b.drain().is_empty()
+        b.release()
+    }
+}
+
+test "a rumble stop is sent again after the shell's queue was full" {
+    provide { Threads } {
+        let commands: [Option<transport.NvstControllerRumble>; 4] = [.None; 4]
+        commands[2] = .Some(transport.NvstControllerRumble { controller_id: 2, low_frequency: 0, high_frequency: 0, duration_ms: 1000, source_incarnation: .None })
+        let b = bench(1, Seen { rumble: transport.PendingRumble { commands } })?
+        assert b.scope.output.send(busy())
+        let r = start(move b)
+        let deadline = std.sys.Clock.now() + 3 * SECOND
+        while r.bench.probe.with({ mut s => s.rumble.commands[2].is_some() }) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Clock.sleep(std.time.millis(5))
+        assert said(r.next(), "type") == "busy"
+        let stop = r.next()
+        assert said(stop, "type") == "controller-rumble" && shown(stop, "controllerId") == "2" && shown(stop, "lowFrequency") == "0"
+        r.stop().release()
+    }
+}
+
+test "decoder recovery has a deadline unless output resumes" {
+    for resumes in [false, true] {
+        provide { Threads } {
+            let r = start(bench(0, Seen { policy: millis(200, 50, 300) })?)
+            let stalled = report(1, 1, 0, 1, ago(5000))
+            let _ = r.media.send(.DecodeTimings(stalled.clone()))
+            let events: Vec<std.json.Value> = []
+            assert r.collect(.None, 2, mut events, { s, _ => s.recoveries == 1 })
+            if resumes {
+                let healthy = stalled.clone()
+                healthy.last_output_at = .Some(engine.time.now())
+                healthy.outputs_total = 1
+                healthy.in_flight = 0
+                healthy.oldest_in_flight_at = .None
+                let _ = r.media.send(.DecodeTimings(healthy))
+            }
+            let ended = r.collect(.None, 1, mut events, { _, out => stopped(out) == 1 })
+            assert ended == !resumes
+            assert r.bench.state() == (if resumes { State.Connected } else { State.Idle })
+            assert r.bench.probe.counts() == (2, 1, if resumes { 0u64 } else { 1u64 })
+            let exhausted: u64 = 0
+            for value in events { if said(value, "type") == "error" && said(value, "code") == "nvst-recovery-exhausted" { exhausted += 1 } }
+            assert exhausted == (if resumes { 0u64 } else { 1u64 })
+            r.stop().release()
+        }
+    }
+}
+
+test "a decoder stall goes from a keyframe to one recovery" {
+    provide { Threads } {
+        let at = ago(5000)
+        let stages = transport.FrameStageTimings { last_assembled_at: .Some(at.ns), assembled_frames_total: 12 }
+        let r = start(bench(0, Seen { policy: millis(200, 200, 8000), stages: .Some(stages) })?)
+        let events: Vec<std.json.Value> = []
+        assert r.collect(.Some(report(3, 12, 11, 1, at)), 6, mut events, { s, out =>
+            let shown_stage = false
+            for value in out { if said(value, "decodeProgressStage") == "recovery-required" { shown_stage = true } }
+            s.recoveries > 0 && shown_stage
+        })
+        assert r.bench.probe.counts() == (2, 1, 0)
+        assert mentions(events, "Decoder produced no frame for ") && mentions(events, " with 1 frame(s) outstanding; requested a keyframe")
+        assert mentions(events, "Attempting bounded NVST recovery with a fresh keyframe: decoder stall: no output for ")
+        r.stop().release()
+    }
+}
+
+test "a transport stall keeps the decoder stage quiet until assembly resumes" {
+    provide { Threads } {
+        let r = start(bench(0, Seen { policy: millis(200, 200, 8000) })?)
+        let events: Vec<std.json.Value> = []
+        r.send(.FrameProgressStall { idle_for: 8 * SECOND, last_assembled_frame_index: .Some(9), recovery_required: false })
+        let stalled = report(1, 7, 6, 1, ago(5000))
+        assert r.collect(.Some(stalled.clone()), 6, mut events, { _, out =>
+            let owned = false
+            for value in out { if shown(value, "transportFrameProgressStalled") == "true" { owned = true } }
+            owned
+        })
+        assert mentions(events, "Produced-frame stall for 8s") && !mentions(events, "Decoder produced no frame")
+        assert r.bench.probe.counts() == (0, 0, 0)
+        r.send(.FrameProgressResumed)
+        assert r.collect(.Some(stalled), 5, mut events, { s, _ => s.recoveries == 1 })
+        assert r.bench.probe.counts() == (2, 1, 0) && mentions(events, "Decoder produced no frame")
+        r.stop().release()
+    }
+}
+
+test "the transport's own recovery is the only one while it owns the stall" {
+    provide { Threads } {
+        let r = start(bench(0, Seen { policy: millis(200, 200, 8000) })?)
+        let events: Vec<std.json.Value> = []
+        r.send(.RecoveryNeeded { recovery: .FrameProgress { idle_for: 8 * SECOND, last_assembled_frame_index: .None } })
+        assert !r.collect(.Some(report(1, 1, 0, 1, ago(5000))), 2, mut events, { s, _ => s.recoveries > 1 || s.keyframes > 1 })
+        assert r.bench.probe.counts() == (1, 1, 0)
+        assert !mentions(events, "Decoder produced no frame")
+        assert mentions(events, "keyframe: FrameProgress { idle_for: 8s, last_assembled_frame_index: None }")
+        let owned = false
+        for value in events { if shown(value, "transportFrameProgressStalled") == "true" { owned = true } }
+        assert owned
+        r.stop().release()
+    }
+}
+
+test "video the decoder was never given asks for a keyframe, without sorting the stage samples on every turn" {
+    provide { Threads } {
+        // Still new for the whole test, so the video never counts as stopped.
+        let stages = transport.FrameStageTimings { last_assembled_at: .Some(engine.time.now().ns + 60 * SECOND), assembled_frames_total: 12 }
+        let r = start(bench(0, Seen { policy: millis(500, 8000, 8000), stages: .Some(stages) })?)
+        let events: Vec<std.json.Value> = []
+        assert r.collect(.Some(report(1, 4, 4, 0, ago(5000))), 6, mut events, { s, _ => s.keyframes > 0 })
+        assert r.collect(.None, 1, mut events, { _, out => mentions(out, "Decoder produced no frame for ") && mentions(out, " with 0 frame(s) outstanding; requested a keyframe") })
+        // Once to see that there are samples, then once for each telemetry message.
+        assert r.bench.probe.with({ mut s => s.stage_reads }) <= 10
+        r.stop().release()
+    }
+}
+
+test "an idle decoder with nothing outstanding never escalates" {
+    provide { Threads } {
+        let r = start(bench(0, Seen { policy: millis(100, 100, 8000) })?)
+        let events: Vec<std.json.Value> = []
+        assert r.collect(.Some(report(1, 4, 4, 0, ago(30000))), 4, mut events, { _, out =>
+            let tracking = false
+            for value in out { if said(value, "decodeProgressStage") == "tracking" { tracking = true } }
+            tracking
+        })
+        assert r.bench.probe.counts() == (0, 0, 0)
+        r.stop().release()
+    }
+}

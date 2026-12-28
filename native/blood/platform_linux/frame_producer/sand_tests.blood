@@ -1,0 +1,272 @@
+namespace platform_linux
+
+priv extern service SandTestFiles {
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn ftruncate(fd: i32, bytes: i64) -> i32 = "ftruncate";
+    fn eventfd(count: u32, flags: i32) -> i32 = "eventfd";
+    fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2";
+}
+
+priv fn sized_fd(bytes: u64) -> i32 needs { SandTestFiles } {
+    let fd = SandTestFiles.memfd_create(c"sand-allocation-test", 1)
+    assert fd >= 0
+    assert SandTestFiles.ftruncate(fd, bytes.to_i64()) == 0
+    fd
+}
+
+/// `bytes` rounded up to a multiple of `unit`.
+priv fn round_up(bytes: u64, unit: u64) -> u64 { (bytes + unit - 1) / unit * unit }
+
+/// One object with a column height in its modifier, or split Y and UV objects without one.
+pub fn sand_fixture(split: bool, width: u32, height: u32) -> DmaBufFrame {
+    let columns = ((width + 127) / 128).to_u64()
+    let rows = height.to_u64()
+    if split {
+        return DmaBufFrame {
+            objects: [
+                DmaBufObject { fd: 0, size: columns * 128 * rows, format_modifier: SAND128 },
+                DmaBufObject { fd: 1, size: columns * 128 * rows / 2, format_modifier: SAND128 },
+            ]
+            layers: [DmaBufLayer { format: DRM_FORMAT_NV12, planes: [
+                DmaBufPlane { object_index: 0, offset: 0, pitch: rows },
+                DmaBufPlane { object_index: 1, offset: 0, pitch: rows / 2 },
+            ] }]
+            owner: .Nothing
+        }
+    }
+    let column_height = rows * 3 / 2 + 32
+    DmaBufFrame {
+        objects: [DmaBufObject { fd: 0, size: columns * 128 * column_height, format_modifier: SAND128 | (column_height << 8) }]
+        layers: [DmaBufLayer { format: DRM_FORMAT_NV12, planes: [
+            DmaBufPlane { object_index: 0, offset: 0, pitch: width.to_u64() },
+            DmaBufPlane { object_index: 0, offset: rows * 128, pitch: width.to_u64() },
+        ] }]
+        owner: .Nothing
+    }
+}
+
+priv fn sand_error(frame: DmaBufFrame, format: StreamFormat) -> str {
+    match try SandLayout.new(frame, format) { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "SAND copies cover the visible columns and nothing else" {
+    provide { std.Unsafe } { provide { Host } {
+        for split in [false, true] {
+            for (width, height) in [(2u32, 2u32), (128, 64), (130, 66), (1920, 1080), (3840, 2160)] {
+                let frame = sand_fixture(split, width, height)
+                defer frame.release()
+                let layout = SandLayout.new(frame, StreamFormat.video_default(width, height)?)?
+                let extents = Vec.filled<u64>(frame.objects.len(), 0)
+                for index in 0..2u32 {
+                    let plane = frame.layers[0].planes[index]
+                    let column_height = if split { plane.pitch } else { sand_column_height(frame.objects[0].format_modifier) }
+                    let copy = layout.planes[index]
+                    assert copy.object == plane.object_index
+                    assert copy.regions.len() == ((width + 127) / 128).to_u64()
+                    let copied: u32 = 0
+                    for column in 0..copy.regions.len() {
+                        let area = copy.regions[column]
+                        assert area.buffer_offset == plane.offset + column * 128 * column_height
+                        assert area.buffer_offset % 4 == 0
+                        assert area.buffer_row_length == 128u32 >> index
+                        assert area.image_offset.x == (column * (128u64 >> index)).to_i32()
+                        assert area.image_extent.height == height >> index
+                        assert area.image_extent.depth == 1
+                        copied += area.image_extent.width
+                        let end = area.buffer_offset + (area.image_extent.height - 1).to_u64() * 128 + (area.image_extent.width << index).to_u64()
+                        extents[copy.object] = std.num.max(extents[copy.object], end)
+                    }
+                    assert copied == width >> index
+                }
+                assert layout.buffer_sizes == extents
+                for i in 0..extents.len() { assert extents[i] > 0 && extents[i] <= frame.objects[i].size }
+                if !split { assert extents[0] < frame.objects[0].size }
+            }
+        }
+    } }
+}
+
+test "only SAND128 and P030 take the SAND path" {
+    provide { std.Unsafe } { provide { Host } {
+        let frame = sand_fixture(false, 130, 66)
+        defer frame.release()
+        for modifier in [SAND128, SAND128 | (128 << 8)] {
+            frame.objects[0].format_modifier = modifier
+            assert frame.is_sand()
+        }
+        for low in [1u64, 2, 3, 5, 6] {
+            frame.objects[0].format_modifier = (7u64 << 56) | low
+            assert !frame.is_sand()
+        }
+        frame.objects[0].format_modifier = 0
+        assert !frame.is_sand()
+        frame.layers[0].format = DRM_FORMAT_P030
+        assert frame.is_sand()
+    } }
+}
+
+test "SAND rejects P030, other modifiers, depth and HDR" {
+    provide { std.Unsafe } { provide { Host } {
+        let format = StreamFormat.video_default(130, 66)?
+        let frame = sand_fixture(false, 130, 66)
+        defer frame.release()
+        let good = frame.objects[0].format_modifier
+        frame.layers[0].format = DRM_FORMAT_P030
+        assert sand_error(frame, format).contains("P030")
+        frame.layers[0].format = DRM_FORMAT_NV12
+        for modifier in [0u64, std.u64.MAX, (7u64 << 56) | 3, (7u64 << 56) | 5, (8u64 << 56) | 4, SAND128] {
+            frame.objects[0].format_modifier = modifier
+            assert sand_error(frame, format) != ""
+        }
+        frame.objects[0].format_modifier = good
+        assert sand_error(frame, format) == ""
+        format.pixel_format = .P010
+        assert sand_error(frame, format) != ""
+        format.color_transfer = .Pq
+        format.color_primaries = .Bt2020
+        assert sand_error(frame, format) != ""
+    } }
+}
+
+/// The layout error after one change to a plane or its object.
+priv fn broken_sand(split: bool, index: u64, size: u64, plane: DmaBufPlane) -> str needs { Host } fails { Error } {
+    let frame = sand_fixture(split, 130, 66)
+    defer frame.release()
+    let object = frame.layers[0].planes[index].object_index
+    if size != 0 { frame.objects[object].size = size }
+    if plane.object_index != 0 { frame.layers[0].planes[index].object_index = plane.object_index }
+    if plane.offset != 0 { frame.layers[0].planes[index].offset += plane.offset }
+    if plane.pitch != 0 { frame.layers[0].planes[index].pitch = plane.pitch }
+    let message = sand_error(frame, StreamFormat.video_default(130, 66)?)
+    message
+}
+
+test "SAND rejects bad extents, alignment, overlap and overflow" {
+    provide { std.Unsafe } { provide { Host } {
+        let same = DmaBufPlane { object_index: 0, offset: 0, pitch: 0 }
+        for split in [false, true] {
+            assert broken_sand(split, 0, 0, same)? == ""
+            for index in 0..2u64 {
+                assert broken_sand(split, index, 128, same)?.contains("exceeds DMA-BUF object size")
+                assert broken_sand(split, index, 0, DmaBufPlane { offset: 1, ..same })?.contains("alignment")
+                let huge = std.u64.MAX - 127 - (if index == 1 && !split { 66 * 128 } else { 0 })
+                assert broken_sand(split, index, 0, DmaBufPlane { offset: huge, ..same })?.contains("overflow")
+                assert broken_sand(split, index, 0, DmaBufPlane { object_index: 9, ..same })?.contains("invalid layer")
+            }
+        }
+        assert broken_sand(true, 0, 0, DmaBufPlane { pitch: std.u64.MAX, ..same })?.contains("column stride overflow")
+        assert broken_sand(true, 0, 0, DmaBufPlane { pitch: 65, ..same })? != ""
+        let format = StreamFormat.video_default(130, 66)?
+        let frame = sand_fixture(false, 130, 66)
+        defer frame.release()
+        frame.layers[0].planes[1].offset = 128
+        assert sand_error(frame, format).contains("overlap")
+    } }
+}
+
+test "split SAND needs two SAND objects and is not generic NV12" {
+    provide { std.Unsafe } { provide { Host } {
+        let format = StreamFormat.video_default(130, 66)?
+        let frame = sand_fixture(true, 130, 66)
+        defer frame.release()
+        assert sand_error(frame, format) == ""
+        assert (try frame.yuv_planes(.Nv12)) is .Err(_)
+        frame.objects[1].format_modifier = SAND128 | (66 << 8)
+        assert sand_error(frame, format) != ""
+        frame.objects[1].format_modifier = SAND128
+        frame.layers[0].planes[1].object_index = 0
+        assert sand_error(frame, format) != ""
+        frame.layers[0].planes[1].object_index = 1
+        for i in 0..2u64 { frame.objects[i].format_modifier = 0 }
+        assert !frame.is_sand()
+        assert sand_error(frame, format) != ""
+    } }
+}
+
+test "a SAND import uses the size of the memory, not of the descriptor" {
+    provide { std.Unsafe } { provide { Host, SandTestFiles } {
+        for (bytes, described, required, fits) in [
+            (4096u64, 4097u64, 4096u64, false), (4095, 4095, 4096, false), (0, 1, 1, false),
+            (8192, 8192, 8192, true), (8192, 5000, 8192, true),
+        ] {
+            let fd = sized_fd(bytes)
+            let object = DmaBufObject { fd, size: described, format_modifier: SAND128 }
+            match try object.sand_allocation_size(required) {
+                .Ok(size) => assert fits && size == bytes,
+                .Err(e) => {
+                    assert !fits
+                    assert e.message().contains("allocation_bytes=$bytes descriptor_bytes=$described required_bytes=$required")
+                },
+            }
+            assert sys.C.lseek(fd, 0, sys.SEEK_CUR) == 0
+            let _ = sys.C.close(fd)
+        }
+        let event = SandTestFiles.eventfd(0, sys.O_CLOEXEC)
+        for fd in [-1i32, event] {
+            assert (try DmaBufObject { fd, size: 4096, format_modifier: SAND128 }.sand_allocation_size(4096)) is .Err(_)
+        }
+        let _ = sys.C.close(event)
+    } }
+}
+
+/// Whether memory of `bytes` satisfies a driver that reads 64 bytes past the copy, in 256-byte steps.
+priv fn survives_read_ahead(object: DmaBufObject, copy_size: u64, bytes: u64) -> bool needs { Host, SandTestFiles } {
+    let fd = sized_fd(bytes)
+    let result = try DmaBufObject { fd, ..object }.sand_allocation_size(round_up(copy_size + 64, 256))
+    let _ = sys.C.close(fd)
+    result is .Ok(_)
+}
+
+test "Raspberry Pi buffers need their real padding" {
+    provide { std.Unsafe } { provide { Host, SandTestFiles } {
+        let frame = sand_fixture(true, 2560, 1440)
+        defer frame.release()
+        let layout = SandLayout.new(frame, StreamFormat.video_default(2560, 1440)?)?
+        assert layout.buffer_sizes == [3_686_400, 1_843_200]
+        for i in 0..2u64 {
+            let object = frame.objects[i]
+            assert !survives_read_ahead(object, layout.buffer_sizes[i], object.size)
+            for page in [4096u64, 16384] {
+                assert survives_read_ahead(object, layout.buffer_sizes[i], round_up(object.size + 4096, page))
+            }
+        }
+        let hd = sand_fixture(true, 1920, 1080)
+        defer hd.release()
+        let format = StreamFormat.video_default(1920, 1080)?
+        assert SandLayout.new(hd, format)?.buffer_sizes == [2_073_600, 1_036_800]
+        for i in 0..2u64 {
+            for page in [4096u64, 16384] {
+                assert survives_read_ahead(hd.objects[i], hd.objects[i].size, round_up(hd.objects[i].size, page))
+            }
+        }
+        hd.layers[0].planes[0].pitch = 1088
+        hd.layers[0].planes[1].pitch = 544
+        hd.objects[0].size = 2_097_152
+        hd.objects[1].size = 1_048_576
+        let padded = SandLayout.new(hd, format)?
+        assert padded.buffer_sizes == [2_087_936, 1_043_968]
+        for i in 0..2u64 {
+            assert survives_read_ahead(hd.objects[i], padded.buffer_sizes[i], hd.objects[i].size)
+            assert !survives_read_ahead(hd.objects[i], hd.objects[i].size, hd.objects[i].size)
+        }
+    } }
+}
+
+test "SAND readiness rejects unfinished and invalid descriptors" {
+    provide { std.Unsafe } { provide { Host, SandTestFiles } {
+        let frame = sand_fixture(false, 130, 66)
+        defer frame.release()
+        frame.objects[0].fd = 2_147_483_647
+        assert (try frame.wait_ready(0)) is .Err(.Unavailable { .. })
+        let fds: [i32; 2] = [-1; 2]
+        assert SandTestFiles.pipe2(mut fds, sys.O_CLOEXEC | sys.O_NONBLOCK) == 0
+        frame.objects[0].fd = fds[0]
+        assert (try frame.wait_ready(0)) is .Err(.FrameNotReady)
+        let started = std.sys.Clock.now()
+        assert (try frame.wait_ready(20_000_000)) is .Err(.FrameNotReady)
+        assert std.sys.Clock.now() - started >= 19_000_000
+        assert sys.C.write(fds[1], [1], 1) == 1
+        assert (try frame.wait_ready(0)) is .Ok(_)
+        for fd in fds { let _ = sys.C.close(fd) }
+    } }
+}

@@ -1,0 +1,54 @@
+/// Time in this package is a `u64` count of nanoseconds on the monotonic clock (`std.perf.now_ns()`),
+/// where Rust has `Instant`, and a `u64` nanosecond length where it has `Duration`. Wall-clock
+/// values (`SystemTime`) are nanoseconds since the Unix epoch.
+namespace webrtc
+
+pub const NS_PER_US: u64 = 1_000
+pub const NS_PER_MS: u64 = 1_000_000
+pub const NS_PER_SEC: u64 = 1_000_000_000
+
+/// An instant that never arrives.
+pub const NOT_HAPPENING: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// An instant that is always due.
+pub const ALREADY_HAPPENED: u64 = 0
+
+/// `a - b`, or zero when `b` is later.
+pub fn since(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// `t + d`, which stays at [[NOT_HAPPENING]] instead of overflowing.
+pub fn after(t: u64, d: u64) -> u64 { if t > NOT_HAPPENING - d { NOT_HAPPENING } else { t + d } }
+
+/// When something last done at `last` is due again. It is due at once when it was never done.
+pub fn due(last: u64, interval: u64) -> u64 { if last == ALREADY_HAPPENED { ALREADY_HAPPENED } else { after(last, interval) } }
+
+/// `t` in the 1/65536 seconds of RTCP delay fields.
+pub fn compact_ntp_delay(t: u64) -> u32 { (t / NS_PER_US * 65_536 / 1_000_000).to_u32() }
+
+/// The middle 32 bits of a Unix time's NTP form, which RTCP reports quote.
+pub fn compact_ntp(unix_ns: u64) -> u32 { (unix_to_ntp_64(unix_ns) >> 16).to_u32() }
+
+/// The earlier of two optional instants.
+pub fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+priv const SECS_1900: u64 = 2_208_988_800
+
+/// A Unix time as the 64-bit NTP format of RFC 3550.
+pub fn unix_to_ntp_64(unix_ns: u64) -> u64 {
+    let secs = unix_ns / NS_PER_SEC + SECS_1900
+    let frac = ((unix_ns % NS_PER_SEC) << 32) / NS_PER_SEC
+    ((secs & 0xFFFF_FFFF) << 32) | frac
+}
+
+/// The Unix time of a 64-bit NTP value; times before 1970 become zero.
+pub fn ntp_64_to_unix(ntp: u64) -> u64 {
+    let secs = ntp >> 32
+    if secs < SECS_1900 { return 0 }
+    (secs - SECS_1900) * NS_PER_SEC + (((ntp & 0xFFFF_FFFF) * NS_PER_SEC) >> 32)
+}

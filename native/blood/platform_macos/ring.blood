@@ -1,0 +1,58 @@
+/// Lock-free PCM ring between one Opus worker and one CoreAudio callback.
+namespace platform_macos
+
+/// Samples are stored as bits in relaxed atomics: a plain load or store on every Mac, published by
+/// the acquire and release of the two positions.
+pub struct PcmRing {
+    priv samples: Vec<Atomic<u32>>
+    priv read: Atomic<u64>
+    priv write: Atomic<u64>
+    priv discard_before: Atomic<u64>
+}
+
+pub fn PcmRing.new(capacity: u64) -> PcmRing requires capacity > 0 && capacity < 0x7fff_ffff_ffff_ffff {
+    let samples: Vec<Atomic<u32>> = Vec.with_capacity(capacity)
+    for _ in 0..capacity { samples.push(Atomic.new(0)) }
+    PcmRing { samples, read: Atomic.new(0), write: Atomic.new(0), discard_before: Atomic.new(0) }
+}
+
+/// Copies what fits and returns how many samples that was. Only the producer calls it.
+pub fn PcmRing.push(r: PcmRing, input: [f32]) -> u64 {
+    let capacity = r.samples.len()
+    let write = r.write.load(.Relaxed)
+    let used = write.wrapping_sub(r.read.load(.Acquire))
+    let available = if used >= capacity { 0 } else { capacity - used }
+    let count = std.num.min(input.len(), available)
+    let slot = write % capacity
+    let samples = r.samples.view_of()
+    for i in 0..count {
+        samples[slot].store(input[i].to_bits(), .Relaxed)
+        slot += 1
+        if slot == capacity { slot = 0 }
+    }
+    r.write.store(write.wrapping_add(count), .Release)
+    count
+}
+
+/// Fills the front of `output` and returns how many samples that was. Only the consumer calls it,
+/// from CoreAudio's real-time thread: it never locks, allocates or waits.
+pub fn PcmRing.pop_into(r: PcmRing, mut output: [f32]) -> u64 {
+    let capacity = r.samples.len()
+    let read = r.read.load(.Relaxed)
+    let discard_before = r.discard_before.load(.Acquire)
+    let write = r.write.load(.Acquire)
+    if discard_before.wrapping_sub(read) <= write.wrapping_sub(read) { read = discard_before }
+    let count = std.num.min(output.len(), write.wrapping_sub(read))
+    let slot = read % capacity
+    let samples = r.samples.view_of()
+    for i in 0..count {
+        output[i] = std.f32.from_bits(samples[slot].load(.Relaxed))
+        slot += 1
+        if slot == capacity { slot = 0 }
+    }
+    r.read.store(read.wrapping_add(count), .Release)
+    count
+}
+
+/// Asks the consumer to skip everything written so far. Slots are reused only once it has.
+pub fn PcmRing.clear(r: PcmRing) { r.discard_before.store(r.write.load(.Acquire), .Release) }

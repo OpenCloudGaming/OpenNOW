@@ -1,0 +1,189 @@
+namespace core_app.update_apply
+
+priv fn core_name() -> str { if std.os.windows() { "opennow-core.exe" } else { "opennow-core" } }
+
+priv fn helper_name() -> str { if std.os.windows() { "opennow-update-helper.exe" } else { "opennow-update-helper" } }
+
+/// Unpacks what replaces the installation into `destination`, and answers where it is.
+priv fn prepare_payload(plan: Plan, destination: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Sys } fails { core_app.Failure } {
+    match plan.kind {
+        .AppImage => {
+            let magic = read_exact(plan.package, 0, 11)?
+            if !holds(magic, 0, "\x7fELF") || !holds(magic, 8, "AI\x02") {
+                fail core_app.Failure.new("Signed package is not a type-2 AppImage")
+            }
+            validate_executable_architecture(plan.package, plan.kind)?
+            copy_synced(plan.package, destination)?
+            make_executable(destination)?
+            destination.clone()
+        }
+        .WindowsPortable | .MacBundle => prepare_directory(plan, destination)?
+        .WindowsMsi | .DebianPackage => plan.package.clone()
+    }
+}
+
+priv fn prepare_directory(plan: Plan, destination: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Sys } fails { core_app.Failure } {
+    let bundle = plan.kind == .MacBundle
+    if bundle && std.text.ascii_lower_str(extension(plan.package)) == "dmg" {
+        extract_dmg(plan.package, destination)?
+    } else {
+        extract_zip(plan.package, destination, bundle)?
+    }
+    let relative = relative_to(plan.application_executable, plan.target)?
+    let candidates: Vec<str> = [destination.clone()]
+    for name in directory_names(destination)? { candidates.push(join(destination, name)) }
+    let roots: Vec<str> = []
+    for root in candidates { if is_file(join(root, relative)) { roots.push(root.clone()) } }
+    if roots.len() != 1 {
+        fail core_app.Failure.new("Update archive does not contain exactly one expected application root")
+    }
+    let root = roots[0].clone()
+    let executable = join(root, relative)
+    let directory = parent(executable, "Missing update executable directory")?
+    let programs = [executable.clone(), join(directory, core_name()), join(directory, helper_name())]
+    for path in programs { let _ = canonical_file(path)? }
+    for path in programs { validate_executable_architecture(path, plan.kind)? }
+    if bundle { verify_bundle(root, plan.target)? }
+    root
+}
+
+/// Whether a regular file is there once links are followed.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(stat) && stat.kind is .File
+}
+
+priv fn read_exact(path: str, at: u64, length: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { core_app.Failure } {
+    let out = std.bytes.Bytes.new()
+    let read = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_at(fd, at, length, mut out)?
+    } catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    if read < length { fail core_app.Failure.new("failed to fill whole buffer") }
+    out
+}
+
+priv fn holds(bytes: std.bytes.Bytes, at: u64, text: str) -> bool {
+    for i in 0..text.len() { if bytes.byte(at + i) != text.byte(i) { return false } }
+    true
+}
+
+priv fn validate_executable_architecture(path: str, kind: InstallKind) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { core_app.Failure } {
+    let arm = std.os.host_cpu() is .Aarch64
+    if kind == .MacBundle {
+        if !(std.os.target() is .MacOs) { return }
+        let architecture = if arm { "arm64" } else { "x86_64" }
+        if !command_output("/usr/bin/lipo", [path.clone(), "-verify_arch", architecture], 120_000)?.success {
+            fail core_app.Failure.new("Application bundle does not contain this processor architecture")
+        }
+        return
+    }
+    let header = read_exact(path, 0, 64)?
+    if kind == .AppImage {
+        let expected: u16 = if arm { 183 } else { 62 }
+        if header.byte(4) != 2 || header.byte(5) != 1 || std.bytes.load_u16_le(header, 18) != expected {
+            fail core_app.Failure.new("AppImage architecture does not match this installation")
+        }
+        return
+    }
+    if !holds(header, 0, "MZ") { fail core_app.Failure.new("Windows package contains a non-PE executable") }
+    let offset = std.bytes.load_u32_le(header, 60).to_u64()
+    if offset > 1024 * 1024 { fail core_app.Failure.new("Windows PE header exceeds its bound") }
+    let pe = read_exact(path, offset, 6)?
+    let expected: u16 = if arm { 0xaa64 } else { 0x8664 }
+    if !holds(pe, 0, "PE\0\0") || std.bytes.load_u16_le(pe, 4) != expected {
+        fail core_app.Failure.new("Windows executable architecture does not match this installation")
+    }
+}
+
+/// Copies into the payload whatever in a portable installation is not part of OpenNOW, and answers
+/// each source with its copy.
+priv fn preserve_portable_data(plan: Plan, payload: str) -> Vec<(str, str)> needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    if plan.kind != .WindowsPortable { return [] }
+    let names = directory_names(plan.target)?
+    if names.len() > MAX_COPY_ENTRIES {
+        fail core_app.Failure.new("Portable installation has too many root entries to preserve safely")
+    }
+    let sources: Vec<str> = []
+    let includes_data = false
+    for name in names {
+        if is_runtime_entry(name) { continue }
+        let path = join(plan.target, name)
+        includes_data = includes_data || is_within(plan.data_dir, path)
+        sources.push(path)
+    }
+    if is_within(plan.data_dir, plan.target) && !includes_data { sources.push(plan.data_dir.clone()) }
+    let copied: Vec<(str, str)> = []
+    let budget = CopyBudget.new()
+    for source in sources {
+        let destination = join(payload, relative_to(source, plan.target)?)
+        if core_app.files.exists(destination) {
+            fail core_app.Failure.new("Update package overlaps preserved user data at $source; move that data outside the installation before updating")
+        }
+        copy_user_data(source, destination, mut budget)?
+        copied.push((source.clone(), destination))
+    }
+    copied
+}
+
+priv fn is_runtime_entry(name: str) -> bool {
+    match name {
+        "bin" | "plugins" | "qml" | "share" | "translations" | "LICENSE" | "THIRD_PARTY_NOTICES.json" => true
+        _ => false
+    }
+}
+
+priv fn copy_user_data(source: str, destination: str, mut budget: CopyBudget) needs { std.sys.Fs, std.os.Libc, Sys } fails { core_app.Failure } {
+    let stat = std.sys.Fs.lstat(source) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    create_dir_all(parent(destination, "User data has no parent")?)?
+    if stat.kind is .Dir { return copy_tree(source, destination, mut budget, .UserData)? }
+    if !(stat.kind is .File) || stat.len > MAXIMUM_UPDATE_BYTES {
+        fail core_app.Failure.new("Portable user data must contain bounded regular files or internal relative symlinks")
+    }
+    budget.consume_entry()?
+    budget.copy_file(source, destination, .UserData)?
+}
+
+/// What an update replaces: a file for an AppImage or a package, else the whole directory.
+priv fn installation_target(kind: InstallKind, executable: str) -> str needs { std.sys.Env, std.sys.Fs } fails { core_app.Failure } {
+    let directory = parent(executable, "Application has no directory")?
+    match kind {
+        .AppImage => canonical_file(environment_path("APPIMAGE")? ?? executable.clone())?
+        .MacBundle => {
+            let contents = parent(directory, "Application is not inside a standard macOS bundle")?
+            if !is_named(directory, "MacOS") || !is_named(contents, "Contents") {
+                fail core_app.Failure.new("Application is not inside a standard macOS bundle")
+            }
+            let root = parent(contents, "Invalid app bundle")?
+            if extension(root) != "app" { fail core_app.Failure.new("Application bundle has no .app suffix") }
+            root
+        }
+        .WindowsPortable | .WindowsMsi => {
+            if !is_named(directory, "bin") || !is_named(executable, "OpenNOW.exe") {
+                fail core_app.Failure.new("Application does not use the supported Windows bin/OpenNOW.exe layout")
+            }
+            parent(directory, "Invalid Windows installation")?
+        }
+        .DebianPackage => executable.clone()
+    }
+}
+
+priv fn is_named(path: str, name: str) -> bool { (file_name(path) ?? "") == name }
+
+/// A path in a variable. One `std` cannot hold as text is refused, since falling back would name another file.
+fn environment_path(name: str) -> Option<str> needs { std.sys.Env } fails { core_app.Failure } {
+    if std.sys.Env.var_bytes(name) is .None { return .None }
+    .Some(std.sys.Env.var(name) ?? fail core_app.Failure.new("$name is not valid Unicode"))
+}
+
+priv fn manifest_path(package: str) -> str fails { core_app.Failure } {
+    let name = file_name(package) ?? fail core_app.Failure.new("Invalid update package name")
+    join(parent(package, "Invalid update package name")?, "$name.manifest.json")
+}
+
+priv fn read_manifest(package: str) -> UpdateManifest needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let path = canonical_file(manifest_path(package)?)?
+    let found = core_app.files.read_bounded(path, MAXIMUM_MANIFEST_BYTES) catch { e => fail core_app.Failure.new(core_app.io_text(e)) }
+    let .Some(bytes) = move found else { fail core_app.Failure.new("Update manifest exceeds its size limit") }
+    verify_signed_manifest(bytes)?
+}

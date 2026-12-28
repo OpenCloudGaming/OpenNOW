@@ -1,0 +1,89 @@
+namespace core_gfn.gfn
+
+/// Each case of testdata/service.jsonl holds the answers a local server gave the Rust service, the
+/// requests Rust sent and the result it returned. Blood must send the same bytes and return the
+/// same text. GFN_SERVICE_PARITY names a longer recording.
+test "every service call and its result match the recorded rust ones" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("GFN_SERVICE_PARITY") } ?? "core_gfn/gfn/testdata/service.jsonl"
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let seen: u64 = 0
+        let bad: u64 = 0
+        for line in core_gfn.text.on_this_system(std.sys.Fs.read_text(path)?).split("\n") {
+            if line.is_empty() { continue }
+            seen += 1
+            let case = js(line)
+            let expected = case.index("rust").to_value()
+            let count = expected.index("requests").len()
+            begin_case(rig.s, case.index("provider"))
+            let replies: Vec<(u16, str)> = []
+            for i in 0..count {
+                let reply = case.index("replies").index_at(i)
+                replies.push(((reply.index("status").as_u64() ?? 0).to_u16(), reply.index("body").str_or("")))
+            }
+            let (requests, results) = serve(rig.server, replies) { => [case_result(rig.s, case)] }
+            let host = rig.server.url().replace("http://", "")
+            let sent: Vec<str> = []
+            for request in requests { sent.push(request.replace(host, "HOST")) }
+            let got = core_app.json.Object.new().with("requests", core_app.json.strings(sent)).with("result", results[0].clone()).into_value().to_text()
+            // Compared as text: serde_json, and so the shared JSON, may read a float one digit off.
+            if !line.ends_with("\"rust\":$got}") {
+                bad += 1
+                if bad <= 5 { std.sys.Stdio.eprintln("case $seen\nrust: ${expected.to_text()}\nblood: $got\n") }
+            }
+        }
+        std.sys.Stdio.eprintln("$seen service calls compared, $bad differ")
+        assert bad == 0 && seen >= 150
+    }
+}
+
+/// Signs in afresh with nothing cached, at `provider` or NVIDIA.
+priv fn begin_case(s: GfnService, provider: core_app.json.Ref) needs { std.sys.Clock } {
+    let session = auth_fixture("account-a")
+    if !provider.is_null() {
+        session.provider = LoginProvider {
+            idp_id: provider.index("idpId").str_or("")
+            code: provider.index("code").str_or("")
+            display_name: provider.index("displayName").str_or("")
+            streaming_service_url: provider.index("streamingServiceUrl").str_or("")
+            priority: provider.index("priority").as_i64() ?? 0
+        }
+    }
+    let until = std.sys.Clock.now() + 900 * SECOND_NS
+    let _ = s.clear_cache()
+    s.accounts.state.with { a =>
+        a.providers = [session.provider.clone()]
+        a.providers_expire_ns = .Some(until)
+        a.refresh_retry_ns = .None
+        a.session = .Some(session.clone())
+        a.generation += 1
+    }
+}
+
+priv fn case_result(s: GfnService, case: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } {
+    let params = case.index("params").to_value()
+    let settings = case.index("settings").to_value()
+    let called = match case.index("op").str_or("") {
+        "subscription" => try s.subscription(settings)
+        "regions" => try s.regions(settings)
+        "public" => try s.public_catalog(params, settings)
+        _ => try routed_pair(s, params, settings)
+    }
+    match move called {
+        .Ok(value) => {
+            if value.index("fetchedAt").is_number() { value.set("fetchedAt", core_app.json.u64(0)) }
+            if value.index("scope").is_object() { let _ = value.update("scope", { owned => owned.set("generation", core_app.json.u64(7)) }) }
+            core_app.json.Object.new().with("ok", move value).into_value()
+        }
+        .Err(e) => settled(.Err(move e))
+    }
+}
+
+priv fn routed_pair(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let .Some(session) = current_session(s.accounts) else { fail ServiceError.invalid("signed out") }
+    let (routed, effective) = scoped_session_route(s, params, settings, session)?
+    core_app.json.array([routed.clone(), effective.clone()])
+}

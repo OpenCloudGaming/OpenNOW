@@ -1,0 +1,80 @@
+/// The privileged helper launchd runs: root only, no arguments.
+namespace awdl_helper
+
+/// Everything up to the serve loop, with `paths` prepared and only one helper running.
+priv fn run(paths: Paths) needs { std.os.Libc, std.os.FdAtSys, PollSys, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, Refused } {
+    secure_directory(paths.state_dir, 0o700, paths.owner)?
+    let lock = std.os.open(paths.lock(), std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow(), 0o600)?
+    defer std.os.close_quiet(move lock)
+    let _ = std.os.Libc.flock(lock.borrow().raw_fd(), std.os.LOCK_EX | std.os.LOCK_NB)?
+    let interface = open_socket(std.os.AF_INET, std.os.SOCK_DGRAM)?
+    defer std.os.close_quiet(move interface)
+    provide { Interface.Awdl(interface), RecoveryStore.Journal(paths) } { hold(paths)? }
+}
+
+priv const PF_ROUTE: i32 = 17
+priv const SOCK_RAW: i32 = 3
+
+/// The control socket at `path`, which every user may connect to and only root may replace.
+pub fn open_listener(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let listener = std.os.unix_listen_with_mode(path, 128, 0o666)?
+    errdefer std.os.close_quiet(move listener)
+    std.os.set_nonblocking(listener)?
+    listener
+}
+
+/// Readable whenever an interface or route changes.
+priv fn open_route() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let route = open_socket(PF_ROUTE, SOCK_RAW)?
+    errdefer std.os.close_quiet(move route)
+    std.os.set_nonblocking(route)?
+    route
+}
+
+/// Recovers what an earlier run left down, then listens until a signal, and always restores.
+priv fn hold(paths: Paths) needs { std.os.Libc, std.os.FdAtSys, PollSys, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, Interface, RecoveryStore } fails { std.os.Errno, std.sys.IoError, Refused } {
+    let leases = Leases.recover()?
+    secure_directory(paths.socket_dir, 0o755, paths.owner)?
+    remove_if_present(paths.socket())?
+    let listener = open_listener(paths.socket())?
+    let route = try { open_route()? } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move listener)
+            fail std.os.Errno { code }
+        }
+    }
+    let server = Server.new(move listener, move route)
+    defer Server.close(move server)
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { let _ = (try std.sys.Signals.close(move signals)).ok() }
+    std.sys.Process.ignore_sigpipe()
+    defer std.os.unlink_quiet(paths.socket())
+    try { serve(mut server, signals, paths, mut leases)? } catch {
+        e => {
+            let _ = (try leases.shutdown()).ok()
+            fail e
+        }
+    }
+    leases.shutdown()?
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) {
+        std.sys.Stdio.eprintln("OpenNOW AWDL helper requires macOS")
+        return 1
+    }
+    let failure: Option<str> = try {
+        if std.os.current_euid() != .Some(0) || !std.os.args().is_empty() { fail refused("requires root and no arguments") }
+        provide { std.os.Libc, std.os.FdAtSys, PollSys } { run(Paths.system())? }
+        .None
+    } catch {
+        Refused { why } => .Some(why)
+        std.os.Errno { code } => .Some("os error $code")
+        std.sys.IoError { kind, path } => .Some("$path: $kind")
+    }
+    if failure is .Some(why) {
+        std.sys.Stdio.eprintln("OpenNOW AWDL helper: $why")
+        return 1
+    }
+    0
+}

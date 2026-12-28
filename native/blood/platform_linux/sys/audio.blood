@@ -1,0 +1,26 @@
+/// libopus and alsa-lib, called through addresses `dlsym` returned.
+namespace platform_linux.sys
+
+pub shareable extern service Opus {
+    @indirect fn decoder_create(fp: u64, sample_rate: i32, channels: i32, mut status: i32) -> u64;
+    /// `data` is `.None` to conceal a missing packet.
+    @indirect fn decode_float(fp: u64, decoder: u64, @ptr data: Option<[u8]>, bytes: i32, @ptr mut pcm: [f32], samples: i32, fec: i32) -> i32;
+    /// Only for requests without an argument.
+    @indirect fn decoder_ctl(fp: u64, decoder: u64, request: i32) -> i32;
+    @indirect fn decoder_destroy(fp: u64, decoder: u64);
+    @indirect fn strerror(fp: u64, code: i32) -> u64;
+}
+
+pub shareable extern service Alsa {
+    @indirect fn open(fp: u64, mut pcm: u64, name: u64, stream: i32, mode: i32) -> i32;
+    @indirect fn set_params(fp: u64, pcm: u64, format: i32, access: i32, channels: u32, sample_rate: u32, soft_resample: i32, latency_us: u32) -> i32;
+    @indirect fn writei(fp: u64, pcm: u64, @ptr samples: [f32], frames: u64) -> i64;
+    @indirect fn recover(fp: u64, pcm: u64, code: i32, silent: i32) -> i32;
+    /// `snd_pcm_drop` and `snd_pcm_close`.
+    @indirect fn end(fp: u64, pcm: u64) -> i32;
+    @indirect fn strerror(fp: u64, code: i32) -> u64;
+    @indirect fn device_name_hint(fp: u64, card: i32, interface: std.ffi.CStr, mut hints: u64) -> i32;
+    /// Text the caller frees, or 0.
+    @indirect fn device_name_get_hint(fp: u64, hint: u64, key: std.ffi.CStr) -> u64;
+    @indirect fn device_name_free_hint(fp: u64, hints: u64) -> i32;
+}

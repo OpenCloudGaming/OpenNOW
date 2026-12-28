@@ -1,0 +1,239 @@
+namespace platform_windows
+
+fn sdr_format() -> VideoFormat {
+    VideoFormat {
+        codec: .H264, width: 1920, height: 1080, frame_rate_numerator: 120, frame_rate_denominator: 1
+        average_bitrate: 75_000_000, pixel_format: .Nv12, chroma_format: .Cs420, chroma_siting: .Left
+        full_range: false, transfer_function: .Sdr, color_primaries: .Bt709, color_matrix: .Bt709
+    }
+}
+
+fn hdr_format() -> VideoFormat {
+    VideoFormat {
+        codec: .H265, frame_rate_numerator: 60, average_bitrate: 20_000_000, pixel_format: .P010
+        chroma_siting: .TopLeft, full_range: true, transfer_function: .Pq, color_primaries: .Bt2020
+        color_matrix: .Bt2020, ..sdr_format()
+    }
+}
+
+fn valid(f: VideoFormat) -> bool { (try f.validate()) is .Ok(_) }
+fn color_ok(f: VideoFormat) -> bool { (try f.validate_color()) is .Ok(_) }
+
+const PIXEL_FORMATS: [VideoPixelFormat; 4] = [.Nv12, .P010, .Ayuv, .Y410]
+
+test "decoded chroma fallback preserves the negotiated bit depth" {
+    assert VideoPixelFormat.Ayuv.supports_decoded_output(.Nv12)
+    assert VideoPixelFormat.Y410.supports_decoded_output(.P010)
+    assert VideoPixelFormat.Ayuv.bit_depth() == VideoPixelFormat.Nv12.bit_depth()
+    assert VideoPixelFormat.Y410.bit_depth() == VideoPixelFormat.P010.bit_depth()
+    assert !VideoPixelFormat.Ayuv.supports_decoded_output(.P010)
+}
+
+test "decoded output never reduces the negotiated bit depth" {
+    for requested in PIXEL_FORMATS {
+        assert requested.supports_decoded_output(requested)
+        if requested.bit_depth() == 10 {
+            assert !requested.supports_decoded_output(.Nv12)
+            assert !requested.supports_decoded_output(.Ayuv)
+        }
+    }
+}
+
+test "ten-bit SDR is not HDR" {
+    assert color_ok(VideoFormat { pixel_format: .P010, ..sdr_format() })
+    assert color_ok(VideoFormat { pixel_format: .Y410, ..sdr_format() })
+}
+
+test "HDR requires ten-bit BT.2020" {
+    let transfers: [VideoTransferFunction; 2] = [.Pq, .Hlg]
+    for transfer_function in transfers {
+        let format = VideoFormat { transfer_function, ..hdr_format() }
+        assert valid(format)
+        assert !color_ok(VideoFormat { pixel_format: .Nv12, ..format })
+        assert !color_ok(VideoFormat { color_primaries: .Bt709, ..format })
+        assert !color_ok(VideoFormat { color_matrix: .Bt709, ..format })
+    }
+}
+
+test "color changes are part of format identity" {
+    let format = sdr_format()
+    assert format != VideoFormat { chroma_siting: .TopLeft, ..format }
+    assert format != VideoFormat { full_range: true, ..format }
+    assert format != VideoFormat { transfer_function: .Pq, ..format }
+    assert format != VideoFormat { color_primaries: .Bt2020, ..format }
+    assert format != VideoFormat { color_matrix: .Bt2020, ..format }
+}
+
+test "SDR primaries and matrix must match" {
+    let format = sdr_format()
+    assert !color_ok(VideoFormat { color_primaries: .Bt2020, ..format })
+    assert !color_ok(VideoFormat { color_matrix: .Bt2020, ..format })
+    assert color_ok(VideoFormat { color_primaries: .Bt2020, color_matrix: .Bt2020, ..format })
+}
+
+test "a supported H.264 format is accepted" {
+    assert valid(sdr_format())
+    assert sdr_format().frame_duration_100ns() == 83_333
+}
+
+test "out of range formats are rejected" {
+    let format = sdr_format()
+    assert !valid(VideoFormat { width: 16, ..format })
+    assert !valid(VideoFormat { width: 4097, ..format })
+    assert !valid(VideoFormat { height: 2305, ..format })
+    assert !valid(VideoFormat { average_bitrate: 0, ..format })
+    assert valid(VideoFormat { frame_rate_numerator: 360, ..format })
+    assert !valid(VideoFormat { frame_rate_numerator: 480, ..format })
+    assert !valid(VideoFormat { frame_rate_numerator: 0, ..format })
+    assert !valid(VideoFormat { frame_rate_denominator: 0, ..format })
+}
+
+test "video input must be Annex B access units" {
+    let frame = EncodedVideoFrame {
+        codec: .H264, data: [0, 0, 0, 1, 0x67], timestamp_100ns: 0, duration_100ns: 166_667
+        key_frame: true, reset_decoder: false
+    }
+    assert (try frame.validate()) is .Ok(_)
+    frame.data = [0, 0, 1]
+    assert (try frame.validate()) is .Ok(_)
+    frame.key_frame = false
+    frame.reset_decoder = true
+    assert (try frame.validate()) is .Err(_)
+    frame.key_frame = true
+    for bad in [0u64, 1, 2] {
+        frame.data = if bad == 0 { [1, 2, 3] } else if bad == 1 { [0, 0] } else { [] }
+        assert (try frame.validate()) is .Err(_)
+    }
+}
+
+test "PCM packets keep whole interleaved frames" {
+    let format = AudioFormat { sample_rate: 48_000, channels: 2 }
+    let frame = PcmFrame { samples: [0.0, 0.25, -0.25, 0.0], format }
+    assert frame.frame_count() == 2
+    assert (try frame.validate()) is .Ok(_)
+    let odd = PcmFrame { samples: [0.0], format }
+    assert (try odd.validate()) is .Err(_)
+    let broken = PcmFrame { samples: [0.0, 0.0 / 0.0], format }
+    assert (try broken.validate()) is .Err(_)
+    let silent = PcmFrame { samples: [0.0], format: AudioFormat { sample_rate: 48_000, channels: 0 } }
+    let .Err(error) = try silent.validate() else { assert false; return }
+    assert error.message() == "invalid media frame: PCM packet format is invalid: invalid backend configuration: PCM channel count must be between 1 and 8"
+}
+
+test "owned surface updates preserve parent ownership" {
+    let original = OwnedWindow {
+        parent: WindowHandle.new(1), bounds: Bounds { x: 0, y: 0, width: 1280, height: 720 }, visible: true
+    }
+    let moved = OwnedWindow { bounds: Bounds { x: 40, y: 20, width: 960, height: 540 }, visible: false, ..original }
+    assert original.has_same_parent(moved)
+    assert !original.has_same_parent(OwnedWindow { parent: WindowHandle.new(2), ..moved })
+}
+
+test "padded allocation does not change the visible extent" {
+    let aperture = VideoAperture.new(1920, 1080, .None)?
+    aperture.validate_extent(1920, 1088)?
+    assert (aperture.width, aperture.height) == (1920, 1080)
+    assert VideoAperture.new(1920, 1080, .Some((0, 0, 0, 0)))? == aperture
+}
+
+test "an explicit aperture preserves offsets and excludes padding" {
+    let aperture = VideoAperture.new(1920, 1088, .Some((8, 4, 1904, 1080)))?
+    assert aperture == VideoAperture { x: 8, y: 4, width: 1904, height: 1080 }
+    aperture.validate_extent(1920, 1088)?
+    let .Err(error) = try aperture.validate_extent(1920, 1080) else { assert false; return }
+    assert error.message == "decoder display aperture VideoAperture { x: 8, y: 4, width: 1904, height: 1080 } exceeds frame extent 1920x1080"
+}
+
+test "malformed apertures are rejected without clamping" {
+    let areas: [(i32, i32, i32, i32); 7] = [
+        (-1, 0, 1920, 1080), (0, -1, 1920, 1080), (0, 0, -1, 1080), (0, 0, 1920, 0)
+        (1, 0, 1920, 1080), (0, 9, 1920, 1080), (1, 0, 0, 0)
+    ]
+    for area in areas { assert (try VideoAperture.new(1920, 1088, .Some(area))) is .Err(_) }
+    assert (try VideoAperture.new(0, 1080, .None)) is .Err(_)
+    assert (try VideoAperture.new(0xFFFF_FFFF, 1080, .None)) is .Err(_)
+}
+
+test "decoder search order depends on adapter-tagged hardware" {
+    assert decoder_candidate_sources(0) == [.UnscopedHardware, .Registered]
+    assert decoder_candidate_sources(1) == [.AdapterHardware, .Registered]
+}
+
+test "unsupported color descriptors fall back independently" {
+    let fallback = hdr_format()
+    let bad = ColorDescriptors {
+        transfer: .Unsupported { raw: 999 }, primaries: .Unsupported { raw: 999 }, matrix: .Unsupported { raw: 999 }
+        range: .Unsupported { raw: 3 }, chroma_siting: .Unsupported { raw: 999 }
+    }
+    assert bad.resolve(fallback) == fallback
+    assert bad.unsupported(fallback).len() == 5
+    assert ColorDescriptors { transfer: .Unsupported { raw: 999 } }.resolve(fallback) == fallback
+    assert ColorDescriptors { matrix: .Unsupported { raw: 999 } }.resolve(fallback) == fallback
+    let mixed = ColorDescriptors {
+        transfer: .Recognized { value: .Hlg }, range: .Recognized { value: false }
+        chroma_siting: .Recognized { value: .Left }, ..bad
+    }
+    assert mixed.resolve(fallback)
+        == VideoFormat { transfer_function: .Hlg, full_range: false, chroma_siting: .Left, ..fallback }
+}
+
+test "an unsupported matrix does not use the unspecified SDR rule" {
+    let fallback = hdr_format()
+    let sdr = ColorDescriptors { transfer: .Recognized { value: .Sdr }, primaries: .Recognized { value: .Bt709 } }
+    let output = ColorDescriptors { matrix: .Unsupported { raw: 999 }, ..sdr }.resolve(fallback)
+    assert output.color_matrix == fallback.color_matrix
+    assert !color_ok(output)
+    assert sdr.resolve(fallback).color_matrix == .Bt709
+    assert color_ok(sdr.resolve(fallback))
+}
+
+test "recognized incompatible color fields are not repaired" {
+    let fallback = hdr_format()
+    assert !color_ok(ColorDescriptors { primaries: .Recognized { value: .Bt709 } }.resolve(fallback))
+    assert !color_ok(ColorDescriptors { matrix: .Recognized { value: .Bt709 }, transfer: .Unsupported { raw: 999 } }.resolve(fallback))
+    assert !color_ok(ColorDescriptors {}.resolve(VideoFormat { pixel_format: .Nv12, ..fallback }))
+}
+
+test "recognized color transitions replace every fallback field" {
+    let hdr = hdr_format()
+    assert ColorDescriptors {}.resolve(hdr) == hdr
+    let sdr = VideoFormat { transfer_function: .Sdr, color_primaries: .Bt709, color_matrix: .Bt709, ..hdr }
+    for format in [sdr, hdr, VideoFormat { transfer_function: .Hlg, ..hdr }] {
+        let d = ColorDescriptors {
+            transfer: .Recognized { value: format.transfer_function }
+            primaries: .Recognized { value: format.color_primaries }
+            matrix: .Recognized { value: format.color_matrix }
+            range: .Recognized { value: format.full_range }
+            chroma_siting: .Recognized { value: format.chroma_siting }
+        }
+        assert d.resolve(sdr) == format
+        assert d.resolve(hdr) == format
+    }
+}
+
+test "HDR Y410 keeps PQ codes and uses the BT.2020 matrix in both ranges" {
+    assert std.mem.size_of<Y410Constants>() == 32
+    for full_range in [false, true] {
+        let c = Y410Constants.new(VideoFormat { pixel_format: .Y410, full_range, ..hdr_format() })?
+        let (black, white) = if full_range { (0u32, 1023u32) } else { (64u32, 940u32) }
+        assert (512.0 * c.scale_bias[2] + c.scale_bias[3]).abs() < 0.000001
+        for code in black..=white {
+            let y = code.to_f32() * c.scale_bias[0] + c.scale_bias[1]
+            assert (y - (code - black).to_f32() / (white - black).to_f32()).abs() < 0.000001
+        }
+        let kr: f32 = 0.2627
+        let kb: f32 = 0.0593
+        let kg = 1.0 - kr - kb
+        assert (c.matrix[0] - 2.0 * (1.0 - kr)).abs() < 0.000001
+        assert (c.matrix[1] + 2.0 * kb * (1.0 - kb) / kg).abs() < 0.000001
+        assert (c.matrix[2] + 2.0 * kr * (1.0 - kr) / kg).abs() < 0.000001
+        assert (c.matrix[3] - 2.0 * (1.0 - kb)).abs() < 0.000001
+    }
+}
+
+test "HDR Y410 rejects mismatched color metadata and HLG" {
+    let format = VideoFormat { pixel_format: .Y410, ..hdr_format() }
+    assert (try Y410Constants.new(VideoFormat { color_matrix: .Bt709, ..format })) is .Err(_)
+    assert (try Y410Constants.new(VideoFormat { transfer_function: .Hlg, ..format })) is .Err(_)
+    assert (try Y410Constants.new(VideoFormat { pixel_format: .Ayuv, ..format })) is .Err(_)
+}

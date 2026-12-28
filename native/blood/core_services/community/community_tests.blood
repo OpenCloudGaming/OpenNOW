@@ -1,0 +1,46 @@
+namespace core_services.community
+
+bundle Real = { base.net.Live, base.tls.Issuer, std.sys.Env.Empty, std.tasks.PoolTasks }
+
+test "queue and server answers are strictly normalized" {
+    let queue = normalize_queue(core_app.json.literal("{\"status\":true,\"data\":{\"zone-a\":{\"QueuePosition\":42,\"Last Updated\":123,\"Region\":\"EU\",\"eta\":9},\"bad\":{\"QueuePosition\":\"many\"}}}"))?
+    assert queue.to_text() == "{\"zone-a\":{\"Last Updated\":123.0,\"QueuePosition\":42.0,\"Region\":\"EU\",\"eta\":9.0}}"
+    let mapping = normalize_server_mapping(core_app.json.literal("{\"status\":true,\"data\":{\"zone-a\":{\"title\":\"Paris\",\"region\":\"EU\",\"nuked\":false,\"ignored\":\"x\"}}}"))?
+    assert mapping.to_text() == "{\"zone-a\":{\"nuked\":false,\"region\":\"EU\",\"title\":\"Paris\"}}"
+    assert (try normalize_queue(core_app.json.literal("{\"status\":false}"))) is .Err(off) && off.message == "PrintedWaste queue returned status:false"
+    assert (try normalize_queue(core_app.json.literal("{\"status\":true,\"data\":{}}"))).is_err()
+}
+
+test "proxy credentials are encoded and tied to the community host" {
+    let value = build_community_proxy_url("player name", "p@ss/word")?
+    assert value == "http://player%20name:p%40ss%2Fword@altaria.proxy.rlwy.net:51545/"
+    assert normalize_community_proxy_url(value)? == value
+    for refused in ["http://evil.example:51545/u", "http://altaria.proxy.rlwy.net:51545/", "https://a:b@altaria.proxy.rlwy.net:51545/",
+        "http://a:b@altaria.proxy.rlwy.net:51545/x", "http://a:b@altaria.proxy.rlwy.net/", "http://a:b@altaria.proxy.rlwy.net:51545/?q", ""] {
+        assert (try normalize_community_proxy_url(refused)).is_err()
+    }
+}
+
+test "provisioning tries once more after a temporary failure" {
+    provide { Real } {
+        let s = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move s)
+        let service = CommunityService.new()?
+        defer CommunityService.release(move service)
+        assert (try service.provision_proxy("short")).is_err()
+        let calls = std.sync.Atomic.new(0u64)
+        let (seen, answer) = scope {
+            let server = fork {
+                s.answer(2) { _ =>
+                    if calls.fetch_add(1, .Relaxed) == 0 { base.fixture.response(503, "", "") }
+                    else { base.fixture.response(200, "", "{\"username\":\"u\",\"password\":\"p\"}") }
+                }
+            }
+            let answer = try provision_from(service, s.url(), "0123456789abcdef")
+            (std.tasks.Task.join_ok(move server), answer)
+        }
+        assert answer?.to_text() == "{\"proxyUrl\":\"http://u:p@altaria.proxy.rlwy.net:51545/\"}"
+        assert seen.len() == 2 && base.fixture.body_of(seen[1]) == "{\"clientId\":\"0123456789abcdef\"}"
+        assert seen[0].contains("user-agent: OpenNOW-DesktopClient/")
+    }
+}

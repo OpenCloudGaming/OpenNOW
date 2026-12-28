@@ -1,0 +1,195 @@
+namespace core_app.rpc
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn admitted_create(requests: core_app.requests.Requests) -> core_app.requests.Permit {
+    loop {
+        match move requests.admit("create", "session.create") {
+            .Some(permit) => return permit
+            .None => assert false
+        }
+    }
+}
+
+priv fn seat() -> Answer { Answer.of(core_app.json.literal(r#"{"session":{"sessionId":"seat"}}"#)) }
+
+priv fn received(messages: std.sync.Channel<core_app.json.Value>) -> core_app.json.Value {
+    match move messages.recv_timeout(5 * SECOND) { .Ok(message) => message, .Err(_) => .Null }
+}
+
+priv fn all_received(messages: std.sync.Channel<core_app.json.Value>) -> Vec<core_app.json.Value> {
+    let out: Vec<core_app.json.Value> = []
+    let _ = messages.drain(mut out)
+    out
+}
+
+/// Whether the only message left says how the allocation settled.
+priv fn settled(messages: std.sync.Channel<core_app.json.Value>, outcome: str) -> bool {
+    let left = all_received(messages)
+    let payload = core_app.json.Object.new().with("requestId", core_app.json.string("create")).with("outcome", core_app.json.string(outcome))
+    let want = core_app.json.Object.new().with("type", core_app.json.string("event")).with("name", core_app.json.string("session.allocation.settled")).with("payload", payload.into_value())
+    left.len() == 1 && left[0] == want.into_value()
+}
+
+priv fn is_named(message: core_app.json.Value, name: str) -> bool { message.index("name").is_str(name) }
+
+test "allocation settlement waits for the delayed cleanup of a cancelled request" {
+    provide { std.tasks.PoolTasks } {
+        let requests = core_app.requests.Requests.new()
+        let permit = admitted_create(requests)
+        let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+        let output = Output.to(messages)
+        let entered = std.sync.WaitFlag.new()
+        let released = std.sync.WaitFlag.new()
+        requests.cancel("create")
+        scope {
+            let worker = fork {
+                complete_session_create("create", permit.token, .Ok(seat()), output, { id, accepted =>
+                    assert id == "seat" && !accepted
+                    entered.notify_all()
+                    assert released.wait_timeout(5 * SECOND)
+                    .Ok(.Cleaned)
+                })
+            }
+            assert entered.wait_timeout(5 * SECOND)
+            assert messages.len() == 0
+            released.notify_all()
+            worker.join_ok()
+        }
+        assert settled(messages, "cleaned")
+        output.release()
+        messages.release()
+        requests.finish(move permit)
+        requests.release()
+    }
+}
+
+priv struct Settling {
+    acknowledge: bool
+    handed_off: bool
+    fail_cleanup: bool
+    outcome: str
+}
+
+test "allocation settlement follows the receipt and a successful or failed finish" {
+    provide { std.tasks.PoolTasks } {
+        let cases = [
+            Settling { acknowledge: true, handed_off: true, fail_cleanup: false, outcome: "handed-off" }
+            Settling { acknowledge: true, handed_off: false, fail_cleanup: false, outcome: "cleaned" }
+            Settling { acknowledge: false, handed_off: false, fail_cleanup: false, outcome: "cleaned" }
+            Settling { acknowledge: false, handed_off: false, fail_cleanup: true, outcome: "failed" }
+        ]
+        for case in cases {
+            let requests = core_app.requests.Requests.new()
+            let permit = admitted_create(requests)
+            let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+            let output = Output.to(messages)
+            let entered = std.sync.WaitFlag.new()
+            let released = std.sync.WaitFlag.new()
+            scope {
+                let worker = fork {
+                    complete_session_create("create", permit.token, .Ok(seat()), output, { id, accepted =>
+                        assert id == "seat" && accepted == case.acknowledge
+                        entered.notify_all()
+                        assert released.wait_timeout(5 * SECOND)
+                        if case.fail_cleanup { .Err(core_gfn.gfn.ServiceError.new("session_cleanup_pending", "failed")) }
+                        else if case.handed_off { .Ok(.HandedOff) }
+                        else { .Ok(.Cleaned) }
+                    })
+                }
+                let response = received(messages)
+                assert response.index("type").is_str("response") && response.index("id").is_str("create")
+                assert !entered.wait_timeout(0) && messages.len() == 0
+                if case.acknowledge { requests.acknowledge("create") } else { requests.cancel("create") }
+                assert entered.wait_timeout(5 * SECOND)
+                assert messages.len() == 0
+                released.notify_all()
+                worker.join_ok()
+            }
+            if case.fail_cleanup { assert is_named(received(messages), "session.cleanup.pending") }
+            requests.finish(move permit)
+            assert settled(messages, case.outcome)
+            output.release()
+            messages.release()
+            requests.release()
+        }
+    }
+}
+
+test "allocation settlement survives cancelled dispatch errors and keeps failures" {
+    let cases = [
+        ("cancelled", "cleaned")
+        ("invalid_request", "cleaned")
+        ("session_allocation_recovery_required", "cleaned")
+        ("session_cleanup_pending", "failed")
+        ("session_provenance_unavailable", "failed")
+    ]
+    for (code, outcome) in cases {
+        let requests = core_app.requests.Requests.new()
+        let permit = admitted_create(requests)
+        let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+        let output = Output.to(messages)
+        requests.cancel("create")
+        let repeated = false
+        complete_session_create("create", permit.token, .Err(core_gfn.gfn.ServiceError.new(code, "dispatch failed")), output, { _, _ =>
+            repeated = true
+            .Ok(.Cleaned)
+        })
+        assert !repeated
+        if outcome == "failed" { assert is_named(received(messages), "session.cleanup.pending") }
+        requests.finish(move permit)
+        assert settled(messages, outcome)
+        output.release()
+        messages.release()
+        requests.release()
+    }
+}
+
+test "an unresolved allocation never settles cleanly, with or without cancellation" {
+    for cancelled in [false, true] {
+        let requests = core_app.requests.Requests.new()
+        let permit = admitted_create(requests)
+        let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+        let output = Output.to(messages)
+        if cancelled { requests.cancel("create") }
+        let guessed = false
+        complete_session_create("create", permit.token, .Err(core_gfn.gfn.ServiceError.new("session_allocation_unresolved", "POST outcome is unknown")), output, { _, _ =>
+            guessed = true
+            .Ok(.Cleaned)
+        })
+        assert !guessed
+        let settlements: u64 = 0
+        let pending: u64 = 0
+        let responses: u64 = 0
+        for message in all_received(messages) {
+            if is_named(message, "session.allocation.settled") {
+                settlements += 1
+                assert message.index("payload").index("outcome").is_str("failed")
+            }
+            if is_named(message, "session.cleanup.pending") { pending += 1 }
+            if message.index("type").is_str("response") { responses += 1 }
+        }
+        assert settlements == 1 && pending == 1
+        assert responses == (if cancelled { 0 } else { 1 })
+        output.release()
+        messages.release()
+        requests.finish(move permit)
+        requests.release()
+    }
+}
+
+test "a session is not handed over once the output is lost" {
+    let messages = std.sync.Channel.unbounded<core_app.json.Value>()
+    let output = Output.to(messages)
+    messages.release()
+    let token = core_app.requests.Cancellation.new()
+    let finished = false
+    complete_session_create("create", token, .Ok(seat()), output, { id, accepted =>
+        assert id == "seat" && !accepted
+        finished = true
+        .Ok(.Cleaned)
+    })
+    assert finished
+    token.release()
+    output.release()
+}

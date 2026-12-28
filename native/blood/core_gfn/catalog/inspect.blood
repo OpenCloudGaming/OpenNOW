@@ -1,0 +1,123 @@
+/// Whether a game or the Steam store can be launched, from `gfn/catalog_actions.rs` and
+/// `gfn/store_launch.rs`.
+namespace core_gfn.gfn
+
+/// The game of `appId` as it is now, with the launch decision for `variantId`. With `storeLaunch` set
+/// the target is a store client, and [[store_launch_inspect]] decides.
+pub fn GfnService.catalog_launch_inspect(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let app_id = core_gfn.gfn.catalog.bounded_id(params, "appId", true)?
+    let variant_id = core_gfn.gfn.catalog.bounded_id(params, "variantId", true)?
+    if core_gfn.gfn.store_launch.store_launch_intent(params)? { return s.store_launch_inspect(params, .Some((app_id.clone(), variant_id.clone())), settings)? }
+    let result = s.catalog_game(app_named(app_id), settings)?
+    let owner = result.index("scope").to_value()
+    let game = result.index("game").to_value()
+    let owned = match core_gfn.gfn.catalog_actions.selected_variant(game, variant_id) { .Some(variant) => core_gfn.gfn.catalog_actions.is_owned(variant), .None => false }
+    let access: core_app.json.Value = if owned { same_owner(s.account_connections(settings)?, owner, "The store account changed.")? } else { .Null }
+    let decision = core_gfn.gfn.catalog_actions.launch_decision(game, app_id, variant_id, access, { =>
+        same_owner(s.subscription(settings)?, owner, "The membership account changed.")?.index("subscription").to_value()
+    })?
+    result.set("decision", decision.to_value())
+    result.set("appId", core_app.json.string(app_id))
+    result.set("variantId", core_app.json.string(variant_id))
+    result
+}
+
+priv fn app_named(app_id: str) -> core_app.json.Value { core_app.json.Object.new().with("appId", core_app.json.string(app_id)).into_value() }
+
+/// `answer`, unless it was read for another account than `owner`.
+priv fn same_owner(move answer: core_app.json.Value, owner: core_app.json.Value, message: str) -> core_app.json.Value fails { ServiceError } {
+    if answer.index("scope").to_value() != owner { fail stale(message) }
+    answer
+}
+
+/// The store clients the server can launch, for the signed-in account.
+priv fn store_games(s: GfnService, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try current_store_games(s, view, settings) })?
+}
+
+priv fn current_store_games(s: GfnService, view: AccountView, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let revision = revision_of(s)
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let vpc = s.vpc_id(client, view, settings, true)?
+    let payload = s.catalog_document(client, view.session.tokens.service_token().to_owned(), core_gfn.gfn.store_launch.STORE_GAME_QUERY, core_gfn.gfn.catalog.store_games_variables(vpc))?
+    let games = core_gfn.gfn.catalog.complete_games(payload.index("data").index("apps").index("items"))?
+    s.accounts.check_scope(view)?
+    s.check_catalog_revision(revision)?
+    core_app.json.Object.new()
+        .with("catalogRevision", core_app.json.u64(revision))
+        .with("fetchedAt", core_app.json.u64(now_ms()))
+        .with("freshness", core_app.json.string("fresh"))
+        .with("games", core_app.json.array(move games))
+        .into_value()
+}
+
+/// What a store launch would start, and whether it may.
+priv struct StoreChoice {
+    app_id: str
+    variant_id: str
+    decision: core_gfn.gfn.catalog_actions.LaunchDecision
+    game: core_app.json.Value
+}
+
+/// The launch decision for the Steam store client `target` names, or for the first one there is.
+pub fn GfnService.store_launch_inspect(s: GfnService, params: core_app.json.Value, target: Option<(str, str)>, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let store = core_gfn.gfn.store_launch.requested_store(params)?
+    let found = store_games(s, settings)?
+    let owner = found.index("scope").to_value()
+    let subscription = same_owner(s.subscription(settings)?, owner, "The membership account changed.")?.index("subscription").to_value()
+    let candidates: Vec<core_app.json.Value> = []
+    let listed = found.index("games")
+    for i in 0..listed.len() { candidates.push(listed.index_at(i).to_value()) }
+    let choice = match core_gfn.gfn.store_launch.resolved_store_target(candidates, store, target) {
+        .Some(place) => chosen_store(s, candidates[place.game], place.variant, store, owner, subscription, settings)?
+        .None => no_store(target)
+    }
+    core_app.json.Object.new()
+        .with("appId", id_or_null(choice.app_id))
+        .with("catalogRevision", found.index("catalogRevision").to_value())
+        .with("decision", choice.decision.to_value())
+        .with("fetchedAt", found.index("fetchedAt").to_value())
+        .with("freshness", found.index("freshness").to_value())
+        .with("game", choice.game.clone())
+        .with("scope", owner)
+        .with("store", core_app.json.string(store))
+        .with("variantId", id_or_null(choice.variant_id))
+        .into_value()
+}
+
+priv fn id_or_null(id: str) -> core_app.json.Value { if id.is_empty() { .Null } else { core_app.json.string(id) } }
+
+/// The decision for a store client the service listed. An exact lookup may not know the client; what
+/// the list said then stands in for it.
+priv fn chosen_store(s: GfnService, client: core_app.json.Value, place: u64, store: str, owner: core_app.json.Value, subscription: core_app.json.Value, settings: core_app.json.Value) -> StoreChoice needs { ServiceWork } fails { ServiceError } {
+    let app_id = client.index("id").str_or("").clone()
+    let variant_id = client.index("variants").index_at(place).index("id").str_or("").clone()
+    let access = same_owner(s.account_connections(settings)?, owner, "The store account changed.")?
+    let (game, exact): (core_app.json.Value, bool) = match move (try s.catalog_game(app_named(app_id), settings)) {
+        .Ok(detail) => (detail.index("game").to_value(), true)
+        .Err(e) => {
+            if e.code != "catalog_game_not_found" { fail e }
+            (client.clone(), false)
+        }
+    }
+    let decision = core_gfn.gfn.store_launch.store_launch_decision(game, app_id, variant_id, store, subscription, access, exact)
+    StoreChoice { app_id, variant_id, decision, game }
+}
+
+priv fn no_store(target: Option<(str, str)>) -> StoreChoice {
+    match target {
+        .Some(wanted) => StoreChoice {
+            app_id: wanted.0.clone()
+            variant_id: wanted.1.clone()
+            decision: core_gfn.gfn.catalog_actions.LaunchDecision.new(.MetadataUnconfirmed, "The exact store version could not be confirmed. Refresh and try again.")
+            game: .Null
+        }
+        .None => StoreChoice {
+            app_id: ""
+            variant_id: ""
+            decision: core_gfn.gfn.catalog_actions.LaunchDecision.new(.Unavailable, "No Steam store launch is available for this account.")
+            game: .Null
+        }
+    }
+}

@@ -1,0 +1,100 @@
+namespace platform
+
+/// Two x264 keyframes with a difference frame between them, all 40x24.
+priv const H264_SETS: str = "000000016764000aacb21af2cb8088000003000800000301e0789132400000000168ebc0e4b22c"
+priv const H264_IDR: str = "0000016588843fdbe595b706a5ab9d716f7b43c9471563b2eeef2b676c143844f4276e24715fc9525bc3491d42657efaf8025c4a4e9b9d53aebc8ae6caff28d18bd9890d383b20dcfe5bf63759eeedb2fff26728c825b8d23d148327d7d01390e0c5cf31252a8d6da2e91548df3a45727ffdfe87208755b4c06addcbb34f9bad9d592d003c943e390ffcce3d2eeea1834f6457677e8e1afbfa4157d14956093cfc31e143fbc73f27955f42f05e1a216a0e62e5957bfdd945bfd0db56497e65e7e143fe12764ea1d3284d60165091ada0eb8fe84362e9354d266d36e3422c2e7b5681d514f36d3716479cebe6bd4266befa09aab778b7ed20bffd04bf83e7f80add2d56b8a34877d11ec0aa07d5ca785260e99c829435864a30345796106c7f48fb12e4aed77c1053950c4cfa57d125af61ce623c860de4a9a123aea97c4c0833f46759"
+priv const H264_DELTA: str = "00000001419a3b1f7840"
+/// The CRC-32 of the picture that FFmpeg decodes from each of them.
+priv const PICTURE_CRC: u32 = 1665478838
+
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    out.push_hex_decoded(text)?
+    out
+}
+
+/// None, with a note, where this machine has no OpenH264 library.
+fn openh264_library() -> Option<OpenH264Library> needs { NativeLoader, std.test.Asserts } {
+    match try OpenH264Library.open() {
+        .Ok(found) => .Some(found),
+        .Err(e) => {
+            std.test.skip(e.message)
+            .None
+        }
+    }
+}
+
+priv fn right_picture(found: Option<SoftwarePicture>) -> bool {
+    let .Some(picture) = found else { return false }
+    picture.width == 40 && picture.height == 24 && std.hash.crc32(picture.planes) == PICTURE_CRC
+}
+
+test "OpenH264 decodes a real stream to the bytes FFmpeg decodes" {
+    provide { std.sys.Host, std.Unsafe } { provide { OpenH264Host, platform_linux.sys.C } {
+        let library = openh264_library() ?? return
+        let d = SoftwareDecoder.open(library)?
+        defer d.release()
+        assert right_picture(d.decode(unhex("$H264_SETS$H264_IDR")?)?)
+        assert right_picture(d.decode(unhex(H264_DELTA)?)?)
+    } }
+}
+
+test "a decoder that starts again knows the parameter sets a keyframe leaves out" {
+    provide { std.sys.Host, std.Unsafe } { provide { OpenH264Host, platform_linux.sys.C } {
+        let library = openh264_library() ?? return
+        let d = SoftwareDecoder.open(library)?
+        defer d.release()
+        assert (try d.decode(unhex(H264_IDR)?)).is_err()
+        let ready = SoftwareDecoder.open(library)?
+        defer ready.release()
+        assert right_picture(ready.decode(unhex("$H264_SETS$H264_IDR")?)?)
+        let sets = ready.parameter_sets.replay()
+        // The first zero of a stream is not part of its first start code.
+        assert "00${std.enc.hex_str(sets)}" == H264_SETS
+        assert (try ready.decode([0, 0, 1, 0x67, 0xff])).is_err()
+        assert ready.parameter_sets.replay() == sets
+        let next = ready.successor()?
+        defer next.release()
+        assert right_picture(next.decode(unhex(H264_IDR)?)?)
+    } }
+}
+
+test "software decoding starts at a keyframe, starts again after a gap, and asks for a keyframe once" {
+    provide { std.sys.Host, std.Unsafe } { provide { MediaHost, OpenH264Calls } {
+        let library = openh264_library() ?? return
+        let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+        defer feedback.release()
+        let commands = std.sync.Channel.unbounded<HostCommand>()
+        let p = MediaPipeline.new(OutputBuffers.new(CapturedInputQueue.new()), feedback.sink(), commands.sink(), Shared.new_atomic<u64>(0), MediaStreamConfig.new(), .Absent)
+        defer {
+            p.release()
+            std.sync.Channel.close_drain(move commands) { move command => command.release() }
+        }
+        let pictures = PictureSlot.new()
+        defer pictures.release()
+        let both = unhex("$H264_SETS$H264_IDR")?
+        let steps: Vec<(Vec<u8>, bool, bool)> = [
+            (unhex(H264_DELTA)?, false, true), (both, true, true), (unhex(H264_DELTA)?, false, false), (unhex(H264_IDR)?, true, false)
+            ([0, 0, 1, 0x67, 0xff], true, true), ([0, 0, 1, 0x67, 0xff], true, true)
+        ]
+        let w = SoftwareWorker.new(SoftwareDecoder.open(library)?, pictures.share())
+        defer w.release()
+        for at in 0..steps.len() {
+            let (data, keyframe, contiguous) = steps[at].clone()
+            let frame = EncodedFrame {
+                mid: "video", codec: .H264, data, frame_index: .Some(at.to_u32()), timestamp: at * 3000, clock_rate_hz: 90_000, keyframe, contiguous, ssrc: .None
+            }
+            w.decode(p, frame)
+        }
+        let said: Vec<str> = []
+        while feedback.try_recv() is .Ok(report) {
+            said.push(match report {
+                .VideoFrameAccepted { frame_index, keyframe, .. } => "accepted ${frame_index ?? 99} $keyframe", .QueueDropped { media, count } => "dropped $media $count"
+                .DecoderError { codec, .. } => "error $codec", .RequestKeyframe { mid, .. } => "keyframe $mid", _ => "other"
+            })
+        }
+        // The first difference frame comes before any keyframe, the second after a gap.
+        assert said == ["accepted 1 true", "accepted 3 true", "dropped present 1", "error h264", "keyframe video", "error h264"]
+        assert right_picture(pictures.take())
+    } }
+}

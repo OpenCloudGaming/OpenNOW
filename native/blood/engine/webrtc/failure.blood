@@ -1,0 +1,13 @@
+/// The WebRTC compatibility session, the port of `webrtc/`.
+namespace engine.webrtc
+
+/// Why the session ended: a stable machine code and a message people can read.
+@derive(Eq, Show)
+pub struct Failure {
+    pub code: str
+    pub message: str
+}
+
+pub fn Failure.signaling(message: str) -> Failure {
+    Failure { code: "webrtc-signaling-failed", message: message.clone() }
+}

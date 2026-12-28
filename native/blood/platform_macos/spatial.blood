@@ -1,0 +1,38 @@
+/// Bounds and controls for MetalFX spatial scaling.
+namespace platform_macos
+
+priv const MAX_SPATIAL_DIMENSION: u64 = 8192
+priv const MAX_SPATIAL_PIXELS: u64 = 33_177_600
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct SpatialControls {
+    pub sharpness: f32
+    pub denoise: f32
+}
+
+pub fn SpatialControls.new(sharpness: u32, denoise: u32) -> SpatialControls {
+    SpatialControls {
+        sharpness: std.num.min(sharpness, 15).to_f32() / 10.0
+        denoise: std.f32.min(std.num.min(denoise, 20).to_f32() / 10.0 * 0.65, 1.0)
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SpatialConfig {
+    pub input_width: u64
+    pub input_height: u64
+    pub output_width: u64
+    pub output_height: u64
+    pub format: MetalFrameFormat
+}
+
+/// `.None` when the frame should be shown without scaling: HDR, no enlargement, or out of bounds.
+pub fn SpatialConfig.new(input_width: u64, input_height: u64, output_width: u32, output_height: u32, format: MetalFrameFormat) -> Option<SpatialConfig> {
+    let width = output_width.to_u64()
+    let height = output_height.to_u64()
+    if format == .Rgba16Float || input_width == 0 || input_height == 0 { return .None }
+    if width < input_width || height < input_height || (width == input_width && height == input_height) { return .None }
+    if width > MAX_SPATIAL_DIMENSION || height > MAX_SPATIAL_DIMENSION || width * height > MAX_SPATIAL_PIXELS { return .None }
+    .Some(SpatialConfig { input_width, input_height, output_width: width, output_height: height, format })
+}

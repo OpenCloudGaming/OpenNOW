@@ -1,0 +1,120 @@
+/// Media identifiers, mirroring the `str0m::media` re-exports of `rtp::id` and `rtp::dir`.
+namespace webrtc.media
+
+priv const ID_CHARS: [u8; 60] = b"abcdefghijklmnopqrstuvxyzABCDEFGHIJKLMNOPQRSTUVXYZ0123456789"
+
+/// `len` random characters from str0m's identifier alphabet.
+pub fn random_id(mut rng: webrtc.Rng, len: u64) -> str {
+    let s = ""
+    for _i in 0..len { s.push_byte(ID_CHARS[rng.below(ID_CHARS.len())] & 127) }
+    s
+}
+
+priv fn write_id(mut out: [u8], s: str) {
+    let i: u64 = 0
+    for c in s.chars() {
+        if i == out.len() { break }
+        out[i] = if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { c.to_u8() } else { '_' }
+        i += 1
+    }
+}
+
+priv fn push_id(raw: [u8], mut s: str) {
+    let from: u64 = 0
+    let to = raw.len()
+    while from < to && raw[from] == ' ' { from += 1 }
+    while to > from && raw[to - 1] == ' ' { to -= 1 }
+    for i in from..to { s.push_byte(raw[i] & 127) }
+}
+
+/// A media section's `a=mid`, up to 16 ASCII characters.
+@derive(Copy, Eq, Hash, Ord)
+pub struct Mid { priv raw: [u8; 16] }
+
+/// A stream's `rid`, up to 8 ASCII characters.
+@derive(Copy, Eq, Hash, Ord)
+pub struct Rid { priv raw: [u8; 8] }
+
+/// A fresh three-character id, as str0m makes them.
+pub fn Mid.new(mut rng: webrtc.Rng) -> Mid { Mid.from_str(random_id(mut rng, 3)) }
+
+/// Characters outside `[A-Za-z0-9]` become `_` and the rest past 16 is dropped.
+pub fn Mid.from_str(s: str) -> Mid {
+    let raw: [u8; 16] = [' '; 16]
+    write_id(mut raw, s)
+    Mid { raw }
+}
+
+pub fn Mid.from_array(raw: [u8; 16]) -> Mid { Mid { raw } }
+
+pub fn Mid.to_text(m: Mid) -> str {
+    let s = ""
+    push_id(m.raw, mut s)
+    s
+}
+
+pub fn Rid.new(mut rng: webrtc.Rng) -> Rid { Rid.from_str(random_id(mut rng, 3)) }
+
+pub fn Rid.from_str(s: str) -> Rid {
+    let raw: [u8; 8] = [' '; 8]
+    write_id(mut raw, s)
+    Rid { raw }
+}
+
+pub fn Rid.from_array(raw: [u8; 8]) -> Rid { Rid { raw } }
+
+pub fn Rid.to_text(r: Rid) -> str {
+    let s = ""
+    push_id(r.raw, mut s)
+    s
+}
+
+impl std.Show for Mid { fn show(x: Mid, mut s: str) { push_id(x.raw, mut s) } }
+impl std.Show for Rid { fn show(x: Rid, mut s: str) { push_id(x.raw, mut s) } }
+
+/// An RTP payload type.
+@derive(Copy, Eq, Hash, Ord)
+pub struct Pt { pub value: u8 }
+
+pub fn Pt.new(value: u8) -> Pt { Pt { value } }
+
+impl std.Show for Pt { fn show(x: Pt, mut s: str) { s.push_u64(x.value.to_u64()) } }
+
+/// The two parts that name an RTP stream inside a session.
+@derive(Copy, Eq, Hash)
+pub struct MidRid { pub mid: Mid, pub rid: Option<Rid> = .None }
+
+/// Equal mids where the left side's rid, when it has one, also matches.
+pub fn MidRid.special_equals(a: MidRid, b: MidRid) -> bool {
+    a.mid == b.mid && (a.rid.is_none() || a.rid == b.rid)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MediaKind { Audio, Video }
+
+pub fn MediaKind.is_audio(k: MediaKind) -> bool { k is .Audio }
+pub fn MediaKind.is_video(k: MediaKind) -> bool { k is .Video }
+
+@derive(Copy, Eq)
+pub enum Direction { SendOnly, RecvOnly, SendRecv, Inactive }
+
+pub fn Direction.invert(d: Direction) -> Direction {
+    match d { .SendOnly => .RecvOnly, .RecvOnly => .SendOnly, _ => d }
+}
+
+pub fn Direction.is_sending(d: Direction) -> bool { d is .SendOnly | .SendRecv }
+pub fn Direction.is_receiving(d: Direction) -> bool { d is .RecvOnly | .SendRecv }
+
+/// Whether an SDP direction leaves room for a receiver: `inactive` can be turned on later.
+pub fn Direction.sdp_is_receiving(d: Direction) -> bool { d is .RecvOnly | .SendRecv | .Inactive }
+
+/// Anything but the three active words is [[Direction.Inactive]].
+pub fn Direction.from_str(s: str) -> Direction {
+    match s { "sendonly" => .SendOnly, "recvonly" => .RecvOnly, "sendrecv" => .SendRecv, _ => .Inactive }
+}
+
+impl std.Show for Direction {
+    fn show(x: Direction, mut s: str) {
+        s.push(match x { .SendOnly => "sendonly", .RecvOnly => "recvonly", .SendRecv => "sendrecv", .Inactive => "inactive" })
+    }
+}

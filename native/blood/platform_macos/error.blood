@@ -1,0 +1,54 @@
+/// Everything the macOS backend can refuse, with the text the Rust backend used.
+namespace platform_macos
+
+@derive(Eq)
+pub enum BackendError {
+    Format { error: FormatError }
+    MainThreadRequired
+    Stopped
+    AccessUnitTooLarge { actual: u64, maximum: u64 }
+    OpusPacketTooLarge { bytes: u64 }
+    EmptyOpusPacket
+    AppleApi { api: str, status: i32 }
+    AudioOutputDeviceUnavailable { id: str }
+    InvalidAudioDeviceData
+    Metal { message: str }
+    Opus { message: str }
+    Thread { name: str }
+    MissingContentView
+    NotWindowSurface
+    NotOwnedOverlay
+    MissingPrimaryScreen
+}
+
+pub fn BackendError.message(e: BackendError) -> str {
+    match e {
+        .Format(error) => error.message()
+        .MainThreadRequired => "the operation must run on the AppKit main thread"
+        .Stopped => "the backend is stopping or stopped"
+        .AccessUnitTooLarge { actual, maximum } => "video access unit is $actual bytes; configured maximum is $maximum"
+        .OpusPacketTooLarge(bytes) => "Opus packet is $bytes bytes; the maximum is 1275"
+        .EmptyOpusPacket => "Opus packet is empty"
+        .AppleApi { api, status } => "$api failed with OSStatus $status"
+        .AudioOutputDeviceUnavailable(id) => "CoreAudio output device is unavailable: $id"
+        .InvalidAudioDeviceData => "CoreAudio returned invalid or oversized audio device data"
+        .Metal(message) => "$message"
+        .Opus(message) => "Opus decoder failed: $message"
+        .Thread(name) => "failed to start $name worker thread"
+        .MissingContentView => "the supplied NSWindow has no content view"
+        .NotWindowSurface => "surface layout updates require a supplied NSWindow target"
+        .NotOwnedOverlay => "surface updates require an owned overlay target"
+        .MissingPrimaryScreen => "macOS did not report a primary screen"
+    }
+}
+
+pub fn check_status(api: str, status: i32) fails { BackendError } {
+    if status != 0 { fail .AppleApi { api: api.clone(), status } }
+}
+
+/// The object an Apple call returned through an out parameter, once its status is known good.
+pub fn created(api: str, status: i32, value: Option<Ref>) -> Ref fails { BackendError } {
+    check_status(api, status)?
+    let .Some(object) = value else { fail .AppleApi { api: api.clone(), status: -1 } }
+    object
+}

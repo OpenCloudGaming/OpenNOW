@@ -1,0 +1,146 @@
+/// Web Push message encryption: RFC 8291 (`aes128gcm`) and the draft before it (`aesgcm`).
+namespace core_services.push
+
+const PUBLIC_KEY_BYTES: u64 = 65
+const SECRET_BYTES: u64 = 16
+const TAG_BYTES: u64 = 16
+const HEADER_BYTES: u64 = 21
+const MINIMUM_RECORD_BYTES: u64 = 18
+const MAXIMUM_RECORD_BYTES: u64 = 16 * 1024
+
+/// The message is not encrypted for these keys, or is malformed.
+@derive(Copy, Eq, Show)
+pub struct Undecryptable {}
+
+/// What messages to this installation are encrypted for.
+@derive(Eq)
+pub struct Keys {
+    pub private_key: Vec<u8>
+    pub public_key: Vec<u8>
+    pub auth_secret: Vec<u8>
+}
+
+pub fn Keys.generate() -> Keys needs { base.crypto.Native } {
+    let private = base.crypto.p256_generate()
+    let public: Option<[u8; 65]> = try base.crypto.p256_public(private)
+    Keys { private_key: std.slice.to_vec(private), public_key: match public { .Some(point) => std.slice.to_vec(point), .None => [] }, auth_secret: base.crypto.random_bytes(SECRET_BYTES) }
+}
+
+/// Whether the parts have the right size and belong together.
+pub fn Keys.are_valid(k: Keys) -> bool needs { base.crypto.Native } {
+    if k.auth_secret.len() != SECRET_BYTES { return false }
+    let public = base.crypto.p256_public(k.private_key) catch { base.crypto.InvalidPoint {} => return false }
+    k.public_key == std.slice.to_vec(public)
+}
+
+/// Decrypts `body`. The headers decide on the scheme; without them it is `aes128gcm`.
+pub fn Keys.decrypt(k: Keys, encoding: Option<str>, crypto_key: Option<str>, encryption: Option<str>, body: [u8]) -> Vec<u8>
+    needs { base.crypto.Native } fails { Undecryptable } {
+    let legacy = match encoding {
+        .Some(name) => {
+            let folded = std.text.ascii_lower_str(name)
+            if folded != "aes128gcm" && folded != "aesgcm" { fail Undecryptable {} }
+            folded == "aesgcm"
+        }
+        .None => crypto_key.is_some() && encryption.is_some()
+    }
+    if !legacy { return decrypt_records(k, body)? }
+    let dh = parameter(crypto_key ?? "", "dh") ?? fail Undecryptable {}
+    let salt = parameter(encryption ?? "", "salt") ?? fail Undecryptable {}
+    decrypt_legacy(k, dh, salt, body)?
+}
+
+/// A `name=` part of a header, decoded. The first one that decodes counts.
+priv fn parameter(header: str, name: str) -> Option<Vec<u8>> {
+    for part in header.split(";") {
+        let trimmed = core_services.text.trim(part)
+        if trimmed.starts_with("$name=") {
+            let text = core_services.text.trim(trimmed[name.len() + 1..])
+            if (try std.enc.base64_decode_vec(text, .UrlNoPad)) is .Ok(bytes) { return .Some(bytes.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn shared_secret(k: Keys, theirs: [u8]) -> [u8; 32] needs { base.crypto.Native } fails { Undecryptable } {
+    // OpenSSL also reads the hybrid encoding, which the Rust core refuses.
+    if theirs.len() == 0 || theirs[0] < 2 || theirs[0] > 4 { fail Undecryptable {} }
+    base.crypto.p256_ecdh(k.private_key, theirs) catch { _ => fail Undecryptable {} }
+}
+
+priv fn derive(salt: [u8], key: [u8], info: [u8], length: u64) -> Vec<u8> needs { base.crypto.Native } fails { Undecryptable } {
+    base.crypto.hkdf(.Sha256, salt, key, info, length) catch { _ => fail Undecryptable {} }
+}
+
+priv fn open(key: [u8], nonce: [u8], sealed: [u8]) -> Vec<u8> needs { base.crypto.Native } fails { Undecryptable } {
+    let cipher = base.crypto.AesGcm.new(key) catch { _ => fail Undecryptable {} }
+    defer base.crypto.AesGcm.release(move cipher)
+    cipher.open(nonce, "", sealed) catch { _ => fail Undecryptable {} }
+}
+
+/// `aes128gcm`: salt, record size and the sender's key come before the records.
+priv fn decrypt_records(k: Keys, body: [u8]) -> Vec<u8> needs { base.crypto.Native } fails { Undecryptable } {
+    if body.len() < HEADER_BYTES + TAG_BYTES { fail Undecryptable {} }
+    let id_end = HEADER_BYTES + body[20].to_u64()
+    if body.len() < id_end + TAG_BYTES { fail Undecryptable {} }
+    let theirs = body[HEADER_BYTES..id_end]
+    let info = std.bytes.Bytes.new()
+    info.push_str("WebPush: info\0")
+    info.push_bytes(k.public_key)
+    info.push_bytes(theirs)
+    let input_key = derive(k.auth_secret, shared_secret(k, theirs)?, info, 32)?
+    let salt = body[..SECRET_BYTES]
+    let key = derive(salt, input_key, "Content-Encoding: aes128gcm\0", 16)?
+    let nonce = derive(salt, input_key, "Content-Encoding: nonce\0", 12)?
+    let record_bytes: u64 = 0
+    for i in 16u64..20 { record_bytes = record_bytes << 8 | body[i].to_u64() }
+    open_records(key, nonce, record_bytes, body[id_end..])?
+}
+
+priv fn open_records(key: [u8], base_nonce: [u8], record_bytes: u64, records: [u8]) -> Vec<u8>
+    needs { base.crypto.Native } fails { Undecryptable } {
+    if record_bytes < MINIMUM_RECORD_BYTES || record_bytes > MAXIMUM_RECORD_BYTES || records.len() == 0 { fail Undecryptable {} }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < records.len() {
+        let end = std.num.min(at + record_bytes, records.len())
+        if end - at < TAG_BYTES + 1 { fail Undecryptable {} }
+        let nonce = base_nonce.to_vec()
+        for i in 0u64..8 { nonce[4 + i] ^= (number >> (56 - 8 * i).to_u32() & 0xFF).to_u8() }
+        let plain = open(key, nonce, records[at..end])?
+        // Zeros pad the record after a mark, which is 2 in the last one and 1 before.
+        let length = plain.len()
+        while length > 0 && plain[length - 1] == 0 { length -= 1 }
+        let mark: u8 = if end == records.len() { 2 } else { 1 }
+        if length == 0 || plain[length - 1] != mark { fail Undecryptable {} }
+        for byte in plain[..length - 1] { out.push(byte) }
+        at = end
+        number += 1
+    }
+    out
+}
+
+/// `aesgcm`: one record, whose padding comes first with its length in two bytes.
+priv fn decrypt_legacy(k: Keys, theirs: [u8], salt: [u8], body: [u8]) -> Vec<u8> needs { base.crypto.Native } fails { Undecryptable } {
+    if salt.len() != SECRET_BYTES || theirs.len() != PUBLIC_KEY_BYTES || body.len() <= TAG_BYTES + 2 { fail Undecryptable {} }
+    let input_key = derive(k.auth_secret, shared_secret(k, theirs)?, "Content-Encoding: auth\0", 32)?
+    let key = derive(salt, input_key, legacy_info("aesgcm", k.public_key, theirs), 16)?
+    let nonce = derive(salt, input_key, legacy_info("nonce", k.public_key, theirs), 12)?
+    let plain = open(key, nonce, body)?
+    let start = 2 + (plain[0].to_u64() << 8 | plain[1].to_u64())
+    if start >= plain.len() { fail Undecryptable {} }
+    for i in 2..start { if plain[i] != 0 { fail Undecryptable {} } }
+    plain[start..].to_vec()
+}
+
+priv fn legacy_info(name: str, ours: [u8], theirs: [u8]) -> std.bytes.Bytes {
+    let info = std.bytes.Bytes.new()
+    info.push_str("Content-Encoding: $name\0P-256\0")
+    for key in [ours, theirs] {
+        info.push_byte(0)
+        info.push_byte(PUBLIC_KEY_BYTES.to_u8())
+        info.push_bytes(key)
+    }
+    info
+}

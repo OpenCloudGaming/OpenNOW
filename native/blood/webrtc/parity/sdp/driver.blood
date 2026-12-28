@@ -1,0 +1,247 @@
+/// Answers one SDP or fmtp case per input line, to compare the port with str0m. See run.py.
+namespace webrtc.parity.sdp
+
+priv fn escape(s: str) -> str { s.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n") }
+
+priv fn option<T: std.Show>(v: Option<T>) -> str { match v { .Some(x) => "some(${x})", .None => "none" } }
+
+priv fn list<T: std.Show>(v: Vec<T>) -> str {
+    let s = "["
+    for i in 0..v.len() {
+        if i > 0 { s.push(",") }
+        s.push("${v[i]}")
+    }
+    s.push("]")
+    s
+}
+
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+priv fn candidate(c: webrtc.Candidate) -> str { "${c.to_sdp_string()} local ${c.local}" }
+
+priv fn candidates(v: [webrtc.Candidate]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in v { out.push(candidate(c)) }
+    out
+}
+
+priv fn semantic(name: str, ids: Vec<str>) -> str { "semantic(${name})${list(ids)}" }
+
+priv fn session_attribute(a: webrtc.sdp.SessionAttribute) -> str {
+    match a {
+        .Group { .. } => "group"
+        .MsidSemantic { semantic: name, stream_ids } => semantic(name, stream_ids)
+        .AllowMixedExts => "mixed"
+        .IceLite => "lite"
+        .IceUfrag(_) => "ufrag"
+        .IcePwd(_) => "pwd"
+        .IceOptions(_) => "options"
+        .Fingerprint(_) => "fingerprint"
+        .Setup(_) => "setup"
+        .Candidate(c) => candidate(c)
+        .EndOfCandidates => "end"
+        .Unused(_) => "unused"
+    }
+}
+
+/// The name Rust's `Debug` gives a codec.
+priv fn codec(c: webrtc.format.Codec) -> str {
+    match c { .Opus => "Opus", .Vp8 => "Vp8", .Vp9 => "Vp9", .Av1 => "Av1", .Rtx => "Rtx", .Null => "Null", .Unknown => "Unknown", _ => "$c" }
+}
+
+priv fn layers(v: [webrtc.sdp.SimulcastLayer]) -> str {
+    let out: Vec<str> = []
+    for l in v { out.push("${l.restriction_id.active}") }
+    list(out)
+}
+
+priv fn media_attribute(a: webrtc.sdp.MediaAttribute) -> str {
+    match a {
+        .Rtcp(_) => "rtcp"
+        .IceUfrag(_) => "ufrag"
+        .IcePwd(_) => "pwd"
+        .IceOptions(_) => "options"
+        .Fingerprint(_) => "fingerprint"
+        .Setup(_) => "setup"
+        .Mid(_) => "mid"
+        .SctpPort(_) => "port"
+        .MaxMessageSize(_) => "size"
+        .SctpInit(_) => "init"
+        .ExtMap { .. } => "ext"
+        .RecvOnly | .SendRecv | .SendOnly | .Inactive => "direction"
+        .Msid(m) => "msid(${m.stream_id})(${m.track_id})"
+        .RtcpMux => "mux"
+        .RtcpMuxOnly => "muxonly"
+        .RtcpRsize => "rsize"
+        .Candidate(c) => candidate(c)
+        .EndOfCandidates => "end"
+        .RtpMap { value, .. } => "map(${codec(value.codec)})"
+        .RtcpFb { .. } => "fb"
+        .Fmtp { values, .. } => {
+            let s = "fmtp<"
+            for i in 0..values.len() {
+                if i > 0 { s.push(";") }
+                s.push(if values[i] is .Unknown { "?" } else { "${values[i]}" })
+            }
+            s.push(">")
+            s
+        }
+        .Rid { id, pt, restriction, .. } => {
+            let pairs: Vec<str> = []
+            for r in restriction { pairs.push("${r.0}=${r.1}") }
+            "rid(${id.id},${id.active})${list(pt)}${list(pairs)}"
+        }
+        .Simulcast(s) => "simulcast(${s.is_munged})${layers(s.send)}${layers(s.recv)}"
+        .SsrcGroup { .. } => "ssrcgroup"
+        .Ssrc { .. } => "ssrc"
+        .Unused(_) => "unused"
+    }
+}
+
+priv fn structure(sdp: webrtc.sdp.Sdp) -> str {
+    let attrs: Vec<str> = []
+    for a in sdp.session.attrs { attrs.push(session_attribute(a)) }
+    let s = list(attrs)
+    for m in sdp.media_lines {
+        let parts: Vec<str> = []
+        for a in m.attrs { parts.push(media_attribute(a)) }
+        s.push("${m.disabled}${list(parts)}")
+    }
+    s
+}
+
+priv fn payload(p: webrtc.format.PayloadParams) -> str {
+    let feedback = "${bit(p.fb_transport_cc)}${bit(p.fb_nack)}${bit(p.fb_pli)}${bit(p.fb_fir)}${bit(p.fb_remb)}"
+    "${p.pt}/${option(p.resend)}/${codec(p.spec.codec)}/${p.spec.clock_rate}/${option(p.spec.channels)}/${p.spec.format}/$feedback"
+}
+
+priv fn payloads(params: [webrtc.format.PayloadParams]) -> str {
+    let out: Vec<str> = []
+    for p in params { out.push(payload(p)) }
+    list(out)
+}
+
+priv fn creds(c: Option<webrtc.IceCreds>) -> str { match c { .Some(v) => "some(${v.ufrag} ${v.pass})", .None => "none" } }
+
+priv fn setup(s: Option<webrtc.sdp.Setup>) -> str {
+    let .Some(ours) = s else { return "none" }
+    let fits: Vec<str> = []
+    for other in [webrtc.sdp.Setup.ActPass, .Active, .Passive] { fits.push(option(ours.compare_to_remote(other))) }
+    "some(${ours})${list(fits)}"
+}
+
+priv fn media_line(l: webrtc.sdp.MediaLine) -> str {
+    let exts: Vec<str> = []
+    for e in l.extmaps() { exts.push("${e.0} ${e.1.as_uri()}") }
+    let ssrcs: Vec<str> = []
+    for i in l.ssrc_info() { ssrcs.push("${i.ssrc}/${option(i.repairs)}/${option(i.cname)}/${option(i.stream_id)}/${option(i.track_id)}") }
+    let msid = match l.msid() { .Some(m) => "some(${m.stream_id} ${m.track_id})", .None => "none" }
+    let simulcast = match move l.simulcast() { .Some(s) => "some(${webrtc.sdp.MediaAttribute.Simulcast(s.invert())})", .None => "none" }
+    let parts: Vec<str> = [
+        "${l.mid()}", "${l.direction()}", msid, payloads(l.rtp_params()), setup(l.setup()), creds(l.ice_creds()), option(l.fingerprint()),
+        list(candidates(l.ice_candidates())), "${l.end_of_candidates()}", list(exts), list(l.rids()), simulcast,
+        list(ssrcs), option(l.max_message_size()), option(l.sctp_init()),
+    ]
+    let directed = false
+    for a in l.attrs { if a.is_direction() { directed = true } }
+    if directed {
+        let turned = l.clone()
+        turned.set_direction(l.direction().invert())
+        parts.push("${turned.direction()}")
+    }
+    std.text.join(parts, "~")
+}
+
+priv fn config(mask: u64) -> webrtc.format.CodecConfig {
+    let c = webrtc.format.CodecConfig.new_with_defaults()
+    c.enable_pcmu(mask & 1 != 0)
+    c.enable_pcma(mask & 2 != 0)
+    c.enable_g722(mask & 4 != 0)
+    c.enable_comfort_noise(mask & 8 != 0)
+    c.enable_opus(mask & 16 != 0)
+    c.enable_vp8(mask & 32 != 0)
+    c.enable_h264(mask & 64 != 0)
+    c.enable_h265(mask & 128 != 0)
+    c.enable_h266(mask & 256 != 0)
+    c.enable_vp9(mask & 512 != 0)
+    c.enable_av1(mask & 1024 != 0)
+    c
+}
+
+priv fn negotiate(mask: u64, sdp: webrtc.sdp.Sdp, fixed: Option<webrtc.media.Direction>) -> str {
+    let c = config(mask)
+    let out = ""
+    for l in sdp.media_lines {
+        let remote = l.rtp_params()
+        let dir = fixed ?? l.direction()
+        for r in remote {
+            let scores: Vec<str> = []
+            for p in c.params { scores.push(option(p.match_score(r))) }
+            out.push(match c.match_params(r) { .Some(p) => "some(${payload(p)})", .None => "none" })
+            out.push("${option(c.sdp_match_remote(r, dir))}${list(scores)}")
+        }
+        match try c.update_params(remote, dir) {
+            .Ok(_) => ()
+            .Err(.Inconsistent(m)) | .Err(.ParseError(m)) => {
+                out.push("!refused $m")
+                return out
+            }
+        }
+        let locked: Vec<str> = []
+        for p in c.params { locked.push(bit(p.locked)) }
+        out.push("${payloads(c.params)}${list(locked)}")
+    }
+    for kind in [webrtc.media.MediaKind.Audio, .Video] {
+        let attrs: Vec<webrtc.sdp.MediaAttribute> = []
+        for p in c.all_for_kind(kind) { p.as_media_attrs(mut attrs) }
+        for a in attrs { out.push("$a") }
+    }
+    out
+}
+
+priv fn sdp_case(mask: u64, input: str) -> str {
+    match try webrtc.change.SdpOffer.from_sdp_string(input) {
+        .Err(e) => "E $e"
+        .Ok(offer) => {
+            let sdp = offer.sdp
+            let text = offer.to_sdp_string()
+            let again = match try webrtc.change.SdpAnswer.from_sdp_string(text) {
+                .Ok(again) => "${structure(again.sdp)}|${again.to_sdp_string()}"
+                .Err(e) => "$e"
+            }
+            let all = candidates(sdp.ice_candidates())
+            all.sort()
+            let mids = match sdp.bundle_mids() { .Some(m) => "some(${list(m)})", .None => "none" }
+            let consistent = match try sdp.assert_consistency() { .Ok(_) => "consistent", .Err(e) => "$e" }
+            let parts: Vec<str> = [
+                "O", structure(sdp), text, again, mids, consistent, option(sdp.fingerprint()), creds(sdp.ice_creds()), setup(sdp.setup()),
+                list(all), option(sdp.sctp_init()), "${sdp.session.ice_lite()}${sdp.session.end_of_candidates()}",
+            ]
+            for l in sdp.media_lines { parts.push(media_line(l)) }
+            for d in [webrtc.media.Direction.SendOnly, .RecvOnly, .SendRecv, .Inactive] { parts.push(negotiate(mask, sdp, .Some(d))) }
+            parts.push(negotiate(mask, sdp, .None))
+            std.text.join(parts, "|")
+        }
+    }
+}
+
+priv fn answer(line: str) -> str fails { std.Malformed } {
+    let sides = line.split(" ")
+    let bytes = std.bytes.Bytes.new()
+    let _ = bytes.push_hex_decoded(sides[1])?
+    let text: str = bytes.to_str()?
+    if sides[0] == "f" { return escape("${webrtc.format.FormatParams.parse_line(text)}") }
+    escape(sdp_case(sides[0].parse_u64() ?? 0, text))
+}
+
+/// Reads the cases on stdin and writes the answers.
+pub fn run() -> u8 needs { std.sys.Stdio } {
+    let input = std.sys.Stdio.read_all_bytes(1_000_000_000) ?? std.bytes.Bytes.new()
+    let all = input.to_str() ?? ""
+    let out = std.bytes.Bytes.new()
+    for line in std.text.lines(all) {
+        out.push_str(answer(line) ?? "BAD CASE")
+        out.push_byte('\n')
+    }
+    if (try std.sys.Stdio.write_out(out)).is_ok() { 0 } else { 2 }
+}

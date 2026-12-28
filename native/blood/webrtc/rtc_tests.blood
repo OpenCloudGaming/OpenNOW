@@ -1,0 +1,511 @@
+/// Two connections joined by a simulated link.
+namespace webrtc
+
+priv const T0: u64 = 100 * NS_PER_SEC
+
+priv linear struct TestPeer { rtc: Rtc, addr: std.sys.SocketAddr, events: Vec<Event>, wake: u64 }
+
+priv fn TestPeer.new(move c: RtcConfig, port: u16) -> TestPeer needs { Native } fails { RtcError } {
+    let rtc = c.build(T0)?
+    let addr = std.sys.SocketAddr.localhost(port)
+    let host = try { Candidate.host(addr, .Udp)? } catch { e => {
+        rtc.free()
+        fail .Ice(e)
+    } }
+    let _ = rtc.add_local_candidate(move host)
+    TestPeer { rtc, addr, events: [], wake: T0 }
+}
+
+priv fn TestPeer.free(move p: TestPeer) needs { Native } {
+    let TestPeer { rtc, .. } = move p
+    rtc.free()
+}
+
+priv fn TestPeer.poll(mut p: TestPeer, mut out: std.VecDeque<Vec<u8>>) needs { Native } fails { RtcError } {
+    loop {
+        match move p.rtc.poll_output()? {
+            .Timeout(at) => {
+                p.wake = at
+                return
+            }
+            .Transmit(t) => { out.push_back(std.mem.take(mut t.contents)) }
+            .Event(e) => { p.events.push(move e) }
+        }
+    }
+}
+
+/// `lose` drops every such large packet from `a` to `b`; 0 keeps them all. `noise` sends a damaged copy
+/// ahead of every packet.
+priv struct TestLink { now: u64 = T0, lose: u64 = 0, large: u64 = 0, noise: Option<Rng> = .None }
+
+/// Changes a few bytes, and often cuts the packet short.
+priv fn damaged(contents: [u8], mut rng: Rng) -> Vec<u8> {
+    let bad = contents.to_vec()
+    if (rng.next_u64() >> 48).to_u16() % 2 == 0 { bad.truncate((rng.next_u64() >> 48).to_u16().to_u64() % (bad.len() + 1)) }
+    if bad.is_empty() { return bad }
+    for _i in 0..(rng.next_u64() >> 48).to_u16() % 4 + 1 {
+        let at = (rng.next_u64() >> 48).to_u16().to_u64() % bad.len()
+        bad[at] ^= ((rng.next_u64() >> 48).to_u16() % 255 + 1).to_u8()
+    }
+    bad
+}
+
+priv fn TestLink.deliver(mut l: TestLink, mut packets: std.VecDeque<Vec<u8>>, from: std.sys.SocketAddr, mut to: TestPeer, lossy: bool) needs { Native } fails { RtcError } {
+    while packets.pop_front() is .Some(contents) {
+        if lossy && l.lose > 0 && contents.len() > 500 {
+            l.large += 1
+            if l.large % l.lose == 0 { continue }
+        }
+        if l.noise is .Some(rng) {
+            let next = rng
+            let bad = damaged(contents, mut next)
+            l.noise = .Some(next)
+            to.rtc.handle_receive(l.now, webrtc.net.Receive { proto: .Udp, source: from, destination: to.addr, contents: bad })?
+        }
+        to.rtc.handle_receive(l.now, webrtc.net.Receive { proto: .Udp, source: from, destination: to.addr, contents })?
+    }
+}
+
+/// Runs both sides for `ns` of simulated time, a millisecond at a time while packets are under way.
+priv fn TestLink.run(mut l: TestLink, mut a: TestPeer, mut b: TestPeer, ns: u64) needs { Native } fails { RtcError } {
+    let end = l.now + ns
+    loop {
+        let from_a: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+        let from_b: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+        a.poll(mut from_a)?
+        b.poll(mut from_b)?
+        let next = std.num.min(a.wake, b.wake)
+        if !from_a.is_empty() || !from_b.is_empty() { next = l.now + NS_PER_MS }
+        l.now = std.num.max(l.now + 1, next)
+        if l.now > end {
+            l.now = end
+            return
+        }
+        l.deliver(mut from_a, a.addr, mut b, true)?
+        l.deliver(mut from_b, b.addr, mut a, false)?
+        a.rtc.handle_timeout(l.now)?
+        b.rtc.handle_timeout(l.now)?
+    }
+}
+
+/// Joins two peers the way NVST does, without SDP.
+priv fn join_direct(mut a: TestPeer, mut b: TestPeer) needs { Native } fails { RtcError } {
+    a.rtc.set_ice_controlling(true)
+    let creds_a = a.rtc.local_ice_credentials()
+    let creds_b = b.rtc.local_ice_credentials()
+    a.rtc.set_remote_ice_credentials(move creds_b)
+    b.rtc.set_remote_ice_credentials(move creds_a)
+    a.rtc.set_remote_fingerprint(b.rtc.local_dtls_fingerprint())
+    b.rtc.set_remote_fingerprint(a.rtc.local_dtls_fingerprint())
+    a.rtc.add_remote_candidate(try { Candidate.host(b.addr, .Udp)? } catch { e => { fail .Ice(e) } })
+    b.rtc.add_remote_candidate(try { Candidate.host(a.addr, .Udp)? } catch { e => { fail .Ice(e) } })
+    a.rtc.start_dtls(true)?
+    b.rtc.start_dtls(false)?
+    a.rtc.start_sctp(true)?
+    b.rtc.start_sctp(false)?
+}
+
+priv fn join_sdp(mut a: TestPeer, mut b: TestPeer, move c: webrtc.change.SdpChange) needs { Native } fails { RtcError } {
+    let .Some((offer, pending)) = a.rtc.apply(move c) else { fail .ChangesOutOfOrder }
+    let text = offer.to_sdp_string()
+    let parsed = try { webrtc.change.SdpOffer.from_sdp_string(text)? } catch { e => { fail .Sdp(e) } }
+    let answer = b.rtc.accept_offer(move parsed)?
+    let back = try { webrtc.change.SdpAnswer.from_sdp_string(answer.to_sdp_string())? } catch { e => { fail .Sdp(e) } }
+    a.rtc.accept_answer(move pending, move back)?
+}
+
+priv fn TestPeer.count(p: TestPeer, wanted: Event -> bool) -> u64 {
+    let n: u64 = 0
+    for e in p.events { if wanted(e) { n += 1 } }
+    n
+}
+
+test "two peers join without SDP and exchange packets and messages, with loss repaired" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new().set_rtp_mode(true).set_stats_interval(.Some(NS_PER_SEC)), 5001)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new().set_rtp_mode(true).set_stats_interval(.Some(NS_PER_SEC)), 5002)?
+        defer b.free()
+        let link = TestLink {}
+        join_direct(mut a, mut b)?
+        let chat = a.rtc.create_data_channel(webrtc.channel.ChannelConfig { label: "chat" })
+        let mid = webrtc.media.Mid.from_str("v")
+        let (main, rtx) = (webrtc.rtp.Ssrc.new(42), webrtc.rtp.Ssrc.new(44))
+        a.rtc.declare_media(mid, .Video)
+        b.rtc.declare_media(mid, .Video)
+        a.rtc.declare_stream_tx(main, .Some(rtx), mid, .None)
+        b.rtc.expect_stream_rx(main, .Some(rtx), mid, .None)
+        link.run(mut a, mut b, 2 * NS_PER_SEC)?
+        assert a.rtc.is_connected() && b.rtc.is_connected()
+        assert a.rtc.has_channel(chat) && a.count(|e| e is .ChannelOpen { .. }) == 1 && b.count(|e| e is .ChannelOpen { .. }) == 1
+        assert a.rtc.channel_write(chat, false, b"hello")?
+
+        let pt = webrtc.media.Pt.new(0)
+        for p in a.rtc.session.codec_config.params { if p.spec.codec is .H264 { pt = p.pt } }
+        link.lose = 9
+        for n in 0..200u64 {
+            let payload = Vec.zeroed_u8(900)
+            payload[0] = n.to_u8()
+            let w = webrtc.rtp.RtpWrite.new(pt, webrtc.rtp.SeqNo.new(n), n.to_u32() * 900, link.now, move payload)
+            w.nackable = true
+            a.rtc.write_rtp(main, move w)?
+            link.run(mut a, mut b, 10 * NS_PER_MS)?
+        }
+        link.lose = 0
+        link.run(mut a, mut b, NS_PER_SEC)?
+
+        let seen = Vec.filled(200, 0u64)
+        for e in b.events {
+            match e {
+                .RtpPacket(p) => {
+                    assert p.payload.len() == 900 && p.payload[0].to_u64() == p.seq_no.value && p.header.ssrc == main
+                    seen[p.seq_no.value] += 1
+                }
+                .ChannelData(d) => { assert d.data[..] == b"hello"[..] }
+                _ => {}
+            }
+        }
+        for n in 0..200u64 { assert seen[n] == 1 }
+        assert b.count(|e| e is .ChannelData(_)) == 1
+        assert a.count(|e| e is .MediaEgressStats(_)) > 0 && b.count(|e| e is .MediaIngressStats(_)) > 0 && b.count(|e| e is .SenderFeedback(_)) > 0
+        assert b.count(|e| e is .StreamPaused(_)) >= 1
+
+        a.rtc.close()?
+        link.run(mut a, mut b, NS_PER_SEC)?
+        assert b.count(|e| e is .Closed) == 1 && !a.rtc.is_alive()
+    }
+}
+
+priv fn h264_frame(n: u64, key: bool) -> Vec<u8> {
+    let f = Vec.zeroed_u8(3000)
+    for i in 0..f.len() { f[i] = (i % 251 + 1).to_u8() }
+    f[0] = 0
+    f[1] = 0
+    f[2] = 0
+    f[3] = 1
+    f[4] = if key { 0x65 } else { 0x41 }
+    f[5] = (n % 200 + 1).to_u8()
+    f
+}
+
+test "two peers negotiate with SDP and exchange whole frames" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5003)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5004)?
+        defer b.free()
+        let link = TestLink {}
+        let c = webrtc.change.SdpChange.new()
+        let audio = a.rtc.add_media(mut c, .Audio, .SendRecv, .None, .None)
+        let video = a.rtc.add_media(mut c, .Video, .SendOnly, .Some("stream"), .Some("track one"))
+        let channel = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "input" })
+        join_sdp(mut a, mut b, move c)?
+        link.run(mut a, mut b, NS_PER_SEC)?
+        assert a.rtc.is_connected() && b.rtc.is_connected() && a.rtc.has_channel(channel)
+        assert b.count(|e| e is .MediaAdded(_)) == 2 && a.count(|e| e is .MediaAdded(_)) == 0
+
+        let .Some(params) = a.rtc.writer_params(video) else { assert false }
+        let pt = params[0].pt
+        for p in params { if p.spec.codec is .H264 { pt = p.pt } }
+        let .Some(voice) = b.rtc.writer_params(audio) else { assert false }
+        link.lose = 11
+        for n in 0..60u64 {
+            a.rtc.write_media(video, .None, pt, link.now, webrtc.media.MediaTime.from_90khz(n * 1500), h264_frame(n, n == 0))?
+            b.rtc.write_media(audio, .None, voice[0].pt, link.now, webrtc.media.MediaTime.new(n * 960, webrtc.media.Frequency.FORTY_EIGHT_KHZ), [1, 2, 3])?
+            link.run(mut a, mut b, 20 * NS_PER_MS)?
+        }
+        link.lose = 0
+        link.run(mut a, mut b, NS_PER_SEC)?
+        let frames: u64 = 0
+        for e in b.events {
+            if e is .MediaData(d) {
+                assert d.mid == video && d.contiguous && d.data == h264_frame(frames, frames == 0) && d.is_keyframe() == (frames == 0)
+                frames += 1
+            }
+        }
+        assert frames == 60
+        assert a.count(|e| match e { .MediaData(d) => d.data == [1u8, 2, 3], _ => false }) == 60
+
+        b.rtc.request_keyframe(video, .None, .Pli)?
+        link.run(mut a, mut b, 100 * NS_PER_MS)?
+        assert a.count(|e| match e { .KeyframeRequest(k) => k.mid == video && k.kind == .Pli, _ => false }) == 1
+
+        let turn = webrtc.change.SdpChange.new()
+        a.rtc.set_direction(mut turn, video, .Inactive)
+        join_sdp(mut a, mut b, move turn)?
+        link.run(mut a, mut b, 100 * NS_PER_MS)?
+        assert b.count(|e| match e { .MediaChanged(m) => m.mid == video && m.direction == .Inactive, _ => false }) == 1
+    }
+}
+
+test "a certificate that is not the one in the SDP ends the connection" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5005)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5006)?
+        defer b.free()
+        let link = TestLink {}
+        join_direct(mut a, mut b)?
+        a.rtc.set_remote_fingerprint(a.rtc.local_dtls_fingerprint())
+        let result = try link.run(mut a, mut b, 2 * NS_PER_SEC)
+        assert result is .Err(.RemoteSdp(_)) && !a.rtc.is_alive() && !a.rtc.is_connected()
+    }
+}
+
+/// The generator starts over, so that the next id it draws is one it drew before.
+priv fn Rtc.reseed(mut r: Rtc) { r.session.rng = Rng.new(7) }
+
+test "a new mid avoids those in the session and in waiting changes" {
+    provide { Native } {
+        for channel_first in [false, true] {
+            let a = TestPeer.new(RtcConfig.new(), 5007)?
+            defer a.free()
+            let b = TestPeer.new(RtcConfig.new(), 5008)?
+            defer b.free()
+            let c = webrtc.change.SdpChange.new()
+            a.rtc.reseed()
+            if channel_first { let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig {}) } else { let _ = a.rtc.add_media(mut c, .Audio, .SendRecv, .None, .None) }
+            a.rtc.reseed()
+            let second = a.rtc.add_media(mut c, .Video, .SendRecv, .None, .None)
+            a.rtc.reseed()
+            let third = a.rtc.add_media(mut c, .Audio, .SendRecv, .None, .None)
+            assert second != third
+            join_sdp(mut a, mut b, move c)?
+            let used: Vec<webrtc.media.Mid> = []
+            for m in a.rtc.session.medias { used.push(m.mid) }
+            if a.rtc.session.app is .Some((mid, _)) { used.push(mid) }
+            assert used.len() == 3 && used[0] != used[1] && used[1] != used[2] && used[0] != used[2]
+
+            let more = webrtc.change.SdpChange.new()
+            a.rtc.reseed()
+            let added = a.rtc.add_media(mut more, .Video, .SendRecv, .None, .None)
+            assert !used.contains(added)
+            join_sdp(mut a, mut b, move more)?
+            assert b.rtc.media(added).is_some()
+        }
+    }
+}
+
+test "an offer says actpass and an answer the role it took" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5009)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5010)?
+        defer b.free()
+        for round in 0..2u64 {
+            let c = webrtc.change.SdpChange.new()
+            let _ = a.rtc.add_media(mut c, .Audio, .SendRecv, .None, .None)
+            let .Some((offer, pending)) = a.rtc.apply(move c) else { assert false }
+            assert offer.sdp.media_lines.len() == round + 1
+            assert offer.sdp.media_lines[0].setup() == .Some(.ActPass)
+            let answer = b.rtc.accept_offer(move offer)?
+            assert answer.sdp.media_lines[0].setup() == .Some(.Passive)
+            a.rtc.accept_answer(move pending, move answer)?
+        }
+        assert a.rtc.dtls.is_active() && !b.rtc.dtls.is_active()
+    }
+}
+
+test "an answer to an older offer is refused" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5011)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5012)?
+        defer b.free()
+        let c = webrtc.change.SdpChange.new()
+        let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig {})
+        let d = webrtc.change.SdpChange.new()
+        let _ = b.rtc.add_channel(mut d, webrtc.channel.ChannelConfig {})
+        let .Some((from_a, pending)) = a.rtc.apply(move c) else { assert false }
+        let .Some((from_b, _)) = b.rtc.apply(move d) else { assert false }
+        assert from_a.to_sdp_string().contains("a=max-message-size:262144")
+        let _ = a.rtc.accept_offer(move from_b)?
+        let answer = b.rtc.accept_offer(move from_a)?
+        assert (try a.rtc.accept_answer(move pending, move answer)) is .Err(.ChangesOutOfOrder)
+    }
+}
+
+test "an answer keeps the peer's codec order and drops what we lack" {
+    provide { Native } {
+        let first = RtcConfig.new().clear_codecs().enable_h264(true)
+        first.codec_config.enable_vp8(true)
+        first.codec_config.enable_vp9(true)
+        let second = RtcConfig.new().clear_codecs()
+        second.codec_config.enable_vp8(true)
+        second.codec_config.enable_h264(true)
+        let a = TestPeer.new(move first, 5013)?
+        defer a.free()
+        let b = TestPeer.new(move second, 5014)?
+        defer b.free()
+        let c = webrtc.change.SdpChange.new()
+        let _ = a.rtc.add_media(mut c, .Video, .SendOnly, .None, .None)
+        let .Some((offer, _)) = a.rtc.apply(move c) else { assert false }
+        let answer = b.rtc.accept_offer(move offer)?
+        assert answer.sdp.media_lines.len() == 1
+        let params = answer.sdp.media_lines[0].rtp_params()
+        assert params[0].spec.codec == .Vp8 && !params.any(|p| p.spec.codec == .Vp9)
+    }
+}
+
+/// Handshake messages carry no check of their own, so the noise starts once there are keys.
+test "damaged copies of every packet disturb nothing" {
+    provide { Native } {
+        for seed in 1..6u64 {
+            let a = TestPeer.new(RtcConfig.new(), 5015)?
+            defer a.free()
+            let b = TestPeer.new(RtcConfig.new(), 5016)?
+            defer b.free()
+            let link = TestLink {}
+            let c = webrtc.change.SdpChange.new()
+            let video = a.rtc.add_media(mut c, .Video, .SendOnly, .None, .None)
+            let channel = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "input" })
+            join_sdp(mut a, mut b, move c)?
+            link.run(mut a, mut b, NS_PER_SEC)?
+            assert a.rtc.is_connected() && b.rtc.is_connected() && a.rtc.has_channel(channel)
+            link.noise = .Some(Rng.new(seed))
+            let .Some(params) = a.rtc.writer_params(video) else { assert false }
+            let pt = params[0].pt
+            for p in params { if p.spec.codec is .H264 { pt = p.pt } }
+            for n in 0..30u64 {
+                a.rtc.write_media(video, .None, pt, link.now, webrtc.media.MediaTime.from_90khz(n * 1500), h264_frame(n, n == 0))?
+                assert a.rtc.channel_write(channel, true, [n.to_u8()])?
+                link.run(mut a, mut b, 20 * NS_PER_MS)?
+            }
+            link.run(mut a, mut b, NS_PER_SEC)?
+            let frames: u64 = 0
+            let messages: u64 = 0
+            for e in b.events {
+                match e {
+                    .MediaData(d) => {
+                        assert d.data == h264_frame(frames, frames == 0)
+                        frames += 1
+                    }
+                    .ChannelData(d) => {
+                        assert d.data == [messages.to_u8()]
+                        messages += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert frames == 30 && messages == 30
+        }
+    }
+}
+
+test "the peer's limit on message size holds, and none means no limit" {
+    provide { Native } {
+        for (line, size, fits) in [("98304", 98304u64, true), ("98304", 98305, false), ("0", 100_000, true), ("4294967296", 100_000, true)] {
+            let a = TestPeer.new(RtcConfig.new(), 5017)?
+            defer a.free()
+            let b = TestPeer.new(RtcConfig.new(), 5018)?
+            defer b.free()
+            let link = TestLink {}
+            let c = webrtc.change.SdpChange.new()
+            let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "big" })
+            let .Some((offer, pending)) = a.rtc.apply(move c) else { assert false }
+            let text = offer.to_sdp_string().replace("a=max-message-size:262144", "a=max-message-size:$line")
+            let answer = b.rtc.accept_offer(webrtc.change.SdpOffer.from_sdp_string(text)?)?
+            a.rtc.accept_answer(move pending, move answer)?
+            link.run(mut a, mut b, NS_PER_SEC)?
+            let id: Option<webrtc.channel.ChannelId> = .None
+            for e in b.events { if e is .ChannelOpen { id: open, label: _ } { id = .Some(open) } }
+            let .Some(open) = id else { assert false }
+            let sent = try b.rtc.channel_write(open, true, Vec.zeroed_u8(size))
+            assert sent.is_ok() == fits
+            link.run(mut a, mut b, 2 * NS_PER_SEC)?
+            assert a.count(|e| match e { .ChannelData(d) => d.data.len() == size, _ => false }) == (if fits { 1 } else { 0 })
+        }
+    }
+}
+
+priv fn poll_and_free(move rtc: Rtc) -> bool needs { Native } {
+    let quiet = (try rtc.poll_output()) is .Ok(.Timeout(_))
+    rtc.free()
+    quiet
+}
+
+test "a connection can move to another thread" {
+    provide { Native, std.sys.Threads.Live } {
+        let rtc = RtcConfig.new().build(T0)?
+        match move std.sys.Thread.spawn(move rtc, std.sys.Thread.Options {}, { move r => poll_and_free(move r) }) {
+            .Ok(worker) => { assert std.sys.Thread.join(move worker) }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                arg.free()
+                assert false
+            }
+        }
+    }
+}
+
+test "a new section follows the data channels without a gap" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5021)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5022)?
+        defer b.free()
+        let c = webrtc.change.SdpChange.new()
+        let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "one" })
+        let _ = a.rtc.add_channel(mut c, webrtc.channel.ChannelConfig { label: "two" })
+        let audio = a.rtc.add_media(mut c, .Audio, .SendOnly, .None, .None)
+        join_sdp(mut a, mut b, move c)?
+        for r in [0u64, 1] {
+            let session = if r == 0 { a.rtc.session.medias[0] } else { b.rtc.session.medias[0] }
+            assert session.mid == audio && session.index == 1
+        }
+        assert a.rtc.session.app is .Some((_, 0)) && b.rtc.session.app is .Some((_, 0))
+    }
+}
+
+/// `a` writes one frame, and its first packet comes back instead of travelling.
+priv fn TestPeer.video_packet(mut a: TestPeer, l: TestLink, mid: webrtc.media.Mid, pt: webrtc.media.Pt, time: u64) -> Vec<u8> needs { Native } fails { RtcError } {
+    a.rtc.write_media(mid, .None, pt, l.now, webrtc.media.MediaTime.from_90khz(time), h264_frame(time, true))?
+    a.rtc.handle_timeout(l.now)?
+    let sent: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    a.poll(mut sent)?
+    while sent.pop_front() is .Some(p) { if p[0] >> 6 == 2 && !(p[1] >= 192 && p[1] < 224) { return p } }
+    fail .ChangesOutOfOrder
+}
+
+priv fn TestPeer.take(mut b: TestPeer, l: TestLink, from: std.sys.SocketAddr, contents: Vec<u8>) needs { Native } fails { RtcError } {
+    b.rtc.handle_receive(l.now, webrtc.net.Receive { proto: .Udp, source: from, destination: b.addr, contents: contents.clone() })?
+}
+
+test "only an authentic new packet moves a stream to another SSRC" {
+    provide { Native } {
+        let a = TestPeer.new(RtcConfig.new(), 5023)?
+        defer a.free()
+        let b = TestPeer.new(RtcConfig.new(), 5024)?
+        defer b.free()
+        let link = TestLink {}
+        let c = webrtc.change.SdpChange.new()
+        let video = a.rtc.add_media(mut c, .Video, .SendOnly, .None, .None)
+        join_sdp(mut a, mut b, move c)?
+        link.run(mut a, mut b, NS_PER_SEC)?
+        let .Some(params) = a.rtc.writer_params(video) else { assert false }
+        let pt = params[0].pt
+        for p in params { if p.spec.codec is .H264 { pt = p.pt } }
+
+        // The SDP announces the first SSRC, so that the stream is known without any packet.
+        let first = a.rtc.session.streams.tx[0].ssrc
+        assert b.rtc.stream_rx_ssrc(video, .None) == .Some(first)
+        let genuine = a.video_packet(link, video, pt, 0)?
+        let forged = genuine.clone()
+        forged[11] ^= 1
+        b.take(link, a.addr, forged)?
+        assert b.rtc.stream_rx_ssrc(video, .None) == .Some(first) && b.rtc.session.streams.rx.len() == 1
+        b.take(link, a.addr, genuine)?
+
+        let packets: Vec<Vec<u8>> = [genuine]
+        for n in 1..4u32 {
+            let next = webrtc.rtp.Ssrc.new(first.value ^ (n << 8))
+            a.rtc.session.streams.tx[0].ssrc = next
+            let moved = a.video_packet(link, video, pt, n.to_u64() * 3000)?
+            b.take(link, a.addr, moved)?
+            assert b.rtc.stream_rx_ssrc(video, .None) == .Some(next)
+            packets.push(moved)
+            for old in packets { b.take(link, a.addr, old)? }
+            assert b.rtc.stream_rx_ssrc(video, .None) == .Some(next) && b.rtc.session.streams.rx.len() == 1
+        }
+    }
+}

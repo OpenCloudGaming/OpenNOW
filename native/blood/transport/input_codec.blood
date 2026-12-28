@@ -1,0 +1,517 @@
+/// Turns the shell's input packets into control-channel commands, and remembers what the server has
+/// been told is held down so that it can be let go again.
+namespace transport
+
+const COMMAND_REMOTE_INPUT: u16 = 0x0206
+const COMMAND_ENABLE_INPUT: u16 = 0x020b
+const COMMAND_GAMEPAD: u16 = 0x020d
+const COMMAND_KEEPALIVE: u16 = 0x0200
+/// Whether the server draws its cursor into the video.
+const COMMAND_MOUSE_CURSOR_CAPTURE: u16 = 0x0308
+/// Feature type 8. It stays on after capture is turned off, so the server keeps reporting the
+/// cursor's shape and mode.
+const COMMAND_TRACK_REMOTE_CURSOR_IMAGE: u16 = 0x030d
+const COMMAND_WINDOW_STATE: u16 = 0x0320
+const COMMAND_SYSTEM_STATE: u16 = 0x0321
+
+const INPUT_HEARTBEAT: u32 = 2
+const INPUT_KEY_DOWN: u32 = 3
+const INPUT_KEY_UP: u32 = 4
+const INPUT_MOUSE_ABSOLUTE: u32 = 5
+const INPUT_MOUSE_RELATIVE: u32 = 7
+const INPUT_MOUSE_BUTTON_DOWN: u32 = 8
+const INPUT_MOUSE_BUTTON_UP: u32 = 9
+const INPUT_MOUSE_WHEEL: u32 = 10
+const INPUT_GAMEPAD: u32 = 12
+const INPUT_HAPTICS_ENABLED: u32 = 13
+/// Wraps every other type together with its timestamp.
+const INPUT_TIMESTAMPED: u32 = 14
+const INPUT_LOCK_KEYS_SYNC: u32 = 19
+const INPUT_TEXT: u32 = 23
+const INPUT_MOUSE_SETTINGS: u32 = 25
+const INPUT_GAMEPAD_TOPOLOGY: u32 = 0x1a
+
+const GAMEPAD_SLOTS: u64 = 4
+const GAMEPAD_REPORT_BYTES: u64 = 38
+const MAX_TEXT_CHUNK_BYTES: u64 = 0x3f8
+/// A text packet this long is sent without the timestamp wrapper.
+const UNWRAPPED_TEXT_BYTES: u64 = 0x7e * 8
+
+pub fn native_input_type_name(input_type: u32) -> str {
+    match input_type {
+        INPUT_HEARTBEAT => "heartbeat"
+        INPUT_KEY_DOWN => "key-down"
+        INPUT_KEY_UP => "key-up"
+        INPUT_MOUSE_ABSOLUTE => "mouse-absolute"
+        INPUT_MOUSE_RELATIVE => "mouse-relative"
+        INPUT_MOUSE_BUTTON_DOWN => "mouse-button-down"
+        INPUT_MOUSE_BUTTON_UP => "mouse-button-up"
+        INPUT_MOUSE_WHEEL => "mouse-wheel"
+        INPUT_GAMEPAD => "gamepad"
+        INPUT_HAPTICS_ENABLED => "haptics-enabled"
+        INPUT_LOCK_KEYS_SYNC => "lock-keys-sync"
+        INPUT_TEXT => "text"
+        INPUT_MOUSE_SETTINGS => "mouse-settings"
+        _ => "unknown"
+    }
+}
+
+pub fn native_input_type_is_motion(input_type: u32) -> bool {
+    input_type == INPUT_MOUSE_ABSOLUTE || input_type == INPUT_MOUSE_RELATIVE
+}
+
+@derive(Copy, Eq)
+pub enum NvstInputRoute { ControlReliable, ControlPartial, InputPartial }
+
+impl Show for NvstInputRoute {
+    fn show(r: NvstInputRoute, mut out: str) { out.push(match r { .ControlReliable => "ControlReliable", .ControlPartial => "ControlPartial", .InputPartial => "InputPartial" }) }
+}
+
+@derive(Eq)
+pub struct NvstEncodedInput {
+    pub route: NvstInputRoute
+    pub bytes: Vec<u8>
+    /// Something the player did, as opposed to state the client keeps in step.
+    pub meaningful: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum NvstInputWrite { Sent, Deferred, Closed }
+
+@derive(Eq)
+pub enum NvstInputCodecError {
+    Malformed(str)
+    UnsupportedType(u32)
+    UnsupportedText
+}
+
+impl Show for NvstInputCodecError {
+    fn show(e: NvstInputCodecError, mut out: str) {
+        match e {
+            .Malformed(reason) => out.push("malformed native input: $reason")
+            .UnsupportedType(input_type) => out.push("unsupported native input type $input_type")
+            .UnsupportedText => out.push("native NVST text contains an unmappable character")
+        }
+    }
+}
+
+/// `payload_len` zero bytes behind a filled-in header.
+fn empty_command(code: u16, payload_len: u64) -> Vec<u8> requires payload_len <= 65_535 {
+    let bytes: Vec<u8> = Vec.filled(4 + payload_len, 0)
+    bytes.put_u16_le(0, code)
+    bytes.put_u16_le(2, payload_len.to_u16())
+    bytes
+}
+
+fn control_command(code: u16, payload: [u8]) -> Vec<u8> requires payload.len() <= 65_535 {
+    let bytes: Vec<u8> = Vec.with_capacity(4 + payload.len())
+    bytes.push_u16_le(code)
+    bytes.push_u16_le(payload.len().to_u16())
+    bytes.push_bytes(payload)
+    bytes
+}
+
+/// A remote-input command that is not wrapped with a timestamp.
+fn bare_remote_input(input_type: u32, body: [u8]) -> Vec<u8> requires body.len() <= 65_000 {
+    let bytes: Vec<u8> = Vec.with_capacity(12 + body.len())
+    bytes.push_u16_le(COMMAND_REMOTE_INPUT)
+    bytes.push_u16_le((8 + body.len()).to_u16())
+    bytes.push_u32_be((4 + body.len()).to_u32())
+    bytes.push_u32_le(input_type)
+    bytes.push_bytes(body)
+    bytes
+}
+
+priv fn input_is_meaningful(input_type: u32) -> bool {
+    match input_type {
+        INPUT_KEY_DOWN | INPUT_KEY_UP | INPUT_MOUSE_ABSOLUTE | INPUT_MOUSE_RELATIVE
+            | INPUT_MOUSE_BUTTON_DOWN | INPUT_MOUSE_BUTTON_UP | INPUT_MOUSE_WHEEL | INPUT_TEXT => true
+        _ => false
+    }
+}
+
+/// The official client pads the event to `(length + 8) / 8 * 8 + 8` bytes before its timestamp.
+/// Keys and absolute moves carry the timestamp a second time in the last padding word.
+priv fn remote_input_message(input_type: u32, body: [u8], timestamp_us: u64) -> NvstEncodedInput requires body.len() <= 65_000 {
+    let twice = input_type == INPUT_KEY_DOWN || input_type == INPUT_KEY_UP || input_type == INPUT_MOUSE_ABSOLUTE
+    let padded = (8 + body.len() + 8) / 8 * 8 + 8
+    let bytes = empty_command(COMMAND_REMOTE_INPUT, 8 + padded + 8)
+    bytes.put_u32_be(4, (4 + padded + 8).to_u32())
+    bytes.put_u32_le(8, INPUT_TIMESTAMPED)
+    bytes.put_u32_be(12, (4 + body.len()).to_u32())
+    bytes.put_u32_le(16, input_type)
+    bytes.copy_from_slice(20, body, 0, body.len())
+    if twice { bytes.put_u64_le(12 + padded - 8, timestamp_us) }
+    bytes.put_u64_le(12 + padded, timestamp_us)
+    NvstEncodedInput {
+        route: if native_input_type_is_motion(input_type) { .ControlPartial } else { .ControlReliable }
+        bytes: move bytes
+        meaningful: input_is_meaningful(input_type)
+    }
+}
+
+pub fn unicode_text_messages(text: protocol.text_input.UnicodeText, timestamp_us: u64) -> Vec<NvstEncodedInput> {
+    text.with_text { s =>
+        let bytes = std.bytes.of_str(s)
+        let messages: Vec<NvstEncodedInput> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + MAX_TEXT_CHUNK_BYTES, bytes.len())
+            while end < bytes.len() && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+            let chunk = bytes[at..end]
+            if 8 + chunk.len() < UNWRAPPED_TEXT_BYTES {
+                messages.push(remote_input_message(INPUT_TEXT, chunk, timestamp_us))
+            } else {
+                messages.push(NvstEncodedInput { route: .ControlReliable, bytes: bare_remote_input(INPUT_TEXT, chunk), meaningful: true })
+            }
+            at = end
+        }
+        messages
+    }
+}
+
+/// One event inside a packet: `start..end`, without the wrapper's marker.
+@derive(Copy)
+struct NativeEvent { start: u64, end: u64, timestamp_us: u64 }
+
+priv fn native_event_length(input_type: u32, remaining: u64) -> u64 fails { NvstInputCodecError } {
+    match input_type {
+        INPUT_HEARTBEAT => 4
+        INPUT_KEY_DOWN | INPUT_KEY_UP | INPUT_MOUSE_BUTTON_DOWN | INPUT_MOUSE_BUTTON_UP => 18
+        INPUT_MOUSE_RELATIVE | INPUT_MOUSE_WHEEL => 22
+        INPUT_MOUSE_ABSOLUTE => 26
+        INPUT_GAMEPAD => GAMEPAD_REPORT_BYTES
+        INPUT_HAPTICS_ENABLED => 6
+        INPUT_LOCK_KEYS_SYNC => 5
+        INPUT_TEXT => remaining
+        INPUT_MOUSE_SETTINGS => 20
+        other => { fail .UnsupportedType(other) }
+    }
+}
+
+fn native_events(packet: [u8], fallback_timestamp_us: u64) -> Vec<NativeEvent> fails { NvstInputCodecError } {
+    if packet.is_empty() { fail .Malformed("empty packet") }
+    if packet[0] == 0x22 {
+        if packet.len() < 5 || std.bytes.load_u32_le(packet, 1) != INPUT_TEXT { fail .Malformed("unknown leading 0x22 packet") }
+        return [NativeEvent { start: 1, end: packet.len(), timestamp_us: fallback_timestamp_us }]
+    }
+    if packet[0] != 0x23 {
+        return [NativeEvent { start: 0, end: packet.len(), timestamp_us: fallback_timestamp_us }]
+    }
+    if packet.len() < 10 { fail .Malformed("short protocol-v3 wrapper") }
+    let timestamp_us = std.bytes.load_u64_be(packet, 1)
+    let events: Vec<NativeEvent> = []
+    let at: u64 = 9
+    while at < packet.len() {
+        let remaining = packet.len() - at
+        let start: u64 = 0
+        let end: u64 = 0
+        match packet[at] {
+            0x22 => {
+                start = at + 1
+                if remaining < 5 { fail .Malformed("short single-event wrapper") }
+                end = start + native_event_length(std.bytes.load_u32_le(packet, start), packet.len() - start)?
+                if end > packet.len() { fail .Malformed("truncated single event") }
+            }
+            0x21 => {
+                if remaining < 3 { fail .Malformed("short length-prefixed wrapper") }
+                start = at + 3
+                end = start + std.bytes.load_u16_be(packet, at + 1).to_u64()
+                if end > packet.len() { fail .Malformed("truncated length-prefixed event") }
+            }
+            0x26 => {
+                if remaining < 7 { fail .Malformed("short partially-reliable wrapper") }
+                if packet[at + 4] != 0x21 { fail .Malformed("missing gamepad payload marker") }
+                start = at + 7
+                end = start + std.bytes.load_u16_be(packet, at + 5).to_u64()
+                if end > packet.len() { fail .Malformed("truncated gamepad event") }
+            }
+            _ => { fail .Malformed("unknown protocol-v3 marker") }
+        }
+        events.push(NativeEvent { start, end, timestamp_us })
+        at = end
+    }
+    events
+}
+
+/// The type of every event long enough to have one.
+pub fn native_input_types(packet: [u8]) -> Vec<u32> fails { NvstInputCodecError } {
+    let types: Vec<u32> = []
+    for event in native_events(packet, 0)? {
+        if event.end - event.start >= 4 { types.push(std.bytes.load_u32_le(packet, event.start)) }
+    }
+    types
+}
+
+/// Whether the packet holds pointer movement and nothing else, so losing it loses no key or button.
+pub fn input_is_motion(packet: [u8]) -> bool {
+    match try native_input_types(packet) {
+        .Ok(types) => {
+            for input_type in types { if !native_input_type_is_motion(input_type) { return false } }
+            !types.is_empty()
+        }
+        .Err(_) => false
+    }
+}
+
+@derive(Copy)
+pub struct NvstInputCodec {
+    gamepad_sequences: [u16; 4] = [0; 4]
+    gamepad_bitmap: Option<u16> = .None
+    /// Slots whose controller is passed through whole, so the plain gamepad must stay out of them.
+    rich_slot_mask: u16 = 0
+    last_gamepad_report: Option<[u8; 38]> = .None
+}
+
+pub fn NvstInputCodec.set_rich_slot_mask(mut c: NvstInputCodec, mask: u16, timestamp_us: u64) -> Vec<NvstEncodedInput> {
+    let encoded: Vec<NvstEncodedInput> = []
+    if c.rich_slot_mask == mask { return encoded }
+    c.rich_slot_mask = mask
+    if c.gamepad_bitmap is .Some(previous) && previous & mask != 0 {
+        c.emit_topology_transition(previous, previous & ~mask, timestamp_us, mut encoded)
+    }
+    encoded
+}
+
+priv fn NvstInputCodec.emit_topology_transition(mut c: NvstInputCodec, previous: u16, filtered: u16, timestamp_us: u64, mut encoded: Vec<NvstEncodedInput>) {
+    for id in 0..GAMEPAD_SLOTS {
+        let bit: u16 = 1u16 << id.to_u16()
+        if previous & bit != 0 && filtered & bit == 0 {
+            let neutral: [u8; 38] = c.last_gamepad_report ?? [0; 38]
+            let bytes = empty_command(COMMAND_GAMEPAD, 10 + GAMEPAD_REPORT_BYTES)
+            bytes[4] = 0x23
+            bytes.put_u64_be(5, timestamp_us)
+            bytes[13] = 0x22
+            for at in 0..GAMEPAD_REPORT_BYTES {
+                if at < 12 || at >= 24 { bytes[14 + at] = neutral[at] }
+            }
+            bytes.put_u16_le(20, id.to_u16())
+            bytes.put_u16_le(22, previous)
+            bytes.put_u64_be(44, timestamp_us)
+            encoded.push(NvstEncodedInput { route: .ControlReliable, bytes: move bytes, meaningful: false })
+        }
+    }
+    for id in 0..GAMEPAD_SLOTS {
+        let bit: u16 = 1u16 << id.to_u16()
+        if filtered & bit == 0 { c.gamepad_sequences[id] = 0 }
+    }
+    c.gamepad_bitmap = .Some(filtered)
+    encoded.push(NvstEncodedInput { route: .ControlReliable, bytes: device_descriptor(timestamp_us, filtered), meaningful: false })
+}
+
+/// On failure the codec may have changed: the caller puts back the copy it took.
+pub fn NvstInputCodec.encode(mut c: NvstInputCodec, packet: [u8], fallback_timestamp_us: u64) -> Vec<NvstEncodedInput> fails { NvstInputCodecError } {
+    let encoded: Vec<NvstEncodedInput> = []
+    for found in native_events(packet, fallback_timestamp_us)? {
+        let event = packet[found.start..found.end]
+        if event.len() < 4 { fail .Malformed("missing input type") }
+        let input_type = std.bytes.load_u32_le(event, 0)
+        match input_type {
+            // The control channel has its own keepalive.
+            INPUT_HEARTBEAT => {}
+            INPUT_KEY_DOWN | INPUT_KEY_UP => {
+                if event.len() < 18 { fail .Malformed("short keyboard packet") }
+                encoded.push(key_message(input_type, std.bytes.load_u16_be(event, 4), std.bytes.load_u16_be(event, 6), std.bytes.load_u64_be(event, 10)))
+            }
+            INPUT_MOUSE_RELATIVE => {
+                if event.len() < 22 { fail .Malformed("short relative mouse packet") }
+                encoded.push(remote_input_message(input_type, [event[4], event[5], event[6], event[7], 0, 0], std.bytes.load_u64_be(event, 14)))
+            }
+            INPUT_MOUSE_ABSOLUTE => {
+                if event.len() < 26 { fail .Malformed("short absolute mouse packet") }
+                let body = [event[4], event[5], event[6], event[7], 0x08, 0, event[10], event[11], event[12], event[13]]
+                encoded.push(remote_input_message(input_type, body, std.bytes.load_u64_be(event, 18)))
+            }
+            INPUT_MOUSE_BUTTON_DOWN | INPUT_MOUSE_BUTTON_UP => {
+                if event.len() < 18 { fail .Malformed("short mouse button packet") }
+                encoded.push(remote_input_message(input_type, [event[4], 0], std.bytes.load_u64_be(event, 10)))
+            }
+            INPUT_MOUSE_WHEEL => {
+                if event.len() < 22 { fail .Malformed("short mouse wheel packet") }
+                encoded.push(remote_input_message(input_type, [event[4], event[5], event[6], event[7], 0, 0], std.bytes.load_u64_be(event, 14)))
+            }
+            INPUT_GAMEPAD => c.encode_gamepad(event, mut encoded)?
+            INPUT_HAPTICS_ENABLED => {
+                if event.len() < 6 { fail .Malformed("short haptics packet") }
+                encoded.push(haptics_state(std.bytes.load_u16_be(event, 4) != 0, found.timestamp_us))
+            }
+            INPUT_LOCK_KEYS_SYNC => {
+                if event.len() < 5 { fail .Malformed("short lock-key sync packet") }
+                encoded.push(remote_input_message(input_type, [event[4]], found.timestamp_us))
+            }
+            INPUT_TEXT => encode_text(event, found.timestamp_us, mut encoded)?
+            INPUT_MOUSE_SETTINGS => {
+                if event.len() < 20 { fail .Malformed("short mouse settings packet") }
+                encoded.push(remote_input_message(input_type, event[4..12], std.bytes.load_u64_be(event, 12)))
+            }
+            other => { fail .UnsupportedType(other) }
+        }
+    }
+    encoded
+}
+
+priv fn NvstInputCodec.encode_gamepad(mut c: NvstInputCodec, event: [u8], mut encoded: Vec<NvstEncodedInput>) fails { NvstInputCodecError } {
+    if event.len() < GAMEPAD_REPORT_BYTES { fail .Malformed("short gamepad packet") }
+    let timestamp = std.bytes.load_u64_le(event, 30)
+    let id = std.bytes.load_u16_le(event, 6).to_u64()
+    if id >= GAMEPAD_SLOTS { fail .Malformed("gamepad id is outside the supported range") }
+    let bit: u16 = 1u16 << id.to_u16()
+    let report: [u8; 38] = [0; 38]
+    for at in 0..GAMEPAD_REPORT_BYTES { report[at] = event[at] }
+    c.last_gamepad_report = .Some(report)
+    let filtered = std.bytes.load_u16_le(event, 8) & ~c.rich_slot_mask
+    if c.gamepad_bitmap != .Some(filtered) {
+        c.emit_topology_transition(c.gamepad_bitmap ?? 0, filtered, timestamp, mut encoded)
+    }
+    if filtered & bit == 0 { return }
+    c.gamepad_sequences[id] = c.gamepad_sequences[id].wrapping_add(1)
+    let bytes = empty_command(COMMAND_GAMEPAD, 16 + GAMEPAD_REPORT_BYTES)
+    bytes[4] = 0x23
+    bytes.put_u64_be(5, timestamp)
+    bytes[13] = 0x26
+    bytes[14] = event[6]
+    bytes.put_u16_be(15, c.gamepad_sequences[id])
+    bytes[17] = 0x21
+    bytes.put_u16_be(18, GAMEPAD_REPORT_BYTES.to_u16())
+    bytes.copy_from_slice(20, event, 0, GAMEPAD_REPORT_BYTES)
+    encoded.push(NvstEncodedInput { route: .InputPartial, bytes: move bytes, meaningful: true })
+}
+
+priv fn key_message(input_type: u32, key: u16, modifiers: u16, timestamp_us: u64) -> NvstEncodedInput {
+    let body: [u8; 14] = [0; 14]
+    body[0] = (key >> 8).to_u8()
+    body[1] = (key & 0xff).to_u8()
+    body[2] = (modifiers >> 8).to_u8()
+    body[3] = (modifiers & 0xff).to_u8()
+    remote_input_message(input_type, body, timestamp_us)
+}
+
+/// A key press and release per character. Only ASCII has keys, so any other byte is refused.
+priv fn encode_text(event: [u8], timestamp_us: u64, mut encoded: Vec<NvstEncodedInput>) fails { NvstInputCodecError } {
+    if event.len() < 5 { fail .Malformed("short text packet") }
+    for character in event[5..] {
+        let .Some(stroke) = text_keystroke(character) else { fail .UnsupportedText }
+        encoded.push(key_message(INPUT_KEY_DOWN, stroke.key, stroke.shift, timestamp_us))
+        encoded.push(key_message(INPUT_KEY_UP, stroke.key, stroke.shift, timestamp_us))
+    }
+}
+
+@derive(Copy)
+struct Keystroke { key: u16, shift: u16 }
+
+priv fn text_keystroke(character: u8) -> Option<Keystroke> {
+    let plain: u16 = match character {
+        c if c >= 'a' && c <= 'z' => c.to_u16() - 32
+        c if c >= '0' && c <= '9' => c.to_u16()
+        ' ' => 0x20, '\t' => 0x09, '\n' | '\r' => 0x0d
+        '-' => 0xbd, '=' => 0xbb, '[' => 0xdb, ']' => 0xdd, '\\' => 0xdc, ';' => 0xba
+        '\'' => 0xde, ',' => 0xbc, '.' => 0xbe, '/' => 0xbf, '`' => 0xc0
+        _ => 0
+    }
+    if plain != 0 { return .Some(Keystroke { key: plain, shift: 0 }) }
+    let shifted: u16 = match character {
+        c if c >= 'A' && c <= 'Z' => c.to_u16()
+        '!' => 0x31, '@' => 0x32, '#' => 0x33, '$' => 0x34, '%' => 0x35, '^' => 0x36, '&' => 0x37, '*' => 0x38
+        '(' => 0x39, ')' => 0x30, '_' => 0xbd, '+' => 0xbb, '{' => 0xdb, '}' => 0xdd, '|' => 0xdc, ':' => 0xba
+        '"' => 0xde, '<' => 0xbc, '>' => 0xbe, '?' => 0xbf, '~' => 0xc0
+        _ => { return .None }
+    }
+    .Some(Keystroke { key: shifted, shift: 1 })
+}
+
+/// What the server was last told is held down.
+pub struct NvstInputHeldState {
+    keys: std.BTreeSet<u16> = std.BTreeSet.new()
+    buttons: std.BTreeSet<u8> = std.BTreeSet.new()
+    gamepad_bitmap: u16 = 0
+    last_gamepad_report: Option<[u8; 38]> = .None
+}
+
+pub fn NvstInputHeldState.record_sent(mut h: NvstInputHeldState, bytes: [u8]) {
+    if bytes.len() < 2 { return }
+    let code = std.bytes.load_u16_le(bytes, 0)
+    if code == COMMAND_REMOTE_INPUT && bytes.len() >= 22 && std.bytes.load_u32_le(bytes, 8) == INPUT_TIMESTAMPED {
+        let key = std.bytes.load_u16_be(bytes, 20)
+        match std.bytes.load_u32_le(bytes, 16) {
+            INPUT_KEY_DOWN => { let _ = h.keys.insert(key) }
+            INPUT_KEY_UP => { let _ = h.keys.remove(key) }
+            INPUT_MOUSE_BUTTON_DOWN => { let _ = h.buttons.insert(bytes[20]) }
+            INPUT_MOUSE_BUTTON_UP => { let _ = h.buttons.remove(bytes[20]) }
+            _ => {}
+        }
+    }
+    if code != COMMAND_GAMEPAD || bytes.len() < 14 { return }
+    if bytes[13] == 0x26 && bytes.len() >= 20 + GAMEPAD_REPORT_BYTES {
+        let report: [u8; 38] = [0; 38]
+        for at in 0..GAMEPAD_REPORT_BYTES { report[at] = bytes[20 + at] }
+        h.gamepad_bitmap = std.bytes.load_u16_le(bytes, 28)
+        h.last_gamepad_report = .Some(report)
+    }
+    if bytes[13] == 0x22 && bytes.len() >= 24 && std.bytes.load_u32_le(bytes, 14) == INPUT_GAMEPAD_TOPOLOGY {
+        h.gamepad_bitmap = std.bytes.load_u16_le(bytes, 22)
+    }
+}
+
+/// The releases that leave nothing held.
+pub fn NvstInputHeldState.neutralize(h: NvstInputHeldState, timestamp_us: u64) -> Vec<NvstEncodedInput> {
+    let messages: Vec<NvstEncodedInput> = []
+    for key in h.keys.to_vec_cloned() { messages.push(key_message(INPUT_KEY_UP, key, 0, timestamp_us)) }
+    for button in h.buttons.to_vec_cloned() { messages.push(remote_input_message(INPUT_MOUSE_BUTTON_UP, [button, 0], timestamp_us)) }
+    if h.gamepad_bitmap != 0 {
+        let codec = NvstInputCodec { last_gamepad_report: h.last_gamepad_report }
+        codec.emit_topology_transition(h.gamepad_bitmap, 0, timestamp_us, mut messages)
+    }
+    messages
+}
+
+/// Sent in this order once the input version is known. Window state 19 is the one the desktop client
+/// announces: with 0 the session looks inactive and the server never reports its cursor.
+pub fn activation_chain(timestamp_us: u64) -> Vec<Vec<u8>> {
+    [
+        enable_input(1, false),
+        device_descriptor(timestamp_us, 0),
+        mouse_cursor_capture(true),
+        remote_cursor_tracking(true),
+        state_change(COMMAND_WINDOW_STATE, 19, 0),
+        state_change(COMMAND_SYSTEM_STATE, 0, 0),
+        enable_input(1, true),
+        haptics_state(true, timestamp_us).bytes,
+    ]
+}
+
+pub fn mouse_cursor_capture(enabled: bool) -> Vec<u8> { control_command(COMMAND_MOUSE_CURSOR_CAPTURE, [if enabled { 1u8 } else { 0u8 }]) }
+pub fn remote_cursor_tracking(enabled: bool) -> Vec<u8> { control_command(COMMAND_TRACK_REMOTE_CURSOR_IMAGE, [if enabled { 1u8 } else { 0u8 }]) }
+
+priv fn haptics_state(enabled: bool, timestamp_us: u64) -> NvstEncodedInput {
+    remote_input_message(INPUT_HAPTICS_ENABLED, [if enabled { 1u8 } else { 0u8 }, 0], timestamp_us)
+}
+
+pub fn control_keepalive(stream_value: u32) -> Vec<u8> {
+    let bytes = empty_command(COMMAND_KEEPALIVE, 4)
+    bytes.put_u32_le(4, stream_value)
+    bytes
+}
+
+/// Three words: the stream, `first` and `second`.
+priv fn three_words(code: u16, first: u32, second: u32) -> Vec<u8> {
+    let bytes = empty_command(code, 12)
+    bytes.put_u32_le(8, first)
+    bytes.put_u32_le(12, second)
+    bytes
+}
+
+priv fn enable_input(counter: u32, enabled: bool) -> Vec<u8> { three_words(COMMAND_ENABLE_INPUT, counter, if enabled { 1 } else { 0 }) }
+priv fn state_change(code: u16, state: u32, frame_number: u32) -> Vec<u8> { three_words(code, state, frame_number) }
+
+priv fn device_descriptor(timestamp_us: u64, bitmap: u16) -> Vec<u8> {
+    let bytes = empty_command(COMMAND_GAMEPAD, 48)
+    bytes[4] = 0x23
+    bytes.put_u64_be(5, timestamp_us)
+    bytes[13] = 0x22
+    bytes.put_u32_le(14, INPUT_GAMEPAD)
+    bytes[18] = 0x1a
+    bytes.put_u16_le(22, bitmap)
+    bytes[24] = 0x14
+    bytes[40] = 0x55
+    bytes
+}

@@ -1,0 +1,371 @@
+/// Transport-wide congestion control feedback
+/// (draft-holmer-rmcat-transport-wide-cc-extensions-01). Counters here are already widened to 64 bits.
+namespace webrtc.rtp
+
+@derive(Copy, Eq)
+pub enum PacketStatus { NotReceived, ReceivedSmallDelta, ReceivedLargeOrNegativeDelta, Unknown }
+
+pub fn PacketStatus.from_bits(v: u16) -> PacketStatus {
+    match v & 3 { 0 => .NotReceived, 1 => .ReceivedSmallDelta, 2 => .ReceivedLargeOrNegativeDelta, _ => .Unknown }
+}
+
+pub fn PacketStatus.bits(s: PacketStatus) -> u16 {
+    match s { .NotReceived => 0, .ReceivedSmallDelta => 1, .ReceivedLargeOrNegativeDelta => 2, .Unknown => 3 }
+}
+
+/// The statuses of some packets in a row. `filled` counts those set in a vector.
+@derive(Copy, Eq)
+pub enum PacketChunk {
+    Run { status: PacketStatus, count: u16 }
+    VectorSingle { bits: u16, filled: u16 }
+    VectorDouble { bits: u16, filled: u16 }
+}
+
+/// Time since the packet before, in steps of 250 us.
+@derive(Copy, Eq)
+pub enum Delta { Small(u8), Large(i16) }
+
+pub fn Delta.byte_len(d: Delta) -> u64 { match d { .Small(_) => 1, .Large(_) => 2 } }
+
+/// One feedback packet: which packets arrived, and when.
+@derive(Eq)
+pub struct Twcc {
+    pub sender_ssrc: Ssrc = Ssrc { value: 0 }
+    pub ssrc: Ssrc = Ssrc { value: 0 }
+    pub base_seq: u16 = 0
+    pub status_count: u16 = 0
+    /// 24 bits, in steps of 64 ms.
+    pub reference_time: u32 = 0
+    pub feedback_count: u8 = 0
+    pub chunks: Vec<PacketChunk> = []
+    pub delta: Vec<Delta> = []
+}
+
+priv const TWCC_HEADER_LEN: u64 = 20
+
+pub fn Twcc.unpadded_len(t: Twcc) -> u64 {
+    let n = TWCC_HEADER_LEN + t.chunks.len() * 2
+    for d in t.delta { n += d.byte_len() }
+    n
+}
+
+pub fn Twcc.length_words(t: Twcc) -> u64 { (t.unpadded_len() + 3) / 4 }
+
+/// Writes behind the 4-byte header at `at`; `len` is the whole length with padding.
+pub fn Twcc.write(t: Twcc, mut b: [u8], at: u64, len: u64) {
+    put_u32(mut b, at + 4, t.sender_ssrc.value)
+    put_u32(mut b, at + 8, t.ssrc.value)
+    put_u16(mut b, at + 12, t.base_seq)
+    put_u16(mut b, at + 14, t.status_count)
+    put_u32(mut b, at + 16, (t.reference_time << 8) | t.feedback_count.to_u32())
+    let p = at + TWCC_HEADER_LEN
+    for c in t.chunks {
+        put_u16(mut b, p, c.wire())
+        p += 2
+    }
+    for d in t.delta {
+        match d {
+            .Small(v) => { b[p] = v }
+            .Large(v) => { put_u16(mut b, p, v.to_u16()) }
+        }
+        p += d.byte_len()
+    }
+    let end = at + len
+    if p < end {
+        let pad = (end - p).to_u8()
+        while p < end {
+            b[p] = 0
+            p += 1
+        }
+        b[end - 1] = pad
+        b[at] |= 32
+    }
+}
+
+pub fn Twcc.parse(b: [u8]) -> Option<Twcc> {
+    if b.len() < 16 { return .None }
+    let t = Twcc {
+        sender_ssrc: get_ssrc(b, 0), ssrc: get_ssrc(b, 4), base_seq: get_u16(b, 8), status_count: get_u16(b, 10)
+        reference_time: std.bytes.load_u24_be(b, 12), feedback_count: b[15]
+    }
+    let at: u64 = 16
+    let covered: u64 = 0
+    while covered < t.status_count.to_u64() {
+        if b.len() - at < 2 { return .None }
+        let c = PacketChunk.from_wire(get_u16(b, at))
+        covered += match c { .Run { count, .. } => count.to_u64(), .VectorSingle { .. } => 14, .VectorDouble { .. } => 7 }
+        t.chunks.push(c)
+        at += 2
+    }
+    for c in t.chunks {
+        match c {
+            .Run { status, count } => {
+                let n = count.to_u64()
+                if status is .ReceivedSmallDelta {
+                    if b.len() - at < n { return .None }
+                    for i in 0..n { t.delta.push(.Small(b[at + i])) }
+                    at += n
+                } else if status is .ReceivedLargeOrNegativeDelta {
+                    if b.len() - at < n * 2 { return .None }
+                    for i in 0..n { t.delta.push(.Large(std.bytes.load_i16_be(b, at + i * 2))) }
+                    // Rust moves on by `n` here, not by the `2 * n` bytes it read.
+                    at += n
+                }
+            }
+            .VectorSingle { bits, .. } => {
+                let n = bits.popcount().to_u64()
+                if b.len() - at < n { return .None }
+                for i in 0..n { t.delta.push(.Small(b[at + i])) }
+                at += n
+            }
+            .VectorDouble { bits, .. } => {
+                for i in 0..7u16 {
+                    match PacketStatus.from_bits(bits >> (12 - i * 2)) {
+                        .ReceivedSmallDelta => {
+                            if b.len() - at < 1 { return .None }
+                            t.delta.push(.Small(b[at]))
+                            at += 1
+                        }
+                        .ReceivedLargeOrNegativeDelta => {
+                            if b.len() - at < 2 { return .None }
+                            t.delta.push(.Large(std.bytes.load_i16_be(b, at)))
+                            at += 2
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    .Some(t)
+}
+
+/// The longest run a chunk takes. Its 13 bits hold one less, so a full run is written wrong, as in Rust.
+priv const MAX_RUN: u16 = 8192
+
+pub fn PacketChunk.from_wire(x: u16) -> PacketChunk {
+    if x & 0x8000 == 0 { return .Run { status: PacketStatus.from_bits(x >> 13), count: x & 0x1FFF } }
+    if x & 0x4000 == 0 { .VectorSingle { bits: x & 0x3FFF, filled: 14 } } else { .VectorDouble { bits: x & 0x3FFF, filled: 7 } }
+}
+
+pub fn PacketChunk.wire(c: PacketChunk) -> u16 {
+    match c {
+        .Run { status, count } => (status.bits() << 13) | count,
+        .VectorSingle { bits, .. } => 0x8000 | bits,
+        .VectorDouble { bits, .. } => 0xC000 | bits,
+    }
+}
+
+/// How many more statuses fit.
+pub fn PacketChunk.free(c: PacketChunk) -> u16 {
+    match c {
+        .Run { count, .. } => MAX_RUN - count,
+        .VectorSingle { filled, .. } => 14 - filled,
+        .VectorDouble { filled, .. } => 7 - filled,
+    }
+}
+
+pub fn PacketChunk.must_be_full(c: PacketChunk) -> bool { !(c is .Run { .. }) }
+
+/// A stretch of packets still to report: some missing ones, or one that arrived.
+@derive(Copy)
+priv enum Interim { Missing(u16), Received { status: PacketStatus, delta: i16 } }
+
+pub fn Interim.status(i: Interim) -> PacketStatus { match i { .Missing(_) => .NotReceived, .Received { status, .. } => status } }
+
+/// Adds as much of `i` as fits and returns how many statuses that was.
+pub fn PacketChunk.append(mut c: PacketChunk, i: Interim) -> u16 {
+    let status = i.status()
+    let n = std.num.min(c.free(), match i { .Missing(count) => count, .Received { .. } => 1 })
+    match c {
+        .Run { status: own, count } => {
+            if own != status { return 0 }
+            c = .Run { status: own, count: count + n }
+        }
+        .VectorSingle { bits, filled } => {
+            if status is .ReceivedLargeOrNegativeDelta { return 0 }
+            c = .VectorSingle { bits: (bits << n) | (if n > 0 { status.bits() } else { 0 }), filled: filled + n }
+        }
+        .VectorDouble { bits, filled } => {
+            c = .VectorDouble { bits: (bits << (n * 2)) | (if n > 0 { status.bits() } else { 0 }), filled: filled + n }
+        }
+    }
+    n
+}
+
+/// How many statuses from the front of `list` an empty chunk of this kind takes. Zero for a vector
+/// that a status it cannot hold would leave half filled.
+pub fn PacketChunk.append_max(empty: PacketChunk, list: [Interim]) -> u16 {
+    let c = empty
+    let stopped = for i in list { if c.free() == 0 || c.append(i) == 0 { break true } } else { false }
+    if c.must_be_full() && c.free() > 0 && stopped { return 0 }
+    empty.free() - c.free()
+}
+
+/// When one packet arrived.
+@derive(Copy)
+priv struct Receipt { seq: u64, time: u64 }
+
+/// The packets received, kept until a report covers them.
+pub struct TwccRecvRegister {
+    /// How many already reported packets to keep, for one that arrives late.
+    priv keep_reported: u64
+    priv queue: Vec<Receipt> = []
+    /// Index of the first packet not reported yet.
+    priv report_from: u64 = 0
+    priv interims: Vec<Interim> = []
+    priv time_start: Option<u64> = .None
+    priv generated_reports: u64 = 0
+    priv base_seq: Option<u64> = .None
+    priv max_seq: u64 = 0
+    priv received: u64 = 0
+    priv expected_prior: u64 = 0
+    priv received_prior: u64 = 0
+}
+
+/// The most packets waiting for a report; then the oldest goes. Rust has no limit here.
+priv const MAX_UNREPORTED: u64 = 65_536
+priv const DROP_AT_ONCE: u64 = 1024
+
+pub fn TwccRecvRegister.new(keep_reported: u64) -> TwccRecvRegister { TwccRecvRegister { keep_reported } }
+
+/// The highest counter still held.
+pub fn TwccRecvRegister.max_seq(r: TwccRecvRegister) -> Option<u64> {
+    if r.queue.is_empty() { .None } else { .Some(r.queue[r.queue.len() - 1].seq) }
+}
+
+/// Notes that the packet with counter `seq` arrived at `time`.
+pub fn TwccRecvRegister.update_seq(mut r: TwccRecvRegister, seq: u64, time: u64) {
+    if r.base_seq.is_none() {
+        r.base_seq = .Some(seq)
+        r.max_seq = seq
+    }
+    r.received += 1
+    if seq > r.max_seq { r.max_seq = seq }
+
+    let at = r.queue.len()
+    while at > 0 && r.queue[at - 1].seq > seq { at -= 1 }
+    if at > 0 && r.queue[at - 1].seq == seq { return }
+    if r.time_start is .Some(start) { if webrtc.since(start, time) >= 8192 * webrtc.NS_PER_MS { return } }
+    if r.queue.len() == MAX_UNREPORTED {
+        if at < DROP_AT_ONCE { return }
+        r.drop_front(DROP_AT_ONCE)
+        at -= DROP_AT_ONCE
+    }
+    let n = r.queue.len()
+    r.queue.push(Receipt { seq, time })
+    r.queue.copy_within(at + 1, at, n - at)
+    r.queue[at] = Receipt { seq, time }
+    if at < r.report_from { r.report_from = at }
+}
+
+pub fn TwccRecvRegister.drop_front(mut r: TwccRecvRegister, n: u64) {
+    let left = r.queue.len() - n
+    r.queue.copy_within(0, n, left)
+    r.queue.truncate(left)
+    r.report_from = if r.report_from > n { r.report_from - n } else { 0 }
+}
+
+pub fn TwccRecvRegister.has_unreported(r: TwccRecvRegister) -> bool { r.queue.len() > r.report_from }
+
+/// The most a chunk with a full vector takes, and the most its last status adds.
+priv const MAX_VECTOR_SIZE: u64 = 2 + 14 + 3
+/// A chunk, one large delta and the padding.
+priv const MIN_RUN_SIZE: u64 = 2 + 2 + 3
+
+/// Reports on as many waiting packets as fit in `max_byte_size` bytes, at most 10000. `.None` when
+/// there is nothing to report. The caller fills in both SSRCs.
+pub fn TwccRecvRegister.build_report(mut r: TwccRecvRegister, max_byte_size: u64) -> Option<Twcc> {
+    if max_byte_size > 10_000 || max_byte_size < TWCC_HEADER_LEN || !r.has_unreported() { return .None }
+    let first = r.queue[r.report_from]
+    let start = r.time_start ?? first.time
+    r.time_start = .Some(start)
+    let reference_time = (webrtc.since(first.time, start) / webrtc.NS_PER_US / 64_000).to_u32()
+    let twcc = Twcc { feedback_count: r.generated_reports.to_u8(), base_seq: first.seq.to_u16(), reference_time }
+    build_interims(r.queue[r.report_from..], start + reference_time.to_u64() * 64 * webrtc.NS_PER_MS, mut r.interims)
+
+    let next: u64 = 0
+    let bytes_left = max_byte_size - TWCC_HEADER_LEN
+    while next < r.interims.len() && bytes_left >= MIN_RUN_SIZE {
+        let waiting = r.interims[next..]
+        let run = PacketChunk.Run { status: waiting[0].status(), count: 0 }
+        let single = PacketChunk.VectorSingle { bits: 0, filled: 0 }
+        let double = PacketChunk.VectorDouble { bits: 0, filled: 0 }
+        let max_run = run.append_max(waiting)
+        let max_single = single.append_max(waiting)
+        let max_double = double.append_max(waiting)
+        let most = std.num.max(max_run, std.num.max(max_single, max_double))
+        let chunk = run
+        let todo = max_run
+        if most != max_run && bytes_left >= MAX_VECTOR_SIZE {
+            chunk = if most == max_single { single } else { double }
+            todo = most
+        }
+        while bytes_left >= MIN_RUN_SIZE && todo > 0 && next < r.interims.len() {
+            let i = r.interims[next]
+            let added = chunk.append(i)
+            todo -= added
+            twcc.status_count += added
+            match i {
+                .Missing(count) => {
+                    if added < count {
+                        r.interims[next] = .Missing(count - added)
+                        break
+                    }
+                }
+                .Received { status, delta } => {
+                    r.report_from += 1
+                    let d: Delta = if status is .ReceivedSmallDelta { .Small(delta.to_u8()) } else { .Large(delta) }
+                    twcc.delta.push(d)
+                    bytes_left -= d.byte_len()
+                }
+            }
+            next += 1
+        }
+        if chunk.must_be_full() { let _ = chunk.append(.Missing(chunk.free())) }
+        twcc.chunks.push(chunk)
+        bytes_left -= 2
+    }
+    if twcc.chunks.is_empty() { return .None }
+    r.generated_reports += 1
+    if r.report_from > r.keep_reported { r.drop_front(r.report_from - r.keep_reported) }
+    .Some(twcc)
+}
+
+/// Lists what lies between the first packet of `queue` and the last one a single report can reach:
+/// within 65535 counters of the first, each 8 seconds or less from the one before.
+priv fn build_interims(queue: [Receipt], base_time: u64, mut out: Vec<Interim>) {
+    out.clear()
+    let last = Receipt { seq: queue[0].seq, time: base_time }
+    for r in queue {
+        if r.seq - queue[0].seq >= 65_535 { return }
+        if r.seq > last.seq {
+            let missing = r.seq - last.seq - 1
+            while missing > 0 {
+                let n = std.num.min(missing, MAX_RUN.to_u64())
+                out.push(.Missing(n.to_u16()))
+                missing -= n
+            }
+        }
+        let late = r.time >= last.time
+        let micros = (if late { r.time - last.time } else { last.time - r.time }) / webrtc.NS_PER_US
+        if micros > (if late { 8_191_750u64 } else { 8_192_000 }) { return }
+        let steps = (micros / 250).to_i32()
+        let status: PacketStatus = if (late || micros == 0) && micros <= 63_750 { .ReceivedSmallDelta } else { .ReceivedLargeOrNegativeDelta }
+        out.push(.Received { status, delta: (if late { steps } else { 0 - steps }).to_i16() })
+        last = r
+    }
+}
+
+/// The share of packets lost since the last call. `.None` when none were expected.
+pub fn TwccRecvRegister.loss(mut r: TwccRecvRegister) -> Option<f32> {
+    let base = r.base_seq?
+    let expected = r.max_seq.wrapping_sub(base).wrapping_add(1)
+    let expected_interval = expected.wrapping_sub(r.expected_prior)
+    r.expected_prior = expected
+    let received_interval = r.received - r.received_prior
+    r.received_prior = r.received
+    if expected_interval == 0 { return .None }
+    let lost = if expected_interval > received_interval { expected_interval - received_interval } else { 0 }
+    .Some(lost.to_f32() / expected_interval.to_f32())
+}

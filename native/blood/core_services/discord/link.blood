@@ -1,0 +1,73 @@
+namespace core_services.discord
+
+/// The byte stream to the Discord app: a Unix socket, or a named pipe on Windows. One of them is set.
+priv linear struct Link {
+    /// Away only while a call uses it.
+    socket: Option<base.net.Stream>
+    pipe: Option<Pipe>
+}
+
+const MAX_READ: u64 = 64 * 1024
+const CLOSED_BY_DISCORD: str = "Discord closed the connection"
+
+/// The first of Discord's ten places that answers.
+priv fn open_link(directories: Vec<str>) -> Option<Link> needs { base.net.Online, std.os.Libc, Sys } {
+    if std.os.target() is .Windows {
+        for index in 0u64..10 {
+            if open_pipe("\\\\?\\pipe\\discord-ipc-$index") is .Some(pipe) { return .Some(Link { socket: .None, pipe: .Some(pipe) }) }
+        }
+        return .None
+    }
+    for directory in directories {
+        for index in 0u64..10 {
+            match move try std.os.unix_connect_nonblocking(core_services.files.join(directory, "discord-ipc-$index")) {
+                .Ok(fd) => {
+                    let remote = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0)
+                    match move try base.net.Stream.wrap(move fd, remote) { .Ok(stream) => return .Some(Link { socket: .Some(move stream), pipe: .None }), .Err(_) => {} }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+priv fn close_link(move link: Link) needs { base.net.Online, Sys } {
+    let Link { socket, pipe } = move link
+    match move socket { .Some(stream) => stream.close(), .None => {} }
+    if pipe is .Some(p) { close_pipe(p) }
+}
+
+/// Puts the socket back after a call.
+priv fn keep(mut link: Link, move stream: base.net.Stream) needs { base.net.Online } {
+    match move std.mem.replace(mut link.socket, .Some(move stream)) { .Some(old) => old.close(), .None => {} }
+}
+
+/// Appends what Discord sent. False when nothing came before `deadline`.
+priv fn read_link(mut link: Link, mut input: std.bytes.Bytes, deadline: base.net.Deadline, stopping: () -> bool) -> bool
+    needs { base.net.Online, Sys } fails { Failure } {
+    if link.pipe is .Some(p) { return read_pipe(p, mut input, deadline, stopping)? }
+    let .Some(stream) = move link.socket.take() else { return false }
+    let read = try stream.read(mut input, MAX_READ, deadline, stopping)
+    keep(mut link, move stream)
+    match read {
+        .Ok(.Data(_)) => true
+        .Ok(.Closed) => fail .Lost(CLOSED_BY_DISCORD)
+        .Err(.TimedOut) | .Err(.Cancelled) => false
+        .Err(error) => fail lost(error)
+    }
+}
+
+priv fn write_link(mut link: Link, bytes: std.bytes.Bytes, deadline: base.net.Deadline, stopping: () -> bool)
+    needs { base.net.Online, Sys } fails { Failure } {
+    if link.pipe is .Some(p) { return write_pipe(p, bytes, deadline, stopping)? }
+    let .Some(stream) = move link.socket.take() else { return }
+    let written = try stream.write_all(bytes, deadline, stopping)
+    keep(mut link, move stream)
+    if written is .Err(error) { fail lost(error) }
+}
+
+priv fn lost(error: base.net.Error) -> Failure {
+    let kind: std.sys.IoKind = match error { .Io(kind) | .Connect(kind) => kind, _ => .WouldBlock }
+    .Lost(core_app.io_text(std.sys.io(kind, "")))
+}

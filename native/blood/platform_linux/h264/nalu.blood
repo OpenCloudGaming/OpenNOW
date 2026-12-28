@@ -1,0 +1,110 @@
+/// Splits an Annex B stream into NAL units.
+namespace platform_linux.h264
+
+@derive(Copy, Eq, Show)
+pub enum NaluType {
+    Unknown
+    Slice
+    SliceDpa
+    SliceDpb
+    SliceDpc
+    SliceIdr
+    Sei
+    Sps
+    Pps
+    AuDelimiter
+    SeqEnd
+    StreamEnd
+    FillerData
+    SpsExt
+    PrefixUnit
+    SubsetSps
+    DepthSps
+    SliceAux
+    SliceExt
+    SliceDepth
+}
+
+priv fn NaluType.from_u8(value: u8) -> NaluType fails { ParseError } {
+    match value {
+        0 => .Unknown,
+        1 => .Slice,
+        2 => .SliceDpa,
+        3 => .SliceDpb,
+        4 => .SliceDpc,
+        5 => .SliceIdr,
+        6 => .Sei,
+        7 => .Sps,
+        8 => .Pps,
+        9 => .AuDelimiter,
+        10 => .SeqEnd,
+        11 => .StreamEnd,
+        12 => .FillerData,
+        13 => .SpsExt,
+        14 => .PrefixUnit,
+        15 => .SubsetSps,
+        16 => .DepthSps,
+        19 => .SliceAux,
+        20 => .SliceExt,
+        21 => .SliceDepth,
+        _ => fail ParseError { message: "Invalid NaluType $value" },
+    }
+}
+
+/// One NAL unit of the stream it was found in.
+@derive(Copy, Eq, Show)
+pub struct Nalu {
+    pub ref_idc: u8
+    pub type_: NaluType
+    /// Where the start code begins, its leading zero byte included.
+    pub start: u64
+    /// Bytes of start code before the header byte.
+    pub offset: u64
+    /// Bytes from the header byte on, without trailing zeros.
+    pub size: u64
+}
+
+pub fn Nalu.is_idr(n: Nalu) -> bool { n.type_ == .SliceIdr }
+
+/// The header byte and everything after it.
+pub fn Nalu.bytes(n: Nalu, stream: [u8]) -> [u8] {
+    stream[n.start + n.offset..n.start + n.offset + n.size]
+}
+
+/// A reader over what follows the header byte.
+pub fn Nalu.payload(n: Nalu, stream: [u8]) -> BitReader {
+    BitReader.new(stream[n.start + n.offset + 1..n.start + n.offset + n.size], true)
+}
+
+/// Where the first `00 00 01` at or after `from` starts.
+priv fn find_start_code(stream: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 2 < stream.len() {
+        // A byte above 1 cannot be part of a start code, so none starts in the last three places.
+        if stream[i + 2] > 1 {
+            i += 3
+        } else if stream[i + 2] == 1 && stream[i] == 0 && stream[i + 1] == 0 {
+            return .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// The first NAL unit at or after `from`.
+pub fn Nalu.next(stream: [u8], from: u64) -> Nalu fails { ParseError } {
+    let .Some(code) = find_start_code(stream, from) else { fail ParseError { message: "No NAL found" } }
+    let begin = code + 3
+    if begin >= stream.len() { fail ParseError { message: "Broken Data" } }
+    let start = if code > 0 && stream[code - 1] == 0 { code - 1 } else { code }
+    let type_ = NaluType.from_u8(stream[begin] & 0x1f)?
+    if type_ == .SliceExt { fail ParseError { message: "Stream contain unsupported/unimplemented NALs" } }
+    let end = find_start_code(stream, begin) ?? stream.len()
+    while end > begin && stream[end - 1] == 0 { end -= 1 }
+    if type_ is .SeqEnd | .StreamEnd { end = begin + 1 }
+    Nalu { ref_idc: (stream[begin] & 0x60) >> 5, type_, start, offset: begin - start, size: end - begin }
+}
+
+/// Where a search for the NAL unit after `n` begins, as cros-codecs leaves its cursor.
+pub fn Nalu.resume(n: Nalu) -> u64 { n.start + n.offset }

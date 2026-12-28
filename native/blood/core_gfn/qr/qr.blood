@@ -1,0 +1,281 @@
+/// QR code encoder that draws the same modules as `qrcode::QrCode::new`: level M, the smallest
+/// version from 1 to 40, mixed segments, and the mask with the lowest penalty.
+namespace core_gfn.qr
+
+/// The text does not fit in a version 40 code.
+@derive(Copy, Eq, Show)
+pub struct TooLong {}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Numeric
+    Alphanumeric
+    Byte
+    Kanji
+}
+
+@derive(Copy, Eq)
+priv struct Segment {
+    mode: Mode
+    begin: u64
+    end: u64
+}
+
+/// One string per row, `1` for a dark module and `0` for a light one.
+pub fn rows(data: [u8]) -> Vec<str> fails { TooLong } {
+    let encoded = encode(data)?
+    draw(codewords(encoded.data, encoded.version), encoded.version)
+}
+
+priv fn character_class(c: u8) -> u64 {
+    match c {
+        0x20 | 0x24 | 0x25 | 0x2a | 0x2b | 0x2d | 0x2e | 0x2f | 0x3a => 1
+        _ if c >= '0' && c <= '9' => 2
+        _ if c >= 'A' && c <= 'Z' => 3
+        _ if c >= 0x81 && c <= 0x9f => 4
+        _ if c >= 0xe0 && c <= 0xea => 5
+        0xeb => 6
+        _ if c == 0x40 || (c >= 0x5b && c <= 0x7e) || c == 0x80 || (c >= 0xa0 && c <= 0xbf) => 7
+        _ if (c >= 0xc0 && c <= 0xdf) || (c >= 0xec && c <= 0xfc) => 8
+        _ => 9
+    }
+}
+
+/// Split the bytes into runs that each fit one mode.
+priv fn parse(data: [u8]) -> Vec<Segment> {
+    let segments: Vec<Segment> = []
+    let state: u64 = 0
+    let begin: u64 = 0
+    for i in 0..=data.len() {
+        let class: u64 = if i == data.len() { 0 } else { character_class(data[i]) }
+        let step = state + class
+        state = NEXT_STATE[step].to_u64()
+        let action = NEXT_ACTION[step]
+        if action == 0 { continue }
+        if action == 5 {
+            if begin + 1 != i {
+                segments.push(Segment { mode: .Kanji, begin, end: i - 1 })
+            }
+            segments.push(Segment { mode: .Byte, begin: i - 1, end: i })
+        } else {
+            let mode: Mode = match action {
+                1 => .Numeric
+                2 => .Alphanumeric
+                3 => .Byte
+                _ => .Kanji
+            }
+            segments.push(Segment { mode, begin, end: i })
+        }
+        begin = i
+    }
+    segments
+}
+
+priv fn length_bits(mode: Mode, version: u64) -> u64 {
+    let sizes: (u64, u64, u64, u64) = if version <= 9 { (10, 9, 8, 8) }
+        else if version <= 26 { (12, 11, 16, 10) }
+        else { (14, 13, 16, 12) }
+    match mode {
+        .Numeric => sizes.0
+        .Alphanumeric => sizes.1
+        .Byte => sizes.2
+        .Kanji => sizes.3
+    }
+}
+
+priv fn encoded_len(segment: Segment, version: u64) -> u64 {
+    let bytes = segment.end - segment.begin
+    let data = match segment.mode {
+        .Numeric => (bytes * 10 + 2) / 3
+        .Alphanumeric => (bytes * 11 + 1) / 2
+        .Byte => bytes * 8
+        .Kanji => bytes / 2 * 13
+    }
+    4 + length_bits(segment.mode, version) + data
+}
+
+/// The narrowest mode that holds both.
+priv fn joined_mode(a: Mode, b: Mode) -> Mode {
+    if a == b { a }
+    else if a is .Byte | .Kanji || b is .Byte | .Kanji { .Byte }
+    else { .Alphanumeric }
+}
+
+/// Join neighbours while one longer segment costs no more than two.
+priv fn optimize(segments: Vec<Segment>, version: u64) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    if segments.is_empty() { return out }
+    let last = segments[0]
+    let last_size = encoded_len(last, version)
+    for i in 1..segments.len() {
+        let segment = segments[i]
+        let size = encoded_len(segment, version)
+        let joined = Segment { mode: joined_mode(last.mode, segment.mode), begin: last.begin, end: segment.end }
+        let joined_size = encoded_len(joined, version)
+        if last_size + size >= joined_size {
+            last = joined
+            last_size = joined_size
+        } else {
+            out.push(last)
+            last = segment
+            last_size = size
+        }
+    }
+    out.push(last)
+    out
+}
+
+priv struct Bits {
+    data: Vec<u8>
+    len: u64
+}
+
+priv fn Bits.push(mut b: Bits, count: u64, value: u64) {
+    for i in 0..count {
+        if b.len % 8 == 0 { b.data.push(0) }
+        let bit = ((value >> (count - 1 - i)) & 1).to_u8()
+        let last = b.data.len() - 1
+        b.data[last] = b.data[last] | (bit << (7 - (b.len % 8).to_u8()))
+        b.len += 1
+    }
+}
+
+priv struct Encoded {
+    data: Vec<u8>
+    version: u64
+}
+
+priv fn encode(data: [u8]) -> Encoded fails { TooLong } {
+    let segments = parse(data)
+    for sizing in [9u64, 26, 40] {
+        let chosen = optimize(segments, sizing)
+        let total: u64 = 0
+        for segment in chosen { total += encoded_len(segment, sizing) }
+        if total > DATA_BITS[sizing - 1].to_u64() { continue }
+        let version: u64 = 1
+        while DATA_BITS[version - 1].to_u64() < total { version += 1 }
+        let bits = Bits { data: [], len: 0 }
+        for segment in chosen { push_segment(mut bits, data, segment, version)? }
+        return Encoded { data: finish(move bits, version)?, version }
+    }
+    fail TooLong {}
+}
+
+priv fn alphanumeric_digit(c: u8) -> u64 {
+    match c {
+        _ if c >= '0' && c <= '9' => (c - '0').to_u64()
+        _ if c >= 'A' && c <= 'Z' => (c - 'A').to_u64() + 10
+        ' ' => 36
+        '$' => 37
+        '%' => 38
+        '*' => 39
+        '+' => 40
+        '-' => 41
+        '.' => 42
+        '/' => 43
+        ':' => 44
+        _ => 0
+    }
+}
+
+priv fn push_segment(mut bits: Bits, data: [u8], segment: Segment, version: u64) fails { TooLong } {
+    let bytes = segment.end - segment.begin
+    let units = if segment.mode is .Kanji { bytes / 2 } else { bytes }
+    let count_bits = length_bits(segment.mode, version)
+    if units >= (1u64 << count_bits) { fail TooLong {} }
+    let indicator: u64 = match segment.mode {
+        .Numeric => 1
+        .Alphanumeric => 2
+        .Byte => 4
+        .Kanji => 8
+    }
+    bits.push(4, indicator)
+    bits.push(count_bits, units)
+    let at = segment.begin
+    while at < segment.end {
+        match segment.mode {
+            .Numeric => {
+                let size = std.num.min<u64>(3, segment.end - at)
+                let value: u64 = 0
+                for i in at..at + size { value = value * 10 + (data[i] - '0').to_u64() }
+                bits.push(size * 3 + 1, value)
+                at += size
+            }
+            .Alphanumeric => {
+                let size = std.num.min<u64>(2, segment.end - at)
+                let value: u64 = 0
+                for i in at..at + size { value = value * 45 + alphanumeric_digit(data[i]) }
+                bits.push(size * 5 + 1, value)
+                at += size
+            }
+            .Byte => {
+                bits.push(8, data[at].to_u64())
+                at += 1
+            }
+            .Kanji => {
+                let code = data[at].to_u64() * 256 + data[at + 1].to_u64()
+                let offset = if code < 0xe040 { code - 0x8140 } else { code - 0xc140 }
+                bits.push(13, (offset >> 8) * 0xc0 + (offset & 0xff))
+                at += 2
+            }
+        }
+    }
+}
+
+/// Close the message and pad it to the version's capacity.
+priv fn finish(move bits: Bits, version: u64) -> Vec<u8> fails { TooLong } {
+    let capacity = DATA_BITS[version - 1].to_u64()
+    if bits.len > capacity { fail TooLong {} }
+    bits.push(std.num.min<u64>(4, capacity - bits.len), 0)
+    let Bits { data, .. } = move bits
+    let padding: u8 = 0xec
+    while data.len() < capacity / 8 {
+        data.push(padding)
+        padding = padding ^ 0xfd
+    }
+    data
+}
+
+priv fn error_code(block: [u8], size: u64) -> Vec<u8> {
+    let work: Vec<u8> = block.to_vec()
+    for _ in 0..size { work.push(0) }
+    let start = POLYNOMIAL_STARTS[size].to_u64()
+    for i in 0..block.len() {
+        let lead = work[i]
+        if lead == 0 { continue }
+        let log = LOG_TABLE[lead].to_u64()
+        for k in 0..size {
+            let at = i + 1 + k
+            work[at] = work[at] ^ EXP_TABLE[(POLYNOMIALS[start + k].to_u64() + log) % 255]
+        }
+    }
+    work.slice(block.len(), block.len() + size)
+}
+
+/// Data blocks, then error correction blocks, each interleaved byte by byte.
+priv fn codewords(data: [u8], version: u64) -> Vec<u8> {
+    let at = (version - 1) * 4
+    let first_size = BLOCKS[at].to_u64()
+    let first_count = BLOCKS[at + 1].to_u64()
+    let second_size = BLOCKS[at + 2].to_u64()
+    let count = first_count + BLOCKS[at + 3].to_u64()
+    let starts: Vec<u64> = []
+    let next: u64 = 0
+    for i in 0..=count {
+        starts.push(next)
+        if i < count { next += if i < first_count { first_size } else { second_size } }
+    }
+    let ec_size = EC_BYTES[version - 1].to_u64()
+    let codes: Vec<Vec<u8>> = []
+    for i in 0..count { codes.push(error_code(data[starts[i]..starts[i + 1]], ec_size)) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len() + count * ec_size)
+    for i in 0..std.num.max<u64>(first_size, second_size) {
+        for b in 0..count {
+            if starts[b] + i < starts[b + 1] { out.push(data[starts[b] + i]) }
+        }
+    }
+    for i in 0..ec_size {
+        for b in 0..count { out.push(codes[b][i]) }
+    }
+    out
+}

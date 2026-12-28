@@ -1,0 +1,171 @@
+/// Loss recovery by reference-picture invalidation, as the GFN client's
+/// `NvstQosManager::updateInvalidationStatus` does it. After a loss that cannot be repaired the
+/// client reports the lost frames, withholds every frame that may refer to them, and resumes on the
+/// first I, intra-refresh or reference-invalidation frame. A keyframe request is the backstop.
+namespace transport
+
+pub const RFI_BACKSTOP_TIMEOUT_NS: u64 = 250_000_000
+const RFI_RETRY_INTERVAL_NS: u64 = 100_000_000
+
+/// Inclusive.
+@derive(Copy, Eq, Show)
+pub struct FrameRange { pub first: u64, pub last: u64 }
+
+/// The half the control channel uses: what to send, and what became of it.
+@derive(Copy)
+pub struct FrameInvalidationFeedback {
+    range: Option<FrameRange> = .None
+    in_flight: bool = false
+    last_sent_at: Option<u64> = .None
+    sent: u64 = 0
+    dropped_frames: u64 = 0
+    recovered_i: u64 = 0
+    recovered_intra_refresh: u64 = 0
+    recovered_ref_pic_i: u64 = 0
+    idr_backstops: u64 = 0
+}
+
+/// A newer range always covers the unsent one, because ranges only grow by merging.
+pub fn FrameInvalidationFeedback.queue(mut f: FrameInvalidationFeedback, range: FrameRange) { f.range = .Some(range) }
+
+pub fn FrameInvalidationFeedback.take(mut f: FrameInvalidationFeedback) -> Option<FrameRange> {
+    let range = f.range
+    f.range = .None
+    f.in_flight = range is .Some(_)
+    range
+}
+
+/// Queues a rejected send again, unless recovery discarded the range while it was in flight.
+pub fn FrameInvalidationFeedback.restore(mut f: FrameInvalidationFeedback, range: FrameRange) {
+    if f.in_flight && f.range is .None { f.range = .Some(range) }
+    f.in_flight = false
+}
+
+pub fn FrameInvalidationFeedback.record_sent(mut f: FrameInvalidationFeedback, now: u64) {
+    if !f.in_flight { return }
+    f.in_flight = false
+    f.last_sent_at = .Some(now)
+    f.sent += 1
+}
+
+priv fn FrameInvalidationFeedback.discard(mut f: FrameInvalidationFeedback) {
+    f.range = .None
+    f.in_flight = false
+    f.last_sent_at = .None
+}
+
+pub fn FrameInvalidationFeedback.stats(f: FrameInvalidationFeedback) -> str {
+    "rfiSent=${f.sent} rfiDropped=${f.dropped_frames} rfiRecoveredI=${f.recovered_i} rfiRecoveredIntraRefresh=${f.recovered_intra_refresh} rfiRecoveredRefPicI=${f.recovered_ref_pic_i} rfiIdrBackstop=${f.idr_backstops}"
+}
+
+/// The half the receiver uses: which assembled frames may reach the decoder.
+@derive(Copy)
+pub struct FrameInvalidation {
+    last_frame: Option<u32> = .None
+    frame_types_known: bool = false
+    pending: Option<FrameRange> = .None
+    active_since: Option<u64> = .None
+    last_retry_at: Option<u64> = .None
+    backstop_requested: bool = false
+}
+
+pub fn FrameInvalidation.reset(mut v: FrameInvalidation, mut feedback: NvstFeedbackState) {
+    feedback.frame_invalidation.discard()
+    v = FrameInvalidation {}
+}
+
+/// Whether invalidation will recover this loss. A stream without frame types needs a keyframe.
+pub fn FrameInvalidation.lose(mut v: FrameInvalidation, now: u64) -> bool {
+    if !v.frame_types_known { return false }
+    if v.active_since is .None { v.active_since = .Some(now) }
+    true
+}
+
+pub fn FrameInvalidation.poll_backstop(mut v: FrameInvalidation, now: u64, cooldown: u64, mut feedback: NvstFeedbackState) {
+    if v.pending is .Some(range) {
+        let retried = v.last_retry_at ?? 0
+        let sent = feedback.frame_invalidation.last_sent_at ?? 0
+        let never = v.last_retry_at is .None && feedback.frame_invalidation.last_sent_at is .None
+        if never || webrtc.since(now, std.num.max(retried, sent)) >= RFI_RETRY_INTERVAL_NS {
+            feedback.frame_invalidation.queue(range)
+            feedback.urgent = true
+            v.last_retry_at = .Some(now)
+        }
+    }
+    if v.active_since is .Some(since) {
+        if webrtc.since(now, since) >= cooldown { v.request_idr_backstop(mut feedback) }
+    }
+}
+
+/// Whether an assembled frame may reach the decoder; sets its `contiguous`. A withheld frame still
+/// counts as received.
+pub fn FrameInvalidation.admit(mut v: FrameInvalidation, mut frame: EncodedVideoAccessUnit, loss_before: bool, now: u64, mut feedback: NvstFeedbackState) -> bool needs { protocol.log.LogSink } {
+    let previous = v.last_frame
+    v.last_frame = .Some(frame.frame_index)
+    v.frame_types_known = frame.frame_type is .Some(_)
+    let frame_gap = if previous is .Some(p) { frame.frame_index > p.saturating_add(1) } else { false }
+    if frame_gap { let _ = v.lose(now) }
+    let invalidating = v.active_since is .Some(_)
+    let .Some(frame_type) = frame.frame_type else {
+        if invalidating { feedback.request_keyframe() }
+        v.clear(mut feedback)
+        frame.contiguous = !loss_before && !invalidating
+        return true
+    }
+    if frame.keyframe || frame_type is .I || frame_type is .IntraRefresh || frame_type is .RefPicI {
+        if invalidating {
+            match frame_type {
+                .IntraRefresh => { feedback.frame_invalidation.recovered_intra_refresh += 1 }
+                .RefPicI => { feedback.frame_invalidation.recovered_ref_pic_i += 1 }
+                _ => { feedback.frame_invalidation.recovered_i += 1 }
+            }
+            let pending = if v.pending is .Some(r) { "Some((${r.first}, ${r.last}))" } else { "None" }
+            protocol.log.log_async("INFO", "nvst-rfi", "recovered frame=${frame.frame_index} type=${frame_type} keyframe=${frame.keyframe} pending=${pending}")
+            v.clear(mut feedback)
+        }
+        frame.contiguous = invalidating || !loss_before
+        return true
+    }
+    if !invalidating {
+        frame.contiguous = !loss_before
+        return true
+    }
+    if loss_before || frame_gap { v.invalidate(previous, frame.frame_index, now, mut feedback) }
+    if frame_type is .Header {
+        frame.contiguous = true
+        return true
+    }
+    feedback.frame_invalidation.dropped_frames += 1
+    false
+}
+
+priv fn FrameInvalidation.invalidate(mut v: FrameInvalidation, previous: Option<u32>, frame_index: u32, now: u64, mut feedback: NvstFeedbackState) {
+    let first = (previous ?? frame_index).to_u64() + 1
+    if first >= frame_index.to_u64() {
+        v.request_idr_backstop(mut feedback)
+        return
+    }
+    let range = FrameRange { first, last: frame_index.to_u64() - 1 }
+    if v.pending is .Some(pending) {
+        range = FrameRange { first: std.num.min(pending.first, range.first), last: std.num.max(pending.last, range.last) }
+    }
+    v.pending = .Some(range)
+    feedback.frame_invalidation.queue(range)
+    feedback.urgent = true
+    v.last_retry_at = .Some(now)
+}
+
+priv fn FrameInvalidation.request_idr_backstop(mut v: FrameInvalidation, mut feedback: NvstFeedbackState) {
+    if v.backstop_requested { return }
+    v.backstop_requested = true
+    feedback.frame_invalidation.idr_backstops += 1
+    feedback.request_keyframe()
+}
+
+priv fn FrameInvalidation.clear(mut v: FrameInvalidation, mut feedback: NvstFeedbackState) {
+    feedback.frame_invalidation.discard()
+    v.pending = .None
+    v.active_since = .None
+    v.last_retry_at = .None
+    v.backstop_requested = false
+}

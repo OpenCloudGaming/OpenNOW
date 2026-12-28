@@ -1,0 +1,76 @@
+/// Which account owns the running cloud session.
+namespace core_gfn.gfn
+
+priv struct ActiveSeatOwner {
+    auth: AuthSession
+    session_id: str
+    last_published_generation: u64
+    allocation_generation: Option<u64>
+}
+
+priv fn session_owner_error() -> ServiceError {
+    ServiceError.new("session_owner_mismatch", "This session is not owned by the current account and provider. Refresh active sessions.")
+}
+
+priv fn capture_owner(auth: AuthSession, generation: u64, session: core_app.json.Value, allocation_generation: Option<u64>) -> ActiveSeatOwner fails { ServiceError } {
+    let session_id = session.index("sessionId").str_or("")
+    if session_id.is_empty() { fail session_owner_error() }
+    ActiveSeatOwner { auth: auth.clone(), session_id, last_published_generation: generation, allocation_generation }
+}
+
+priv fn owns(owner: ActiveSeatOwner, auth: AuthSession, session_id: str) -> bool {
+    owner.session_id == session_id && owner.auth.user.user_id == auth.user.user_id && owner.auth.provider.idp_id == auth.provider.idp_id
+}
+
+/// A session some other process part names, with the account it belongs to.
+@derive(Eq, Show)
+pub struct SessionIdentity {
+    pub session_id: str
+    pub user_id: str
+    pub provider_idp_id: str
+}
+
+/// Reads `sessionId` and `ownerScope`. `shape` is the message when a member is missing or not text,
+/// `bounds` the one when it is empty or too long.
+priv fn session_identity(params: core_app.json.Value, shape: str, bounds: str) -> SessionIdentity fails { ServiceError } {
+    let scope = params.index("ownerScope")
+    let .Some(session_id) = params.index("sessionId").as_str() else { fail ServiceError.invalid(shape) }
+    let .Some(user_id) = scope.index("userId").as_str() else { fail ServiceError.invalid(shape) }
+    let .Some(provider_idp_id) = scope.index("providerIdpId").as_str() else { fail ServiceError.invalid(shape) }
+    if session_id.is_empty() || session_id.len() > 256 || user_id.is_empty() || user_id.len() > 1024
+        || provider_idp_id.is_empty() || provider_idp_id.len() > 1024 { fail ServiceError.invalid(bounds) }
+    SessionIdentity { session_id: session_id.to_owned(), user_id: user_id.to_owned(), provider_idp_id: provider_idp_id.to_owned() }
+}
+
+pub fn session_end_identity(params: core_app.json.Value) -> SessionIdentity fails { ServiceError } {
+    session_identity(params, "Session end requires sessionId and ownerScope", "Invalid ended session identity")?
+}
+
+pub fn reconciliation_identity(params: core_app.json.Value) -> SessionIdentity fails { ServiceError } {
+    let bounds = "Invalid session reconciliation identity"
+    let hint = session_identity(params, "Session reconciliation requires sessionId and ownerScope", bounds)?
+    let id: [u8] = hint.session_id
+    for c in id {
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != '-' && c != '_' { fail ServiceError.invalid(bounds) }
+    }
+    hint
+}
+
+/// The account and sign-in a result belongs to.
+pub fn account_scope(session: AuthSession, generation: u64) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("generation", core_app.json.u64(generation))
+        .with("providerIdpId", core_app.json.string(session.provider.idp_id))
+        .with("userId", core_app.json.string(session.user.user_id))
+        .into_value()
+}
+
+/// `result` marked with its account, and its session, if any, with its owner.
+pub fn scoped_result(move result: core_app.json.Value, session: AuthSession, generation: u64) -> core_app.json.Value {
+    let scope = account_scope(session, generation)
+    result.set("scope", scope.clone())
+    if result.index("session").is_object() {
+        let _ = result.update("session", { owned => owned.set("ownerScope", scope.clone()) })
+    }
+    result
+}

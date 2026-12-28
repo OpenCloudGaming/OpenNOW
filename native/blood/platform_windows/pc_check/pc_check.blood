@@ -1,0 +1,129 @@
+/// The program testers run. It runs every hardware check on their PC and saves a short report. It needs
+/// no Blood, no Clang and no login, and the report holds nothing personal: no names, paths or addresses.
+namespace windows_pc_check
+
+const REPORT_FILE: str = "opennow-windows-check.txt"
+/// The workflow puts the commit here before it builds.
+const COMMIT: str = "unknown"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if !(std.os.target() is .Windows) {
+        std.sys.Stdio.eprintln("This program checks Windows PCs.")
+        return 2
+    }
+    provide { std.Unsafe } { provide { platform_windows.Host, Machine } { check_machine() } }
+}
+
+fn check_machine() -> u8 needs { platform_windows.Host, Machine, std.sys.Stdio, std.sys.Fs } {
+    let report = machine_lines()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let total = platform_windows.HARDWARE_CHECKS.len()
+    for i in 0..total {
+        let check = platform_windows.HARDWARE_CHECKS[i]
+        std.sys.Stdio.eprintln("[${i + 1}/$total] ${check.title()}")
+        // The file already names the check that runs, for when a driver hangs or crashes in it.
+        let _ = save(report, "STOPPED IN  ${check.title()}")
+        report.push(match check.run() {
+            .Pass => {
+                passed += 1
+                "PASS  ${check.title()}"
+            }
+            .Skip { reason } => "SKIP  ${check.title()}: $reason"
+            .Fail { reason } => {
+                failed += 1
+                "FAIL  ${check.title()}: $reason"
+            }
+        })
+    }
+    report.push("")
+    let _ = save(report, "STOPPED IN  the format list")
+    for line in format_lines() { report.push(line.clone()) }
+    let result = "RESULT  $passed passed, $failed failed, ${total - passed - failed} skipped"
+    let saved = save(report, result)
+    std.sys.Stdio.eprintln("\n${std.text.join(report, "\n")}\n$result\n")
+    std.sys.Stdio.eprintln(if saved {
+        "Saved as $REPORT_FILE in the folder this program started in. Please send that file."
+    } else {
+        "The report could not be saved. Please copy the text above and send it."
+    })
+    wait_for_enter()
+    if failed == 0 && saved { 0 } else { 1 }
+}
+
+fn save(report: Vec<str>, last: str) -> bool needs { std.sys.Fs } {
+    let text = "${std.text.join(report, "\r\n")}\r\n$last\r\n"
+    (try std.sys.Fs.write(REPORT_FILE, std.bytes.of_str(text))) is .Ok(_)
+}
+
+/// A double-clicked program loses its window when it ends.
+fn wait_for_enter() needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) { return }
+    std.sys.Stdio.eprintln("Press Enter to close.")
+    let line = std.bytes.Bytes.with_capacity(16)
+    let _ = try std.sys.Stdio.read_in(mut line)
+}
+
+/// `RTL_OSVERSIONINFOW`.
+@derive(Copy) @repr(C)
+struct WindowsVersion {
+    bytes: u32 = 276
+    major: u32 = 0
+    minor: u32 = 0
+    build: u32 = 0
+    platform: u32 = 0
+    service_pack: [u16; 128] = [0; 128]
+}
+
+shareable extern service Machine {
+    @indirect fn windows_version(fp: u64, mut out: WindowsVersion) -> i32;
+}
+
+/// GetVersionEx answers what a program's manifest claims to support. This answers what is installed.
+fn windows_version() -> str needs { platform_windows.Host, Machine } {
+    let library = platform_windows.win.Kernel.load_library(
+        platform_windows.win.wide("ntdll.dll"), 0, platform_windows.win.LOAD_LIBRARY_SEARCH_SYSTEM32,
+    )
+    let address = if library == 0 { 0 } else { platform_windows.win.Kernel.symbol(library, c"RtlGetVersion") }
+    let found = WindowsVersion {}
+    if address == 0 || Machine.windows_version(address, mut found) != 0 { return "unknown" }
+    "${found.major}.${found.minor}.${found.build}"
+}
+
+fn machine_lines() -> Vec<str> needs { platform_windows.Host, Machine } {
+    let processor = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" }
+    let lines: Vec<str> = [
+        "OpenNOW Windows check, $processor program, commit $COMMIT", "Windows ${windows_version()}"
+    ]
+    let gpus: Vec<str> = []
+    match try platform_windows.gpu_names() {
+        .Ok(names) => { gpus = names.clone() }
+        .Err(e) => gpus.push("unknown (${e.message})")
+    }
+    if gpus.is_empty() { lines.push("GPU none") }
+    for i in 0..gpus.len() { lines.push("GPU ${i + 1} ${gpus[i]}${if i == 0 { " (the one checked)" } else { "" }}") }
+    lines.push("")
+    lines
+}
+
+fn format_lines() -> Vec<str> needs { platform_windows.Host } {
+    let lines: Vec<str> = []
+    let apis: [platform_windows.WindowsGraphicsApi; 2] = [.D3d11, .D3d12]
+    for api in apis {
+        let p = platform_windows.WindowsBackend.probe_for(api, .None)
+        let entries: [(str, bool); 15] = [
+            ("H.264", p.h264_hardware_decode), ("H.265", p.h265_hardware_decode), ("AV1", p.av1_hardware_decode)
+            ("H.265 10-bit", p.h265_10bit), ("AV1 10-bit", p.av1_10bit), ("H.265 HDR", p.h265_hdr), ("AV1 HDR", p.av1_hdr)
+            ("H.265 4:4:4", p.h265_444), ("H.265 10-bit 4:4:4", p.h265_10bit_444), ("H.265 HDR 4:4:4", p.h265_hdr_444)
+            ("software H.264", p.h264_software_decode), ("software H.265", p.h265_software_decode)
+            ("software AV1", p.av1_software_decode), ("presentation", p.d3d11_presentation), ("audio", p.wasapi_render)
+        ]
+        let works: Vec<str> = []
+        let missing: Vec<str> = []
+        for (name, supported) in entries { if supported { works.push(name.clone()) } else { missing.push(name.clone()) } }
+        lines.push("$api works: ${std.text.join(works, ", ")}")
+        lines.push("$api missing: ${std.text.join(missing, ", ")}")
+        if p.reason is .Some(reason) { lines.push("$api reason: $reason") }
+    }
+    lines
+}

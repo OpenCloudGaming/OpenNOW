@@ -1,0 +1,199 @@
+/// Store accounts linked to a GFN account: discovery, linking, unlinking and library sync.
+namespace core_app.account_connections
+
+const MAX_STORES: u64 = 128
+
+priv fn provider_definition(provider: str, label: str, sort_order: u64, linking: bool, sync: bool, required: bool) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("provider", core_app.json.string(provider))
+        .with("label", core_app.json.string(label))
+        .with("sortOrder", core_app.json.u64(sort_order))
+        .with("supportsLinking", core_app.json.bool(linking))
+        .with("supportsSync", core_app.json.bool(sync))
+        .with("isRequired", core_app.json.bool(required))
+        .into_value()
+}
+
+priv fn provider_definitions() -> Vec<core_app.json.Value> {
+    [
+        provider_definition("UPLAY", "Ubisoft", 100, true, true, true)
+        provider_definition("BATTLENET", "Battle.net", 101, true, true, true)
+        provider_definition("EPIC", "Epic Games", 104, true, false, true)
+        provider_definition("GAIJIN", "Gaijin.net", 105, true, true, true)
+        provider_definition("GOG", "GOG", 106, true, true, true)
+        provider_definition("STEAM", "Steam", 108, false, true, false)
+        provider_definition("XBOX", "Xbox", 120, true, true, true)
+    ]
+}
+
+/// The providers the server describes, or the built-in list with every action off.
+priv fn context_providers(definitions: core_app.json.Value) -> Vec<core_app.json.Value> {
+    let out: Vec<core_app.json.Value> = []
+    let stores = definitions.index("stores")
+    if stores.index("items").as_array() is .Some(items) {
+        for item in items.view_of() {
+            let .Ok(definition) = try core_gfn.catalog_types.StoreDefinition.read(item) else { continue }
+            let value = definition.connection_definition()
+            value.set("capabilitySource", stores.index("status").to_value())
+            out.push(move value)
+        }
+        return out
+    }
+    for definition in move provider_definitions() {
+        definition.set("capabilitySource", core_app.json.string("fallback"))
+        definition.set("supportsLinking", core_app.json.bool(false))
+        definition.set("supportsSync", core_app.json.bool(false))
+        out.push(move definition)
+    }
+    out
+}
+
+priv fn normalize_provider(value: str) -> str { core_gfn.catalog_types.normalize_store(value) }
+
+priv fn required_provider(params: core_app.json.Value) -> str fails { core_gfn.gfn.ServiceError } {
+    let provider = normalize_provider(params.index("provider").str_or(""))
+    if provider.is_empty() { fail core_gfn.gfn.ServiceError.invalid("A game-account provider is required") }
+    if !provider_definitions().any({ definition => definition.index("provider").is_str(provider) }) {
+        fail core_gfn.gfn.ServiceError.invalid("Unsupported game-account provider")
+    }
+    provider
+}
+
+priv fn ensure_provider_feature(definitions: Vec<core_app.json.Value>, provider: str, feature: str) -> () fails { core_gfn.gfn.ServiceError } {
+    for definition in definitions {
+        if definition.index("provider").is_str(provider) && definition.index(feature).is_true() { return }
+    }
+    fail core_gfn.gfn.ServiceError.invalid("This game-account provider does not support that action")
+}
+
+/// One account entry. The matching store entry marks the connection; its linking data may be null.
+priv fn connection_from_store(definition: core_app.json.Value, store: Option<view core_app.json.Value>, fetched_at: i64) -> core_app.json.Value {
+    let connected = store.is_some()
+    let entry: core_app.json.Value = match store { .Some(found) => found.to_owned(), .None => .Null }
+    let linking = entry.index("accountLinkingData")
+    let sync = linking.index("accountSyncingData")
+    let expires_at: Option<i64> = .None
+    let lifetime: Option<i64> = try std.num.parse_i64(linking.index("expiresIn").str_or(""))
+    if lifetime is .Some(seconds) {
+        // Zero and -1 mean no expiry; any other negative lifetime has already run out.
+        if seconds != 0 && seconds != -1 { expires_at = .Some(fetched_at.saturating_add(seconds.saturating_mul(1000))) }
+    }
+    let expired = connected && definition.index("supportsLinking").is_true() && (expires_at ?? std.i64.MAX) <= fetched_at
+        && expires_at.is_some()
+    let state = sync.index("syncState")
+    let sync_error = connected && definition.index("supportsSync").is_true() && state.is_string() && !state.is_str("SYNC_SUCCESS")
+    let status = if !connected { "not_connected" } else if expired { "expired" } else if sync_error { "sync_error" } else { "connected" }
+    let out = core_app.json.Object.new()
+    for key in ["provider", "label", "sortOrder", "capabilitySource", "features", "accountLinkingMetadata", "supportsLinking", "supportsSync", "isRequired"] {
+        let _ = out.insert(key, definition.index(key).to_value())
+    }
+    out.with("isConnected", core_app.json.bool(connected))
+        .with("status", core_app.json.string(status))
+        .with("displayName", text_or_null(linking.index("userDisplayName")))
+        .with("userIdentifier", text_or_null(linking.index("userIdentifier")))
+        .with("expiresIn", text_or_null(linking.index("expiresIn")))
+        .with("expiresAt", match expires_at { .Some(at) => core_app.json.i64(at), .None => .Null })
+        .with("syncState", text_or_null(state))
+        .with("syncDate", text_or_null(sync.index("syncDate")))
+        .with("syncedGames", core_app.json.i64(sync.index("totalNumberOfSyncedGfnGames").as_i64() ?? 0))
+        .into_value()
+}
+
+priv fn text_or_null(value: core_app.json.Ref) -> core_app.json.Value {
+    if value.is_string() { value.to_value() } else { .Null }
+}
+
+/// What the account list says about a sync that began from `baseline`.
+priv fn observed_sync_phase(baseline: core_app.json.Value, current: Option<view core_app.json.Value>) -> str {
+    let was_connected = baseline.index("isConnected").is_true()
+    let .Some(now) = current else { return if was_connected { "failed" } else { "waiting_remote" } }
+    // A first sync can create the connection late, so only losing one counts as a disconnect.
+    if (was_connected && !now.index("isConnected").is_true()) || now.index("status").is_str("expired") { return "failed" }
+    let state = now.index("syncState").str_or("")
+    let changed_date = match parse_rfc3339(now.index("syncDate").str_or("")) {
+        .Some(date) => match parse_rfc3339(baseline.index("syncDate").str_or("")) { .Some(old) => date > old, .None => true }
+        .None => false
+    }
+    if state == "SYNC_SUCCESS" && changed_date { return "refreshing_library" }
+    if !state.is_empty() && state != "SYNC_SUCCESS"
+        && (changed_date || now.index("syncState").to_value() != baseline.index("syncState").to_value()) {
+        return "failed"
+    }
+    "waiting_remote"
+}
+
+/// A UTC time that orders as chrono's `DateTime` does. A leap second keeps second 59 and carries a
+/// billion extra nanoseconds.
+@derive(Copy, Eq, Ord)
+priv struct Instant {
+    seconds: i64
+    nanos: u32
+}
+
+priv fn number(text: [u8], from: u64, to: u64) -> Option<i64> {
+    if to > text.len() { return .None }
+    let n: i64 = 0
+    for c in text[from..to] {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// `chrono::DateTime::parse_from_rfc3339`.
+priv fn parse_rfc3339(value: str) -> Option<Instant> {
+    let text: [u8] = value
+    if text.len() < 19 { return .None }
+    let year = number(text, 0, 4)?
+    let month = number(text, 5, 7)?
+    let day = number(text, 8, 10)?
+    let hour = number(text, 11, 13)?
+    let minute = number(text, 14, 16)?
+    let second = number(text, 17, 19)?
+    if text[4] != '-' || text[7] != '-' || text[13] != ':' || text[16] != ':' { return .None }
+    if text[10] != 'T' && text[10] != 't' && text[10] != ' ' { return .None }
+    if month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 60 { return .None }
+    let named_month = std.time.Month(month.to_u8())
+    if day > std.time.days_in_month(year.to_i32(), named_month).to_i64() { return .None }
+    let nanos: u32 = 0
+    if second == 60 {
+        second = 59
+        nanos = 1_000_000_000
+    }
+    let at: u64 = 19
+    if at < text.len() && text[at] == '.' {
+        at += 1
+        let from = at
+        let scale: u32 = 100_000_000
+        while at < text.len() && text[at] >= '0' && text[at] <= '9' {
+            nanos += (text[at] - '0').to_u32() * scale
+            scale /= 10
+            at += 1
+        }
+        if at == from { return .None }
+    }
+    let offset = offset_seconds(text[at..])?
+    let date = std.time.Date { year: year.to_i32(), month: named_month, day: std.time.Day(day.to_u8()) }
+    .Some(Instant { seconds: std.time.days_from_civil(date) * 86400 + hour * 3600 + minute * 60 + second - offset, nanos })
+}
+
+/// `Z`, `z`, or a sign and `hh:mm`. The sign may be U+2212.
+priv fn offset_seconds(text: [u8]) -> Option<i64> {
+    if text.len() == 1 && (text[0] == 'Z' || text[0] == 'z') { return .Some(0) }
+    let wide = text.len() == 8 && text[0] == 0xe2 && text[1] == 0x88 && text[2] == 0x92
+    let digits = if wide { text[3..] } else if text.len() == 6 && (text[0] == '+' || text[0] == '-') { text[1..] } else { return .None }
+    let hours = number(digits, 0, 2)?
+    let minutes = number(digits, 3, 5)?
+    if digits[2] != ':' || hours > 23 || minutes > 59 { return .None }
+    let seconds = hours * 3600 + minutes * 60
+    .Some(if text[0] == '+' { seconds } else { -seconds })
+}
+
+/// The token requests carry: the ID token, or the access token without one.
+pub fn session_token(auth: core_gfn.gfn.AuthSession) -> str fails { core_gfn.gfn.ServiceError } {
+    let token = match auth.tokens.id_token { .Some(id) => id.clone(), .None => auth.tokens.access_token.clone() }
+    if token.is_empty() { fail core_gfn.gfn.ServiceError.new("authentication_required", "No authenticated token is available") }
+    token
+}
+
+priv fn random_id() -> str needs { base.crypto.Native } { std.text.to_hex(base.crypto.random_bytes(16)) }

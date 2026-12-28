@@ -1,0 +1,369 @@
+/// SRTP receive and SRTCP send for the raw Mjolnir socket. Keys are scheduled once per session, and
+/// plaintext goes into buffers that [[SrtpReceiver.recycle]] hands back, so a steady stream
+/// allocates nothing per packet.
+namespace transport
+
+const SRTP_KEY_LABEL: u8 = 0x00
+const SRTP_AUTH_LABEL: u8 = 0x01
+const SRTP_SALT_LABEL: u8 = 0x02
+const SRTCP_KEY_LABEL: u8 = 0x03
+const SRTCP_SALT_LABEL: u8 = 0x05
+const SRTCP_ENCRYPTED_FLAG: u32 = 0x8000_0000
+pub const RTCP_SENDER_SSRC: u32 = 0x4f4e_4f57
+const SRTCP_RR_INTERVAL_NS: u64 = 1_000_000_000
+const REPLAY_WINDOW_PACKETS: u64 = 2048
+const REPLAY_WINDOW_WORDS: u64 = 32
+const MAX_SPARE_BUFFERS: u64 = 512
+const CTRL_SET_TAG: i32 = 0x11
+
+/// Master key and salt with the lengths `profile` asks for; [[NvstSrtpMaterial.new]] checks them.
+pub struct NvstSrtpMaterial {
+    pub profile: NvstSrtpProfile
+    priv master_key: Vec<u8>
+    priv master_salt: Vec<u8>
+}
+
+pub fn NvstSrtpMaterial.new(profile: NvstSrtpProfile, move master_key: Vec<u8>, move master_salt: Vec<u8>) -> Option<NvstSrtpMaterial> {
+    if master_key.len() != profile.key_len() || master_salt.len() != profile.salt_len() { return .None }
+    .Some(NvstSrtpMaterial { profile, master_key: move master_key, master_salt: move master_salt })
+}
+
+/// Longer outputs than the profile needs are fine: the extra bytes are never read.
+/// RFC 3711 key derivation: AES-CM over `salt XOR label * 2^48`, shifted left 16 bits.
+priv fn derive(material: NvstSrtpMaterial, label: u8, mut out: [u8]) needs { base.crypto.Native } {
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..material.master_salt.len() { iv[i] = material.master_salt[i] }
+    iv[7] = iv[7] ^ label
+    let zeros: [u8; 32] = [0; 32]
+    let .Ok(cipher) = try base.crypto.AesCtr.new(material.master_key) else { return }
+    cipher.apply(iv, zeros[..out.len()], mut out)
+    base.crypto.AesCtr.release(move cipher)
+}
+
+/// `base.crypto.AesGcm` takes only whole tags and Mjolnir truncates them, so this drives OpenSSL's
+/// cipher context itself. `mac` is used by the AES-CM profiles only.
+pub linear struct SrtpReceiver {
+    priv cipher: base.crypto.CipherCtx
+    priv mac: base.crypto.Hmac
+    priv aead: bool
+    priv salt: [u8; 14]
+    priv tag_len: u64
+    priv replay: ReplayWindow
+    priv spare: Vec<Vec<u8>>
+}
+
+pub fn SrtpReceiver.new(material: NvstSrtpMaterial) -> SrtpReceiver needs { base.crypto.Native } {
+    let key: [u8; 32] = [0; 32]
+    let auth: [u8; 20] = [0; 20]
+    let salt: [u8; 14] = [0; 14]
+    derive(material, SRTP_KEY_LABEL, mut key)
+    derive(material, SRTP_AUTH_LABEL, mut auth)
+    derive(material, SRTP_SALT_LABEL, mut salt)
+    SrtpReceiver.with_session_keys(material.profile, key, auth, salt)
+}
+
+/// Reads the first `profile.key_len()` bytes of `key` and `profile.salt_len()` bytes of `salt`.
+pub fn SrtpReceiver.with_session_keys(profile: NvstSrtpProfile, key: [u8; 32], auth: [u8; 20], salt: [u8; 14]) -> SrtpReceiver needs { base.crypto.Native } {
+    let small = profile.key_len() == 16
+    let kind = if profile.is_gcm() {
+        if small { base.crypto.Native.aes_128_gcm() } else { base.crypto.Native.aes_256_gcm() }
+    } else {
+        if small { base.crypto.Native.aes_128_ctr() } else { base.crypto.Native.aes_256_ctr() }
+    }
+    let cipher = base.crypto.Native.cipher_new()
+    assert base.crypto.Native.cipher_init(cipher, .Some(kind), .None, .Some(key[..profile.key_len()]), .None, 0) == 1
+    SrtpReceiver {
+        cipher
+        mac: base.crypto.Hmac.new(.Sha1, auth)
+        aead: profile.is_gcm()
+        salt
+        tag_len: profile.tag_len()
+        replay: ReplayWindow {}
+        spare: []
+    }
+}
+
+pub fn SrtpReceiver.release(move r: SrtpReceiver) needs { base.crypto.Native } {
+    let SrtpReceiver { cipher, mac, .. } = move r
+    base.crypto.Native.cipher_free(cipher)
+    base.crypto.Hmac.release(move mac)
+}
+
+/// Takes back a packet buffer for the next datagram.
+pub fn SrtpReceiver.recycle(mut r: SrtpReceiver, move buffer: Vec<u8>) {
+    if r.spare.len() < MAX_SPARE_BUFFERS && buffer.cap() > 0 { r.spare.push(move buffer) }
+}
+
+pub fn SrtpReceiver.unprotect(mut r: SrtpReceiver, datagram: [u8]) -> RtpPacket needs { base.crypto.Native } fails { NvstDropReason } {
+    let header = try { RtpHeader.parse(datagram)? } catch { error => fail .MalformedRtp(error) }
+    let index = r.replay.guess_packet_index(header.sequence_number)?
+    if index >> 48 != 0 { fail .ReplayRejected }
+    if datagram.len() < r.tag_len + header.payload_offset { fail .MalformedRtp(.MissingAuthenticationTag) }
+    let end = datagram.len() - r.tag_len
+    let plaintext = r.spare.pop() ?? Vec.with_capacity<u8>(end)
+    plaintext.resize_u8(end, 0)
+    plaintext.copy_from_slice(0, datagram, 0, header.payload_offset)
+    if !r.decrypt(header, index, datagram, end, mut plaintext) {
+        r.recycle(move plaintext)
+        fail .AuthenticationFailed
+    }
+    let refused: Option<NvstDropReason> = try {
+        r.replay.check(index)?
+        let _ = try { header.payload(plaintext)? } catch { error => fail .MalformedRtp(error) }
+        .None
+    } catch { reason => .Some(reason) }
+    if refused is .Some(reason) {
+        r.recycle(move plaintext)
+        fail reason
+    }
+    r.replay.commit(index)
+    RtpPacket { index, header, plaintext: move plaintext, origin: .Authenticated }
+}
+
+/// Checks the tag and writes the payload. On false, `plaintext` holds unauthenticated bytes.
+priv fn SrtpReceiver.decrypt(mut r: SrtpReceiver, header: RtpHeader, index: u64, datagram: [u8], end: u64, mut plaintext: Vec<u8>) -> bool needs { base.crypto.Native } {
+    let at = header.payload_offset
+    let roc = (index >> 16).to_u32()
+    let tag = datagram[end..]
+    let n: i32 = 0
+    if r.aead {
+        let iv = srtp_gcm_iv(r.salt, header.ssrc, roc, header.sequence_number)
+        assert base.crypto.Native.cipher_init(r.cipher, .None, .None, .None, .Some(iv), 0) == 1
+        assert base.crypto.Native.cipher_aad(r.cipher, .None, mut n, datagram[..at], at.to_i32()) == 1
+    } else {
+        let trailer: [u8; 4] = [(roc >> 24).to_u8(), (roc >> 16).to_u8(), (roc >> 8).to_u8(), roc.to_u8()]
+        let expected: [u8; 20] = [0; 20]
+        r.mac.update(datagram[..end])
+        r.mac.update(trailer)
+        r.mac.finish_into(mut expected)
+        if !base.crypto.constant_time_eq(expected[..r.tag_len], tag) { return false }
+        let iv = srtp_aes_cm_iv(r.salt, header.ssrc, index)
+        assert base.crypto.Native.cipher_init(r.cipher, .None, .None, .None, .Some(iv), 0) == 1
+    }
+    if end > at {
+        assert base.crypto.Native.cipher_update(r.cipher, mut plaintext.slice_mut(at, end), mut n, datagram[at..end], (end - at).to_i32()) == 1
+    }
+    if !r.aead { return true }
+    assert base.crypto.Native.cipher_ctrl_in(r.cipher, CTRL_SET_TAG, r.tag_len.to_i32(), tag) == 1
+    let rest: [u8; 16] = [0; 16]
+    let authentic = base.crypto.Native.cipher_final(r.cipher, mut rest, mut n) == 1
+    if !authentic { base.crypto.Native.err_clear() }
+    authentic
+}
+
+pub fn srtp_aes_cm_iv(session_salt: [u8; 14], ssrc: u32, packet_index: u64) -> [u8; 16] {
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..14 { iv[i] = session_salt[i] }
+    for i in 0..4 { iv[4 + i] = iv[4 + i] ^ (ssrc >> (24 - 8 * i.to_u32())).to_u8() }
+    for i in 0..6 { iv[8 + i] = iv[8 + i] ^ (packet_index >> (40 - 8 * i)).to_u8() }
+    iv
+}
+
+pub fn srtp_gcm_iv(session_salt: [u8], ssrc: u32, roc: u32, sequence_number: u16) -> [u8; 12] {
+    let iv = srtcp_gcm_iv(session_salt, ssrc, roc)
+    iv[10] = iv[10] ^ (sequence_number >> 8).to_u8()
+    iv[11] = iv[11] ^ sequence_number.to_u8()
+    iv
+}
+
+/// RFC 7714 9.2: the salt XOR the SSRC at bytes 2..6 and the SRTCP index at 6..10.
+pub fn srtcp_gcm_iv(session_salt: [u8], ssrc: u32, srtcp_index: u32) -> [u8; 12] {
+    let iv: [u8; 12] = [0; 12]
+    for i in 0..12 { iv[i] = session_salt[i] }
+    for i in 0..4 {
+        let shift = 24 - 8 * i.to_u32()
+        iv[2 + i] = iv[2 + i] ^ (ssrc >> shift).to_u8()
+        iv[6 + i] = iv[6 + i] ^ (srtcp_index >> shift).to_u8()
+    }
+    iv
+}
+
+/// Bit N of `seen` records `highest_index - N`, lowest word first.
+pub struct ReplayWindow {
+    priv highest_index: Option<u64> = .None
+    priv seen: [u64; 32] = [0; 32]
+}
+
+/// Compares sequence numbers as plain integers with a half-range threshold, exactly as the Rust does.
+pub fn ReplayWindow.guess_packet_index(w: ReplayWindow, sequence_number: u16) -> u64 fails { NvstDropReason } {
+    let sequence = sequence_number.to_u64()
+    let .Some(highest) = w.highest_index else { return sequence }
+    let roc = highest >> 16
+    let highest_sequence = highest & 0xffff
+    if highest_sequence > sequence + 32_768 {
+        roc += 1
+    } else if sequence > highest_sequence + 32_768 {
+        if roc == 0 { fail .ReplayRejected }
+        roc -= 1
+    }
+    (roc << 16) | sequence
+}
+
+pub fn ReplayWindow.check(w: ReplayWindow, index: u64) fails { NvstDropReason } {
+    let .Some(highest) = w.highest_index else { return }
+    if index > highest { return }
+    let age = highest - index
+    if age >= REPLAY_WINDOW_PACKETS || w.seen[age / 64] & (1u64 << (age % 64)) != 0 { fail .ReplayRejected }
+}
+
+/// Records an index that [[ReplayWindow.check]] accepted.
+pub fn ReplayWindow.commit(mut w: ReplayWindow, index: u64) {
+    let highest = w.highest_index ?? index
+    if index < highest {
+        let age = highest - index
+        w.seen[age / 64] = w.seen[age / 64] | (1u64 << (age % 64))
+        return
+    }
+    let advance = index - highest
+    if advance >= REPLAY_WINDOW_PACKETS {
+        w.seen = [0; 32]
+    } else if advance > 0 {
+        let words = advance / 64
+        let bits = advance % 64
+        if words == 0 {
+            for i in 1..REPLAY_WINDOW_WORDS {
+                let to = REPLAY_WINDOW_WORDS - i
+                w.seen[to] = (w.seen[to] << bits) | (w.seen[to - 1] >> (64 - bits))
+            }
+            w.seen[0] = w.seen[0] << bits
+        }
+        let at = if words == 0 { 0 } else { REPLAY_WINDOW_WORDS }
+        while at > 0 {
+            at -= 1
+            let shifted: u64 = 0
+            if at >= words {
+                shifted = w.seen[at - words] << bits
+                if bits != 0 && at > words { shifted |= w.seen[at - words - 1] >> (64 - bits) }
+            }
+            w.seen[at] = shifted
+        }
+    }
+    w.seen[0] = w.seen[0] | 1
+    w.highest_index = .Some(index)
+}
+
+@derive(Copy, Eq)
+pub struct RtcpReportBlock {
+    pub media_ssrc: u32
+    pub fraction_lost: u8
+    pub cumulative_lost: i32
+    pub highest_sequence: u32
+    pub jitter: u32
+}
+
+/// A plain RTCP Receiver Report (RFC 3550 6.4.1) with one report block. LSR and DLSR stay zero.
+pub fn build_rtcp_receiver_report(sender_ssrc: u32, report: RtcpReportBlock) -> Vec<u8> {
+    let packet: Vec<u8> = Vec.filled(32, 0)
+    packet[0] = 0x81
+    packet[1] = 201
+    packet.put_u16_be(2, 7)
+    packet.put_u32_be(4, sender_ssrc)
+    packet.put_u32_be(8, report.media_ssrc)
+    packet.put_u32_be(12, (report.fraction_lost.to_u32() << 24) | (report.cumulative_lost.to_u32() & 0x00ff_ffff))
+    packet.put_u32_be(16, report.highest_sequence)
+    packet.put_u32_be(20, report.jitter)
+    packet
+}
+
+/// Picture Loss Indication (RFC 4585 6.3.1).
+pub fn build_rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
+    let packet: Vec<u8> = Vec.filled(12, 0)
+    packet[0] = 0x81
+    packet[1] = 206
+    packet.put_u16_be(2, 2)
+    packet.put_u32_be(4, sender_ssrc)
+    packet.put_u32_be(8, media_ssrc)
+    packet
+}
+
+/// Generic NACK (RFC 4585 6.2.1) for a run of missing packets, at most [[MAX_NACK_PACKET_COUNT]] of
+/// them so that a hostile sequence jump cannot make an unbounded message.
+pub fn build_rtcp_nack(sender_ssrc: u32, media_ssrc: u32, first_missing: u64, last_missing: u64) -> Vec<u8> {
+    let packet: Vec<u8> = Vec.filled(12, 0)
+    packet[0] = 0x81
+    packet[1] = 205
+    packet.put_u32_be(4, sender_ssrc)
+    packet.put_u32_be(8, media_ssrc)
+    let entries: u16 = 0
+    if first_missing <= last_missing {
+        let left = std.num.min(last_missing - first_missing + 1, MAX_NACK_PACKET_COUNT)
+        let current = first_missing
+        while left > 0 {
+            let following = std.num.min(left - 1, 16)
+            packet.push_u16_be(current.to_u16())
+            packet.push_u16_be(((1u32 << following.to_u32()) - 1).to_u16())
+            entries += 1
+            left -= following + 1
+            current = current.wrapping_add(17)
+        }
+    }
+    packet.put_u16_be(2, 2 + entries)
+    packet
+}
+
+/// Sends the periodic Receiver Reports that keep the peer's video flowing on the raw socket.
+pub linear struct SrtcpSender {
+    priv cipher: base.crypto.AesGcm
+    priv session_salt: [u8; 14]
+    priv tag_len: u64
+    priv next_index: u32
+    priv last_sent: Option<u64>
+}
+
+/// `None` for the AES-CM profiles, which Mjolnir does not use for feedback.
+pub fn SrtcpSender.new(material: NvstSrtpMaterial) -> Option<SrtcpSender> needs { base.crypto.Native } {
+    let key: [u8; 32] = [0; 32]
+    let salt: [u8; 14] = [0; 14]
+    derive(material, SRTCP_KEY_LABEL, mut key)
+    derive(material, SRTCP_SALT_LABEL, mut salt)
+    SrtcpSender.with_session_keys(material.profile, key, salt)
+}
+
+pub fn SrtcpSender.with_session_keys(profile: NvstSrtpProfile, key: [u8; 32], session_salt: [u8; 14]) -> Option<SrtcpSender> needs { base.crypto.Native } {
+    if !profile.is_gcm() { return .None }
+    let .Ok(cipher) = try base.crypto.AesGcm.new(key[..profile.key_len()]) else { return .None }
+    .Some(SrtcpSender { cipher: move cipher, session_salt, tag_len: profile.tag_len(), next_index: 0, last_sent: .None })
+}
+
+pub fn SrtcpSender.release(move s: SrtcpSender) needs { base.crypto.Native } {
+    let SrtcpSender { cipher, .. } = move s
+    base.crypto.AesGcm.release(move cipher)
+}
+
+/// A report at most once per interval, once there is something to report.
+pub fn SrtcpSender.poll_receiver_report(mut s: SrtcpSender, report: Option<RtcpReportBlock>, now: u64) -> Option<Vec<u8>> needs { base.crypto.Native } {
+    let .Some(block) = report else { return .None }
+    if s.last_sent is .Some(last) {
+        if webrtc.since(now, last) < SRTCP_RR_INTERVAL_NS { return .None }
+    }
+    s.last_sent = .Some(now)
+    let index = s.next_index
+    s.next_index = index.wrapping_add(1)
+    .Some(s.protect(block, index))
+}
+
+/// Mjolnir's own framing: the eight-byte header stays clear, the E bit is also set inside the
+/// report, and the tag also covers a second copy of the first eight ciphertext bytes. Sealing twice
+/// gives that tag, because the associated data does not change the ciphertext.
+pub fn SrtcpSender.protect(mut s: SrtcpSender, report: RtcpReportBlock, srtcp_index: u32) -> Vec<u8> needs { base.crypto.Native } {
+    let packet = build_rtcp_receiver_report(RTCP_SENDER_SSRC, report)
+    let plain: [u8; 24] = [0; 24]
+    for i in 0..24 { plain[i] = packet[8 + i] }
+    plain[0] = plain[0] | 0x80
+    let iv = srtcp_gcm_iv(s.session_salt, RTCP_SENDER_SSRC, srtcp_index)
+    let sealed: [u8; 24] = [0; 24]
+    let tag: [u8; 16] = [0; 16]
+    let none: [u8; 1] = [0; 1]
+    s.cipher.seal_into(iv, none[..0], plain, mut sealed, mut tag)
+    let aad: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        aad[i] = packet[i]
+        aad[8 + i] = sealed[i]
+    }
+    s.cipher.seal_into(iv, aad, plain, mut sealed, mut tag)
+    packet.truncate(8)
+    packet.push_bytes(sealed)
+    packet.push_bytes(tag[..s.tag_len])
+    packet.push_u32_be(SRTCP_ENCRYPTED_FLAG | (srtcp_index & ~SRTCP_ENCRYPTED_FLAG))
+    packet
+}

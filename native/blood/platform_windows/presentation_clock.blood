@@ -1,0 +1,105 @@
+namespace platform_windows
+
+const ARRIVAL_HISTORY: u64 = 120
+const QUEUE_HISTORY: u64 = 3
+const RENDER_HISTORY: u64 = 60
+const PACING_OUTLIER_NS: u64 = 75_000_000
+const PACING_LOG_NS: u64 = 5_000_000_000
+const MAX_CATCH_UP_RATE: f64 = 0.10
+
+/// Spaces decoded frames at the stream's own rhythm. All times are nanoseconds.
+///
+/// It does not use RTP timestamps: H.265 and AV1 can give a small group of frames the same one, so
+/// showing frames as soon as they are decoded makes a 120 fps stream arrive in bursts. A frame that is
+/// late is shown at once and the clock starts again from there.
+struct PresentationClock {
+    nominal: u64
+    arrivals: Vec<u64> = []
+    queued: Vec<u64> = []
+    renders: Vec<u64> = []
+    last_arrival: Option<u64> = .None
+    last_presented: Option<u64> = .None
+    next_deadline: Option<u64> = .None
+    queue_integral: f64 = 0.0
+    last_log: u64
+}
+
+fn PresentationClock.new(frame_duration_100ns: i64, now: u64) -> PresentationClock {
+    PresentationClock { nominal: std.num.max(frame_duration_100ns, 1).to_u64() * 100, last_log: now }
+}
+
+fn PresentationClock.reset(mut c: PresentationClock, frame_duration_100ns: i64, now: u64) {
+    c = PresentationClock.new(frame_duration_100ns, now)
+}
+
+fn PresentationClock.observe_decoded_frame(mut c: PresentationClock, now: u64) {
+    if c.last_arrival is .Some(previous) {
+        let interval = now.saturating_sub(previous)
+        if interval <= PACING_OUTLIER_NS {
+            push_bounded(mut c.arrivals, interval, ARRIVAL_HISTORY)
+        } else {
+            // A loading screen or a recovery gap must not slow the next 120 frames down.
+            c.arrivals = []
+            c.next_deadline = .None
+        }
+    }
+    c.last_arrival = .Some(now)
+}
+
+fn PresentationClock.is_due(c: PresentationClock, now: u64) -> bool { c.time_until_due(now) == 0 }
+
+fn PresentationClock.time_until_due(c: PresentationClock, now: u64) -> u64 { (c.next_deadline ?? 0).saturating_sub(now) }
+
+/// Records that a frame was shown and returns a pacing report every five seconds.
+fn PresentationClock.mark_presented(mut c: PresentationClock, now: u64, queued_frames: u64) -> Option<str> {
+    if c.last_presented is .Some(previous) { push_bounded(mut c.renders, now.saturating_sub(previous), RENDER_HISTORY) }
+    c.last_presented = .Some(now)
+    push_bounded(mut c.queued, queued_frames, QUEUE_HISTORY)
+    let queue_average = average(c.queued)
+    c.queue_integral = std.num.min(c.queue_integral * 0.9 + queue_average, 12.0)
+    let interval = c.controlled_interval(queue_average)
+    let next = (c.next_deadline ?? now) + interval
+    // Hardware decoders often release frames in small bursts. Keeping the old phase while frames are
+    // queued lets the next ones catch up, where starting again would make the lateness permanent. With
+    // an empty queue the clock does start again, so a slow game is never chased.
+    c.next_deadline = .Some(if queued_frames == 0 && next <= now { now + interval } else { next })
+    if now.saturating_sub(c.last_log) < PACING_LOG_NS { return .None }
+    c.last_log = now
+    let observed = average(c.renders)
+    .Some("Adaptive presentation pacing: target=${milliseconds(interval.to_f64())}ms observed=${milliseconds(observed)}ms p99Jitter=${milliseconds(deviation_p99(c.renders, observed.to_u64()).to_f64())}ms queue=${std.text.fmt_f64_fixed_ties_even(queue_average, 2)} arrivalSamples=${c.arrivals.len()}")
+}
+
+/// The time to the next frame. A backlog shortens it by at most a tenth, and it is never shorter than
+/// the stream's frame rate otherwise.
+fn PresentationClock.controlled_interval(c: PresentationClock, queue_average: f64) -> u64 {
+    let nominal = c.nominal.to_f64()
+    let estimated = if c.arrivals.is_empty() { nominal } else {
+        std.num.min(std.num.max(average(c.arrivals), nominal), nominal * 2.0)
+    }
+    let correction = std.num.min(std.num.max(queue_average * 0.10 + c.queue_integral * 0.004, 0.0), 0.30)
+    let least = if queue_average > 0.0 { nominal * (1.0 - MAX_CATCH_UP_RATE) } else { nominal }
+    std.num.max(estimated / (1.0 + correction), least).to_u64()
+}
+
+fn push_bounded(mut values: Vec<u64>, value: u64, capacity: u64) {
+    if values.len() == capacity { values = values.view_of()[1..].to_vec() }
+    values.push(value)
+}
+
+fn average(values: Vec<u64>) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let total: u64 = 0
+    for value in values { total += value }
+    total.to_f64() / values.len().to_f64()
+}
+
+fn milliseconds(ns: f64) -> str { std.text.fmt_f64_fixed_ties_even(ns / 1_000_000.0, 3) }
+
+/// How far the 99th percentile of `values` lies from `center`.
+fn deviation_p99(values: Vec<u64>, center: u64) -> u64 {
+    if values.is_empty() { return 0 }
+    let distances: Vec<u64> = []
+    for value in values { distances.push(if value > center { value - center } else { center - value }) }
+    distances.sort()
+    distances[((values.len() - 1).to_f64() * 0.99).round().to_u64()]
+}

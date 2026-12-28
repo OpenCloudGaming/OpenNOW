@@ -1,0 +1,37 @@
+namespace core_app.device_identity
+
+priv fn scratch() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.new()?)
+}
+
+test "a legacy identity is kept and a damaged one is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        core_app.files.write_synced(core_app.files.join(dir, "accounts.json"), 0o600, "{}")?
+        let original = "a".repeat(64)
+        assert load(dir, { => original.clone() })? == original
+        assert load(dir, { => "b".repeat(64) })? == original
+        core_app.files.write_synced(core_app.files.join(dir, "device-identity.json"), 0o600, "broken")?
+        assert (try load(dir, { => "c".repeat(64) })).is_err()
+    }
+}
+
+priv fn load_fresh(dir: str) -> str needs { std.sys.Fs, base.crypto.Native } {
+    match try load(dir, { => "legacy" }) { .Ok(id) => id.clone(), .Err(e) => "failed: ${e.message}" }
+}
+
+test "first starts at the same time choose one identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, base.crypto.Native, std.tasks.PoolTasks } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let ids: Vec<str> = []
+        scope {
+            let workers: Vec<std.tasks.Task<str, std.tasks.NoError>> = []
+            for _ in 0..8u64 { workers.push_linear(fork { load_fresh(dir) }) }
+            Vec.drain_with(move workers) { move task => ids.push(std.tasks.Task.join_ok(move task)) }
+        }
+        assert ids.len() == 8
+        for id in ids { assert id == ids[0] && id.len() == 64 }
+    }
+}

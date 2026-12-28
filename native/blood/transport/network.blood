@@ -1,0 +1,21 @@
+/// Recognises tunnels by name, because a VPN needs smaller video packets.
+namespace transport
+
+/// `name` is what the system shows for the adapter: the interface name on Linux and macOS, the
+/// driver's description on Windows.
+fn known_vpn_adapter(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for marker in ["cloudflarewarp", "cloudflare warp", "wireguard", "wintun", "tap-windows", "openvpn", "tailscale", "zerotier", "nordlynx"] {
+        if std.text.contains(lower, marker) { return true }
+    }
+    false
+}
+
+/// Whether `name` is `prefix` followed by a number.
+fn numbered_interface(name: str, prefix: str) -> bool {
+    if name.len() <= prefix.len() || !std.text.starts_with(name, prefix) { return false }
+    for at in prefix.len()..name.len() {
+        if name.byte(at) < '0' || name.byte(at) > '9' { return false }
+    }
+    true
+}

@@ -1,0 +1,219 @@
+/// The people to thank: contributors from the GitHub API and supporters from the sponsors page.
+namespace core_services.thanks
+
+const CONTRIBUTORS_URL: str = "https://api.github.com/repos/OpenCloudGaming/OpenNOW/contributors?per_page=100"
+const SUPPORTERS_URL: str = "https://github.com/sponsors/zortos293"
+const MAXIMUM_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
+const MAXIMUM_SUPPORTERS: u64 = 100
+
+pub struct ThanksService { priv client: base.http.Client }
+
+pub fn ThanksService.new() -> ThanksService needs { base.net.Online, std.sys.Env } fails { core_app.Failure } {
+    let options = base.http.Options {
+        connect_timeout: .Some(std.time.seconds(8))
+        timeout: .Some(std.time.seconds(8))
+        idle_timeout: std.time.seconds(30)
+    }
+    ThanksService { client: base.http.Client.new(options) catch { error => fail core_app.Failure.new(error.message()) } }
+}
+
+pub fn ThanksService.release(move t: ThanksService) needs { base.net.Online } {
+    let ThanksService { client } = move t
+    base.http.Client.release(move client)
+}
+
+/// Both lists, with an error beside each that could not be loaded.
+pub fn ThanksService.data(t: ThanksService) -> core_app.json.Value needs { base.net.Online, std.tasks.Tasks } {
+    data_from(t, CONTRIBUTORS_URL, SUPPORTERS_URL)
+}
+
+priv fn data_from(t: ThanksService, contributors_url: str, supporters_url: str) -> core_app.json.Value
+    needs { base.net.Online, std.tasks.Tasks } {
+    let (contributors, supporters) = scope {
+        let loading = fork { try contributors_at(t, contributors_url) }
+        let supporters = try supporters_at(t, supporters_url)
+        (std.tasks.Task.join_ok(move loading), supporters)
+    }
+    let result = core_app.json.Object.new()
+    match move contributors {
+        .Ok(found) => result.put("contributors", core_app.json.array(move found))
+        .Err(e) => {
+            result.put("contributors", core_app.json.empty_array())
+            result.put("contributorsError", core_app.json.string(e.message))
+        }
+    }
+    match move supporters {
+        .Ok(found) => result.put("supporters", core_app.json.array(move found))
+        .Err(e) => {
+            result.put("supporters", core_app.json.array([custom_supporter()]))
+            result.put("supportersError", core_app.json.string(e.message))
+        }
+    }
+    result.into_value()
+}
+
+/// The body at `url`. `what` and `source` name it in failures.
+priv fn load(t: ThanksService, url: str, accept: str, what: str, source: str) -> str needs { base.net.Online } fails { core_app.Failure } {
+    let request = base.http.Request.get(url)
+    request.header("accept", accept)
+    request.header("user-agent", "OpenNOW-DesktopClient")
+    let response = t.client.send(request) catch { _ => fail core_app.Failure.new("Unable to load $what right now") }
+    let status = response.status
+    if !response.is_success() || (response.content_length() ?? 0) > MAXIMUM_RESPONSE_BYTES {
+        base.http.Response.release(move response)
+        fail core_app.Failure.new("$source request failed ($status)")
+    }
+    base.http.Response.text(move response) catch { _ => fail core_app.Failure.new("$source response was invalid") }
+}
+
+priv fn contributors_at(t: ThanksService, url: str) -> Vec<core_app.json.Value> needs { base.net.Online } fails { core_app.Failure } {
+    parse_contributors(load(t, url, "application/vnd.github+json", "contributors", "GitHub contributors")?)?
+}
+
+priv fn supporters_at(t: ThanksService, url: str) -> Vec<core_app.json.Value> needs { base.net.Online } fails { core_app.Failure } {
+    let html = load(t, url, "text/html,application/xhtml+xml", "supporters", "GitHub sponsors")?
+    merge_supporters(parse_supporters(html))
+}
+
+/// The people in a contributors answer, most contributions first.
+pub fn parse_contributors(text: str) -> Vec<core_app.json.Value> fails { core_app.Failure } {
+    let parsed: Option<core_app.json.Value> = try core_app.json.parse_str(text)
+    let entries = (parsed ?? .Null).into_array() ?? fail core_app.Failure.new("GitHub contributors response was invalid")
+    let people: Vec<core_app.json.Value> = []
+    for entry in entries {
+        if !is_contributor(entry) { fail core_app.Failure.new("GitHub contributors response was invalid") }
+        if normalize_contributor(entry) is .Some(person) { people.push(person.clone()) }
+    }
+    people.sort_by({ a, b =>
+        let order = (b.index("contributions").as_u64() ?? 0).cmp(a.index("contributions").as_u64() ?? 0)
+        if order is .Equal { a.index("login").str_or("").cmp(b.index("login").str_or("")) } else { order }
+    })
+    people
+}
+
+/// Whether every field present has the type GitHub gives it.
+priv fn is_contributor(entry: core_app.json.Value) -> bool {
+    for key in ["login", "avatar_url", "html_url", "type"] {
+        if !entry.index(key).is_null() && !entry.index(key).is_string() { return false }
+    }
+    let count = entry.index("contributions")
+    entry.is_object() && (count.is_null() || count.as_u64().is_some())
+}
+
+/// `.None` for bots, coding agents and entries with an untrusted URL.
+priv fn normalize_contributor(entry: core_app.json.Value) -> Option<core_app.json.Value> {
+    let login = core_services.text.trim(entry.index("login").str_or("")).to_owned()
+    let avatar = trusted_github_url(entry.index("avatar_url").str_or(""))?
+    let profile = trusted_github_url(entry.index("html_url").str_or(""))?
+    if login.is_empty() || login.ends_with("[bot]") || entry.index("type").is_str("Bot") { return .None }
+    for agent in ["copilot", "claude", "cappy"] { if core_services.text.contains_fold(login, agent, 0) { return .None } }
+    .Some(core_app.json.Object.new()
+        .with("login", core_app.json.string(login))
+        .with("avatarUrl", core_app.json.string(avatar))
+        .with("profileUrl", core_app.json.string(profile))
+        .with("contributions", core_app.json.u64(entry.index("contributions").as_u64() ?? 0))
+        .into_value())
+}
+
+priv struct Pattern {
+    program: regex.Pike
+    work: regex.PikeWork
+}
+
+priv fn Pattern.new(text: str) -> Pattern {
+    let compiled = try regex.pike_unicode(text)
+    let .Ok(program) = move compiled else {
+        assert false
+        return Pattern.new("")
+    }
+    let work = program.work()
+    Pattern { program: move program, work: move work }
+}
+
+/// The first match at or after byte `from`.
+priv fn Pattern.next(mut p: Pattern, text: str, from: u64) -> Option<regex.Captures> {
+    regex.captures_bytes(p.program, mut p.work, text, from)
+}
+
+/// The sponsors shown on a GitHub sponsors page.
+pub fn parse_supporters(html: str) -> Vec<core_app.json.Value> {
+    let entry = Pattern.new("(?is)<div class=\"d-flex mb-1 mr-1\"[^>]*>(.*?)</div>")
+    let image = Pattern.new("(?is)<img[^>]+(?:alt|aria-label)=\"([^\"]*)\"[^>]*src=\"([^\"]+)\"")
+    let link = Pattern.new("(?is)<a[^>]+href=\"([^\"]+)\"")
+    let people: Vec<core_app.json.Value> = []
+    let at: u64 = 0
+    while people.len() < MAXIMUM_SUPPORTERS {
+        let .Some(found) = entry.next(html, at) else { break }
+        at = (found.group(0) ?? (0, html.len())).1
+        let body = (found.text(html, 1) ?? "")
+        let private = core_services.text.contains_fold(body, "private sponsor", 0)
+        let name = ""
+        let avatar: Option<str> = .None
+        if image.next(body, 0) is .Some(shown) {
+            name = decode_html(shown.text(body, 1) ?? "")
+            while name.starts_with("@") { name = name[1..].clone() }
+            name = core_services.text.trim(name).to_owned()
+            avatar = normalize_github_url(shown.text(body, 2) ?? "")
+        }
+        let profile: Option<str> = .None
+        if !private { if link.next(body, 0) is .Some(target) { profile = normalize_github_url(target.text(body, 1) ?? "") } }
+        people.push(core_app.json.Object.new()
+            .with("name", core_app.json.string(if private || name.is_empty() { "Private" } else { name }))
+            .with("avatarUrl", core_app.json.opt_string(avatar))
+            .with("profileUrl", core_app.json.opt_string(profile))
+            .with("isPrivate", core_app.json.bool(private || profile.is_none()))
+            .with("source", core_app.json.string(if private { "private" } else { "github" }))
+            .into_value())
+    }
+    people
+}
+
+/// Adds the supporters from elsewhere and drops repeated profiles and names.
+pub fn merge_supporters(found: Vec<core_app.json.Value>) -> Vec<core_app.json.Value> {
+    let people: Vec<core_app.json.Value> = [custom_supporter()]
+    let seen: Vec<str> = [supporter_key(people[0])]
+    for person in found {
+        let key = supporter_key(person)
+        if seen.contains(key) { continue }
+        seen.push(key)
+        people.push(person.clone())
+    }
+    people
+}
+
+priv fn supporter_key(person: core_app.json.Value) -> str {
+    let profile = person.index("profileUrl")
+    if profile.is_string() { return "profile:${std.text.ascii_lower_str(profile.str_or(""))}" }
+    "name:${std.text.ascii_lower_str(person.index("name").str_or(""))}|private:${person.index("isPrivate").is_true()}"
+}
+
+priv fn custom_supporter() -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("name", core_app.json.string("DarkevilPT"))
+        .with("avatarUrl", core_app.json.string("https://github.com/DarkevilPT.png?size=96"))
+        .with("profileUrl", core_app.json.string("https://github.com/DarkevilPT"))
+        .with("isPrivate", core_app.json.bool(false))
+        .with("source", core_app.json.string("custom"))
+        .into_value()
+}
+
+priv fn normalize_github_url(value: str) -> Option<str> {
+    let text = decode_html(core_services.text.trim(value).to_owned())
+    if text.starts_with("//") { return trusted_github_url("https:$text") }
+    trusted_github_url(if text.starts_with("/") { "https://github.com$text" } else { text })
+}
+
+/// The URL as a browser writes it, if it is an HTTPS address of GitHub or its image hosts.
+priv fn trusted_github_url(value: str) -> Option<str> {
+    let url: Option<std.url.Url> = try std.url.parse(value)
+    let parsed = url?
+    if parsed.scheme != "https" { return .None }
+    match parsed.host {
+        "github.com" | "avatars.githubusercontent.com" | "user-images.githubusercontent.com" => .Some(parsed.href())
+        _ => .None
+    }
+}
+
+priv fn decode_html(value: str) -> str {
+    value.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
+}

@@ -1,0 +1,137 @@
+/// Compressed video on its way to the Windows decoder, which only exists once Qt first draws.
+namespace platform
+
+priv const CLOCK_HISTORY: u64 = 120
+
+/// How one compressed frame was taken in.
+@derive(Copy, Eq, Show)
+struct D3d11Admit {
+    queued: bool
+    dropped: u64
+    needs_graphics: bool
+    /// The queue still holds the keyframe in front of a dropped delta, so a request now would evict it.
+    preserved_keyframe: bool
+}
+
+/// Its lock is never held during decoding or drawing, so a slow decode step cannot fill the queue behind it.
+linear struct D3d11Submission {
+    pending: std.VecDeque<platform_windows.EncodedVideoFrame>
+    /// Empty while there is no decoder.
+    submitter: Vec<platform_windows.D3d11FrameSubmitter>
+    gap: platform_windows.ReferenceGap = .Intact
+}
+
+fn D3d11Submission.new() -> D3d11Submission {
+    D3d11Submission {
+        pending: std.VecDeque.with_capacity<platform_windows.EncodedVideoFrame>(platform_windows.ADAPTIVE_VIDEO_QUEUE_CAPACITY)
+        submitter: Vec.new_linear<platform_windows.D3d11FrameSubmitter>()
+    }
+}
+
+fn D3d11Submission.release(move s: D3d11Submission) {
+    let D3d11Submission { submitter, .. } = move s
+    submitter.drain_with { move old => old.release() }
+}
+
+/// Forgets the frames and the decoder's queue. Later frames wait here for the next decoder.
+fn D3d11Submission.reset(mut s: D3d11Submission) {
+    s.pending.clear()
+    std.mem.replace(mut s.submitter, Vec.new_linear<platform_windows.D3d11FrameSubmitter>()).drain_with { move old => old.release() }
+}
+
+fn D3d11Submission.holds_keyframe(s: D3d11Submission) -> bool {
+    if s.submitter.len() != 0 { return s.submitter[0].holds_keyframe() }
+    for at in 0..s.pending.len() { if s.pending.get(at) is .Some(queued) && queued.key_frame { return true } }
+    false
+}
+
+/// Queues one access unit, or drops it when a frame it depends on was lost.
+fn D3d11Submission.push(mut s: D3d11Submission, move frame: platform_windows.EncodedVideoFrame) -> D3d11Admit fails { platform_windows.BackendError } {
+    let key_frame = frame.key_frame
+    let needs_graphics = s.submitter.len() == 0
+    let holds = s.gap == .BehindQueuedKeyframe && s.holds_keyframe()
+    if s.gap.admit(key_frame, || holds) != .Admit {
+        return D3d11Admit { queued: false, dropped: 1, needs_graphics, preserved_keyframe: s.gap == .BehindQueuedKeyframe }
+    }
+    if needs_graphics { return s.hold(move frame) }
+    match s.submitter[0].submit_video(move frame)? {
+        .Queued | .Paused => D3d11Admit { queued: true, dropped: 0, needs_graphics, preserved_keyframe: false },
+        .Backpressured => {
+            s.gap.record(.PreserveQueuedKeyframe)
+            D3d11Admit { queued: false, dropped: 1, needs_graphics, preserved_keyframe: true }
+        }
+        .DroppedOldest => {
+            let dropped = platform_windows.ADAPTIVE_VIDEO_QUEUE_CAPACITY + if key_frame { 0 } else { 1 }
+            if !key_frame { s.gap.record(.DiscardChain { dropped }) }
+            D3d11Admit { queued: key_frame, dropped, needs_graphics, preserved_keyframe: false }
+        }
+    }
+}
+
+priv fn D3d11Submission.hold(mut s: D3d11Submission, move frame: platform_windows.EncodedVideoFrame) -> D3d11Admit {
+    let admitted = platform_windows.admit_compressed_frame(s.pending.len(), platform_windows.ADAPTIVE_VIDEO_QUEUE_CAPACITY, frame.key_frame, s.holds_keyframe())
+    s.gap.record(admitted)
+    let (queued, dropped) = match admitted {
+        .Append => (true, 0u64),
+        .ReplaceWithKeyframe { dropped } => {
+            s.pending.clear()
+            (true, dropped)
+        }
+        .PreserveQueuedKeyframe => (false, 1u64),
+        .DiscardChain { dropped } => {
+            s.pending.clear()
+            (false, dropped)
+        }
+    }
+    if queued { s.pending.push_back(move frame) }
+    D3d11Admit { queued, dropped, needs_graphics: true, preserved_keyframe: admitted is .PreserveQueuedKeyframe }
+}
+
+/// Hands the waiting frames to a new decoder, and answers how many it lost. After one refusal the rest go
+/// too, because they depend on it.
+fn D3d11Submission.install(mut s: D3d11Submission, move submitter: platform_windows.D3d11FrameSubmitter) -> u64 fails { platform_windows.BackendError } {
+    errdefer submitter.release()
+    let dropped: u64 = 0
+    while s.pending.pop_front() is .Some(frame) {
+        if submitter.submit_video(move frame)? is .DroppedOldest | .Backpressured {
+            dropped = platform_windows.ADAPTIVE_VIDEO_QUEUE_CAPACITY + 1
+            s.pending.clear()
+        }
+    }
+    s.submitter.push_linear(move submitter)
+    dropped
+}
+
+/// How long each frame lasts, from the sender's timestamps. The negotiated frame rate is only a guess for
+/// the first one.
+struct AdaptiveSampleClock {
+    previous: Option<i64> = .None
+    nominal: i64
+    recent: std.VecDeque<i64>
+}
+
+fn AdaptiveSampleClock.new(maximum_fps: u32) -> AdaptiveSampleClock {
+    AdaptiveSampleClock { nominal: 10_000_000 / std.num.max(maximum_fps, 1).to_i64(), recent: std.VecDeque.with_capacity<i64>(CLOCK_HISTORY) }
+}
+
+fn AdaptiveSampleClock.observe(mut c: AdaptiveSampleClock, timestamp_100ns: i64) -> i64 {
+    let previous = c.previous
+    c.previous = .Some(timestamp_100ns)
+    if previous is .Some(before) && timestamp_100ns > before {
+        if c.recent.len() == CLOCK_HISTORY { let _ = c.recent.pop_front() }
+        c.recent.push_back(timestamp_100ns - before)
+        return timestamp_100ns - before
+    }
+    if c.recent.is_empty() { return c.nominal }
+    let total: i64 = 0
+    for at in 0..c.recent.len() { if c.recent.get(at) is .Some(lasted) { total += lasted } }
+    total / c.recent.len().to_i64()
+}
+
+fn media_timestamp_100ns(timestamp: u64, clock_rate_hz: u32) -> i64 {
+    if clock_rate_hz == 0 { return 0 }
+    let rate = clock_rate_hz.to_u64()
+    let seconds = timestamp / rate
+    if seconds >= 922_337_203_685 { return i64.MAX }
+    (seconds * 10_000_000 + timestamp % rate * 10_000_000 / rate).to_i64()
+}

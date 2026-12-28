@@ -1,0 +1,216 @@
+/// DTLS 1.2 over memory buffers: OpenSSL's calls and constants, with no policy.
+namespace webrtc
+
+priv const DTLS_1_2: i64 = 0xFEFD
+priv const CTRL_MTU: i32 = 17
+priv const CTRL_READ_AHEAD: i32 = 41
+priv const CTRL_SESSION_CACHE: i32 = 44
+priv const CTRL_DTLS_TIMEOUT: i32 = 73
+priv const CTRL_DTLS_HANDLE_TIMEOUT: i32 = 74
+priv const CTRL_GROUPS: i32 = 92
+priv const CTRL_EXTENDED_MASTER_SECRET: i32 = 122
+priv const CTRL_MIN_VERSION: i32 = 123
+priv const CTRL_MAX_VERSION: i32 = 124
+priv const CTRL_BIO_EMPTY_RESULT: i32 = 130
+/// `SSL_OP_NO_QUERY_MTU | SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION`.
+priv const SSL_OPTIONS: u64 = 0x1000 | 0x4000 | 0x4000_0000
+/// `SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`.
+priv const VERIFY_MODE: i32 = 1 | 2
+priv const SSL_WANT_READ: i32 = 2
+priv const SSL_WANT_WRITE: i32 = 3
+priv const SSL_ZERO_RETURN: i32 = 6
+priv const KEY_EC: i32 = 408
+priv const CURVE_P256: i32 = 415
+priv const NAMED_CURVE: i32 = 1
+priv const UTF8_TEXT: i32 = 0x1000
+priv const CERT_SECONDS: i64 = 365 * 24 * 3600
+
+/// The connection owns both buffers.
+@derive(Copy) priv struct DtlsRaw { ssl: Ssl, input: Bio, output: Bio }
+
+priv enum DtlsStep { Done, Waiting, Closed, Failed }
+
+priv fn clong(n: i64) -> std.ffi.CLong { std.ffi.CLong.from_i64(n) }
+
+priv fn dtls_new(mtu: u64, mut fingerprint: [u8]) -> Option<DtlsRaw> needs { Native } {
+    DtlsNative.err_clear()
+    let ctx = DtlsNative.ctx_new(DtlsNative.method())?
+    // The connection keeps its own reference.
+    defer DtlsNative.ctx_free(ctx)
+    if DtlsNative.ctx_ctrl(ctx, CTRL_MIN_VERSION, clong(DTLS_1_2), .None).to_i64() != 1 { return .None }
+    if DtlsNative.ctx_ctrl(ctx, CTRL_MAX_VERSION, clong(DTLS_1_2), .None).to_i64() != 1 { return .None }
+    if DtlsNative.ctx_ciphers(ctx, c"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305") != 1 { return .None }
+    if DtlsNative.ctx_ctrl_text(ctx, CTRL_GROUPS, clong(0), c"X25519:P-256:P-384").to_i64() != 1 { return .None }
+    if !use_new_certificate(ctx, mut fingerprint) { return .None }
+    let _ = DtlsNative.ctx_options(ctx, SSL_OPTIONS)
+    let _ = DtlsNative.ctx_ctrl(ctx, CTRL_SESSION_CACHE, clong(0), .None)
+    let _ = DtlsNative.ctx_ctrl(ctx, CTRL_READ_AHEAD, clong(1), .None)
+    DtlsNative.ctx_verify(ctx, VERIFY_MODE, DtlsNative.accept_certificate())
+    let input = memory_bio()?
+    let .Some(output) = memory_bio() else { let _ = DtlsNative.bio_free(input); return .None }
+    let .Some(ssl) = DtlsNative.ssl_new(ctx) else {
+        let _ = DtlsNative.bio_free(input)
+        let _ = DtlsNative.bio_free(output)
+        return .None
+    }
+    DtlsNative.set_bio(ssl, input, output)
+    let _ = DtlsNative.ssl_ctrl(ssl, CTRL_MTU, clong(mtu.to_i64()), .None)
+    .Some(DtlsRaw { ssl, input, output })
+}
+
+/// Empty reads as "try again", not as the end.
+priv fn memory_bio() -> Option<Bio> needs { DtlsNative } {
+    let bio = DtlsNative.bio_new(DtlsNative.bio_mem())?
+    let _ = DtlsNative.bio_ctrl(bio, CTRL_BIO_EMPTY_RESULT, clong(-1), .None)
+    .Some(bio)
+}
+
+/// Gives `ctx` a throwaway P-256 certificate that signs itself, and writes its SHA-256.
+priv fn use_new_certificate(ctx: SslCtx, mut fingerprint: [u8]) -> bool needs { Native } {
+    let .Some(key) = new_key() else { return false }
+    defer DtlsNative.key_free(key)
+    let .Some(cert) = DtlsNative.cert_new() else { return false }
+    defer DtlsNative.cert_free(cert)
+    let name = DtlsNative.cert_subject(cert)
+    let len: u32 = 0
+    set_random_serial(cert)
+        && DtlsNative.cert_version(cert, clong(2)) == 1
+        && DtlsNative.time_from_now(DtlsNative.cert_not_before(cert), clong(0)) is .Some(_)
+        && DtlsNative.time_from_now(DtlsNative.cert_not_after(cert), clong(CERT_SECONDS)) is .Some(_)
+        && DtlsNative.name_add(name, c"O", UTF8_TEXT, c"DTLS", -1, -1, 0) == 1
+        && DtlsNative.name_add(name, c"CN", UTF8_TEXT, c"DTLS Peer", -1, -1, 0) == 1
+        && DtlsNative.cert_issuer(cert, name) == 1
+        && DtlsNative.cert_key(cert, key) == 1
+        && DtlsNative.cert_sign(cert, key, DtlsNative.sha256()) > 0
+        && DtlsNative.cert_digest(cert, DtlsNative.sha256(), mut fingerprint, mut len) == 1
+        && len == 32
+        && DtlsNative.ctx_use_cert(ctx, cert) == 1
+        && DtlsNative.ctx_use_key(ctx, key) == 1
+}
+
+priv fn set_random_serial(cert: Cert) -> bool needs { Native } {
+    let serial: [u8; 16] = [0; 16]
+    base.crypto.random(mut serial)
+    serial[0] &= 0x7f
+    let .Some(number) = DtlsNative.number(serial, 16, .None) else { return false }
+    defer DtlsNative.number_free(number)
+    DtlsNative.number_store(number, DtlsNative.cert_serial(cert)) is .Some(_)
+}
+
+priv fn new_key() -> Option<Key> needs { DtlsNative } {
+    let gen = DtlsNative.key_ctx_new(KEY_EC, .None)?
+    defer DtlsNative.key_ctx_free(gen)
+    let key: Option<Key> = .None
+    if DtlsNative.keygen_init(gen) != 1 || DtlsNative.keygen_curve(gen, CURVE_P256) != 1 { return .None }
+    if DtlsNative.keygen_encoding(gen, NAMED_CURVE) != 1 || DtlsNative.keygen(gen, mut key) != 1 { return .None }
+    key
+}
+
+priv fn dtls_free(d: DtlsRaw) needs { DtlsNative } { DtlsNative.ssl_free(d.ssl) }
+
+/// `profiles` is in order of preference.
+priv fn dtls_start(d: DtlsRaw, active: bool, profiles: std.ffi.CStr) -> bool needs { DtlsNative } {
+    DtlsNative.err_clear()
+    if active { DtlsNative.set_connect(d.ssl) } else { DtlsNative.set_accept(d.ssl) }
+    // Returns 0 on success.
+    DtlsNative.set_srtp(d.ssl, profiles) == 0
+}
+
+priv fn dtls_step(d: DtlsRaw, result: i32) -> DtlsStep needs { DtlsNative } {
+    if result > 0 { return .Done }
+    match DtlsNative.get_error(d.ssl, result) {
+        SSL_WANT_READ | SSL_WANT_WRITE => .Waiting
+        SSL_ZERO_RETURN => .Closed
+        _ => .Failed
+    }
+}
+
+priv fn dtls_handshake(d: DtlsRaw) -> DtlsStep needs { DtlsNative } {
+    DtlsNative.err_clear()
+    dtls_step(d, DtlsNative.do_handshake(d.ssl))
+}
+
+priv fn dtls_has_extended_master_secret(d: DtlsRaw) -> bool needs { DtlsNative } {
+    DtlsNative.ssl_ctrl(d.ssl, CTRL_EXTENDED_MASTER_SECRET, clong(0), .None).to_i64() == 1
+}
+
+/// One datagram. Take everything it holds with [[dtls_read]] before the next one.
+priv fn dtls_input(d: DtlsRaw, data: [u8]) -> bool needs { DtlsNative } {
+    let len = data.len().to_i32()
+    DtlsNative.bio_write(d.input, data, len) == len
+}
+
+/// The bytes read, when the step is `Done`.
+priv fn dtls_read(d: DtlsRaw, mut out: [u8]) -> (DtlsStep, u64) needs { DtlsNative } {
+    DtlsNative.err_clear()
+    let cap = out.len().to_i32()
+    let n = DtlsNative.read(d.ssl, mut out, cap)
+    (dtls_step(d, n), if n > 0 { n.to_u64() } else { 0 })
+}
+
+priv fn dtls_write(d: DtlsRaw, data: [u8]) -> bool needs { DtlsNative } {
+    DtlsNative.err_clear()
+    DtlsNative.write(d.ssl, data, data.len().to_i32()) > 0
+}
+
+/// Records written since the last call, without datagram borders. 0 when there are none.
+priv fn dtls_output(d: DtlsRaw, mut out: [u8]) -> u64 needs { DtlsNative } {
+    let cap = out.len().to_i32()
+    let n = DtlsNative.bio_read(d.output, mut out, cap)
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// Nanoseconds until the handshake must be retransmitted.
+priv fn dtls_timeout(d: DtlsRaw) -> Option<u64> needs { DtlsNative } {
+    // A `struct timeval`: two 32-bit fields on Windows, otherwise a 64-bit one and microseconds that fit
+    // the low half of theirs.
+    let left: [u8; 16] = [0; 16]
+    if DtlsNative.ssl_ctrl_out(d.ssl, CTRL_DTLS_TIMEOUT, clong(0), mut left).to_i64() != 1 { return .None }
+    let micros_at: u64 = if std.os.windows() { 4 } else { 8 }
+    .Some(std.bytes.load_u32_le(left, 0).to_u64() * NS_PER_SEC + std.bytes.load_u32_le(left, micros_at).to_u64() * NS_PER_US)
+}
+
+/// Whether it sent the flight again, or `None` when that failed.
+priv fn dtls_handle_timeout(d: DtlsRaw) -> Option<bool> needs { DtlsNative } {
+    DtlsNative.err_clear()
+    let fired = DtlsNative.ssl_ctrl(d.ssl, CTRL_DTLS_HANDLE_TIMEOUT, clong(0), .None).to_i64()
+    if fired < 0 { .None } else { .Some(fired > 0) }
+}
+
+/// The DTLS-SRTP protection profile number, or 0.
+priv fn dtls_srtp_profile(d: DtlsRaw) -> u32 needs { DtlsNative } {
+    let .Some(profile) = DtlsNative.srtp_profile(d.ssl) else { return 0 }
+    // `SRTP_PROTECTION_PROFILE`: a name pointer, then the number.
+    let raw: [u8; 12] = [0; 12]
+    let _ = DtlsNative.copy_profile(mut raw, profile, std.ffi.CSize.from_u64(12))
+    std.bytes.load_u32_le(raw, 8)
+}
+
+priv fn dtls_export_srtp(d: DtlsRaw, mut out: [u8]) -> bool needs { DtlsNative } {
+    DtlsNative.err_clear()
+    DtlsNative.export(d.ssl, mut out, b"EXTRACTOR-dtls_srtp", .None, std.ffi.CSize.from_u64(0), 0) == 1
+}
+
+priv fn dtls_peer_fingerprint(d: DtlsRaw, mut out: [u8]) -> bool needs { DtlsNative } {
+    let .Some(cert) = DtlsNative.peer_cert(d.ssl) else { return false }
+    defer DtlsNative.cert_free(cert)
+    let len: u32 = 0
+    DtlsNative.cert_digest(cert, DtlsNative.sha256(), mut out, mut len) == 1 && len == 32
+}
+
+priv fn dtls_shutdown(d: DtlsRaw) -> bool needs { DtlsNative } {
+    DtlsNative.err_clear()
+    DtlsNative.shutdown(d.ssl) >= 0
+}
+
+/// The oldest queued error as text.
+priv fn dtls_error_text() -> str needs { DtlsNative } {
+    let raw: [u8; 256] = [0; 256]
+    DtlsNative.err_text(DtlsNative.err_peek(), mut raw, std.ffi.CSize.from_u64(256))
+    let s = "DTLS error: "
+    for b in raw {
+        if b == 0 { break }
+        s.push_byte(b & 127)
+    }
+    s
+}

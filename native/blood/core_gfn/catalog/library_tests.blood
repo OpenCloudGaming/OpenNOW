@@ -1,0 +1,238 @@
+namespace core_gfn.gfn
+
+const VPC: str = r#"{"requestStatus":{"serverId":"fixture-vpc"}}"#
+
+priv fn fixture_app(id: str) -> str {
+    "{\"id\":\"$id\",\"title\":\"Game $id\",\"library\":{\"favorited\":true},\"gfn\":{\"playabilityState\":\"PLAYABLE\",\"catalogSkuStrings\":{\"SKU_BASED_TAG\":[\"Fixture\"]}},\"variants\":[{\"id\":\"123\",\"appStore\":\"STEAM\",\"paymentModels\":[{\"__typename\":\"Paid\"}],\"gfn\":{\"status\":\"PATCHING\",\"library\":{\"status\":\"MANUAL\",\"selected\":true,\"playStatus\":\"NOT_PLAYABLE\"},\"stateDetails\":{\"__typename\":\"VariantGfnAutoPatchingMetadata\",\"historicalEtaMins\":12.5}}}]}"
+}
+
+priv fn apps(items: [str], info: str) -> str {
+    let listed: Vec<str> = []
+    for item in items { listed.push(item.clone()) }
+    "{\"data\":{\"apps\":{\"items\":[${std.text.join(listed, ",")}],\"pageInfo\":$info}}}"
+}
+
+/// As [[serve]], calling `before` with a request's place before that request is answered.
+@inline
+priv fn serve_during(server: base.fixture.Server, replies: Vec<(u16, str)>, before: (u64) -> (), work: () -> Vec<core_app.json.Value>) -> (Vec<str>, Vec<core_app.json.Value>) needs { ServiceWork, std.tasks.Tasks } {
+    scope {
+        let serving = fork {
+            let next: Mutex<u64> = Mutex.new(0)
+            let requests = server.answer(replies.len()) { _ =>
+                let i = next.with { n => n += 1; n - 1 }
+                before(i)
+                answered(replies[i].0, replies[i].1)
+            }
+            let _ = Mutex.into_inner(move next)
+            requests
+        }
+        let results = work()
+        (std.tasks.Task.join_ok(move serving), move results)
+    }
+}
+
+/// The JSON a request carried.
+priv fn sent_json(request: str) -> core_app.json.Value { js(base.fixture.body_of(request)) }
+
+priv fn query_of(request: str) -> str { sent_json(request).index("query").str_or("") }
+
+test "library traverses thirteen complete pages without a thousand game ceiling" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let revision = rig.s.catalog_revision.load(.Acquire)
+        let replies: Vec<(u16, str)> = [(200, VPC)]
+        for page in 0..13u64 {
+            let items: Vec<str> = []
+            for id in page * 100..page * 100 + 100 { items.push(fixture_app("app-$id")) }
+            replies.push((200, apps(items, "{\"hasNextPage\":${page < 12},\"endCursor\":\"cursor-${page + 1}\",\"totalCount\":1300}")))
+        }
+        let (requests, results) = serve(rig.server, replies) { =>
+            let pages: Vec<core_app.json.Value> = []
+            let cursor = ""
+            let context: core_app.json.Value = .Null
+            for _ in 0..13u64 {
+                let params = core_app.json.Object.new()
+                    .with("catalogContext", context.clone())
+                    .with("catalogRevision", core_app.json.u64(revision))
+                    .with("cursor", core_app.json.string(cursor))
+                    .with("limit", core_app.json.u64(100))
+                    .with("traversalId", core_app.json.string("fixture"))
+                    .into_value()
+                let page = settled(try rig.s.library_catalog(params, js("{}")))
+                cursor = page.index("nextCursor").str_or("").clone()
+                context = page.index("catalogContext").to_value()
+                pages.push(move page)
+            }
+            pages
+        }
+        assert requests.len() == 14
+        assert requests[0].starts_with("GET /v2/serverInfo ")
+        for i in 1..14u64 {
+            let sent = sent_json(requests[i])
+            assert sent.index("variables").index("fetchCount").as_u64() == .Some(100)
+            assert sent.index("variables").index("cursor").is_str(if i == 1 { "" } else { "cursor-${i - 1}" })
+            assert query_of(requests[i]).contains("playStatus")
+        }
+        let count: u64 = 0
+        for page in results {
+            count += page.index("games").len()
+            assert page.index("traversalId").is_str("fixture")
+        }
+        assert count == 1300
+        assert results[12].index("nextCursor").is_str("")
+    }
+}
+
+test "exact game lookup preserves selected variant readiness and rejects wrong identity" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let asked = js(r#"{"appId":"app-1"}"#)
+        let (requests, results) = serve(rig.server, [(200, VPC), (200, apps([fixture_app("app-1")], "{}")), (200, apps([fixture_app("app-2")], "{}"))]) { =>
+            [
+                settled(try rig.s.catalog_game(asked, js("{}")))
+                settled(try rig.s.catalog_game(asked, js("{}")))
+                settled(try rig.s.catalog_game(js(r#"{"appId":"app-1","variantId":"123"}"#), js("{}")))
+                settled(try rig.s.catalog_game(js(r#"{"variantId":"2147483648"}"#), js("{}")))
+            ]
+        }
+        assert requests.len() == 3
+        for i in 1..3u64 {
+            let query = query_of(requests[i])
+            assert query.split("{").len() == query.split("}").len()
+            assert query.contains("appIds:$$ids") && query.contains("supportedLanguages")
+            assert sent_json(requests[i]).index("variables").index("ids").to_value().to_text() == r#"["app-1"]"#
+        }
+        let game = results[0].index("game")
+        assert game.index("favorited").is_true()
+        assert game.index("variants").index_at(0).index("playStatus").is_str("NOT_PLAYABLE")
+        assert game.index("variants").index_at(0).index("stateDetails").index("historicalEtaMins").as_f64() == .Some(12.5)
+        assert failed_with(results[1], "catalog_game_not_found")
+        assert results[2].index("message").is_str("Provide exactly one appId or variantId")
+        assert results[3].index("message").is_str("variantId must be a positive GraphQL Int")
+    }
+}
+
+test "targeted game lookups omit campaign dependencies and keep launch metadata" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let one = apps([fixture_app("app-1")], "{}")
+        let (requests, results) = serve(rig.server, [(200, VPC), (200, one.clone()), (200, one.clone())]) { =>
+            [settled(try rig.s.catalog_game(js(r#"{"appId":"app-1"}"#), js("{}"))), settled(try rig.s.catalog_game(js(r#"{"variantId":"123"}"#), js("{}")))]
+        }
+        assert requests.len() == 3
+        for i in 1..3u64 {
+            let query = query_of(requests[i])
+            assert !query.contains("itemMetadata") && !query.contains("campaignIds")
+            for field in ["favorited", "playStatus", "selected", "installed", "subscription", "stateDetails", "supportedLanguages", "paymentModels", "minimumMembershipTierLabel", "playabilityState"] {
+                assert query.contains(field)
+            }
+            let variables = sent_json(requests[i]).index("variables").to_value()
+            assert variables.index("vpcId").is_str("fixture-vpc") && variables.index("locale").is_str("en_US")
+            assert query.contains(if i == 1 { "appIds:$$ids" } else { "variantIds:$$ids" })
+            assert variables.index("ids").to_value().to_text() == if i == 1 { r#"["app-1"]"# } else { "[123]" }
+        }
+        for result in results {
+            let game = result.index("game")
+            assert game.index("id").is_str("app-1")
+            let variant = game.index("variants").index_at(0)
+            assert variant.index("libraryStatus").is_str("MANUAL") && variant.index("playStatus").is_str("NOT_PLAYABLE") && variant.index("gfnStatus").is_str("PATCHING")
+        }
+    }
+}
+
+test "overall languages are anonymous variable free cached and truthfully stale" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        rig.s.endpoints.public_graphql = "${rig.server.url()}/public"
+        rig.s.accounts.state.with { a => a.session = .None }
+        let replies: Vec<(u16, str)> = [
+            (200, r#"{"data":{"overallGfnSupportedLanguages":[{"language":"en_US"},{"language":"es_419"},{"language":"zh_Hant_TW"},{"language":"en_US"}]}}"#)
+            (200, r#"{"data":{"overallGfnSupportedLanguages":[]},"errors":[{"message":"fixture failure"}]}"#)
+        ]
+        let (requests, results) = serve(rig.server, replies) { =>
+            [
+                settled(try rig.s.catalog_languages(js("{}"), js("{}")))
+                settled(try rig.s.catalog_languages(js("{}"), js("{}")))
+                settled(try rig.s.catalog_languages(js(r#"{"refresh":true}"#), js("{}")))
+            ]
+        }
+        assert requests.len() == 2
+        for request in requests {
+            assert request.starts_with("POST /public ")
+            assert !std.text.ascii_lower_str(request).contains("authorization:")
+            assert sent_json(request) == js(r#"{"query":"{ overallGfnSupportedLanguages { language } }"}"#)
+        }
+        assert results[0].index("languages").to_value().to_text() == r#"["en_US","es_419","zh_Hant_TW"]"#
+        assert results[0].index("status").is_str("success")
+        assert (results[0].index("expiresAt").as_u64() ?? 0) - (results[0].index("fetchedAt").as_u64() ?? 0) == 1_209_600_000
+        assert results[1].index("cacheHit").is_true()
+        assert results[2].index("status").is_str("stale")
+        assert results[2].index("languages").to_value() == results[0].index("languages").to_value()
+        assert results[2].index("error").index("code").is_str("graphql_error")
+    }
+}
+
+test "invalid language metadata is not cached as success" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let long = std.text.repeat("x", 65)
+        for value in ["null", "[]", "[{\"language\":\"\"}]", "[{\"language\":\"auto\"}]", "[{\"language\":\"system\"}]", "[{\"language\":\"en__US\"}]", "[{\"language\":\"en_US/../../\"}]", "[{\"language\":\"$long\"}]", "[{\"language\":42}]"] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            rig.s.endpoints.public_graphql = "${rig.server.url()}/public"
+            let (_, results) = serve(rig.server, [(200, "{\"data\":{\"overallGfnSupportedLanguages\":$value}}")]) { => [settled(try rig.s.catalog_languages(js("{}"), js("{}")))] }
+            assert results[0].index("status").is_str("error")
+            assert results[0].index("languages").is_array() && results[0].index("languages").len() == 0
+        }
+    }
+}
+
+test "revised catalog rejects continuation before network dispatch" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let old = core_app.json.Object.new()
+            .with("catalogRevision", core_app.json.u64(rig.s.catalog_revision.load(.Acquire)))
+            .with("cursor", core_app.json.string("old"))
+            .into_value()
+        rig.s.invalidate_catalog()?
+        let (requests, results) = serve(rig.server, []) { => [settled(try rig.s.library_catalog(old, js("{}")))] }
+        assert requests.is_empty()
+        assert failed_with(results[0], "catalog_changed")
+    }
+}
+
+/// The languages when the account context changes while the service answers.
+priv fn languages_after_a_change(server: base.fixture.Server, s: GfnService) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
+    let (_, results) = serve_during(server, [(200, r#"{"data":{"overallGfnSupportedLanguages":[{"language":"en_US"}]}}"#)], { _ => s.accounts.state.with { a => a.generation += 1 } }) { =>
+        [settled(try s.catalog_languages(js("{}"), js("{}")))]
+    }
+    results[0].clone()
+}
+
+test "delayed anonymous metadata is rejected after a context change" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        rig.s.endpoints.public_graphql = "${rig.server.url()}/public"
+        assert failed_with(languages_after_a_change(rig.server, rig.s), "stale_account")
+        assert !std.sys.Fs.exists(std.path.join(rig.temp.path(), "store-cache-v2"))?
+    }
+}

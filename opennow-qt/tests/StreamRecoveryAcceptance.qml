@@ -696,22 +696,16 @@ QtObject {
         ShellStore.activeSession = null
         ShellStore.streamer = {status:"stopped"}
     }
-    function checkRemoteTerminationReporting() {
+    function checkRemoteTerminationAfterFailure() {
         client.state = "ready"
         const auth = {user:{userId:"report-owner",displayName:"Report owner"},provider:{idpId:"report-provider"}}
         const owner = {generation:1,userId:"report-owner",providerIdpId:"report-provider"}
         ShellStore.authSession = auth
         ShellStore.authGeneration = 1
-        const consent = value => ShellStore.settings = Object.assign({}, ShellStore.settings, {automaticBugReports:value})
-        consent("enabled")
         runtime.running = false
         const timeout = {type:"error", code:"nvst-recovery-exhausted",
             message:"NVST recovery failed after one attempt: Timeout",
             termination:{source:"nvst-transport",code:"nvst-recovery-exhausted",resumable:null}}
-        const incidents = since => client.calls.slice(since).filter(call => call.method === "bug_report.incident")
-        const tracked = (since, event) => client.calls.slice(since)
-            .filter(call => call.method === "analytics.track" && call.params.event === event)
-        const ended = since => tracked(since, "session_ended").map(call => call.params.props)
         const begin = sessionId => {
             ShellStore.cancelSessionRecovery()
             ShellStore.streamPollTimer.stop()
@@ -729,13 +723,13 @@ QtObject {
             ShellStore.streamerPrepareRequestId = ""
             ShellStore.streamStopRequestId = ""
             ShellStore.streamPollRequestId = ""
-            return client.calls.length
         }
         const fail = () => {
             ShellStore.acceptNativeEvent(timeout)
             ShellStore.acceptNativeEvent({type:"status", status:"stopped", message:timeout.message,
                 termination:timeout.termination})
             check(ShellStore.streamerRestartTimer.running, "a native timeout schedules bounded recovery")
+            check(ShellStore.streamer.errorCode === "nvst-recovery-exhausted", "a native failure keeps its code")
         }
         const discover = () => {
             ShellStore.streamerRestartTimer.stop()
@@ -745,52 +739,32 @@ QtObject {
         }
         const terminate = sessionId => client.eventReceived("session.changed", {scope:owner,session:null,
             termination:{source:"cloudmatch-http",httpStatus:404,sessionId:sessionId,resumable:false}})
+        const ended = detail => check(!ShellStore.activeSession && ShellStore.streamStartedAtMs === 0
+            && !ShellStore.streamerRestartTimer.running, detail)
 
         for (const termination of [
             {source:"cloudmatch-http",httpStatus:404,resumable:false},
             {source:"cloudmatch-session-status",status:7,resumable:false}
         ]) {
             const sessionId = "report-terminated-" + termination.source
-            const since = begin(sessionId)
+            begin(sessionId)
             fail()
-            const reported = incidents(since)
-            check(reported.length === 1 && reported[0].params.code === "nvst_recovery_exhausted"
-                && tracked(since, "session_error").length === 1,
-                termination.source + " the native failure remains an observable incident")
             client.responseReceived(discover(), {scope:owner,session:null,
                 termination:Object.assign({sessionId:sessionId}, termination)})
             terminate(sessionId)
-            const summary = ended(since)
-            check(!ShellStore.activeSession && summary.length === 1 && summary[0].outcome === "remote_ended"
-                && summary[0].error_code === "nvst_recovery_exhausted" && incidents(since).length === 1,
-                termination.source + " confirmed termination is remote_ended and keeps the initiating code, got "
-                + JSON.stringify(summary))
+            ended(termination.source + " confirmed termination ends the failed session")
         }
 
-        let since = begin("report-unreported")
-        consent("disabled")
-        fail()
-        check(incidents(since).length === 0, "an opted-out failure produces no incident")
-        consent("enabled")
-        terminate("report-unreported")
-        let summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "remote_ended"
-            && summary[0].error_code === "nvst_recovery_exhausted",
-            "confirmed termination is classified without a reported incident")
-
-        since = begin("report-exhausted")
+        begin("report-exhausted")
         fail()
         ShellStore.sessionReconnectAttempts = ShellStore.maximumSessionReconnectAttempts
         ShellStore.streamerRestartTimer.stop()
         ShellStore.streamerRestartTimer.triggered()
         check(ShellStore.streamerRecoveryExhausted, "recovery exhausts its budget")
         terminate("report-exhausted")
-        summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "remote_ended"
-            && summary[0].error_code === "nvst_recovery_exhausted" && incidents(since).length === 1,
-            "a stale exhausted streamer error cannot overwrite the authoritative ending")
+        ended("a confirmed termination ends a session with exhausted recovery")
 
-        since = begin("report-recovered")
+        begin("report-recovered")
         fail()
         client.responseReceived(discover(), {scope:owner,
             session:{sessionId:"report-recovered",status:3,streamingBaseUrl:"https://example.invalid"}})
@@ -800,33 +774,25 @@ QtObject {
         ShellStore.streamPollTimer.stop()
         ShellStore.streamer = {sessionId:"report-recovered",status:"streaming"}
         ShellStore.acceptNativeEvent({type:"status", event:"first-frame", status:"streaming", backend:"fixture"})
+        check(ShellStore.streamer.status === "streaming" && !ShellStore.streamer.errorCode,
+            "recovered media carries no stale error code")
         terminate("report-recovered")
-        summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "remote_ended" && summary[0].error_code === undefined
-            && incidents(since).length === 1,
-            "a remote end after recovered media keeps the recovered incident but no stale error code")
+        ended("a remote end after recovered media ends the session")
 
-        since = begin("report-clean")
+        begin("report-clean")
         terminate("report-clean")
-        summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "remote_ended" && summary[0].error_code === undefined
-            && incidents(since).length === 0, "a healthy confirmed termination carries no failure")
+        ended("a healthy confirmed termination ends the session")
 
-        since = begin("report-unconfirmed")
+        begin("report-unconfirmed")
         fail()
         client.eventReceived("session.changed", {scope:owner,session:null})
-        summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "error"
-            && summary[0].error_code === "nvst_recovery_exhausted" && incidents(since).length === 1,
-            "an unconfirmed session end remains an error")
+        ended("an unconfirmed session end clears the failed session")
 
-        since = begin("report-stopped")
+        begin("report-stopped")
         fail()
         ShellStore.stopStreamingSession()
         client.responseReceived(ShellStore.streamStopRequestId, {session:null})
-        summary = ended(since)
-        check(summary.length === 1 && summary[0].outcome === "error" && incidents(since).length === 1,
-            "stopping a failed stream remains an error and ends once")
+        ended("stopping a failed stream ends the session")
 
         ShellStore.streamerRestartTimer.stop()
         ShellStore.streamerStopRequestId = ""
@@ -1031,7 +997,7 @@ QtObject {
         checkExitAfterExhaustedRestore()
         checkAuthenticationRecovery()
         checkSavedProfileBootstrap()
-        checkRemoteTerminationReporting()
+        checkRemoteTerminationAfterFailure()
         checkTerminalSessionCleanup()
         ShellStore.activeSession = null
         ShellStore.streamer = null

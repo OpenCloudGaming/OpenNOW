@@ -1,0 +1,214 @@
+/// Turns a CloudMatch session payload into the session object the shell and streamer read.
+namespace core_gfn.cloudmatch
+
+const DEFAULT_STUN_SERVER: str = "stun:s1.stun.gamestream.nvidia.com:19308"
+
+/// Usage 16, or usage 14 with an NVST application protocol.
+priv fn nvst_connection(connection: core_app.json.Value) -> bool {
+    usage_is(connection, 16) || (usage_is(connection, 14) && native_protocol(connection))
+}
+
+priv fn session_info(payload: core_app.json.Value, fallback_base: std.url.Url, zone: str, fallback_app_id: str, device_id: str) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let session = copy_of(payload, "session")
+    let session_id = session.index("sessionId").str_or("")
+    if session_id.is_empty() { fail upstream("CloudMatch response did not include a session ID") }
+    let status = value_i64(session.index("status")) ?? 0
+    let connections = items_of(session, "connectionInfo")
+    let control = session.index("sessionControlInfo")
+    let control_host = first_string(control.index("ip"))
+    let server_ip = server_address(connections) ?? (control_host.clone() ?? fallback_base.host.clone())
+    let control_base = fallback_base.origin()
+    let control_port = value_i64(control.index("port"))
+    if control_host is .Some(host) {
+        if control_port.is_none() || control_port == .Some(443) {
+            if trusted_learned_server_base(host) is .Some(base) { control_base = base.origin() }
+        }
+    }
+    let endpoints = rtsps_endpoints(connections)
+    let signaling_url: core_app.json.Value = if endpoints.is_empty() { .Null } else { core_app.json.string("wss://${endpoints[0][8..]}") }
+    let media: core_app.json.Value = .Null
+    for connection in connections {
+        if !usage_is(connection, 2) && !usage_is(connection, 17) { continue }
+        media = media_connection_info(connection) ?? .Null
+        break
+    }
+    let request = session.index("sessionRequestData")
+    let info = core_app.json.Object.new()
+        .with("sessionId", core_app.json.string(session_id))
+        .with("transportMode", core_app.json.string(if reported_webrtc_session(session) { "webrtc" } else { "nvst" }))
+        .with("reportedNativeTransport", core_app.json.bool(reported_native_session(session)))
+        .with("subSessionId", copy_of(session, "subSessionId"))
+        .with("appId", core_app.json.string(first_string(request.index("appId")) ?? fallback_app_id.clone()))
+        .with("status", core_app.json.i64(status))
+        .with("phase", core_app.json.string(session_phase(status)))
+        .with("termination", if status == 7 { terminated(session_id) } else { .Null })
+        .with("queuePosition", opt_i64(queue_position(session)))
+        .with("seatSetupStep", opt_i64(value_i64(session.index("seatSetupInfo").index("seatSetupStep"))))
+        .with("adState", normalize_ad_state(session))
+        .with("zone", core_app.json.string(zone))
+        .with("streamingBaseUrl", core_app.json.string(control_base))
+        .with("serverIp", core_app.json.string(server_ip))
+        .with("signalingServer", core_app.json.string(if server_ip.contains(":") { server_ip.clone() } else { "$server_ip:443" }))
+        .with("signalingUrl", move signaling_url)
+        .with("serverLocation", copy_of(session, "serverLocation"))
+        .with("gpuType", copy_of(session, "gpuType"))
+        .with("appLaunchMode", copy(request, "appLaunchMode"))
+        .with("enablePersistingInGameSettings", copy(request, "enablePersistingInGameSettings"))
+        .with("connectionInfo", core_app.json.array(connections.clone()))
+        .with("rtspsEndpoints", core_app.json.strings(endpoints))
+        .with("iceServers", core_app.json.array(normalize_ice_servers(session)))
+        .with("mediaConnectionInfo", move media)
+        .with("negotiatedStreamProfile", reported_profile(session))
+        .with("hdrDowngrade", .Null)
+        .with("catalogAppId", .Null)
+        .with("requestedStreamingFeatures", copy(request, "requestedStreamingFeatures"))
+        .with("finalizedStreamingFeatures", copy_of(session, "finalizedStreamingFeatures"))
+        .with("clientId", core_app.json.string(LCARS_CLIENT_ID))
+        .with("deviceId", core_app.json.string(device_id))
+        .into_value()
+    select_webrtc_endpoint(mut info)
+    info
+}
+
+priv fn terminated(session_id: str) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("source", core_app.json.string("cloudmatch-session-status"))
+        .with("status", core_app.json.i64(7))
+        .with("sessionId", core_app.json.string(session_id))
+        .with("resumable", core_app.json.bool(false))
+        .into_value()
+}
+
+/// The address of the first NVST connection, or the host its resource names.
+priv fn server_address(connections: Vec<core_app.json.Value>) -> Option<str> {
+    for connection in connections {
+        if !nvst_connection(connection) { continue }
+        if first_string(connection.index("ip")) is .Some(ip) { return .Some(ip) }
+        return match connection.index("resourcePath").as_str() { .Some(path) => host_from_resource(path), .None => .None }
+    }
+    .None
+}
+
+priv fn rtsps_endpoints(connections: Vec<core_app.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for connection in connections {
+        if nvst_connection(connection) { if rtsps_endpoint(connection) is .Some(endpoint) { out.push(endpoint) } }
+    }
+    out
+}
+
+priv fn rtsps_endpoint(connection: core_app.json.Value) -> Option<str> {
+    let address = first_string(connection.index("ip"))
+    if address.is_none() { address = first_string(connection.index("resourcePath")) }
+    let .Some(host) = address else { return .None }
+    let port = value_i64(connection.index("port"))
+    if port is .Some(number) { if number < 1 || number > 65535 { return .None } }
+    if host.starts_with("rtsps://") {
+        let .Some(url) = (try std.url.parse(host)).ok() else { return .None }
+        return if !url.host.is_empty() && url.userinfo.is_empty() && url.port.is_some() { .Some(host) } else { .None }
+    }
+    if host.contains("/") || host.contains("@") || host.contains("?") || host.contains("#") { return .None }
+    let .Some(number) = port else { return .None }
+    if parse_ip(host) is .Some(.V6(_)) { host = "[$host]" }
+    let endpoint = "rtsps://$host:$number"
+    if parse_host(endpoint).is_some() { .Some(endpoint) } else { .None }
+}
+
+priv fn normalize_ad_state(session: core_app.json.Value) -> core_app.json.Value {
+    let ads = match session.index("sessionAds").as_array() { .Some(found) => core_app.json.array(found.to_owned()), .None => core_app.json.empty_array() }
+    let required = session.index("sessionAdsRequired").as_bool()
+        ?? (session.index("isAdsRequired").as_bool()
+        ?? (session.index("sessionProgress").index("isAdsRequired").as_bool() ?? ads.len() > 0))
+    let opportunity = session.index("opportunity")
+    if !required && ads.len() == 0 && opportunity.is_null() { return .Null }
+    core_app.json.Object.new()
+        .with("isAdsRequired", core_app.json.bool(required))
+        .with("sessionAdsRequired", core_app.json.bool(required))
+        .with("isQueuePaused", core_app.json.bool(opportunity.index("queuePaused").as_bool() ?? false))
+        .with("gracePeriodSeconds", copy(opportunity, "gracePeriodSeconds"))
+        .with("message", copy(opportunity, "message"))
+        .with("sessionAds", ads.clone())
+        .with("ads", move ads)
+        .with("opportunity", opportunity.to_value())
+        .into_value()
+}
+
+priv fn normalize_ice_servers(session: core_app.json.Value) -> Vec<core_app.json.Value> {
+    let out: Vec<core_app.json.Value> = []
+    for entry in items(session.index("iceServerConfiguration"), "iceServers") {
+        let urls = copy_of(entry, "urls")
+        if urls.is_string() { urls = core_app.json.array([copy_of(entry, "urls")]) }
+        if !urls.is_array() || urls.len() == 0 { continue }
+        out.push(core_app.json.Object.new()
+            .with("urls", move urls)
+            .with("username", copy_of(entry, "username"))
+            .with("credential", copy_of(entry, "credential"))
+            .into_value())
+    }
+    if out.is_empty() {
+        for url in [DEFAULT_STUN_SERVER, "stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] {
+            out.push(core_app.json.Object.new().with("urls", core_app.json.array([core_app.json.string(url)])).into_value())
+        }
+    }
+    out
+}
+
+priv fn queue_position(session: core_app.json.Value) -> Option<i64> {
+    let key = "queuePosition"
+    let places = [session.index("seatSetupInfo").index(key), session.index(key), session.index("sessionProgress").index(key), session.index("progressInfo").index(key)]
+    for place in places {
+        if value_i64(place) is .Some(position) { if position > 0 { return .Some(position) } }
+    }
+    .None
+}
+
+/// One entry of a discovery or conflict answer; `None` for a seat nobody can resume.
+priv fn remote_session_info(session: core_app.json.Value, base: std.url.Url) -> Option<core_app.json.Value> {
+    let session_id = session.index("sessionId").str_or("")
+    if is_blank(session_id) { return .None }
+    let .Some(status) = value_i64(session.index("status")) else { return .None }
+    if status < 1 || status > 6 { return .None }
+    let request = session.index("sessionRequestData")
+    let monitor = match session.index("monitorSettings").as_array() {
+        .Some(settings) => if settings.is_empty() { request.index("clientRequestMonitorSettings").index_at(0) } else { session.index("monitorSettings").index_at(0) }
+        .None => request.index("clientRequestMonitorSettings").index_at(0)
+    }
+    .Some(core_app.json.Object.new()
+        .with("sessionId", core_app.json.string(session_id))
+        .with("subSessionId", copy_of(session, "subSessionId"))
+        .with("appId", core_app.json.i64(value_i64(request.index("appId")) ?? 0))
+        .with("appLaunchMode", copy(request, "appLaunchMode"))
+        .with("enablePersistingInGameSettings", copy(request, "enablePersistingInGameSettings"))
+        .with("gpuType", copy_of(session, "gpuType"))
+        .with("status", core_app.json.i64(status))
+        .with("phase", core_app.json.string(session_phase(status)))
+        .with("queuePosition", opt_i64(queue_position(session)))
+        .with("seatSetupStep", opt_i64(value_i64(session.index("seatSetupInfo").index("seatSetupStep"))))
+        .with("streamingBaseUrl", core_app.json.string(base.origin()))
+        .with("serverIp", core_app.json.opt_string(remote_server(session)))
+        .with("signalingUrl", .Null)
+        .with("resolution", resolution_text(monitor))
+        .with("fps", opt_i64(value_i64(monitor.index("framesPerSecond"))))
+        .into_value())
+}
+
+/// The control address, else the first usage-14 address, else the first usage-14 resource host.
+priv fn remote_server(session: core_app.json.Value) -> Option<str> {
+    if first_string(session.index("sessionControlInfo").index("ip")) is .Some(ip) { return .Some(ip) }
+    let connections = items_of(session, "connectionInfo")
+    for connection in connections {
+        if usage_is(connection, 14) { if first_string(connection.index("ip")) is .Some(ip) { return .Some(ip) } }
+    }
+    for connection in connections {
+        if !usage_is(connection, 14) { continue }
+        if connection.index("resourcePath").as_str() is .Some(path) { if parse_host(path) is .Some(host) { return .Some(host) } }
+    }
+    .None
+}
+
+/// `WIDTHxHEIGHT`, or null unless both are known.
+priv fn resolution_text(monitor: core_app.json.Ref) -> core_app.json.Value {
+    let .Some(width) = value_i64(monitor.index("widthInPixels")) else { return .Null }
+    let .Some(height) = value_i64(monitor.index("heightInPixels")) else { return .Null }
+    core_app.json.string("${width}x$height")
+}

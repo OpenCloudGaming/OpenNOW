@@ -1,0 +1,101 @@
+namespace core_app.acceptance_verify
+
+priv fn json(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn passed_checks(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${names[i]}\":true")
+    }
+    out
+}
+
+priv fn media(name: str) -> str { "\"fileName\":\"$name\",\"sizeBytes\":1,\"sha256\":\"${"0".repeat(64)}\"" }
+
+priv fn live_report() -> str {
+    "{\"schemaVersion\":1,\"kind\":\"opennow.live-acceptance\",\"observedPass\":true,\"scope\":\"machine-observed-live-runtime\",\"applicationVersion\":\"1.0.0\",\"platform\":{\"os\":\"linux\",\"cpuArchitecture\":\"x86_64\",\"windowSystem\":\"wayland\"},\"checks\":{${passed_checks(REQUIRED_LIVE_CHECKS)}},\"stream\":{\"status\":\"streaming\",\"transport\":\"nvst\",\"sessionUptimeMs\":600000},\"media\":{\"screenshot\":{${media("shot.png")}},\"recording\":{${media("clip.mkv")},\"thumbnail\":{${media("thumb.jpg")}}}}}"
+}
+
+priv fn performance_report(width: u64, height: u64) -> str {
+    let steps = ""
+    for i in 0..27 {
+        if i > 0 { steps.push(",") }
+        steps.push("{\"name\":\"step-$i\",\"accepted\":true,\"focusValid\":true,\"firstFrameMs\":1.0}")
+    }
+    "{\"schemaVersion\":1,\"kind\":\"opennow.qt.performance\",\"pass\":true,\"failures\":[],\"environment\":{\"applicationVersion\":\"1.0.0\",\"machineLabel\":\"machine-a\",\"cpuArchitecture\":\"x86_64\",\"qtPlatform\":\"wayland\",\"graphicsApi\":\"vulkan\",\"screen\":\"Display-1\",\"refreshRateOverrideHz\":null,\"requestedPhysicalWidth\":$width,\"actualPhysicalWidth\":$width,\"requestedPhysicalHeight\":$height,\"actualPhysicalHeight\":$height},\"workload\":{\"cycles\":3},\"steps\":[$steps]}"
+}
+
+priv fn declared(path: str) -> core_app.json.Value needs { std.sys.Fs, base.crypto.Native } fails { core_app.Failure } {
+    let evidence = file_evidence(path)?
+    evidence.set("signingVerified", core_app.json.bool(true))
+    evidence.set("updateManifestVerified", core_app.json.bool(true))
+    evidence
+}
+
+priv fn mentions(failures: Vec<str>, text: str) -> bool {
+    for failure in failures { if failure.contains(text) { return true } }
+    false
+}
+
+test "matrix rows are explicit and architectures normalize" {
+    let .Some(row) = matrix_row("linux-x64-wayland") else { assert false; return }
+    assert row.os is .Linux
+    assert matrix_row("linux-auto") is .None
+    assert normalize_arch("x86_64") == "x64"
+    assert normalize_arch("aarch64") == "arm64"
+}
+
+test "live validation rejects false checks, sensitive values and bad hashes" {
+    let value = json(live_report())
+    let failures: Vec<str> = []
+    validate_live(value, mut failures)
+    assert failures.is_empty()
+    value.update("checks") { checks => checks.set("nativeInputReady", core_app.json.bool(false)) }
+    value.update("stream") { stream => stream.set("transport", core_app.json.string("webrtc")) }
+    value.set("unsafeUrl", core_app.json.string("https://example.invalid"))
+    value.update("media") { items => items.set("screenshot", json("{\"fileName\":\"shot.png\",\"sizeBytes\":1,\"sha256\":\"BAD\"}")) }
+    validate_live(value, mut failures)
+    assert mentions(failures, "nativeInputReady")
+    assert mentions(failures, "sensitive")
+    assert mentions(failures, "SHA-256")
+    assert mentions(failures, "not NVST")
+}
+
+test "required manual attestation names are unique" {
+    let names = REQUIRED_ATTESTATIONS.to_vec()
+    names.sort_unstable()
+    names.dedup()
+    assert names.len() == REQUIRED_ATTESTATIONS.len()
+}
+
+test "a complete bundle passes and package tampering fails closed" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let directory = std.r#test.TempDir.with_prefix("acceptance")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let at = directory.path().clone()
+        let arguments = Arguments {
+            live: "$at/live.json"
+            performance_1080p: "$at/1080p.json"
+            performance_4k: "$at/4k.json"
+            attestations: "$at/attestations.json"
+            packages: ["$at/OpenNOW.AppImage", "$at/opennow.deb"]
+            output: "$at/result.json"
+        }
+        std.sys.write_text("$at/OpenNOW.AppImage", "appimage")?
+        std.sys.write_text("$at/opennow.deb", "deb")?
+        std.sys.write_text(arguments.live, live_report())?
+        std.sys.write_text(arguments.performance_1080p, performance_report(1920, 1080))?
+        std.sys.write_text(arguments.performance_4k, performance_report(3840, 2160))?
+        let packages = "${declared(arguments.packages[0])?.to_text()},${declared(arguments.packages[1])?.to_text()}"
+        std.sys.write_text(arguments.attestations, "{\"schemaVersion\":1,\"kind\":\"opennow.acceptance-attestations\",\"releaseCandidate\":\"v1.0.0-rc1\",\"applicationVersion\":\"1.0.0\",\"matrixRow\":\"linux-x64-wayland\",\"machineLabel\":\"machine-a\",\"checks\":{${passed_checks(REQUIRED_ATTESTATIONS)}},\"displayCapabilities\":{\"hdr\":{\"status\":\"not-supported\",\"evidence\":\"display probe\"},\"vrr\":{\"status\":\"passed\",\"evidence\":\"capture hash\"}},\"packages\":[$packages]}")?
+        assert verify(arguments)?
+        assert read_json(arguments.output)?.index("pass").is_true()
+        std.sys.write_text("$at/OpenNOW.AppImage", "tampered")?
+        arguments.output = "$at/failed.json"
+        assert !verify(arguments)?
+        let report = read_json(arguments.output)?
+        assert !report.index("pass").is_true()
+        assert report.index("failures").to_value().to_text().contains("SHA-256 mismatch")
+    }
+}

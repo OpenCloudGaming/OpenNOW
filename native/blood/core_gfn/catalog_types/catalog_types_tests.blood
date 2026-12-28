@@ -1,0 +1,83 @@
+namespace core_gfn.catalog_types
+
+priv fn parsed(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn features(text: str) -> Vec<GameFeature> {
+    let value = parsed("{\"features\":$text}")
+    GameFeature.from_variant_features(value.index("features"))
+}
+
+priv fn parses<T: Definition>(text: str) -> bool {
+    let value = parsed("{\"items\":$text}")
+    (try parse_list<T>(value.index("items"))).is_ok()
+}
+
+test "game features follow catalog keys and ignore unbacked ones" {
+    let found = features(r#"[
+        {"__typename":"GfnSubscriptionFeatureValue","key":"RTX_ENABLED","value":"true"},
+        {"__typename":"GfnSubscriptionFeatureValue","key":"SUPPORTED_HDR_VERSION","value":null},
+        {"__typename":"GfnSubscriptionFeatureValueList","key":"SUPPORTED_HDR_VERSION","values":["HDR"]},
+        {"__typename":"GfnSubscriptionFeatureValue","key":"REFLEX_ENABLED","value":"true"},
+        {"__typename":"GfnSubscriptionFeatureValue","key":"DLSS_ENABLED","value":"true"},
+        {"__typename":"GfnSubscriptionFeatureValue","key":"IN_GAME_SETTINGS_PERSISTENCE_ENABLED","value":"true"}
+    ]"#)
+    let want: Vec<GameFeature> = [.Rtx, .Hdr, .Reflex]
+    assert found == want
+    assert found[0].name() == "rtx" && found[1].name() == "hdr" && found[2].name() == "reflex"
+    assert features(r#"[
+        {"key":"RTX_ENABLED","value":"false"},
+        {"key":"SUPPORTED_HDR_VERSION","value":null},
+        {"key":"HDR_ENABLED","value":null}
+    ]"#).is_empty()
+    let hdr: Vec<GameFeature> = [.Hdr]
+    assert features(r#"{"key":"HDR_ENABLED","value":true}"#) == hdr
+    assert features("null").is_empty()
+}
+
+test "gog connection capabilities follow server features" {
+    for supported in [false, true] {
+        let store = StoreDefinition.read(parsed("{\"store\":\"GOG\",\"label\":\"GOG\",\"features\":[{\"__typename\":\"AccountLinkingSso\",\"supported\":$supported},{\"__typename\":\"AccountGamesSyncing\",\"supported\":$supported}]}"))?
+        let connection = store.connection_definition()
+        assert connection.index("provider").is_str("GOG")
+        assert connection.index("supportsLinking").as_bool() == .Some(supported)
+        assert connection.index("supportsSync").as_bool() == .Some(supported)
+    }
+}
+
+test "store definitions preserve nullable variant scope and link requirements" {
+    for variants in ["null", "[]", "[\"123\"]"] {
+        let input = parsed("{\"items\":[{\"store\":\"XBOX\",\"label\":\"Xbox\",\"features\":[],\"accountLinkingMetadata\":{\"supportedVariantIds\":$variants,\"isRequired\":true}}]}")
+        let list = parse_list<StoreDefinition>(input.index("items"))?
+        let store = StoreDefinition.read(list.index_at(0).to_value())?
+        let connection = store.connection_definition()
+        assert connection.index("accountLinkingMetadata").index("supportedVariantIds").to_value() == parsed(variants)
+        assert connection.index("isRequired").is_true()
+    }
+    for invalid in ["\"123\"", "[123]", "[null]"] {
+        assert !parses<StoreDefinition>("[{\"store\":\"XBOX\",\"label\":\"Xbox\",\"accountLinkingMetadata\":{\"supportedVariantIds\":$invalid}}]")
+    }
+}
+
+test "subscription definitions accept null but reject invalid additional stores" {
+    for stores in ["null", "[]", "[{\"store\":\"UPLAY\"}]"] {
+        let input = parsed("{\"items\":[{\"subscription\":\"STORE_PASS\",\"label\":\"Store Pass\",\"additionalStores\":$stores}]}")
+        let list = parse_list<SubscriptionDefinition>(input.index("items"))?
+        let read = list.index_at(0).index("additionalStores")
+        let want = parsed(stores)
+        assert read.is_null() == want.is_null()
+        assert read.len() == want.len()
+        for i in 0..want.len() { assert read.index_at(i).index("store").to_value() == want.index_at(i).index("store").to_value() }
+    }
+    for invalid in ["\"UPLAY\"", "[\"UPLAY\"]", "[null]"] {
+        assert !parses<SubscriptionDefinition>("[{\"subscription\":\"STORE_PASS\",\"label\":\"Store Pass\",\"additionalStores\":$invalid}]")
+    }
+}
+
+test "filters merge deeply and refuse anything but objects" {
+    let merged = parsed(r#"{"f":["{\"a\":{\"x\":[1]},\"b\":1}","{\"a\":{\"x\":[2],\"y\":null},\"b\":[3]}"]}"#)
+    assert filter_expression(merged.index("f")) == .Some(parsed(r#"{"a":{"x":[1,2],"y":null},"b":[3]}"#))
+    for invalid in ["null", "[1]", "[\"[]\"]", "[\"{\"]"] {
+        let value = parsed("{\"f\":$invalid}")
+        assert filter_expression(value.index("f")).is_none()
+    }
+}

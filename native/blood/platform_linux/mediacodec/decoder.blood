@@ -1,0 +1,253 @@
+/// H.264 decoding by an Android device's MediaCodec, through a bridge process on a Unix socket.
+namespace platform_linux
+
+pub const MEDIACODEC_MAX_WIDTH: u32 = 2560
+pub const MEDIACODEC_MAX_HEIGHT: u32 = 1440
+
+priv const EXCHANGE_TIMEOUT: u64 = 1_000_000_000
+priv const OPEN_TIMEOUT: u64 = 2_000_000_000
+priv const DRAIN_TIMEOUT: u64 = 500_000_000
+const RESIDENCE_TIMEOUT: u64 = 2_000_000_000
+const MAX_PENDING: u64 = 32
+
+/// The status of a `RESULT`. Only a draining codec ends its stream, only a submission can be refused.
+priv const STATUS_ACCEPTED: u32 = 0
+priv const STATUS_END: u32 = 1
+priv const STATUS_BUSY: u32 = 2
+
+priv fn mediacodec_endpoint(explicit: Option<str>) -> str needs { Host } fails { Error } {
+    if explicit is .Some(path) { return path.clone() }
+    let configured = sys.env(c"OPENNOW_MEDIACODEC_SOCKET") ?? ""
+    if configured.is_empty() { fail Error.unavailable(.MediaCodec, "OPENNOW_MEDIACODEC_SOCKET is not set") }
+    configured
+}
+
+/// The name of the hardware codec behind the configured bridge.
+pub fn probe_mediacodec() -> str needs { Host } fails { ProbeError } {
+    try { probe_mediacodec_at(mediacodec_endpoint(.None)?)? } catch { e => fail ProbeError { message: e.message() } }
+}
+
+fn probe_mediacodec_at(path: str) -> str needs { Host } fails { Error } {
+    let deadline = std.sys.Clock.now() + OPEN_TIMEOUT
+    let wire = mediacodec.Wire.connect(path, deadline)?
+    let response = try wire.exchange(mediacodec.PROBE, [], mediacodec.CAPABILITY, mediacodec.IDENTITY_LIMIT, deadline)
+    wire.release()
+    mediacodec.codec_name(response?)?
+}
+
+/// An access unit on its way to the codec.
+@derive(Copy)
+struct MediaCodecInput { timestamp_us: u64, accepted_at: u64 }
+
+pub linear struct MediaCodecDecoder {
+    wire: mediacodec.Wire
+    format: StreamFormat
+    /// When the codec took each input that has no picture yet, by timestamp.
+    pending: Map<u64, u64>
+    draining: bool
+    drained: bool
+    closed: bool
+}
+
+pub fn MediaCodecDecoder.open(codec: VideoCodec, format: StreamFormat, socket: Option<str>) -> MediaCodecDecoder needs { Host } fails { Error } {
+    format.validate()?
+    if codec != .H264 || format.width > MEDIACODEC_MAX_WIDTH || format.height > MEDIACODEC_MAX_HEIGHT
+        || format.pixel_format != .Nv12 || format.color_matrix != .Bt709 || format.color_primaries != .Bt709
+        || format.color_transfer != .Sdr || format.chroma_location != .Left {
+        fail Error.unavailable(.MediaCodec, "bridge requires H.264 NV12 SDR BT.709 left-chroma up to 2560x1440")
+    }
+    let deadline = std.sys.Clock.now() + OPEN_TIMEOUT
+    let wire = mediacodec.Wire.connect(mediacodec_endpoint(socket)?, deadline)?
+    let decoder = MediaCodecDecoder { wire, format, pending: Map.new(), draining: false, drained: false, closed: false }
+    if (try decoder.start(deadline)) is .Err(e) {
+        decoder.release()
+        fail e
+    }
+    decoder
+}
+
+priv fn MediaCodecDecoder.start(mut d: MediaCodecDecoder, deadline: u64) needs { Host } fails { Error } {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(12)
+    payload.push_u32_be(d.format.width)
+    payload.push_u32_be(d.format.height)
+    payload.push_u32_be(if d.format.color_range == .Full { 1 } else { 0 })
+    let response = d.wire.exchange(mediacodec.OPEN, payload, mediacodec.OPENED, mediacodec.IDENTITY_LIMIT, deadline)?
+    let _ = mediacodec.codec_name(response)?
+}
+
+/// Closes the codec if nobody has, then the socket. Whoever needs to know that the codec was freed
+/// calls `close` first.
+pub fn MediaCodecDecoder.release(move d: MediaCodecDecoder) needs { Host } {
+    let _ = (try d.close()).ok()
+    let MediaCodecDecoder { wire, .. } = move d
+    wire.release()
+}
+
+fn MediaCodecDecoder.handles(d: MediaCodecDecoder) -> DecoderHandles {
+    match d.wire.descriptor() { .Some(fd) => .File(fd), .None => .None }
+}
+
+priv fn MediaCodecDecoder.check_residence(d: MediaCodecDecoder) needs { Host } fails { Error } {
+    let now = std.sys.Clock.now()
+    for accepted in d.pending.values_view() {
+        if now >= accepted + RESIDENCE_TIMEOUT {
+            fail mediacodec.reference_lost("accepted input exceeded two-second output residence")
+        }
+    }
+}
+
+/// One exchange that answers with a `RESULT`. Pictures go to `frames`; the status is returned.
+priv fn MediaCodecDecoder.request_result(mut d: MediaCodecDecoder, request: u32, payload: [u8], submitted: Option<MediaCodecInput>, deadline: u64, mut frames: Vec<DecodedVideoFrame>) -> u32 needs { Host } fails { Error } {
+    let pixels = d.format.width.to_u64() * d.format.height.to_u64()
+    let limit = 8 + 2 * (16 + pixels + pixels / 2)
+    let response = d.wire.exchange(request, payload, mediacodec.RESULT, limit, deadline)?
+    let parsed = try d.parse_result(response, submitted, mut frames)
+    if parsed is .Err(e) { d.wire.disconnect_unless_lost(e) }
+    parsed?
+}
+
+/// `request_result` while admitting an input, where running out of time means the input is lost.
+priv fn MediaCodecDecoder.retry_result(mut d: MediaCodecDecoder, request: u32, payload: [u8], submitted: Option<MediaCodecInput>, deadline: u64, mut frames: Vec<DecodedVideoFrame>) -> u32 needs { Host } fails { Error } {
+    d.request_result(request, payload, submitted, deadline, mut frames) catch {
+        e => {
+            if e is .Io { source, .. } && source == mediacodec.DEADLINE_EXPIRED {
+                fail mediacodec.reference_lost("codec admission retry exceeded 500 ms; incomplete exchange invalidated socket")
+            }
+            fail e
+        }
+    }
+}
+
+fn MediaCodecDecoder.parse_result(mut d: MediaCodecDecoder, response: [u8], submitted: Option<MediaCodecInput>, mut frames: Vec<DecodedVideoFrame>) -> u32 needs { Host } fails { Error } {
+    let pixels = d.format.width.to_u64() * d.format.height.to_u64()
+    let fields = std.bytes.Reader.new(response)
+    let status = mediacodec.next_u32(mut fields)?
+    let count = mediacodec.next_u32(mut fields)?
+    if status > STATUS_BUSY || count > 2 || (status == STATUS_END && !d.draining) || (status == STATUS_BUSY && submitted is .None) {
+        fail mediacodec.protocol("invalid result status or frame count")
+    }
+    if status == STATUS_ACCEPTED {
+        if submitted is .Some(input) {
+            if d.pending.len() >= MAX_PENDING || d.pending.contains(input.timestamp_us) {
+                fail mediacodec.protocol("duplicate or overflowing submission ledger")
+            }
+            d.pending.insert(input.timestamp_us, input.accepted_at)
+        }
+    }
+    for _ in 0..count {
+        let timestamp_us = mediacodec.next_u64(mut fields)?
+        let y_bytes = mediacodec.next_u32(mut fields)?.to_u64()
+        let uv_bytes = mediacodec.next_u32(mut fields)?.to_u64()
+        if timestamp_us > std.i64.MAX.to_u64() || y_bytes != pixels || uv_bytes != pixels / 2 {
+            fail mediacodec.protocol("invalid output PTS or NV12 lengths")
+        }
+        if d.pending.remove(timestamp_us) is .None { fail mediacodec.protocol("duplicate or unmatched output PTS") }
+        let stride = d.format.width.to_u64()
+        let rows = d.format.height.to_u64()
+        let planes: Vec<FramePlane> = [
+            FramePlane { data: mediacodec.next_bytes(mut fields, y_bytes)?, stride, rows },
+            FramePlane { data: mediacodec.next_bytes(mut fields, uv_bytes)?, stride, rows: rows / 2 },
+        ]
+        frames.push_linear(DecodedVideoFrame.from_planes(d.format, move planes, timestamp_us))
+    }
+    mediacodec.finish(fields)?
+    if status == STATUS_END {
+        if d.pending.len() > 0 { fail mediacodec.reference_lost("EOS left accepted inputs without output") }
+        d.drained = true
+    }
+    d.check_residence()?
+    status
+}
+
+/// Polls once, then rests for up to a millisecond when no picture has come since there were `before`.
+priv fn MediaCodecDecoder.poll_and_rest(mut d: MediaCodecDecoder, before: u64, deadline: u64, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    let _ = d.retry_result(mediacodec.POLL, [], .None, deadline, mut frames)?
+    if frames.len_linear() == before { rest_until(deadline) }
+}
+
+priv fn rest_until(deadline: u64) needs { Host } {
+    let now = std.sys.Clock.now()
+    if now < deadline { std.sys.Clock.sleep(std.time.nanos(std.num.min(deadline - now, 1_000_000))) }
+}
+
+/// Submits one access unit and returns the pictures that came back, which may be earlier ones.
+pub fn MediaCodecDecoder.decode(mut d: MediaCodecDecoder, frame: EncodedVideoFrame) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    d.submit(frame, mut frames)?
+    frames
+}
+
+priv fn MediaCodecDecoder.submit(mut d: MediaCodecDecoder, frame: EncodedVideoFrame, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    frame.validate()?
+    if d.draining || d.closed { fail mediacodec.protocol("submission after drain or close") }
+    if frame.timestamp_us > std.i64.MAX.to_u64() || d.pending.contains(frame.timestamp_us) {
+        fail mediacodec.protocol("input PTS must be signed-i64 and unique among pending inputs")
+    }
+    d.check_residence()?
+    let deadline = std.sys.Clock.now() + DRAIN_TIMEOUT
+    while d.pending.len() >= MAX_PENDING {
+        if std.sys.Clock.now() >= deadline { fail mediacodec.reference_lost("codec submission ledger remained full") }
+        let before = frames.len_linear()
+        d.poll_and_rest(before, deadline, mut frames)?
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(12 + frame.data.len())
+    payload.push_u64_be(frame.timestamp_us)
+    payload.push_u32_be(if frame.keyframe { 1 } else { 0 })
+    payload.push_bytes(frame.data)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail mediacodec.reference_lost("codec input remained busy") }
+        let before = frames.len_linear()
+        let input = MediaCodecInput { timestamp_us: frame.timestamp_us, accepted_at: now }
+        if d.retry_result(mediacodec.SUBMIT, payload, .Some(input), deadline, mut frames)? == STATUS_ACCEPTED { return }
+        d.poll_and_rest(before, deadline, mut frames)?
+    }
+}
+
+pub fn MediaCodecDecoder.poll(mut d: MediaCodecDecoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    if d.closed { fail .QueueClosed }
+    if !d.drained {
+        d.check_residence()?
+        let deadline = std.sys.Clock.now() + EXCHANGE_TIMEOUT
+        let _ = d.request_result(mediacodec.POLL, [], .None, deadline, mut frames)?
+    }
+    frames
+}
+
+/// Ends the stream and returns the rest of its pictures. It takes no input afterwards.
+pub fn MediaCodecDecoder.flush(mut d: MediaCodecDecoder) -> Vec<DecodedVideoFrame> needs { Host } fails { Error } {
+    let frames = Vec.new_linear<DecodedVideoFrame>()
+    errdefer release_frames(move frames)
+    if !d.closed && !d.drained { d.drain(mut frames)? }
+    frames
+}
+
+priv fn MediaCodecDecoder.drain(mut d: MediaCodecDecoder, mut frames: Vec<DecodedVideoFrame>) needs { Host } fails { Error } {
+    let deadline = std.sys.Clock.now() + DRAIN_TIMEOUT
+    if !d.draining {
+        d.draining = true
+        let _ = d.request_result(mediacodec.DRAIN, [], .None, deadline, mut frames)?
+    }
+    while !d.drained {
+        if std.sys.Clock.now() >= deadline { fail mediacodec.reference_lost("codec drain exceeded 500 ms") }
+        let before = frames.len_linear()
+        let _ = d.request_result(mediacodec.POLL, [], .None, deadline, mut frames)?
+        if !d.drained && frames.len_linear() == before { rest_until(deadline) }
+    }
+}
+
+/// The bridge never changes the picture format.
+pub fn MediaCodecDecoder.take_format_change(mut _d: MediaCodecDecoder) -> Option<StreamFormat> { .None }
+
+/// Asks the bridge to free the codec. Only its answer proves that it did.
+pub fn MediaCodecDecoder.close(mut d: MediaCodecDecoder) needs { Host } fails { Error } {
+    if d.closed { return }
+    d.closed = true
+    let deadline = std.sys.Clock.now() + EXCHANGE_TIMEOUT
+    let result = try d.wire.exchange(mediacodec.CLOSE, [], mediacodec.CLOSED, 0, deadline)
+    d.wire.disconnect()
+    let _ = result?
+}

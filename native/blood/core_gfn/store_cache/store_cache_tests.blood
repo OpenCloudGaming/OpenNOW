@@ -1,0 +1,305 @@
+namespace core_gfn.store_cache
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn parsed(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+priv fn page(id: str) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> {
+    .Ok(parsed("{\"games\":[{\"id\":\"$id\"}],\"hasNextPage\":false,\"nextCursor\":\"\"}"))
+}
+
+priv fn refusal(code: str, message: str) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> {
+    .Err(core_gfn.gfn.ServiceError.new(code, message))
+}
+
+/// `load_with_policy` outside any request, with JSON text for the scope and key.
+priv fn load(
+    cache: StoreCache
+    scope_text: str
+    key: str
+    refresh: bool
+    policy: CachePolicy
+    fetch: () -> Result<core_app.json.Value, core_gfn.gfn.ServiceError>
+) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> needs { base.crypto.Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    provide { core_app.requests.Current.Detached } { try cache.load_with_policy(parsed(scope_text), parsed(key), refresh, policy, fetch) }
+}
+
+/// `load_or_fetch` of a page named `id`: where the answer came from and the game it holds.
+priv fn load_page(cache: StoreCache, scope_text: str, key: str, refresh: bool, id: str) -> str needs { base.crypto.Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    provide { core_app.requests.Current.Detached } {
+        match try cache.load_or_fetch(parsed(scope_text), parsed(key), refresh, { => page(id) }) {
+            .Ok(value) => {
+                assert value.index("cacheHit").is_bool()
+                let source = if value.index("cacheHit").is_true() { "saved" } else { "fetched" }
+                "$source ${value.index("games").index_at(0).index("id").str_or("")}"
+            }
+            .Err(error) => "!${error.code}"
+        }
+    }
+}
+
+priv fn saved_path(cache: StoreCache, scope_text: str, key: str) -> str needs { base.crypto.Native } {
+    response_path(cache, digest(parsed(scope_text)), parsed(key))
+}
+
+test "restart reads disk without calling the fetcher" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        let scope_text = r#"["account-a","provider-a","direct","en_US"]"#
+        let key = r#"["page",100,"",""]"#
+        assert load_page(cache, scope_text, key, false, "saved") == "fetched saved"
+        let restarted = StoreCache.new(dir.path())
+        defer StoreCache.release(move restarted)
+        assert load_page(restarted, scope_text, key, false, "network") == "saved saved"
+    }
+}
+
+test "oversized panels can be indexed without oversized store pages" {
+    provide { std.sys.Host, base.crypto.Native, core_app.requests.Current.Detached } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        assert load_page(cache, "\"desktop-fixture\"", r#"["page",100,"",""]"#, false, "browse") == "fetched browse"
+        let games: Vec<core_app.json.Value> = []
+        for i in 0..24u64 {
+            games.push(core_app.json.Object.new()
+                .with("id", core_app.json.string("weekly-$i"))
+                .with("title", core_app.json.string("Weekly game $i"))
+                .with("description", core_app.json.string("x".repeat(36_000)))
+                .into_value())
+        }
+        let shelf = parsed(r#"{"title":"GFN Thursday"}"#)
+        shelf.set("games", core_app.json.array(move games))
+        let panel = parsed(r#"{"sections":[]}"#)
+        panel.set("sections", core_app.json.array([shelf.clone()]))
+        let panels = parsed(r#"{"section":"panels"}"#)
+        panels.set("items", core_app.json.array([panel.clone()]))
+        assert panels.to_vec().len() > core_gfn.store_catalog_page.RESULT_BUDGET
+        let _ = cache.load_or_fetch(parsed("\"desktop-fixture\""), parsed(r#"["presentation","panels"]"#), false, { => .Ok(panels.clone()) })?
+        let found = cache.local_query(parsed("\"desktop-fixture\""), parsed(r#"{"categoryId":"shelf:0:0","limit":8}"#))?
+        assert found.index("count").as_u64() == .Some(8)
+        assert found.index("games").index_at(0).index("id").is_str("weekly-0")
+        assert found.to_vec().len() <= core_gfn.store_catalog_page.RESULT_BUDGET
+    }
+}
+
+test "expired disk pages require network" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        assert load_page(cache, "\"scope\"", "\"page\"", false, "old") == "fetched old"
+        let path = saved_path(cache, "\"scope\"", "\"page\"")
+        let expired = read(path) ?? core_app.json.null()
+        expired.set("expiresAt", core_app.json.u64(0))
+        save(cache, path, expired)?
+        assert load_page(cache, "\"scope\"", "\"page\"", false, "new") == "fetched new"
+    }
+}
+
+priv fn slow_load(cache: StoreCache, calls: Atomic<u64>, refresh: bool) -> str needs { base.crypto.Native, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let result = load(cache, "\"scope\"", "\"page\"", refresh, CachePolicy { ttl_ms: 60_000, allow_stale: refresh }, { =>
+        calls.fetch_add(1, .SeqCst)
+        std.sys.Clock.sleep(std.time.millis(150))
+        page("shared")
+    })
+    match result {
+        .Ok(value) => "${value.index("cacheHit").is_true()} ${value.index("games").index_at(0).index("id").str_or("")}"
+        .Err(error) => "!${error.code}"
+    }
+}
+
+test "simultaneous misses and metadata refreshes fetch only once" {
+    provide { std.sys.Host, base.crypto.Native, std.tasks.PoolTasks } {
+        for refresh in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("store")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let cache = StoreCache.new(dir.path())
+            defer StoreCache.release(move cache)
+            if refresh { assert load_page(cache, "\"scope\"", "\"page\"", false, "old") == "fetched old" }
+            let calls = Atomic.new<u64>(0)
+            let answers: Vec<str> = []
+            scope {
+                let first = fork { slow_load(cache, calls, refresh) }
+                let second = fork { slow_load(cache, calls, refresh) }
+                let third = fork { slow_load(cache, calls, refresh) }
+                answers.push(slow_load(cache, calls, refresh))
+                answers.push(first.join_ok())
+                answers.push(second.join_ok())
+                answers.push(third.join_ok())
+            }
+            answers.sort()
+            assert answers == ["false shared", "true shared", "true shared", "true shared"]
+            assert calls.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "catalog invalidation survives restart and out of order writers" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        cache.invalidate(2)?
+        cache.invalidate(1)?
+        let restarted = StoreCache.new(dir.path())
+        defer StoreCache.release(move restarted)
+        assert restarted.catalog_revision() == 2
+        std.sys.Fs.write(std.path.join(cache.root, "revision"), std.bytes.of_str("corrupt"))?
+        assert restarted.catalog_revision() > 2
+    }
+}
+
+test "absent revision starts in the initial namespace" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        assert cache.catalog_revision() == 0
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "unreadable revision cannot reuse pre sync pages or erase reference metadata" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        let key = r#"["page",100,"",""]"#
+        assert load_page(cache, r#"["account",0]"#, key, false, "pre-sync") == "fetched pre-sync"
+        let policy = CachePolicy { ttl_ms: 60_000, allow_stale: false }
+        let _ = load(cache, r#"["definitions","account"]"#, r#"["genres"]"#, false, policy, { =>
+            .Ok(parsed(r#"{"metadataKind":"genres","items":[{"genre":"ACTION","label":"Action"}]}"#))
+        })?
+        cache.invalidate(1)?
+        let revision_path = std.path.join(cache.root, "revision")
+        std.sys.Fs.remove(revision_path)?
+        std.sys.Fs.symlink("revision", revision_path)?
+        let restarted = StoreCache.new(dir.path())
+        defer StoreCache.release(move restarted)
+        let revision = restarted.catalog_revision()
+        assert revision != 0
+        assert load_page(restarted, "[\"account\",$revision]", key, false, "fresh-network") == "fetched fresh-network"
+        let reference = load(restarted, r#"["definitions","account"]"#, r#"["genres"]"#, false, policy, { => refusal("refetched", "") })?
+        assert reference.index("items").index_at(0).index("genre").is_str("ACTION")
+    }
+}
+
+test "failed fetches leave saved pages available" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        assert load_page(cache, "\"a\"", "\"saved\"", false, "saved") == "fetched saved"
+        let policy = CachePolicy { ttl_ms: 60_000, allow_stale: false }
+        assert load(cache, "\"a\"", "\"missing\"", false, policy, { => refusal("rate_limited", "Try later") }).is_err()
+        assert load_page(cache, "\"a\"", "\"saved\"", false, "again") == "saved saved"
+    }
+}
+
+test "a stale policy answers a failed refresh with the saved response" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        let policy = CachePolicy { ttl_ms: 60_000, allow_stale: true }
+        assert load_page(cache, "\"a\"", "\"kept\"", false, "kept") == "fetched kept"
+        let kept = load(cache, "\"a\"", "\"kept\"", true, policy, { => refusal("network_error", "offline") })?
+        assert kept.index("status").is_str("stale") && kept.index("freshness").is_str("stale")
+        assert kept.index("games").index_at(0).index("id").is_str("kept")
+        assert kept.index("error").to_value() == parsed(r#"{"code":"network_error","message":"offline"}"#)
+        let absent = load(cache, "\"a\"", "\"absent\"", true, policy, { => refusal("network_error", "offline") })?
+        assert absent.index("status").is_str("error")
+        for code in ["cancelled", "stale_account", "http_unauthorized"] {
+            assert load(cache, "\"a\"", "\"kept\"", true, policy, { => refusal(code, "") }).is_err()
+        }
+    }
+}
+
+test "accounts providers queries and cursors do not share results" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        for scope_text in [r#"["a","nvidia"]"#, r#"["b","nvidia"]"#, r#"["a","alliance"]"#] {
+            for key in [r#"["",""]"#, r#"["next",""]"#, r#"["","search"]"#] {
+                assert load_page(cache, scope_text, key, false, "new") == "fetched new"
+            }
+        }
+    }
+}
+
+test "refresh invalidates all pages and chrome only for this account" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        for scope_text in ["\"a\"", "\"b\""] {
+            for key in ["\"first\"", "\"next\"", "\"chrome\""] {
+                assert load_page(cache, scope_text, key, false, "old") == "fetched old"
+            }
+        }
+        assert load_page(cache, "\"a\"", "\"first\"", true, "fresh") == "fetched fresh"
+        for key in ["\"next\"", "\"chrome\""] {
+            assert load_page(cache, "\"a\"", key, false, "new") == "fetched new"
+            assert load_page(cache, "\"b\"", key, false, "new") == "saved old"
+        }
+    }
+}
+
+test "failures corruption and oversized files are cache misses" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        let policy = CachePolicy { ttl_ms: 60_000, allow_stale: false }
+        assert load(cache, "\"a\"", "\"first\"", false, policy, { => refusal("network_error", "offline") }).is_err()
+        assert load_page(cache, "\"a\"", "\"first\"", false, "new") == "fetched new"
+        let path = saved_path(cache, "\"a\"", "\"first\"")
+        for text in ["broken json", " ".repeat(core_gfn.store_catalog_page.RESULT_BUDGET + 1)] {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            assert load_page(cache, "\"a\"", "\"first\"", false, "recovered") == "fetched recovered"
+        }
+    }
+}
+
+test "obsolete fetch cannot repopulate after refresh" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        let policy = CachePolicy { ttl_ms: 60_000, allow_stale: false }
+        let _ = load(cache, "\"a\"", "\"old\"", false, policy, { =>
+            assert load_page(cache, "\"a\"", "\"first\"", true, "fresh") == "fetched fresh"
+            page("obsolete")
+        })?
+        assert load_page(cache, "\"a\"", "\"old\"", false, "new") == "fetched new"
+    }
+}
+
+test "disk entry count is bounded" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cache = StoreCache.new(dir.path())
+        defer StoreCache.release(move cache)
+        std.sys.Fs.make_dir_all(cache.root)?
+        for i in 0..MAX_ENTRIES + 3 { std.sys.Fs.write_atomic(std.path.join(cache.root, "$i.json"), b"{}")? }
+        prune(cache)
+        assert std.sys.Fs.list(cache.root)?.len() == MAX_ENTRIES
+    }
+}

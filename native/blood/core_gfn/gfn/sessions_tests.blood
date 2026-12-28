@@ -1,0 +1,272 @@
+namespace core_gfn.gfn
+
+test "restarted cleanup recovers only from authenticated exact seat evidence" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for scenario in ["delete", "absent", "target-absent", "wrong-account", "wrong-get-id"] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let seat = r#"{"sessionId":"seat-a","status":3,"sessionRequestData":{"appId":123}}"#
+            let listed = if scenario == "absent" { "[]" } else { "[$seat]" }
+            let replies: Vec<(u16, str)> = [(200, "{\"metaData\":[]}"), (200, "{\"requestStatus\":{\"statusCode\":1},\"sessions\":$listed}")]
+            if scenario == "delete" || scenario == "wrong-get-id" || scenario == "target-absent" {
+                let answer = if scenario == "wrong-get-id" { r#"{"sessionId":"unrelated-seat","status":3}"# } else { seat }
+                replies.push((if scenario == "target-absent" { 404 } else { 200 }, "{\"requestStatus\":{\"statusCode\":1},\"session\":$answer}"))
+            }
+            if scenario == "delete" { replies.push((204, "{}")) }
+            let marker = std.path.join(rig.temp.path(), "pending-session-cleanup.json")
+            let owner = if scenario == "wrong-account" { "account-b" } else { "account-a" }
+            std.sys.Fs.write(marker, std.bytes.of_str("{\"sessionId\":\"seat-a\",\"streamingBaseUrl\":\"https://attacker.example/\",\"owner\":[\"$DEFAULT_IDP_ID\",\"$owner\"],\"cleanupPending\":true}"))?
+            let restarted = service_at(rig.server.url(), rig.temp.path())?
+            defer GfnService.release(move restarted)
+            let (requests, results) = serve(rig.server, replies) { =>
+                let found = settled(try restarted.remote_sessions(js("{}"), js("{}")))
+                if scenario == "absent" { [found] } else { [found, settled(try restarted.stop_session(seat_named("seat-a"), js("{}")))] }
+            }
+            assert requests.len() == replies.len()
+            for i in 0..requests.len() {
+                assert !requests[i].contains("attacker.example") && requests[i].contains("GFNJWT test-access")
+                assert requests[i].starts_with(if i == 3 { "DELETE /v2/session/seat-a " } else { "GET " })
+            }
+            assert results[0].index("code").is_null()
+            let resolved = scenario == "delete" || scenario == "absent" || scenario == "target-absent"
+            if scenario == "delete" || scenario == "target-absent" { assert results[1].index("stopped").is_true() }
+            if scenario == "wrong-account" { assert failed_with(results[1], "session_cleanup_pending") }
+            if scenario == "wrong-get-id" { assert failed_with(results[1], "upstream_error") }
+            assert std.sys.Fs.exists(marker)? != resolved
+            assert admits(restarted) == resolved
+        }
+    }
+}
+
+test "failed attach provenance keeps exact seat retry and stop available" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let session = r#"{"sessionId":"seat-a","status":3,"sessionRequestData":{"appId":123,"secureRTSPSupported":false,"metaData":[{"key":"GSStreamerType","value":"WebRTC"}]},"connectionInfo":[{"usage":14,"appLevelProtocol":4,"ip":"seat.partner.example","port":443,"resourcePath":"/nvst/"}]}"#
+        let ready = "{\"requestStatus\":{\"statusCode\":1},\"session\":$session}"
+        let ack = r#"{"requestStatus":{"statusCode":1}}"#
+        let settings = js(r#"{"webrtcCompatibilityMode":"on"}"#)
+        for (reconcile, retry) in [(false, false), (false, true), (true, false), (true, true)] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let replies: Vec<(u16, str)> = []
+            if reconcile {
+                replies.push((200, "{\"metaData\":[]}"))
+                replies.push((200, "{\"requestStatus\":{\"statusCode\":1},\"sessions\":[$session]}"))
+            }
+            replies.push((200, ready.clone()))
+            if !reconcile { replies.push((200, ack.clone())) }
+            if retry {
+                replies.push((200, ready.clone()))
+                replies.push((200, ack.clone()))
+            } else { replies.push((204, "{}")) }
+            let record = std.path.join(rig.temp.path(), "webrtc-session.json")
+            std.sys.Fs.make_dir_all(record)?
+            if !reconcile {
+                rig.s.cloudmatch.seed_discovered_sessions([js("{\"sessionId\":\"seat-a\",\"streamingBaseUrl\":\"$DEFAULT_STREAMING_URL\"}")])
+                own_discovery(rig.s)
+            }
+            let (requests, results) = serve(rig.server, replies) { =>
+                let first = settled(if reconcile { try rig.s.reconcile_active_session(reconciliation_hint(), settings) } else { try rig.s.claim_session(seat_named("seat-a"), settings) })
+                let unowned = core_app.json.bool(running(rig.s).is_null() && !owner_known(rig.s))
+                let second = if retry {
+                    let _: Option<()> = try std.sys.Fs.remove(record)
+                    settled(try rig.s.claim_session(seat_named("seat-a"), settings))
+                } else { settled(try rig.s.stop_session(seat_named("seat-a"), settings)) }
+                [first, unowned, second]
+            }
+            assert requests.len() == replies.len()
+            for request in requests { assert !request.contains("unrelated-seat") && request.contains("GFNJWT test-access") }
+            assert failed_with(results[0], "session_provenance_unavailable")
+            assert results[1].is_true()
+            if retry { assert results[2].index("session").index("sessionId").is_str("seat-a") && owner_known(rig.s) } else { assert results[2].index("stopped").is_true() }
+        }
+    }
+}
+
+test "hinted active get restores control without resuming media" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let session = r#"{"sessionId":"seat-a","status":3,"sessionRequestData":{"appId":"123"},"sessionControlInfo":{"ip":"owned.nvidiagrid.net","port":443},"connectionInfo":[{"usage":16,"ip":"owned.nvidiagrid.net","port":443}]}"#
+        let payload = "{\"requestStatus\":{\"statusCode\":1},\"session\":$session}"
+        let replies: Vec<(u16, str)> = [(200, "{\"metaData\":[]}"), (200, "{\"requestStatus\":{\"statusCode\":1},\"sessions\":[$session]}"), (200, payload.clone()), (200, payload)]
+        let (requests, results) = serve(rig.server, replies) { =>
+            [
+                settled(try rig.s.active_session())
+                settled(try rig.s.reconcile_active_session(reconciliation_hint(), js("{}")))
+                settled(try rig.s.reconcile_active_session(reconciliation_hint(), js("{}")))
+                settled(try rig.s.poll_session(seat_named("seat-a")))
+            ]
+        }
+        let paths: [str] = ["/v2/serverInfo", "/v2/session", "/v2/session/seat-a", "/v2/session/seat-a"]
+        assert requests.len() == 4
+        for i in 0..4u64 {
+            let path = paths[i]
+            assert requests[i].starts_with("GET $path ") && requests[i].contains("GFNJWT test-access") && !requests[i].contains("forged.nvidiagrid.net")
+        }
+        assert results[0].index("session").is_null()
+        let restored = results[1].index("session").to_value()
+        assert restored.index("sessionId").is_str("seat-a") && restored.index("status").as_u64() == .Some(3)
+        assert !restored.index("resumePending").is_true() && !restored.index("phase").is_str("resuming")
+        assert restored.index("ownerScope").index("generation").as_u64() == .Some(7)
+        assert results[2] == results[1]
+        assert results[3].index("session").index("sessionId").is_str("seat-a")
+    }
+}
+
+test "hinted active get rediscovers then reads only the exact seat" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let discovery = reconciliation_discovery()
+        let replies: Vec<(u16, str)> = [discovery[0].clone(), (503, "{}"), discovery[1].clone(), (200, r#"{"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-a","status":3}}"#)]
+        let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.reconcile_active_session(reconciliation_hint(), js("{}")))] }
+        let paths: [str] = ["/v2/serverInfo", "/v2/session", "/v2/session", "/v2/session/seat-a"]
+        assert requests.len() == 4
+        for i in 0..4u64 {
+            let path = paths[i]
+            assert requests[i].starts_with("GET $path ") && requests[i].contains("GFNJWT test-access")
+        }
+        let session = results[0].index("session")
+        assert session.index("sessionId").is_str("seat-a")
+        assert session.index("ownerScope").index("generation").as_u64() == .Some(7)
+        assert session.index("streamingBaseUrl").is_str(DEFAULT_SESSION_BASE)
+    }
+}
+
+test "hinted active get validates identity and keeps unhinted lookup local" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let unhinted = rig.s.reconcile_active_session(js("{}"), js("{}"))?
+        assert unhinted == js(r#"{"session":null}"#)
+        let scope = reconciliation_hint().index("ownerScope").to_value().to_text()
+        for hint in [
+            "{\"sessionId\":\"seat-a\"}",
+            "{\"ownerScope\":$scope}",
+            "{\"sessionId\":null,\"ownerScope\":$scope}",
+            "{\"sessionId\":\"seat-a\",\"ownerScope\":{\"userId\":\"\",\"providerIdpId\":\"$DEFAULT_IDP_ID\"}}",
+        ] { assert code_of(try rig.s.reconcile_active_session(js(hint), js("{}"))) == "invalid_params" }
+        for id in ["", "../other", "seat/a", "seat?other", "seat#other", "seat%2fother", " ", "x".repeat(257)] {
+            let hint = reconciliation_hint()
+            hint.set("sessionId", core_app.json.string(id))
+            assert code_of(try rig.s.reconcile_active_session(hint, js("{}"))) == "invalid_params"
+        }
+        for key in ["userId", "providerIdpId"] {
+            for (value, code) in [("other", "session_owner_mismatch"), ("x".repeat(1025), "invalid_params")] {
+                let hint = reconciliation_hint()
+                let _ = hint.update("ownerScope", { owned => owned.set(key, core_app.json.string(value)) })
+                assert code_of(try rig.s.reconcile_active_session(hint, js("{}"))) == code
+            }
+        }
+        rig.s.accounts.state.with { a => a.session = .None }
+        assert code_of(try rig.s.reconcile_active_session(reconciliation_hint(), js("{}"))) == "authentication_required"
+    }
+}
+
+test "hinted active get rebinds existing owner but rejects other seats" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let seat = js(r#"{"sessionId":"seat-a","status":3}"#)
+        rig.s.cloudmatch.seed_owned_session(seat)?
+        let owner = capture_owner(auth_fixture("account-a"), 7, seat, .None)?
+        rig.s.routing.with { mut routing => routing.active_owner = .Some(owner.clone()) }
+        rig.s.accounts.state.with { a => a.generation = 8 }
+        let result = rig.s.reconcile_active_session(reconciliation_hint(), js("{}"))?
+        assert result.index("session").index("ownerScope").index("generation").as_u64() == .Some(8)
+        assert rig.s.routing.with { mut routing => match routing.active_owner { .Some(found) => found.last_published_generation, .None => 0 } } == 8
+        let hint = reconciliation_hint()
+        hint.set("sessionId", core_app.json.string("seat-b"))
+        assert code_of(try rig.s.reconcile_active_session(hint, js("{}"))) == "session_owner_mismatch"
+        sign_in_as(rig.s, "account-b")
+        let other = reconciliation_hint()
+        let _ = other.update("ownerScope", { owned => owned.set("userId", core_app.json.string("account-b")) })
+        assert code_of(try rig.s.reconcile_active_session(other, js("{}"))) == "session_owner_mismatch"
+        assert running(rig.s) == seat
+    }
+}
+
+test "hinted active get preserves phases and requires authoritative end" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for (status, phase) in [(1u64, "preparing"), (2, "ready"), (3, "streaming"), (4, "paused"), (5, "paused"), (6, "resuming"), (7, "finished"), (404, "")] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let replies = reconciliation_discovery()
+            replies.push((if status == 404 { 404 } else { 200 }, "{\"requestStatus\":{\"statusCode\":1},\"session\":{\"sessionId\":\"seat-a\",\"status\":$status}}"))
+            let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.reconcile_active_session(reconciliation_hint(), js("{}")))] }
+            assert requests.len() == 3
+            for request in requests { assert request.starts_with("GET ") }
+            let result = results[0].clone()
+            assert result.index("scope").index("generation").as_u64() == .Some(7)
+            if status == 404 {
+                assert result.index("session").is_null()
+                assert result.index("termination").to_value() == js(r#"{"source":"cloudmatch-http","httpStatus":404,"sessionId":"seat-a","resumable":false}"#)
+            } else {
+                let session = result.index("session").to_value()
+                assert session.index("status").as_u64() == .Some(status) && session.index("phase").is_str(phase)
+                assert session.index("streamingBaseUrl").is_str(DEFAULT_SESSION_BASE)
+                assert !session.index("resumePending").is_true()
+                if status == 7 { assert session.index("termination").to_value() == js(r#"{"source":"cloudmatch-session-status","status":7,"sessionId":"seat-a","resumable":false}"#) }
+            }
+            assert running(rig.s).is_null() == (status >= 7)
+            assert owner_known(rig.s) == (status < 7)
+        }
+    }
+}
+
+test "hinted active get never treats discovery or read errors as termination" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for scenario in ["missing", "other-seat", "forbidden", "discovery-forbidden", "network-error", "server-error", "wrong-get-seat", "invalid-status"] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            let replies = reconciliation_discovery()
+            let expected: str = "upstream_error"
+            match scenario {
+                "missing" => {
+                    replies[1] = (200, r#"{"requestStatus":{"statusCode":1},"sessions":[]}"#)
+                    expected = "session_discovery_failed"
+                }
+                "other-seat" => {
+                    replies[1] = (200, r#"{"requestStatus":{"statusCode":1},"sessions":[{"sessionId":"seat-b","status":3}]}"#)
+                    expected = "session_discovery_failed"
+                }
+                "forbidden" => {
+                    replies.push((403, "{}"))
+                    expected = "authentication_required"
+                }
+                "discovery-forbidden" => {
+                    replies = [(403, "{}")]
+                    expected = "authentication_required"
+                }
+                "network-error" => { expected = "network_error" }
+                "server-error" => { for _ in 0..3u64 { replies.push((503, "{}")) } }
+                _ => {
+                    let id = if scenario == "wrong-get-seat" { "seat-b" } else { "seat-a" }
+                    let status = if scenario == "invalid-status" { "0" } else { "3" }
+                    replies.push((200, "{\"requestStatus\":{\"statusCode\":1},\"session\":{\"sessionId\":\"$id\",\"status\":$status}}"))
+                }
+            }
+            let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.reconcile_active_session(reconciliation_hint(), js("{}")))] }
+            assert requests.len() == replies.len()
+            for request in requests { assert request.starts_with("GET ") }
+            assert results[0].index("code").str_or("") == expected
+            assert running(rig.s).is_null() && !owner_known(rig.s)
+        }
+    }
+}

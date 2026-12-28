@@ -1,0 +1,30 @@
+/// Encoded frames on their way to the decoders. The queue is bounded, so a slow decoder loses frames
+/// instead of holding up the socket.
+namespace transport
+
+pub struct EncodedMediaFrame {
+    pub mid: str
+    pub codec: str
+    pub payload: Vec<u8>
+    /// The sender's index from the NVST packet header. Audio and WebRTC video have none.
+    pub frame_index: Option<u32>
+    pub sender_timing: Option<SenderFrameTiming>
+    pub rtp_timestamp: u64
+    pub clock_rate_hz: u32
+    pub channels: Option<u8>
+    pub received_at_us: u64
+    pub keyframe: bool
+    pub contiguous: bool
+    pub ssrc: Option<u32>
+}
+
+/// Offers one frame to the decoder without waiting.
+pub fn deliver_media_frame(consumer: std.sync.Sink<EncodedMediaFrame>, move frame: EncodedMediaFrame) fails { TransportError } {
+    match move consumer.try_send(move frame) {
+        .Ok { .. } => {}
+        .Err { error } => match error {
+            .Full { .. } => fail .MediaConsumerBackpressured
+            .Closed { .. } => fail .MediaConsumerClosed
+        }
+    }
+}

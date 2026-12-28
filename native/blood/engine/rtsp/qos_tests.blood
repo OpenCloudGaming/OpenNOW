@@ -1,0 +1,61 @@
+/// Tests for the QoS version offers.
+namespace engine.rtsp
+
+priv fn validation(offers: VideoQosOffers) -> str {
+    match try offers.validate() { .Ok(_) => "ok", .Err(e) => e.code.clone() }
+}
+
+priv fn pacing(offers: VideoQosOffers, sdp: str) -> str {
+    match try offers.pacing_feedback_mode(sdp) { .Ok(mode) => "$mode", .Err(e) => e.code.clone() }
+}
+
+priv fn handoff_text(offers: VideoQosOffers) -> str {
+    let handoff = engine.json.Object.new()
+    offers.add_to_handoff(mut handoff)
+    handoff.finish().encode()
+}
+
+test "video QoS offers parse official fmtp and attributes" {
+    let offers = video_qos_offers("v=0\r\na=nv-video-qos-feedback-version:99\r\nm=audio 5006 RTP/SAVPF 111\r\na=fmtp:111 nv-video-qos-feedback-version=99\r\nm=video 5004 RTP/SAVPF 96 97\r\na=fmtp:111 nv-video-qos-feedback-version=99\r\na=fmtp:96 packetization-mode=1; nv-video-qos-feedback-version=7; nv-video-qos-timings-version=5\r\na=nv-video-qos-blob-stats-version:9\r\nm=application 6000 UDP/DTLS/SCTP webrtc-datachannel\r\na=nv-video-qos-blob-stats-version:99\r\n")
+    assert offers == VideoQosOffers { feedback: .Version(7), timings: .Version(5), blob_stats: .Version(9) }
+    assert handoff_text(offers) == "{\"qosBlobStatsVersion\":9,\"qosFeedbackVersion\":7,\"qosTimingsVersion\":5}"
+    assert offers.uses_v5_timings()
+    assert pacing(offers, "a=x-nv-video[0].framePacing.feedbackMode:0\r\n") == "0"
+    assert pacing(offers, "a=x-nv-video[0].framePacing.feedbackMode:1\r\n") == "1"
+    assert pacing(offers, "v=0\r\n") == "0"
+    assert pacing(VideoQosOffers {}, "v=0\r\n") == "1"
+    assert pacing(offers, "a=x-nv-video[0].framePacing.feedbackMode:2\r\n") == "nvst-qos-pacing-unsupported"
+}
+
+test "video QoS offers retain lower and higher versions" {
+    let cases: Vec<(u8, u8, u8)> = [(5, 3, 8), (8, 6, 10), (0, 255, 9)]
+    for c in cases {
+        let offers = video_qos_offers("v=0\r\nm=video 5004 RTP/SAVPF 96\r\na=fmtp:96 nv-video-qos-feedback-version=${c.0};nv-video-qos-timings-version=${c.1};nv-video-qos-blob-stats-version=${c.2}\r\n")
+        assert offers == VideoQosOffers { feedback: .Version(c.0), timings: .Version(c.1), blob_stats: .Version(c.2) }
+        let old = c.0 < 7 || c.1 < 5 || c.2 < 9
+        assert validation(offers) == (if old { "nvst-qos-version-unsupported" } else { "ok" })
+    }
+}
+
+test "video QoS offers distinguish malformed from missing" {
+    let malformed: Vec<str> = ["", "-1", "+7", "7x", "256", "999999999999999999999999999999"]
+    for value in malformed {
+        let offers = video_qos_offers("m=video 5004 RTP/SAVPF 96\r\na=fmtp:96 nv-video-qos-feedback-version=$value;nv-video-qos-timings-version=5\r\n")
+        assert offers == VideoQosOffers { feedback: .Malformed, timings: .Version(5) }
+        assert validation(offers) == "nvst-qos-version-invalid"
+        assert handoff_text(offers) == "{\"qosTimingsVersion\":5}"
+    }
+    let repeated = video_qos_offers("m=video 5004 RTP/SAVPF 96\r\na=nv-video-qos-feedback-version\r\na=nv-video-qos-timings-version:5\r\na=nv-video-qos-timings-version:6\r\n")
+    assert repeated == VideoQosOffers { feedback: .Malformed, timings: .Malformed }
+}
+
+test "video QoS offers read only the first DESCRIBE video section" {
+    let offers = video_qos_offers("v=0\r\nm=video 5004 RTP/SAVPF 96\r\na=fmtp:96 nv-video-qos-feedback-version=7\r\nm=video 5006 RTP/SAVPF 97\r\na=nv-video-qos-timings-version:5\r\n;;v=0\r\nm=video 6000 RTP/SAVPF 96\r\na=nv-video-qos-blob-stats-version:9\r\n||v=0\r\nm=video 7000 RTP/SAVPF 96\r\na=nv-video-qos-timings-version:8\r\n")
+    assert offers == VideoQosOffers { feedback: .Version(7) }
+    assert video_qos_offers("v=0\r\n||m=video 5004 RTP/SAVPF 96\r\na=nv-video-qos-feedback-version:7\r\n") == VideoQosOffers {}
+}
+
+test "formats split on any Unicode whitespace, as Rust splits them" {
+    let offers = video_qos_offers("m=video 5004 RTP/SAVPF\u{a0}96\r\na=fmtp:96 nv-video-qos-timings-version=5\r\n")
+    assert offers == VideoQosOffers { timings: .Version(5) }
+}

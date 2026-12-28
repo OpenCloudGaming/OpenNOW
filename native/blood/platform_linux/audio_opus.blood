@@ -1,0 +1,140 @@
+/// The Opus decoder, with concealment of the gaps RTP timestamps show.
+namespace platform_linux
+
+priv const OPUS_OK: i32 = 0
+priv const OPUS_RESET_STATE: i32 = 4028
+const OPUS_MAX_FRAME_MS: u64 = 120
+priv const MAX_PLC_MS: u64 = 100
+/// The frame lengths libopus can conceal, in tenths of a millisecond.
+priv const PLC_CHUNK_TENTHS_MS: [u64; 6] = [600, 400, 200, 100, 50, 25]
+
+/// The addresses of the libopus functions this file calls.
+@derive(Copy)
+priv struct OpusFns { create: u64, decode_float: u64, decoder_ctl: u64, destroy: u64, strerror: u64 }
+
+linear struct OpusDecoder {
+    priv library: sys.Library
+    priv fns: OpusFns
+    priv handle: u64
+    priv sample_rate: u32
+    priv channels: u64
+    /// What the last `decode` or `conceal_before` wrote, interleaved. Each returns how much of it counts.
+    pcm: Vec<f32>
+    priv last_ssrc: Option<u32>
+    priv last_timestamp: Option<u32>
+    priv last_frame_samples_per_channel: u64
+}
+
+fn OpusDecoder.open(config: AudioConfig) -> OpusDecoder needs { Host } fails { Error } {
+    config.validate()?
+    let library = match sys.Library.open([c"libopus.so.0", c"libopus.so"]) {
+        .Ok(opened) => opened,
+        .Err(reason) => fail Error.unavailable(.Opus, reason.clone()),
+    }
+    errdefer library.release()
+    let fns = match library.symbols([c"opus_decoder_create", c"opus_decode_float", c"opus_decoder_ctl", c"opus_decoder_destroy", c"opus_strerror"]) {
+        .Ok(at) => OpusFns { create: at[0], decode_float: at[1], decoder_ctl: at[2], destroy: at[3], strerror: at[4] },
+        .Err(reason) => fail Error.unavailable(.Opus, reason.clone()),
+    }
+    let status: i32 = 0
+    let handle = sys.Opus.decoder_create(fns.create, config.sample_rate.to_i32(), config.channels.to_i32(), mut status)
+    if status != OPUS_OK || handle == 0 { fail Error.backend(.Opus, fns.error(status)) }
+    let channels = config.channels.to_u64()
+    OpusDecoder {
+        library: move library, fns, handle
+        sample_rate: config.sample_rate
+        channels
+        pcm: Vec.filled<f32>(config.sample_rate.to_u64() * OPUS_MAX_FRAME_MS / 1000 * channels, 0.0)
+        last_ssrc: .None
+        last_timestamp: .None
+        last_frame_samples_per_channel: 0
+    }
+}
+
+priv fn OpusFns.error(f: OpusFns, code: i32) -> str needs { Host } {
+    let text = sys.Opus.strerror(f.strerror, code)
+    if text == 0 { "libopus error $code" } else { sys.c_string(text) }
+}
+
+/// Decodes `packet` and returns how many samples of `pcm` it filled.
+fn OpusDecoder.decode(mut d: OpusDecoder, packet: AudioPacket) -> u64 needs { Host } fails { Error } {
+    if d.source_changed(packet.ssrc) { d.reset_decoder_state()? }
+    let max_samples_per_channel = d.sample_rate.to_u64() * OPUS_MAX_FRAME_MS / 1000
+    let decoded = sys.Opus.decode_float(d.fns.decode_float, d.handle, .Some(packet.data), packet.data.len().to_i32(), mut d.pcm.view_of_mut(), max_samples_per_channel.to_i32(), 0)
+    if decoded < 0 { fail Error.backend(.Opus, d.fns.error(decoded)) }
+    let samples_per_channel = decoded.to_u64()
+    if samples_per_channel > 0 { d.last_frame_samples_per_channel = samples_per_channel }
+    d.last_ssrc = .Some(packet.ssrc)
+    d.last_timestamp = .Some(packet.rtp_timestamp)
+    samples_per_channel * d.channels
+}
+
+/// Moves the reference to just before `packet`, so that the next gap conceals it once.
+fn OpusDecoder.record_dropped_packet(mut d: OpusDecoder, packet: AudioPacket) {
+    let frame_samples = d.last_frame_samples_per_channel
+    if frame_samples == 0 { return }
+    let frame_ticks = frame_samples * packet.clock_rate_hz.to_u64() / d.sample_rate.to_u64()
+    d.last_ssrc = .Some(packet.ssrc)
+    d.last_timestamp = .Some(packet.rtp_timestamp.wrapping_sub(frame_ticks.to_u32()))
+}
+
+/// Fills `pcm` with audio for what is missing before `packet` and returns how many samples that is.
+fn OpusDecoder.conceal_before(mut d: OpusDecoder, packet: AudioPacket) -> u64 needs { Host } fails { Error } {
+    if d.source_changed(packet.ssrc) {
+        d.reset_decoder_state()?
+        return 0
+    }
+    let .Some(previous) = d.last_timestamp else { return 0 }
+    let span = packet.rtp_timestamp.wrapping_sub(previous)
+    // Half the timestamp range or more means the packet is older, not that audio is missing.
+    if span >= 0x8000_0000 { return 0 }
+    let frame_samples = d.last_frame_samples_per_channel
+    if frame_samples == 0 { return 0 }
+    let elapsed = ticks_to_samples(span, packet.clock_rate_hz, d.sample_rate)
+    if elapsed <= frame_samples { return 0 }
+    let budget_samples = d.sample_rate.to_u64() * MAX_PLC_MS / 1000
+    let remaining = std.num.min(std.num.min(elapsed - frame_samples, budget_samples), d.pcm.len() / d.channels)
+    let produced: u64 = 0
+    while remaining > 0 {
+        let chunk = plc_chunk_samples(remaining, d.sample_rate)
+        if chunk == 0 { break }
+        let decoded = sys.Opus.decode_float(d.fns.decode_float, d.handle, .None, 0, mut d.pcm.slice_mut(produced * d.channels, d.pcm.len()), chunk.to_i32(), 0)
+        if decoded < 0 { fail Error.backend(.Opus, d.fns.error(decoded)) }
+        if decoded == 0 { break }
+        let samples_per_channel = std.num.min(decoded.to_u64(), chunk)
+        produced += samples_per_channel
+        remaining -= samples_per_channel
+    }
+    produced * d.channels
+}
+
+priv fn OpusDecoder.source_changed(d: OpusDecoder, ssrc: u32) -> bool {
+    if d.last_ssrc is .Some(last) { last != ssrc } else { false }
+}
+
+priv fn OpusDecoder.reset_decoder_state(mut d: OpusDecoder) needs { Host } fails { Error } {
+    let status = sys.Opus.decoder_ctl(d.fns.decoder_ctl, d.handle, OPUS_RESET_STATE)
+    if status != OPUS_OK { fail Error.backend(.Opus, d.fns.error(status)) }
+    d.last_ssrc = .None
+    d.last_timestamp = .None
+    d.last_frame_samples_per_channel = 0
+}
+
+fn OpusDecoder.release(move d: OpusDecoder) needs { Host } {
+    let OpusDecoder { library, fns, handle, .. } = move d
+    sys.Opus.decoder_destroy(fns.destroy, handle)
+    library.release()
+}
+
+fn ticks_to_samples(ticks: u32, clock_rate_hz: u32, sample_rate: u32) -> u64 {
+    ticks.to_u64() * sample_rate.to_u64() / clock_rate_hz.to_u64()
+}
+
+/// The longest frame libopus can conceal that fits in `remaining`, or 0.
+priv fn plc_chunk_samples(remaining: u64, sample_rate: u32) -> u64 {
+    for tenths in PLC_CHUNK_TENTHS_MS {
+        let chunk = sample_rate.to_u64() * tenths / 10_000
+        if chunk > 0 && chunk <= remaining { return chunk }
+    }
+    0
+}

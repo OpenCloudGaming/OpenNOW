@@ -1,0 +1,194 @@
+/// Port of `microphone.rs`: turns the microphone on and off, and sends what it hears.
+namespace engine
+
+priv const PUMP_INTERVAL: std.time.Duration = std.time.millis(5)
+priv const DROP_REPORT_NS: u64 = 1_000_000_000
+priv const SIGNAL_REPORT_NS: u64 = 5_000_000_000
+/// Sent in one turn. More would hold up the check that the session is still there.
+priv const FRAMES_PER_TURN: u64 = 5
+
+linear struct MicrophoneController {
+    runtime: platform.MediaRuntime
+    device_id: str
+    scope: engine.session.SessionScope
+    enabled: Shared<std.sync.Atomic<bool>>
+    transport: transport.NvstUdpReceiverControl
+    capture: Option<platform.MicrophoneSession>
+    worker: Option<std.sys.Thread<()>>
+}
+
+/// Starts muted.
+fn MicrophoneController.new(move runtime: platform.MediaRuntime, move control: transport.NvstUdpReceiverControl, device_id: str, move scope: engine.session.SessionScope) -> MicrophoneController {
+    MicrophoneController {
+        runtime: move runtime, device_id: device_id.clone(), scope: move scope, enabled: Shared.new_atomic<bool>(false), transport: move control
+        capture: .None, worker: .None
+    }
+}
+
+fn MicrophoneController.release(move m: MicrophoneController) needs { Host } {
+    m.stop_capture()
+    let MicrophoneController { runtime, scope, enabled, transport: control, capture, worker, .. } = move m
+    match move capture { .Some(session) => session.release(), .None => () }
+    match move worker { .Some(thread) => std.sys.Thread.join(move thread), .None => () }
+    Shared.release_atomic(move enabled)
+    control.release()
+    scope.release()
+    runtime.release()
+}
+
+priv fn is_on(flag: Shared<std.sync.Atomic<bool>>) -> bool { flag.with({ f => f.load(.Acquire) }) }
+
+fn MicrophoneController.is_enabled(m: MicrophoneController) -> bool { is_on(m.enabled) }
+
+/// The text of a failure is also in the `microphone-state` event it causes.
+fn MicrophoneController.set_enabled(mut m: MicrophoneController, enabled: bool) -> Result<(), str> needs { Host } {
+    if enabled && m.is_enabled() { return .Ok(()) }
+    m.stop_capture()
+    if !enabled {
+        let _ = publish(m.scope, "muted", false, .None)
+        return .Ok(())
+    }
+    let started = m.start_capture()
+    if started is .Err(message) {
+        m.stop_capture()
+        let _ = publish(m.scope, "error", false, .Some(message.clone()))
+    }
+    started
+}
+
+priv const SESSION_ENDED: str = "Microphone session ended during capture setup"
+
+priv fn MicrophoneController.start_capture(mut m: MicrophoneController) -> Result<(), str> needs { Host } {
+    let capture = match move try m.runtime.start_microphone(m.device_id) {
+        .Ok(session) => move session
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let receiver = capture.receiver()
+    match move std.mem.replace(mut m.capture, .Some(move capture)) { .Some(old) => old.release(), .None => () }
+    if !is_connected(m.scope) {
+        receiver.release()
+        return .Err(SESSION_ENDED.clone())
+    }
+    if (try m.transport.set_microphone_enabled(true)) is .Err(e) {
+        receiver.release()
+        return .Err("$e")
+    }
+    m.enabled.with { f => f.store(true, .Release) }
+    // Ahead of the pump, whose first act may be to report an error.
+    if !publish_ready(m.scope) {
+        receiver.release()
+        return .Err(SESSION_ENDED.clone())
+    }
+    let pump = MicrophonePump { transport: m.transport.share(), scope: m.scope.share(), enabled: m.enabled.share(), receiver: move receiver }
+    match move std.sys.Thread.spawn(move pump, std.sys.Thread.Options { name: .Some("opennow-microphone-uplink") }, { move p =>
+        p.run()
+        p.release()
+    }) {
+        .Ok(thread) => {
+            match move std.mem.replace(mut m.worker, .Some(move thread)) { .Some(old) => std.sys.Thread.join(move old), .None => () }
+            .Ok(())
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            arg.release()
+            .Err("Microphone worker could not start: $error")
+        }
+    }
+}
+
+priv fn MicrophoneController.stop_capture(mut m: MicrophoneController) needs { Host } {
+    m.enabled.with { f => f.store(false, .Release) }
+    let _ = try m.transport.set_microphone_enabled(false)
+    match move std.mem.replace(mut m.capture, .None) { .Some(session) => session.release(), .None => () }
+    match move std.mem.replace(mut m.worker, .None) { .Some(thread) => std.sys.Thread.join(move thread), .None => () }
+}
+
+priv fn is_connected(s: engine.session.SessionScope) -> bool {
+    s.lifecycle.with({ mut current => current.generation == s.generation && current.state == .Connected })
+}
+
+priv fn publish_ready(s: engine.session.SessionScope) -> bool {
+    let out = engine.json.Object.new()
+    out.set_str("state", "ready")
+    out.set_bool("enabled", true)
+    !(s.tell_connected(protocol.event("microphone-state", out.finish()), { => true }) is .Gone)
+}
+
+/// Tells the shell, unless the session has ended or been replaced.
+fn publish(s: engine.session.SessionScope, state: str, enabled: bool, message: Option<str>) -> bool {
+    let out = engine.json.Object.new()
+    out.set_str("state", state)
+    out.set_bool("enabled", enabled)
+    out.set("message", match message { .Some(text) => engine.json.text(text), .None => .Null })
+    s.tell_connected(protocol.event("microphone-state", out.finish()), { => true }) is .Sent
+}
+
+priv linear struct MicrophonePump {
+    transport: transport.NvstUdpReceiverControl
+    scope: engine.session.SessionScope
+    enabled: Shared<std.sync.Atomic<bool>>
+    receiver: platform.MicrophoneReceiver
+}
+
+priv fn MicrophonePump.release(move p: MicrophonePump) {
+    let MicrophonePump { transport: control, scope, enabled, receiver } = move p
+    control.release()
+    scope.release()
+    Shared.release_atomic(move enabled)
+    receiver.release()
+}
+
+/// Passes on what is ready, and gives the reason once there will be no more.
+priv fn MicrophonePump.turn(p: MicrophonePump, mut queued: u64) -> Option<str> needs { std.sys.Clock } {
+    for _ in 0..FRAMES_PER_TURN {
+        match try p.receiver.try_recv() {
+            .Ok(.Some(frame)) => {
+                if (try p.transport.send_microphone_opus(frame.opus.clone(), frame.timestamp)) is .Err(e) { return .Some("$e") }
+                queued = queued.saturating_add(1)
+            }
+            .Ok(.None) => break
+            .Err(e) => return .Some(e.message.clone())
+        }
+    }
+    .None
+}
+
+priv fn MicrophonePump.run(p: MicrophonePump) needs { std.sys.Clock, protocol.log.LogSink } {
+    let last_drops: (u64, u64, u64) = (0, 0, 0)
+    let last_report = std.sys.Clock.now()
+    let last_signal_report = last_report
+    let queued: u64 = 0
+    while is_on(p.enabled) && is_connected(p.scope) {
+        let failure = p.turn(mut queued)
+        let status = p.receiver.status()
+        if !status.enabled && failure.is_none() { failure = .Some(status.error.clone() ?? "Microphone capture stopped") }
+        if failure is .Some(message) {
+            if p.enabled.with({ f => f.swap(false, .AcqRel) }) { let _ = publish(p.scope, "error", false, .Some(message.clone())) }
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(last_report) >= DROP_REPORT_NS {
+            let drops = (status.dropped_pcm_frames, status.dropped_encoded_frames, p.transport.microphone_dropped_frames())
+            if drops != last_drops {
+                let (pcm, encoded, sent) = drops
+                protocol.log.log_async("WARN", "microphone", "dropped_pcm=$pcm dropped_encoded=$encoded dropped_transport=$sent")
+                last_drops = drops
+            }
+            last_report = now
+        }
+        if now.saturating_sub(last_signal_report) >= SIGNAL_REPORT_NS {
+            report_signal(p.receiver, queued)
+            last_signal_report = now
+        }
+        std.sys.Clock.sleep(PUMP_INTERVAL)
+    }
+    report_signal(p.receiver, queued)
+    p.enabled.with { f => f.store(false, .Release) }
+    p.receiver.stop()
+    let _ = try p.transport.set_microphone_enabled(false)
+}
+
+priv fn report_signal(receiver: platform.MicrophoneReceiver, queued: u64) needs { protocol.log.LogSink } {
+    let d = receiver.take_diagnostics()
+    protocol.log.log_async("INFO", "microphone", "captured_pcm=${d.captured_pcm_frames} encoded=${d.encoded_frames} queued_transport=$queued signal_pcm=${d.signal_pcm_frames} peak_pcm=${d.peak_pcm}")
+}

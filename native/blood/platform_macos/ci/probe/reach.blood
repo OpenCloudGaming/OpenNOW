@@ -1,0 +1,26 @@
+namespace reach
+
+priv fn contended_total() -> u64 needs { std.tasks.Tasks } {
+    let total = Shared.new_mutex<u64>(0)
+    std.tasks.par_for([1u64, 2, 3, 4]) { value: u64 => total.with_mutex { mut held => held += value } }
+    let answer = total.with_mutex { mut held => held }
+    Shared.release_mutex(move total)
+    answer
+}
+
+@export("reach_total")
+pub fn exported_total() -> u64 { provide { std.tasks.PoolTasks } { contended_total() } }
+
+/// Whether file metadata is read correctly: Intel macOS has two `struct stat` layouts.
+priv fn metadata_is_right() -> bool needs { std.sys.Fs } {
+    let path = "/tmp/opennow-reach.txt"
+    if (try std.sys.write_text(path, "seventeen bytes!!")).is_err() { return false }
+    (try std.sys.Fs.stat(path)) is .Ok(st) && st.len == 17
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let total = exported_total()
+    let metadata = metadata_is_right()
+    std.sys.Stdio.eprintln("reach: total $total, file metadata $metadata")
+    if total == 10 && metadata { 0 } else { 1 }
+}

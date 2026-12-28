@@ -1,0 +1,187 @@
+namespace base.crypto
+
+priv fn hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) ?? [] }
+
+test "digests match their published vectors" {
+    provide { Native } {
+        assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert std.enc.hex_str(sha1(b"abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert std.enc.hex_str(md5(b"")) == "d41d8cd98f00b204e9800998ecf8427e"
+        let long: [u8; 64] = [0u8; 64]
+        digest(.Sha512, b"abc", mut long)
+        assert std.enc.hex_str(long).starts_with("ddaf35a193617abacc417349ae204131")
+        let h = Hasher.new(.Sha256)
+        h.update(b"a")
+        h.update(b"")
+        h.update(b"bc")
+        assert Hasher.finish_hex(move h) == sha256_hex(b"abc")
+    }
+}
+
+test "HMAC matches RFC 4231 and restarts with the same key" {
+    provide { Native } {
+        assert std.enc.hex_str(hmac(.Sha256, b"Jefe", b"what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        assert std.enc.hex_str(hmac(.Sha256, b"", b"")) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+        let h = Hmac.new(.Sha1, b"Jefe")
+        let first: [u8; 20] = [0u8; 20]
+        let second: [u8; 20] = [0u8; 20]
+        h.update(b"what do ya want ")
+        h.update(b"for nothing?")
+        h.finish_into(mut first)
+        h.update(b"what do ya want for nothing?")
+        h.finish_into(mut second)
+        Hmac.release(move h)
+        assert std.enc.hex_str(first) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79" && first == second
+    }
+}
+
+test "HKDF matches RFC 5869, with and without a salt" {
+    provide { Native } {
+        let ikm = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+        let salt = hex("000102030405060708090a0b0c")
+        let info = hex("f0f1f2f3f4f5f6f7f8f9")
+        let okm = "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        assert std.enc.hex_str(hkdf(.Sha256, salt, ikm, info, 42)?) == okm
+        assert std.enc.hex_str(hkdf(.Sha256, b"", ikm, b"", 42)?) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        assert (try hkdf(.Sha256, salt, ikm, info, 255 * 32 + 1)).is_err()
+    }
+}
+
+test "scrypt matches RFC 7914" {
+    provide { Native } {
+        assert std.enc.hex_str(scrypt(b"password", b"NaCl", 10, 8, 16, 64)?).starts_with("fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b373162")
+        assert std.enc.hex_str(scrypt(b"", b"", 4, 1, 1, 64)?).starts_with("77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442")
+    }
+}
+
+test "AES-GCM matches NIST and refuses any change" {
+    provide { Native } {
+        let key = hex("feffe9928665731c6d6a8f9467308308")
+        let nonce = hex("cafebabefacedbaddecaf888")
+        let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        let plain = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+        let c = AesGcm.new(key)?
+        defer AesGcm.release(move c)
+        for _ in 0..2u64 {
+            let sealed = c.seal(nonce, aad, plain)
+            assert std.enc.hex_str(sealed) == "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+            assert c.open(nonce, aad, sealed)? == plain
+            for i in [0u64, 59, 60, 75] {
+                let bad = sealed.clone()
+                bad[i] = bad[i] ^ 1
+                assert (try c.open(nonce, aad, bad)).is_err()
+            }
+            assert (try c.open(nonce, b"", sealed)).is_err()
+            assert (try c.open(nonce, aad, sealed[..15])).is_err()
+        }
+        assert (try c.open(nonce, aad, b"")).is_err()
+        let empty = c.seal(nonce, b"", b"")
+        assert empty.len() == 16 && c.open(nonce, b"", empty)?.len() == 0
+    }
+}
+
+test "a key of the wrong length is refused" {
+    provide { Native } {
+        for n in [0u64, 15, 24, 33] {
+            match try AesGcm.new(random_bytes(n)) {
+                .Ok(c) => { AesGcm.release(move c); assert false }
+                .Err(_) => assert true
+            }
+        }
+    }
+}
+
+test "AES counter mode and the block function match SP 800-38A" {
+    provide { Native } {
+        let key = hex("2b7e151628aed2a6abf7158809cf4f3c")
+        let c = AesCtr.new(key)?
+        defer AesCtr.release(move c)
+        let plain = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+        let out = Vec.filled<u8>(32, 0)
+        for _ in 0..2u64 {
+            c.apply(hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"), plain, mut out)
+            assert std.enc.hex_str(out) == "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff"
+        }
+        let b = AesBlock.new(key)?
+        defer AesBlock.release(move b)
+        let block: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { block[i] = plain[i] }
+        for _ in 0..2u64 { assert std.enc.hex_str(b.encrypt(block)) == "3ad77bb40d7a3660a89ecaf32466ef97" }
+    }
+}
+
+test "P-256 matches RFC 5903 and refuses points off the curve" {
+    provide { Native } {
+        let i = hex("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+        let r = hex("c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53")
+        let gi = p256_public(i)?
+        let gr = p256_public(r)?
+        assert std.enc.hex_str(gi) == "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
+        assert std.enc.hex_str(p256_ecdh(i, gr)?) == "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"
+        assert p256_ecdh(r, gi)? == p256_ecdh(i, gr)?
+        gr[64] = gr[64] ^ 1
+        assert (try p256_ecdh(i, gr)).is_err() && (try p256_ecdh(i, b"\x00")).is_err()
+        assert !p256_secret_is_valid(hex("0000000000000000000000000000000000000000000000000000000000000000"))
+        assert !p256_secret_is_valid(hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+        assert p256_secret_is_valid(hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"))
+        assert p256_secret_is_valid(p256_generate())
+    }
+}
+
+test "Ed25519 matches RFC 8032 and refuses small-order keys" {
+    provide { Native } {
+        let seed = hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+        let public = ed25519_public(seed)?
+        assert std.enc.hex_str(public) == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        let sig = ed25519_sign(seed, b"\x72")?
+        assert std.enc.hex_str(sig) == "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        assert ed25519_verify_strict(public, b"\x72", sig)
+        assert !ed25519_verify_strict(public, b"\x73", sig)
+        sig[63] = sig[63] ^ 0x10
+        assert !ed25519_verify_strict(public, b"\x72", sig)
+        let weak = Vec.filled<u8>(32, 0)
+        weak[0] = 1
+        let forged = Vec.filled<u8>(64, 0)
+        forged[0] = 1
+        assert !ed25519_verify_strict(weak, b"anything", forged)
+    }
+}
+
+test "comparison and random behave at the edges" {
+    provide { Native } {
+        assert constant_time_eq(b"", b"") && constant_time_eq(b"ab", b"ab")
+        assert !constant_time_eq(b"ab", b"ac") && !constant_time_eq(b"ab", b"abc")
+        assert random_bytes(0).len() == 0 && random_bytes(33) != random_bytes(33)
+    }
+}
+
+test "mod_exp matches a 1024-bit result from Python and keeps leading zeros" {
+    provide { Native } {
+        let prime = hex("ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece65381ffffffffffffffff")
+        assert std.enc.hex_str(mod_exp([2u8], hex("a170b33839263059f28c105d1fb17c2390c192cfd3ac94af0f21ddb66cad4a268d116ece1738f7d93d9c172411e20b8f6b0d549b6f03675a1600a35a099950d836f675cc81e74ef5e8e25d940ed904759531985d5d9dc9f81818e811892f902bd23f0824128b2f330c5c7fd0a6a3a4506513270e269e0d37f2a74de452e6b438"), prime)) == "2abccedec482d6b4b5f9e4ad659d68ee553247e7d7343da3d0304feaea50a03fe212a4fb493b4993dba09297d079ec5e70de9f8e578a84fdc5ee2c97db9e694ceac13b1200b7ae1d515ed5fddd62c399daf6ca045b7cdf0923c54d9834939315530bb84093717c62fff08e37fa22e00c3682c14c369bb406f9b50cc912877d68"
+        assert mod_exp([2u8], [3u8], prime)[126..] == [0u8, 8]
+        assert mod_exp([9u8], [2u8], [0u8, 7]) == [0u8, 4] && mod_exp([5u8], [0u8], [7u8]) == [1u8]
+    }
+}
+
+test "AES-CBC matches the openssl program and refuses bad padding" {
+    provide { Native } {
+        let iv: [u8; 16] = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        let short = hex("2b7e151628aed2a6abf7158809cf4f3c")
+        let long = hex("2b7e151628aed2a6abf7158809cf4f3c2b7e151628aed2a6abf7158809cf4f3c")
+        assert std.enc.hex_str(aes_cbc_encrypt(short, iv, b"secret")?) == "49119a15e6eea54a0d69b118913ea29c"
+        assert std.enc.hex_str(aes_cbc_encrypt(short, iv, b"")?) == "c84af0b613435d5d9182801a9bd9320b"
+        assert std.enc.hex_str(aes_cbc_encrypt(long, iv, b"exactly sixteen!")?) == "86b3e7164479223992bd403ee9fed6134d9ad04069248644f540ddd9ac5a4053"
+        for text in ["", "secret", "exactly sixteen!", "more than one block of text"] {
+            for key in [short.clone(), long.clone()] { assert aes_cbc_decrypt(key, iv, aes_cbc_encrypt(key, iv, text)?)? == std.bytes.of_str(text) }
+        }
+        let sealed = aes_cbc_encrypt(short, iv, b"secret")?
+        iv[15] = iv[15] ^ 0x10
+        for bad in [sealed, Vec.new<u8>(), sealed[..15].to_vec()] {
+            let refused = false
+            try { let _ = aes_cbc_decrypt(short, iv, bad)? } catch { InvalidPadding {} => refused = true, InvalidKey {} => assert false }
+            assert refused
+        }
+        assert (try aes_cbc_encrypt(b"short", iv, b"")).is_err()
+    }
+}

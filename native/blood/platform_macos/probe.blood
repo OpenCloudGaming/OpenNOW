@@ -1,0 +1,118 @@
+/// Asks the hardware, by decoding one tiny picture, which formats this Mac really supports.
+namespace platform_macos
+
+priv const PROBE_VPS: [u8; 23] = [
+    64, 1, 12, 1, 255, 255, 4, 8, 0, 0, 3, 0, 156, 8, 0, 0, 3, 0, 0, 30,
+    149, 152, 9,
+]
+priv const PROBE_SPS: [u8; 41] = [
+    66, 1, 1, 4, 8, 0, 0, 3, 0, 156, 8, 0, 0, 3, 0, 0, 30, 144, 4, 16,
+    32, 155, 44, 172, 210, 73, 149, 224, 45, 1, 0, 0, 3, 0, 1, 0, 0, 3, 0, 1,
+    8,
+]
+priv const PROBE_PPS: [u8; 8] = [
+    68, 1, 193, 114, 134, 12, 66, 36,
+]
+priv const PROBE_HDR_VPS: [u8; 24] = [
+    64, 1, 12, 1, 255, 255, 2, 32, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0,
+    30, 149, 152, 9,
+]
+priv const PROBE_HDR_SPS: [u8; 45] = [
+    66, 1, 1, 2, 32, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 30, 160, 32,
+    129, 4, 217, 101, 102, 146, 76, 175, 1, 106, 18, 32, 18, 8, 0, 0, 3, 0, 8, 0,
+    0, 3, 0, 8, 64,
+]
+priv const PROBE_HDR_PPS: [u8; 7] = [
+    68, 1, 193, 114, 180, 34, 64,
+]
+priv const PROBE_IDR_AVCC: [u8; 19] = [
+    0, 0, 0, 15, 40, 1, 175, 19, 128, 229, 50, 81, 253, 166, 213, 192, 40, 111, 254,
+]
+priv const PROBE_HDR_444_VPS: [u8; 23] = [
+    64, 1, 12, 1, 255, 255, 4, 8, 0, 0, 3, 0, 156, 8, 0, 0, 3, 0, 0, 30,
+    186, 2, 64,
+]
+priv const PROBE_HDR_444_SPS: [u8; 44] = [
+    66, 1, 1, 4, 8, 0, 0, 3, 0, 156, 8, 0, 0, 3, 0, 0, 30, 144, 4, 16,
+    32, 155, 45, 210, 82, 97, 120, 11, 80, 145, 0, 158, 16, 0, 0, 3, 0, 16, 0, 0,
+    3, 0, 16, 128,
+]
+priv const PROBE_HDR_444_PPS: [u8; 8] = [
+    68, 1, 192, 115, 24, 48, 8, 144,
+]
+priv const PROBE_HDR_444_IDR_AVCC: [u8; 17] = [
+    0, 0, 0, 13, 40, 1, 172, 78, 215, 31, 255, 245, 222, 156, 175, 234, 248,
+]
+
+priv const CODEC_H264: u32 = 0x61766331
+priv const CODEC_H265: u32 = 0x68766331
+
+pub fn probe_h264_hardware() -> bool needs { Host } { probe_codec(CODEC_H264) }
+pub fn probe_h265_hardware() -> bool needs { Host } { probe_codec(CODEC_H265) }
+pub fn probe_av1_hardware() -> bool needs { Host } { probe_codec(CODEC_AV1) }
+
+/// Whether VideoToolbox decodes the codec in hardware and Metal can show the result.
+priv fn probe_codec(codec: u32) -> bool needs { Host } {
+    if Toolbox.hardware_supported(codec) == 0 { return false }
+    let .Some(device) = Metal.system_device() else { return false }
+    defer Cf.release(device)
+    let .Some(queue) = Metal.new_queue(device) else { return false }
+    Cf.release(queue)
+    true
+}
+
+pub fn probe_h265_444_ten_bit_hardware() -> bool needs { Host } { probe_profile(.Yuv444, .Sdr) }
+pub fn probe_h265_hdr_hardware() -> bool needs { Host } { probe_profile(.Yuv420, .Pq) }
+pub fn probe_h265_hdr_444_hardware() -> bool needs { Host } { probe_profile(.Yuv444, .Pq) }
+
+/// Blood has no process-wide state, so every call decodes again. Callers ask once per session.
+priv fn probe_profile(chroma: VideoChroma, transfer: VideoTransfer) -> bool needs { Host } {
+    let outcome: Result<bool, BackendError> = objc.with_autorelease_pool() { try decode_probe(chroma, transfer) }
+    outcome == .Ok(true)
+}
+
+priv fn decode_probe(chroma: VideoChroma, transfer: VideoTransfer) -> bool needs { Host } fails { BackendError } {
+    if !probe_h265_hardware() { return false }
+    let sets: Result<H265ParameterSets, FormatError> = if chroma == .Yuv420 {
+        try H265ParameterSets.new(PROBE_HDR_VPS, PROBE_HDR_SPS, PROBE_HDR_PPS)
+    } else if transfer == .Sdr {
+        try H265ParameterSets.new(PROBE_VPS, PROBE_SPS, PROBE_PPS)
+    } else {
+        try H265ParameterSets.new(PROBE_HDR_444_VPS, PROBE_HDR_444_SPS, PROBE_HDR_444_PPS)
+    }
+    let parameters = match sets { .Ok(made) => made, .Err(error) => fail .Format(error) }
+    let full = chroma == .Yuv444
+    let picture: Vec<u8> = if full && transfer == .Pq { PROBE_HDR_444_IDR_AVCC[0..PROBE_HDR_444_IDR_AVCC.len()].to_vec() } else { PROBE_IDR_AVCC[0..PROBE_IDR_AVCC.len()].to_vec() }
+    let color_space: VideoColorSpace = if full && transfer == .Sdr { .Bt709 } else { .Bt2020 }
+    let format = H265Format { bit_depth: .Ten, chroma, transfer, ..H265Format.new(parameters, color_space) }
+
+    let telemetry = Telemetry.new()
+    defer Telemetry.release(move telemetry)
+    let mailbox: LatestMailbox<DecodedFrame> = LatestMailbox.new()
+    let decoded: Result<(), BackendError> = try {
+        let decoder = VideoDecoder.new(.H265(format), .EmbeddedMailbox { mailbox: mailbox.share(), frame_ready: .None }, telemetry.share(), 1)?
+        let sent: Result<bool, BackendError> = try decoder.submit(picture, FrameTiming { presentation_value: 0, duration_value: 1, timescale: 1 })
+        VideoDecoder.release(move decoder)
+        let _ = sent?
+    }
+    let shown = LatestMailbox.release(move mailbox)
+    if decoded is .Err(error) {
+        if shown is .Some(frame) { DecodedFrame.release(move frame) }
+        fail error
+    }
+    let .Some(frame) = shown else { return false }
+    let chroma_side: u64 = if full { 64 } else { 32 }
+    let image = frame.image
+    let valid = telemetry.failures.fatal_failure().is_none()
+        && Media.plane_count(image) == 2
+        && Media.surface(image).is_some()
+        && Media.plane_width(image, 0) == 64
+        && Media.plane_height(image, 0) == 64
+        && Media.plane_width(image, 1) == chroma_side
+        && Media.plane_height(image, 1) == chroma_side
+    if !valid {
+        DecodedFrame.release(move frame)
+        return false
+    }
+    probe_frame_import(move frame)?
+}

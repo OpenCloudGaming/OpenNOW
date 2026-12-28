@@ -1,0 +1,369 @@
+/// Input, controllers and the cursor on the bundle's data channels.
+namespace transport
+
+/// Where a message can go right now.
+@derive(Copy)
+struct InputGate {
+    channels: Option<NvstInputChannels> = .None
+    state: NvstInputChannelState = NvstInputChannelState {}
+    /// The server has been told to play, so it may be sent messages.
+    allowed: bool
+}
+
+fn InputGate.ready_channels(g: InputGate) -> Option<NvstInputChannels> {
+    if g.allowed && g.state.is_ready() { g.channels } else { .None }
+}
+
+fn InputGate.send(g: InputGate, mut rtc: webrtc.Rtc, message: NvstEncodedInput) -> NvstInputWrite {
+    if g.ready_channels() is .Some(channels) { return g.state.send_encoded(channels, mut rtc, message) }
+    if !rtc.is_alive() { return .Closed }
+    if g.channels is .Some(channels) && !channels.encoded_channel_is_open(rtc, message) { .Closed } else { .Deferred }
+}
+
+linear struct BundleInput {
+    gate: InputGate
+    /// When the handshake for input began to count.
+    started_at: Option<u64> = .None
+    pending_version: Option<u16> = .None
+    codec: NvstInputCodec = NvstInputCodec {}
+    delivery: NvstInputDelivery
+    cursor: NvstCursorCapture = NvstCursorCapture {}
+    sony: hid.HidSession
+    rich_slots: u16 = 0
+    generic: hid.GenericSession
+    release_epoch: u64 = 0
+    /// Controllers whose reports this thread has to fetch are plugged in.
+    controllers: bool = false
+    /// What the trace logged last, so that movement does not fill it.
+    traced_types: Vec<u32> = []
+    motion_packets: u64 = 0
+}
+
+fn BundleInput.new(w: ReceiverWorker) -> BundleInput {
+    let generation: u64 = if w.hid is .Some(endpoint) { endpoint.runtime.session_generation() ?? 0 } else { 0 }
+    BundleInput {
+        gate: InputGate { allowed: w.upstream_ready is .None }
+        delivery: NvstInputDelivery.new()
+        sony: hid.HidSession.new(hid.SonyCapability { server_mask: w.config.hid_device_mask })
+        generic: hid.GenericSession.new(generation)
+    }
+}
+
+fn BundleInput.release(move i: BundleInput) {
+    let BundleInput { delivery, .. } = move i
+    delivery.release()
+}
+
+/// Why the bundle loop ended. Without a cause the server ended the session, which it has reported.
+struct BundleEnd { cause: Option<NvstStopCause> }
+
+fn ended_by(move cause: NvstStopCause) -> BundleEnd { BundleEnd { cause: .Some(move cause) } }
+
+/// Refuses input from here on, says why, and gives the reason to end the session with.
+fn ReceiverWorker.input_lost(w: ReceiverWorker, reason: str, move cause: NvstStopCause) -> BundleEnd {
+    w.set_input_ready(false)
+    w.emit(.InputUnavailable { reason: reason.clone() })
+    ended_by(move cause)
+}
+
+/// The player is back once something they did reaches the server.
+fn ReceiverWorker.note_user_input(w: ReceiverWorker, message: NvstEncodedInput, outcome: NvstInputWrite) {
+    if outcome != .Sent || !message.meaningful { return }
+    if w.feedback.with({ mut f => std.mem.replace(mut f.idle_warning_active, false) }) { w.emit(.UserInput) }
+}
+
+/// Opens input once the server has said which version it speaks.
+fn BundleInput.finish_handshake(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, now: u64) needs { protocol.log.LogSink } {
+    if !i.gate.allowed { return }
+    let .Some(channels) = i.gate.channels else { return }
+    let .Some(version) = i.pending_version.take() else { return }
+    if !i.gate.state.activation_sent {
+        i.cursor.activate(now)
+        w.emit(.CursorCapture { captured: true })
+        if !channels.send_activation(mut rtc, w.elapsed_us()) {
+            w.emit(.InputUnavailable { reason: "input activation could not be queued" })
+            return
+        }
+        let label = channels.label(channels.control_reliable)
+        protocol.log.LogSink.stderr("NVST cursor capture tx: channel=$label command=0x0308 enabled=true reason=input-activation")
+        protocol.log.LogSink.stderr("NVST remote cursor tracking tx: channel=$label command=0x030d enabled=true reason=input-activation")
+        protocol.log.LogSink.stderr("NVST client state tx: channel=$label window_state=19 system_state=0 frame=0")
+        i.gate.state.activation_sent = true
+    }
+    w.set_input_ready(true)
+    w.emit(.InputReady { version })
+}
+
+/// Sends captured input and answers whoever waits for it.
+fn BundleInput.submit(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, bytes: [u8], move reply: Option<InputReply>) needs { protocol.log.LogSink } fails { BundleEnd } {
+    let gate = i.gate
+    let traced = w.trace && gate.ready_channels().is_some() && i.trace_input(bytes)
+    let result = try i.delivery.submit(mut i.codec, bytes, w.elapsed_us(), { message =>
+        if traced { protocol.log.LogSink.stderr("NVST encoded input tx: route=${message.route} bytes=${message.bytes.len()} raw=${diagnostic_hex(message.bytes, 128)}") }
+        let outcome = gate.send(mut rtc, message)
+        w.note_user_input(message, outcome)
+        outcome
+    })
+    if move reply is .Some(waiting) { waiting.answer(result.is_ok()) }
+    let .Err(error) = move result else { return }
+    match error {
+        .Encoding(reason) => protocol.log.LogSink.stderr("NVST input packet rejected: $reason")
+        .Exhausted => protocol.log.LogSink.stderr("NVST pending input queue exhausted")
+        .Closed => protocol.log.LogSink.stderr("NVST input channel closed")
+    }
+    fail w.input_lost("discrete input delivery failed; stopping to prevent stuck input", .InputDeliveryFailed)
+}
+
+/// Writes `bytes` to the trace and returns true, except for most of a run of movement.
+priv fn BundleInput.trace_input(mut i: BundleInput, bytes: [u8]) -> bool needs { protocol.log.LogSink } {
+    let types = native_input_types(bytes) catch { error => {
+        protocol.log.LogSink.stderr("NVST native input rx undecodable: error=$error bytes=${bytes.len()} raw=${diagnostic_hex(bytes, 128)}")
+        return true
+    } }
+    let only_motion = !types.is_empty()
+    let names = ""
+    for kind in types {
+        if !native_input_type_is_motion(kind) { only_motion = false }
+        if !names.is_empty() { names.push(",") }
+        names.push("${native_input_type_name(kind)}($kind)")
+    }
+    if only_motion { i.motion_packets = i.motion_packets.wrapping_add(1) }
+    if types == i.traced_types && only_motion && i.motion_packets % 120 != 1 { return false }
+    protocol.log.LogSink.stderr("NVST native input rx: events=[$names] bytes=${bytes.len()} raw=${diagnostic_hex(bytes, 128)}")
+    i.traced_types = move types
+    true
+}
+
+fn BundleInput.submit_text(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, move text: protocol.text_input.UnicodeText, timestamp_us: u64) fails { BundleEnd } {
+    let gate = i.gate
+    let result = try i.delivery.submit_text(move text, timestamp_us, { message =>
+        let outcome = gate.send(mut rtc, message)
+        w.note_user_input(message, outcome)
+        outcome
+    })
+    let .Err(error) = move result else { return }
+    if error != .Exhausted { fail w.input_lost("text input channel closed", .InputDeliveryFailed) }
+    w.emit(.TextRejected { reason: "paste-queue-full" })
+}
+
+/// Sends what had to wait.
+fn BundleInput.flush(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc) fails { BundleEnd } {
+    let gate = i.gate
+    if !gate.allowed || gate.channels is .None { return }
+    let result = try i.delivery.flush({ message =>
+        let outcome = gate.send(mut rtc, message)
+        w.note_user_input(message, outcome)
+        outcome
+    })
+    if result.is_err() { fail w.input_lost("discrete input delivery failed; stopping to prevent stuck input", .InputDeliveryFailed) }
+}
+
+/// Tells the server which side draws the cursor.
+fn BundleInput.update_cursor(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, now: u64) needs { protocol.log.LogSink } {
+    if !i.gate.allowed { return }
+    let .Some(channels) = i.gate.channels else { return }
+    let handed_over = i.cursor.update(now, { command =>
+        match command {
+            .Capture { enabled } => channels.send_control(mut rtc, mouse_cursor_capture(enabled))
+            .Tracking => channels.send_control(mut rtc, remote_cursor_tracking(true))
+        }
+    })
+    if handed_over { w.emit(.CursorCapture { captured: false }) }
+}
+
+/// Passes on what the controllers did.
+fn BundleInput.pump_controllers(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, now: u64) needs { std.sys.Stdio, protocol.log.LogSink } fails { BundleEnd } {
+    let .Some(channels) = i.gate.ready_channels() else { return }
+    if w.hid is .Some(endpoint) {
+        if i.delivery.is_empty() && !pump_hid_pending(endpoint.runtime, mut i.sony, mut i.codec, channels, mut rtc, mut i.rich_slots, webrtc.since(now, w.origin) / webrtc.NS_PER_US) {
+            fail w.input_lost("sony hid output could not be queued; stopping to prevent stuck input", .HidOutputBlocked)
+        }
+        if !pump_generic_hid_pending(endpoint.runtime.generic, mut i.generic, mut i.release_epoch, { command, teardown => channels.send_hid(mut rtc, command, teardown) }) {
+            fail w.input_lost("generic hid output could not be queued; stopping to prevent stuck input", .HidOutputBlocked)
+        }
+        let (generic, _) = endpoint.runtime.generic.inventory_snapshot()
+        i.controllers = i.rich_slots != 0 || !generic.is_empty()
+    }
+}
+
+/// Nothing here needs a look before something else wakes the thread.
+fn BundleInput.is_settled(i: BundleInput) -> bool { i.gate.ready_channels().is_some() && i.delivery.is_empty() && !i.controllers }
+
+fn NvstInputChannels.send_hid(c: NvstInputChannels, mut rtc: webrtc.Rtc, bytes: [u8], teardown: bool) -> bool {
+    if teardown { c.send_control_teardown(mut rtc, bytes) } else { c.send_control(mut rtc, bytes) }
+}
+
+/// Attaches and detaches Sony pads and sends their reports. False when a message would not fit.
+fn pump_hid_pending(runtime: hid.HidRuntime, mut session: hid.HidSession, mut codec: NvstInputCodec, channels: NvstInputChannels, mut rtc: webrtc.Rtc, mut published_mask: u16, timestamp_us: u64) -> bool needs { protocol.log.LogSink } {
+    if runtime.session_generation() is .None { return true }
+    let (inventory, epoch) = runtime.inventory_snapshot()
+    let attaches: Vec<u8> = []
+    for item in session.reconcile(inventory) {
+        match item {
+            .Attach(low_id) => attaches.push(low_id)
+            .Release { .. } | .Removal(_) => { if !send_sony_teardown(channels, mut rtc, item) { return false } }
+            .Report { .. } => {}
+        }
+    }
+    let mask = session.rich_slot_mask()
+    let _ = runtime.set_session_admission(mask, epoch)
+    if mask != published_mask {
+        for message in codec.set_rich_slot_mask(mask, timestamp_us) {
+            if channels.send_encoded(mut rtc, message) != .Sent { return false }
+        }
+        published_mask = mask
+    }
+    for low_id in attaches {
+        if sony_device_change_command(.Attach, low_id) is .Some(command) && !channels.send_control(mut rtc, command) { return false }
+    }
+    let published = true
+    for item in runtime.drain(hid.DRAIN_PER_ITERATION) {
+        match item {
+            .Snapshot(snapshot) => {
+                if session.build_report(snapshot) is .Some((low_id, bytes)) && sony_report_command(low_id, bytes) is .Some(command) && !channels.send_control(mut rtc, command) { published = false }
+            }
+            .Release { slot, observed_at_us, .. } => { if !release_sony_slot(mut session, channels, mut rtc, slot, observed_at_us) { published = false } }
+            .Fault { slot, observed_at_us, .. } => {
+                if !release_sony_slot(mut session, channels, mut rtc, slot, observed_at_us) { published = false }
+                protocol.log.LogSink.stderr("Sony source in slot $slot overflowed its bounded mailbox and was neutralized")
+            }
+        }
+    }
+    published
+}
+
+priv fn release_sony_slot(mut session: hid.HidSession, channels: NvstInputChannels, mut rtc: webrtc.Rtc, slot: u8, observed_at_us: u64) -> bool {
+    session.observe_slot(slot, observed_at_us)
+    let .Some((low_id, bytes)) = session.release_snapshot(slot) else { return true }
+    send_sony_teardown(channels, mut rtc, .Release { low_id, bytes })
+}
+
+/// True also for an item that says nothing to the server.
+priv fn send_sony_teardown(channels: NvstInputChannels, mut rtc: webrtc.Rtc, item: hid.HidOutbound) -> bool {
+    let command: Option<Vec<u8>> = match item {
+        .Release { low_id, bytes } => sony_report_command(low_id, bytes)
+        .Removal(low_id) => sony_device_change_command(.Removal, low_id)
+        .Attach(_) | .Report { .. } => .None
+    }
+    let .Some(bytes) = command else { return true }
+    channels.send_control_teardown(mut rtc, bytes)
+}
+
+/// Releases and detaches every Sony pad. False when a message would not fit.
+fn queue_hid_shutdown(mut session: hid.HidSession, channels: NvstInputChannels, mut rtc: webrtc.Rtc) -> bool {
+    let queued = true
+    for item in session.retire_all() { if !send_sony_teardown(channels, mut rtc, item) { queued = false } }
+    queued
+}
+
+/// Sends in order and stops at the first message that will not go. `send` is told which ones let go of
+/// something, so that room is kept for them.
+fn send_generic_hid_actions(mut session: hid.GenericSession, actions: [hid.GenericOutbound], send: |[u8], bool| -> bool) -> bool needs { std.sys.Stdio } {
+    for action in actions {
+        let teardown = match action { .Detach(_) => true, .Report { release, .. } => release, .Attach { .. } => false }
+        let .Some(command) = generic_hid_command(action) else { return false }
+        if !send(command, teardown) { return false }
+        session.sent(action)
+    }
+    true
+}
+
+/// Attaches, detaches and reports for wheels, sticks and panels. False when a message would not go.
+fn pump_generic_hid_pending(runtime: hid.GenericRuntime, mut session: hid.GenericSession, mut release_epoch: u64, send: |[u8], bool| -> bool) -> bool needs { std.sys.Stdio } {
+    let (capture, epoch) = runtime.capture_state()
+    if release_epoch != epoch {
+        if !send_generic_hid_actions(mut session, session.set_capture(false), send) { return false }
+        release_epoch = epoch
+    }
+    let (inventory, _) = runtime.inventory_snapshot()
+    if !send_generic_hid_actions(mut session, session.reconcile(inventory, capture), send) { return false }
+    for item in move runtime.drain(32) {
+        let actions: Vec<hid.GenericOutbound> = match move item {
+            .Report(report) => if session.report(move report) is .Some(action) { [action] } else { [] }
+            .Fault { slot, incarnation } => session.fault(slot, incarnation)
+            .Release { .. } => []
+        }
+        if !send_generic_hid_actions(mut session, actions, send) { return false }
+    }
+    runtime.publish_admissions(session)
+    true
+}
+
+/// Takes in one message for a generic controller, whose payload is part of `bytes`.
+fn store_generic_hid_message(mut session: hid.GenericSession, runtime: hid.GenericRuntime, message: GenericHidMessage, bytes: [u8], send: |[u8], bool| -> bool) -> bool needs { std.sys.Stdio } {
+    match message {
+        .Response { request_id, control, opaque, device_id } => {
+            session.handle_response(request_id, control, opaque, device_id)
+            runtime.publish_admissions(session)
+        }
+        .Output { device_id, interface, operation, start, end } => {
+            let .Some(output) = session.output(device_id, interface, operation, bytes[start..end]) else { return true }
+            let slot = output.slot
+            let incarnation = output.incarnation
+            let .Err(error) = try runtime.push_output(output) else { return true }
+            if error == .Inactive || error == .Unbound || error == .StaleSource { return true }
+            let actions = session.fault(slot, incarnation)
+            runtime.publish_admissions(session)
+            return send_generic_hid_actions(mut session, actions, send)
+        }
+    }
+    true
+}
+
+/// Rumble and other output for the controllers in a message on the reliable control channel.
+fn BundleInput.receive_controller_output(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc, channels: NvstInputChannels, bytes: [u8]) needs { std.sys.Stdio } fails { BundleEnd } {
+    if w.hid is .Some(endpoint) {
+        for output in sony_outputs(bytes) {
+            let .Some(rumble) = i.sony.take_output(bytes[output.start..output.end], output.low_id) else { continue }
+            if endpoint.runtime.output_admitted(rumble.slot) { w.feedback.with({ mut f => f.haptics.store_sony(rumble) }) }
+        }
+        for message in generic_hid_messages(bytes) {
+            if !store_generic_hid_message(mut i.generic, endpoint.runtime.generic, message, bytes, { command, teardown => channels.send_hid(mut rtc, command, teardown) }) {
+                w.set_input_ready(false)
+                fail ended_by(.HidOutputBlocked)
+            }
+        }
+    }
+}
+
+/// Cursors the server sent, on the control channels or on the cursor's own.
+fn BundleInput.receive_cursor(mut i: BundleInput, w: ReceiverWorker, channels: NvstInputChannels, id: webrtc.channel.ChannelId, bytes: [u8]) needs { protocol.log.LogSink } {
+    let raw = "bytes=${bytes.len()}"
+    if channels.cursor == .Some(id) {
+        if !valid_cursor_channel_message(bytes) {
+            protocol.log.LogSink.stderr("NVST malformed cursor-channel notification ignored: $raw")
+            return
+        }
+        i.cursor.notify(std.perf.now_ns())
+        protocol.log.LogSink.stderr("NVST cursor-channel raw rx: id=ChannelId(${id.value}) $raw type=Some(${bytes[0]}) cursorId=Some(${bytes[1]}) raw=${diagnostic_hex(bytes, 512)}")
+        w.emit(.Cursor { message: bytes.to_vec() })
+        return
+    }
+    let label = channels.label(id)
+    for message in move server_cursor_messages(bytes) {
+        i.cursor.notify(std.perf.now_ns())
+        let cursor_id = if message.cursor_id is .Some(n) { "Some($n)" } else { "None" }
+        let position = if message.position is .Some((x, y)) { "Some(($x, $y))" } else { "None" }
+        let visible = if message.visible is .Some(v) { "Some($v)" } else { "None" }
+        protocol.log.LogSink.stderr("NVST cursor wire rx: channel=$label id=ChannelId(${id.value}) command=0x${hex_u16(message.command)} offset=${message.start} cursorId=$cursor_id position=$position visible=$visible bytes=${message.end - message.start} raw=${diagnostic_hex(bytes[message.start..message.end], 512)}")
+        if move message.normalized.take() is .Some(cursor) {
+            protocol.log.LogSink.stderr("NVST cursor dispatch: source=$label type=${cursor[0]} id=${cursor[1]} bytes=${cursor.len()} raw=${diagnostic_hex(cursor, 512)}")
+            w.emit(.Cursor { message: move cursor })
+        }
+    }
+}
+
+priv fn hex_u16(value: u16) -> str { std.text.to_hex([(value >> 8).to_u8(), (value & 0xff).to_u8()]) }
+
+/// Lets go of everything the server was told is held. False when a controller message would not fit.
+fn BundleInput.shut_down(mut i: BundleInput, w: ReceiverWorker, mut rtc: webrtc.Rtc) -> bool needs { std.sys.Stdio, protocol.log.LogSink } {
+    let neutral = i.delivery.take_neutral_input(w.elapsed_us())
+    let .Some(channels) = i.gate.channels else { return true }
+    let queued = true
+    for message in neutral { if !channels.send_control_teardown(mut rtc, message.bytes) { queued = false } }
+    if !queued { protocol.log.log_async("WARN", "nvst-input", "input neutralization could not be fully queued on the closing reliable channel; session is terminal") }
+    if w.hid is .None { return true }
+    let sony = queue_hid_shutdown(mut i.sony, channels, mut rtc)
+    let actions = i.generic.retire_all()
+    send_generic_hid_actions(mut i.generic, actions, { command, _ => channels.send_control_teardown(mut rtc, command) }) && sony
+}

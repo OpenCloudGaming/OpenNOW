@@ -1,0 +1,184 @@
+/// The Store: its pages, the search over saved pages and its panels, from `gfn/catalog.rs`.
+namespace core_gfn.gfn
+
+/// A page of the Store out of what is saved on disk. A search that finds nothing asks the service for
+/// at most one more page, so neither a start nor a key press reads the whole catalog.
+pub fn GfnService.store_local_catalog(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try local_page(s, view, params, settings) })?
+}
+
+priv fn local_page(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let revision = revision_of(s)
+    let scope_value = store_cache_scope(s, view, settings)?
+    if params.index("refresh").is_true() {
+        let _ = s.store_catalog(core_app.json.literal(r#"{"limit":100,"refresh":true}"#), settings)?
+        scope_value = refreshed_scope(s, view, settings)?
+    }
+    let first = try query_saved(s, scope_value, params)
+    let found = match move first {
+        .Ok(value) => value
+        .Err(e) => {
+            if e.code != "store_cache_missing" { fail e }
+            let _ = s.store_catalog(core_app.json.literal(r#"{"cursor":"","limit":100,"searchQuery":""}"#), settings)?
+            scope_value = refreshed_scope(s, view, settings)?
+            query_saved(s, scope_value, params)?
+        }
+    }
+    let more = found.index("upstreamCursor").str_or("")
+    if found.index("count").as_u64() == Option.Some(0) && found.index("cacheComplete").as_bool() == Option.Some(false) && !more.is_empty() {
+        let next = core_app.json.Object.new()
+            .with("cursor", core_app.json.string(more))
+            .with("limit", core_app.json.u64(100))
+            .with("searchQuery", core_app.json.string(""))
+            .into_value()
+        let _ = s.store_catalog(next, settings)?
+        scope_value = refreshed_scope(s, view, settings)?
+        found = query_saved(s, scope_value, params)?
+    }
+    let _ = found.remove("upstreamCursor")
+    s.accounts.check_scope(view)?
+    s.check_catalog_revision(revision)?
+    found.set("catalogRevision", core_app.json.u64(revision))
+    found
+}
+
+/// The cache scope after a nested call, which may have renewed the credential and with it the VPC.
+priv fn refreshed_scope(s: GfnService, view: AccountView, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let session = s.accounts.authenticated_for(view, .ServiceId)?
+    store_cache_scope(s, AccountView { session, generation: view.generation }, settings)?
+}
+
+priv fn query_saved(s: GfnService, scope_value: core_app.json.Value, params: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    match move s.store_cache.with({ cache => try cache.local_query(scope_value, params) }) { .Ok(value) => value, .Err(e) => fail e }
+}
+
+/// A page of the Store, filtered and sorted by the options the service defines.
+pub fn GfnService.store_catalog(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try store_page(s, view, params, settings) })?
+}
+
+/// What one Store page is asked with.
+priv struct StoreQuery {
+    page: core_gfn.store_catalog_page.PageRequest
+    filters: core_app.json.Value
+    sort: str
+    revision: u64
+}
+
+priv fn store_page(s: GfnService, view: AccountView, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let revision = revision_of(s)
+    s.accounts.check_scope(view)?
+    let page = core_gfn.store_catalog_page.PageRequest.parse(params)?
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let scope_value = store_cache_scope(s, view, settings)?
+    let query = StoreQuery { page, filters: core_app.json.empty_object(), sort: core_gfn.gfn.catalog.STORE_ORDER, revision }
+    let filtered = params.get("filterId").is_some()
+    let sorted = params.get("sortId").is_some()
+    if filtered || sorted {
+        let definitions = s.store_presentation(core_app.json.literal(r#"{"section":"filters"}"#), settings)?
+        if filtered { query.filters = core_gfn.gfn.catalog.filter_named(definitions, core_gfn.gfn.catalog.bounded_id(params, "filterId", true)?)? }
+        if sorted { query.sort = core_gfn.gfn.catalog.sort_named(definitions, core_gfn.gfn.catalog.bounded_id(params, "sortId", true)?)? }
+    }
+    let parts: Vec<core_app.json.Value> = [
+        core_app.json.string("page")
+        core_app.json.u64(query.page.limit)
+        core_app.json.string(query.page.cursor)
+        core_app.json.string(query.page.search)
+    ]
+    if query.sort != core_gfn.gfn.catalog.STORE_ORDER || query.filters != core_app.json.empty_object() {
+        parts.push(query.filters.clone())
+        parts.push(core_app.json.string(query.sort))
+    }
+    let key = core_app.json.array(move parts)
+    let refresh = params.index("refresh").is_true() && query.page.cursor.is_empty()
+    if params.index("revalidate").is_true() { s.store_cache.with { cache => cache.invalidate_key(scope_value, key) } }
+    let found = load_page(s, scope_value, key, refresh, { => try fetch_store_page(s, client, view, settings, query) })?
+    s.check_catalog_revision(revision)?
+    found.set("catalogRevision", core_app.json.u64(revision))
+    found
+}
+
+/// Every smaller attempt starts at the same cursor. A fetched page is never cut short, since games
+/// would then be missing before the service's own next cursor.
+priv fn fetch_store_page(s: GfnService, client: base.http.Client, view: AccountView, settings: core_app.json.Value, query: StoreQuery) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let vpc = s.vpc_id(client, view, settings, true)?
+    core_gfn.store_catalog_page.fetch_bounded_page(query.page.limit, { count => try fetch_store_games(s, client, view, vpc, query, count) })?
+}
+
+priv fn fetch_store_games(s: GfnService, client: base.http.Client, view: AccountView, vpc: str, query: StoreQuery, count: u64) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let token = view.session.tokens.service_token().to_owned()
+    let document = if query.page.search.is_empty() { core_gfn.gfn.catalog.STORE_BROWSE_QUERY } else { core_gfn.gfn.catalog.STORE_SEARCH_QUERY }
+    let variables = core_gfn.gfn.catalog.store_variables(vpc, count, query.page, query.sort, query.filters)
+    let payload = core_gfn.gfn.catalog.catalog_payload(post_graphql(s, client, token, document, move variables, "GFN store query failed")?, .Some(token.clone()))?
+    let apps = payload.index("data").index("apps")
+    if !apps.index("items").is_array() { fail ServiceError.new("invalid_upstream_response", "Store response has no games array") }
+    let games = core_gfn.gfn.catalog.complete_games(apps.index("items"))?
+    s.accounts.check_scope(view)?
+    s.check_catalog_revision(query.revision)?
+    core_gfn.store_catalog_page.page_result(query.page.cursor, move games, apps.index("pageInfo"), now_ms())?
+}
+
+/// The Store's `marquee`, `panels` or `filters`, or the `newlyAdded` games of its panels. When no
+/// panel has new games, the service's own "Last added" order supplies them.
+pub fn GfnService.store_presentation(s: GfnService, params: core_app.json.Value, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let requested = params.index("section").str_or("")
+    let found = try s.accounts.authenticated_read({ view => try presentation(s, view, requested, params.index("metadataOnly").is_true(), settings) })
+    let settled = requested != "newlyAdded" || match found {
+        .Ok(value) => value.index("items").is_array() && value.index("items").len() > 0
+        .Err(e) => e.code == "cancelled" || e.code == "stale_account" || e.code == "http_unauthorized"
+    }
+    if settled { return match found { .Ok(value) => value.clone(), .Err(e) => fail e.clone() } }
+    let recent = s.store_catalog(core_app.json.literal(r#"{"limit":8,"sortId":"last_added"}"#), settings)?
+    let games: Vec<core_app.json.Value> = []
+    let listed = recent.index("games")
+    if listed.is_array() {
+        for i in 0..listed.len() { if listed.index_at(i).index("heroImageUrl").is_string() { games.push(listed.index_at(i).to_value()) } }
+    }
+    core_app.json.Object.new()
+        .with("catalogRevision", recent.index("catalogRevision").to_value())
+        .with("items", core_app.json.array(move games))
+        .with("section", core_app.json.string(requested))
+        .into_value()
+}
+
+priv fn presentation(s: GfnService, view: AccountView, requested: str, metadata_only: bool, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let revision = revision_of(s)
+    let section = if requested == "newlyAdded" { "panels" } else { requested.clone() }
+    if section != "marquee" && section != "panels" && section != "filters" { fail ServiceError.invalid("Store presentation requires marquee, panels, filters or newlyAdded") }
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let scope_value = store_cache_scope(s, view, settings)?
+    let key = core_app.json.array([core_app.json.string("presentation"), core_app.json.string(section)])
+    let found = load_page(s, scope_value, key, false, { => try fetch_presentation(s, client, view, section, settings) })?
+    if requested == "newlyAdded" || (section == "panels" && metadata_only) { found = core_gfn.gfn.catalog.store_panel_projection(move found, requested) }
+    s.check_catalog_revision(revision)?
+    found.set("catalogRevision", core_app.json.u64(revision))
+    core_gfn.store_catalog_page.bounded_result(move found)?
+}
+
+priv fn fetch_presentation(s: GfnService, client: base.http.Client, view: AccountView, section: str, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let token = view.session.tokens.service_token().to_owned()
+    let vpc = s.vpc_id(client, view, settings, true)?
+    let payload = match section {
+        // The persisted panels document only has landscape hero art, so the whole query is sent.
+        "panels" => {
+            s.accounts.check_scope(view)?
+            let response = post_graphql(s, client, token, core_gfn.gfn.catalog.STORE_PANELS_QUERY, core_gfn.gfn.catalog.panel_variables(vpc, "MAIN"), "GFN storefront query failed")?
+            core_gfn.gfn.catalog.catalog_payload_with_budget(move response, .Some(token.clone()), core_gfn.store_catalog_page.PANEL_CACHE_BUDGET)?
+        }
+        "marquee" => fetch_panels_document(s.endpoints.graphql, s.requests, client, token, core_gfn.gfn.catalog.panel_variables(vpc, "MARQUEE"), "panels/Marquee", core_gfn.gfn.catalog.STORE_MARQUEE_SHA, core_gfn.gfn.catalog.STORE_MARQUEE_QUERY)?
+        _ => fetch_panels_document(s.endpoints.graphql, s.requests, client, token, core_gfn.gfn.catalog.locale_variables(), "filterGroupAndSortOrderDefinitions", core_gfn.gfn.catalog.STORE_DEFINITIONS_SHA, core_gfn.gfn.catalog.STORE_DEFINITIONS_QUERY)?
+    }
+    s.accounts.check_scope(view)?
+    let items = match section {
+        "panels" => parse_store_panels(payload, Map.new())
+        "marquee" => parse_store_marquee(payload, Map.new())
+        _ => parse_store_definitions(payload)
+    }
+    core_app.json.Object.new()
+        .with("items", core_app.json.array(move items))
+        .with("section", core_app.json.string(section))
+        .with("sortOrders", payload.index("data").index("sortOrderDefinitions").to_value())
+        .into_value()
+}

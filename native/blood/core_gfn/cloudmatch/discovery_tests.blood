@@ -1,0 +1,311 @@
+namespace core_gfn.cloudmatch
+
+/// One request a scripted region received.
+@derive(Copy)
+priv struct Call {
+    place: u64
+    timeout_ns: u64
+}
+
+/// What the regions answer: `replies[region]` holds the first answer, then the one for every later
+/// call.
+priv struct Script {
+    bases: Vec<str>
+    replies: Vec<Vec<Result<Vec<core_app.json.Value>, RegionFailure>>>
+    calls: Vec<Call>
+}
+
+priv fn scripted(bases: [std.url.Url], move replies: Vec<Vec<Result<Vec<core_app.json.Value>, RegionFailure>>>) -> Shared<Mutex<Script>> {
+    let names: Vec<str> = []
+    for base in bases { names.push(base.text.clone()) }
+    Shared.new_mutex<Script>(Script { bases: names, replies: move replies, calls: [] })
+}
+
+priv fn scripted_answer(script: Shared<Mutex<Script>>, base: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure> {
+    Shared.with_mutex(script, { mut s =>
+        let place: u64 = 0
+        for i in 0..s.bases.len() { if s.bases[i] == base.text { place = i; break } }
+        let before: u64 = 0
+        for call in s.calls { if call.place == place { before += 1 } }
+        s.calls.push(Call { place, timeout_ns })
+        let listed = s.replies[std.num.min(place, s.replies.len() - 1)]
+        listed[std.num.min(before, listed.len() - 1)].clone()
+    })
+}
+
+priv fn urls(names: [str]) -> Vec<std.url.Url> fails { core_gfn.gfn.ServiceError } {
+    let out: Vec<std.url.Url> = []
+    for name in names { out.push(trusted_cloudmatch_base(name)?) }
+    out
+}
+
+priv fn three_regions() -> Vec<std.url.Url> fails { core_gfn.gfn.ServiceError } {
+    urls(["https://a.nvidiagrid.net", "https://b.nvidiagrid.net", "https://c.nvidiagrid.net"])?
+}
+
+priv fn none_found() -> Result<Vec<core_app.json.Value>, RegionFailure> { .Ok([]) }
+
+priv fn seat_found() -> Result<Vec<core_app.json.Value>, RegionFailure> { .Ok([core_app.json.literal(r#"{"sessionId":"seat"}"#)]) }
+
+/// A failed regional request of the given kind, with the error the caller would see.
+priv fn failure(kind: FailureKind) -> Result<Vec<core_app.json.Value>, RegionFailure> {
+    .Err(RegionFailure { error: network("Active-session discovery failed", "test failure"), kind })
+}
+
+priv fn denied(code: str, status: u16) -> Result<Vec<core_app.json.Value>, RegionFailure> {
+    .Err(RegionFailure { error: error(code, "Expired credentials"), kind: http_failure_kind(status) })
+}
+
+/// A search over scripted regions whose deadline is `budget_ns` away.
+priv fn searched(bases: [std.url.Url], script: Shared<Mutex<Script>>, budget_ns: u64, incomplete: bool, retry: DiscoveryRetry) -> (Vec<core_app.json.Value>, bool) needs { core_app.requests.Current, std.sys.Clock } fails { core_gfn.gfn.ServiceError } {
+    let request = core_app.requests.current()
+    defer core_app.requests.Cancellation.release(move request)
+    let deadline = std.sys.Clock.now() + budget_ns
+    discover_sessions_with_status(bases.len(), deadline, incomplete, retry, { places, limit =>
+        let answers: Vec<Result<Vec<core_app.json.Value>, RegionFailure>> = []
+        for place in places {
+            answers.push(match move (try time_for_region(request, deadline, limit)) {
+                .Ok(timeout) => scripted_answer(script, bases[place], timeout)
+                .Err(e) => .Err(final_failure(move e))
+            })
+        }
+        answers
+    })?
+}
+
+/// The sessions a search with a known conflict finds, outside any request.
+priv fn search(bases: [std.url.Url], script: Shared<Mutex<Script>>, budget_ns: u64, incomplete: bool) -> Result<Vec<core_app.json.Value>, core_gfn.gfn.ServiceError> needs { std.sys.Clock } {
+    provide { core_app.requests.Current.Detached } {
+        match move (try searched(bases, script, budget_ns, incomplete, .Conflict)) {
+            .Ok(found) => .Ok(found.0.clone())
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+/// The number of sessions, or the error's code.
+priv fn outcome(result: Result<Vec<core_app.json.Value>, core_gfn.gfn.ServiceError>) -> str {
+    match result { .Ok(sessions) => "${sessions.len()}", .Err(e) => e.code.clone() }
+}
+
+priv fn calls_of(script: Shared<Mutex<Script>>, place: u64) -> Vec<u64> {
+    Shared.with_mutex(script, { s =>
+        let timeouts: Vec<u64> = []
+        for call in s.calls { if call.place == place { timeouts.push(call.timeout_ns) } }
+        timeouts
+    })
+}
+
+priv fn seat_at(base: std.url.Url) -> core_app.json.Value {
+    core_app.json.literal("{\"sessionId\":\"seat\",\"streamingBaseUrl\":\"${base.text}\"}")
+}
+
+/// The outcome over two regions with one answer each, the second region's given first.
+priv fn two_regions(bases: [std.url.Url], second: Result<Vec<core_app.json.Value>, RegionFailure>, first: Result<Vec<core_app.json.Value>, RegionFailure>, incomplete: bool) -> str needs { std.sys.Clock } {
+    let script = scripted(bases, [[first.clone()], [second.clone()]])
+    let result = search(bases, script, DISCOVERY_TIMEOUT_NS, incomplete)
+    Shared.release_mutex(move script)
+    outcome(result)
+}
+
+/// Searches three regions, the first answering `first` and then `second`, and checks the outcome,
+/// how often each region was asked, and how long a retry waited.
+priv fn three_calls(bases: [std.url.Url], first: Result<Vec<core_app.json.Value>, RegionFailure>, second: Result<Vec<core_app.json.Value>, RegionFailure>, other: Result<Vec<core_app.json.Value>, RegionFailure>, budget: u64, expected: str, first_calls: u64) needs { std.sys.Clock } {
+    let script = scripted(bases, [[first.clone(), second.clone()], [other.clone()], [none_found()]])
+    let started = std.perf.now_ns()
+    assert outcome(search(bases, script, budget, false)) == expected
+    let elapsed = std.perf.now_ns() - started
+    let timeouts = calls_of(script, 0)
+    assert timeouts.len() == first_calls && calls_of(script, 1).len() == 1 && calls_of(script, 2).len() == 1
+    if first_calls == 2 {
+        // A pass that retries only timed-out requests skips the pause.
+        let timed_out = match first { .Err(f) => f.kind == .Timeout, .Ok(_) => false }
+        assert (elapsed >= DISCOVERY_RETRY_DELAY_NS) == !timed_out
+        assert timeouts[0] == DISCOVERY_REQUEST_TIMEOUT_NS && timeouts[1] == DISCOVERY_RETRY_REQUEST_TIMEOUT_NS
+    }
+    Shared.release_mutex(move script)
+}
+
+test "discovery continues after empty regions and deduplicates sessions" {
+    provide { std.sys.Clock.Live } {
+        let bases = urls(["https://first.nvidiagrid.net", "https://second.nvidiagrid.net", "https://third.nvidiagrid.net"])?
+        let script = scripted(bases, [[none_found()], [.Ok([seat_at(bases[1])])], [.Ok([seat_at(bases[2])])]])
+        let result = search(bases, script, DISCOVERY_TIMEOUT_NS, false)
+        for place in 0..3u64 {
+            let calls = calls_of(script, place)
+            assert calls.len() == 1 && calls[0] <= DISCOVERY_REQUEST_TIMEOUT_NS
+        }
+        Shared.release_mutex(move script)
+        let sessions = result?
+        assert sessions.len() == 1
+        assert sessions[0].index("streamingBaseUrl").is_str(bases[1].text)
+    }
+}
+
+test "discovery reports incomplete absence but keeps found sessions" {
+    provide { std.sys.Clock.Live } {
+        let bases = urls([DEFAULT_STREAMING_BASE, "https://region.nvidiagrid.net"])?
+        assert two_regions(bases, none_found(), failure(.Final), false) == "session_discovery_failed"
+        assert two_regions(bases, seat_found(), failure(.Final), false) == "1"
+        assert two_regions(bases, none_found(), none_found(), false) == "0"
+        assert two_regions(bases, none_found(), none_found(), true) == "session_discovery_failed"
+        assert two_regions(bases, failure(.Final), failure(.Final), false) == "session_discovery_failed"
+    }
+}
+
+test "discovery respects deadline and concurrency bound" {
+    provide { std.sys.Clock.Live } {
+        let base = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+        let one = [base.clone()]
+        let unasked = scripted(one, [[none_found()]])
+        assert outcome(search(one, unasked, 0, false)) == "session_discovery_failed"
+        assert calls_of(unasked, 0).is_empty()
+        Shared.release_mutex(move unasked)
+
+        let eight = scripted(one, [[none_found()]])
+        assert outcome(search(Vec.filled<std.url.Url>(8, base), eight, DISCOVERY_TIMEOUT_NS, false)) == "0"
+        assert calls_of(eight, 0).len() == 8
+        Shared.release_mutex(move eight)
+    }
+}
+
+test "regions are asked a few at a time" {
+    provide { Machine, core_app.requests.Current.Detached } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let link = RegionLink { client: rig.client.share(), headers: [], test_control_base: .Some(std.url.parse("${rig.url}/")?) }
+        defer release_link(move link)
+        let bases = Vec.filled<std.url.Url>(8, trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?)
+        let open: Atomic<u64> = Atomic.new(0)
+        let peak: Mutex<u64> = Mutex.new(0)
+        scope {
+            let serving = fork {
+                std.tasks.for_n_bounded(8, 8) { _ =>
+                    let seen = rig.server.answer(1) { _ =>
+                        let now_open = open.fetch_add(1, .SeqCst) + 1
+                        peak.with { mut most => { most = std.num.max(most, now_open) } }
+                        std.sys.Clock.sleep(std.time.millis(200))
+                        let _ = open.fetch_sub(1, .SeqCst)
+                        let (status, body) = reply_listing("[]")
+                        base.fixture.response(status, "connection: close\r\n", body)
+                    }
+                    seen.len()
+                }
+            }
+            let results = fetch_regions(link, bases, [0, 1, 2, 3, 4, 5, 6, 7], std.sys.Clock.now() + DISCOVERY_TIMEOUT_NS, DISCOVERY_REQUEST_TIMEOUT_NS)
+            let served = serving.join_ok()
+            assert served == [1, 1, 1, 1, 1, 1, 1, 1] && results.len() == 8
+            for result in results { assert result.is_ok() }
+        }
+        assert Mutex.into_inner(move peak) == DISCOVERY_CONCURRENCY
+    }
+}
+
+test "discovery preserves authentication failures and cancellation" {
+    provide { std.sys.Clock.Live } {
+        let bases = urls([DEFAULT_STREAMING_BASE])?
+        let refused = scripted(bases, [[denied("authentication_required", 403)]])
+        assert outcome(search(bases, refused, DISCOVERY_TIMEOUT_NS, false)) == "authentication_required"
+        Shared.release_mutex(move refused)
+
+        let requests = core_app.requests.Requests.new()
+        let .Some(permit) = requests.admit("discovery", "session.remote.list") else {
+            requests.release()
+            fail error("test", "not admitted")
+        }
+        requests.cancel("discovery")
+        let script = scripted(bases, [[none_found()]])
+        provide { core_app.requests.Current.Of(permit.token) } {
+            match move (try searched(bases, script, DISCOVERY_TIMEOUT_NS, false, .Conflict)) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.code == "cancelled"
+            }
+        }
+        assert calls_of(script, 0).is_empty()
+        Shared.release_mutex(move script)
+        requests.finish(move permit)
+        requests.release()
+    }
+}
+
+test "discovery retries transient failures once while nothing is found" {
+    provide { std.sys.Clock.Live } {
+        // The bounds docs/core-protocol.md states.
+        assert MAX_DISCOVERY_REGIONS == 32 && DISCOVERY_CONCURRENCY == 4
+        let bases = three_regions()?
+        let failed = "session_discovery_failed"
+        // Exactly the minimum budget at the start, so less than it remains after the first pass.
+        let short = DISCOVERY_RETRY_DELAY_NS + DISCOVERY_RETRY_REQUEST_TIMEOUT_NS
+        let full = DISCOVERY_TIMEOUT_NS
+        three_calls(bases, failure(.Transient), none_found(), none_found(), full, "0", 2)
+        three_calls(bases, failure(.Timeout), none_found(), none_found(), full, "0", 2)
+        three_calls(bases, failure(.Transient), failure(.Transient), none_found(), full, failed, 2)
+        three_calls(bases, denied("http_unauthorized", 401), none_found(), failure(.Timeout), full, "http_unauthorized", 1)
+        three_calls(bases, failure(.Timeout), none_found(), seat_found(), full, "1", 1)
+        three_calls(bases, failure(.Transient), none_found(), none_found(), short, failed, 1)
+        for kind in [http_failure_kind(400), http_failure_kind(404), http_failure_kind(501), FailureKind.Final] {
+            three_calls(bases, failure(kind), none_found(), none_found(), full, failed, 1)
+        }
+    }
+}
+
+test "failure kinds separate transient from final failures" {
+    for status in [408u16, 425, 429, 500, 502, 503, 504] { assert http_failure_kind(status) == .Transient }
+    for status in [302u16, 400, 401, 403, 404, 501, 505] { assert http_failure_kind(status) == .Final }
+    assert is_transient(.Timeout) && is_transient(.Transient) && !is_transient(.Final)
+}
+
+test "discovery retry delay honours cancellation" {
+    let bases = three_regions()?
+    let requests = core_app.requests.Requests.new()
+    let .Some(permit) = requests.admit("discovery", "session.remote.list") else {
+        requests.release()
+        fail error("test", "not admitted")
+    }
+    let script = scripted(bases, [[failure(.Transient)], [none_found()], [none_found()]])
+    let started = std.perf.now_ns()
+    provide { base.net.Live, std.sys.Env.Empty, std.tasks.PoolTasks, core_app.requests.Current.Of(permit.token) } {
+        scope {
+            // Cancel once every region has been requested. This usually lands inside the retry
+            // delay; landing just before it must end discovery the same way.
+            let watcher = fork {
+                let waited: u64 = 0
+                while waited < 5000 && Shared.with_mutex(script, { s => s.calls.len() }) < 3 {
+                    let _ = std.sync.WaitFlag.new().wait_timeout(MILLISECOND)
+                    waited += 1
+                }
+                let _ = std.sync.WaitFlag.new().wait_timeout(50 * MILLISECOND)
+                requests.cancel("discovery")
+            }
+            match move (try searched(bases, script, DISCOVERY_TIMEOUT_NS, false, .Conflict)) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.code == "cancelled"
+            }
+            watcher.join_ok()
+        }
+    }
+    assert std.perf.now_ns() - started < DISCOVERY_RETRY_DELAY_NS
+    for place in 0..3u64 { assert calls_of(script, place).len() == 1 }
+    Shared.release_mutex(move script)
+    requests.finish(move permit)
+    requests.release()
+}
+
+test "discovery retries the failed region when a different seat was found" {
+    provide { std.sys.Clock.Live } {
+        let bases = urls(["https://other.nvidiagrid.net", "https://target.nvidiagrid.net"])?
+        let other = core_app.json.literal(r#"{"sessionId":"other"}"#)
+        let target = core_app.json.literal(r#"{"sessionId":"target"}"#)
+        let script = scripted(bases, [[.Ok([other])], [failure(.Timeout), .Ok([target])]])
+        let result = provide { core_app.requests.Current.Detached } {
+            try searched(bases, script, DISCOVERY_TIMEOUT_NS, false, .Seat("target"))
+        }
+        let (first, second) = (calls_of(script, 0), calls_of(script, 1))
+        Shared.release_mutex(move script)
+        assert first.len() == 1 && first[0] == DISCOVERY_REQUEST_TIMEOUT_NS
+        assert second.len() == 2 && second[0] == DISCOVERY_REQUEST_TIMEOUT_NS && second[1] == DISCOVERY_RETRY_REQUEST_TIMEOUT_NS
+        let (sessions, complete) = result?
+        assert complete && sessions.len() == 2
+        assert sessions[0].index("sessionId").is_str("other") && sessions[1].index("sessionId").is_str("target")
+    }
+}

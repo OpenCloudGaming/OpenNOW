@@ -1,0 +1,13 @@
+[package]
+name = "rtp-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+str0m = { path = "../target/str0m", default-features = false, features = ["rust-crypto"] }
+
+[profile.release]
+lto = "thin"
+
+[workspace]

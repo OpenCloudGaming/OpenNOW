@@ -1,0 +1,44 @@
+/// H.265 (RFC 7798) and H.266 (RFC 9328) profile, tier and level.
+namespace webrtc.format
+
+/// The level numbers of H.265 in ascending order: 30 times the level.
+priv const H265_LEVELS: [u8; 13] = [30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183, 186]
+/// The level numbers of H.266 in ascending order; none is also an H.265 one.
+priv const H266_LEVELS: [u8; 15] = [16, 32, 35, 48, 51, 64, 67, 80, 83, 86, 96, 99, 102, 105, 255]
+priv const H266_PROFILES: [u8; 8] = [1, 17, 33, 49, 65, 81, 97, 113]
+
+/// Main profile, Main tier, level 3.1: what RFC 7798 says a line without the three values means.
+pub const H265ProfileTierLevel.FALLBACK: H265ProfileTierLevel = H265ProfileTierLevel { profile_id: 1, tier_flag: 0, level_id: 93 }
+/// Main 10 profile, Main tier, level 3.1.
+pub const H266ProfileTierLevel.FALLBACK: H266ProfileTierLevel = H266ProfileTierLevel { profile_id: 1, tier_flag: 0, level_id: 51 }
+
+/// `.None` when a number names no profile, tier or level.
+pub fn H265ProfileTierLevel.new(profile_id: u8, tier_flag: u8, level_id: u8) -> Option<H265ProfileTierLevel> {
+    if profile_id == 0 || profile_id > 11 || tier_flag > 1 || position(H265_LEVELS, level_id) is .None { return .None }
+    .Some(H265ProfileTierLevel { profile_id, tier_flag, level_id })
+}
+
+/// `.None` when a number names no profile, tier or level.
+pub fn H266ProfileTierLevel.new(profile_id: u8, tier_flag: u8, level_id: u8) -> Option<H266ProfileTierLevel> {
+    if position(H266_PROFILES, profile_id) is .None || tier_flag > 1 || position(H266_LEVELS, level_id) is .None { return .None }
+    .Some(H266ProfileTierLevel { profile_id, tier_flag, level_id })
+}
+
+/// The level's place among all levels.
+pub fn H265ProfileTierLevel.level_ordinal(p: H265ProfileTierLevel) -> u64 { position(H265_LEVELS, p.level_id) ?? 0 }
+pub fn H266ProfileTierLevel.level_ordinal(p: H266ProfileTierLevel) -> u64 { position(H266_LEVELS, p.level_id) ?? 0 }
+
+/// The remote's profile and tier at the lower of both levels.
+priv fn negotiate_h265(local: Option<H265ProfileTierLevel>, remote: H265ProfileTierLevel) -> H265ProfileTierLevel {
+    if local is .Some(l) {
+        if l.level_id < remote.level_id { return H265ProfileTierLevel { level_id: l.level_id, ..remote } }
+    }
+    remote
+}
+
+priv fn negotiate_h266(local: Option<H266ProfileTierLevel>, remote: H266ProfileTierLevel) -> H266ProfileTierLevel {
+    if local is .Some(l) {
+        if l.level_id < remote.level_id { return H266ProfileTierLevel { level_id: l.level_id, ..remote } }
+    }
+    remote
+}

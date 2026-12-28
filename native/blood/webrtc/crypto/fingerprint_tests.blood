@@ -1,0 +1,7 @@
+namespace webrtc.crypto
+
+test "fingerprints print the way they parse" {
+    let f = webrtc.crypto.Fingerprint.parse("sha-256 AB:01:ff")?
+    assert f.bytes == [0xAB, 0x01, 0xFF]
+    assert "${f}" == "sha-256 AB:01:FF"
+}

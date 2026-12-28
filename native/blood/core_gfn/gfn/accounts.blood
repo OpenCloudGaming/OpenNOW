@@ -1,0 +1,602 @@
+/// Who is signed in. The current sign-in lives in memory; `core_app.credential_vault` keeps it
+/// across restarts when the person asked to stay signed in.
+namespace core_gfn.gfn
+
+const SECOND_NS: u64 = 1_000_000_000
+const PROVIDERS_VALID_NS: u64 = 15 * 60 * SECOND_NS
+const REFRESH_RETRY_NS: u64 = 30 * SECOND_NS
+const MAX_RESTORE_RETRY_NS: u64 = 30 * SECOND_NS
+const REVOKE_BUDGET_NS: u64 = 5 * SECOND_NS
+
+/// What account work needs: the network, the saved sign-ins and the request it runs for.
+pub bundle AccountWork = {
+    base.net.Online,
+    core_app.requests.Current,
+    core_app.keyring.Keyring,
+    std.sys.Fs,
+    std.sys.Stdio,
+}
+
+/// A QR sign-in in progress. `device_code` is a credential.
+priv struct DeviceAttempt {
+    id: str
+    provider: LoginProvider
+    device_code: str
+    expires_at: u64
+    deadline_ns: u64
+    interval_s: u64
+    next_poll_ns: u64
+    in_flight: bool
+    pending_session: Option<AuthSession>
+}
+
+priv struct AccountState {
+    providers: Vec<LoginProvider> = []
+    providers_expire_ns: Option<u64> = .None
+    providers_retry_ns: Option<u64> = .None
+    providers_error: Option<str> = .None
+    providers_default: Option<str> = .None
+    /// Starting a sign-in ends the previous one, so there is at most one.
+    attempt: Option<DeviceAttempt> = .None
+    session: Option<AuthSession> = .None
+    clock_skew_ms: Option<i64> = .None
+    restore_attempted: bool = false
+    restore_retry_ns: Option<u64> = .None
+    restore_delay_ns: u64 = 0
+    persistence: str = ""
+    /// Whether a renewed sign-in may be saved. False when the person chose not to stay signed in.
+    keeps_sign_in: bool = false
+    /// Changes whenever results of earlier account work no longer apply.
+    generation: u64 = 0
+    login_generation: u64 = 0
+    refresh_retry_ns: Option<u64> = .None
+}
+
+/// Threads borrow it across a task scope. Call `release` when done.
+///
+/// Lock order: `discovery`, then `operation`, then `state`. `state` is never held during I/O on the
+/// network.
+pub struct Accounts {
+    priv api: AuthApi
+    priv device_identity_error: Option<str>
+    priv vault: core_app.credential_vault.CredentialVault
+    priv profiles: core_services.console_profiles.ConsoleProfiles
+    /// Store links and syncs belong to the signed-in account, so changing it cancels them.
+    priv connections: core_app.account_connections.AccountConnectionsService
+    /// Held while the sign-in is used to renew, replace or remove itself.
+    priv operation: Mutex<bool>
+    priv discovery: Mutex<bool>
+    priv state: Mutex<AccountState>
+}
+
+pub fn Accounts.new(
+    move api: AuthApi
+    device_identity_error: Option<str>
+    move vault: core_app.credential_vault.CredentialVault
+    move profiles: core_services.console_profiles.ConsoleProfiles
+) -> Accounts {
+    Accounts {
+        api: move api
+        device_identity_error: device_identity_error.clone()
+        vault: move vault
+        profiles: move profiles
+        connections: core_app.account_connections.AccountConnectionsService.new()
+        operation: Mutex.new(false)
+        discovery: Mutex.new(false)
+        state: Mutex.new(AccountState {})
+    }
+}
+
+pub fn Accounts.release(move a: Accounts) needs { base.net.Online } {
+    let Accounts { api, vault, profiles, connections, operation, discovery, state, .. } = move a
+    core_app.account_connections.AccountConnectionsService.release(move connections)
+    AuthApi.release(move api)
+    core_app.credential_vault.CredentialVault.release(move vault)
+    core_services.console_profiles.ConsoleProfiles.release(move profiles)
+    let _ = Mutex.into_inner(move operation)
+    let _ = Mutex.into_inner(move discovery)
+    let _ = Mutex.into_inner(move state)
+}
+
+/// The installation's ID, sent with sign-in and session requests.
+pub fn Accounts.device_id(a: Accounts) -> str { a.api.device_id.clone() }
+
+pub fn Accounts.generation(a: Accounts) -> u64 { a.state.with { s => s.generation } }
+
+priv fn passed(deadline_ns: Option<u64>, now: u64) -> bool { match deadline_ns { .Some(at) => at <= now, .None => true } }
+
+priv fn json_opt(value: Option<str>) -> core_app.json.Value { core_app.json.opt_string(value) }
+
+priv fn providers_value(s: AccountState, now: u64) -> core_app.json.Value {
+    let listed: Vec<core_app.json.Value> = []
+    for provider in s.providers { listed.push(provider.to_value()) }
+    if listed.is_empty() {
+        let has_default = false
+        if s.session is .Some(session) {
+            has_default = session.provider.idp_id == DEFAULT_IDP_ID
+            listed.push(session.provider.to_value())
+        }
+        if !has_default { listed.push(LoginProvider.default_nvidia().to_value()) }
+    }
+    let skew: core_app.json.Value = .Null
+    if s.clock_skew_ms is .Some(ms) { if clock_skew_error(ms).is_some() { skew = core_app.json.i64(ms) } }
+    let retry_at = s.providers_retry_ns ?? 0
+    let discovery = core_app.json.Object.new()
+        .with("state", core_app.json.string(if s.providers_error.is_some() { "degraded" } else { "ready" }))
+        .with("message", json_opt(s.providers_error))
+        .with("retryAfterMs", core_app.json.u64(if retry_at > now { (retry_at - now) / 1_000_000 } else { 0 }))
+        .into_value()
+    core_app.json.Object.new()
+        .with("providers", core_app.json.array(move listed))
+        .with("defaultProviderIdpId", json_opt(s.providers_default))
+        .with("generation", core_app.json.u64(s.generation))
+        .with("clockSkewMs", move skew)
+        .with("discovery", move discovery)
+        .into_value()
+}
+
+/// The login providers, discovered again when the last answer is older than 15 minutes.
+pub fn Accounts.providers(a: Accounts) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    match core_gfn.store_requests.lock(a.discovery, { _ => try a.discover_locked() })? { .Ok(found) => found, .Err(e) => fail e }
+}
+
+priv fn Accounts.discover_locked(a: Accounts) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let now = std.sys.Clock.now()
+    let known: Option<core_app.json.Value> = a.state.with { s =>
+        if passed(s.providers_expire_ns, now) && passed(s.providers_retry_ns, now) { Option<core_app.json.Value>.None } else { Option<core_app.json.Value>.Some(providers_value(s, now)) }
+    }
+    if known is .Some(value) { return value }
+    let found = a.api.discover()
+    core_app.requests.check()?
+    a.operation.with { _ =>
+        let now = std.sys.Clock.now()
+        a.state.with { s =>
+            if found.clock_skew_ms.is_some() { s.clock_skew_ms = found.clock_skew_ms }
+            match found.answer {
+                .Ok(providers) => {
+                    install_providers(mut s, providers)
+                    s.providers_expire_ns = .Some(now + PROVIDERS_VALID_NS)
+                    s.providers_retry_ns = .None
+                    s.providers_error = .None
+                }
+                .Err(e) => {
+                    s.providers_retry_ns = .Some(now + found.retry_ms * 1_000_000)
+                    s.providers_error = .Some(e.message.clone())
+                }
+            }
+            providers_value(s, now)
+        }
+    }
+}
+
+/// Account work started for a provider that moved or disappeared must not be used.
+priv fn install_providers(mut s: AccountState, found: Providers) {
+    if s.session is .Some(session) {
+        let listed: Option<LoginProvider> = find_provider(found.list, session.provider.idp_id)
+        let same = match listed { .Some(provider) => provider.streaming_service_url == session.provider.streaming_service_url, .None => false }
+        if !same { s.generation += 1 }
+        if listed is .Some(provider) {
+            if !same {
+                let moved = session.clone()
+                moved.provider = provider.clone()
+                s.session = .Some(move moved)
+            }
+        }
+    }
+    s.providers = found.list.clone()
+    s.providers_default = found.default_idp_id.clone()
+}
+
+priv fn find_provider(providers: Vec<LoginProvider>, idp_id: str) -> Option<LoginProvider> {
+    for provider in providers { if provider.idp_id == idp_id { return .Some(provider.clone()) } }
+    .None
+}
+
+priv fn random_attempt_id() -> str needs { base.crypto.Native } { std.enc.hex_str(base.crypto.random_bytes(16)) }
+
+/// Starts a QR sign-in, replacing any other in progress.
+pub fn Accounts.start_device_login(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    core_app.requests.check()?
+    if a.device_identity_error is .Some(message) { fail ServiceError.new("device_identity_unavailable", message) }
+    let login = a.state.with { s =>
+        s.login_generation += 1
+        s.attempt = .None
+        s.login_generation
+    }
+    std.sys.Stdio.eprintln("auth: starting device authorization")
+    let _ = a.providers()?
+    let (offered, preferred) = a.state.with { s => (offered_providers(s), s.providers_default.clone()) }
+    let wanted: Option<str> = match params.index("providerIdpId").as_str() { .Some(id) => .Some(id.to_owned()), .None => preferred.clone() }
+    let chosen: Option<LoginProvider> = match wanted { .Some(id) => find_provider(offered, id), .None => .Some(offered[0].clone()) }
+    let .Some(found) = chosen else {
+        fail ServiceError.new("provider_unavailable", "The selected provider is unavailable. Refresh the provider list and select it again.")
+    }
+    let provider = normalized(found.clone(), effective_provider_url(found))
+    let authorization = a.api.authorize_device(provider)
+    if authorization.clock_skew_ms.is_some() { a.state.with { s => s.clock_skew_ms = authorization.clock_skew_ms } }
+    let challenge = match authorization.answer { .Ok(c) => c.clone(), .Err(e) => fail e.clone() }
+    let expires_at = now_ms() + challenge.lifetime_s * 1000
+    let attempt_id = random_attempt_id()
+    std.sys.Stdio.eprintln("auth: prepared device authorization challenge")
+    a.prune_attempts()
+    core_app.requests.check()?
+    let now = std.sys.Clock.now()
+    let attempt = DeviceAttempt {
+        id: attempt_id.clone()
+        provider
+        device_code: challenge.device_code.clone()
+        expires_at
+        deadline_ns: now + challenge.lifetime_s * SECOND_NS
+        interval_s: challenge.interval_s
+        next_poll_ns: now + challenge.interval_s * SECOND_NS
+        in_flight: false
+        pending_session: .None
+    }
+    let current = a.state.with { s =>
+        let current = s.login_generation == login
+        if current { s.attempt = .Some(attempt.clone()) }
+        current
+    }
+    if !current { fail ServiceError.invalid("QR login was replaced or cancelled") }
+    core_app.json.Object.new()
+        .with("attemptId", core_app.json.string(attempt_id))
+        .with("userCode", core_app.json.string(challenge.user_code))
+        .with("verificationUri", core_app.json.string(challenge.verification_uri))
+        .with("verificationUriComplete", core_app.json.string(challenge.verification_uri_complete))
+        .with("expiresAt", core_app.json.u64(expires_at))
+        .with("intervalSeconds", core_app.json.u64(challenge.interval_s))
+        .with("qrRows", core_app.json.strings(core_gfn.qr.rows(challenge.verification_uri_complete) ?? []))
+        .into_value()
+}
+
+/// The providers a person can pick, never empty.
+priv fn offered_providers(s: AccountState) -> Vec<LoginProvider> {
+    if !s.providers.is_empty() { return s.providers.clone() }
+    let offered: Vec<LoginProvider> = []
+    if s.session is .Some(session) { offered.push(session.provider.clone()) }
+    if find_provider(offered, DEFAULT_IDP_ID).is_none() { offered.push(LoginProvider.default_nvidia()) }
+    offered
+}
+
+priv fn Accounts.prune_attempts(a: Accounts) needs { std.sys.Clock } {
+    let wall = now_ms()
+    let now = std.sys.Clock.now()
+    a.state.with { s => if s.attempt is .Some(attempt) { if !live(attempt, wall, now) { s.attempt = .None } } }
+}
+
+priv fn find_attempt(s: AccountState, id: str) -> Option<DeviceAttempt> {
+    match s.attempt { .Some(attempt) => if attempt.id == id { .Some(attempt.clone()) } else { .None }, .None => .None }
+}
+
+priv fn live(attempt: DeviceAttempt, wall_ms: u64, now: u64) -> bool { attempt.expires_at > wall_ms && attempt.deadline_ns > now }
+
+priv fn check_attempt(a: Accounts, attempt_id: str) -> () needs { AccountWork } fails { ServiceError } {
+    core_app.requests.check()?
+    let wall = now_ms()
+    let now = std.sys.Clock.now()
+    let active = a.state.with { s => match find_attempt(s, attempt_id) { .Some(attempt) => live(attempt, wall, now), .None => false } }
+    if !active { fail ServiceError.invalid("QR login was cancelled or expired") }
+}
+
+priv fn login_status(status: str, error: str) -> core_app.json.Value {
+    let answer = core_app.json.Object.new().with("status", core_app.json.string(status))
+    if !error.is_empty() { answer.put("error", core_app.json.string(error)) }
+    answer.into_value()
+}
+
+priv fn wait_status(status: str, retry_ms: u64, interval_s: u64) -> core_app.json.Value {
+    core_app.json.Object.new()
+        .with("status", core_app.json.string(status))
+        .with("retryAfterMs", core_app.json.u64(retry_ms))
+        .with("intervalSeconds", core_app.json.u64(interval_s))
+        .into_value()
+}
+
+priv enum Poll {
+    Answer(core_app.json.Value)
+    Ask(DeviceAttempt)
+}
+
+/// Asks whether the QR sign-in was approved, at most once per interval.
+pub fn Accounts.poll_device_login(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    core_app.requests.check()?
+    let attempt_id = required_param(params, "attemptId")?
+    a.prune_attempts()
+    let now = std.sys.Clock.now()
+    let next = a.state.with { s =>
+        match find_attempt(s, attempt_id) {
+            .None => Poll.Answer(login_status("expired", "QR login was cancelled or expired"))
+            .Some(attempt) => {
+                if attempt.pending_session.is_some() { Poll.Answer(login_status("authorized", "")) }
+                else if attempt.in_flight || now < attempt.next_poll_ns {
+                    let left = if attempt.next_poll_ns > now { (attempt.next_poll_ns - now) / 1_000_000 } else { 0 }
+                    Poll.Answer(wait_status("pending", std.num.max(left, 1000), attempt.interval_s))
+                } else {
+                    let asked = attempt.clone()
+                    asked.in_flight = true
+                    s.attempt = .Some(asked.clone())
+                    Poll.Ask(asked)
+                }
+            }
+        }
+    }
+    let attempt = match next { .Answer(value) => return value.clone(), .Ask(attempt) => attempt.clone() }
+    let result = try a.ask_attempt(attempt_id, attempt, params)
+    let ended = std.sys.Clock.now()
+    a.state.with { s =>
+        if find_attempt(s, attempt_id) is .Some(stored) {
+            let idle = stored.clone()
+            idle.in_flight = false
+            idle.next_poll_ns = ended + stored.interval_s * SECOND_NS
+            s.attempt = .Some(move idle)
+        }
+    }
+    result?
+}
+
+priv fn Accounts.ask_attempt(a: Accounts, attempt_id: str, attempt: DeviceAttempt, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let (approved, payload) = a.api.exchange_device_code(attempt.device_code)?
+    check_attempt(a, attempt_id)?
+    if !approved { return a.refused_attempt(attempt_id, attempt, payload.index("error").str_or(""), params)? }
+    let issued = login_tokens(payload, STEAM_DECK_CLIENT_ID, now_ms())?
+    let tokens: AuthTokens = match try a.api.with_client_token(issued) {
+        .Ok(extended) => extended.clone()
+        .Err(e) => {
+            std.sys.Stdio.eprintln("auth: client-token bootstrap deferred: ${e.message}")
+            issued.clone()
+        }
+    }
+    check_attempt(a, attempt_id)?
+    let user = a.api.user_info(tokens)?
+    check_attempt(a, attempt_id)?
+    let session = AuthSession { provider: attempt.provider.clone(), tokens, user }
+    let stored = a.state.with { s =>
+        match find_attempt(s, attempt_id) {
+            .Some(found) => {
+                let approved = found.clone()
+                approved.pending_session = .Some(session.clone())
+                s.attempt = .Some(move approved)
+                true
+            }
+            .None => false
+        }
+    }
+    if stored { login_status("authorized", "") } else { login_status("expired", "QR login was cancelled") }
+}
+
+priv fn Accounts.refused_attempt(a: Accounts, attempt_id: str, attempt: DeviceAttempt, error: str, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    if error == "authorization_pending" { return wait_status("pending", attempt.interval_s * 1000, attempt.interval_s) }
+    if error == "slow_down" {
+        let slowed = a.state.with { s =>
+            match find_attempt(s, attempt_id) {
+                .Some(stored) => {
+                    let slower = stored.clone()
+                    slower.interval_s = std.num.min(stored.interval_s + 5, 3600)
+                    let interval = slower.interval_s
+                    s.attempt = .Some(move slower)
+                    Option<u64>.Some(interval)
+                }
+                .None => Option<u64>.None
+            }
+        }
+        let .Some(interval) = slowed else { fail ServiceError.invalid("QR login was cancelled") }
+        return wait_status("slow_down", interval * 1000, interval)
+    }
+    let _ = a.cancel_device_login(params)?
+    match error {
+        "expired_token" => login_status("expired", "QR login expired")
+        "access_denied" => login_status("access_denied", "QR login was declined")
+        _ => login_status("error", "QR login token exchange failed")
+    }
+}
+
+pub fn Accounts.cancel_device_login(a: Accounts, params: core_app.json.Value) -> core_app.json.Value fails { ServiceError } {
+    let attempt_id = required_param(params, "attemptId")?
+    a.state.with { s => if find_attempt(s, attempt_id).is_some() { s.attempt = .None } }
+    core_app.json.Object.new().with("cancelled", core_app.json.bool(true)).into_value()
+}
+
+/// Makes an approved QR sign-in the current one.
+pub fn Accounts.complete_device_login(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    a.operation.with { _ => a.complete_locked(params)? }
+}
+
+priv fn Accounts.complete_locked(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    core_app.requests.check()?
+    let attempt_id = required_param(params, "attemptId")?
+    let wall = now_ms()
+    let now = std.sys.Clock.now()
+    let found = a.state.with { s => find_attempt(s, attempt_id) }
+    let .Some(active) = found else { fail ServiceError.invalid("QR login is no longer active") }
+    if !live(active, wall, now) { fail ServiceError.invalid("QR login is no longer active") }
+    let .Some(session) = active.pending_session else { fail ServiceError.invalid("QR login has not been authorized yet") }
+    let keep = params.index("staySignedIn").as_bool() ?? true
+    let persistence: str = if keep {
+        match try a.vault.save(session) { .Ok(_) => a.vault.persistence_state(session), .Err(_) => a.vault.failed_save_state(session) }
+    } else {
+        if (try a.vault.remove(session.user.user_id)) is .Err(e) { std.sys.Stdio.eprintln("auth: saved sign-in could not be removed: ${e.message}") }
+        "memory-only"
+    }
+    a.connections.cancel_pending()
+    a.state.with { s =>
+        s.keeps_sign_in = keep
+        s.persistence = persistence.clone()
+        s.attempt = .None
+        s.session = .Some(session.clone())
+        s.restore_attempted = true
+        s.generation += 1
+        s.login_generation += 1
+        s.refresh_retry_ns = .None
+    }
+    envelope(a, .Some(session), refresh_report(false, "not_attempted", ""))
+}
+
+priv fn refresh_report(attempted: bool, outcome: str, message: str) -> core_app.json.Value {
+    let report = core_app.json.Object.new()
+        .with("attempted", core_app.json.bool(attempted))
+        .with("outcome", core_app.json.string(outcome))
+    if !message.is_empty() { report.put("message", core_app.json.string(message)) }
+    report.into_value()
+}
+
+/// The sign-in as the app may see it.
+priv fn envelope(a: Accounts, session: Option<AuthSession>, move refresh: core_app.json.Value) -> core_app.json.Value {
+    let (generation, persistence) = a.state.with { s => (s.generation, s.persistence.clone()) }
+    core_app.json.Object.new()
+        .with("session", match session { .Some(found) => found.public(), .None => .Null })
+        .with("generation", core_app.json.u64(generation))
+        .with("persistence", core_app.json.string(persistence))
+        .with("refresh", move refresh)
+        .with("warnings", core_app.json.strings(a.vault.warnings()))
+        .with("deviceIdentity", core_app.json.string(if a.device_identity_error.is_some() { "unavailable" } else { "durable" }))
+        .into_value()
+}
+
+/// The current sign-in, restored or renewed first if that is due.
+pub fn Accounts.session(a: Accounts) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    a.operation.with { _ =>
+        core_app.requests.check()?
+        session_locked(a)
+    }
+}
+
+priv fn session_locked(a: Accounts) -> core_app.json.Value needs { AccountWork } {
+    let resolved = resolve_locked(a, .StarfleetAccess, false)
+    envelope(a, resolved.session, resolved.refresh.clone())
+}
+
+/// Loads the saved sign-in once. After a failure it tries again, waiting 1 s and then twice as long
+/// each time, up to 30 s. A PIN-protected account is never restored by itself.
+priv fn restore_locked(a: Accounts, now: u64, load: () -> Result<Option<AuthSession>, core_app.Failure>) needs { AccountWork } {
+    let due = a.state.with { s =>
+        let due = s.session.is_none() && !s.restore_attempted && passed(s.restore_retry_ns, now)
+        if due { s.restore_attempted = true }
+        due
+    }
+    if !due { return }
+    match load() {
+        .Ok(found) => {
+            let session = without_pin(a, found)
+            let persistence: str = match session { .Some(saved) => a.vault.persistence_state(saved), .None => "none" }
+            a.state.with { s =>
+                s.persistence = persistence.clone()
+                s.keeps_sign_in = true
+                s.restore_retry_ns = .None
+                s.restore_delay_ns = 0
+                s.generation += 1
+                s.session = session.clone()
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("auth: saved session unavailable: ${e.message}")
+            a.state.with { s =>
+                s.persistence = "unavailable"
+                s.restore_attempted = false
+                s.restore_delay_ns = std.num.clamp(s.restore_delay_ns * 2, SECOND_NS, MAX_RESTORE_RETRY_NS)
+                s.restore_retry_ns = .Some(now + s.restore_delay_ns)
+            }
+        }
+    }
+}
+
+priv fn without_pin(a: Accounts, session: Option<AuthSession>) -> Option<AuthSession> {
+    match session { .Some(found) => if a.profiles.has_pin(found.user.user_id) { .None } else { .Some(found.clone()) }, .None => .None }
+}
+
+priv struct Resolved {
+    session: Option<AuthSession>
+    refresh: core_app.json.Value
+}
+
+priv fn resolved(session: Option<AuthSession>, attempted: bool, outcome: str, message: str) -> Resolved {
+    Resolved { session: session.clone(), refresh: refresh_report(attempted, outcome, message) }
+}
+
+/// The sign-in with a credential for `purpose` that has not expired, renewed when it is about to or
+/// when `force` is set. Call with `operation` held.
+priv fn resolve_locked(a: Accounts, purpose: TokenPurpose, force: bool) -> Resolved needs { AccountWork } {
+    restore_locked(a, std.sys.Clock.now(), { => try a.vault.load_active() })
+    let (session, retry_ns) = a.state.with { s => (s.session.clone(), s.refresh_retry_ns) }
+    let .Some(current) = session else { return resolved(.None, false, "not_attempted", "No saved session found.") }
+    let wall = now_ms()
+    let usable = !force && current.tokens.expiry(purpose) > wall
+    let kept: Option<AuthSession> = if usable { .Some(current.clone()) } else { .None }
+    if !passed(retry_ns, std.sys.Clock.now()) { return resolved(kept, false, "deferred", "Authentication renewal is temporarily deferred.") }
+    if force || current.tokens.needs_refresh(purpose, wall) { return a.renew_locked(current, purpose, force) }
+    if !current.tokens.needs_client_token(wall) { return resolved(.Some(current.clone()), false, "not_attempted", "Session token is still valid.") }
+    match try a.api.with_client_token(current.tokens) {
+        .Ok(tokens) => {
+            let updated = current.clone()
+            updated.tokens = tokens.clone()
+            store_refreshed(a, updated)
+            resolved(.Some(updated), true, "refreshed", "Client token refreshed.")
+        }
+        .Err(e) => {
+            a.defer_refresh()
+            std.sys.Stdio.eprintln("auth: client-token bootstrap deferred: ${e.message}")
+            resolved(.Some(current.clone()), true, "failed", "Session is valid; client-token refresh was deferred.")
+        }
+    }
+}
+
+priv fn Accounts.renew_locked(a: Accounts, current: AuthSession, purpose: TokenPurpose, force: bool) -> Resolved needs { AccountWork } {
+    let error = match try a.api.refresh(current) {
+        .Ok(renewed) => {
+            store_refreshed(a, renewed)
+            if renewed.tokens.expiry(purpose) > now_ms() { return resolved(.Some(renewed.clone()), true, "refreshed", "Saved session token refreshed.") }
+            std.sys.Stdio.eprintln("auth: renewed token is already expired; check the system clock")
+            a.defer_refresh()
+            a.mark_needs_sign_in(current.user.user_id)
+            return resolved(.None, true, "expired", "The required authentication token was not renewed. Sign in again.")
+        }
+        .Err(e) => e.clone()
+    }
+    if is_definitive_auth_revocation(error) {
+        std.sys.Stdio.eprintln("auth: saved session was revoked: ${error.message}")
+        if (try a.vault.remove(current.user.user_id)) is .Err(e) { std.sys.Stdio.eprintln("auth: revoked sign-in could not be removed: ${e.message}") }
+        a.connections.cancel_pending()
+        a.state.with { s =>
+            s.session = .None
+            s.persistence = "none"
+            s.keeps_sign_in = false
+            s.restore_attempted = true
+            s.generation += 1
+        }
+        return resolved(.None, true, "revoked", "Saved session is no longer valid. Sign in again.")
+    }
+    a.defer_refresh()
+    if !force && current.tokens.expiry(purpose) > now_ms() {
+        std.sys.Stdio.eprintln("auth: refresh failed; using unexpired token: ${error.message}")
+        return resolved(.Some(current.clone()), true, "failed", "Refresh failed; using the unexpired saved token.")
+    }
+    std.sys.Stdio.eprintln("auth: expired session could not refresh: ${error.message}")
+    if error.code == "http_unauthorized" { a.mark_needs_sign_in(current.user.user_id) }
+    resolved(.None, true, "expired", "Saved session expired. Sign in again if this continues.")
+}
+
+priv fn store_refreshed(a: Accounts, session: AuthSession) needs { AccountWork } {
+    let keep = a.state.with { s => s.keeps_sign_in } && a.device_identity_error.is_none()
+    let persistence: str = if !keep { "memory-only" } else {
+        match try a.vault.save(session) {
+            .Ok(_) => a.vault.persistence_state(session)
+            .Err(e) => {
+                std.sys.Stdio.eprintln("auth: refreshed session persistence failed: ${e.message}")
+                a.vault.failed_save_state(session)
+            }
+        }
+    }
+    a.state.with { s =>
+        s.session = .Some(session.clone())
+        s.persistence = persistence.clone()
+        s.refresh_retry_ns = .None
+    }
+}
+
+priv fn Accounts.mark_needs_sign_in(a: Accounts, user_id: str) needs { AccountWork } {
+    if (try a.vault.mark_needs_sign_in(user_id)) is .Err(e) { std.sys.Stdio.eprintln("auth: expired account state could not be saved: ${e.message}") }
+}
+
+priv fn Accounts.defer_refresh(a: Accounts) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + REFRESH_RETRY_NS
+    a.state.with { s => s.refresh_retry_ns = .Some(until) }
+}

@@ -1,0 +1,303 @@
+/// Copies between Blood values and C memory. Written by tools/memgen.py; run it again instead
+/// of changing this file.
+namespace platform_linux.vaapi
+
+pub shareable extern service Memory {
+    fn load_config_attrib(mut to: ConfigAttrib, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_config_attrib(to: u64, from: ConfigAttrib, bytes: u64) -> u64 = "memcpy";
+    fn load_config_attrib_all(@ptr mut to: [ConfigAttrib], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_config_attrib_all(to: u64, @ptr from: [ConfigAttrib], bytes: u64) -> u64 = "memcpy";
+    fn load_surface_attrib(mut to: SurfaceAttrib, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_surface_attrib(to: u64, from: SurfaceAttrib, bytes: u64) -> u64 = "memcpy";
+    fn load_surface_attrib_all(@ptr mut to: [SurfaceAttrib], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_surface_attrib_all(to: u64, @ptr from: [SurfaceAttrib], bytes: u64) -> u64 = "memcpy";
+    fn load_picture_h264(mut to: PictureH264, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_picture_h264(to: u64, from: PictureH264, bytes: u64) -> u64 = "memcpy";
+    fn load_picture_h264_all(@ptr mut to: [PictureH264], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_picture_h264_all(to: u64, @ptr from: [PictureH264], bytes: u64) -> u64 = "memcpy";
+    fn load_picture_parameter_buffer_h264(mut to: PictureParameterBufferH264, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_picture_parameter_buffer_h264(to: u64, from: PictureParameterBufferH264, bytes: u64) -> u64 = "memcpy";
+    fn load_picture_parameter_buffer_h264_all(@ptr mut to: [PictureParameterBufferH264], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_picture_parameter_buffer_h264_all(to: u64, @ptr from: [PictureParameterBufferH264], bytes: u64) -> u64 = "memcpy";
+    fn load_iq_matrix_buffer_h264(mut to: IqMatrixBufferH264, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_iq_matrix_buffer_h264(to: u64, from: IqMatrixBufferH264, bytes: u64) -> u64 = "memcpy";
+    fn load_iq_matrix_buffer_h264_all(@ptr mut to: [IqMatrixBufferH264], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_iq_matrix_buffer_h264_all(to: u64, @ptr from: [IqMatrixBufferH264], bytes: u64) -> u64 = "memcpy";
+    fn load_slice_parameter_buffer_h264(mut to: SliceParameterBufferH264, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_slice_parameter_buffer_h264(to: u64, from: SliceParameterBufferH264, bytes: u64) -> u64 = "memcpy";
+    fn load_slice_parameter_buffer_h264_all(@ptr mut to: [SliceParameterBufferH264], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_slice_parameter_buffer_h264_all(to: u64, @ptr from: [SliceParameterBufferH264], bytes: u64) -> u64 = "memcpy";
+    fn load_prime_object(mut to: PrimeObject, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_prime_object(to: u64, from: PrimeObject, bytes: u64) -> u64 = "memcpy";
+    fn load_prime_object_all(@ptr mut to: [PrimeObject], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_prime_object_all(to: u64, @ptr from: [PrimeObject], bytes: u64) -> u64 = "memcpy";
+    fn load_prime_layer(mut to: PrimeLayer, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_prime_layer(to: u64, from: PrimeLayer, bytes: u64) -> u64 = "memcpy";
+    fn load_prime_layer_all(@ptr mut to: [PrimeLayer], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_prime_layer_all(to: u64, @ptr from: [PrimeLayer], bytes: u64) -> u64 = "memcpy";
+    fn load_prime_descriptor(mut to: PrimeDescriptor, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_prime_descriptor(to: u64, from: PrimeDescriptor, bytes: u64) -> u64 = "memcpy";
+    fn load_prime_descriptor_all(@ptr mut to: [PrimeDescriptor], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_prime_descriptor_all(to: u64, @ptr from: [PrimeDescriptor], bytes: u64) -> u64 = "memcpy";
+}
+
+pub fn ConfigAttrib.load(address: u64) -> ConfigAttrib needs { Memory } {
+    let out = ConfigAttrib {}
+    if address != 0 { let _ = Memory.load_config_attrib(mut out, address, std.mem.size_of<ConfigAttrib>()) }
+    out
+}
+
+pub fn ConfigAttrib.load_all(address: u64, count: u64) -> Vec<ConfigAttrib> needs { Memory } {
+    let out: Vec<ConfigAttrib> = Vec.filled<ConfigAttrib>(if address == 0 { 0 } else { count }, ConfigAttrib {})
+    if out.len() > 0 { let _ = Memory.load_config_attrib_all(mut out.view_of_mut(), address, count * std.mem.size_of<ConfigAttrib>()) }
+    out
+}
+
+pub fn ConfigAttrib.store(x: ConfigAttrib, address: u64) needs { Memory } {
+    let _ = Memory.store_config_attrib(address, x, std.mem.size_of<ConfigAttrib>())
+}
+
+pub fn ConfigAttrib.put(x: ConfigAttrib, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<ConfigAttrib>())
+    x.store(address)
+    address
+}
+
+pub fn ConfigAttrib.put_all(xs: [ConfigAttrib], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<ConfigAttrib>())
+    let _ = Memory.store_config_attrib_all(address, xs, xs.len() * std.mem.size_of<ConfigAttrib>())
+    address
+}
+
+pub fn SurfaceAttrib.load(address: u64) -> SurfaceAttrib needs { Memory } {
+    let out = SurfaceAttrib {}
+    if address != 0 { let _ = Memory.load_surface_attrib(mut out, address, std.mem.size_of<SurfaceAttrib>()) }
+    out
+}
+
+pub fn SurfaceAttrib.load_all(address: u64, count: u64) -> Vec<SurfaceAttrib> needs { Memory } {
+    let out: Vec<SurfaceAttrib> = Vec.filled<SurfaceAttrib>(if address == 0 { 0 } else { count }, SurfaceAttrib {})
+    if out.len() > 0 { let _ = Memory.load_surface_attrib_all(mut out.view_of_mut(), address, count * std.mem.size_of<SurfaceAttrib>()) }
+    out
+}
+
+pub fn SurfaceAttrib.store(x: SurfaceAttrib, address: u64) needs { Memory } {
+    let _ = Memory.store_surface_attrib(address, x, std.mem.size_of<SurfaceAttrib>())
+}
+
+pub fn SurfaceAttrib.put(x: SurfaceAttrib, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<SurfaceAttrib>())
+    x.store(address)
+    address
+}
+
+pub fn SurfaceAttrib.put_all(xs: [SurfaceAttrib], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<SurfaceAttrib>())
+    let _ = Memory.store_surface_attrib_all(address, xs, xs.len() * std.mem.size_of<SurfaceAttrib>())
+    address
+}
+
+pub fn PictureH264.load(address: u64) -> PictureH264 needs { Memory } {
+    let out = PictureH264 {}
+    if address != 0 { let _ = Memory.load_picture_h264(mut out, address, std.mem.size_of<PictureH264>()) }
+    out
+}
+
+pub fn PictureH264.load_all(address: u64, count: u64) -> Vec<PictureH264> needs { Memory } {
+    let out: Vec<PictureH264> = Vec.filled<PictureH264>(if address == 0 { 0 } else { count }, PictureH264 {})
+    if out.len() > 0 { let _ = Memory.load_picture_h264_all(mut out.view_of_mut(), address, count * std.mem.size_of<PictureH264>()) }
+    out
+}
+
+pub fn PictureH264.store(x: PictureH264, address: u64) needs { Memory } {
+    let _ = Memory.store_picture_h264(address, x, std.mem.size_of<PictureH264>())
+}
+
+pub fn PictureH264.put(x: PictureH264, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PictureH264>())
+    x.store(address)
+    address
+}
+
+pub fn PictureH264.put_all(xs: [PictureH264], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PictureH264>())
+    let _ = Memory.store_picture_h264_all(address, xs, xs.len() * std.mem.size_of<PictureH264>())
+    address
+}
+
+pub fn PictureParameterBufferH264.load(address: u64) -> PictureParameterBufferH264 needs { Memory } {
+    let out = PictureParameterBufferH264 {}
+    if address != 0 { let _ = Memory.load_picture_parameter_buffer_h264(mut out, address, std.mem.size_of<PictureParameterBufferH264>()) }
+    out
+}
+
+pub fn PictureParameterBufferH264.load_all(address: u64, count: u64) -> Vec<PictureParameterBufferH264> needs { Memory } {
+    let out: Vec<PictureParameterBufferH264> = Vec.filled<PictureParameterBufferH264>(if address == 0 { 0 } else { count }, PictureParameterBufferH264 {})
+    if out.len() > 0 { let _ = Memory.load_picture_parameter_buffer_h264_all(mut out.view_of_mut(), address, count * std.mem.size_of<PictureParameterBufferH264>()) }
+    out
+}
+
+pub fn PictureParameterBufferH264.store(x: PictureParameterBufferH264, address: u64) needs { Memory } {
+    let _ = Memory.store_picture_parameter_buffer_h264(address, x, std.mem.size_of<PictureParameterBufferH264>())
+}
+
+pub fn PictureParameterBufferH264.put(x: PictureParameterBufferH264, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PictureParameterBufferH264>())
+    x.store(address)
+    address
+}
+
+pub fn PictureParameterBufferH264.put_all(xs: [PictureParameterBufferH264], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PictureParameterBufferH264>())
+    let _ = Memory.store_picture_parameter_buffer_h264_all(address, xs, xs.len() * std.mem.size_of<PictureParameterBufferH264>())
+    address
+}
+
+pub fn IqMatrixBufferH264.load(address: u64) -> IqMatrixBufferH264 needs { Memory } {
+    let out = IqMatrixBufferH264 {}
+    if address != 0 { let _ = Memory.load_iq_matrix_buffer_h264(mut out, address, std.mem.size_of<IqMatrixBufferH264>()) }
+    out
+}
+
+pub fn IqMatrixBufferH264.load_all(address: u64, count: u64) -> Vec<IqMatrixBufferH264> needs { Memory } {
+    let out: Vec<IqMatrixBufferH264> = Vec.filled<IqMatrixBufferH264>(if address == 0 { 0 } else { count }, IqMatrixBufferH264 {})
+    if out.len() > 0 { let _ = Memory.load_iq_matrix_buffer_h264_all(mut out.view_of_mut(), address, count * std.mem.size_of<IqMatrixBufferH264>()) }
+    out
+}
+
+pub fn IqMatrixBufferH264.store(x: IqMatrixBufferH264, address: u64) needs { Memory } {
+    let _ = Memory.store_iq_matrix_buffer_h264(address, x, std.mem.size_of<IqMatrixBufferH264>())
+}
+
+pub fn IqMatrixBufferH264.put(x: IqMatrixBufferH264, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<IqMatrixBufferH264>())
+    x.store(address)
+    address
+}
+
+pub fn IqMatrixBufferH264.put_all(xs: [IqMatrixBufferH264], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<IqMatrixBufferH264>())
+    let _ = Memory.store_iq_matrix_buffer_h264_all(address, xs, xs.len() * std.mem.size_of<IqMatrixBufferH264>())
+    address
+}
+
+pub fn SliceParameterBufferH264.load(address: u64) -> SliceParameterBufferH264 needs { Memory } {
+    let out = SliceParameterBufferH264 {}
+    if address != 0 { let _ = Memory.load_slice_parameter_buffer_h264(mut out, address, std.mem.size_of<SliceParameterBufferH264>()) }
+    out
+}
+
+pub fn SliceParameterBufferH264.load_all(address: u64, count: u64) -> Vec<SliceParameterBufferH264> needs { Memory } {
+    let out: Vec<SliceParameterBufferH264> = Vec.filled<SliceParameterBufferH264>(if address == 0 { 0 } else { count }, SliceParameterBufferH264 {})
+    if out.len() > 0 { let _ = Memory.load_slice_parameter_buffer_h264_all(mut out.view_of_mut(), address, count * std.mem.size_of<SliceParameterBufferH264>()) }
+    out
+}
+
+pub fn SliceParameterBufferH264.store(x: SliceParameterBufferH264, address: u64) needs { Memory } {
+    let _ = Memory.store_slice_parameter_buffer_h264(address, x, std.mem.size_of<SliceParameterBufferH264>())
+}
+
+pub fn SliceParameterBufferH264.put(x: SliceParameterBufferH264, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<SliceParameterBufferH264>())
+    x.store(address)
+    address
+}
+
+pub fn SliceParameterBufferH264.put_all(xs: [SliceParameterBufferH264], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<SliceParameterBufferH264>())
+    let _ = Memory.store_slice_parameter_buffer_h264_all(address, xs, xs.len() * std.mem.size_of<SliceParameterBufferH264>())
+    address
+}
+
+pub fn PrimeObject.load(address: u64) -> PrimeObject needs { Memory } {
+    let out = PrimeObject {}
+    if address != 0 { let _ = Memory.load_prime_object(mut out, address, std.mem.size_of<PrimeObject>()) }
+    out
+}
+
+pub fn PrimeObject.load_all(address: u64, count: u64) -> Vec<PrimeObject> needs { Memory } {
+    let out: Vec<PrimeObject> = Vec.filled<PrimeObject>(if address == 0 { 0 } else { count }, PrimeObject {})
+    if out.len() > 0 { let _ = Memory.load_prime_object_all(mut out.view_of_mut(), address, count * std.mem.size_of<PrimeObject>()) }
+    out
+}
+
+pub fn PrimeObject.store(x: PrimeObject, address: u64) needs { Memory } {
+    let _ = Memory.store_prime_object(address, x, std.mem.size_of<PrimeObject>())
+}
+
+pub fn PrimeObject.put(x: PrimeObject, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PrimeObject>())
+    x.store(address)
+    address
+}
+
+pub fn PrimeObject.put_all(xs: [PrimeObject], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PrimeObject>())
+    let _ = Memory.store_prime_object_all(address, xs, xs.len() * std.mem.size_of<PrimeObject>())
+    address
+}
+
+pub fn PrimeLayer.load(address: u64) -> PrimeLayer needs { Memory } {
+    let out = PrimeLayer {}
+    if address != 0 { let _ = Memory.load_prime_layer(mut out, address, std.mem.size_of<PrimeLayer>()) }
+    out
+}
+
+pub fn PrimeLayer.load_all(address: u64, count: u64) -> Vec<PrimeLayer> needs { Memory } {
+    let out: Vec<PrimeLayer> = Vec.filled<PrimeLayer>(if address == 0 { 0 } else { count }, PrimeLayer {})
+    if out.len() > 0 { let _ = Memory.load_prime_layer_all(mut out.view_of_mut(), address, count * std.mem.size_of<PrimeLayer>()) }
+    out
+}
+
+pub fn PrimeLayer.store(x: PrimeLayer, address: u64) needs { Memory } {
+    let _ = Memory.store_prime_layer(address, x, std.mem.size_of<PrimeLayer>())
+}
+
+pub fn PrimeLayer.put(x: PrimeLayer, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PrimeLayer>())
+    x.store(address)
+    address
+}
+
+pub fn PrimeLayer.put_all(xs: [PrimeLayer], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PrimeLayer>())
+    let _ = Memory.store_prime_layer_all(address, xs, xs.len() * std.mem.size_of<PrimeLayer>())
+    address
+}
+
+pub fn PrimeDescriptor.load(address: u64) -> PrimeDescriptor needs { Memory } {
+    let out = PrimeDescriptor {}
+    if address != 0 { let _ = Memory.load_prime_descriptor(mut out, address, std.mem.size_of<PrimeDescriptor>()) }
+    out
+}
+
+pub fn PrimeDescriptor.load_all(address: u64, count: u64) -> Vec<PrimeDescriptor> needs { Memory } {
+    let out: Vec<PrimeDescriptor> = Vec.filled<PrimeDescriptor>(if address == 0 { 0 } else { count }, PrimeDescriptor {})
+    if out.len() > 0 { let _ = Memory.load_prime_descriptor_all(mut out.view_of_mut(), address, count * std.mem.size_of<PrimeDescriptor>()) }
+    out
+}
+
+pub fn PrimeDescriptor.store(x: PrimeDescriptor, address: u64) needs { Memory } {
+    let _ = Memory.store_prime_descriptor(address, x, std.mem.size_of<PrimeDescriptor>())
+}
+
+pub fn PrimeDescriptor.put(x: PrimeDescriptor, mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    let address = s.reserve(std.mem.size_of<PrimeDescriptor>())
+    x.store(address)
+    address
+}
+
+pub fn PrimeDescriptor.put_all(xs: [PrimeDescriptor], mut s: platform_linux.sys.Scratch) -> u64 needs { Memory, platform_linux.sys.C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PrimeDescriptor>())
+    let _ = Memory.store_prime_descriptor_all(address, xs, xs.len() * std.mem.size_of<PrimeDescriptor>())
+    address
+}

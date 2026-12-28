@@ -1,0 +1,224 @@
+/// Sound devices through OpenNOW's own SDL2, apart from the SDL3 that Qt's side uses. Only the runtime's host
+/// thread calls it, except for the device callbacks.
+namespace platform
+
+@repr(C) @derive(Copy)
+struct SdlAudioSpec {
+    rate: i32
+    format: u16
+    channels: u8
+    silence: u8 = 0
+    samples: u16
+    padding: u16 = 0
+    size: u32 = 0
+    callback: std.ffi.CFn<fn(u64, u64, i32)>
+    context: u64
+}
+
+/// The same record as SDL fills it in.
+@repr(C) @derive(Copy)
+struct SdlObtained {
+    rate: i32 = 0
+    format: u16 = 0
+    channels: u8 = 0
+    silence: u8 = 0
+    samples: u16 = 0
+    padding: u16 = 0
+    size: u32 = 0
+    callback: u64 = 0
+    context: u64 = 0
+}
+
+/// What the device callbacks may use.
+shareable extern service SoundBytes {
+    fn write_samples(to: u64, @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
+    fn read_samples(@ptr mut to: [i16], from: u64, bytes: u64) -> u64 = "memcpy";
+}
+
+shareable extern service SdlCalls {
+    @indirect fn init(fp: u64, systems: u32) -> i32;
+    @indirect fn quit(fp: u64, systems: u32);
+    /// `SDL_GetError` and `SDL_GetCurrentAudioDriver`.
+    @indirect fn text(fp: u64) -> u64;
+    @indirect fn device_count(fp: u64, capture: i32) -> i32;
+    @indirect fn device_name(fp: u64, index: i32, capture: i32) -> u64;
+    @indirect fn open(fp: u64, name: u64, capture: i32, desired: SdlAudioSpec, mut obtained: SdlObtained, changes: i32) -> u32;
+    @indirect fn pause(fp: u64, device: u32, paused: i32);
+    /// Returns after the last callback.
+    @indirect fn close(fp: u64, device: u32);
+    @indirect fn status(fp: u64, device: u32) -> i32;
+}
+
+shareable extern service SdlSymbols {
+    @c_symbol("opennow_sdl_play") fn play() -> std.ffi.CFn<fn(u64, u64, i32)>;
+    @c_symbol("opennow_sdl_capture") fn capture() -> std.ffi.CFn<fn(u64, u64, i32)>;
+}
+
+bundle SoundHost = { NativeLoader, OpusCalls, SdlCalls, SdlSymbols }
+
+priv const INIT_AUDIO: u32 = 0x10
+priv const FORMAT_F32: u16 = 0x8120
+const FORMAT_S16: u16 = 0x8010
+priv const PLAYBACK_FRAMES: u16 = 480
+priv const PLAYBACK_SAMPLES: u64 = 960
+const SDL_STOPPED: i32 = 0
+const SDL_PLAYING: i32 = 1
+const SDL_PAUSED: i32 = 2
+
+/// SDL's sound system, started. Each user opens its own and releases it.
+linear struct SdlAudio { fns: Vec<u64> }
+
+priv const QUIT: u64 = 1
+priv const ERROR: u64 = 2
+priv const COUNT: u64 = 3
+priv const NAME: u64 = 4
+priv const OPEN: u64 = 5
+priv const PAUSE: u64 = 6
+priv const CLOSE: u64 = 7
+priv const STATUS: u64 = 8
+priv const DRIVER: u64 = 9
+
+fn SdlAudio.start() -> SdlAudio needs { SoundHost } fails { MediaError } {
+    let system: Vec<str> = if std.os.target() is .Linux { ["libSDL2-2.0.so.0"] } else { [] }
+    let library = open_native("opennow-sdl2", system) catch { e => fail MediaError { message: "SDL initialization failed: ${e.message}" } }
+    let fns = native_symbols(library, [
+        c"SDL_InitSubSystem", c"SDL_QuitSubSystem", c"SDL_GetError", c"SDL_GetNumAudioDevices", c"SDL_GetAudioDeviceName", c"SDL_OpenAudioDevice"
+        c"SDL_PauseAudioDevice", c"SDL_CloseAudioDevice", c"SDL_GetAudioDeviceStatus", c"SDL_GetCurrentAudioDriver"
+    ]) catch { e => fail MediaError { message: "SDL initialization failed: ${e.message}" } }
+    if SdlCalls.init(fns[0], INIT_AUDIO) != 0 { fail MediaError { message: "SDL audio initialization failed: ${c_text(SdlCalls.text(fns[ERROR]))}" } }
+    SdlAudio { fns }
+}
+
+fn SdlAudio.release(move s: SdlAudio) needs { SdlCalls } {
+    let SdlAudio { fns } = move s
+    SdlCalls.quit(fns[QUIT], INIT_AUDIO)
+}
+
+fn SdlAudio.error(s: SdlAudio) -> str needs { SoundHost } { c_text(SdlCalls.text(s.fns[ERROR])) }
+
+fn SdlAudio.driver(s: SdlAudio) -> str needs { SoundHost } {
+    let name = c_text(SdlCalls.text(s.fns[DRIVER]))
+    if name.is_empty() { "unknown" } else { name }
+}
+
+fn SdlAudio.pause(s: SdlAudio, device: u32, paused: bool) needs { SdlCalls } { SdlCalls.pause(s.fns[PAUSE], device, if paused { 1 } else { 0 }) }
+
+fn SdlAudio.close(s: SdlAudio, device: u32) needs { SdlCalls } { SdlCalls.close(s.fns[CLOSE], device) }
+
+fn SdlAudio.status(s: SdlAudio, device: u32) -> i32 needs { SdlCalls } { SdlCalls.status(s.fns[STATUS], device) }
+
+/// Opens a device, paused. An empty `name` is the system's default. 0 means that it failed.
+fn SdlAudio.open(s: SdlAudio, name: str, for_capture: bool, desired: SdlAudioSpec, mut obtained: SdlObtained) -> u32 needs { SoundHost } {
+    let capture = if for_capture { 1 } else { 0 }
+    if name.is_empty() { return SdlCalls.open(s.fns[OPEN], 0, capture, desired, mut obtained, 0) }
+    let opened: u32 = 0
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(name) catch { std.Malformed => return 0 }
+        opened = SdlCalls.open(s.fns[OPEN], text.as_ptr(), capture, desired, mut obtained, 0)
+    }
+    opened
+}
+
+/// SDL has no ids, so a name is one. Two devices with one name cannot be told apart.
+priv fn SdlAudio.outputs(s: SdlAudio) -> Vec<protocol.AudioDevice> needs { SoundHost } fails { MediaError } {
+    let count = SdlCalls.device_count(s.fns[COUNT], 0)
+    if count < 0 { fail MediaError { message: "SDL audio device enumeration failed: ${s.error()}" } }
+    if count > 1024 { fail MediaError { message: "SDL returned more than 1024 audio playback devices" } }
+    let found: Vec<protocol.AudioDevice> = []
+    for index in 0..count {
+        let name = c_text(SdlCalls.device_name(s.fns[NAME], index, 0))
+        if name.is_empty() { fail MediaError { message: "SDL returned an empty audio playback device name" } }
+        let _ = protocol.AudioOutputDevice.new(name) catch { e => fail MediaError { message: e.message } }
+        found.push(protocol.AudioDevice { id: name.clone(), name })
+    }
+    found
+}
+
+/// Devices whose name says which one is meant.
+fn unique_devices(devices: Vec<protocol.AudioDevice>) -> Vec<protocol.AudioDevice> {
+    let unique: Vec<protocol.AudioDevice> = []
+    for device in devices { if names_one(devices, device.id) { unique.push(device.clone()) } }
+    unique
+}
+
+fn names_one(devices: Vec<protocol.AudioDevice>, id: str) -> bool {
+    let same: u64 = 0
+    for device in devices { if device.id == id { same += 1 } }
+    same == 1
+}
+
+fn unavailable_device() -> MediaError { MediaError { message: "The selected audio output device is unavailable or ambiguous. Select another device or System default." } }
+
+fn sdl_audio_devices() -> Vec<protocol.AudioDevice> needs { SoundHost } fails { MediaError } {
+    let audio = SdlAudio.start()?
+    defer audio.release()
+    unique_devices(audio.outputs()?)
+}
+
+/// The stream's sound on a device, which takes what it plays from `output`.
+linear struct SdlPlayback {
+    audio: SdlAudio
+    device: u32
+    context: u64
+    output: OutputBuffers
+}
+
+fn SdlPlayback.start(output: OutputBuffers, name: str) -> SdlPlayback needs { SoundHost } fails { MediaError } {
+    let audio = SdlAudio.start()?
+    errdefer audio.release()
+    if !name.is_empty() && !names_one(audio.outputs()?, name) { fail unavailable_device() }
+    let context = match move std.hot.try_box_new_shared<OutputBuffers>(output.share()) {
+        .Ok(raw) => raw,
+        .Err(unused) => {
+            unused.release()
+            fail MediaError { message: "native audio output creation failed: out of memory" }
+        }
+    }
+    let desired = SdlAudioSpec { rate: 48_000, format: FORMAT_F32, channels: 2, samples: PLAYBACK_FRAMES, callback: SdlSymbols.play(), context }
+    let obtained = SdlObtained {}
+    let device = audio.open(name, false, desired, mut obtained)
+    if device == 0 {
+        let reason = audio.error()
+        release_playback_context(context)
+        fail MediaError { message: "native audio output creation failed: $reason" }
+    }
+    audio.pause(device, false)
+    SdlPlayback { audio: move audio, device, context, output: output.share() }
+}
+
+priv fn release_playback_context(context: u64) { if move std.hot.try_box_into_inner<OutputBuffers>(context) is .Some(output) { output.release() } }
+
+fn SdlPlayback.set_paused(p: SdlPlayback, paused: bool) needs { SdlCalls } {
+    p.audio.pause(p.device, paused)
+    if paused { p.output.clear() }
+}
+
+fn SdlPlayback.release(move p: SdlPlayback) needs { SdlCalls } {
+    let SdlPlayback { audio, device, context, output } = move p
+    audio.close(device)
+    release_playback_context(context)
+    audio.release()
+    output.clear()
+    output.release()
+}
+
+/// Fills the device's buffer. Muted sound is still used up, so that unmuting continues with what plays now.
+@c_fn("opennow_sdl_play")
+fn sdl_play(context: u64, stream: u64, bytes: i32) {
+    if stream == 0 || bytes <= 0 { return }
+    provide { SoundBytes } {
+        let _ = std.hot.try_with_box<OutputBuffers, ()>(context) { output => fill_device(output, stream, bytes.to_u64() / 4) }
+    }
+}
+
+priv fn fill_device(output: OutputBuffers, stream: u64, samples: u64) needs { SoundBytes } {
+    let block: [f32; 960] = [0.0; 960]
+    let done: u64 = 0
+    while done < samples {
+        let count = std.num.min(samples - done, PLAYBACK_SAMPLES)
+        output.audio.with_mutex { mut audio => audio.fill(mut block[0..count]) }
+        if output.muted.with({ flag => flag.load(.Acquire) }) { block = [0.0; 960] }
+        let _ = SoundBytes.write_samples(stream + done * 4, block, count * 4)
+        done += count
+    }
+}

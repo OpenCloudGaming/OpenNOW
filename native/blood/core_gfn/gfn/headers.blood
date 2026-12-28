@@ -1,0 +1,49 @@
+/// The client identity catalog, subscription and region requests carry.
+namespace core_gfn.gfn
+
+pub const STEAM_DECK_CLIENT_ID: str = "q61ddeJrVt7O90Nl-P-N7I36yctih4Ml6FyXLrb6j-U"
+pub const SCOPES: str = "openid consent email tk_client age"
+pub const STEAM_DECK_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64; Steam Deck) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+pub const GFN_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 NVIDIACEFClient/HEAD/7b92719716 GFN-PC/2.0.87.131"
+pub const NVIDIA_FILE_ORIGIN: str = "https://nvfile"
+const LCARS_CLIENT_ID: str = "ec7e38d4-03af-4b58-b131-cfb0495903ab"
+const GFN_CLIENT_VERSION: str = "2.0.87.131"
+
+/// `HeaderValue::from_str` refuses control characters except tab.
+pub fn is_header_value(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if (c < ' ' && c != '\t') || c == 127 { return false } }
+    true
+}
+
+/// The Steam Deck profile makes the subscription service list the Deck's resolutions, 90 FPS
+/// included.
+pub fn lcars_headers(token: str, client_type: str, streamer: str, steam_deck: bool) -> Vec<(str, str)> fails { ServiceError } {
+    if !is_header_value(token) { fail ServiceError.invalid("Session token contains invalid header bytes") }
+    if !is_header_value(client_type) { fail ServiceError.invalid("Invalid client type") }
+    if !is_header_value(streamer) { fail ServiceError.invalid("Invalid streamer type") }
+    let os = match std.os.target() { .Windows => "WINDOWS", .MacOs => "MACOS", _ => "LINUX" }
+    [
+        ("accept", "application/json, text/plain, */*"),
+        ("authorization", "GFNJWT $token"),
+        ("nv-client-id", LCARS_CLIENT_ID),
+        ("nv-client-type", client_type.clone()),
+        ("nv-client-version", GFN_CLIENT_VERSION),
+        ("nv-client-streamer", streamer.clone()),
+        ("nv-device-os", if steam_deck { "STEAMOS" } else { os }),
+        ("nv-device-type", if steam_deck { "CONSOLE" } else { "DESKTOP" }),
+        ("nv-device-make", if steam_deck { "VALVE" } else { "GENERIC" }),
+        ("nv-device-model", if steam_deck { "STEAMDECK" } else { "PC" }),
+        ("x-nv-client-identity", "GFN-PC"),
+        ("user-agent", GFN_USER_AGENT),
+    ]
+}
+
+pub fn graphql_headers(token: str) -> Vec<(str, str)> fails { ServiceError } {
+    let headers = lcars_headers(token, "NATIVE", "NVIDIA-CLASSIC", false)?
+    headers.push(("content-type", "application/json"))
+    headers.push(("origin", "https://play.geforcenow.com"))
+    headers.push(("referer", "https://play.geforcenow.com/"))
+    headers.push(("nv-browser-type", "CHROME"))
+    headers
+}

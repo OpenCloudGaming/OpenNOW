@@ -1,0 +1,342 @@
+/// The runtime between the engine and the sessions, without a decoder except where a test says so.
+namespace platform
+
+linear struct Bench {
+    host: MediaRuntimeHost
+    runtime: MediaRuntime
+    graphics: RenderThreadGraphics
+    cursors: std.sync.Channel<CursorUpdate>
+    feedback: std.sync.Channel<MediaFeedback>
+    /// Kept for every session, because a channel closes for good with its last sink.
+    to_feedback: std.sync.Sink<MediaFeedback>
+}
+
+fn Bench.new(embedded: bool) -> Bench needs { Host, std.sys.Env } {
+    let cursors = std.sync.Channel.unbounded<CursorUpdate>()
+    let (graphics, frames) = RenderThreadGraphics.new(FrameSignal { function: 0, context: 0 })
+    let (host, runtime) = move if embedded {
+        create_embedded_runtime(move frames, CapturedInputQueue.new(), .Some(cursors.sink()), .None, platform_windows.WindowsAdapterLuid.new(0xffff_fffe_1122_3344))
+    } else {
+        frames.release()
+        create_test_runtime()
+    }
+    let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+    let to_feedback = feedback.sink()
+    Bench { host: move host, runtime: move runtime, graphics: move graphics, cursors: move cursors, feedback: move feedback, to_feedback: move to_feedback }
+}
+
+fn Bench.release(move b: Bench) needs { Host } {
+    let Bench { host, runtime, graphics, cursors, feedback, to_feedback } = move b
+    std.sync.Sink.release(move to_feedback)
+    runtime.shutdown()
+    host.join()
+    runtime.release()
+    graphics.release()
+    cursors.release()
+    feedback.release()
+}
+
+fn Bench.start(b: Bench, stream: MediaStreamConfig) -> MediaSession needs { Host } fails { MediaError } {
+    b.start_on(stream, "auto")?
+}
+
+fn Bench.start_on(b: Bench, stream: MediaStreamConfig, requested: str) -> MediaSession needs { Host } fails { MediaError } {
+    let device = protocol.AudioOutputDevice.new("") catch { e => fail MediaError { message: e.message } }
+    b.runtime.start_with_audio_device(b.to_feedback, stream, requested, device)?
+}
+
+/// Why `stream` is refused, or an empty text when it starts.
+fn Bench.refusal(b: Bench, stream: MediaStreamConfig) -> str needs { Host } {
+    match move (try b.start(stream)) {
+        .Err(e) => e.message.clone(),
+        .Ok(session) => {
+            session.stop()
+            ""
+        }
+    }
+}
+
+priv fn colored(codec: MediaVideoCodec, color: MediaColorQuality, hdr: bool) -> MediaStreamConfig {
+    MediaStreamConfig { codec, color_quality: color, hdr, ..MediaStreamConfig.new() }
+}
+
+test "HDR needs a 10-bit HEVC or AV1 stream" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(true)
+        defer b.release()
+        let cases: [(MediaVideoCodec, MediaColorQuality); 3] = [(.H264, .TenBit420), (.H265, .EightBit420), (.Av1, .EightBit444)]
+        for (codec, color) in cases { assert b.refusal(colored(codec, color, true)) == "HDR requires a negotiated 10-bit HEVC or AV1 stream" }
+    } }
+}
+
+test "4:4:4 HDR without hardware for it is refused before a decoder starts" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        defer b.release()
+        for codec in [MediaVideoCodec.H265, .Av1] { assert b.refusal(colored(codec, .TenBit444, true)).contains("10-bit 4:2:0 stream unless HEVC 10-bit 4:4:4 hardware decode and GPU output") }
+        if !(std.os.target() is .Linux) { return }
+        let embedded = Bench.new(true)
+        defer embedded.release()
+        assert !embedded.runtime.supports_hdr_444(colored(.H265, .TenBit444, true))
+        assert embedded.refusal(colored(.H265, .TenBit444, true)).contains("4:4:4 hardware decode and GPU output")
+    } }
+}
+
+test "a colour profile the codec cannot carry is refused" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(true)
+        defer b.release()
+        let cases: [(MediaVideoCodec, MediaColorQuality); 5] = [(.H264, .EightBit444), (.H264, .TenBit420), (.H264, .TenBit444), (.Av1, .EightBit444), (.Av1, .TenBit444)]
+        for (codec, color) in cases { assert b.refusal(colored(codec, color, false)).contains("cannot be preserved") }
+    } }
+}
+
+test "the host thread passes cursors on in order, each with its session" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(true)
+        defer b.release()
+        for start_id in ["old", "replacement", "old"] { assert ask_host(b.runtime.commands, .Cursor(CursorUpdate { start_id: start_id.clone(), bytes: [0, 0] })) }
+        for start_id in ["old", "replacement", "old"] {
+            let .Ok(update) = b.cursors.recv_timeout(2_000_000_000) else { return assert false }
+            assert update == CursorUpdate { start_id: start_id.clone(), bytes: [0, 0] }
+        }
+    } }
+}
+
+test "the runtime keeps the graphics card it was given" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(true)
+        defer b.release()
+        assert b.runtime.is_embedded() && b.runtime.published_video_frames() == .Some(0)
+        let copy = b.runtime.share()
+        defer copy.release()
+        let .Some(luid) = copy.adapter else { return assert false }
+        assert luid.get() == 0xffff_fffe_1122_3344
+    } }
+}
+
+test "an embedded picture takes only the decoders of its system" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(true)
+        defer b.release()
+        assert (try b.runtime.validate_backend("auto")).is_ok()
+        let refused: Vec<str> = match std.os.target() {
+            .Linux => ["vulkan", "hardware", "d3d12", "videotoolbox", "invalid"], .Windows => ["d3d12", "vulkan", "software", "invalid"], _ => ["vulkan", "software", "invalid"]
+        }
+        for name in refused {
+            assert (try b.runtime.validate_backend(name)) == .Err(MediaError { message: "Backend $name is not supported by this embedded stream view. Select Auto in Stream settings." })
+        }
+        if std.os.target() is .Windows { assert (try b.runtime.validate_backend("d3d11")).is_ok() }
+        if !(std.os.target() is .Linux) { return }
+        let software = b.runtime.video_backends().any({ backend => backend.backend == "ffmpeg" && backend.available })
+        for name in ["software", "ffmpeg"] { assert (try b.runtime.validate_backend(name)).is_ok() == software }
+    } }
+}
+
+test "muting outlasts a session and pauses nothing" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        defer b.release()
+        b.runtime.set_audio_muted(true)
+        for _ in 0..2 {
+            let session = b.start(MediaStreamConfig.new())?
+            let microphone = MicrophoneSession { link: MicrophoneLink.new(std.time.Instant { ns: std.sys.Clock.now() }) }
+            b.runtime.output.set_microphone(microphone.link)
+            let clock = b.runtime.output.microphone_clock()
+            for muted in [false, true] {
+                b.runtime.set_audio_muted(muted)
+                assert b.runtime.output.muted.with { flag => flag.load(.Acquire) } == muted
+                assert !session.pipeline.is_paused()
+                assert !microphone.link.is_stopped()
+                assert b.runtime.output.microphone_clock() == clock
+            }
+            session.stop()
+            assert b.runtime.output.muted.with { flag => flag.load(.Acquire) }
+            assert microphone.link.is_stopped()
+            microphone.release()
+        }
+    } }
+}
+
+test "a new session stops the microphone and restarts its clock, and listing outputs does neither" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        defer b.release()
+        let microphone = MicrophoneSession { link: MicrophoneLink.new(std.time.Instant { ns: std.sys.Clock.now() }) }
+        defer microphone.release()
+        b.runtime.output.set_microphone(microphone.link)
+        let clock = b.runtime.output.microphone_clock()
+        assert b.runtime.audio_devices()?.is_empty()
+        assert !microphone.link.is_stopped() && b.runtime.output.microphone_clock() == clock
+        std.sys.Clock.sleep(std.time.millis(1))
+        let session = b.start(MediaStreamConfig.new())?
+        defer session.stop()
+        assert microphone.link.is_stopped()
+        assert b.runtime.output.microphone_clock().ns > clock.ns
+    } }
+}
+
+test "a second microphone session stops the first" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        defer b.release()
+        let first = MicrophoneSession { link: MicrophoneLink.new(std.time.Instant { ns: 0 }) }
+        defer first.release()
+        b.runtime.output.set_microphone(first.link)
+        assert (match move (try b.runtime.start_microphone("")) {
+            .Err(e) => e.message.clone(),
+            .Ok(session) => {
+                session.release()
+                ""
+            }
+        }) == "test media runtime has no microphone capture device"
+        assert first.link.is_stopped()
+    } }
+}
+
+test "a session without a decoder accepts frames, records them and stops" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        defer b.release()
+        let session = b.start(MediaStreamConfig.new())?
+        defer session.stop()
+        let sink = session.sink()
+        defer sink.release()
+        let control = session.control()
+        defer control.release()
+        let (_, receiver) = control.subscribe_recording()?
+        defer receiver.release()
+        assert sink.push(frame_of(.H264, 9, [0, 0, 0, 1, 0x65], true)) == .Queued
+        assert next_of(b.feedback, { found => found is .VideoFrameAccepted { .. } }).is_some()
+        assert receiver.recv()?.frame_index == .Some(9)
+        control.stop()
+        assert (try receiver.recv()) == .Err(.Cut { reason: .Interrupted })
+        assert sink.push(frame_of(.H264, 10, [], false)) == .Closed
+    } }
+}
+
+test "a session starts paused when the runtime is paused" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        defer b.release()
+        b.runtime.set_paused(true)
+        let session = b.start(MediaStreamConfig.new())?
+        defer session.stop()
+        let sink = session.sink()
+        defer sink.release()
+        assert sink.push(frame_of(.H264, 1, [], true)) == .Paused
+    } }
+}
+
+test "a sound device that is gone or doubled is refused" {
+    let device = protocol.AudioDevice { id: "speakers", name: "Speakers" }
+    let refused = MediaError { message: "The selected audio output device is unavailable or ambiguous. Select another device or System default." }
+    assert (try require_one_device("speakers", [device.clone()])).is_ok()
+    assert (try require_one_device("Speakers", [device.clone()])) == .Err(refused.clone())
+    assert (try require_one_device("speakers", [])) == .Err(refused.clone())
+    assert (try require_one_device("speakers", [device.clone(), device.clone()])) == .Err(refused.clone())
+}
+
+test "the streamer's own program describes the machine and refuses HDR" {
+    provide { std.sys.Host, std.Unsafe } { provide { StreamHost } {
+        let device = protocol.AudioOutputDevice.new("")?
+        let created = match move (try create_runtime()) {
+            .Ok(pair) => pair,
+            .Err(e) => {
+                // A build that may not decode in software needs a graphics card.
+                let refused = platform_linux.HARDWARE_ONLY && std.os.target() is .Linux && e.message.starts_with(HARDWARE_ONLY_ERROR)
+                return assert refused || std.os.target() is .MacOs && e.message.contains("process main thread")
+            }
+        }
+        let (host, runtime) = move created
+        defer runtime.release()
+        assert !runtime.is_embedded() && runtime.published_video_frames().is_none()
+        let names: Vec<str> = []
+        for backend in runtime.video_backends() { names.push(backend.backend.clone()) }
+        let expected: Vec<str> = match std.os.target() {
+            .Linux => ["vulkan", "cuda", "vaapi", "v4l2", "ffmpeg", "software"], .Windows => ["d3d12", "d3d11", "software"], _ => ["videotoolbox", "software"]
+        }
+        assert names == expected
+        // The window takes any decoder by name, and falls back by itself.
+        if !platform_linux.HARDWARE_ONLY { for name in ["auto", "software", "invalid"] { assert (try runtime.validate_backend(name)).is_ok() } }
+        let feedback = std.sync.Channel.unbounded<MediaFeedback>()
+        defer feedback.release()
+        let to_feedback = feedback.sink()
+        defer to_feedback.release()
+        match move (try runtime.start_with_audio_device(to_feedback, colored(.H265, .TenBit420, true), "auto", device)) {
+            .Ok(session) => {
+                session.stop()
+                assert false
+            }
+            .Err(e) => assert e.message.contains("color-managed embedded Qt stream view"),
+        }
+        // The program's main thread works off what the protocol thread asked, and ends when told.
+        let microphone = MicrophoneSession { link: MicrophoneLink.new(std.time.Instant { ns: 0 }) }
+        defer microphone.release()
+        runtime.output.set_microphone(microphone.link)
+        assert ask_host(runtime.commands, .Pause { paused: true })
+        runtime.shutdown()
+        host.run()
+        assert microphone.link.is_stopped()
+        assert (try runtime.audio_devices()) == .Err(MediaError { message: "native media host is no longer running" })
+    } }
+}
+
+test "one unanswered list of sound outputs blocks the next, and an ended host says so" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(false)
+        let Bench { host, runtime, graphics, cursors, feedback, to_feedback } = move b
+        std.sync.Sink.release(move to_feedback)
+        runtime.shutdown()
+        host.join()
+        assert (try runtime.audio_devices()) == .Err(MediaError { message: "native media host is no longer running" })
+        let silent = std.sync.Channel.unbounded<HostCommand>()
+        let ended = std.mem.replace(mut runtime.commands, silent.sink())
+        std.sync.Sink.release(move ended)
+        assert (try runtime.audio_devices()) == .Err(MediaError { message: "native audio device enumeration timed out" })
+        assert (try runtime.audio_devices()) == .Err(MediaError { message: "native audio device enumeration is already in progress" })
+        let queued = silent.len()
+        assert queued == 1
+        std.sync.Channel.close_drain(move silent) { move command => command.release() }
+        assert (try runtime.audio_devices()) == .Err(MediaError { message: "native media host is no longer running" })
+        assert !runtime.query_pending.with { flag => flag.load(.Acquire) }
+        runtime.release()
+        graphics.release()
+        cursors.release()
+        feedback.release()
+    } }
+}
+
+test "two sessions in a row decode in software when the settings ask for it" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(true)
+        defer b.release()
+        b.graphics.initialize(GraphicsContext {
+            api: .Vulkan, instance: 1, physical_device: 2, device: 3, queue: 4, queue_family_index: 5
+            vulkan_dmabuf_import_enabled: false, vulkan_dmabuf_buffer_import_enabled: false
+        })?
+        for _ in 0..2 {
+            let session = match move (try b.start_on(MediaStreamConfig { width: 64, height: 64, ..MediaStreamConfig.new() }, "software")) {
+                .Ok(running) => running,
+                .Err(e) => {
+                    // This machine has no FFmpeg 9 or no sound output.
+                    std.test.skip(e.message)
+                    break
+                }
+            }
+            let sink = session.sink()
+            let queued = 0u64
+            for index in 0..3u64 {
+                let unit: Vec<u8> = []
+                if (try unit.push_hex_decoded(CLIP[index])).is_ok() && sink.push(frame_of(.H264, index.to_u32() + 1, unit, true)) == .Queued { queued += 1 }
+            }
+            let started = next_of(b.feedback, { f => f is .PlaybackStarted { .. } })
+            sink.release()
+            session.stop()
+            assert queued == 3
+            assert started == .Some(.PlaybackStarted { backend: "FFmpeg software/Vulkan" })
+        }
+        b.graphics.shutdown()?
+    } }
+}

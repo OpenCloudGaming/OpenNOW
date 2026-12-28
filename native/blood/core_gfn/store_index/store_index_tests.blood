@@ -1,0 +1,211 @@
+namespace core_gfn.store_index
+
+priv fn parsed(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+/// `{"games": [..]}` indexed as the page `"page"`.
+priv fn indexed(games: core_app.json.Value) -> StoreIndex {
+    let index = StoreIndex.new()
+    index.complete = true
+    for i in 0..games.index("games").len() {
+        index.add(games.index("games").index_at(i).to_value(), core_app.json.string("page"), "/games/$i", .None)
+    }
+    index
+}
+
+priv fn fixture() -> core_app.json.Value {
+    parsed(r#"{"games":[
+        {"id":"1","title":"Counter-Strike 2","genres":["ACTION"],"availableStores":["STEAM"]},
+        {"id":"2","title":"Fortnite","genres":["ACTION"],"availableStores":["EPIC"]},
+        {"id":"3","title":"Fortnite Festival","genres":["MUSIC"],"availableStores":["EPIC"]}
+    ]}"#)
+}
+
+priv fn ask(index: StoreIndex, games: core_app.json.Value, params: str) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> needs { base.crypto.Native } {
+    provide { core_app.requests.Current.Detached } {
+        try index.query(parsed(params), { _ => .Some(games.clone()) })
+    }
+}
+
+/// `ask` when no page may be read.
+priv fn ask_unread(index: StoreIndex, params: str) -> Result<core_app.json.Value, core_gfn.gfn.ServiceError> needs { base.crypto.Native } {
+    let reads: u64 = 0
+    let result = provide { core_app.requests.Current.Detached } {
+        try index.query(parsed(params), { _ =>
+            reads += 1
+            .None
+        })
+    }
+    assert reads == 0
+    result
+}
+
+priv fn cursor_of(page: core_app.json.Value) -> str { page.index("nextCursor").str_or("missing").clone() }
+
+priv fn first_id(page: core_app.json.Value) -> str {
+    page.index("games").index_at(0).index("id").str_or("missing").clone()
+}
+
+test "ranked search handles titles acronyms word order and typos" {
+    provide { base.crypto.Native } {
+        let games = fixture()
+        let index = indexed(games)
+        for (query, id) in [("fortnite", "2"), ("fortn", "2"), ("fortntie", "2"), ("cs2", "1"), ("2 counter", "1")] {
+            assert first_id(ask(index, games, "{\"searchQuery\":\"$query\"}")?) == id
+        }
+        assert ask_unread(index, r#"{"searchQuery":"zzzz"}"#)?.index("count").as_u64() == .Some(0)
+    }
+}
+
+test "paging is bounded and facets cover unloaded games" {
+    provide { base.crypto.Native } {
+        let games = fixture()
+        let index = indexed(games)
+        let first = ask(index, games, r#"{"limit":1}"#)?
+        assert first.index("count").as_u64() == .Some(1)
+        assert first.index("facets").index("genres").len() == 2
+        let cursor = cursor_of(first)
+        assert first_id(ask(index, games, "{\"limit\":1,\"cursor\":\"$cursor\"}")?) == "2"
+        assert ask(index, games, "{\"searchQuery\":\"other\",\"cursor\":\"$cursor\"}").is_err()
+        assert first_id(ask(index, games, r#"{"store":"EPIC","genre":"MUSIC"}"#)?) == "3"
+    }
+}
+
+test "ranked insertion before offset replaces and reaches every match" {
+    provide { base.crypto.Native } {
+        let games = parsed(r#"{"games":[{"id":"festival","title":"Fortnite Festival"},{"id":"zero","title":"Fortnite Zero"}]}"#)
+        let index = indexed(games)
+        index.pages = 1
+        index.complete = false
+        let first = ask(index, games, r#"{"limit":1,"searchQuery":"fortnite"}"#)?
+        assert first_id(first) == "festival"
+        let exact = parsed(r#"{"id":"exact","title":"Fortnite"}"#)
+        index.add(exact, core_app.json.string("page"), "/games/2", .None)
+        let _ = games.update("games", { mut list => let _ = list.push(exact.clone()) })
+        index.pages = 2
+        index.complete = true
+        let result = ask(index, games, "{\"limit\":1,\"searchQuery\":\"fortnite\",\"cursor\":\"${cursor_of(first)}\"}")?
+        assert first_id(result) == "exact"
+        assert result.index("replace").is_true()
+        assert result.index("facets").is_object()
+        for id in ["festival", "zero"] {
+            result = ask(index, games, "{\"limit\":1,\"searchQuery\":\"fortnite\",\"cursor\":\"${cursor_of(result)}\"}")?
+            assert result.index("replace").as_bool() == .Some(false)
+            assert first_id(result) == id
+        }
+        assert result.index("hasNextPage").as_bool() == .Some(false)
+        assert cursor_of(result) == ""
+    }
+}
+
+test "local cursor requires a valid complete pages suffix" {
+    provide { base.crypto.Native } {
+        let games = fixture()
+        let index = indexed(games)
+        let cursor = cursor_of(ask(index, games, r#"{"limit":1}"#)?)
+        assert cursor.ends_with(":0")
+        let without_pages = cursor[..cursor.len() - 2].clone()
+        for invalid in ["$without_pages:not-a-page", "$without_pages:101", "$cursor:ignored", without_pages.clone()] {
+            match ask_unread(index, "{\"limit\":1,\"cursor\":\"$invalid\"}") {
+                .Ok(_) => assert invalid == "refused"
+                .Err(error) => assert error.code == "invalid_params"
+            }
+        }
+    }
+}
+
+test "growth after consumed prefix continues without replacement" {
+    provide { base.crypto.Native } {
+        let games = fixture()
+        let index = indexed(games)
+        index.pages = 1
+        index.complete = false
+        let first = ask(index, games, r#"{"limit":1,"searchQuery":"fortnite"}"#)?
+        assert first_id(first) == "2"
+        let added = parsed(r#"{"id":"4","title":"Fortnite Zero"}"#)
+        index.add(added, core_app.json.string("page"), "/games/3", .None)
+        let _ = games.update("games", { mut list => let _ = list.push(added.clone()) })
+        index.pages = 2
+        index.complete = true
+        let next = ask(index, games, "{\"limit\":1,\"searchQuery\":\"fortnite\",\"cursor\":\"${cursor_of(first)}\"}")?
+        assert next.index("replace").as_bool() == .Some(false)
+        assert first_id(next) == "3"
+        assert next.get("facets").is_some() && next.index("facets").is_null()
+        let last = ask(index, games, "{\"limit\":1,\"searchQuery\":\"fortnite\",\"cursor\":\"${cursor_of(next)}\"}")?
+        assert last.index("replace").as_bool() == .Some(false)
+        assert first_id(last) == "4"
+        assert last.index("hasNextPage").as_bool() == .Some(false)
+    }
+}
+
+test "saved page loss replaces even when ranked prefix is unchanged" {
+    provide { base.crypto.Native } {
+        let games = fixture()
+        let index = indexed(games)
+        index.pages = 2
+        let first = ask(index, games, r#"{"limit":1}"#)?
+        index.pages = 1
+        let replacement = ask(index, games, "{\"limit\":1,\"cursor\":\"${cursor_of(first)}\"}")?
+        assert replacement.index("replace").is_true()
+        assert replacement.index("games").to_value() == first.index("games").to_value()
+        assert cursor_of(replacement) != cursor_of(first)
+        assert replacement.index("facets").is_object()
+    }
+}
+
+test "empty partial search progress uses pages suffix until completion" {
+    provide { base.crypto.Native } {
+        let index = indexed(fixture())
+        index.complete = false
+        index.pages = 1
+        let first = ask_unread(index, r#"{"searchQuery":"no matching game"}"#)?
+        assert first.index("count").as_u64() == .Some(0)
+        assert first.index("hasNextPage").is_true()
+        index.pages = 2
+        let next = ask_unread(index, "{\"searchQuery\":\"no matching game\",\"cursor\":\"${cursor_of(first)}\"}")?
+        assert next.index("replace").as_bool() == .Some(false)
+        assert next.index("count").as_u64() == .Some(0)
+        assert cursor_of(next) != cursor_of(first)
+        index.complete = true
+        let last = ask_unread(index, "{\"searchQuery\":\"no matching game\",\"cursor\":\"${cursor_of(next)}\"}")?
+        assert last.index("replace").as_bool() == .Some(false)
+        assert last.index("hasNextPage").as_bool() == .Some(false)
+        assert cursor_of(last) == ""
+    }
+}
+
+test "only selected pages are read" {
+    provide { base.crypto.Native, core_app.requests.Current.Detached } {
+        let games = fixture()
+        let index = indexed(games)
+        let reads: u64 = 0
+        let page = index.query(parsed(r#"{"limit":2}"#), { _ =>
+            reads += 1
+            .Some(games.clone())
+        })?
+        assert page.index("count").as_u64() == .Some(2)
+        assert reads == 1
+        assert !one_typo("fortnite", "fzzzzzzz")
+    }
+}
+
+test "panel categories include games outside the first page" {
+    provide { base.crypto.Native, core_app.requests.Current.Detached } {
+        let games = fixture()
+        let index = indexed(games)
+        let panels = parsed(r#"{"items":[{"sections":[{"title":"GFN Thursday","games":[{"id":"3","title":"Fortnite Festival","genres":["MUSIC"],"availableStores":["EPIC"]},{"id":"4","title":"Coming Game"}]}]}]}"#)
+        index.add_panels(panels, core_app.json.string("panels"))
+        let result = index.query(parsed(r#"{"categoryId":"shelf:0:0"}"#), { key =>
+            .Some(if key.is_str("panels") { panels.clone() } else { games.clone() })
+        })?
+        assert result.index("count").as_u64() == .Some(2)
+        assert result.index("games").index_at(1).index("id").is_str("4")
+        assert result.index("facets").index("categories").index_at(0).index("label").is_str("GFN Thursday")
+    }
+}
+
+test "owned game breaks ambiguous acronym ties" {
+    provide { base.crypto.Native } {
+        let games = parsed(r#"{"games":[{"id":"1","title":"Clouds & Sheep 2"},{"id":"2","title":"Counter-Strike 2","isInLibrary":true}]}"#)
+        assert first_id(ask(indexed(games), games, r#"{"searchQuery":"cs2"}"#)?) == "2"
+    }
+}

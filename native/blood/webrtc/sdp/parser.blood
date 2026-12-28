@@ -1,0 +1,329 @@
+/// The SDP grammar of str0m, with the same leniency: an attribute that does not read as its own kind is kept
+/// as `Unused`, and input after the last readable section is ignored.
+namespace webrtc.sdp
+
+/// Rules used many times.
+@derive(Copy)
+priv struct Shared { space: u64, colon: u64, not_space: u64, any: u64, line_end: u64 }
+
+priv fn seq(mut g: Grammar, move parts: Vec<u64>) -> u64 { add_rule(mut g, .Seq(parts)) }
+priv fn choice(mut g: Grammar, move options: Vec<u64>) -> u64 { add_rule(mut g, .Choice(options)) }
+priv fn attempt(mut g: Grammar, rule: u64) -> u64 { add_rule(mut g, .Attempt(rule)) }
+priv fn maybe(mut g: Grammar, rule: u64) -> u64 { add_rule(mut g, .Maybe(rule)) }
+priv fn token(mut g: Grammar, c: u8) -> u64 { add_rule(mut g, .Token(c)) }
+priv fn word(mut g: Grammar, move text: str) -> u64 { add_rule(mut g, .Word(text)) }
+priv fn run_of(mut g: Grammar, class: Class) -> u64 { add_rule(mut g, .Run { class, label: "" }) }
+priv fn converted(mut g: Grammar, rule: u64, to: Conv) -> u64 { add_rule(mut g, .Convert { rule, to }) }
+
+priv fn words(mut g: Grammar, move texts: Vec<str>) -> u64 {
+    let options: Vec<u64> = []
+    for t in move texts {
+        let w = word(mut g, move t)
+        options.push(attempt(mut g, w))
+    }
+    choice(mut g, move options)
+}
+
+/// One or more `item` with `separator` between them, or also none when not `required`.
+priv fn separated(mut g: Grammar, item: u64, separator: u64, required: bool) -> u64 {
+    let next = seq(mut g, [separator, item])
+    add_rule(mut g, .SepBy { item, separator, next, required })
+}
+
+priv fn line(mut g: Grammar, s: Shared, kind: u64, value: u64) -> u64 {
+    let equals = token(mut g, '=')
+    let whole = seq(mut g, [kind, equals, value, s.line_end])
+    let tried = attempt(mut g, whole)
+    add_rule(mut g, .Noted { rule: tried, text: "sdp line" })
+}
+
+priv fn typed_line(mut g: Grammar, s: Shared, kind: u8, value: u64) -> u64 {
+    let k = token(mut g, kind)
+    line(mut g, s, k, value)
+}
+
+/// `a=NAME:VALUE`, tried as one of several.
+priv fn attribute(mut g: Grammar, s: Shared, move name: str, value: u64) -> u64 {
+    let n = word(mut g, move name)
+    let body = seq(mut g, [n, s.colon, value])
+    let l = typed_line(mut g, s, 'a', body)
+    attempt(mut g, l)
+}
+
+priv fn flag(mut g: Grammar, s: Shared, move name: str) -> u64 {
+    let n = word(mut g, move name)
+    let l = typed_line(mut g, s, 'a', n)
+    attempt(mut g, l)
+}
+
+priv fn shared_rules(mut g: Grammar) -> Shared {
+    let cr = add_rule(mut g, .One { class: .Cr, label: "" })
+    let lf = add_rule(mut g, .One { class: .Lf, label: "lf newline" })
+    let both = seq(mut g, [cr, lf])
+    let crlf = add_rule(mut g, .Named { rule: both, label: "crlf newline" })
+    let end = add_rule(mut g, .End)
+    Shared {
+        space: token(mut g, ' ')
+        colon: token(mut g, ':')
+        not_space: run_of(mut g, .NotSpace)
+        any: run_of(mut g, .Line)
+        line_end: choice(mut g, [crlf, lf, end])
+    }
+}
+
+priv fn bandwidth_line(mut g: Grammar, s: Shared) -> u64 {
+    let typ = run_of(mut g, .NotColon)
+    let body = seq(mut g, [typ, s.colon, s.any])
+    typed_line(mut g, s, 'b', body)
+}
+
+priv fn fingerprint_attribute(mut g: Grammar, s: Shared) -> u64 {
+    let pair = add_rule(mut g, .HexPair)
+    let bytes = separated(mut g, pair, s.colon, true)
+    let body = seq(mut g, [s.not_space, s.space, bytes])
+    attribute(mut g, s, "fingerprint", body)
+}
+
+priv fn setup_attribute(mut g: Grammar, s: Shared) -> u64 {
+    let value = words(mut g, ["actpass", "active", "passive"])
+    attribute(mut g, s, "setup", value)
+}
+
+priv fn candidate_attribute(mut g: Grammar, s: Shared) -> u64 {
+    let ip = converted(mut g, s.not_space, .Ip)
+    let port = converted(mut g, s.not_space, .U16)
+    let kinds: Vec<u64> = [word(mut g, "host"), word(mut g, "prflx"), word(mut g, "srflx"), word(mut g, "relay")]
+    let kind = choice(mut g, move kinds)
+    let head: Vec<u64> = [word(mut g, "candidate:"), s.not_space, s.space, port, s.space]
+    head.push(converted(mut g, s.not_space, .Protocol))
+    head.push(s.space)
+    head.push(converted(mut g, s.not_space, .U32))
+    head.push(s.space)
+    head.push(ip)
+    head.push(s.space)
+    head.push(port)
+    head.push(word(mut g, " typ "))
+    head.push(kind)
+    let raddr = word(mut g, " raddr ")
+    let raddr_tried = attempt(mut g, raddr)
+    let rport = word(mut g, " rport ")
+    let related = seq(mut g, [raddr_tried, ip, rport, port])
+    head.push(maybe(mut g, related))
+    let tcptype = converted(mut g, s.not_space, .TcpType)
+    head.push(option(mut g, " tcptype ", tcptype))
+    head.push(option(mut g, " generation ", s.not_space))
+    head.push(option(mut g, " network-id ", s.not_space))
+    head.push(option(mut g, " ufrag ", s.not_space))
+    head.push(option(mut g, " network-cost ", s.not_space))
+    let body = seq(mut g, move head)
+    let a = word(mut g, "a=")
+    let whole = seq(mut g, [a, body, s.line_end])
+    attempt(mut g, whole)
+}
+
+/// An optional `NAME VALUE` at the end of a candidate.
+priv fn option(mut g: Grammar, move name: str, value: u64) -> u64 {
+    let n = word(mut g, move name)
+    let tried = attempt(mut g, n)
+    let pair = seq(mut g, [tried, value])
+    maybe(mut g, pair)
+}
+
+/// `key=value`, with any whitespace before it, line ends included.
+priv fn key_value(mut g: Grammar) -> u64 {
+    let spaces = add_rule(mut g, .Spaces)
+    let lead = maybe(mut g, spaces)
+    let key = run_of(mut g, .Key)
+    let equals = token(mut g, '=')
+    let value = run_of(mut g, .Value)
+    seq(mut g, [lead, key, equals, value])
+}
+
+priv fn session_attribute_line(mut g: Grammar, s: Shared) -> u64 {
+    let names = separated(mut g, s.not_space, s.space, true)
+    let group = seq(mut g, [s.not_space, s.space, names])
+    let lead = maybe(mut g, s.space)
+    let semantic = seq(mut g, [lead, s.not_space, s.space, names])
+    let options: Vec<u64> = [
+        attribute(mut g, s, "group", group)
+        attribute(mut g, s, "msid-semantic", semantic)
+        flag(mut g, s, "ice-lite")
+        attribute(mut g, s, "ice-ufrag", s.any)
+        attribute(mut g, s, "ice-pwd", s.any)
+        attribute(mut g, s, "ice-options", s.any)
+        fingerprint_attribute(mut g, s)
+        setup_attribute(mut g, s)
+        candidate_attribute(mut g, s)
+        flag(mut g, s, "end-of-candidates")
+        typed_line(mut g, s, 'a', s.any)
+    ]
+    choice(mut g, move options)
+}
+
+priv fn media_line(mut g: Grammar, s: Shared) -> u64 {
+    let types: Vec<u64> = []
+    for name in ["audio", "video", "application"] {
+        let w = word(mut g, name.clone())
+        types.push(attempt(mut g, w))
+    }
+    types.push(s.not_space)
+    let typ = choice(mut g, move types)
+    let proto = words(mut g, ["UDP/TLS/RTP/SAVPF", "DTLS/SCTP", "UDP/DTLS/SCTP"])
+    let pt = converted(mut g, s.not_space, .U8)
+    let list = separated(mut g, pt, s.space, false)
+    let tried = attempt(mut g, list)
+    let pts = choice(mut g, [tried, s.any])
+    let body = seq(mut g, [typ, s.space, s.not_space, s.space, proto, s.space, pts])
+    typed_line(mut g, s, 'm', body)
+}
+
+priv fn media_attribute_line(mut g: Grammar, s: Shared) -> u64 {
+    let slash = token(mut g, '/')
+    let semicolon = token(mut g, ';')
+    let comma = token(mut g, ',')
+    let pt = converted(mut g, s.not_space, .PayloadType)
+    let port = converted(mut g, s.not_space, .U16)
+    let size = converted(mut g, s.not_space, .U64)
+    let ssrc = converted(mut g, s.not_space, .U32)
+    let name = run_of(mut g, .Name)
+    let pair = key_value(mut g)
+
+    let ext_id = run_of(mut g, .ExtId)
+    let id = converted(mut g, ext_id, .U8)
+    let slash_dir = seq(mut g, [slash, s.not_space])
+    let space_any = seq(mut g, [s.space, s.any])
+    let extmap: Vec<u64> = [id, maybe(mut g, slash_dir), s.space, s.not_space, maybe(mut g, space_any)]
+    let extmap_body = seq(mut g, move extmap)
+
+    let directions: Vec<u64> = [flag(mut g, s, "recvonly"), flag(mut g, s, "sendrecv"), flag(mut g, s, "sendonly"), flag(mut g, s, "inactive")]
+    let direction = choice(mut g, move directions)
+    let msid = seq(mut g, [s.not_space, s.space, s.any])
+
+    let map_part = run_of(mut g, .MapPart)
+    let rate = converted(mut g, map_part, .Frequency)
+    let count = converted(mut g, s.any, .U8)
+    let channels = seq(mut g, [slash, count])
+    let rtpmap: Vec<u64> = [pt, s.space, map_part, slash, rate, maybe(mut g, channels)]
+    let rtpmap_body = seq(mut g, move rtpmap)
+    let rtcp_fb = seq(mut g, [pt, s.space, s.any])
+
+    let params = separated(mut g, pair, semicolon, true)
+    let fmtp_pairs = seq(mut g, [pt, s.space, params])
+    let fmtp_other = seq(mut g, [pt, s.space, s.not_space])
+    let fmtps: Vec<u64> = [attribute(mut g, s, "fmtp", fmtp_pairs), attribute(mut g, s, "fmtp", fmtp_other)]
+    let fmtp = choice(mut g, move fmtps)
+
+    let ways: Vec<u64> = [word(mut g, "send"), word(mut g, "recv")]
+    let way = choice(mut g, move ways)
+    let pt_is = word(mut g, "pt=")
+    let rid_pts = separated(mut g, pt, comma, true)
+    let rid_pt_list = seq(mut g, [pt_is, rid_pts, maybe(mut g, semicolon)])
+    let limits = separated(mut g, pair, semicolon, false)
+    let rid_rest = seq(mut g, [s.space, maybe(mut g, rid_pt_list), limits])
+    let rid = seq(mut g, [name, s.space, way, maybe(mut g, rid_rest)])
+
+    let tilde = token(mut g, '~')
+    let layer = seq(mut g, [maybe(mut g, tilde), name])
+    let alternatives = separated(mut g, layer, comma, true)
+    let layers = separated(mut g, alternatives, semicolon, true)
+    let send_word = word(mut g, "send")
+    let send = seq(mut g, [send_word, s.space, layers])
+    let recv_word = word(mut g, "recv")
+    let recv = seq(mut g, [recv_word, s.space, layers])
+    let then_recv = seq(mut g, [s.space, recv])
+    let then_send = seq(mut g, [s.space, send])
+    let send_first = seq(mut g, [send, maybe(mut g, then_recv)])
+    let recv_first = seq(mut g, [recv, maybe(mut g, then_send)])
+    let simulcast = choice(mut g, [send_first, recv_first])
+
+    let ssrcs = separated(mut g, ssrc, s.space, true)
+    let ssrc_group = seq(mut g, [s.not_space, s.space, ssrcs])
+    let attr_name = run_of(mut g, .NotColon)
+    let ssrc_attr = seq(mut g, [ssrc, s.space, attr_name, s.colon, s.any])
+
+    let first: Vec<u64> = [
+        attribute(mut g, s, "ice-ufrag", s.any)
+        attribute(mut g, s, "ice-pwd", s.any)
+        attribute(mut g, s, "ice-options", s.any)
+        fingerprint_attribute(mut g, s)
+        setup_attribute(mut g, s)
+        attribute(mut g, s, "mid", s.any)
+        attribute(mut g, s, "sctp-port", port)
+        attribute(mut g, s, "max-message-size", size)
+        attribute(mut g, s, "sctp-init", s.any)
+        attribute(mut g, s, "extmap", extmap_body)
+        attempt(mut g, direction)
+        attribute(mut g, s, "msid", msid)
+        attribute(mut g, s, "rtcp", s.any)
+    ]
+    let second_half: Vec<u64> = [
+        flag(mut g, s, "rtcp-mux")
+        flag(mut g, s, "rtcp-mux-only")
+        flag(mut g, s, "rtcp-rsize")
+        candidate_attribute(mut g, s)
+        flag(mut g, s, "end-of-candidates")
+        attribute(mut g, s, "rtpmap", rtpmap_body)
+        attribute(mut g, s, "rtcp-fb", rtcp_fb)
+        attempt(mut g, fmtp)
+        attribute(mut g, s, "rid", rid)
+        attribute(mut g, s, "simulcast", simulcast)
+        attribute(mut g, s, "ssrc-group", ssrc_group)
+        attribute(mut g, s, "ssrc", ssrc_attr)
+    ]
+    let a = choice(mut g, move first)
+    let b = choice(mut g, move second_half)
+    let unused = typed_line(mut g, s, 'a', s.any)
+    let halves: Vec<u64> = [attempt(mut g, a), attempt(mut g, b), unused]
+    choice(mut g, move halves)
+}
+
+priv fn session_rule(mut g: Grammar, s: Shared) -> u64 {
+    let zero = token(mut g, '0')
+    let digits = add_rule(mut g, .Run { class: .Digit, label: "digit" })
+    let origin_body = seq(mut g, [s.not_space, s.space, digits, s.space, s.any])
+    let origin_line = typed_line(mut g, s, 'o', origin_body)
+    let origin_id = converted(mut g, origin_line, .U64)
+    let ignored_kinds: Vec<u64> = []
+    let kinds: [u8; 7] = b"iuepczk"
+    for k in kinds { ignored_kinds.push(token(mut g, k)) }
+    let ignored_kind = choice(mut g, move ignored_kinds)
+    let ignored = line(mut g, s, ignored_kind, s.any)
+    let bandwidth = bandwidth_line(mut g, s)
+    let time = word(mut g, "0 0")
+    let repeat = typed_line(mut g, s, 'r', s.any)
+    let attr = session_attribute_line(mut g, s)
+    let parts: Vec<u64> = [
+        typed_line(mut g, s, 'v', zero)
+        add_rule(mut g, .Single(origin_id))
+        typed_line(mut g, s, 's', s.any)
+        add_rule(mut g, .Many(ignored))
+        maybe(mut g, bandwidth)
+        typed_line(mut g, s, 't', time)
+        add_rule(mut g, .Many(repeat))
+        add_rule(mut g, .Many(attr))
+    ]
+    seq(mut g, move parts)
+}
+
+priv fn sdp_rule(mut g: Grammar, s: Shared) -> u64 {
+    let session = session_rule(mut g, s)
+    let connection = typed_line(mut g, s, 'c', s.any)
+    let bandwidth = bandwidth_line(mut g, s)
+    let attr = media_attribute_line(mut g, s)
+    let parts: Vec<u64> = [media_line(mut g, s), maybe(mut g, connection), maybe(mut g, bandwidth), add_rule(mut g, .Many(attr))]
+    let section = seq(mut g, move parts)
+    let checked = converted(mut g, section, .Section)
+    let sections = add_rule(mut g, .Many(checked))
+    seq(mut g, [session, sections])
+}
+
+/// Reads an SDP. The message of a failure is the one str0m gives, except that a position is a byte offset.
+pub fn Sdp.parse(input: str) -> Sdp fails { SdpError } {
+    let g = Grammar { rules: [], sizes: [] }
+    let s = shared_rules(mut g)
+    let rule = sdp_rule(mut g, s)
+    match move parse_rule(g, input, rule) {
+        .Ok(tree) => sdp_of(input, move tree)
+        .Err(fault) => fail SdpError.ParseError(fault_text(fault))
+    }
+}

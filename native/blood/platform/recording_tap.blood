@@ -1,0 +1,137 @@
+/// The hand-over of compressed frames from the media threads to the thread that writes a recording.
+/// Publishing never waits: a recorder that falls behind loses its recording's tail, not the stream.
+namespace platform
+
+const RECORDING_QUEUE_CAPACITY: u64 = 256
+
+/// `status` holds the session's number above three bits that say how it ended.
+priv const STATE_MASK: u64 = 7
+priv const RUNNING: u64 = 0
+priv const COMPLETE: u64 = 1
+priv const DISCONTINUITY: u64 = 2
+priv const OVERFLOW: u64 = 3
+priv const INTERRUPTED: u64 = 4
+
+priv fn state_of(completion: protocol.RecordingCompletion) -> u64 {
+    match completion {
+        .Complete => COMPLETE
+        .Cut { reason } => match reason { .Discontinuity => DISCONTINUITY, .QueueOverflow => OVERFLOW, .Interrupted => INTERRUPTED }
+    }
+}
+
+priv fn cut_of(status: u64) -> Option<protocol.RecordingCompletion> {
+    match status & STATE_MASK {
+        DISCONTINUITY => .Some(.Cut { reason: .Discontinuity })
+        OVERFLOW => .Some(.Cut { reason: .QueueOverflow })
+        INTERRUPTED => .Some(.Cut { reason: .Interrupted })
+        _ => .None
+    }
+}
+
+struct TappedFrame {
+    session: u64
+    frame: EncodedFrame
+}
+
+/// A handle: each thread takes its own [[RecordingTap.share]] and releases it.
+linear struct RecordingTap {
+    status: Shared<std.sync.Atomic<u64>>
+    /// Whether a [[RecordingReceiver]] exists.
+    taken: Shared<std.sync.Atomic<bool>>
+    sink: std.sync.Sink<TappedFrame>
+    frames: Shared<std.sync.Channel<TappedFrame>>
+    bell: Shared<std.sync.Semaphore>
+}
+
+fn RecordingTap.new() -> RecordingTap {
+    let channel = std.sync.Channel.new<TappedFrame>(RECORDING_QUEUE_CAPACITY)
+    let sink = channel.sink()
+    RecordingTap {
+        status: Shared.new_atomic<u64>(COMPLETE), taken: Shared.new_atomic<bool>(false), sink: move sink, frames: Shared.new(move channel)
+        bell: Shared.new(std.sync.Semaphore.new(0))
+    }
+}
+
+fn RecordingTap.share(t: RecordingTap) -> RecordingTap {
+    RecordingTap { status: t.status.share(), taken: t.taken.share(), sink: t.sink.share(), frames: t.frames.share(), bell: t.bell.share() }
+}
+
+/// A recorder still waiting when the last handle goes ends as a complete recording.
+fn RecordingTap.release(move t: RecordingTap) {
+    let RecordingTap { status, taken, sink, frames, bell } = move t
+    Shared.release_atomic(move status)
+    Shared.release_atomic(move taken)
+    std.sync.Sink.release(move sink)
+    Shared.release_with(move frames) { move channel => channel.release() }
+    ring(bell)
+    Shared.release(move bell)
+}
+
+/// Starts a session. Only one can exist until its receiver is released.
+fn RecordingTap.subscribe(t: RecordingTap) -> RecordingReceiver fails { RecordingError } {
+    if t.taken.with({ taken => taken.swap(true, .AcqRel) }) { fail RecordingError { message: "a native stream recording is already active" } }
+    let session = (t.status.with { s => s.load(.Acquire) } & ~STATE_MASK).wrapping_add(STATE_MASK + 1)
+    t.status.with { s => s.store(session | RUNNING, .Release) }
+    RecordingReceiver { session, status: t.status.share(), taken: t.taken.share(), frames: t.frames.share(), bell: t.bell.share() }
+}
+
+/// Ends the session, unless it already ended for another reason.
+fn RecordingTap.close(t: RecordingTap, completion: protocol.RecordingCompletion) { t.end(t.status.with { s => s.load(.Acquire) }, completion) }
+
+/// Ends the session `status` was read from, never a later one.
+fn RecordingTap.end(t: RecordingTap, status: u64, completion: protocol.RecordingCompletion) {
+    if status & STATE_MASK != RUNNING { return }
+    let _ = t.status.with { s => s.compare_exchange(status, status | state_of(completion), .AcqRel, .Acquire) }
+    ring(t.bell)
+}
+
+fn RecordingTap.publish(t: RecordingTap, frame: EncodedFrame) {
+    let status = t.status.with { s => s.load(.Acquire) }
+    if status & STATE_MASK != RUNNING { return }
+    if t.sink.try_send(TappedFrame { session: status, frame: frame.clone() }).is_ok() {
+        ring(t.bell)
+    } else {
+        t.end(status, .Cut { reason: .QueueOverflow })
+    }
+}
+
+/// The recorder's end of a session.
+pub linear struct RecordingReceiver {
+    session: u64
+    status: Shared<std.sync.Atomic<u64>>
+    taken: Shared<std.sync.Atomic<bool>>
+    frames: Shared<std.sync.Channel<TappedFrame>>
+    bell: Shared<std.sync.Semaphore>
+}
+
+pub fn RecordingReceiver.release(move r: RecordingReceiver) {
+    let RecordingReceiver { session, status, taken, frames, bell } = move r
+    let _ = status.with { s => s.compare_exchange(session, session | COMPLETE, .AcqRel, .Acquire) }
+    while frames.with({ f => f.try_recv() }).is_ok() {}
+    taken.with { t => t.store(false, .Release) }
+    Shared.release_atomic(move status)
+    Shared.release_atomic(move taken)
+    Shared.release_with(move frames) { move channel => channel.release() }
+    Shared.release(move bell)
+}
+
+/// Waits for the next frame, or says how the session ended. A complete session still delivers every
+/// frame it accepted. A cut one delivers nothing more.
+pub fn RecordingReceiver.recv(r: RecordingReceiver) -> EncodedFrame fails { protocol.RecordingCompletion } {
+    loop {
+        let status = r.status.with { s => s.load(.Acquire) }
+        if cut_of(status) is .Some(cut) { fail cut }
+        match move r.frames.with({ f => f.try_recv() }) {
+            .Ok(tapped) => {
+                if tapped.session != r.session { continue }
+                if cut_of(r.status.with { s => s.load(.Acquire) }) is .Some(cut) { fail cut }
+                let TappedFrame { frame, .. } = move tapped
+                return move frame
+            }
+            .Err(why) => {
+                if why is .Closed || status & STATE_MASK == COMPLETE { fail protocol.RecordingCompletion.Complete }
+                wait_for(r.bell)
+            }
+        }
+    }
+}

@@ -1,0 +1,342 @@
+/// H.265 over RTP (RFC 7798).
+namespace webrtc.packet
+
+pub const H265_VPS: u8 = 32
+pub const H265_SPS: u8 = 33
+pub const H265_PPS: u8 = 34
+pub const H265_AUD: u8 = 35
+pub const H265_FILLER: u8 = 38
+pub const H265_AGGREGATION: u8 = 48
+pub const H265_FRAGMENTATION: u8 = 49
+pub const H265_PACI: u8 = 50
+
+/// The largest payload the packetizer makes, whatever MTU it is given.
+pub const H265_MAX_PACKET_SIZE: u64 = 1200
+
+priv const NALU_HEADER: u64 = 2
+priv const FU_OVERHEAD: u64 = 3
+priv const PACI_OVERHEAD: u64 = 4
+priv const PACI_MAX_PHES: u64 = 31
+/// Fits most 4K frames, so the reassembly buffer rarely grows.
+priv const FU_BUFFER_CAPACITY: u64 = 131_072
+
+/// The two-byte NAL unit header: F, type, layer and temporal id.
+@derive(Copy, Eq)
+pub struct H265NALUHeader { pub raw: u16 }
+
+/// The header at the start of `data`, which must hold two bytes.
+pub fn H265NALUHeader.read(data: [u8]) -> H265NALUHeader { H265NALUHeader { raw: be16(data, 0) } }
+/// The forbidden bit.
+pub fn H265NALUHeader.f(h: H265NALUHeader) -> bool { h.raw >> 15 != 0 }
+pub fn H265NALUHeader.nalu_type(h: H265NALUHeader) -> u8 { ((h.raw >> 9) & 0x3F).to_u8() }
+/// BLA, IDR and CRA pictures, which a decoder can start from.
+pub fn H265NALUHeader.is_irap(h: H265NALUHeader) -> bool { is_irap_type(h.nalu_type()) }
+/// The same header around another unit type.
+pub fn H265NALUHeader.with_type(h: H265NALUHeader, kind: u8) -> H265NALUHeader {
+    H265NALUHeader { raw: (h.raw & 0x81FF) | (kind.to_u16() << 9) }
+}
+
+priv fn is_irap_type(kind: u8) -> bool { kind >= 16 && kind <= 21 }
+
+/// The byte after the header in a fragment: S, E and the type of the whole unit.
+@derive(Copy, Eq)
+pub struct H265FragmentationUnitHeader { pub raw: u8 }
+
+pub fn H265FragmentationUnitHeader.s(h: H265FragmentationUnitHeader) -> bool { h.raw & FU_START != 0 }
+pub fn H265FragmentationUnitHeader.e(h: H265FragmentationUnitHeader) -> bool { h.raw & FU_END != 0 }
+pub fn H265FragmentationUnitHeader.fu_type(h: H265FragmentationUnitHeader) -> u8 { h.raw & 0x3F }
+
+/// Whether an RTP payload holds an IRAP unit or the start of one.
+pub fn detect_h265_keyframe(payload: [u8]) -> bool {
+    if payload.len() < NALU_HEADER { return false }
+    let header = H265NALUHeader.read(payload)
+    let kind = header.nalu_type()
+    if kind == H265_FRAGMENTATION {
+        if payload.len() < FU_OVERHEAD { return false }
+        let fu = H265FragmentationUnitHeader { raw: payload[2] }
+        return fu.s() && is_irap_type(fu.fu_type())
+    }
+    if kind != H265_AGGREGATION { return header.is_irap() }
+    let at = NALU_HEADER
+    while at + 2 <= payload.len() {
+        let size = be16(payload, at).to_u64()
+        at += 2
+        if at + size > payload.len() || size < NALU_HEADER { break }
+        if H265NALUHeader.read(payload[at..]).is_irap() { return true }
+        at += size
+    }
+    false
+}
+
+/// Holds VPS, SPS and PPS back until the next picture, then sends them in one packet before it.
+pub struct H265Packetizer {
+    priv vps: Option<Vec<u8>> = .None
+    priv sps: Option<Vec<u8>> = .None
+    priv pps: Option<Vec<u8>> = .None
+    priv donl: Option<u16> = .None
+}
+
+/// Turns decoding order numbers on or off. They are needed when `sprop-max-don-diff` is above 0.
+pub fn H265Packetizer.with_donl(mut p: H265Packetizer, enabled: bool) { p.donl = if enabled { .Some(0) } else { .None } }
+
+/// The number of the next unit, moving on by `n`.
+priv fn H265Packetizer.take_donl(mut p: H265Packetizer, n: u16) -> Option<u16> {
+    let donl = p.donl
+    if donl is .Some(d) { p.donl = .Some(d.wrapping_add(n)) }
+    donl
+}
+
+pub fn H265Packetizer.packetize(mut p: H265Packetizer, mtu: u64, payload: [u8]) -> Vec<Vec<u8>> {
+    if payload.is_empty() || mtu <= FU_OVERHEAD { return [] }
+    let limit = std.num.min(mtu, H265_MAX_PACKET_SIZE)
+    let out = Vec.with_capacity<Vec<u8>>(payload.len() / (limit - FU_OVERHEAD) + 4)
+    let unit = first_nal_unit(payload)
+    p.emit(payload[unit.from..unit.to], limit, mut out)
+    while unit.next is .Some(from) {
+        unit = nal_unit_from(payload, from)
+        p.emit(payload[unit.from..unit.to], limit, mut out)
+    }
+    out
+}
+
+priv fn H265Packetizer.emit(mut p: H265Packetizer, nalu: [u8], mtu: u64, mut out: Vec<Vec<u8>>) {
+    if nalu.len() < NALU_HEADER { return }
+    let header = H265NALUHeader.read(nalu)
+    let kind = header.nalu_type()
+    match kind {
+        35 | 38 => { return }
+        32 => {
+            p.vps = .Some(nalu.to_vec())
+            return
+        }
+        33 => {
+            p.sps = .Some(nalu.to_vec())
+            return
+        }
+        34 => {
+            p.pps = .Some(nalu.to_vec())
+            return
+        }
+        _ => {}
+    }
+    if p.sps.is_some() && p.pps.is_some() { p.emit_parameter_sets(header, mtu, mut out) }
+    if nalu.len() <= mtu {
+        out.push(single_nal_packet(nalu, p.take_donl(1)))
+        return
+    }
+    let donl_size: u64 = if p.donl.is_some() { 2 } else { 0 }
+    if mtu <= FU_OVERHEAD + donl_size { return }
+    let donl = p.take_donl(1)
+    let indicator = header.with_type(H265_FRAGMENTATION).raw
+    let at = NALU_HEADER
+    while at < nalu.len() {
+        let first = at == NALU_HEADER
+        let extra: u64 = if first { donl_size } else { 0 }
+        let end = at + std.num.min(mtu - FU_OVERHEAD - extra, nalu.len() - at)
+        let fu = Vec.with_capacity<u8>(FU_OVERHEAD + extra + end - at)
+        push_be16(mut fu, indicator)
+        fu.push(kind | (if first { FU_START } else { 0 }) | (if end == nalu.len() { FU_END } else { 0 }))
+        if first {
+            if donl is .Some(d) { push_be16(mut fu, d) }
+        }
+        fu.push_bytes(nalu[at..end])
+        out.push(move fu)
+        at = end
+    }
+}
+
+/// Sends the held parameter sets together, or one by one when together they pass the MTU. One that
+/// passes it alone is dropped.
+priv fn H265Packetizer.emit_parameter_sets(mut p: H265Packetizer, header: H265NALUHeader, mtu: u64, mut out: Vec<Vec<u8>>) {
+    let sets: Vec<Vec<u8>> = []
+    if std.mem.take(mut p.vps) is .Some(vps) { sets.push(move vps) }
+    if std.mem.take(mut p.sps) is .Some(sps) { sets.push(move sps) }
+    if std.mem.take(mut p.pps) is .Some(pps) { sets.push(move pps) }
+    let size = NALU_HEADER + (if p.donl.is_some() { sets.len() + 1 } else { 0 })
+    for set in sets { size += 2 + set.len() }
+    if size > mtu {
+        for set in sets {
+            if set.len() <= mtu { out.push(single_nal_packet(set, p.take_donl(1))) }
+        }
+        return
+    }
+    let donl = p.take_donl(sets.len().to_u16())
+    let packet = Vec.with_capacity<u8>(size)
+    push_be16(mut packet, header.with_type(H265_AGGREGATION).raw)
+    if donl is .Some(d) { push_be16(mut packet, d) }
+    for i in 0..sets.len() {
+        if i > 0 && donl.is_some() { packet.push(0) }
+        push_be16(mut packet, sets[i].len().to_u16())
+        packet.push_bytes(sets[i])
+    }
+    out.push(move packet)
+}
+
+priv fn single_nal_packet(nalu: [u8], donl: Option<u16>) -> Vec<u8> {
+    let .Some(d) = donl else { return nalu.to_vec() }
+    let packet = Vec.with_capacity<u8>(nalu.len() + 2)
+    packet.push_bytes(nalu[..NALU_HEADER])
+    push_be16(mut packet, d)
+    packet.push_bytes(nalu[NALU_HEADER..])
+    packet
+}
+
+/// The header of a payload that must be longer than its header and have the forbidden bit clear.
+priv fn checked_header(packet: [u8], min: u64) -> H265NALUHeader fails { PacketError } {
+    if packet.len() <= min { fail .ErrShortPacket }
+    let header = H265NALUHeader.read(packet)
+    if header.f() { fail .ErrH265CorruptedPacket }
+    header
+}
+
+/// One NAL unit in one packet. The unit's data starts at `payload_at`.
+@derive(Copy, Eq)
+pub struct H265SingleNALUnitPacket { pub payload_header: H265NALUHeader, pub donl: Option<u16>, pub payload_at: u64 }
+
+pub fn H265SingleNALUnitPacket.parse(packet: [u8], with_donl: bool) -> H265SingleNALUnitPacket fails { PacketError } {
+    let payload_header = checked_header(packet, NALU_HEADER)?
+    if payload_header.nalu_type() is 48 | 49 | 50 { fail .ErrInvalidH265PacketType }
+    if !with_donl { return H265SingleNALUnitPacket { payload_header, donl: .None, payload_at: NALU_HEADER } }
+    if packet.len() <= NALU_HEADER + 2 { fail .ErrShortPacket }
+    H265SingleNALUnitPacket { payload_header, donl: .Some(be16(packet, NALU_HEADER)), payload_at: NALU_HEADER + 2 }
+}
+
+/// One piece of a NAL unit. Its data starts at `payload_at`.
+@derive(Copy, Eq)
+pub struct H265FragmentationUnitPacket {
+    pub payload_header: H265NALUHeader
+    pub fu_header: H265FragmentationUnitHeader
+    pub donl: Option<u16>
+    pub payload_at: u64
+}
+
+pub fn H265FragmentationUnitPacket.parse(packet: [u8], with_donl: bool) -> H265FragmentationUnitPacket fails { PacketError } {
+    let payload_header = checked_header(packet, FU_OVERHEAD)?
+    if payload_header.nalu_type() != H265_FRAGMENTATION { fail .ErrInvalidH265PacketType }
+    let fu_header = H265FragmentationUnitHeader { raw: packet[2] }
+    if !(fu_header.s() && with_donl) {
+        return H265FragmentationUnitPacket { payload_header, fu_header, donl: .None, payload_at: FU_OVERHEAD }
+    }
+    if packet.len() <= FU_OVERHEAD + 2 { fail .ErrShortPacket }
+    H265FragmentationUnitPacket { payload_header, fu_header, donl: .Some(be16(packet, FU_OVERHEAD)), payload_at: FU_OVERHEAD + 2 }
+}
+
+/// One NAL unit inside an aggregation packet, at `at` and `size` bytes long. `don` is the DONL of
+/// the first unit and the DOND of the others.
+@derive(Copy, Eq)
+pub struct H265AggregationUnit { pub don: Option<u16>, pub at: u64, pub size: u64 }
+
+/// The unit whose fields start at `from`, or `.None` when they do not fit in the packet.
+pub fn H265AggregationUnit.next(packet: [u8], from: u64, first: bool, with_donl: bool) -> Option<H265AggregationUnit> {
+    let at = from
+    let don: Option<u16> = .None
+    if with_donl {
+        let width: u64 = if first { 2 } else { 1 }
+        if packet.len() - at < width { return .None }
+        don = .Some(if first { be16(packet, at) } else { packet[at].to_u16() })
+        at += width
+    }
+    if packet.len() - at < 2 { return .None }
+    let size = be16(packet, at).to_u64()
+    at += 2
+    if packet.len() - at < size { .None } else { .Some(H265AggregationUnit { don, at, size }) }
+}
+
+/// A NAL unit behind extra header bytes. Those are `packet[4..payload_at]`, the unit's data the rest.
+@derive(Copy, Eq)
+pub struct H265PACIPacket { pub payload_header: H265NALUHeader, pub fields: u16, pub payload_at: u64 }
+
+pub fn H265PACIPacket.parse(packet: [u8]) -> H265PACIPacket fails { PacketError } {
+    let payload_header = checked_header(packet, PACI_OVERHEAD)?
+    if payload_header.nalu_type() != H265_PACI { fail .ErrInvalidH265PacketType }
+    let paci = H265PACIPacket { payload_header, fields: be16(packet, NALU_HEADER), payload_at: 0 }
+    paci.payload_at = PACI_OVERHEAD + paci.phs_size().to_u64()
+    if packet.len() <= paci.payload_at { fail .ErrShortPacket }
+    paci
+}
+
+pub fn H265PACIPacket.phs_size(p: H265PACIPacket) -> u8 { ((p.fields >> 4) & 0x1F).to_u8() }
+
+pub struct H265Depacketizer {
+    priv donl: bool = false
+    priv fu: Vec<u8> = []
+    priv fu_started: bool = false
+}
+
+/// Says whether packets carry decoding order numbers, as `sprop-max-don-diff` above 0 asks for.
+pub fn H265Depacketizer.with_donl(mut d: H265Depacketizer, enabled: bool) { d.donl = enabled }
+
+priv fn mark_h265(mut extra: webrtc.format.CodecExtra, header: H265NALUHeader) {
+    extra = .H265(header.is_irap() || extra is .H265(true))
+}
+
+/// Appends the units in `packet` to `out` with start codes. A fragmented unit is written when its
+/// last piece arrives.
+pub fn H265Depacketizer.depacketize(mut d: H265Depacketizer, packet: [u8], mut out: Vec<u8>, mut extra: webrtc.format.CodecExtra) fails { PacketError } {
+    let header = checked_header(packet, NALU_HEADER)?
+    match header.nalu_type() {
+        49 => { d.fragment(packet, mut out, mut extra)? }
+        48 => { d.aggregation(packet, mut out, mut extra)? }
+        50 => {
+            let paci = H265PACIPacket.parse(packet)?
+            let payload = packet[paci.payload_at..]
+            out.push_bytes(ANNEXB_START_CODE)
+            out.push_bytes(payload)
+            if payload.len() >= NALU_HEADER { mark_h265(mut extra, H265NALUHeader.read(payload)) }
+        }
+        _ => {
+            let single = H265SingleNALUnitPacket.parse(packet, d.donl)?
+            mark_h265(mut extra, header)
+            out.push_bytes(ANNEXB_START_CODE)
+            out.push_bytes(packet[..NALU_HEADER])
+            out.push_bytes(packet[single.payload_at..])
+        }
+    }
+}
+
+priv fn H265Depacketizer.fragment(mut d: H265Depacketizer, packet: [u8], mut out: Vec<u8>, mut extra: webrtc.format.CodecExtra) fails { PacketError } {
+    let fragment = H265FragmentationUnitPacket.parse(packet, d.donl)?
+    if fragment.fu_header.s() {
+        if d.fu_started {
+            d.fu.clear()
+        } else {
+            d.fu.reserve(FU_BUFFER_CAPACITY)
+            d.fu_started = true
+        }
+    }
+    if !d.fu_started { return }
+    d.fu.push_bytes(packet[fragment.payload_at..])
+    if !fragment.fu_header.e() { return }
+    let header = fragment.payload_header.with_type(fragment.fu_header.fu_type())
+    mark_h265(mut extra, header)
+    out.push_bytes(ANNEXB_START_CODE)
+    push_be16(mut out, header.raw)
+    out.push_bytes(d.fu)
+}
+
+priv fn H265Depacketizer.aggregation(d: H265Depacketizer, packet: [u8], mut out: Vec<u8>, mut extra: webrtc.format.CodecExtra) fails { PacketError } {
+    let units: u64 = 0
+    let at = NALU_HEADER
+    while H265AggregationUnit.next(packet, at, units == 0, d.donl) is .Some(unit) {
+        at = unit.at + unit.size
+        units += 1
+        if unit.size >= NALU_HEADER { mark_h265(mut extra, H265NALUHeader.read(packet[unit.at..at])) }
+        out.push_bytes(ANNEXB_START_CODE)
+        out.push_bytes(packet[unit.at..at])
+    }
+    if units < 2 { fail .ErrShortPacket }
+}
+
+pub fn H265Depacketizer.is_partition_head(_d: H265Depacketizer, packet: [u8]) -> bool {
+    if packet.len() < NALU_HEADER { return false }
+    let header = H265NALUHeader.read(packet)
+    if header.f() || header.nalu_type() != H265_FRAGMENTATION { return true }
+    packet.len() >= FU_OVERHEAD && packet[2] & FU_START != 0
+}
+
+/// The last piece of a fragmented unit ends a partition with or without the marker.
+pub fn H265Depacketizer.is_partition_tail(_d: H265Depacketizer, marker: bool, packet: [u8]) -> bool {
+    if packet.len() < NALU_HEADER { return false }
+    if H265NALUHeader.read(packet).nalu_type() != H265_FRAGMENTATION { return marker }
+    packet.len() >= FU_OVERHEAD && packet[2] & FU_END != 0
+}

@@ -1,0 +1,86 @@
+/// The data channel establishment protocol, RFC 8832.
+namespace webrtc.sctp
+
+priv const DCEP_ACK: u8 = 2
+priv const DCEP_OPEN: u8 = 3
+priv const DCEP_OPEN_HEADER: u64 = 12
+
+@derive(Eq)
+pub struct DcepOpen {
+    pub unordered: bool = false
+    pub channel_type: webrtc.sctp.proto.ReliabilityType = .Reliable
+    pub priority: u16 = 0
+    pub reliability_parameter: u32 = 0
+    pub label: str = ""
+    pub protocol: str = ""
+}
+
+pub fn DcepOpen.parse(buf: [u8]) -> DcepOpen fails { SctpError } {
+    if buf.len() < DCEP_OPEN_HEADER { fail .DcepOpenTooSmall }
+    if buf[0] != DCEP_OPEN { fail .DcepIncorrectMessageType }
+    let label_end = DCEP_OPEN_HEADER + std.bytes.load_u16_be(buf, 8).to_u64()
+    let protocol_end = label_end + std.bytes.load_u16_be(buf, 10).to_u64()
+    if buf.len() < protocol_end { fail .DcepOpenTooSmall }
+    DcepOpen {
+        unordered: buf[1] & 0x80 != 0
+        channel_type: webrtc.sctp.proto.ReliabilityType.from_wire(buf[1] & 0x7F)
+        priority: std.bytes.load_u16_be(buf, 2)
+        reliability_parameter: std.bytes.load_u32_be(buf, 4)
+        label: std.bytes.to_str(buf[DCEP_OPEN_HEADER..label_end]) catch { _ => fail .DcepBadUtf8 }
+        protocol: std.bytes.to_str(buf[label_end..protocol_end]) catch { _ => fail .DcepBadUtf8 }
+    }
+}
+
+pub fn DcepOpen.write(d: DcepOpen) -> Vec<u8> {
+    let label: [u8] = d.label
+    let protocol: [u8] = d.protocol
+    let out: Vec<u8> = Vec.with_capacity(DCEP_OPEN_HEADER + label.len() + protocol.len())
+    out.push_byte(DCEP_OPEN)
+    out.push_byte(d.channel_type.to_wire() | (if d.unordered { 0x80 } else { 0 }))
+    out.push_u16_be(d.priority)
+    out.push_u32_be(d.reliability_parameter)
+    out.push_u16_be(label.len().to_u16())
+    out.push_u16_be(protocol.len().to_u16())
+    out.push_bytes(label)
+    out.push_bytes(protocol)
+    out
+}
+
+pub fn DcepOpen.from_config(c: webrtc.channel.ChannelConfig) -> DcepOpen {
+    let open = DcepOpen { unordered: !c.ordered, label: c.label.clone(), protocol: c.protocol.clone() }
+    match c.reliability {
+        .Reliable => {}
+        .MaxPacketLifetime(lifetime) => {
+            open.channel_type = .Timed
+            open.reliability_parameter = lifetime.to_u32()
+        }
+        .MaxRetransmits(retransmits) => {
+            open.channel_type = .Rexmit
+            open.reliability_parameter = retransmits.to_u32()
+        }
+    }
+    open
+}
+
+/// The config the peer asks for. As in Rust, the reliability parameter keeps its low 16 bits.
+pub fn DcepOpen.to_config(d: DcepOpen) -> webrtc.channel.ChannelConfig {
+    let parameter = d.reliability_parameter.to_u16()
+    webrtc.channel.ChannelConfig {
+        label: d.label.clone()
+        ordered: !d.unordered
+        reliability: match d.channel_type {
+            .Reliable => .Reliable,
+            .Rexmit => .MaxRetransmits(parameter),
+            .Timed => .MaxPacketLifetime(parameter),
+        }
+        negotiated: .None
+        protocol: d.protocol.clone()
+    }
+}
+
+pub fn dcep_ack() -> Vec<u8> { [DCEP_ACK] }
+
+pub fn check_dcep_ack(buf: [u8]) fails { SctpError } {
+    if buf.is_empty() { fail .DcepOpenTooSmall }
+    if buf[0] != DCEP_ACK { fail .DcepIncorrectMessageType }
+}

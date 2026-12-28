@@ -1,0 +1,113 @@
+namespace webrtc.channel
+
+priv fn sctp() -> webrtc.sctp.RtcSctp {
+    webrtc.sctp.RtcSctp.with_secrets(1200, webrtc.sctp.proto.Secrets { tag: 1, initial_tsn: 1, cookie: [] })
+}
+
+/// Two channels; the first has stream 0 and the second stream 2.
+priv fn two_channels() -> ChannelHandler {
+    let h = ChannelHandler.new()
+    let _ = h.new_channel(ChannelConfig {})
+    let _ = h.new_channel(ChannelConfig {})
+    h.allocations[0].stream_id = .Some(0)
+    h.allocations[1].stream_id = .Some(2)
+    h
+}
+
+test "channel ids are never used twice" {
+    let h = ChannelHandler.new()
+    assert h.new_channel(ChannelConfig {}).value == 0
+    assert h.new_channel(ChannelConfig {}).value == 1
+    h.remove_channel(ChannelId { value: 0 }, true)
+    assert h.new_channel(ChannelConfig {}).value == 2
+    assert h.new_channel(ChannelConfig {}).value == 3
+}
+
+test "a stream id is held until its reset is complete" {
+    let h = two_channels()
+    h.remove_channel(ChannelId { value: 0 }, true)
+    assert h.held == [0]
+    let next = h.new_channel(ChannelConfig {})
+    let s = sctp()
+    s.init(true, 0, .None)?
+    do_allocations(mut h, s)
+    assert h.stream_id_by_channel_id(next) == .Some(4)
+    h.stream_reset_complete(0)
+    assert h.held.is_empty()
+    let after = h.new_channel(ChannelConfig {})
+    do_allocations(mut h, s)
+    assert h.stream_id_by_channel_id(after) == .Some(0)
+}
+
+test "a negotiated id waits for the reset of its last use" {
+    let h = ChannelHandler.new()
+    let s = sctp()
+    let config = ChannelConfig { negotiated: .Some(4) }
+    let old = h.new_channel(config)
+    do_allocations(mut h, s)
+    assert h.stream_id_by_channel_id(old) == .Some(4)
+    h.remove_channel(old, true)
+    assert h.held == [4]
+    let replacement = h.new_channel(config)
+    do_allocations(mut h, s)
+    assert h.stream_id_by_channel_id(replacement).is_none()
+}
+
+test "a negotiated channel keeps its config while it waits" {
+    let h = ChannelHandler.new()
+    let s = sctp()
+    let config = ChannelConfig { label: "replacement", negotiated: .Some(4) }
+    h.held.push(4)
+    let id = h.new_channel(config)
+    h.confirm(id, config.clone())
+    do_allocations(mut h, s)
+    open_channels(mut h, mut s)
+    assert h.allocations[0].config.is_some()
+    h.stream_reset_complete(4)
+    do_allocations(mut h, s)
+    open_channels(mut h, mut s)
+    let label = match s.config(4) { .Some(c) => c.label.clone(), .None => "" }
+    assert label == "replacement"
+}
+
+test "a channel that waits for a reset does not ask for a timeout" {
+    let h = ChannelHandler.new()
+    let s = sctp()
+    s.init(true, 0, .None)?
+    let config = ChannelConfig { negotiated: .Some(4) }
+    h.held.push(4)
+    let id = h.new_channel(config)
+    h.confirm(id, config.clone())
+    h.handle_timeout(mut s)
+    assert h.poll_timeout(s).is_none()
+}
+
+test "one finished reset frees one use of an id" {
+    let h = ChannelHandler.new()
+    h.held.push(4)
+    h.held.push(4)
+    h.stream_reset_complete(4)
+    assert h.held == [4]
+}
+
+test "time alone does not free an id" {
+    let h = two_channels()
+    let s = sctp()
+    h.remove_channel(ChannelId { value: 0 }, true)
+    for _ in 0u32..100 { do_allocations(mut h, s) }
+    assert h.held == [0]
+}
+
+test "an id with no reset pending is not held" {
+    let h = two_channels()
+    h.remove_channel(ChannelId { value: 0 }, false)
+    assert h.held.is_empty()
+}
+
+test "a lost association frees all ids" {
+    let h = two_channels()
+    h.remove_channel(ChannelId { value: 0 }, true)
+    assert h.held == [0]
+    h.association_lost()
+    assert h.held.is_empty()
+}

@@ -1,0 +1,41 @@
+/// The SDL devices that the runtime's host thread owns: the microphone, and on Windows the stream's sound.
+namespace platform
+
+linear struct HostDevices {
+    /// At most one of each.
+    playback: Vec<SdlPlayback>
+    microphone: Vec<MicrophoneCapture>
+}
+
+fn HostDevices.new() -> HostDevices { HostDevices { playback: Vec.new_linear<SdlPlayback>(), microphone: Vec.new_linear<MicrophoneCapture>() } }
+
+fn HostDevices.release(move d: HostDevices) needs { SoundHost, std.sys.Threads } {
+    let HostDevices { playback, microphone } = move d
+    microphone.drain_with { move old => old.release() }
+    playback.drain_with { move old => old.release() }
+}
+
+fn HostDevices.close_playback(mut d: HostDevices) needs { SoundHost } { std.mem.replace(mut d.playback, Vec.new_linear<SdlPlayback>()).drain_with { move old => old.release() } }
+
+fn HostDevices.close_microphone(mut d: HostDevices) needs { SoundHost, std.sys.Threads } {
+    std.mem.replace(mut d.microphone, Vec.new_linear<MicrophoneCapture>()).drain_with { move old => old.release() }
+}
+
+fn HostDevices.open_playback(mut d: HostDevices, output: OutputBuffers, name: str) needs { SoundHost, std.sys.Threads } fails { MediaError } {
+    output.stop_microphone()
+    d.close_microphone()
+    d.close_playback()
+    d.playback.push_linear(SdlPlayback.start(output, name)?)
+}
+
+fn HostDevices.open_microphone(mut d: HostDevices, device_id: str, link: MicrophoneLink, origin: std.time.Instant) needs { SoundHost, std.sys.Clock, std.sys.Threads, protocol.log.LogSink } fails { MediaError } {
+    d.close_microphone()
+    d.microphone.push_linear(MicrophoneCapture.start(device_id, link, origin)?)
+}
+
+/// Looks after an open microphone, and closes it once its session has ended.
+fn HostDevices.poll(mut d: HostDevices) needs { SoundHost, std.sys.Clock, std.sys.Threads, protocol.log.LogSink } {
+    if d.microphone.len() == 0 { return }
+    d.microphone[0].poll()
+    if d.microphone[0].link.is_stopped() { d.close_microphone() }
+}

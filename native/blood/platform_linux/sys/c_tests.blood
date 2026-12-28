@@ -1,0 +1,24 @@
+namespace platform_linux.sys
+
+test "scratch keeps every address readable until release" {
+    provide { C, Memory } {
+        let s = Scratch.new()
+        let first = PollFd { fd: 7, events: POLLIN }.put(mut s)
+        let big = s.reserve(SCRATCH_BLOCK * 3)
+        let text = s.put_str("vulkan")
+        let list = s.put_u32s([4u32, 5u32, 6u32])
+        assert PollFd.load(first).fd == 7
+        assert big != 0 && load_bytes(big + SCRATCH_BLOCK * 3 - 1, 1)[0] == 0
+        assert c_string(text) == "vulkan"
+        assert load_u32_all(list, 3)[2] == 6
+        s.release()
+    }
+}
+
+test "a system error reads like Rust's" {
+    provide { C, Memory } {
+        assert errno_text(19) == "No such device (os error 19)"
+        assert C.open(0, O_RDONLY, 0) == -1
+        assert errno() == 14
+    }
+}

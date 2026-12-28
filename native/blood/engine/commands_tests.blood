@@ -1,0 +1,332 @@
+namespace engine
+
+priv fn command(text: str) -> protocol.Command fails { std.json.Bad } { protocol.Command.parse(std.bytes.of_str(text))? }
+
+fn said(value: std.json.Value, key: str) -> str { engine.json.str_at(value, key) ?? "" }
+
+priv fn shown(value: std.json.Value, key: str) -> str { match value.get_view(key) { .Some(v) => std.json.encode(v), .None => "missing" } }
+
+/// An engine, what it reports, and a session for it with real queues but no decoder.
+priv linear struct Bench {
+    engine: Engine
+    events: std.sync.Channel<std.json.Value>
+    runtime: platform.MediaRuntime
+    host: platform.MediaRuntimeHost
+    feedback: std.sync.Channel<platform.MediaFeedback>
+    to_feedback: std.sync.Sink<platform.MediaFeedback>
+}
+
+priv fn Bench.new(capacity: u64) -> Bench needs { Host, std.sys.Env } {
+    let (host, runtime) = platform.create_test_runtime()
+    let events = std.sync.Channel.new<std.json.Value>(capacity)
+    let feedback = std.sync.Channel.unbounded<platform.MediaFeedback>()
+    let to_feedback = feedback.sink()
+    let made = Engine.with_media_runtime(EventSender.new(events.sink()), runtime.share())
+    Bench { engine: move made, events: move events, runtime: move runtime, host: move host, feedback: move feedback, to_feedback: move to_feedback }
+}
+
+priv fn Bench.release(move b: Bench) needs { Host } {
+    let Bench { engine: made, events, runtime, host, feedback, to_feedback } = move b
+    made.release()
+    runtime.shutdown()
+    host.join()
+    runtime.release()
+    std.sync.Sink.release(move to_feedback)
+    feedback.release()
+    events.release()
+}
+
+/// Puts a running session in the engine, and gives the end the transport feeds.
+priv fn Bench.connect(mut b: Bench) -> platform.MediaSink needs { Host } fails { platform.MediaError, protocol.InvalidAudioOutput } {
+    let session = b.runtime.start_with_audio_device(b.to_feedback, platform.MediaStreamConfig.new(), "auto", protocol.AudioOutputDevice.new("")?)?
+    let sink = session.sink()
+    match move std.mem.replace(mut b.engine.media, .Some(move session)) { .Some(old) => old.stop(), .None => () }
+    b.engine.lifecycle.with { mut current => current.state = .Connected }
+    sink
+}
+
+priv fn Bench.ask(mut b: Bench, text: str) -> std.json.Value needs { Host, std.sys.Env } fails { std.json.Bad } {
+    let handled = b.engine.handle(command(text)?)
+    assert handled.running && handled.replies.len() == 1
+    handled.replies[0].clone()
+}
+
+priv fn Bench.start_replay(b: Bench) needs { Host } fails { std.json.Bad } {
+    let config = protocol.ReplayBufferConfig.from_settings(std.json.Value.parse(r#"{"replayBufferEnabled":true}"#)?)
+    let control = b.engine.control()
+    if control is .Some(c) { c.start_replay(config) }
+    release_control(move control)
+}
+
+priv fn Bench.next(b: Bench) -> std.json.Value { match b.events.recv_timeout(5_000_000_000) { .Ok(value) => value, .Err(_) => .Null } }
+
+/// A keyframe with its parameter sets.
+priv const PICTURE: [u8; 27] = [0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xde, 0xad, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x10]
+
+priv fn frame(index: u32, data: [u8], keyframe: bool, contiguous: bool) -> platform.EncodedFrame {
+    platform.EncodedFrame {
+        mid: "video", codec: .H264, data: data.to_vec(), frame_index: .Some(index), timestamp: 90_000 + index.to_u64() * 3_000, clock_rate_hz: 90_000
+        keyframe, contiguous, ssrc: .Some(7)
+    }
+}
+
+priv fn asks(id: str, kind: str, path: str) -> str { "{\"id\":\"$id\",\"type\":\"$kind\",\"outputPath\":${std.json.encode(engine.json.text(path))}}" }
+
+priv fn wait_for_file(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if std.sys.Fs.exists(path) ?? false { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "an engine without a media runtime refuses what needs one" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let events = std.sync.Channel.unbounded<std.json.Value>()
+        defer events.release()
+        let e = Engine.new(EventSender.new(events.sink()))
+        defer e.release()
+        for (text, code) in [
+            (r#"{"id":"a","type":"setAudioMuted","muted":true}"#, "unsupported-command"), (r#"{"id":"a","type":"setAudioMuted"}"#, "missing-muted")
+            (r#"{"id":"a","type":"audioDevices"}"#, "audio-devices-unavailable"), (r#"{"id":"a","type":"input-paused","paused":true}"#, "unsupported-command")
+            (r#"{"id":"a","type":"surface"}"#, "unsupported-command"), (r#"{"id":"a","type":"hello","protocolVersion":7}"#, "protocol-version-mismatch")
+            (r#"{"id":"a","type":"microphone-set","enabled":true}"#, "invalid-state"), (r#"{"id":"a","type":"microphone-toggle"}"#, "invalid-state")
+            (r#"{"id":"a","type":"anti-afk-pulse"}"#, "invalid-state"), (r#"{"id":"a","type":"bitrate"}"#, "unsupported-command")
+            (r#"{"id":"a","type":"nvst-send","port":1}"#, "nvst-send-failed")
+            (r#"{"id":"a","type":"start","context":{"session":{"sessionId":"s","serverIp":"h"},"settings":{"audioOutputDevice":5},"shortcuts":{}}}"#, "invalid-context")
+            (r#"{"id":"a","type":"offer"}"#, "unknown-command"), (r#"{"id":"a","type":"start"}"#, "missing-context")
+        ] {
+            let handled = e.handle(command(text)?)
+            assert handled.running && handled.replies.len() == 1
+            assert said(handled.replies[0], "type") == "error" && said(handled.replies[0], "id") == "a"
+            assert said(handled.replies[0], "code") == code
+        }
+        assert e.state() == .Idle
+        e.lifecycle.with { mut current => current.state = .Connected }
+        let microphone = e.handle(command(r#"{"id":"a","type":"microphone-set","enabled":true}"#)?)
+        assert said(microphone.replies[0], "code") == "microphone-unavailable" && e.state() == .Connected
+        assert (try command(r#"{"id":"a","type":"microphone-set","enabled":"true"}"#)) is .Err(_)
+        assert !e.handle(command(r#"{"id":"a","type":"shutdown"}"#)?).running
+    } }
+}
+
+test "the greeting says honestly what works" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let events = std.sync.Channel.unbounded<std.json.Value>()
+        defer events.release()
+        let e = Engine.new(EventSender.new(events.sink()))
+        defer e.release()
+        let bare = e.handle(command(r#"{"id":"hello","type":"hello","protocolVersion":8}"#)?).replies[0].clone()
+        assert said(bare, "type") == "ready" && shown(bare, "processId") != "0"
+        assert shown(bare, "capabilities") == r#"{"backend":"native","protocolVersion":8,"supportsAudioDecode":false,"supportsAudioOutput":false,"supportsInput":false,"supportsMicrophone":false,"supportsOwnedNvstNegotiation":false,"supportsVideoDecode":false,"supportsVideoPresent":false,"videoBackends":[]}"#
+        let b = Bench.new(16)
+        defer b.release()
+        let full = b.ask(r#"{"id":"hello","type":"hello","protocolVersion":8}"#)?
+        let .Some(capabilities) = full.get_view("capabilities") else { fail NotFound {} }
+        assert shown(capabilities, "supportsInput") == "true" && shown(capabilities, "supportsMicrophone") == "true"
+        assert shown(capabilities, "videoBackends") != "[]"
+    } }
+}
+
+test "buttons in the shell's own menus come back to the shell" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(16)
+        defer b.release()
+        for (kind, action) in [("stats-toggle", "toggle-stats"), ("fullscreen-toggle", "toggle-fullscreen")] {
+            let handled = b.engine.handle(command("{\"id\":\"a\",\"type\":\"$kind\"}")?)
+            assert handled.replies.len() == 2 && said(handled.replies[0], "type") == "ok"
+            assert std.json.encode(handled.replies[1]) == "{\"action\":\"$action\",\"source\":\"command\",\"type\":\"shortcut-action\"}"
+        }
+        assert std.json.encode(b.ask(r#"{"id":"a","type":"audioDevices"}"#)?) == r#"{"devices":[],"id":"a","type":"audioDevices"}"#
+        for text in [r#"{"id":"a","type":"setAudioMuted","muted":true}"#, r#"{"id":"a","type":"surface","surface":{}}"#, r#"{"id":"a","type":"nvst-unbind"}"#] {
+            assert said(b.ask(text)?, "type") == "ok"
+        }
+    } }
+}
+
+test "pausing reaches the running session" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(16)
+        defer b.release()
+        let sink = b.connect()?
+        defer sink.release()
+        assert said(b.ask(r#"{"id":"a","type":"input-paused"}"#)?, "code") == "missing-paused"
+        assert said(b.ask(r#"{"id":"a","type":"input-paused","paused":true}"#)?, "type") == "ok"
+        assert sink.push(frame(1, PICTURE, true, true)) == .Paused
+        assert said(b.ask(r#"{"id":"a","type":"input-paused","paused":false}"#)?, "type") == "ok"
+        assert sink.push(frame(2, PICTURE, true, true)) == .Queued
+    } }
+}
+
+test "a start cancelled in the queue, or with a bad session, changes nothing" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let b = Bench.new(16)
+        defer b.release()
+        let start = command(r#"{"id":"old","type":"start","context":{"session":{"sessionId":"","serverIp":"host"},"settings":{},"shortcuts":{}}}"#)?
+        let cancellation = EngineCancellation.new()
+        defer cancellation.release()
+        b.engine.set_cancellation(cancellation.share())
+        let queued = cancellation.token()
+        cancellation.cancel()
+        let old = b.engine.handle_with_startup_token(start, move queued)
+        assert said(old.replies[0], "id") == "old" && said(old.replies[0], "code") == "nvst-start-aborted"
+        assert said(b.engine.handle(start).replies[0], "code") == "invalid-context"
+        assert b.engine.state() == .Idle && b.events.try_recv() is .Err(_)
+    } }
+}
+
+test "a recording that is cut keeps what came before, and is reported once" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let folder = std.r#test.TempDir.with_prefix("opennow-cut")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = Bench.new(64)
+        defer b.release()
+        let sink = b.connect()?
+        defer sink.release()
+        let output = "${folder.path()}/cut.mkv"
+        assert said(b.ask(asks("cut-start", "recording-start", output))?, "type") == "recording-started"
+        assert said(b.ask(asks("busy", "recording-start", "${folder.path()}/busy.mkv"))?, "code") == "recording-already-active"
+        assert sink.push(frame(10, PICTURE, true, true)) == .Queued
+        let _ = sink.push(frame(11, [0, 0, 0, 1, 0x41], false, false))
+        let done = b.next()
+        assert std.json.encode(done) == "{\"audioPackets\":0,\"completion\":{\"kind\":\"cut\",\"reason\":\"discontinuity\"},\"path\":${std.json.encode(engine.json.text(output))},\"requestId\":\"cut-start\",\"state\":\"saved\",\"type\":\"recording-state\",\"videoPackets\":1}"
+        let original = std.sys.Fs.read(output)?
+        let stopped = b.ask(r#"{"id":"first-stop","type":"recording-stop"}"#)?
+        assert said(stopped, "type") == "recording-stopped" && said(stopped, "requestId") == "cut-start" && said(stopped, "id") == "first-stop"
+        assert shown(stopped, "completion") == shown(done, "completion")
+        assert said(b.ask(r#"{"id":"second-stop","type":"recording-stop"}"#)?, "type") == "recording-not-active"
+        assert b.events.try_recv() is .Err(_) && std.sys.Fs.read(output)? == original
+        assert said(b.ask(asks("next-start", "recording-start", "${folder.path()}/next.mkv"))?, "type") == "recording-started"
+        assert sink.push(frame(12, PICTURE, true, true)) == .Queued
+        let _ = b.engine.stop("test complete")
+        let saved = b.next()
+        assert said(saved, "state") == "saved" && said(saved, "requestId") == "next-start" && shown(saved, "completion") == r#"{"kind":"complete"}"#
+    } }
+}
+
+test "a recording can start again after one that failed" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let folder = std.r#test.TempDir.with_prefix("opennow-retry")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = Bench.new(64)
+        defer b.release()
+        let sink = b.connect()?
+        defer sink.release()
+        assert said(b.ask(asks("first", "recording-start", "${folder.path()}/first.mkv"))?, "type") == "recording-started"
+        let _ = sink.push(frame(2, [0, 0, 0, 1, 0x41], false, false))
+        let failed = b.next()
+        assert said(failed, "state") == "failed" && said(failed, "message") == "recording stopped because the video stream was discontinuous"
+        assert shown(failed, "completion") == r#"{"kind":"cut","reason":"discontinuity"}"#
+        // The event has been sent, so the next recording may start even if the thread has not ended yet.
+        assert said(b.ask(asks("retry", "recording-start", "${folder.path()}/retry.mkv"))?, "type") == "recording-started"
+        assert sink.push(frame(3, PICTURE, true, true)) == .Queued
+        let stopped = b.ask(r#"{"id":"stop","type":"recording-stop"}"#)?
+        assert said(stopped, "type") == "recording-stopped" && shown(stopped, "videoPackets") == "1"
+        assert said(b.next(), "state") == "saved" && b.engine.recorder.worker.is_none()
+    } }
+}
+
+test "a stop tells how the recording ended, even when the event was lost" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        for already_stopped in [false, true] {
+            let folder = std.r#test.TempDir.with_prefix("opennow-recovery")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let b = Bench.new(1)
+            defer b.release()
+            assert b.engine.events.send(protocol.event("queue-full-fixture", .Null))
+            assert shown(b.ask(r#"{"id":"empty-stop","type":"stop","recovery":true}"#)?, "recording") == "null"
+            let original: Vec<u8> = []
+            for (name, recovery, completion) in [("first", true, r#"{"kind":"cut","reason":"interrupted"}"#), ("next", false, r#"{"kind":"complete"}"#)] {
+                let sink = b.connect()?
+                defer sink.release()
+                let path = "${folder.path()}/$name.mkv"
+                assert said(b.ask(asks(name, "recording-start", path))?, "type") == "recording-started"
+                assert sink.push(frame(10, PICTURE, true, true)) == .Queued
+                assert wait_for_file("${folder.path()}/.$name.mkv.part")
+                if recovery && already_stopped { b.engine.stop_media_resources() }
+                let stopped = b.ask("{\"id\":\"transport-stop\",\"type\":\"stop\",\"recovery\":$recovery}")?
+                let .Some(terminal) = stopped.get_view("recording") else { fail NotFound {} }
+                assert said(stopped, "type") == "ok" && said(terminal, "requestId") == name && said(terminal, "state") == "saved"
+                assert said(terminal, "path") == path && shown(terminal, "videoPackets") == "1" && shown(terminal, "completion") == completion
+                if recovery { original = std.sys.Fs.read(path)? }
+            }
+            assert original.len() > 4 && original[0] == 0x1a && std.sys.Fs.read("${folder.path()}/first.mkv")? == original
+            assert said(b.next(), "type") == "queue-full-fixture"
+            let repeated = b.ask(r#"{"id":"repeated-stop","type":"stop","recovery":true}"#)?
+            assert match repeated.get_view("recording") { .Some(terminal) => said(terminal, "requestId") == "next", .None => false }
+        }
+    } }
+}
+
+test "a stop tells an empty recording from one that could not be stored" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        for (recovery, bad_folder, completion) in [(false, false, r#"{"kind":"complete"}"#), (true, false, r#"{"kind":"cut","reason":"interrupted"}"#), (true, true, "null")] {
+            let folder = std.r#test.TempDir.with_prefix("opennow-empty")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let b = Bench.new(64)
+            defer b.release()
+            let sink = b.connect()?
+            sink.release()
+            let path = if bad_folder { "${folder.path()}/missing/empty.mkv" } else { "${folder.path()}/empty.mkv" }
+            assert said(b.ask(asks("empty", "recording-start", path))?, "type") == "recording-started"
+            if bad_folder { b.engine.stop_media_resources() }
+            let stopped = b.ask("{\"id\":\"stop\",\"type\":\"stop\",\"recovery\":$recovery}")?
+            let .Some(terminal) = stopped.get_view("recording") else { fail NotFound {} }
+            assert said(terminal, "state") == "failed" && said(terminal, "requestId") == "empty" && !said(terminal, "message").is_empty()
+            assert shown(terminal, "path") == "missing" && shown(terminal, "completion") == completion
+            assert !std.sys.Fs.exists(path)?
+        }
+    } }
+}
+
+test "clips are saved in the background and answered by request" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let folder = std.r#test.TempDir.with_prefix("opennow-clip")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = Bench.new(64)
+        defer b.release()
+        let sink = b.connect()?
+        defer sink.release()
+        assert said(b.ask(asks("early", "clip-save", "${folder.path()}/early.mkv"))?, "code") == "replay-not-enabled"
+        b.start_replay()?
+        assert said(b.ask(asks("waiting", "clip-save", "${folder.path()}/waiting.mkv"))?, "code") == "replay-not-ready"
+        let broken: [u8; 5] = [0, 0, 0, 1, 0x65]
+        for (id, index, data, state) in [("saved", 1u32, PICTURE.to_vec(), "saved"), ("failed", 31u32, broken.to_vec(), "failed")] {
+            assert sink.push(frame(index, data, true, true)) == .Queued
+            let path = "${folder.path()}/$id.mkv"
+            let reply = b.ask(asks(id, "clip-save", path))?
+            assert said(reply, "type") == "clip-saving" && said(reply, "path") == path
+            let done = b.next()
+            assert said(done, "type") == "clip-state" && said(done, "requestId") == id && said(done, "state") == state
+            assert said(done, "path") == path && !said(done, "message").is_empty() && std.sys.Fs.exists(path)? == (state == "saved")
+            match move std.mem.replace(mut b.engine.recorder.clip, .None) { .Some(thread) => std.sys.Thread.join(move thread), .None => () }
+        }
+        assert said(b.ask(r#"{"id":"stop","type":"replay-stop"}"#)?, "type") == "replay-stopped"
+        assert b.engine.recorder.clip_cancelled.with({ c => c.load(.Acquire) })
+        assert said(b.ask(asks("late", "clip-save", "${folder.path()}/late.mkv"))?, "code") == "replay-not-enabled"
+    } }
+}
+
+test "a clip that finishes after its session is deleted without a word" {
+    provide { std.sys.Host, std.Unsafe } { provide { Host } {
+        let folder = std.r#test.TempDir.with_prefix("opennow-stale-clip")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = Bench.new(1)
+        defer b.release()
+        let sink = b.connect()?
+        defer sink.release()
+        b.start_replay()?
+        assert sink.push(frame(1, PICTURE, true, true)) == .Queued
+        // A full queue holds the clip's thread back once its file is there.
+        assert b.engine.events.send(protocol.event("queue-full-fixture", .Null))
+        let path = "${folder.path()}/stale.mkv"
+        assert said(b.ask(asks("stale", "clip-save", path))?, "type") == "clip-saving"
+        assert wait_for_file(path)
+        assert said(b.ask(asks("second", "clip-save", "${folder.path()}/second.mkv"))?, "code") == "clip-already-saving"
+        let _ = b.engine.stop("test complete")
+        match move std.mem.replace(mut b.engine.recorder.clip, .None) { .Some(thread) => std.sys.Thread.join(move thread), .None => () }
+        assert !std.sys.Fs.exists(path)?
+        assert said(b.next(), "type") == "queue-full-fixture" && b.events.try_recv() is .Err(_)
+    } }
+}

@@ -1,0 +1,57 @@
+/// What callers outside the transport are told when a call fails.
+namespace transport
+
+@derive(Copy, Eq)
+pub enum TransportError {
+    InputNotReady
+    MediaConsumerClosed
+    MediaConsumerBackpressured
+    Closed
+}
+
+impl Show for TransportError {
+    fn show(e: TransportError, mut out: str) {
+        out.push(match e {
+            .InputNotReady => "input channel is not ready"
+            .MediaConsumerClosed => "encoded media consumer is no longer running"
+            .MediaConsumerBackpressured => "encoded media consumer is backpressured"
+            .Closed => "transport worker is no longer running"
+        })
+    }
+}
+
+pub fn TransportError.code(e: TransportError) -> str {
+    match e {
+        .InputNotReady => "input-not-ready"
+        .MediaConsumerClosed => "media-consumer-closed"
+        .MediaConsumerBackpressured => "media-consumer-backpressured"
+        .Closed => "transport-closed"
+    }
+}
+
+@derive(Eq)
+pub enum NvstUdpReceiverError {
+    Bind(str)
+    Configure(str)
+    Spawn(str)
+    Closed
+    WebrtcBundle(str)
+    MicrophoneUnavailable
+    MicrophoneDisabled
+    InvalidMicrophoneFrame
+}
+
+impl Show for NvstUdpReceiverError {
+    fn show(e: NvstUdpReceiverError, mut out: str) {
+        match e {
+            .Bind(reason) => out.push("failed to bind NVST UDP socket: $reason")
+            .Configure(reason) => out.push("failed to configure NVST UDP socket: $reason")
+            .Spawn(reason) => out.push("failed to start NVST receive worker: $reason")
+            .Closed => out.push("NVST receive worker is no longer running")
+            .WebrtcBundle(reason) => out.push("failed to prepare NVST control/audio bundle: $reason")
+            .MicrophoneUnavailable => out.push("the server did not negotiate native bundled microphone audio")
+            .MicrophoneDisabled => out.push("microphone transmission is disabled")
+            .InvalidMicrophoneFrame => out.push("microphone Opus payload must contain 1 to 1275 bytes")
+        }
+    }
+}

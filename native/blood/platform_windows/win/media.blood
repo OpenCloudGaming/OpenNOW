@@ -1,0 +1,109 @@
+namespace platform_windows.win
+
+/// The Media Foundation functions the backend calls. The library stays loaded once it is found.
+@derive(Copy)
+pub struct MediaFoundation {
+    priv startup: u64
+    priv shutdown: u64
+    priv create_media_type: u64
+    priv create_sample: u64
+    priv create_memory_buffer: u64
+    priv create_attributes: u64
+    priv create_device_manager: u64
+    priv enumerate: u64
+}
+
+fn find(module: u64, name: std.ffi.CStr) -> u64 needs { Kernel } fails { WinError } {
+    let address = Kernel.symbol(module, name)
+    if address == 0 { fail last_error().at("Media Foundation is unavailable") }
+    address
+}
+
+pub fn MediaFoundation.load() -> MediaFoundation needs { Kernel } fails { WinError } {
+    let module = Kernel.load_library(wide("mfplat.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if module == 0 { fail last_error().at("Media Foundation is unavailable") }
+    MediaFoundation {
+        startup: find(module, c"MFStartup")?
+        shutdown: find(module, c"MFShutdown")?
+        create_media_type: find(module, c"MFCreateMediaType")?
+        create_sample: find(module, c"MFCreateSample")?
+        create_memory_buffer: find(module, c"MFCreateMemoryBuffer")?
+        create_attributes: find(module, c"MFCreateAttributes")?
+        create_device_manager: find(module, c"MFCreateDXGIDeviceManager")?
+        enumerate: find(module, c"MFTEnum2")?
+    }
+}
+
+pub fn MediaFoundation.start(m: MediaFoundation) needs { MediaCalls } fails { ComError } {
+    check(MediaCalls.startup(m.startup, MF_VERSION, MFSTARTUP_LITE))?
+}
+
+pub fn MediaFoundation.stop(m: MediaFoundation) needs { MediaCalls } { let _ = MediaCalls.shutdown(m.shutdown) }
+
+pub fn MediaFoundation.media_type(m: MediaFoundation) -> Com<IMFMediaType> needs { MediaCalls } fails { ComError } {
+    let out: u64 = 0
+    check(MediaCalls.create(m.create_media_type, mut out))?
+    Com.adopt<IMFMediaType>(out)?
+}
+
+pub fn MediaFoundation.sample(m: MediaFoundation) -> Com<IMFSample> needs { MediaCalls } fails { ComError } {
+    let out: u64 = 0
+    check(MediaCalls.create(m.create_sample, mut out))?
+    Com.adopt<IMFSample>(out)?
+}
+
+pub fn MediaFoundation.memory_buffer(m: MediaFoundation, bytes: u32) -> Com<IMFMediaBuffer>
+    needs { MediaCalls } fails { ComError } {
+    let out: u64 = 0
+    check(MediaCalls.create_sized(m.create_memory_buffer, bytes, mut out))?
+    Com.adopt<IMFMediaBuffer>(out)?
+}
+
+pub fn MediaFoundation.attributes(m: MediaFoundation, count: u32) -> Com<IMFAttributes>
+    needs { MediaCalls } fails { ComError } {
+    let out: u64 = 0
+    check(MediaCalls.create_attributes(m.create_attributes, mut out, count))?
+    Com.adopt<IMFAttributes>(out)?
+}
+
+/// The manager that shares one D3D11 device with Media Foundation, and the token that resets it.
+pub fn MediaFoundation.device_manager(m: MediaFoundation) -> (Com<IMFDXGIDeviceManager>, u32)
+    needs { MediaCalls } fails { ComError } {
+    let token: u32 = 0
+    let out: u64 = 0
+    check(MediaCalls.create_device_manager(m.create_device_manager, mut token, mut out))?
+    (Com.adopt<IMFDXGIDeviceManager>(out)?, token)
+}
+
+/// Video decoders that accept `subtype`. `attributes` is an `IMFAttributes` address, or 0.
+pub fn MediaFoundation.video_decoders(m: MediaFoundation, flags: u32, subtype: Guid, attributes: u64)
+    -> Vec<Com<IMFActivate>> needs { Memory, MediaCalls, Ole } fails { ComError } {
+    let input = RegisterTypeInfo { major: MF_MEDIA_TYPE_VIDEO, subtype }
+    let category = MFT_CATEGORY_VIDEO_DECODER
+    let entries: u64 = 0
+    let count: u32 = 0
+    let code = match std.os.host_cpu() {
+        .X86_64 => MediaCalls.enumerate(m.enumerate, category, flags, input, 0, attributes, mut entries, mut count)
+        .Aarch64 => {
+            let (low, high) = category.halves()
+            MediaCalls.enumerate_arm64(m.enumerate, low, high, flags, input, 0, attributes, mut entries, mut count)
+        }
+    }
+    check(code)?
+    let found = Vec.new_linear<Com<IMFActivate>>()
+    if entries != 0 {
+        for i in 0..count.to_u64() {
+            let raw = load_u64(entries + i * 8)
+            if raw != 0 { found.push_linear(Com<IMFActivate> { raw }) }
+        }
+        Ole.free(entries)
+    }
+    found
+}
+
+/// The two 8-byte halves ARM64 passes a 16-byte struct in.
+pub fn Guid.halves(g: Guid) -> (u64, u64) {
+    let high: u64 = 0
+    for i in 0u64..8 { high |= g.data4[i].to_u64() << (i * 8) }
+    (g.data1.to_u64() | (g.data2.to_u64() << 32) | (g.data3.to_u64() << 48), high)
+}

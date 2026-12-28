@@ -1,0 +1,39 @@
+/// Copies between Blood values and C memory. Written by tools/memgen.py; run it again instead
+/// of changing this file.
+namespace platform_linux.sys
+
+pub shareable extern service Memory {
+    fn load_poll_fd(mut to: PollFd, from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_poll_fd(to: u64, from: PollFd, bytes: u64) -> u64 = "memcpy";
+    fn load_poll_fd_all(@ptr mut to: [PollFd], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn store_poll_fd_all(to: u64, @ptr from: [PollFd], bytes: u64) -> u64 = "memcpy";
+}
+
+pub fn PollFd.load(address: u64) -> PollFd needs { Memory } {
+    let out = PollFd {}
+    if address != 0 { let _ = Memory.load_poll_fd(mut out, address, std.mem.size_of<PollFd>()) }
+    out
+}
+
+pub fn PollFd.load_all(address: u64, count: u64) -> Vec<PollFd> needs { Memory } {
+    let out: Vec<PollFd> = Vec.filled<PollFd>(if address == 0 { 0 } else { count }, PollFd {})
+    if out.len() > 0 { let _ = Memory.load_poll_fd_all(mut out.view_of_mut(), address, count * std.mem.size_of<PollFd>()) }
+    out
+}
+
+pub fn PollFd.store(x: PollFd, address: u64) needs { Memory } {
+    let _ = Memory.store_poll_fd(address, x, std.mem.size_of<PollFd>())
+}
+
+pub fn PollFd.put(x: PollFd, mut s: Scratch) -> u64 needs { Memory, C } {
+    let address = s.reserve(std.mem.size_of<PollFd>())
+    x.store(address)
+    address
+}
+
+pub fn PollFd.put_all(xs: [PollFd], mut s: Scratch) -> u64 needs { Memory, C } {
+    if xs.len() == 0 { return 0 }
+    let address = s.reserve(xs.len() * std.mem.size_of<PollFd>())
+    let _ = Memory.store_poll_fd_all(address, xs, xs.len() * std.mem.size_of<PollFd>())
+    address
+}

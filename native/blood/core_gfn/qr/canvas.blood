@@ -1,0 +1,264 @@
+/// Module placement and masking.
+namespace core_gfn.qr
+
+const EMPTY: u8 = 0
+const DARK: u8 = 1
+/// Set on every module a mask must leave alone.
+const FIXED: u8 = 2
+const LIGHT_FIXED: u8 = 2
+const DARK_FIXED: u8 = 3
+/// An unmasked data module holding a light bit.
+const LIGHT_DATA: u8 = 4
+const DARK_DATA: u8 = 5
+
+/// The square grid. Each module is one of the byte values above; after a mask, all are fixed.
+priv struct Canvas {
+    width: u64
+    version: u64
+    modules: Vec<u8>
+}
+
+/// Place the codewords in a finished code and return its rows.
+priv fn draw(words: [u8], version: u64) -> Vec<str> {
+    let canvas = Canvas.new(version)
+    canvas.draw_functional_patterns()
+    canvas.draw_codewords(words)
+    let best = canvas.best_mask()
+    let rows: Vec<str> = []
+    for y in 0..best.width {
+        let row: str = ""
+        for x in 0..best.width { row.push(if best.is_dark(x, y) { "1" } else { "0" }) }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn Canvas.new(version: u64) -> Canvas {
+    let width = version * 4 + 17
+    Canvas { width, version, modules: Vec.filled<u8>(width * width, EMPTY) }
+}
+
+priv fn Canvas.get(c: Canvas, x: u64, y: u64) -> u8 { c.modules[y * c.width + x] }
+
+priv fn Canvas.is_dark(c: Canvas, x: u64, y: u64) -> bool { c.get(x, y) & DARK != 0 }
+
+priv fn Canvas.fix(mut c: Canvas, x: u64, y: u64, dark: bool) {
+    let at = y * c.width + x
+    c.modules[at] = if dark { DARK_FIXED } else { LIGHT_FIXED }
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn Canvas.draw_functional_patterns(mut c: Canvas) {
+    let width = c.width
+    c.draw_finder(3, 3)
+    c.draw_finder(width - 4, 3)
+    c.draw_finder(3, width - 4)
+    c.draw_alignment_patterns()
+    c.draw_format(0)
+    for i in 8..=width - 9 {
+        c.fix(i, 6, i % 2 == 0)
+        c.fix(6, i, i % 2 == 0)
+    }
+    if c.version >= 7 {
+        let info = VERSION_INFO[c.version - 7]
+        for i in 0u64..18 {
+            let dark = (info >> i.to_u32()) & 1 != 0
+            let along = i / 3
+            let across = width - 11 + i % 3
+            c.fix(along, across, dark)
+            c.fix(across, along, dark)
+        }
+    }
+}
+
+/// A finder pattern with its light separator, clipped to the grid.
+priv fn Canvas.draw_finder(mut c: Canvas, cx: u64, cy: u64) {
+    for y in 0..c.width {
+        if distance(y, cy) > 4 { continue }
+        for x in 0..c.width {
+            if distance(x, cx) > 4 { continue }
+            let ring = std.num.max<u64>(distance(x, cx), distance(y, cy))
+            c.fix(x, y, ring != 4 && ring != 2)
+        }
+    }
+}
+
+priv fn Canvas.draw_alignment_patterns(mut c: Canvas) {
+    if c.version == 1 { return }
+    if c.version < 7 {
+        let centre = c.width - 7
+        c.draw_alignment(centre, centre)
+        return
+    }
+    let row = (c.version - 7) * 7
+    for i in 0u64..7 {
+        for j in 0u64..7 {
+            let x = ALIGNMENT[row + i].to_u64()
+            let y = ALIGNMENT[row + j].to_u64()
+            if x != 0 && y != 0 { c.draw_alignment(x, y) }
+        }
+    }
+}
+
+priv fn Canvas.draw_alignment(mut c: Canvas, cx: u64, cy: u64) {
+    if c.get(cx, cy) != EMPTY { return }
+    for y in cy - 2..=cy + 2 {
+        for x in cx - 2..=cx + 2 {
+            let ring = std.num.max<u64>(distance(x, cx), distance(y, cy))
+            c.fix(x, y, ring != 1)
+        }
+    }
+}
+
+/// Both copies of the 15 format bits, most significant first, and the dark module.
+priv fn Canvas.draw_format(mut c: Canvas, format: u32) {
+    let width = c.width
+    for i in 0u64..15 {
+        let dark = (format >> (14 - i).to_u32()) & 1 != 0
+        if i < 8 { c.fix(if i < 6 { i } else { i + 1 }, 8, dark) }
+        else { c.fix(8, if i == 8 { 7 } else { 14 - i }, dark) }
+        if i < 7 { c.fix(8, width - 1 - i, dark) }
+        else { c.fix(width - 15 + i, 8, dark) }
+    }
+    c.fix(8, width - 8, true)
+}
+
+/// Fill the free modules in the two-column zigzag from the bottom right.
+priv fn Canvas.draw_codewords(mut c: Canvas, words: [u8]) {
+    let bit: u64 = 0
+    let total = words.len() * 8
+    let right = c.width - 1
+    let upward = true
+    loop {
+        for step in 0..c.width {
+            let y = if upward { c.width - 1 - step } else { step }
+            for side in 0u64..2 {
+                let x = right - side
+                if bit >= total || c.get(x, y) != EMPTY { continue }
+                let dark = (words[bit / 8] >> (7 - bit % 8).to_u8()) & 1 != 0
+                let at = y * c.width + x
+                c.modules[at] = if dark { DARK_DATA } else { LIGHT_DATA }
+                bit += 1
+            }
+        }
+        upward = !upward
+        if right < 3 { break }
+        right -= 2
+        if right == 6 { right = 5 }
+    }
+}
+
+priv fn inverts(pattern: u64, x: u64, y: u64) -> bool {
+    match pattern {
+        0 => (x + y) % 2 == 0
+        1 => y % 2 == 0
+        2 => x % 3 == 0
+        3 => (x + y) % 3 == 0
+        4 => (y / 2 + x / 3) % 2 == 0
+        5 => (x * y) % 2 + (x * y) % 3 == 0
+        6 => ((x * y) % 2 + (x * y) % 3) % 2 == 0
+        _ => ((x + y) % 2 + (x * y) % 3) % 2 == 0
+    }
+}
+
+priv fn Canvas.masked(c: Canvas, pattern: u64) -> Canvas {
+    let out = c.clone()
+    for y in 0..c.width {
+        for x in 0..c.width {
+            let module = c.get(x, y)
+            if module & FIXED != 0 { continue }
+            out.fix(x, y, (module & DARK != 0) != inverts(pattern, x, y))
+        }
+    }
+    out.draw_format(FORMAT_INFO[pattern])
+    out
+}
+
+/// The first mask with the lowest penalty.
+priv fn Canvas.best_mask(c: Canvas) -> Canvas {
+    let best = c.masked(0)
+    let lowest = best.penalty()
+    for pattern in 1u64..8 {
+        let candidate = c.masked(pattern)
+        let score = candidate.penalty()
+        if score < lowest {
+            lowest = score
+            best = candidate
+        }
+    }
+    best
+}
+
+/// The crate scores in `u16` and wraps in release builds, so large codes must wrap the same way.
+@overflow(wrap)
+priv fn Canvas.penalty(c: Canvas) -> u16 {
+    let score: u16 = c.runs(true) + c.runs(false) + c.blocks() + c.finders(true) + c.finders(false)
+    let dark: u64 = 0
+    for module in c.modules { dark += (module & DARK).to_u64() }
+    let ratio = dark * 200 / c.modules.len()
+    score + distance(ratio, 100).to_u16()
+}
+
+priv fn Canvas.dark_along(c: Canvas, horizontal: bool, line: u64, at: u64) -> bool {
+    if horizontal { c.is_dark(at, line) } else { c.is_dark(line, at) }
+}
+
+@overflow(wrap)
+priv fn Canvas.runs(c: Canvas, horizontal: bool) -> u16 {
+    let score: u16 = 0
+    for line in 0..c.width {
+        let previous = false
+        let run: u16 = 0
+        for at in 0..c.width {
+            let dark = c.dark_along(horizontal, line, at)
+            if run > 0 && dark == previous {
+                run += 1
+                continue
+            }
+            if run >= 5 { score += run - 2 }
+            previous = dark
+            run = 1
+        }
+        if run >= 5 { score += run - 2 }
+    }
+    score
+}
+
+@overflow(wrap)
+priv fn Canvas.blocks(c: Canvas) -> u16 {
+    let score: u16 = 0
+    for x in 0..c.width - 1 {
+        for y in 0..c.width - 1 {
+            let dark = c.is_dark(x, y)
+            if dark == c.is_dark(x + 1, y) && dark == c.is_dark(x, y + 1) && dark == c.is_dark(x + 1, y + 1) {
+                score += 3
+            }
+        }
+    }
+    score
+}
+
+/// Finder lookalikes with four clear modules on a side, less the three real ones.
+@overflow(wrap)
+priv fn Canvas.finders(c: Canvas, horizontal: bool) -> u16 {
+    let score: u16 = 0
+    for line in 0..c.width {
+        for start in 0..c.width - 6 {
+            let matches = for k in 0u64..7 {
+                if c.dark_along(horizontal, line, start + k) != (k != 1 && k != 5) { break false }
+            } else { true }
+            if !matches { continue }
+            let before = false
+            for k in (if start >= 4 { start - 4 } else { 0 })..start {
+                if c.dark_along(horizontal, line, k) { before = true }
+            }
+            let after = false
+            for k in start + 7..std.num.min<u64>(start + 11, c.width) {
+                if c.dark_along(horizontal, line, k) { after = true }
+            }
+            if !before || !after { score += 40 }
+        }
+    }
+    score - 360
+}

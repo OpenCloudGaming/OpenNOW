@@ -1,0 +1,159 @@
+/// The text form, byte for byte as str0m writes it.
+namespace webrtc.sdp
+
+/// The str0m release this ports; it is part of the `o=` line.
+priv const VERSION: str = "0.23.0"
+
+impl std.Show for Sdp {
+    fn show(x: Sdp, mut s: str) {
+        s.push("${x.session}")
+        for m in x.media_lines { s.push("$m") }
+    }
+}
+
+impl std.Show for Bandwidth { fn show(x: Bandwidth, mut s: str) { s.push("b=${x.typ}:${x.val}\r\n") } }
+
+impl std.Show for Session {
+    fn show(x: Session, mut s: str) {
+        s.push("v=0\r\no=str0m-$VERSION ${x.id} 2 IN IP4 0.0.0.0\r\ns=-\r\n")
+        if x.bw is .Some(bw) { s.push("$bw") }
+        s.push("t=0 0\r\n")
+        for a in x.attrs { s.push("$a") }
+    }
+}
+
+impl std.Show for SessionAttribute {
+    fn show(x: SessionAttribute, mut s: str) {
+        match x {
+            .Group { typ, mids } => {
+                s.push("a=group:$typ ")
+                push_list(mids, " ", mut s)
+            }
+            .AllowMixedExts => { s.push("a=extmap-allow-mixed") }
+            .MsidSemantic { semantic, stream_ids } => {
+                s.push("a=msid-semantic: $semantic ")
+                push_list(stream_ids, " ", mut s)
+            }
+            .IceLite => { s.push("a=ice-lite") }
+            .IceUfrag(v) => { s.push("a=ice-ufrag:$v") }
+            .IcePwd(v) => { s.push("a=ice-pwd:$v") }
+            .IceOptions(v) => { s.push("a=ice-options:$v") }
+            .Fingerprint(v) => { s.push("a=fingerprint:$v") }
+            .Setup(v) => { s.push("a=setup:$v") }
+            .Candidate(c) => { s.push("a=${c.to_sdp_string()}") }
+            .EndOfCandidates => { s.push("a=end-of-candidates") }
+            .Unused(v) => { s.push("a=$v") }
+        }
+        s.push("\r\n")
+    }
+}
+
+priv fn push_list<T: std.Show>(xs: Vec<T>, separator: str, mut s: str) {
+    for i in 0..xs.len() {
+        if i > 0 { s.push(separator) }
+        s.push("${xs[i]}")
+    }
+}
+
+impl std.Show for MediaType {
+    fn show(x: MediaType, mut s: str) {
+        s.push(match x { .Audio => "audio", .Video => "video", .Application => "application", .Unknown(v) => v })
+    }
+}
+
+impl std.Show for Proto {
+    fn show(x: Proto, mut s: str) { s.push(match x { .Srtp => "UDP/TLS/RTP/SAVPF", .Sctp => "UDP/DTLS/SCTP" }) }
+}
+
+impl std.Show for MediaLine {
+    fn show(x: MediaLine, mut s: str) {
+        let port = if x.disabled { "0" } else { "9" }
+        s.push("m=${x.typ} $port ${x.proto} ")
+        if x.typ.is_channel() { s.push("webrtc-datachannel") } else { push_list(x.pts, " ", mut s) }
+        s.push("\r\nc=IN IP4 0.0.0.0\r\n")
+        if x.bw is .Some(bw) { s.push("$bw") }
+        for a in x.attrs { s.push("$a") }
+    }
+}
+
+impl std.Show for RestrictionId {
+    fn show(x: RestrictionId, mut s: str) {
+        if !x.active { s.push("~") }
+        s.push(x.id)
+    }
+}
+
+impl std.Show for SimulcastLayer { fn show(x: SimulcastLayer, mut s: str) { s.push("${x.restriction_id}") } }
+
+/// Writes nothing for an `a=fmtp` without values and for simulcast by munging.
+impl std.Show for MediaAttribute {
+    fn show(x: MediaAttribute, mut s: str) {
+        match x {
+            .Rtcp(v) => { s.push("a=rtcp:$v") }
+            .IceUfrag(v) => { s.push("a=ice-ufrag:$v") }
+            .IcePwd(v) => { s.push("a=ice-pwd:$v") }
+            .IceOptions(v) => { s.push("a=ice-options:$v") }
+            .Fingerprint(v) => { s.push("a=fingerprint:$v") }
+            .Setup(v) => { s.push("a=setup:$v") }
+            .Mid(v) => { s.push("a=mid:$v") }
+            .SctpPort(v) => { s.push("a=sctp-port:$v") }
+            .MaxMessageSize(v) => { s.push("a=max-message-size:$v") }
+            .SctpInit(v) => { s.push("a=sctp-init:$v") }
+            .ExtMap { id, ext } => { s.push("a=extmap:$id ${ext.as_uri()}") }
+            .RecvOnly => { s.push("a=recvonly") }
+            .SendRecv => { s.push("a=sendrecv") }
+            .SendOnly => { s.push("a=sendonly") }
+            .Inactive => { s.push("a=inactive") }
+            .Msid(v) => { s.push("a=msid:${v.stream_id} ${v.track_id}") }
+            .RtcpMux => { s.push("a=rtcp-mux") }
+            .RtcpMuxOnly => { s.push("a=rtcp-mux-only") }
+            .RtcpRsize => { s.push("a=rtcp-rsize") }
+            .Candidate(c) => { s.push("a=${c.to_sdp_string()}") }
+            .EndOfCandidates => { s.push("a=end-of-candidates") }
+            .RtpMap { pt, value } => {
+                s.push("a=rtpmap:$pt ${value.codec}/${value.clock_rate}")
+                if value.channels is .Some(n) { s.push("/$n") }
+            }
+            .RtcpFb { pt, value } => { s.push("a=rtcp-fb:$pt $value") }
+            .Fmtp { pt, values } => {
+                if values.is_empty() { return }
+                s.push("a=fmtp:$pt ")
+                push_list(values, ";", mut s)
+            }
+            .Rid { id, send, pt, restriction } => {
+                s.push("a=rid:${id.id} ")
+                s.push(if send { "send" } else { "recv" })
+                if !pt.is_empty() {
+                    s.push(" pt=")
+                    push_list(pt, ",", mut s)
+                }
+                for i in 0..restriction.len() {
+                    s.push(if i == 0 && pt.is_empty() { " " } else { ";" })
+                    s.push("${restriction[i].0}=${restriction[i].1}")
+                }
+            }
+            .Simulcast(v) => {
+                assert !v.send.is_empty() || !v.recv.is_empty()
+                if v.is_munged { return }
+                s.push("a=simulcast:")
+                if !v.send.is_empty() {
+                    s.push("send ")
+                    push_list(v.send, ";", mut s)
+                }
+                if !v.recv.is_empty() {
+                    s.push(if v.send.is_empty() { "recv " } else { " recv " })
+                    push_list(v.recv, ";", mut s)
+                }
+            }
+            .SsrcGroup { semantics, ssrcs } => {
+                s.push("a=ssrc-group:$semantics ")
+                push_list(ssrcs, " ", mut s)
+            }
+            .Ssrc { ssrc, attr, value } => { s.push("a=ssrc:$ssrc $attr:$value") }
+            .Unused(v) => { s.push("a=$v") }
+        }
+        s.push("\r\n")
+    }
+}
+
+pub fn Sdp.to_text(x: Sdp) -> str { "$x" }

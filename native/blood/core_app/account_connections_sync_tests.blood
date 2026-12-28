@@ -1,0 +1,117 @@
+namespace core_app.account_connections
+
+test "account discovery posts a JSON GraphQL document" {
+    provide { Machine, Account.Same } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = server.url()
+        let known = definitions("STEAM", SYNCING)
+        let context = AccountContext { client, auth, generation: 1, graphql: url, als: url, definitions: known, requests }
+        scope {
+            let serving = fork { server.answer(1) { _ => reply(200, account("2026-09-14T00:00:00Z", "SYNC_SUCCESS")) } }
+            let listed = try service.list(context)
+            let seen = std.tasks.Task.join_ok(move serving)
+            assert seen.len() == 1
+            assert seen[0].starts_with("POST / HTTP/1.1\r\n")
+            assert std.text.ascii_lower_str(seen[0]).contains("\r\ncontent-type: application/json\r\n")
+            assert seen[0].contains("authorization: GFNJWT test-access\r\n")
+            assert json(base.fixture.body_of(seen[0])) == core_app.json.Object.new().with("query", core_app.json.string(USER_ACCOUNT_QUERY)).into_value()
+            let .Ok(result) = listed else { assert false; return }
+            assert result.index("subscriptions").to_value() == json(r#"[{"id":"store-subscription"}]"#)
+        }
+    }
+}
+
+priv fn phase_of(outcome: Result<core_app.json.Value, core_gfn.gfn.ServiceError>) -> str {
+    match outcome { .Ok(value) => value.index("phase").str_or(""), .Err(error) => error.code.clone() }
+}
+
+test "sync acceptance requires a new remote success then a library acknowledgement" {
+    provide { Machine, Account.Same } {
+        let server = base.fixture.Server.new()?
+        defer base.fixture.Server.release(move server)
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = server.url()
+        let known = definitions("STEAM", SYNCING)
+        let context = AccountContext { client, auth, generation: 4, graphql: url, als: url, definitions: known, requests }
+        let served = std.sync.Atomic.new(0u64)
+        scope {
+            let serving = fork { server.answer(4) { _ =>
+                let index = served.fetch_add(1, .AcqRel)
+                if index == 1 { reply(202, "{}") } else { reply(200, account(if index == 3 { "2026-09-14T01:00:00Z" } else { "2026-09-14T00:00:00Z" }, "SYNC_SUCCESS")) }
+            } }
+            let provider = json(r#"{"provider":"STEAM"}"#)
+            let started = try service.sync(provider, context)
+            let again = try service.sync(provider, context)
+            let id = match started { .Ok(value) => value.index("operationId").str_or(""), .Err(_) => "" }
+            let params = json(r#"{"operationId":"ID"}"#.replace("ID", id))
+            let early = phase_of(try service.sync_status(params, context))
+            let polled: Vec<str> = []
+            for _ in 0..2u64 {
+                service.syncs.with { operations => for i in 0..operations.len() { operations[i].next_poll_ns = std.sys.Clock.now() } }
+                polled.push(phase_of(try service.sync_status(params, context)))
+            }
+            let seen = std.tasks.Task.join_ok(move serving)
+            assert phase_of(started) == "waiting_remote"
+            assert !id.is_empty()
+            let .Ok(same) = again else { assert false; return }
+            assert same.index("operationId").is_str(id)
+            assert early == "waiting_remote"
+            assert polled == ["waiting_remote", "refreshing_library"]
+            assert seen.len() == 4
+            assert seen[1].starts_with("POST /sync/STEAM ")
+            for i in [0u64, 2, 3] { assert seen[i].contains("userAccount") }
+            assert (try service.invalidate_sync(id, { => .Ok(()) })) == .Ok(true)
+            assert (try service.invalidate_sync(id, { => .Err(core_gfn.gfn.ServiceError.invalid("duplicate invalidation")) })) == .Ok(false)
+            assert phase_of(try service.sync_status(json(r#"{"operationId":"ID","libraryRefreshed":true}"#.replace("ID", id)), context)) == "complete"
+        }
+    }
+}
+
+/// An hour ahead: the clock counts from boot, so on a machine that just started nothing is two minutes old.
+priv layer AnHourOn: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + 3600 * SECOND_NS }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "observation timeout, cancel and scope rejection send no requests" {
+    provide { Machine, Account.Same, AnHourOn } {
+        let client = direct()?
+        defer base.http.Client.release(move client)
+        let requests = core_gfn.store_requests.StoreRequests.new()
+        defer core_gfn.store_requests.StoreRequests.release(move requests)
+        let service = AccountConnectionsService.new()
+        defer AccountConnectionsService.release(move service)
+        let auth = auth_fixture("account-a")
+        let url = "http://127.0.0.1:1"
+        let known = json("{}")
+        let context = AccountContext { client, auth, generation: 4, graphql: url, als: url, definitions: known, requests }
+        let now = std.sys.Clock.now()
+        service.syncs.with { operations => operations.push(SyncOperation {
+            id: "fixture", provider: "STEAM", scope: scope_of(context), baseline: json("{}"), phase: "waiting_remote"
+            started_ns: now - 121 * SECOND_NS, next_poll_ns: now, message: "", invalidated: false
+        }) }
+        let params = json(r#"{"operationId":"fixture"}"#)
+        assert phase_of(try service.sync_status(params, context)) == "timed_out"
+        assert phase_of(try service.sync_status(json(r#"{"operationId":"fixture","cancelObservation":true}"#), context)) == "cancelled_observation"
+        let later = AccountContext { client, auth, generation: 5, graphql: url, als: url, definitions: known, requests }
+        assert phase_of(try service.sync_status(params, later)) == "stale_account"
+        service.cancel_pending()
+        assert (try service.sync_status(params, later)).is_err()
+    }
+}

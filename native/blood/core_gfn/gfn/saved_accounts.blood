@@ -1,0 +1,210 @@
+/// Signing out, switching between saved accounts and their PINs.
+namespace core_gfn.gfn
+
+priv fn store_error(message: str) -> ServiceError { ServiceError.new("credential_store_error", message) }
+
+priv fn profile_error(message: str) -> ServiceError { ServiceError.new("profile_storage_error", message) }
+
+/// Abandons sign-ins, renewals, store links and syncs in progress; with `clear_session`, forgets the current one too.
+priv fn invalidate_work(a: Accounts, clear_session: bool) {
+    a.connections.cancel_pending()
+    a.state.with { s =>
+        s.attempt = .None
+        s.login_generation += 1
+        s.generation += 1
+        s.refresh_retry_ns = .None
+        s.restore_attempted = true
+        if clear_session {
+            s.session = .None
+            s.persistence = "none"
+            s.keeps_sign_in = false
+        }
+    }
+}
+
+priv fn current_session(a: Accounts) -> Option<AuthSession> { a.state.with { s => s.session.clone() } }
+
+/// Revokes the sign-in at NVIDIA while `deadline_ns` allows, and always removes what is saved here.
+priv fn Accounts.cleanup_account(a: Accounts, user_id: str, session: Option<AuthSession>, deadline_ns: u64) -> core_app.json.Value needs { AccountWork } {
+    let now = std.sys.Clock.now()
+    let remote: str = match session {
+        .Some(found) => if now >= deadline_ns { "not_attempted" } else if a.api.revoke(found, deadline_ns - now) { "complete" } else { "failed" }
+        .None => "not_attempted"
+    }
+    let vault_done = (try a.vault.remove(user_id)).is_ok()
+    let profile_done = (try a.profiles.forget(user_id)).is_ok()
+    core_app.json.Object.new()
+        .with("remoteRevoke", core_app.json.string(remote))
+        .with("localCleanup", core_app.json.string(if vault_done && profile_done { "complete" } else { "pending" }))
+        .into_value()
+}
+
+/// Continues with the next saved account that has no PIN, if any.
+priv fn Accounts.restore_next(a: Accounts) needs { AccountWork } {
+    let saved: Option<AuthSession> = match try a.vault.load_active() { .Ok(found) => found.clone(), .Err(_) => .None }
+    let next = without_pin(a, saved)
+    let persistence: str = match next { .Some(session) => a.vault.persistence_state(session), .None => "none" }
+    a.state.with { s =>
+        s.persistence = persistence.clone()
+        s.keeps_sign_in = next.is_some()
+        s.session = next.clone()
+    }
+}
+
+priv fn Accounts.signed_out(a: Accounts, session: Option<AuthSession>, move cleanup: core_app.json.Value) -> core_app.json.Value {
+    let result = envelope(a, session, .Null)
+    result.set("ok", core_app.json.bool(true))
+    result.set("cleanup", move cleanup)
+    result
+}
+
+/// Signs the current account out and continues with the next saved one.
+pub fn Accounts.logout(a: Accounts) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    a.operation.with { _ =>
+        core_app.requests.check()?
+        let session = current_session(a)
+        invalidate_work(a, true)
+        let cleanup: core_app.json.Value = match session {
+            .Some(found) => a.cleanup_account(found.user.user_id, session, std.sys.Clock.now() + REVOKE_BUDGET_NS)
+            .None => .Null
+        }
+        a.restore_next()
+        a.signed_out(current_session(a), move cleanup)
+    }
+}
+
+/// Signs every account out. All of them share five seconds for telling NVIDIA.
+pub fn Accounts.logout_all(a: Accounts) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    a.operation.with { _ =>
+        core_app.requests.check()?
+        let active = current_session(a)
+        invalidate_work(a, true)
+        let deadline_ns = std.sys.Clock.now() + REVOKE_BUDGET_NS
+        let ids: Vec<str> = []
+        let listed: Vec<core_app.json.Value> = match try a.vault.list() { .Ok(found) => found.clone(), .Err(_) => [] }
+        for account in listed { if account.index("userId").as_str() is .Some(id) { ids.push(id.to_owned()) } }
+        if active is .Some(session) { if !ids.contains(session.user.user_id) { ids.push(session.user.user_id.clone()) } }
+        let cleanup: Vec<core_app.json.Value> = []
+        for id in ids { cleanup.push(a.cleanup_account(id, a.session_of(active, id), deadline_ns)) }
+        let vault_done = (try a.vault.remove_all()).is_ok()
+        let profiles_done = (try a.profiles.forget_all()).is_ok()
+        let result = a.signed_out(.None, core_app.json.array(move cleanup))
+        result.set("localCleanup", core_app.json.string(if vault_done && profiles_done { "complete" } else { "pending" }))
+        result
+    }
+}
+
+/// `active` when it belongs to `user_id`, else that account's saved session.
+priv fn Accounts.session_of(a: Accounts, active: Option<AuthSession>, user_id: str) -> Option<AuthSession> needs { AccountWork } {
+    if active is .Some(session) { if session.user.user_id == user_id { return .Some(session.clone()) } }
+    match try a.vault.load(user_id) { .Ok(found) => found.clone(), .Err(_) => .None }
+}
+
+/// The saved accounts with the name of their provider and whether a PIN protects them.
+pub fn Accounts.saved_accounts(a: Accounts) -> core_app.json.Value needs { std.sys.Fs } fails { ServiceError } {
+    let accounts = match try a.vault.list() { .Ok(found) => found.clone(), .Err(e) => fail store_error(e.message) }
+    let (active, providers, generation) = a.state.with { s =>
+        let user: Option<str> = match s.session { .Some(session) => .Some(session.user.user_id.clone()), .None => .None }
+        (user, s.providers.clone(), s.generation)
+    }
+    let listed: Vec<core_app.json.Value> = []
+    for account in accounts {
+        let entry = account.clone()
+        entry.set("hasPin", core_app.json.bool(a.profiles.has_pin(account.index("userId").str_or(""))))
+        let code = account.index("providerCode").str_or("")
+        if code.is_empty() { code = "NVIDIA" }
+        let label: Option<str> = match account.index("providerName").as_str() { .Some(name) => .Some(name.to_owned()), .None => .None }
+        if label.is_none() {
+            for provider in providers {
+                if provider.code == code {
+                    label = .Some(provider.display_name.clone())
+                    break
+                }
+            }
+        }
+        entry.set("providerName", core_app.json.string(provider_display_name(code, label) ?? code))
+        entry.set("alliance", core_app.json.bool(is_alliance_provider(code)))
+        listed.push(move entry)
+    }
+    core_app.json.Object.new()
+        .with("accounts", core_app.json.array(move listed))
+        .with("activeUserId", core_app.json.opt_string(active))
+        .with("generation", core_app.json.u64(generation))
+        .into_value()
+}
+
+/// Makes a saved account the current one, after its PIN if it has one.
+pub fn Accounts.switch_account(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    a.operation.with { _ => a.switch_locked(params)? }
+}
+
+priv fn Accounts.switch_locked(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    core_app.requests.check()?
+    let user_id = required_param(params, "userId")?
+    if a.profiles.has_pin(user_id) {
+        let verification = match try a.profiles.verify(user_id, params.index("pin").str_or("")) { .Ok(found) => found.clone(), .Err(e) => fail profile_error(e.message) }
+        if !verification.index("ok").is_true() {
+            if verification.index("reason").is_str("locked_out") { fail ServiceError.new("profile_pin_locked", "Profile PIN is temporarily locked") }
+            fail ServiceError.new("profile_pin_required", "Profile PIN is required or incorrect")
+        }
+    }
+    let saved = match try a.vault.load(user_id) { .Ok(found) => found.clone(), .Err(e) => fail store_error(e.message) }
+    let .Some(session) = saved else { fail ServiceError.new("saved_account_not_found", "Saved account not found") }
+    if session.user.user_id != user_id { fail ServiceError.new("session_identity_mismatch", "Saved session did not match the selected account") }
+    if (try a.vault.set_active(user_id)) is .Err(e) { fail store_error(e.message) }
+    let persistence = a.vault.persistence_state(session)
+    a.state.with { s =>
+        s.persistence = persistence.clone()
+        s.keeps_sign_in = true
+        s.session = .Some(session.clone())
+    }
+    invalidate_work(a, false)
+    session_locked(a)
+}
+
+/// Signs one saved account out, whether or not it is the current one.
+pub fn Accounts.remove_account(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    a.operation.with { _ =>
+        core_app.requests.check()?
+        let user_id = required_param(params, "userId")?
+        let active = current_session(a)
+        let was_active = match active { .Some(session) => session.user.user_id == user_id, .None => false }
+        let selected = a.session_of(active, user_id)
+        invalidate_work(a, was_active)
+        let cleanup = a.cleanup_account(user_id, selected, std.sys.Clock.now() + REVOKE_BUDGET_NS)
+        if was_active { a.restore_next() }
+        a.signed_out(current_session(a), move cleanup)
+    }
+}
+
+/// The account a PIN request names, else the current one.
+priv fn Accounts.profile_user(a: Accounts, params: core_app.json.Value) -> str fails { ServiceError } {
+    let named = params.index("userId").str_or("")
+    if !named.is_empty() { return named }
+    match current_session(a) {
+        .Some(session) => session.user.user_id.clone()
+        .None => fail ServiceError.new("authentication_required", "Sign in to manage a profile PIN")
+    }
+}
+
+pub fn Accounts.pin_status(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { std.sys.Clock } fails { ServiceError } {
+    a.profiles.status(a.profile_user(params)?)
+}
+
+pub fn Accounts.set_pin(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let user_id = a.profile_user(params)?
+    let pin = required_param(params, "pin")?
+    let current: Option<str> = match params.index("currentPin").as_str() { .Some(text) => .Some(text.to_owned()), .None => .None }
+    match try a.profiles.set_pin(user_id, pin, current) { .Ok(result) => result.clone(), .Err(e) => fail profile_error(e.message) }
+}
+
+pub fn Accounts.clear_pin(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let user_id = a.profile_user(params)?
+    let pin = required_param(params, "currentPin")?
+    match try a.profiles.clear_pin(user_id, pin) { .Ok(result) => result.clone(), .Err(e) => fail profile_error(e.message) }
+}
+
+pub fn Accounts.verify_pin(a: Accounts, params: core_app.json.Value) -> core_app.json.Value needs { AccountWork } fails { ServiceError } {
+    let user_id = a.profile_user(params)?
+    match try a.profiles.verify(user_id, params.index("pin").str_or("")) { .Ok(result) => result.clone(), .Err(e) => fail profile_error(e.message) }
+}

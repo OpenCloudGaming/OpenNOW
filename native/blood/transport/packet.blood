@@ -1,0 +1,147 @@
+/// RTP and NVIDIA "GS" video header parsing.
+namespace transport
+
+pub const RTP_FIXED_HEADER_LEN: u64 = 12
+pub const NV_VIDEO_PACKET_LEN: u64 = 16
+pub const GS_VIDEO_EXTENSION_PROFILE: u16 = 0x4753
+pub const STREAM_PACKET_INDEX_MASK: u32 = 0x00ff_ffff
+pub const FLAG_CONTAINS_PIC_DATA: u8 = 0x01
+pub const FLAG_EOF: u8 = 0x02
+pub const FLAG_SOF: u8 = 0x04
+
+@derive(Copy)
+pub struct RtpHeader {
+    pub payload_type: u8
+    pub sequence_number: u16
+    pub timestamp: u32
+    pub ssrc: u32
+    pub payload_offset: u64
+    pub has_padding: bool
+    pub gs_video_header: Option<[u8; 16]>
+}
+
+pub fn RtpHeader.parse(packet: [u8]) -> RtpHeader fails { RtpParseError } {
+    if packet.len() < RTP_FIXED_HEADER_LEN { fail .TooShort }
+    let first = packet[0]
+    if first >> 6 != 2 { fail .InvalidVersion }
+    let csrc_count = (first & 0x0f).to_u64()
+    let payload_offset = RTP_FIXED_HEADER_LEN + csrc_count * 4
+    if packet.len() < payload_offset { fail .InvalidCsrcLength }
+    let gs_video_header: Option<[u8; 16]> = .None
+    if first & 0x10 != 0 {
+        if packet.len() < payload_offset + 4 { fail .InvalidExtensionLength }
+        let profile = std.bytes.load_u16_be(packet, payload_offset)
+        let words = std.bytes.load_u16_be(packet, payload_offset + 2)
+        let extension_end = payload_offset + words.to_u64() * 4 + 4
+        if packet.len() < extension_end { fail .InvalidExtensionLength }
+        if profile == GS_VIDEO_EXTENSION_PROFILE {
+            if words.to_u64() * 4 != NV_VIDEO_PACKET_LEN { fail .InvalidExtensionLength }
+            let body = packet[payload_offset + 4..extension_end]
+            let copy: [u8; 16] = [0; 16]
+            for i in 0..NV_VIDEO_PACKET_LEN { copy[i] = body[i] }
+            gs_video_header = .Some(copy)
+        }
+        payload_offset = extension_end
+    }
+    RtpHeader {
+        payload_type: packet[1] & 0x7f
+        sequence_number: std.bytes.load_u16_be(packet, 2)
+        timestamp: std.bytes.load_u32_be(packet, 4)
+        ssrc: std.bytes.load_u32_be(packet, 8)
+        payload_offset
+        has_padding: first & 0x20 != 0
+        gs_video_header
+    }
+}
+
+pub fn RtpHeader.payload(h: RtpHeader, packet: [u8]) -> [u8] from { packet } fails { RtpParseError } {
+    if packet.len() < h.payload_offset { fail .TooShort }
+    let end = packet.len()
+    if h.has_padding {
+        if end == 0 { fail .InvalidPadding }
+        let padding = packet[end - 1].to_u64()
+        if padding == 0 || padding > end - h.payload_offset { fail .InvalidPadding }
+        end -= padding
+    }
+    packet[h.payload_offset..end]
+}
+
+@derive(Copy)
+pub struct NvVideoPacket {
+    pub stream_packet_index: u32
+    pub frame_index: u32
+    pub flags: u8
+    pub fec_current_block: u8
+    pub fec_last_block: u8
+    pub is_fec: bool
+}
+
+pub fn NvVideoPacket.parse(header: RtpHeader) -> NvVideoPacket fails { RtpParseError } {
+    let .Some(extension) = header.gs_video_header else { fail .MissingNvVideoHeader }
+    let packet_word = std.bytes.load_u32_le(extension, 0)
+    let flags_word = std.bytes.load_u32_le(extension, 8)
+    let fec_word = std.bytes.load_u32_le(extension, 12)
+    let multi_fec_blocks = extension[11]
+    let fec_percentage = (fec_word >> 4) & 0xff
+    let fec_index = (fec_word >> 12) & 0x3ff
+    let fec_source_packets = (fec_word >> 22) & 0x3ff
+    NvVideoPacket {
+        stream_packet_index: (packet_word >> 8) & STREAM_PACKET_INDEX_MASK
+        frame_index: std.bytes.load_u32_le(extension, 4)
+        flags: (flags_word & 0x0f).to_u8()
+        fec_current_block: (multi_fec_blocks >> 4) & 0x03
+        fec_last_block: (multi_fec_blocks >> 6) & 0x03
+        is_fec: fec_percentage != 0 && fec_index >= fec_source_packets
+    }
+}
+
+pub fn NvVideoPacket.is_start_of_frame(p: NvVideoPacket) -> bool {
+    p.flags & FLAG_SOF != 0 && p.fec_current_block == 0
+}
+
+pub fn NvVideoPacket.is_end_of_frame(p: NvVideoPacket) -> bool {
+    p.flags & FLAG_EOF != 0 && p.fec_current_block == p.fec_last_block
+}
+
+@derive(Copy, Eq)
+pub enum RtpPacketOrigin {
+    Authenticated
+    RecoveredData
+}
+
+pub struct RtpPacket {
+    pub index: u64
+    pub header: RtpHeader
+    pub plaintext: Vec<u8>
+    pub origin: RtpPacketOrigin
+}
+
+@derive(Copy, Eq)
+pub struct FecPacketLayout {
+    pub frame_index: u32
+    pub block_index: u8
+    pub last_block_index: u8
+    pub shard_index: u64
+    pub data_shards: u64
+    pub parity_shards: u64
+}
+
+pub fn FecPacketLayout.from_header(header: RtpHeader) -> Option<FecPacketLayout> {
+    let .Some(extension) = header.gs_video_header else { return .None }
+    let fec_word = std.bytes.load_u32_le(extension, 12)
+    let repair_percent = ((fec_word >> 4) & 0xff).to_u64()
+    let shard_index = ((fec_word >> 12) & 0x3ff).to_u64()
+    let data_shards = ((fec_word >> 22) & 0x3ff).to_u64()
+    if data_shards == 0 || repair_percent == 0 { return .None }
+    let parity_shards = (data_shards * repair_percent + 99) / 100
+    let total_shards = data_shards + parity_shards
+    if parity_shards == 0 || shard_index >= total_shards || total_shards > 1023 { return .None }
+    .Some(FecPacketLayout {
+        frame_index: std.bytes.load_u32_le(extension, 4)
+        block_index: (extension[11] >> 4) & 0x03
+        last_block_index: (extension[11] >> 6) & 0x03
+        shard_index
+        data_shards
+        parity_shards
+    })
+}

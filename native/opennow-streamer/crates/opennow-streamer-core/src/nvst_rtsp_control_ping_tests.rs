@@ -318,7 +318,8 @@ fn unanswered_websocket_ping_does_not_end_the_session() {
     let second = client_ping(&mut server);
     server.send(Message::Pong(vec![0; 8].into())).unwrap();
     assert_ne!(first, second);
-    assert_eq!(ping.ping_ms(Instant::now()), None);
+    // The peer never answered, so the round trip comes from TCP where the system reports it.
+    assert_eq!(ping.ping_ms(Instant::now()).is_some(), cfg!(windows));
     assert!(!active.worker.as_ref().unwrap().is_finished());
     let shutdown = thread::spawn(move || active.shutdown());
     assert!(matches!(server.read().unwrap(), Message::Close(_)));

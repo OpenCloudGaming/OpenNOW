@@ -1,0 +1,274 @@
+namespace webrtc.sctp
+
+priv const START: u64 = 1_000_000_000
+
+priv fn endpoint(tag: u32) -> RtcSctp {
+    RtcSctp.with_secrets(1200, webrtc.sctp.proto.Secrets { tag, initial_tsn: tag, cookie: Vec.filled(32, tag.to_u8()) })
+}
+
+priv fn deliver(mut to: RtcSctp, packets: std.VecDeque<Vec<u8>>, mut wire: Vec<u8>) needs { webrtc.Native } {
+    for i in 0..packets.len() {
+        if packets.get(i) is .Some(raw) {
+            to.handle_input(START, raw[..])
+            wire.push_bytes(raw[..])
+        }
+    }
+}
+
+/// Polls `from` until it has nothing left, and gives its packets to `to`. Returns their bytes.
+priv fn pump(mut from: RtcSctp, mut to: RtcSctp) -> Vec<u8> needs { webrtc.Native } {
+    let wire: Vec<u8> = []
+    while from.poll() is .Some(e) { if e is .Transmit(packets) { deliver(mut to, packets, mut wire) } }
+    wire
+}
+
+/// As [[pump]], but leaves the events where they are.
+priv fn pump_packets(mut from: RtcSctp, mut to: RtcSctp) needs { webrtc.Native } {
+    let wire: Vec<u8> = []
+    while from.assoc[0].poll_transmit(START) is .Some(packets) { deliver(mut to, packets, mut wire) }
+}
+
+priv struct Both { client: RtcSctp, server: RtcSctp }
+
+priv fn connected() -> Both needs { webrtc.Native } fails { SctpError } {
+    let b = Both { client: endpoint(1), server: endpoint(2) }
+    b.client.init(true, START, .None)?
+    b.server.init(false, START, .None)?
+    for _ in 0u32..4 {
+        let _ = pump(mut b.client, mut b.server)
+        let _ = pump(mut b.server, mut b.client)
+    }
+    assert b.client.state == .Established && b.server.state == .Established
+    b
+}
+
+priv fn await_open(mut s: RtcSctp, id: u16, config: webrtc.channel.ChannelConfig) {
+    s.entries.push(StreamEntry { id, state: .AwaitOpen, config: .Some(config.clone()) })
+}
+
+test "a stream that never becomes free is closed after the deadline" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        b.client.assoc[0].open_stream(0) catch { _ => { assert false } }
+        await_open(mut b.client, 0, webrtc.channel.ChannelConfig { label: "test" })
+        assert b.client.poll().is_none()
+        assert b.client.poll_timeout() == .Some(START + STREAM_OPEN_RETRY_INTERVAL)
+        b.client.handle_timeout(START + STREAM_OPEN_TIMEOUT + webrtc.NS_PER_SEC)
+        let closed = match b.client.poll() { .Some(e) => match e { .Close { id, reset_pending: _ } => id == 0, _ => false }, .None => false }
+        assert closed
+        assert b.client.entries[0].state == .Closed
+    }
+}
+
+test "a replacement is not open while the old stream exists" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        b.client.assoc[0].open_stream(0) catch { _ => { assert false } }
+        b.client.assoc[0].close_stream(0) catch { _ => { assert false } }
+        await_open(mut b.client, 0, webrtc.channel.ChannelConfig { label: "replacement", negotiated: .Some(0) })
+        for _ in 0u32..10 {
+            match b.client.poll() {
+                .Some(e) => { assert !(e is .Open { id: _, label: _ }) }
+                .None => { break }
+            }
+        }
+    }
+}
+
+test "a close is reported before the end of its reset" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        let config = webrtc.channel.ChannelConfig { label: "batched-close", negotiated: .Some(0) }
+        b.client.open_stream(0, config.clone())
+        b.server.open_stream(0, config.clone())
+        let opened = match b.client.poll() { .Some(e) => e is .Open { id: _, label: _ }, .None => false }
+        assert opened
+        let _ = pump(mut b.server, mut b.client)
+        assert b.server.is_open(0)
+        b.client.close_stream(0)
+        for _ in 0u32..4 {
+            pump_packets(mut b.client, mut b.server)
+            pump_packets(mut b.server, mut b.client)
+        }
+        let closed = false
+        let reset = false
+        while b.client.poll() is .Some(e) {
+            match e {
+                .Close { id: _, reset_pending: _ } => {
+                    assert !reset
+                    closed = true
+                }
+                .StreamResetComplete(_) => {
+                    assert closed
+                    reset = true
+                }
+                _ => {}
+            }
+        }
+        assert closed && reset
+    }
+}
+
+test "the side that receives a channel uses its reliability" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        b.client.open_stream(0, webrtc.channel.ChannelConfig { ordered: false })
+        let _ = pump(mut b.client, mut b.server)
+        let _ = pump(mut b.server, mut b.client)
+        let payload: [u8] = "from dcep receiver"
+        assert b.server.write(0, true, payload)? == payload.len()
+        let wire = pump(mut b.server, mut b.client)
+        let found = false
+        for at in 15u64..(wire.len() - payload.len() + 1) {
+            if wire[at..at + payload.len()] == payload {
+                found = true
+                assert wire[at - 15] & 0x04 != 0
+            }
+        }
+        assert found
+    }
+}
+
+test "the payload leaves room for DTLS and SCTP" {
+    let overhead = MAX_DTLS_OVERHEAD + SCTP_OVERHEAD
+    assert endpoint(1).max_payload_size.to_u64() == 1200 - overhead
+    let small = RtcSctp.with_secrets(900, webrtc.sctp.proto.Secrets { tag: 1, initial_tsn: 1, cookie: [] })
+    assert small.max_payload_size.to_u64() == 900 - overhead
+}
+
+test "a repeated init goes to the same association" {
+    provide { webrtc.Native } {
+        let b = Both { client: endpoint(1), server: endpoint(2) }
+        b.client.init(true, START, .None)?
+        b.server.init(false, START, .None)?
+        match move b.client.poll() {
+            .Some(e) => {
+                if e is .Transmit(packets) {
+                    let wire: Vec<u8> = []
+                    deliver(mut b.server, packets, mut wire)
+                    deliver(mut b.server, packets, mut wire)
+                }
+            }
+            .None => { assert false }
+        }
+        assert !b.server.assoc[0].is_closing()
+        for _ in 0u32..4 {
+            let _ = pump(mut b.server, mut b.client)
+            let _ = pump(mut b.client, mut b.server)
+        }
+        assert b.client.state == .Established && b.server.state == .Established
+    }
+}
+
+test "nothing is available when more than the limit is buffered" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        b.client.open_stream(0, webrtc.channel.ChannelConfig { negotiated: .Some(0) })
+        while b.client.poll() is .Some(_) {}
+        b.client.assoc[0].max_send_message_size = 256 * 1024
+        let message: Vec<u8> = Vec.filled(100_000, 1)
+        let _ = b.client.write(0, true, message)?
+        assert b.client.available() == MAX_BUFFERED_ACROSS_STREAMS - 100_000
+        let _ = b.client.write(0, true, message)?
+        assert b.client.available() == 0
+    }
+}
+
+test "a write to an unknown stream fails" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        let raw: [u8] = "x"
+        assert (try b.client.write(9, true, raw)).is_err()
+    }
+}
+
+test "channel opens on the wire" {
+    let open = DcepOpen { unordered: true, channel_type: .Timed, priority: 256, reliability_parameter: 10, label: "input", protocol: "p" }
+    let raw = open.write()
+    let head: Vec<u8> = [3, 0x82, 1, 0, 0, 0, 0, 10, 0, 5, 0, 1]
+    assert raw[0..12] == head[..] && raw.len() == 18
+    assert DcepOpen.parse(raw)? == open
+    for n in 0..raw.len() { assert (try DcepOpen.parse(raw[0..n])).is_err() }
+    raw[12] = 0xFF
+    assert (try DcepOpen.parse(raw)).is_err()
+    raw[0] = 2
+    assert (try DcepOpen.parse(raw)).is_err()
+    check_dcep_ack(dcep_ack())?
+    assert (try check_dcep_ack([])).is_err()
+    assert (try check_dcep_ack(head)).is_err()
+    let config = open.to_config()
+    assert !config.ordered && config.reliability == .MaxPacketLifetime(10) && DcepOpen.from_config(config).reliability_parameter == 10
+}
+
+test "a peer that starts again gets a new association" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        let config = webrtc.channel.ChannelConfig { label: "input", negotiated: .Some(0) }
+        b.client.open_stream(0, config.clone())
+        b.server.open_stream(0, config.clone())
+        let _ = pump(mut b.client, mut b.server)
+        let _ = pump(mut b.server, mut b.client)
+        assert b.server.is_open(0)
+        let old: [u8] = "never read"
+        let _ = b.client.write(0, true, old)?
+
+        b.client = endpoint(9)
+        b.client.init(true, START, .None)?
+        // The first INIT and its repetition do no harm until the cookie comes back.
+        match move b.client.poll() {
+            .Some(e) => {
+                if e is .Transmit(packets) {
+                    let wire: Vec<u8> = []
+                    deliver(mut b.server, packets, mut wire)
+                    assert b.server.is_open(0) && b.server.write(0, true, old)? == old.len()
+                    deliver(mut b.server, packets, mut wire)
+                }
+            }
+            .None => { assert false }
+        }
+        let seen: Vec<str> = []
+        for _ in 0u32..4 {
+            while b.server.poll() is .Some(e) {
+                match e {
+                    .Transmit(packets) => {
+                        let wire: Vec<u8> = []
+                        deliver(mut b.client, packets, mut wire)
+                    }
+                    .Restarted => { seen.push("restarted") }
+                    .Close { id, reset_pending } => { seen.push("close $id $reset_pending") }
+                    _ => { seen.push("other") }
+                }
+            }
+            let _ = pump(mut b.client, mut b.server)
+        }
+        assert seen == ["restarted", "close 0 false"]
+        assert b.client.state == .Established && b.server.state == .Established
+
+        b.client.open_stream(0, config.clone())
+        b.server.open_stream(0, config.clone())
+        let _ = pump(mut b.client, mut b.server)
+        let _ = pump(mut b.server, mut b.client)
+        let raw: [u8] = "hello again"
+        let _ = b.client.write(0, true, raw)?
+        let _ = pump_packets(mut b.client, mut b.server)
+        let got = match b.server.poll() { .Some(e) => match e { .Data { id: _, binary: _, data } => data == raw.to_vec(), _ => false }, .None => false }
+        assert got
+    }
+}
+
+test "an empty message arrives as one" {
+    provide { webrtc.Native } {
+        let b = connected()?
+        let config = webrtc.channel.ChannelConfig { negotiated: .Some(0) }
+        b.client.open_stream(0, config.clone())
+        b.server.open_stream(0, config.clone())
+        let _ = pump(mut b.client, mut b.server)
+        let _ = pump(mut b.server, mut b.client)
+        let sizes: Vec<u64> = []
+        let text: [u8] = "ab"
+        for len in [2u64, 0, 1] { assert b.client.write(0, false, text[..len])? == len }
+        pump_packets(mut b.client, mut b.server)
+        while b.server.poll() is .Some(e) { if e is .Data { id: _, binary, data } { if !binary { sizes.push(data.len()) } } }
+        assert sizes == [2, 0, 1]
+    }
+}

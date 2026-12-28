@@ -1,0 +1,500 @@
+/// STUN messages (RFC 5389, with the TURN and ICE attributes).
+namespace webrtc.ice
+
+@derive(Eq)
+pub enum StunError { Parse(str), Io(str) }
+
+impl std.Show for StunError {
+    fn show(x: StunError, mut s: str) {
+        match x {
+            .Parse(msg) => { s.push("STUN parse error: ${msg}") }
+            .Io(msg) => { s.push("STUN io: ${msg}") }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TransId { pub bytes: [u8; 12] }
+
+pub fn TransId.new(mut rng: webrtc.Rng) -> TransId {
+    let bytes: [u8; 12] = [0; 12]
+    rng.fill(mut bytes)
+    TransId { bytes }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Class { Request, Indication, Success, Failure }
+
+@derive(Copy, Eq, Show)
+pub enum Method { Binding, Allocate, Refresh, Send, Data, CreatePermission, ChannelBind, Unknown }
+
+priv fn class_of(typ: u16) -> Class {
+    match typ & 0x0110 { 0x0000 => .Request, 0x0010 => .Indication, 0x0100 => .Success, _ => .Failure }
+}
+
+priv fn class_bits(c: Class) -> u16 {
+    match c { .Request => 0x0000, .Indication => 0x0010, .Success => 0x0100, .Failure => 0x0110 }
+}
+
+priv fn method_of(typ: u16) -> Method {
+    match typ & 0x3EEF {
+        1 => .Binding, 3 => .Allocate, 4 => .Refresh, 6 => .Send, 7 => .Data, 8 => .CreatePermission, 9 => .ChannelBind,
+        _ => .Unknown,
+    }
+}
+
+priv fn method_bits(m: Method) -> Option<u16> {
+    match m {
+        .Binding => .Some(1), .Allocate => .Some(3), .Refresh => .Some(4), .Send => .Some(6), .Data => .Some(7),
+        .CreatePermission => .Some(8), .ChannelBind => .Some(9), .Unknown => .None,
+    }
+}
+
+/// Text attributes are bytes that [[StunMessage.parse]] has checked to be UTF-8.
+pub struct Attributes {
+    pub username: Option<[u8]> = .None
+    pub message_integrity: Option<[u8]> = .None
+    pub error_code: Option<ErrorCode> = .None
+    pub channel_number: Option<u16> = .None
+    pub lifetime: Option<u32> = .None
+    pub xor_peer_address: Option<std.sys.SocketAddr> = .None
+    pub data: Option<[u8]> = .None
+    pub realm: Option<[u8]> = .None
+    pub nonce: Option<[u8]> = .None
+    pub xor_relayed_address: Option<std.sys.SocketAddr> = .None
+    pub xor_mapped_address: Option<std.sys.SocketAddr> = .None
+    /// Read but never written, like `fingerprint` and `network_cost`.
+    pub software: Option<[u8]> = .None
+    pub fingerprint: Option<u32> = .None
+    pub priority: Option<u32> = .None
+    pub use_candidate: bool = false
+    pub ice_controlled: Option<u64> = .None
+    pub ice_controlling: Option<u64> = .None
+    /// Network id and cost.
+    pub network_cost: Option<(u16, u16)> = .None
+}
+
+@derive(Copy)
+pub struct ErrorCode { pub code: u16, pub reason: [u8] }
+
+/// A STUN message that borrows its text and data from the datagram it was read from.
+pub struct StunMessage {
+    pub method: Method
+    pub class: Class
+    pub trans_id: TransId
+    pub attrs: Attributes
+    /// The bytes MESSAGE-INTEGRITY covers, and the header length to hash in place of the one received.
+    priv integrity: [u8]
+    priv integrity_len: u16
+}
+
+/// A parsed message and the addresses it travelled between.
+pub struct StunPacket {
+    pub proto: webrtc.net.Protocol
+    pub source: std.sys.SocketAddr
+    pub destination: std.sys.SocketAddr
+    pub message: StunMessage
+}
+
+priv const MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42]
+priv const HEADER_LEN: u64 = 20
+priv const TLV_LEN: u64 = 4
+priv const INTEGRITY_LEN: u64 = 20
+priv const FINGERPRINT_LEN: u64 = 4
+
+priv const USERNAME: u16 = 0x0006
+priv const MESSAGE_INTEGRITY: u16 = 0x0008
+priv const ERROR_CODE: u16 = 0x0009
+priv const CHANNEL_NUMBER: u16 = 0x000C
+priv const LIFETIME: u16 = 0x000D
+priv const XOR_PEER_ADDRESS: u16 = 0x0012
+priv const DATA: u16 = 0x0013
+priv const REALM: u16 = 0x0014
+priv const NONCE: u16 = 0x0015
+priv const XOR_RELAYED_ADDRESS: u16 = 0x0016
+priv const XOR_MAPPED_ADDRESS: u16 = 0x0020
+priv const SOFTWARE: u16 = 0x0022
+priv const PRIORITY: u16 = 0x0024
+priv const USE_CANDIDATE: u16 = 0x0025
+priv const FINGERPRINT: u16 = 0x8028
+priv const ICE_CONTROLLED: u16 = 0x8029
+priv const ICE_CONTROLLING: u16 = 0x802A
+priv const NETWORK_COST: u16 = 0xC057
+
+/// Reads one datagram. It must hold exactly one message.
+pub fn StunMessage.parse(buf: [u8]) -> StunMessage fails { StunError } {
+    if buf.len() < 4 { fail .Parse("Buffer too short") }
+    let typ = (buf[0].to_u16() & 0x3F) << 8 | buf[1].to_u16()
+    let len = std.bytes.load_u16_be(buf, 2)
+    if len & 3 != 0 { fail .Parse("len is not a multiple of 4") }
+    if len.to_u64() + HEADER_LEN != buf.len() { fail .Parse("STUN length vs UDP packet mismatch") }
+    if buf[4..8] != MAGIC[..] { fail .Parse("magic cookie mismatch") }
+    let class = class_of(typ)
+    let method = method_of(typ)
+    let trans_id = TransId { bytes: [0; 12] }
+    for i in 0..12 { trans_id.bytes[i] = buf[8 + i] }
+
+    let integrity_offset: u64 = 0
+    let attrs = parse_attributes(buf[HEADER_LEN..], trans_id, mut integrity_offset)?
+
+    if method is .Binding && class is .Success {
+        if integrity_offset == 0 { fail .Parse("No message integrity in incoming STUN binding reply") }
+        if attrs.xor_mapped_address.is_none() { fail .Parse("STUN packet missing mapped addr") }
+    } else if method is .Binding && class is .Request {
+        if integrity_offset == 0 { fail .Parse("No message integrity in incoming STUN binding request") }
+        if split_username(attrs.username).is_none() { fail .Parse("STUN packet missing username") }
+        if attrs.priority.is_none() { fail .Parse("STUN packet missing priority") }
+    }
+    let covered = if integrity_offset > 0 { integrity_offset + HEADER_LEN } else { 0 }
+    let integrity_len = if integrity_offset > 0 { integrity_offset + TLV_LEN + INTEGRITY_LEN } else { 0 }
+    StunMessage { method, class, trans_id, attrs: move attrs, integrity: buf[..covered], integrity_len: integrity_len.to_u16() }
+}
+
+/// A message to fill in through `attrs` and write.
+pub fn StunMessage.new(method: Method, class: Class, trans_id: TransId) -> StunMessage {
+    let none: [u8] = []
+    StunMessage { method, class, trans_id, attrs: Attributes {}, integrity: none, integrity_len: 0 }
+}
+
+pub fn StunMessage.binding_request(username: [u8], trans_id: TransId, controlling: bool, tie_breaker: u64, prio: u32, use_candidate: bool) -> StunMessage {
+    let m = StunMessage.new(.Binding, .Request, trans_id)
+    m.attrs.username = .Some(username)
+    m.attrs.priority = .Some(prio)
+    m.attrs.use_candidate = use_candidate
+    if controlling { m.attrs.ice_controlling = .Some(tie_breaker) } else { m.attrs.ice_controlled = .Some(tie_breaker) }
+    m
+}
+
+pub fn StunMessage.binding_reply(trans_id: TransId, mapped_address: std.sys.SocketAddr) -> StunMessage {
+    let m = StunMessage.new(.Binding, .Success, trans_id)
+    m.attrs.xor_mapped_address = .Some(mapped_address)
+    m
+}
+
+pub fn StunMessage.binding_role_conflict_reply(trans_id: TransId) -> StunMessage {
+    let m = StunMessage.new(.Binding, .Failure, trans_id)
+    let reason: view str = "Role Conflict"
+    m.attrs.error_code = .Some(ErrorCode { code: 487, reason })
+    m
+}
+
+/// The receiver's and the sender's ufrag.
+pub fn StunMessage.split_username(m: StunMessage) -> Option<([u8], [u8])> { split_username(m.attrs.username) }
+
+priv fn split_username(username: Option<[u8]>) -> Option<([u8], [u8])> {
+    let .Some(v) = username else { return .None }
+    let colon = std.bytes.find_byte(v, 0, v.len(), ':')
+    if colon + 1 >= v.len() { return .None }
+    .Some((v[..colon], v[colon + 1..]))
+}
+
+/// Whether MESSAGE-INTEGRITY is present and was made with `password`.
+pub fn StunMessage.verify(m: StunMessage, password: [u8]) -> bool needs { webrtc.Native } {
+    let .Some(received) = m.attrs.message_integrity else { return false }
+    if m.integrity.len() < HEADER_LEN { return false }
+    let covered = m.integrity.to_vec()
+    std.bytes.store_u16_be_slice(mut covered, 2, m.integrity_len)
+    base.crypto.constant_time_eq(base.crypto.hmac(.Sha1, password, covered), received)
+}
+
+priv fn pad(len: u64) -> u64 { (4 - len % 4) % 4 }
+
+priv fn text_len(v: Option<[u8]>) -> u64 {
+    match v { .Some(b) => TLV_LEN + b.len() + pad(b.len()), .None => 0 }
+}
+
+priv fn addr_len(v: Option<std.sys.SocketAddr>) -> u64 {
+    match v { .Some(a) => TLV_LEN + if a.is_v4() { 8 } else { 20 }, .None => 0 }
+}
+
+priv fn fixed_len(present: bool, len: u64) -> u64 { if present { TLV_LEN + len } else { 0 } }
+
+priv fn attributes_len(a: Attributes) -> u64 {
+    let error = match a.error_code { .Some(e) => TLV_LEN + 4 + e.reason.len() + pad(e.reason.len()), .None => 0 }
+    text_len(a.username) + text_len(a.data) + text_len(a.realm) + text_len(a.nonce) + error
+        + fixed_len(a.ice_controlled.is_some(), 8) + fixed_len(a.ice_controlling.is_some(), 8)
+        + fixed_len(a.priority.is_some(), 4) + fixed_len(a.use_candidate, 0)
+        + fixed_len(a.channel_number.is_some(), 4) + fixed_len(a.lifetime.is_some(), 4)
+        + addr_len(a.xor_mapped_address) + addr_len(a.xor_peer_address) + addr_len(a.xor_relayed_address)
+}
+
+/// The length [[StunMessage.to_bytes]] writes.
+pub fn StunMessage.encoded_len(m: StunMessage, with_integrity: bool) -> u64 {
+    HEADER_LEN + attributes_len(m.attrs) + fixed_len(with_integrity, INTEGRITY_LEN) + TLV_LEN + FINGERPRINT_LEN
+}
+
+/// Writes the message, MESSAGE-INTEGRITY when there is a password, and FINGERPRINT. Answers the length.
+pub fn StunMessage.to_bytes(m: StunMessage, password: Option<[u8]>, mut out: [u8]) -> u64 needs { webrtc.Native } fails { StunError } {
+    let .Some(method) = method_bits(m.method) else { fail .Io("Unknown method") }
+    let total = m.encoded_len(password.is_some())
+    let attr_len = total - HEADER_LEN
+    let at: u64 = 0
+    put_u16(mut out, mut at, class_bits(m.class) | method)?
+    // MESSAGE-INTEGRITY covers a length that ends with it, so FINGERPRINT is added to the length afterwards.
+    put_u16(mut out, mut at, (attr_len - TLV_LEN - FINGERPRINT_LEN).to_u16())?
+    put(mut out, mut at, MAGIC)?
+    put(mut out, mut at, m.trans_id.bytes)?
+    write_attributes(m.attrs, m.trans_id, mut out, mut at)?
+    let covered = at
+    if password.is_some() {
+        put_u16(mut out, mut at, MESSAGE_INTEGRITY)?
+        put_u16(mut out, mut at, INTEGRITY_LEN.to_u16())?
+        let blank: [u8; 20] = [0; 20]
+        put(mut out, mut at, blank)?
+    }
+    let fingerprint = at
+    put_u16(mut out, mut at, FINGERPRINT)?
+    put_u16(mut out, mut at, FINGERPRINT_LEN.to_u16())?
+    put_u32(mut out, mut at, 0)?
+    if password is .Some(key) {
+        let mac = base.crypto.hmac(.Sha1, key, out[..covered])
+        let value = covered + TLV_LEN
+        put(mut out, mut value, mac)?
+    }
+    std.bytes.store_u16_be_slice(mut out, 2, attr_len.to_u16())
+    std.bytes.store_u32_be_slice(mut out, fingerprint + TLV_LEN, crc32(out[..fingerprint]) ^ 0x5354_554E)
+    total
+}
+
+priv fn put(mut out: [u8], mut at: u64, bytes: [u8]) fails { StunError } {
+    if bytes.len() > out.len() - at { fail .Io("failed to write whole buffer") }
+    for i in 0..bytes.len() { out[at + i] = bytes[i] }
+    at += bytes.len()
+}
+
+priv fn put_u16(mut out: [u8], mut at: u64, v: u16) fails { StunError } {
+    let b: [u8; 2] = [(v >> 8).to_u8(), v.to_u8()]
+    put(mut out, mut at, b)?
+}
+
+priv fn put_u32(mut out: [u8], mut at: u64, v: u32) fails { StunError } {
+    put_u16(mut out, mut at, (v >> 16).to_u16())?
+    put_u16(mut out, mut at, v.to_u16())?
+}
+
+priv fn put_padding(mut out: [u8], mut at: u64, len: u64) fails { StunError } {
+    let zero: [u8; 4] = [0; 4]
+    put(mut out, mut at, zero[..pad(len)])?
+}
+
+priv fn hex4(v: u16) -> str {
+    let digits: view str = "0123456789abcdef"
+    let out = ""
+    for i in 0..4 { out.push_byte(digits.byte(((v >> (12 - 4 * i.to_u16())) & 15).to_u64()) & 127) }
+    out
+}
+
+priv fn put_str(mut out: [u8], mut at: u64, typ: u16, v: [u8]) fails { StunError } {
+    if v.len() > 128 { fail .Io("0x${hex4(typ)} too long str len: ${v.len()}") }
+    put(mut out, mut at, v)?
+}
+
+priv fn put_text(mut out: [u8], mut at: u64, typ: u16, value: Option<[u8]>) fails { StunError } {
+    let .Some(v) = value else { return }
+    put_u16(mut out, mut at, typ)?
+    put_u16(mut out, mut at, v.len().to_u16())?
+    put_str(mut out, mut at, typ, v)?
+    put_padding(mut out, mut at, v.len())?
+}
+
+priv fn put_u64(mut out: [u8], mut at: u64, typ: u16, value: Option<u64>) fails { StunError } {
+    let .Some(v) = value else { return }
+    put_u16(mut out, mut at, typ)?
+    put_u16(mut out, mut at, 8)?
+    put_u32(mut out, mut at, (v >> 32).to_u32())?
+    put_u32(mut out, mut at, v.to_u32())?
+}
+
+priv fn put_word(mut out: [u8], mut at: u64, typ: u16, value: Option<u32>) fails { StunError } {
+    let .Some(v) = value else { return }
+    put_u16(mut out, mut at, typ)?
+    put_u16(mut out, mut at, 4)?
+    put_u32(mut out, mut at, v)?
+}
+
+priv fn put_addr(mut out: [u8], mut at: u64, typ: u16, value: Option<std.sys.SocketAddr>, id: TransId) fails { StunError } {
+    let .Some(addr) = value else { return }
+    let buf: [u8; 20] = [0; 20]
+    let len = encode_xor(addr, mut buf, id)
+    put_u16(mut out, mut at, typ)?
+    put_u16(mut out, mut at, len.to_u16())?
+    put(mut out, mut at, buf[..len])?
+}
+
+/// Rust's order, which decides the bytes.
+priv fn write_attributes(a: Attributes, id: TransId, mut out: [u8], mut at: u64) fails { StunError } {
+    put_text(mut out, mut at, USERNAME, a.username)?
+    put_u64(mut out, mut at, ICE_CONTROLLED, a.ice_controlled)?
+    put_u64(mut out, mut at, ICE_CONTROLLING, a.ice_controlling)?
+    put_word(mut out, mut at, PRIORITY, a.priority)?
+    put_addr(mut out, mut at, XOR_MAPPED_ADDRESS, a.xor_mapped_address, id)?
+    if a.use_candidate {
+        put_u16(mut out, mut at, USE_CANDIDATE)?
+        put_u16(mut out, mut at, 0)?
+    }
+    if a.data is .Some(d) {
+        if d.len() > 0xFFFF { fail .Io("Data attribute too long, max 65535 bytes") }
+        put_u16(mut out, mut at, DATA)?
+        put_u16(mut out, mut at, d.len().to_u16())?
+        put(mut out, mut at, d)?
+        put_padding(mut out, mut at, d.len())?
+    }
+    put_addr(mut out, mut at, XOR_RELAYED_ADDRESS, a.xor_relayed_address, id)?
+    put_addr(mut out, mut at, XOR_PEER_ADDRESS, a.xor_peer_address, id)?
+    let channel: Option<u32> = match a.channel_number { .Some(n) => .Some(n.to_u32() << 16), .None => .None }
+    put_word(mut out, mut at, CHANNEL_NUMBER, channel)?
+    put_word(mut out, mut at, LIFETIME, a.lifetime)?
+    put_text(mut out, mut at, REALM, a.realm)?
+    put_text(mut out, mut at, NONCE, a.nonce)?
+    if a.error_code is .Some(e) {
+        put_u16(mut out, mut at, ERROR_CODE)?
+        put_u16(mut out, mut at, (4 + e.reason.len()).to_u16())?
+        let head: [u8; 4] = [0, 0, (e.code / 100).to_u8() & 7, (e.code % 100).to_u8()]
+        put(mut out, mut at, head)?
+        put_str(mut out, mut at, ERROR_CODE, e.reason)?
+        put_padding(mut out, mut at, e.reason.len())?
+    }
+}
+
+/// `buf` is everything after the header, a multiple of four bytes long.
+priv fn parse_attributes(buf: [u8], id: TransId, mut integrity_offset: u64) -> Attributes from { buf } fails { StunError } {
+    let a = Attributes {}
+    let off: u64 = 0
+    let ignore_rest = false
+    while off < buf.len() {
+        let typ = std.bytes.load_u16_be(buf, off)
+        let len = std.bytes.load_u16_be(buf, off + 2).to_u64()
+        let rest = buf[off + TLV_LEN..]
+        if len > rest.len() { fail .Parse("Bad STUN attribute length: ${len} > ${rest.len()}") }
+        let v = rest[..len]
+        // Only FINGERPRINT counts after MESSAGE-INTEGRITY.
+        if !ignore_rest || typ == FINGERPRINT {
+            match typ {
+                USERNAME => { a.username = .Some(checked_text(typ, 513, v)?) }
+                MESSAGE_INTEGRITY => {
+                    if len != 20 { fail .Parse("Expected message integrity to have length 20") }
+                    integrity_offset = off
+                    ignore_rest = true
+                    a.message_integrity = .Some(v)
+                }
+                ERROR_CODE => { a.error_code = .Some(parse_error_code(v)?) }
+                CHANNEL_NUMBER => {
+                    if len != 4 { fail .Parse("Channel number that isn't 4 in length, was ${len}") }
+                    let channel = std.bytes.load_u16_be(v, 0)
+                    if channel < 0x4000 || channel > 0x7FFF { fail .Parse("Channel number ${channel} is not in valid range 0x4000-0x7FFF") }
+                    a.channel_number = .Some(channel)
+                }
+                LIFETIME => {
+                    if len != 4 { fail .Parse("Lifetime that isn't 4 in length") }
+                    a.lifetime = .Some(std.bytes.load_u32_be(v, 0))
+                }
+                // Rust reads addresses past the attribute's own length, up to the end of the message.
+                XOR_PEER_ADDRESS => { a.xor_peer_address = .Some(decode_xor(rest, id)?) }
+                DATA => { a.data = .Some(v) }
+                REALM => { a.realm = .Some(checked_text(typ, 763, v)?) }
+                NONCE => { a.nonce = .Some(checked_text(typ, 763, v)?) }
+                XOR_RELAYED_ADDRESS => { a.xor_relayed_address = .Some(decode_xor(rest, id)?) }
+                XOR_MAPPED_ADDRESS => { a.xor_mapped_address = .Some(decode_xor(rest, id)?) }
+                SOFTWARE => { a.software = .Some(checked_text(typ, 763, v)?) }
+                PRIORITY => {
+                    if len != 4 { fail .Parse("Priority that isnt 4 in length") }
+                    a.priority = .Some(std.bytes.load_u32_be(v, 0))
+                }
+                USE_CANDIDATE => {
+                    if len != 0 { fail .Parse("UseCandidate that isnt 0 in length") }
+                    a.use_candidate = true
+                }
+                FINGERPRINT => {
+                    if len != 4 { fail .Parse("Fingerprint length must be 4") }
+                    a.fingerprint = .Some(std.bytes.load_u32_be(v, 0))
+                }
+                ICE_CONTROLLED => {
+                    if len != 8 { fail .Parse("IceControlled that isnt 8 in length") }
+                    a.ice_controlled = .Some(std.bytes.load_u64_be(v, 0))
+                }
+                ICE_CONTROLLING => {
+                    if len != 8 { fail .Parse("IceControlling that isnt 8 in length") }
+                    a.ice_controlling = .Some(std.bytes.load_u64_be(v, 0))
+                }
+                NETWORK_COST => {
+                    if len == 4 { a.network_cost = .Some((std.bytes.load_u16_be(v, 0), std.bytes.load_u16_be(v, 2))) }
+                }
+                _ => {}
+            }
+        }
+        off += TLV_LEN + len + pad(len)
+    }
+    a
+}
+
+priv fn parse_error_code(v: [u8]) -> ErrorCode fails { StunError } {
+    if v.len() < 4 { fail .Parse("Error code length must be at least 4") }
+    if v[0] != 0 || v[1] != 0 || v[2] & 0xF8 != 0 { fail .Parse("Expected 0 at top of error code") }
+    let class = v[2].to_u16() * 100
+    if class < 300 || class > 699 { fail .Parse("Error class is not in range: ${class}") }
+    ErrorCode { code: class + (v[3] % 100).to_u16(), reason: checked_text(ERROR_CODE, 763, v[4..])? }
+}
+
+priv fn checked_text(typ: u16, max: u64, v: [u8]) -> [u8] fails { StunError } {
+    if v.len() > max { fail .Parse("0x${hex4(typ)} too long str len: ${v.len()} (max ${max})") }
+    if !v.is_valid_utf8() { fail .Parse("0x${hex4(typ)} malformed utf-8") }
+    v
+}
+
+/// Answers how much of `out` it filled: 8 bytes for IPv4, 20 for IPv6.
+priv fn encode_xor(addr: std.sys.SocketAddr, mut out: [u8; 20], id: TransId) -> u64 {
+    let port = addr.port() ^ 0x2112
+    out[1] = if addr.is_v4() { 1 } else { 2 }
+    out[2] = (port >> 8).to_u8()
+    out[3] = port.to_u8()
+    match addr.ip() {
+        .V4(ip) => {
+            let bytes = ip.octets()
+            for i in 0..4 { out[4 + i] = bytes[i] ^ MAGIC[i] }
+            8
+        }
+        .V6(ip) => {
+            let bytes = ip.octets()
+            for i in 0..16 { out[4 + i] = bytes[i] ^ mask(id, i) }
+            20
+        }
+    }
+}
+
+priv fn mask(id: TransId, i: u64) -> u8 { if i < 4 { MAGIC[i] } else { id.bytes[i - 4] } }
+
+priv fn decode_xor(buf: [u8], id: TransId) -> std.sys.SocketAddr fails { StunError } {
+    if buf.len() < 4 { fail .Parse("XOR buffer is too short: ${buf.len()} < 4") }
+    let port = std.bytes.load_u16_be(buf, 2) ^ 0x2112
+    let rest = buf[4..]
+    if buf[1] == 1 && rest.len() >= 4 {
+        let bytes: [u8; 4] = [0; 4]
+        for i in 0..4 { bytes[i] = rest[i] ^ MAGIC[i] }
+        return .V4 { ip: std.sys.Ipv4Addr.from_octets(bytes), port }
+    }
+    if buf[1] == 2 && rest.len() >= 16 {
+        let bytes: [u8; 16] = [0; 16]
+        for i in 0..16 { bytes[i] = rest[i] ^ mask(id, i) }
+        return .V6 { ip: std.sys.Ipv6Addr.from_octets(bytes), port }
+    }
+    fail .Parse("Unknown IP version (${buf[1]}) or insufficient buffer length for it (${rest.len()})")
+}
+
+priv fn crc_table() -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let c = i.to_u32()
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 } }
+        out[i] = c
+    }
+    out
+}
+
+priv const CRC_TABLE: [u32; 256] = crc_table()
+
+/// CRC-32/ISO-HDLC.
+priv fn crc32(data: [u8]) -> u32 {
+    let c: u32 = 0xFFFF_FFFF
+    for b in data { c = CRC_TABLE[((c ^ b.to_u32()) & 0xFF).to_u64()] ^ (c >> 8) }
+    c ^ 0xFFFF_FFFF
+}

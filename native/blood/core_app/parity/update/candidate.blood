@@ -1,0 +1,22 @@
+/// Stands in for an updated OpenNOW in helper.py: it starts, reports itself healthy and waits to be told to end.
+namespace core_app.update_candidate
+
+pub fn main() -> u8 fails { std.sys.IoError, core_app.Failure, std.Malformed } {
+    provide { std.sys.Host } {
+        let own = std.sys.Process.self_path()?
+        let plan = std.sys.Env.var("OPENNOW_UPDATE_PLAN") ?? fail core_app.Failure.new("no plan")
+        let directory = core_app.update_apply.directory_of(plan) ?? fail core_app.Failure.new("no directory")
+        std.sys.write_text(core_app.update_apply.join(directory, "candidate-started"), "${std.sys.Process.pid()}")?
+        if core_app.files.exists(core_app.update_apply.join(directory, "reject-startup")) { return 9 }
+        let patch = std.sys.EnvPatch.new().set("OPENNOW_APP_PID", "${std.sys.Process.pid()}")?.set("OPENNOW_APP_EXECUTABLE", own)?.set("APPIMAGE", own)?
+        let acknowledged = provide { std.sys.Env.Overlay(move patch), std.os.Libc, std.sys.ProcSys, base.crypto.Native, core_app.update_apply.Sys } {
+            core_app.update_apply.acknowledge_startup_from_env("1.2.3")?
+        }
+        if !acknowledged { return 1 }
+        for _ in 0..600 {
+            if core_app.files.exists(core_app.update_apply.join(directory, "exit-fixture")) { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        0
+    }
+}

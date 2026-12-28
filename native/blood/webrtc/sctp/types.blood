@@ -1,0 +1,26 @@
+/// Data channel settings, mirroring `str0m::channel`.
+namespace webrtc.channel
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ChannelId { pub value: u64 }
+
+@derive(Eq)
+pub struct ChannelData { pub id: ChannelId, pub binary: bool, pub data: Vec<u8> }
+
+@derive(Copy, Eq)
+pub enum Reliability {
+    Reliable
+    /// Give up on a message after this many milliseconds.
+    MaxPacketLifetime { lifetime: u16 }
+    MaxRetransmits { retransmits: u16 }
+}
+
+@derive(Eq)
+pub struct ChannelConfig {
+    pub label: str = ""
+    pub ordered: bool = true
+    pub reliability: Reliability = .Reliable
+    /// The SCTP stream both sides agreed on out of band, if any.
+    pub negotiated: Option<u16> = .None
+    pub protocol: str = ""
+}

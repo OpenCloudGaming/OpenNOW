@@ -30,8 +30,28 @@ class NativeChecksRunnerTest(unittest.TestCase):
         self.assertEqual(sum(int(lane.environment["CARGO_BUILD_JOBS"]) for lane in lanes), 8)
         self.assertIn("--no-run", lanes[0].commands[0])
         self.assertIn("--workspace", lanes[1].commands[0])
-        self.assertIn("opennow-ci-unit-tests", lanes[2].commands[1])
         self.assertIn("--timings", lanes[0].commands[0])
+
+    def test_linux_builds_and_tests_the_application_with_the_default_backend(self):
+        environment = {"RUNNER_OS": "Linux", "RUNNER_TEMP": "/runner/temp", "OPENNOW_CHECKOUT": "/checkout"}
+        configure, build = RUNNER.make_lanes("build", 8, environment)[-1].commands
+        self.assertFalse([option for option in configure if "OPENNOW_BLOOD_BACKEND" in option])
+        self.assertEqual(build, ["cmake", "--build", "build/opennow-qt-checks", "--parallel", "2"])
+        test = RUNNER.make_lanes("test", 8, environment)[-1].commands[0]
+        self.assertNotIn("ci-unit", test)
+        self.assertEqual(test[test.index("-LE") + 1], "interactive-desktop")
+        self.assertIn("--no-tests=error", test)
+
+    def test_other_systems_build_and_run_only_the_unit_tests(self):
+        for system in ("Windows", "macOS"):
+            with self.subTest(system=system):
+                environment = {"RUNNER_OS": system, "RUNNER_TEMP": "/temp", "OPENNOW_CHECKOUT": "/checkout",
+                               "TARGET_ARCH": "arm64", "MACOSX_DEPLOYMENT_TARGET": "13.0"}
+                configure, build = RUNNER.make_lanes("build", 8, environment)[-1].commands
+                self.assertIn("-DOPENNOW_BLOOD_BACKEND=OFF", configure)
+                self.assertEqual(build[build.index("--target") + 1], "opennow-ci-unit-tests")
+                test = RUNNER.make_lanes("test", 8, environment)[-1].commands[0]
+                self.assertEqual(test[test.index("-L") + 1], "ci-unit")
 
     def test_qt_configuration_keeps_platform_toolchains(self):
         windows = RUNNER.make_lanes("build", 8, {"RUNNER_OS": "Windows", "RUNNER_TEMP": "C:/temp"})[-1]

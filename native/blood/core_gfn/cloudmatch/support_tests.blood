@@ -1,0 +1,72 @@
+/// What the tests of this package share.
+namespace core_gfn.cloudmatch
+
+const FEATURES: str = "/sessionRequestData/requestedStreamingFeatures"
+const MONITOR: str = "/sessionRequestData/clientRequestMonitorSettings/0"
+const DISPLAY: str = "/sessionRequestData/clientRequestMonitorSettings/0/displayData"
+const PROFILE: str = "/negotiatedStreamProfile"
+
+priv fn json(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+/// `template` with each `@` replaced by the next of `parts`.
+priv fn filled(template: str, parts: Vec<view str>) -> core_app.json.Value {
+    let text = ""
+    let next: u64 = 0
+    for piece in template.split("@") {
+        if next > 0 { text.push(parts[next - 1]) }
+        text.push(piece)
+        next += 1
+    }
+    assert next == parts.len() + 1
+    json(text)
+}
+
+/// The JSON text at a pointer, "null" when nothing is there.
+priv fn at(value: core_app.json.Value, pointer: str) -> str {
+    match value.pointer(pointer) { .Some(found) => found.to_text(), .None => "null" }
+}
+
+priv fn has(value: core_app.json.Value, pointer: str) -> bool { value.pointer(pointer).is_some() }
+
+/// The account the Rust tests call `conflict_auth`, with another provider code when given.
+priv fn test_auth(code: str) -> core_gfn.gfn.AuthSession {
+    auth_of(filled(r#"{"provider":{"idpId":"provider","code":"@","displayName":"NVIDIA","streamingServiceUrl":"@","priority":0},
+        "tokens":{"accessToken":"test-token","expiresAt":0,"authClientId":"test"},
+        "user":{"userId":"test-user","displayName":"Test","membershipTier":""}}"#, [code, DEFAULT_STREAMING_BASE]))
+}
+
+priv fn body_for(params: str, settings: core_app.json.Value) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
+    build_create_body("12345", json(params), settings, "device-id")
+}
+
+priv fn body(params: str, settings: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } { body_for(params, json(settings)) }
+
+priv fn resume(session: str, settings: str) -> core_app.json.Value needs { base.crypto.Native, base.net.SystemSettings, std.sys.Clock } {
+    build_resume_body("123", json(session), json(settings), "device")
+}
+
+/// `session_info` for a session object, as every Rust test calls it.
+priv fn info_for(session: core_app.json.Value) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let payload = core_app.json.empty_object()
+    payload.set("session", session.clone())
+    session_info(payload, trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?, "auto", "123", "device")?
+}
+
+priv fn info(session: str) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } { info_for(json(session))? }
+
+/// `next` after it took over what `previous` knew.
+priv fn preserved(move next: core_app.json.Value, previous: core_app.json.Value) -> core_app.json.Value {
+    preserve_session_profile(mut next, previous)
+    next
+}
+
+/// Sends every request of `s` to a local server from now on.
+pub fn CloudMatchService.set_test_control_base(mut s: CloudMatchService, url: str) fails { std.Malformed } { s.test_control_base = .Some(std.url.parse(url)?) }
+
+/// Makes `info` the active session.
+pub fn CloudMatchService.seed_owned_session(s: CloudMatchService, info: core_app.json.Value) needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let stored = info.clone()
+    store_active(s, mut stored, trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?, "", "fixture", s.client)?
+}
+
+pub fn CloudMatchService.seed_discovered_sessions(s: CloudMatchService, sessions: [core_app.json.Value]) { store_discovered(s, sessions) }

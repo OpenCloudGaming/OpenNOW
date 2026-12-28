@@ -1,0 +1,64 @@
+/// Periodic statistics, mirroring `str0m::stats`.
+namespace webrtc.stats
+
+pub struct PeerStats {
+    pub peer_bytes_rx: u64
+    pub peer_bytes_tx: u64
+    pub bytes_rx: u64
+    pub bytes_tx: u64
+    pub timestamp: u64
+    pub egress_loss_fraction: Option<f32>
+    pub ingress_loss_fraction: Option<f32>
+    pub rtt: Option<u64>
+    pub selected_candidate_pair: Option<CandidatePairStats>
+}
+
+@derive(Copy)
+pub struct CandidatePairStats {
+    pub protocol: webrtc.net.Protocol
+    pub local: CandidateStats
+    pub remote: CandidateStats
+    pub current_round_trip_time: Option<u64>
+    pub total_round_trip_time: u64
+    pub responses_received: u64
+}
+
+@derive(Copy)
+pub struct CandidateStats { pub addr: std.sys.SocketAddr }
+
+@derive(Copy)
+pub struct MediaEgressStats {
+    pub mid: webrtc.media.Mid
+    pub rid: Option<webrtc.media.Rid>
+    pub bytes: u64
+    pub packets: u64
+    pub firs: u64
+    pub plis: u64
+    pub nacks: u64
+    pub rtt: Option<u64>
+    pub loss: Option<f32>
+    pub timestamp: u64
+    pub remote: Option<RemoteIngressStats>
+}
+
+@derive(Copy)
+pub struct RemoteIngressStats { pub jitter: u32, pub maximum_sequence_number: webrtc.rtp.SeqNo, pub packets_lost: u64 }
+
+@derive(Copy)
+pub struct MediaIngressStats {
+    pub mid: webrtc.media.Mid
+    pub rid: Option<webrtc.media.Rid>
+    pub bytes: u64
+    pub packets: u64
+    pub firs: u64
+    pub plis: u64
+    pub nacks: u64
+    pub jitter: u32
+    pub rtt: Option<u64>
+    pub loss: Option<f32>
+    pub timestamp: u64
+    pub remote: Option<RemoteEgressStats>
+}
+
+@derive(Copy)
+pub struct RemoteEgressStats { pub bytes: u64, pub packets: u64 }

@@ -182,7 +182,9 @@ struct WaylandHdrOutput::Private
                 static_cast<Private *>(data)->metadata.power = true;
             },
             [](void *data, wp_image_description_info_v1 *, uint32_t tf) {
-                static_cast<Private *>(data)->metadata.pq = tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
+                auto &value = static_cast<Private *>(data)->metadata;
+                value.pq = tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ;
+                value.gamma22 = tf == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22;
             },
             [](void *data, wp_image_description_info_v1 *, uint32_t min, uint32_t max, uint32_t ref) {
                 auto *d = static_cast<Private *>(data);
@@ -385,9 +387,11 @@ void WaylandHdrOutput::publish(State value)
 
 WaylandHdrOutput::State WaylandHdrOutput::stateForDescription(const Description &value)
 {
-    if (!value.ready || !value.complete || !value.primaries || !value.pq || value.power || value.icc
-        || !value.luminances || !std::isfinite(value.white)
-        || value.white < 80.0 || value.white > 500.0 || !std::isfinite(value.minimum)
+    // KWin reports gamma 2.2 with headroom above the configured SDR white.
+    const bool gammaWithHeadroom = value.gamma22 && value.maximum > value.white;
+    if (!value.ready || !value.complete || !value.primaries || (!value.pq && !gammaWithHeadroom)
+        || value.power || value.icc || !value.luminances || !std::isfinite(value.white)
+        || value.white < 80.0 || !std::isfinite(value.minimum)
         || value.minimum < 0.0 || value.minimum >= value.white || !std::isfinite(value.maximum)
         || value.maximum < value.white || value.maximum > 10000.0)
         return {};

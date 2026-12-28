@@ -1,0 +1,286 @@
+/// Which Linux decoder a session uses, and what the settings page says about each.
+namespace platform
+
+const HARDWARE_ONLY_ERROR: str = "hardware-only build forbids software video decoding and composition"
+priv const CODECS: [str; 3] = ["h264", "h265", "av1"]
+
+@derive(Copy, Eq, Show)
+enum LinuxVideoPath {
+    Hardware(platform_linux.DecoderPreference)
+    Software
+}
+
+@derive(Eq, Show)
+struct LinuxVideoSelection {
+    path: LinuxVideoPath
+    use_vulkan_output: bool
+    fallback_reason: Option<str>
+}
+
+priv fn LinuxVideoSelection.hardware(preference: platform_linux.DecoderPreference) -> LinuxVideoSelection {
+    LinuxVideoSelection { path: .Hardware(preference), use_vulkan_output: true, fallback_reason: .None }
+}
+
+priv fn LinuxVideoSelection.none(move reason: str) -> LinuxVideoSelection {
+    LinuxVideoSelection { path: .Software, use_vulkan_output: false, fallback_reason: .Some(move reason) }
+}
+
+/// What the machine can decode and show. Probing opens drivers, so the runtime keeps one.
+struct LinuxCapabilities {
+    decoders: Vec<platform_linux.BackendCapability>
+    presentation: platform_linux.PresentationCapability
+}
+
+fn LinuxCapabilities.probe() -> LinuxCapabilities needs { MediaHost } {
+    let (decoders, presentation) = platform_linux.probe_video_capabilities()
+    LinuxCapabilities { decoders, presentation }
+}
+
+priv fn LinuxCapabilities.decoder(c: LinuxCapabilities, name: str) -> platform_linux.BackendCapability {
+    for capability in c.decoders { if capability.name == name { return capability.clone() } }
+    platform_linux.BackendCapability {
+        name: "missing-decoder-probe", available: false, detail: "capability probe did not return $name", max_decode_dimensions: .None
+    }
+}
+
+priv fn LinuxCapabilities.supports_all(c: LinuxCapabilities, prefix: str) -> bool {
+    for codec in CODECS { if !c.decoder("$prefix-$codec").available { return false } }
+    true
+}
+
+priv fn LinuxCapabilities.presents(c: LinuxCapabilities, window_system: str) -> bool {
+    c.presentation.available && c.presentation.window_systems.contains(window_system)
+}
+
+priv fn LinuxCapabilities.no_presentation(c: LinuxCapabilities, window_system: str) -> str {
+    if !c.presentation.available { return c.presentation.detail.clone() }
+    "Vulkan presentation lacks $window_system WSI required by the active Linux window system"
+}
+
+/// Why `prefix` does not decode everything, codec by codec.
+priv fn LinuxCapabilities.missing(c: LinuxCapabilities, prefix: str) -> str {
+    let reasons: Vec<str> = []
+    for codec in CODECS {
+        let found = c.decoder("$prefix-$codec")
+        if !found.available { reasons.push("$codec: ${found.detail}") }
+    }
+    std.text.join(reasons, ", ")
+}
+
+/// `requested` and `sdl_driver` name a window system outright; the displays only hint at one.
+fn window_system_for(requested: Option<str>, sdl_driver: Option<str>, has_wayland: bool, has_x11: bool) -> str {
+    for name in [setting_name(requested), setting_name(sdl_driver)] {
+        if name == "wayland" || name == "x11" { return name.clone() }
+    }
+    if has_wayland && !has_x11 { "wayland" } else { "x11" }
+}
+
+fn window_system() -> str needs { std.sys.Env } {
+    window_system_for(
+        std.sys.Env.var("OPENNOW_NATIVE_WINDOW_SYSTEM"), std.sys.Env.var("SDL_VIDEODRIVER"),
+        std.sys.Env.var("WAYLAND_DISPLAY").is_some(), std.sys.Env.var("DISPLAY").is_some(),
+    )
+}
+
+fn video_backend_policy() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("OPENNOW_NATIVE_VIDEO_BACKEND") }
+
+/// The lower-case name in a setting, or `auto` when it is empty.
+fn setting_name(requested: Option<str>) -> str {
+    let name = std.text.ascii_lower_str((requested.clone() ?? "").trim())
+    if name.is_empty() { "auto" } else { name }
+}
+
+/// Whether Qt's own device decodes `stream`.
+fn shares_vulkan(vulkan: Option<platform_linux.SharedVulkanDevice>, stream: MediaStreamConfig) -> bool {
+    match vulkan {
+        .Some(device) => device.supports_format(stream.codec.linux_codec(), stream.color_quality.linux_pixel_format(), stream.width, stream.height),
+        .None => false,
+    }
+}
+
+/// The decoder for a picture inside Qt. `policy` is the environment's choice, used when the setting is `auto`.
+fn select_embedded_path(requested: str, policy: Option<str>, shared: bool, stream: MediaStreamConfig, backends: [protocol.VideoBackendCapability]) -> LinuxVideoSelection {
+    let name = setting_name(if requested == "auto" { policy.clone() } else { .Some(requested.clone()) })
+    if name == "mediacodec" { return select_mediacodec(stream) }
+    if name == "vulkan" || (name == "auto" || name == "hardware") && shared { return LinuxVideoSelection.hardware(.VulkanOnly) }
+    if name == "software" || name == "ffmpeg" { return select_embedded_software(stream, backends) }
+    select_embedded_hardware(name, stream, backends)
+}
+
+fn MediaVideoCodec.linux_codec(c: MediaVideoCodec) -> platform_linux.VideoCodec { match c { .H264 => .H264, .H265 => .H265, .Av1 => .Av1 } }
+
+priv fn select_mediacodec(stream: MediaStreamConfig) -> LinuxVideoSelection {
+    if stream.codec == .H264 && stream.color_quality == .EightBit420 && !stream.hdr && stream.width <= 2560 && stream.height <= 1440 {
+        return LinuxVideoSelection.hardware(.MediaCodecOnly)
+    }
+    LinuxVideoSelection.none("The opt-in Android MediaCodec bridge supports H.264 8-bit 4:2:0 SDR up to 2560x1440 only; it does not fall back to software.")
+}
+
+/// Whether `name` decodes `codec` in `color`. A backend that lists no colours has `8bit_420` only.
+priv fn decodes(backends: [protocol.VideoBackendCapability], name: str, codec: str, color: str, unlisted: bool) -> bool {
+    for backend in backends {
+        if backend.backend != name || !backend.available { continue }
+        for found in backend.codecs {
+            if found.codec != codec || !found.available { continue }
+            let fits = match found.color_qualities { .Some(colors) => colors.contains(color), .None => unlisted }
+            if fits { return true }
+        }
+    }
+    false
+}
+
+priv fn select_embedded_hardware(name: str, stream: MediaStreamConfig, backends: [protocol.VideoBackendCapability]) -> LinuxVideoSelection {
+    let ten_bit = stream.color_quality.bit_depth() == 10
+    let color = if ten_bit { "10bit_420" } else { "8bit_420" }
+    let any = name == "auto" || name == "hardware"
+    if !stream.color_quality.is_444() {
+        for (backend, preference) in [("cuda", platform_linux.DecoderPreference.CudaOnly), ("vaapi", .VaApiOnly), ("v4l2", .V4l2Only)] {
+            if backend == "v4l2" && stream.hdr || ten_bit && backend != "vaapi" { continue }
+            if !any && name != backend && !(name == "nvdec" && backend == "cuda") { continue }
+            if decodes(backends, backend, stream.codec.label(), color, !ten_bit) {
+                return LinuxVideoSelection.hardware(if any && !ten_bit { .HardwareOnly } else { preference })
+            }
+        }
+    }
+    LinuxVideoSelection.none("No compatible embedded $name decoder supports the negotiated ${stream.codec.label()} color profile")
+}
+
+priv fn select_embedded_software(stream: MediaStreamConfig, backends: [protocol.VideoBackendCapability]) -> LinuxVideoSelection {
+    if platform_linux.HARDWARE_ONLY { return LinuxVideoSelection.none(HARDWARE_ONLY_ERROR.clone()) }
+    let codec = stream.codec.label()
+    if stream.hdr || stream.color_quality != .EightBit420 {
+        return LinuxVideoSelection.none("Software decoding presents 8-bit 4:2:0 SDR only; the negotiated $codec ${stream.color_quality.protocol_name()} profile cannot be preserved")
+    }
+    if !decodes(backends, "ffmpeg", codec, "8bit_420", true) {
+        return LinuxVideoSelection.none("The FFmpeg software decoder is unavailable for the negotiated $codec stream. Select Auto in Stream settings or export diagnostics for backend probe failures.")
+    }
+    LinuxVideoSelection.hardware(.SoftwareOnly)
+}
+
+/// The decoder for the streamer's own window.
+fn LinuxCapabilities.select(c: LinuxCapabilities, requested: Option<str>, window_system: str) -> LinuxVideoSelection {
+    let name = setting_name(requested)
+    let vulkan = c.supports_all("vulkan-video")
+    let cuda = c.supports_all("cuda")
+    let ffmpeg = !platform_linux.HARDWARE_ONLY && c.supports_all("ffmpeg-software")
+    let vaapi = c.decoder("vaapi-h264").available
+    let v4l2 = c.decoder("v4l2-h264").available || c.decoder("v4l2-request-h264").available || c.decoder("v4l2-request-h265").available || c.decoder("v4l2-request-av1").available
+    let hardware = vulkan || cuda || vaapi || v4l2
+    let preference: Option<platform_linux.DecoderPreference> = match name {
+        "vulkan" => if vulkan { .Some(.VulkanOnly) } else { .None },
+        "cuda" | "nvdec" => if cuda { .Some(.CudaOnly) } else { .None },
+        "vaapi" => if vaapi { .Some(.VaApiOnly) } else { .None },
+        "v4l2" => if v4l2 { .Some(.V4l2Only) } else { .None },
+        "software" | "ffmpeg" => if ffmpeg { .Some(.SoftwareOnly) } else { .None },
+        "hardware" => if hardware { .Some(.HardwareOnly) } else { .None },
+        "auto" => if hardware || ffmpeg { .Some(.Automatic) } else { .None },
+        _ => .None,
+    }
+    if preference is .Some(chosen) {
+        let presents = c.presents(window_system)
+        return LinuxVideoSelection {
+            path: .Hardware(chosen), use_vulkan_output: presents
+            fallback_reason: if presents { .None } else { .Some("${c.no_presentation(window_system)}; using SDL NV12 presentation") }
+        }
+    }
+    let reason = match name {
+        "vulkan" => c.missing("vulkan-video"),
+        "cuda" | "nvdec" => c.missing("cuda"),
+        "vaapi" => c.decoder("vaapi-h264").detail,
+        "v4l2" => c.decoder("v4l2-h264").detail,
+        "software" | "ffmpeg" => if platform_linux.HARDWARE_ONLY { HARDWARE_ONLY_ERROR.clone() } else { c.missing("ffmpeg-software") },
+        "hardware" => "no Linux hardware decoder is available (Vulkan Video: ${c.missing("vulkan-video")}; CUDA/NVDEC: ${c.missing("cuda")}; VA-API: ${c.decoder("vaapi-h264").detail}; V4L2: ${c.decoder("v4l2-h264").detail})",
+        "auto" => "no Linux decoder is available (Vulkan Video: ${c.missing("vulkan-video")}; CUDA/NVDEC: ${c.missing("cuda")}; FFmpeg software: ${c.missing("ffmpeg-software")})",
+        _ => "video backend \"$name\" is not supported on Linux",
+    }
+    LinuxVideoSelection.none(if platform_linux.HARDWARE_ONLY { "$reason; hardware-only build cannot use OpenH264/SDL fallback" } else { "$reason; using OpenH264/SDL fallback" })
+}
+
+priv fn codec_capability(codec: str, move reason: Option<str>) -> protocol.CodecCapability {
+    protocol.CodecCapability {
+        codec: codec.clone(), available: reason.is_none(), reason: move reason
+        color_qualities: .None, hdr_color_qualities: .None, hdr_supported: .None, max_decode_dimensions: .None
+    }
+}
+
+fn LinuxCapabilities.backends(c: LinuxCapabilities, window_system: str) -> Vec<protocol.VideoBackendCapability> {
+    [
+        c.backend("vulkan", "vulkan-video", window_system), c.backend("cuda", "cuda", window_system), c.vaapi_backend(window_system)
+        c.v4l2_backend(window_system), c.backend("ffmpeg", "ffmpeg-software", window_system)
+    ]
+}
+
+priv fn LinuxCapabilities.backend(c: LinuxCapabilities, name: str, prefix: str, window_system: str) -> protocol.VideoBackendCapability {
+    let codecs: Vec<protocol.CodecCapability> = []
+    let first: Option<str> = .None
+    for codec in CODECS {
+        let found = c.decoder("$prefix-$codec")
+        if !found.available && first.is_none() { first = .Some(found.detail.clone()) }
+        codecs.push(codec_capability(codec, if found.available { .None } else { .Some(found.detail) }))
+    }
+    let available = codecs.any({ codec => codec.available })
+    protocol.VideoBackendCapability {
+        backend: name.clone(), platform: "linux", codecs, available, reason: if available { .None } else { first }
+        zero_copy_modes: if name == "vulkan" && available && c.presents(window_system) { ["vulkan-video-same-device-nv12"] } else { [] }
+    }
+}
+
+priv fn LinuxCapabilities.vaapi_backend(c: LinuxCapabilities, window_system: str) -> protocol.VideoBackendCapability {
+    let found = c.decoder("vaapi-h264")
+    let reason: Option<str> = if found.available { .None } else { .Some(found.detail) }
+    let h264_only = "native backend currently supports H.264 only"
+    protocol.VideoBackendCapability {
+        backend: "vaapi", platform: "linux", available: found.available, reason: reason.clone()
+        codecs: [codec_capability("h264", reason), codec_capability("h265", .Some(h264_only.clone())), codec_capability("av1", .Some(h264_only))]
+        zero_copy_modes: if found.available && c.presents(window_system) { ["vaapi-drm-prime-dmabuf-vulkan"] } else { [] }
+    }
+}
+
+fn LinuxCapabilities.v4l2_backend(c: LinuxCapabilities, window_system: str) -> protocol.VideoBackendCapability {
+    let stateful = c.decoder("v4l2-h264")
+    let presents = c.presents(window_system)
+    let codecs: Vec<protocol.CodecCapability> = []
+    let reasons: Vec<str> = []
+    for codec in CODECS {
+        if codec == "h264" && stateful.available {
+            codecs.push(codec_capability(codec, .None))
+            continue
+        }
+        let request = c.decoder("v4l2-request-$codec")
+        let reason: Option<str> = if !request.available {
+            .Some(if codec == "h264" { "stateful: ${stateful.detail}; request: ${request.detail}" } else { request.detail.clone() })
+        } else if !presents { .Some(c.no_presentation(window_system)) } else { .None }
+        if reason is .Some(why) { reasons.push("$codec: $why") }
+        let available = reason.is_none()
+        codecs.push(protocol.CodecCapability {
+            hdr_supported: .Some(false), color_qualities: .Some(if available { ["8bit_420"] } else { [] })
+            max_decode_dimensions: if available { dimensions(request.max_decode_dimensions) } else { .None }
+            ..codec_capability(codec, reason)
+        })
+    }
+    let available = codecs.any({ codec => codec.available })
+    protocol.VideoBackendCapability {
+        backend: "v4l2", platform: "linux", codecs, zero_copy_modes: [], available, reason: if available { .None } else { .Some(std.text.join(reasons, "; ")) }
+    }
+}
+
+priv fn dimensions(size: Option<(u32, u32)>) -> Option<protocol.DecodeDimensions> {
+    match size { .Some((width, height)) => .Some(protocol.DecodeDimensions { width, height }), .None => .None }
+}
+
+/// The Android bridge, which must be asked for by name.
+fn mediacodec_backend(available: bool) -> protocol.VideoBackendCapability {
+    let reason: Option<str> = if available { .None } else {
+        .Some("The opt-in Android hardware MediaCodec bridge did not answer a valid hardware probe. Check the DroidDeck session and OPENNOW_MEDIACODEC_SOCKET.")
+    }
+    let codecs: Vec<protocol.CodecCapability> = []
+    for codec in CODECS {
+        let supported = codec == "h264"
+        codecs.push(protocol.CodecCapability {
+            hdr_supported: .Some(false), hdr_color_qualities: .Some([]), color_qualities: .Some(if available && supported { ["8bit_420"] } else { [] })
+            max_decode_dimensions: if supported { .Some(protocol.DecodeDimensions { width: platform_linux.MEDIACODEC_MAX_WIDTH, height: platform_linux.MEDIACODEC_MAX_HEIGHT }) } else { .None }
+            ..codec_capability(codec, if supported { reason.clone() } else { .Some("The Android compatibility bridge currently supports H.264 only") })
+        })
+    }
+    protocol.VideoBackendCapability { backend: "mediacodec", platform: "linux", codecs, zero_copy_modes: [], available, reason }
+}

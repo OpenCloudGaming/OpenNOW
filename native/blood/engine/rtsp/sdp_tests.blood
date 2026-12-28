@@ -1,0 +1,122 @@
+/// Tests for reading DESCRIBE.
+namespace engine.rtsp
+
+test "video setup retains only bounded advertised port ranges" {
+    let cases: Vec<(str, u16, u16)> = [
+        ("5004", 5004, 5004), ("5004-5005", 5004, 5005), ("5004-5019", 5004, 5019), ("65534-65535", 65534, 65535),
+        ("65535", 65535, 65535), ("5005-5004", 5005, 5005), ("5004-5020", 5004, 5004), ("5004-65536", 5004, 5004),
+        ("5004-invalid", 5004, 5004), ("5004-5005-5006", 5004, 5004),
+    ]
+    for c in cases {
+        let peer = parse_video_peer("unicast;X-GS-ServerPort=${c.0};source=192.0.2.10")
+        assert peer == Option<VideoPeer>.Some(VideoPeer { ip: "192.0.2.10", port: c.1, port_end: c.2 })
+    }
+    let refused: Vec<str> = [
+        "source=192.0.2.10", "X-GS-ServerPort=5004-5005", "source=192.0.2.10;X-GS-ServerPort=0-1",
+        "source=192.0.2.10;X-GS-ServerPort=65536", "source=192.0.2.10;X-GS-ServerPort=invalid",
+    ]
+    for transport in refused { assert parse_video_peer(transport) is .None }
+}
+
+test "official setup preserves the relative video control target" {
+    assert official_video_setup_control("streamid=video/0") == "streamid=video/0/0"
+    assert official_video_setup_control("streamid=video/0/0") == "streamid=video/0/0"
+    let expected: Vec<str> = [
+        "streamid=video/0/0", "streamid=video/0", "rtsps://seat:322/streamid=video/0/0", "rtsps://seat:322/streamid=video/0",
+    ]
+    assert video_setup_candidates("streamid=video/0", "rtsps://seat:322/") == expected
+}
+
+test "describe features override main without reading the upstream offer" {
+    let describe = "v=0\r\na=x-nv-general.disablePlay:0\r\na=x-nv-general.nativeRtcOnBundlePort:0\r\nm=video 5004\r\na=control:streamid=video/0\r\n;;v=0\r\na=x-nv-general.nativeRtcOnBundlePort:1\r\na=x-nv-general.disablePlay:1\r\nm=video 6000\r\na=control:wrong-control\r\n||v=0\r\na=x-nv-general.disablePlay:0\r\n"
+    assert (sdp_attribute(describe, "general.nativeRtcOnBundlePort") ?? "") == "1"
+    assert (sdp_attribute(describe, "general.disablePlay") ?? "") == "1"
+    assert (media_control(describe, "video") ?? "") == "streamid=video/0"
+    assert media_control("v=0\r\n||m=video 5004\r\na=control:upstream\r\n", "video") is .None
+    assert sdp_attribute("v=0\r\n", "general.disablePlay") is .None
+}
+
+test "the DESCRIBE log shape excludes offers and credentials" {
+    let shape = describe_media_shape("v=0\r\nm=video 5004 RTP/SAVPF 96\r\na=fmtp:96 nv-video-qos-feedback-version=7;password=secret-credential\r\na=nv-video-qos-timings-version:5\r\na=x-nv-general.icePasswordV2:secret-credential\r\n")
+    assert shape == "sections=[video/5004] connection_present=false control_count=0 video_control=absent"
+    let malformed = describe_media_shape("m=secret-credential 5004 RTP/SAVPF 96\r\nm=video secret-credential RTP/SAVPF 96\r\n")
+    assert malformed == "sections=[other/5004,video/?] connection_present=false control_count=0 video_control=absent"
+}
+
+test "the DESCRIBE log shape reports sections and controls without values" {
+    let shape = describe_media_shape("v=0\r\no=- 0 0 IN IP4 203.0.113.9\r\nc=IN IP4 203.0.113.9\r\nm=video 5004 RTP/SAVPF 96\r\na=control:streamid=video/0\r\na=x-nv-general.iceUserNameFragment:secret\r\nm=audio 5006 RTP/SAVPF 111\r\na=control:*\r\n")
+    assert shape == "sections=[video/5004,audio/5006] connection_present=true control_count=2 video_control=relative-streamid"
+    let disabled = describe_media_shape("v=0\r\nm=video 0 RTP/SAVPF 96\r\n")
+    assert disabled == "sections=[video/0] connection_present=false control_count=0 video_control=absent"
+}
+
+priv fn size_code(sdp: str) -> str {
+    match try qos_messages_size(sdp, 106, 1071) {
+        .Ok(.Some(size)) => "$size"
+        .Ok(.None) => "none"
+        .Err(e) => e.code.clone()
+    }
+}
+
+test "QoS message size defaults and clamps to the safe limit" {
+    assert size_code("v=0\r\n") == "none"
+    assert size_code("v=0\r\na=x-nv-general.maxQosMessagesSize:106\r\n;;a=general.disablePlay:1\r\n") == "106"
+    assert size_code("v=0\r\na=x-nv-general.maxQosMessagesSize:1071\r\n") == "1071"
+    assert size_code("v=0\r\na=x-nv-general.maxQosMessagesSize:4000\r\n") == "1071"
+    assert size_code("a=general.maxQosMessagesSize:212\r\n") == "212"
+    assert size_code("a=x-nv-general.maxQosMessagesSize:106\r\n;;a=general.maxQosMessagesSize:212\r\n") == "212"
+    assert size_code("a=x-nv-general.maxQosMessagesSize:bad\r\n;;a=general.maxQosMessagesSize:212\r\n") == "212"
+    assert size_code("v=0\r\n||a=x-nv-general.maxQosMessagesSize:106\r\n") == "none"
+}
+
+test "QoS message size rejects malformed and too small offers" {
+    let malformed: Vec<str> = ["", "-1", "+106", "106x", "999999999999999999999999999999"]
+    for value in malformed {
+        assert size_code("a=x-nv-general.maxQosMessagesSize:$value\r\n") == "nvst-qos-message-size-invalid"
+    }
+    assert size_code("a=x-nv-general.maxQosMessagesSize\r\n") == "nvst-qos-message-size-invalid"
+    assert size_code("a=x-nv-general.maxQosMessagesSize=106\r\n") == "nvst-qos-message-size-invalid"
+    assert size_code("a=x-nv-general.maxQosMessagesSize:212\r\n;;a=general.maxQosMessagesSize:bad\r\n") == "nvst-qos-message-size-invalid"
+    let small: Vec<str> = ["0", "56", "105"]
+    for value in small {
+        assert size_code("a=x-nv-general.maxQosMessagesSize:$value\r\n") == "nvst-qos-message-size-unsupported"
+    }
+}
+
+test "ping identity increment preserves width and carry" {
+    assert (increment_hex("00ff") ?? "") == "0100"
+    assert (increment_hex("ffff") ?? "") == "10000"
+    assert (increment_hex("0A9") ?? "") == "0Aa"
+    assert increment_hex("PING") is .None
+    assert (resolve_remote_ufrag(.Some("00ff"), .Some("described"), .None, 6) ?? "") == "0100"
+    assert (resolve_remote_ufrag(.None, .Some("described"), .None, 5) ?? "") == "described"
+}
+
+test "bundle NATT username uses the server ufrag and decimal bundle port" {
+    let sdp = "a=x-nv-general.iceUsernameFragment:server\r\na=x-nv-general.serverBundlePort:47998\r\n;;a=x-nv-general.serverBundlePort:47999\r\n||a=x-nv-general.serverBundlePort:1234\r\n"
+    assert (bundle_natt_username(sdp) ?? "") == "server47999"
+    assert (bundle_natt_username("a=x-nv-general.iceUserNameFragmentV2:next\r\na=x-nv-general.serverBundlePort:5004\r\n") ?? "") == "next5004"
+    let long = std.text.repeat("a", 252)
+    let refused: Vec<str> = [
+        "a=x-nv-general.iceUsernameFragment:server\r\n",
+        "a=x-nv-general.serverBundlePort:47999\r\n",
+        "a=x-nv-general.iceUsernameFragment:server\r\na=x-nv-general.serverBundlePort:0\r\n",
+        "a=x-nv-general.iceUsernameFragment:server\r\na=x-nv-general.serverBundlePort:65536\r\n",
+        "a=x-nv-general.iceUsernameFragment:bad:value\r\na=x-nv-general.serverBundlePort:47999\r\n",
+        "a=x-nv-general.iceUsernameFragment:$long\r\na=x-nv-general.serverBundlePort:47999\r\n",
+    ]
+    for invalid in refused { assert bundle_natt_username(invalid) is .None }
+}
+
+test "the bundle NATT handoff keeps the ICE fragment distinct" {
+    let describe = "v=0\r\na=x-nv-general.iceUsernameFragment:a1b2\r\na=x-nv-general.serverBundlePort:48000\r\n;;a=x-nv-general.serverBundlePort:48001\r\n||a=x-nv-general.serverBundlePort:47000\r\n"
+    let bundle = bundle_natt_username(describe)
+    assert (resolve_remote_ufrag(.Some("a1b247998"), .Some("a1b2"), bundle, 6) ?? "") == "a1b248001"
+    assert (resolve_remote_ufrag(.Some("a1b247998"), .Some("a1b2"), .None, 6) ?? "") == "a1b247999"
+    assert (resolve_remote_ufrag(.None, .Some("a1b2"), bundle, 5) ?? "") == "a1b2"
+}
+
+test "the HID device mask reads hex and decimal" {
+    let cases: Vec<(str, u32)> = [("0x10", 16), ("ff", 255), ("12", 12), ("0", 0), ("bad!", 0), ("4294967296", 0), ("0xFFFFFFFF", 4294967295)]
+    for c in cases { assert parse_hid_device_mask(c.0) == c.1 }
+}

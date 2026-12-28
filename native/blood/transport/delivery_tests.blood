@@ -1,0 +1,589 @@
+/// Tests from `nvst_input_delivery.rs`, `nvst_commands.rs`, `nvst_microphone.rs`, `nvst_cursor.rs`
+/// and `nvst_network.rs`.
+namespace transport
+
+priv fn key_event(pressed: bool, key: u16) -> Vec<u8> {
+    let packet = input_event(if pressed { INPUT_KEY_DOWN } else { INPUT_KEY_UP }, 18)
+    packet.put_u16_be(4, key)
+    packet
+}
+
+priv fn one_pad() -> Vec<u8> {
+    let packet = input_event(INPUT_GAMEPAD, 38)
+    packet.put_u16_le(8, 1)
+    packet.put_u16_le(12, 1)
+    packet
+}
+
+/// What a fresh codec makes of `packet`.
+priv fn encoded_once(packet: [u8], timestamp_us: u64) -> Vec<NvstEncodedInput> fails { NvstInputCodecError } {
+    let codec = NvstInputCodec {}
+    codec.encode(packet, timestamp_us)?
+}
+
+/// Sends everything waiting and returns it.
+priv fn drained(mut d: NvstInputDelivery) -> Vec<NvstEncodedInput> fails { NvstInputDeliveryError } {
+    let sent: Vec<NvstEncodedInput> = []
+    d.flush({ m => sent.push(m.clone()); .Sent })?
+    sent
+}
+
+test "shutdown neutralizes sent gamepad state over reliable control" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    d.submit(mut codec, one_pad(), 0, { _ => .Sent })?
+    let neutral = d.take_neutral_input(42)
+    assert neutral.len() == 2
+    for message in neutral { assert message.route == .ControlReliable }
+    assert neutral[0].bytes[13] == 0x22
+    assert neutral[0].bytes.view_of()[26..38].eq(hex("000000000000000000000000"))
+    assert std.bytes.load_u16_le(neutral[1].bytes, 22) == 0
+    assert d.take_neutral_input(42).is_empty()
+}
+
+test "neutralization uses successful writes not deferred releases or presses" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    let press = key_event(true, 65)
+    let release = key_event(false, 65)
+    d.submit(mut codec, press, 0, { _ => .Sent })?
+    d.submit(mut codec, release, 0, { _ => .Deferred })?
+    assert d.take_neutral_input(0) == encoded_once(release, 0)?
+    assert d.is_empty()
+    assert d.take_neutral_input(0).is_empty()
+    d.submit(mut codec, press, 0, { _ => .Deferred })?
+    assert d.take_neutral_input(0).is_empty()
+    d.submit(mut codec, press, 0, { _ => .Sent })?
+    d.submit(mut codec, release, 0, { _ => .Sent })?
+    assert d.take_neutral_input(0).is_empty()
+}
+
+test "releases wait behind deferred presses and successful prefixes are not replayed" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    let expected = encoded_once(key_event(true, 0), 1)?
+    expected.append_move(encoded_once(key_event(false, 0), 2)?)
+    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 2, { _ => .Deferred })?
+    assert d.pending.len() == 2
+    let sent: Vec<NvstEncodedInput> = []
+    d.flush({ m => if sent.is_empty() { sent.push(m.clone()); .Sent } else { .Deferred } })?
+    assert d.pending.len() == 1
+    sent.append_move(drained(mut d)?)
+    assert drained(mut d)?.is_empty()
+    assert sent == expected
+    assert d.snapshot().pending_bytes == 0
+}
+
+test "repeated rejections keep streaming until the bounded queue is exhausted" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    for _ in 0..PENDING_INPUT_MESSAGES { d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })? }
+    assert (try d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })) == .Err(.Exhausted)
+    assert d.pending.len() == PENDING_INPUT_MESSAGES
+    assert d.snapshot().pending_bytes <= PENDING_INPUT_BYTES
+}
+
+test "encoded batch admission is atomic and rejected codec state is restored" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    for _ in 0..PENDING_INPUT_MESSAGES - 1 { d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })? }
+    let expected = encoded_once(one_pad(), 1)?
+    assert expected.len() == 2
+    assert (try d.submit(mut codec, one_pad(), 1, { _ => .Deferred })) == .Err(.Exhausted)
+    assert d.pending.len() == PENDING_INPUT_MESSAGES - 1
+    assert codec.encode(one_pad(), 1)? == expected
+}
+
+test "byte capacity rejects a batch before any write" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    let large = NvstEncodedInput { route: .ControlReliable, bytes: Vec.filled<u8>(PENDING_INPUT_BYTES - 1, 0), meaningful: false }
+    d.pending.push_back(PendingInput { message: move large, text: false })
+    d.counts.pending_messages = 1
+    d.counts.pending_bytes = PENDING_INPUT_BYTES - 1
+    let writes: u64 = 0
+    let result = try d.submit(mut codec, key_event(false, 0), 1, { m =>
+        writes += 1
+        assert m.bytes.len() == PENDING_INPUT_BYTES - 1
+        .Deferred
+    })
+    assert result == .Err(.Exhausted)
+    assert writes == 1
+    assert d.pending.len() == 1
+    assert d.snapshot().pending_bytes == PENDING_INPUT_BYTES - 1
+}
+
+test "motion is dropped instead of accumulating or overtaking pending discrete input" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    let motion = input_event(INPUT_MOUSE_RELATIVE, 22)
+    d.submit(mut codec, motion, 1, { _ => .Deferred })?
+    assert d.pending.is_empty()
+    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
+    for _ in 0u64..1000 {
+        d.submit(mut codec, motion, 1, { m =>
+            assert m.route == .ControlReliable
+            .Deferred
+        })?
+    }
+    assert d.pending.len() == 1
+}
+
+test "pending release reports a closed transport instead of retrying forever" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })?
+    assert (try d.flush({ _ => .Closed })) == .Err(.Closed)
+    assert d.pending.len() == 1
+}
+
+test "diagnostics track pending bytes deferrals and motion drops without resetting history" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let codec = NvstInputCodec {}
+    let bytes = encoded_once(key_event(false, 0), 1)?[0].bytes.len()
+    let motion = input_event(INPUT_MOUSE_RELATIVE, 22)
+    d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })?
+    assert d.snapshot() == NvstInputDeliverySnapshot { pending_messages: 1, pending_bytes: bytes, deferred_writes: 1 }
+    d.submit(mut codec, motion, 1, { _ => .Deferred })?
+    assert d.snapshot() == NvstInputDeliverySnapshot { pending_messages: 1, pending_bytes: bytes, deferred_writes: 2, dropped_motion: 1 }
+    let _ = drained(mut d)?
+    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 2, dropped_motion: 1 }
+    d.submit(mut codec, motion, 1, { _ => .Deferred })?
+    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 3, dropped_motion: 2 }
+    d.submit(mut codec, motion, 1, { _ => .Sent })?
+    assert d.snapshot() == NvstInputDeliverySnapshot { deferred_writes: 3, dropped_motion: 2 }
+}
+
+test "diagnostic counters saturate under prolonged pressure" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    d.counts.deferred_writes = std.u64.MAX
+    d.counts.dropped_motion = std.u64.MAX
+    let codec = NvstInputCodec {}
+    let motion = input_event(INPUT_MOUSE_RELATIVE, 22)
+    d.submit(mut codec, motion, 1, { _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 1, { _ => .Deferred })?
+    d.submit(mut codec, motion, 1, { _ => .Deferred })?
+    assert d.snapshot().deferred_writes == std.u64.MAX
+    assert d.snapshot().dropped_motion == std.u64.MAX
+}
+
+test "paste waits behind deferred press and before subsequent release" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let slot = protocol.text_input.TextInputSlot.new()
+    defer slot.release()
+    let codec = NvstInputCodec {}
+    let text = std.bytes.of_str("café 世界")
+    let expected = encoded_once(key_event(true, 0), 1)?
+    expected.append_move(pasted(text, 2)?)
+    expected.append_move(encoded_once(key_event(false, 0), 3)?)
+    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
+    d.submit_text(slot.submit(text)?, 2, { _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 3, { _ => .Deferred })?
+    assert d.snapshot().pending_messages == 2
+    assert d.snapshot().pending_text_messages == 1
+    assert drained(mut d)? == expected
+    assert d.is_empty()
+    assert d.snapshot().pending_bytes == 0
+    assert d.snapshot().pending_text_bytes == 0
+}
+
+/// Whether the slot takes another paste. The paste is let go at once.
+priv fn accepts_paste(slot: protocol.text_input.TextInputSlot) -> bool {
+    match move (try slot.submit(b"next")) {
+        .Ok(text) => { text.release(); true }
+        .Err(_) => false
+    }
+}
+
+test "partial paste keeps single flight reservation and never replays sent prefix" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let slot = protocol.text_input.TextInputSlot.new()
+    defer slot.release()
+    let source: Vec<u8> = []
+    for _ in 0u64..400 { source.push_str("é世界🦫\r\n") }
+    let expected = pasted(source, 7)?
+    assert expected.len() > 2
+    let sent: Vec<NvstEncodedInput> = []
+    d.submit_text(slot.submit(source)?, 7, { m => if sent.is_empty() { sent.push(m.clone()); .Sent } else { .Deferred } })?
+    assert !accepts_paste(slot)
+    assert d.snapshot().pending_text_messages == expected.len() - 1
+    sent.append_move(drained(mut d)?)
+    assert sent == expected
+    assert d.snapshot().pending_text_messages == 0
+    assert accepts_paste(slot)
+}
+
+test "cancellation discards remaining text without discarding key releases" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let slot = protocol.text_input.TextInputSlot.new()
+    defer slot.release()
+    let codec = NvstInputCodec {}
+    let expected = encoded_once(key_event(true, 0), 1)?
+    expected.append_move(encoded_once(key_event(false, 0), 3)?)
+    d.submit(mut codec, key_event(true, 0), 1, { _ => .Deferred })?
+    d.submit_text(slot.submit(b"paste")?, 2, { _ => .Deferred })?
+    d.submit(mut codec, key_event(false, 0), 3, { _ => .Deferred })?
+    slot.cancel()
+    assert drained(mut d)? == expected
+    assert d.snapshot().pending_text_bytes == 0
+    assert d.snapshot().pending_text_messages == 0
+    assert accepts_paste(slot)
+}
+
+test "maximum paste is bounded and survives a full sctp normal budget" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let slot = protocol.text_input.TextInputSlot.new()
+    defer slot.release()
+    let source: Vec<u8> = Vec.filled(protocol.text_input.MAX_TEXT_BYTES, 'a')
+    let expected = pasted(source, 9)?
+    let total: u64 = 0
+    for message in expected { total += message.bytes.len() }
+    assert total > NORMAL_BUDGET
+    assert total <= TEXT_BATCH_GUARD
+    d.submit_text(slot.submit(source)?, 9, { _ => .Deferred })?
+    assert d.snapshot().pending_text_bytes == total
+    let budget: u64 = NORMAL_BUDGET
+    let sent: Vec<NvstEncodedInput> = []
+    d.flush({ m =>
+        if m.bytes.len() > budget { .Deferred } else {
+            budget -= m.bytes.len()
+            sent.push(m.clone())
+            .Sent
+        }
+    })?
+    assert !d.is_empty()
+    sent.append_move(drained(mut d)?)
+    assert sent == expected
+    assert d.is_empty()
+}
+
+test "only one bounded paste batch can wait at a time" {
+    let d = NvstInputDelivery.new()
+    defer d.release()
+    let first = protocol.text_input.TextInputSlot.new()
+    defer first.release()
+    let second = protocol.text_input.TextInputSlot.new()
+    defer second.release()
+    d.submit_text(first.submit(b"first")?, 1, { _ => .Deferred })?
+    let before = d.snapshot()
+    assert (try d.submit_text(second.submit(b"second")?, 2, { _ => .Deferred })) == .Err(.Exhausted)
+    assert d.snapshot().pending_text_messages == before.pending_text_messages
+    assert d.snapshot().pending_text_bytes == before.pending_text_bytes
+    assert accepts_paste(second)
+}
+
+priv fn send_input(sender: CommandSender, input_type: u32, length: u64) -> bool needs { protocol.log.LogSink } {
+    (try sender.send(.SendInput { bytes: input_event(input_type, length), reply: .None })).is_ok()
+}
+
+/// The type of the next input command, if one is waiting.
+priv fn next_input_type(receiver: CommandReceiver) -> Option<u32> {
+    match move receiver.try_recv() {
+        .Command { command } => {
+            let found: Option<u32> = if command is .SendInput { bytes, .. } { .Some(std.bytes.load_u32_le(bytes, 0)) } else { .None }
+            command.release()
+            found
+        }
+        .Empty | .Disconnected => .None
+    }
+}
+
+priv fn stopped_for(receiver: CommandReceiver, expected: NvstStopCause) -> bool {
+    match move receiver.try_recv() {
+        .Command { command } => {
+            let same = if command is .Stop { cause } { cause == expected } else { false }
+            command.release()
+            same
+        }
+        .Empty | .Disconnected => false
+    }
+}
+
+priv fn disconnected(receiver: CommandReceiver) -> bool {
+    match move receiver.try_recv() {
+        .Disconnected => true
+        .Empty => false
+        .Command { command } => { command.release(); false }
+    }
+}
+
+test "motion pressure is bounded and discrete releases keep fifo order" {
+    provide { protocol.log.LogSink } {
+        let (sender, receiver) = command_queue()
+        defer receiver.release()
+        defer sender.release()
+        assert send_input(sender, INPUT_KEY_DOWN, 18)
+        for _ in 0..COMMAND_MESSAGES * 4 { assert send_input(sender, INPUT_MOUSE_RELATIVE, 22) }
+        assert send_input(sender, INPUT_KEY_UP, 18)
+        let (waiting, bytes, dropped) = Shared.with_mutex(sender.mailbox) { mut m => (m.pending.len(), m.bytes, m.dropped_motion) }
+        assert waiting == COMMAND_MESSAGES
+        assert bytes <= COMMAND_BYTES
+        assert dropped > 0
+        let discrete: Vec<u32> = []
+        while next_input_type(receiver) is .Some(kind) { if kind != INPUT_MOUSE_RELATIVE { discrete.push(kind) } }
+        assert discrete == [INPUT_KEY_DOWN, INPUT_KEY_UP]
+        assert Shared.with_mutex(sender.mailbox) { mut m => m.bytes } == 0
+    }
+}
+
+test "byte pressure settles discrete delivery and releases text reservation" {
+    provide { protocol.log.LogSink } {
+        let (sender, receiver) = command_queue()
+        defer receiver.release()
+        defer sender.release()
+        let slot = protocol.text_input.TextInputSlot.new()
+        defer slot.release()
+        sender.send(.SendText { text: slot.submit(Vec.filled<u8>(COMMAND_BYTES, 'x'))?, timestamp_us: 0 })?
+        assert Shared.with_mutex(sender.mailbox) { mut m => m.bytes } == COMMAND_BYTES
+        assert !send_input(sender, INPUT_KEY_UP, 18)
+        assert stopped_for(receiver, .InputDeliveryFailed)
+        assert accepts_paste(slot)
+        assert Shared.with_mutex(sender.mailbox) { mut m => m.pending.len() } == 0
+    }
+}
+
+test "rejected paste does not abort discrete input and drop disconnects" {
+    provide { protocol.log.LogSink } {
+        let slot = protocol.text_input.TextInputSlot.new()
+        defer slot.release()
+        let paste = slot.submit(b"paste")?
+        let (sender, receiver) = command_queue()
+        defer receiver.release()
+        for _ in 0..COMMAND_MESSAGES { assert send_input(sender, INPUT_KEY_DOWN, 18) }
+        assert (try sender.send(.SendText { text: move paste, timestamp_us: 0 })).is_err()
+        assert !Shared.with_mutex(sender.mailbox) { mut m => m.closed }
+        assert accepts_paste(slot)
+        sender.release()
+        for _ in 0..COMMAND_MESSAGES { assert next_input_type(receiver) == .Some(INPUT_KEY_DOWN) }
+        assert disconnected(receiver)
+    }
+}
+
+priv fn ask(sender: CommandSender, answers: std.sync.Channel<bool>, input_type: u32) -> bool needs { protocol.log.LogSink } {
+    (try sender.send(.SendInput { bytes: input_event(input_type, 22), reply: .Some(InputReply { sink: answers.sink() }) })).is_ok()
+}
+
+test "every waiting sender is answered when its input is sent dropped or lost" {
+    provide { protocol.log.LogSink } {
+        let (sender, receiver) = command_queue()
+        defer sender.release()
+        let answers = std.sync.Channel.unbounded<bool>()
+        defer answers.release()
+        // A channel closes when its last sink goes.
+        let open = answers.sink()
+        defer open.release()
+        for _ in 0..COMMAND_MESSAGES { assert ask(sender, answers, INPUT_MOUSE_RELATIVE) }
+        assert ask(sender, answers, INPUT_KEY_UP)
+        assert answers.try_recv() == .Ok(true)
+        assert answers.len() == 0
+        receiver.release()
+        for _ in 0..COMMAND_MESSAGES { assert answers.try_recv() == .Ok(false) }
+        assert !ask(sender, answers, INPUT_KEY_UP)
+        assert answers.try_recv() == .Ok(false)
+    }
+}
+
+test "microphone queue bounds payload and drops oldest" {
+    let queue = MicrophoneQueue.new(true)
+    queue.set_enabled(true)?
+    assert (try queue.push([], 0, ORIGIN)) == .Err(.InvalidMicrophoneFrame)
+    assert (try queue.push(Vec.filled<u8>(MAX_OPUS_BYTES + 1, 0), 0, ORIGIN)) == .Err(.InvalidMicrophoneFrame)
+    for timestamp in 0u32..8 { queue.push([1], timestamp, ORIGIN)? }
+    assert queue.frames.len() == MICROPHONE_QUEUE_CAPACITY
+    assert queue.dropped() == 3
+    let .Some(frame) = queue.pop(ORIGIN) else { assert false; return }
+    assert frame.timestamp == 3
+    assert queue.pop(ORIGIN + MAX_FRAME_AGE_NS).is_none()
+    assert queue.dropped() == 7
+}
+
+test "microphone queue flushes every explicit toggle and shutdown" {
+    let queue = MicrophoneQueue.new(true)
+    assert (try queue.push([1], 0, ORIGIN)) == .Err(.MicrophoneDisabled)
+    queue.set_enabled(true)?
+    queue.push([1], 0xffff_ffff, ORIGIN)?
+    queue.set_enabled(true)?
+    assert queue.pop(ORIGIN).is_none()
+    queue.push([1], 0, ORIGIN)?
+    queue.set_enabled(false)?
+    queue.set_enabled(true)?
+    assert queue.pop(ORIGIN).is_none()
+    assert queue.generation == 4
+    queue.close()
+    assert (try queue.set_enabled(true)) == .Err(.Closed)
+    assert (try queue.push([1], 0, ORIGIN)) == .Err(.Closed)
+}
+
+test "microphone frames expire at one hundred milliseconds" {
+    let queue = MicrophoneQueue.new(true)
+    queue.set_enabled(true)?
+    queue.push([1], 0, ORIGIN)?
+    assert queue.pop(ms(99)).is_some()
+    queue.push([1], 960, ORIGIN)?
+    assert queue.pop(ms(100)).is_none()
+    assert queue.dropped() == 1
+}
+
+test "unsupported microphone remains disabled" {
+    let queue = MicrophoneQueue.new(false)
+    assert (try queue.set_enabled(true)) == .Err(.MicrophoneUnavailable)
+    queue.set_enabled(false)?
+    assert (try queue.push([1], 0, ORIGIN)) == .Err(.MicrophoneUnavailable)
+}
+
+test "cursor channel requires complete supported framing" {
+    assert valid_cursor_channel_message(hex("00000000000000"))
+    assert valid_cursor_channel_message(hex("0001000000000000000000"))
+    let custom = hex("0100010203706e67040061626364")
+    assert valid_cursor_channel_message(custom)
+    for length in 0..custom.len() { assert !valid_cursor_channel_message(custom.view_of()[..length]) }
+    assert !valid_cursor_channel_message(hex("02010000000000"))
+    assert !valid_cursor_channel_message(hex("000100000001002a"))
+    assert !valid_cursor_channel_message(hex("0001000000000000"))
+}
+
+test "truncated native bitmaps do not trigger handoff" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.activate(ORIGIN)
+        for length in 0u8..8 {
+            let bytes: Vec<u8> = Vec.filled(4 + length.to_u64(), 0)
+            bytes[0] = 0x10
+            bytes[1] = 0x01
+            bytes[2] = length
+            assert server_cursor_messages(bytes).is_empty()
+        }
+        assert !capture.update(ORIGIN, { _ => assert false; true })
+    }
+}
+
+test "notification hands off once and stops enable retries" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.activate(ORIGIN)
+        capture.notify(ORIGIN)
+        let commands: Vec<CursorCommand> = []
+        assert capture.update(ORIGIN, { command => commands.push(command); true })
+        capture.notify(ORIGIN + CURSOR_RETRY_INTERVAL_NS)
+        assert !capture.update(ORIGIN + SILENT_HOST_TIMEOUT_NS, { command => commands.push(command); true })
+        assert commands == [CursorCommand.Capture { enabled: false }]
+    }
+}
+
+test "bitmap notification hands off without synthesizing shape or mode" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.activate(ORIGIN)
+        let messages = server_cursor_messages(hex("10010800deadbeef00000000"))
+        assert messages.len() == 1
+        assert messages[0].normalized is .None
+        assert messages[0].visible is .None
+        capture.notify(ORIGIN)
+        assert capture.update(ORIGIN, { command => assert command == .Capture { enabled: false }; true })
+    }
+}
+
+test "silent host falls back after bounded enable retries" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.activate(ORIGIN)
+        let commands: Vec<CursorCommand> = []
+        for tick in 0u64..12 { assert !capture.update(ORIGIN + CURSOR_RETRY_INTERVAL_NS * tick, { command => commands.push(command); true }) }
+        assert commands.len() == (MAX_CURSOR_ATTEMPTS - 1) * 2
+        for at in 0..commands.len() { assert commands[at] == if at % 2 == 0 { CursorCommand.Capture { enabled: true } } else { CursorCommand.Tracking } }
+        assert capture.update(ORIGIN + SILENT_HOST_TIMEOUT_NS, { command => assert command == .Capture { enabled: false }; true })
+    }
+}
+
+test "failed disable is paced and reports handoff only on success" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.activate(ORIGIN)
+        capture.notify(ORIGIN)
+        assert !capture.update(ORIGIN, { command => assert command == .Capture { enabled: false }; false })
+        capture.notify(ORIGIN)
+        assert !capture.update(ORIGIN, { _ => assert false; true })
+        assert capture.update(ORIGIN + CURSOR_RETRY_INTERVAL_NS, { command => assert command == .Capture { enabled: false }; true })
+    }
+}
+
+test "exhausted disable retries do not report local composition" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.activate(ORIGIN)
+        capture.notify(ORIGIN)
+        let attempts: u64 = 0
+        for tick in 0u64..20 {
+            let now = ORIGIN + CURSOR_RETRY_INTERVAL_NS * tick
+            capture.notify(now)
+            assert !capture.update(now, { command =>
+                assert command == .Capture { enabled: false }
+                attempts += 1
+                false
+            })
+        }
+        assert attempts == MAX_CURSOR_ATTEMPTS
+        capture.activate(ORIGIN)
+        capture.notify(ORIGIN)
+        assert capture.update(ORIGIN, { _ => true })
+    }
+}
+
+test "reset cancels retries and reactivation rearms local handoff" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.notify(ORIGIN)
+        assert !capture.update(ORIGIN, { _ => assert false; true })
+        capture.activate(ORIGIN)
+        capture.notify(ORIGIN)
+        capture.reset()
+        assert !capture.update(ORIGIN + SILENT_HOST_TIMEOUT_NS, { _ => assert false; true })
+        capture.activate(ORIGIN)
+        capture.notify(ORIGIN)
+        assert capture.update(ORIGIN, { _ => true })
+        capture.activate(ORIGIN)
+        assert capture.update(ORIGIN + SILENT_HOST_TIMEOUT_NS, { command => assert command == .Capture { enabled: false }; true })
+    }
+}
+
+test "failed enable retries do not cancel silent host deadline" {
+    provide { protocol.log.LogSink } {
+        let capture = NvstCursorCapture {}
+        capture.activate(ORIGIN)
+        assert !capture.update(ORIGIN + CURSOR_RETRY_INTERVAL_NS, { _ => false })
+        assert capture.update(ORIGIN + SILENT_HOST_TIMEOUT_NS, { command => assert command == .Capture { enabled: false }; true })
+    }
+}
+
+test "vpn adapter detection recognizes tunnel drivers not generic virtual adapters" {
+    for name in [
+        "CloudflareWARP", "Cloudflare WARP Interface Tunnel", "WireGuard Tunnel", "Wintun Userspace Tunnel", "TAP-Windows Adapter V9",
+        "OpenVPN Data Channel Offload", "Tailscale Tunnel", "ZeroTier Virtual Port", "NordLynx Tunnel",
+    ] { assert known_vpn_adapter(name) }
+    for name in ["Ethernet", "Wi-Fi", "Intel Ethernet Controller", "Hyper-V Virtual Ethernet Adapter", "lo", "en0", "eth0", "wg-home-ethernet"] {
+        assert !known_vpn_adapter(name)
+    }
+}
+
+test "numbered tunnel names require an exact prefix and numeric suffix" {
+    assert numbered_interface("utun4", "utun")
+    assert numbered_interface("wg0", "wg")
+    assert !numbered_interface("wg", "wg")
+    assert !numbered_interface("wg-office", "wg")
+    assert !numbered_interface("ethernet0", "wg")
+}

@@ -1,0 +1,102 @@
+namespace platform
+
+fn t_annex_b(units: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in units {
+        out.push_u32_be(1)
+        out.push_bytes(unit)
+    }
+    out
+}
+
+fn t_h264_keyframe() -> Vec<u8> { t_annex_b([[0x67, 0x64, 0x00, 0x28, 0xde, 0xad], [0x68, 0xee, 0x3c, 0x80], [0x65, 0x88, 0x84, 0x00, 0x10]]) }
+
+/// Main profile, level 4.0, one temporal layer, 4:2:0, 8-bit, 1920x1080.
+fn t_hevc_sps() -> Vec<u8> {
+    let bits: Vec<bool> = []
+    for (value, count) in [(1u64, 8u64), (1, 8), (0x6000_0000, 32), (0, 48), (120, 8)] { write_bits(mut bits, value, count) }
+    for value in [0u64, 1, 1920, 1080] { write_golomb(mut bits, value) }
+    write_bits(mut bits, 0, 1)
+    write_golomb(mut bits, 0)
+    write_golomb(mut bits, 0)
+    bits.push(true)
+    while bits.len() % 8 != 0 { bits.push(false) }
+    let nal: Vec<u8> = [0x42, 0x01]
+    for byte in 0..bits.len() / 8 {
+        let value: u8 = 0
+        for bit in 0..8 { value = (value << 1) | if bits[byte * 8 + bit] { 1u8 } else { 0 } }
+        nal.push(value)
+    }
+    nal
+}
+
+priv fn write_bits(mut bits: Vec<bool>, value: u64, count: u64) { for at in 0..count { bits.push((value >> (count - 1 - at)) & 1 == 1) } }
+
+priv fn write_golomb(mut bits: Vec<bool>, value: u64) {
+    let width: u64 = 1
+    while (value + 1) >> width != 0 { width += 1 }
+    write_bits(mut bits, value + 1, width * 2 - 1)
+}
+
+/// A real x265 keyframe whose SPS describes a sublayer.
+fn t_x265_keyframe() -> Vec<u8> {
+    t_annex_b([
+        [
+            0x40, 0x01, 0x0c, 0x02, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00
+            0x1e, 0x00, 0x00, 0x95, 0x98, 0xac, 0xc0, 0x48
+        ]
+        [
+            0x42, 0x01, 0x02, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x80, 0x00
+            0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0xa0, 0x20, 0x81, 0x05, 0x96, 0x56
+            0x62, 0xb3, 0x49, 0x26, 0x57, 0x80, 0xb4, 0x04, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x78, 0x20
+        ]
+        [0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40]
+        [0x28, 0x01, 0xaf, 0x08, 0x60, 0xf9, 0x2a, 0x5c, 0xff, 0xfb, 0xcf, 0xe5, 0x62, 0xe8]
+    ])
+}
+
+const T_AV1_SEQUENCE: [u8; 17] = [0x0a, 0x0f, 0, 0, 0, 0x6a, 0xef, 0xbf, 0xe1, 0xbc, 0x02, 0x19, 0x90, 0x10, 0x10, 0x10, 0x40]
+
+test "H.264 parameter sets go to the record once and pictures get lengths" {
+    let repacked = repack_h264(t_annex_b([t_h264_keyframe()[4..].to_vec(), t_h264_keyframe()[4..10].to_vec()]))
+    assert repacked.config == [1u8, 0x64, 0, 0x28, 0xff, 0xe1, 0, 6, 0x67, 0x64, 0, 0x28, 0xde, 0xad, 1, 0, 4, 0x68, 0xee, 0x3c, 0x80]
+    assert repacked.packet == [0u8, 0, 0, 5, 0x65, 0x88, 0x84, 0, 0x10]
+    assert repack_h264([0u8, 0, 1, 0x41, 1]).config.is_empty()
+    assert repack_h264([0u8, 0, 1, 0x67, 1, 2]).config.is_empty()
+}
+
+test "H.265 repacking builds the configuration and length prefixes" {
+    let repacked = repack_h265(t_annex_b([[0x40, 0x01, 0x0c], t_hevc_sps(), [0x44, 0x01, 0xc0], [0x26, 0x01, 0xaa, 0xbb]]))?
+    assert repacked.config[0] == 1
+    assert repacked.config[22] == 3
+    assert repacked.packet == [0u8, 0, 0, 4, 0x26, 0x01, 0xaa, 0xbb]
+}
+
+test "an SPS with a sublayer profile parses and a cut one does not" {
+    let picture = t_x265_keyframe()
+    let nal = nal_units(picture)[1]
+    let sps = picture[nal.from..nal.to]
+    let profile = read_hevc_sps(sps)?
+    assert profile.max_sub_layers_minus_one == 1
+    assert profile.profile & 0x1f == 1
+    assert profile.chroma_format == 1
+    assert profile.luma_depth_minus_eight == 0
+    assert (try read_hevc_sps(sps[..30])).is_err()
+}
+
+test "the AV1 configuration comes from the sequence header" {
+    let config = av1_codec_private(T_AV1_SEQUENCE)?
+    assert config[..4] == [0x81u8, 0x0d, 0x0c, 0x00]
+    assert config[4..] == T_AV1_SEQUENCE
+    assert (try av1_codec_private(T_AV1_SEQUENCE[..12])).is_err()
+    assert (try av1_codec_private([0x12u8, 0])).is_err()
+}
+
+test "parameter sets alone are not a picture" {
+    assert has_video_picture(t_h264_keyframe(), .H264)
+    assert !has_video_picture(t_h264_keyframe()[..18], .H264)
+    assert has_video_picture(t_x265_keyframe(), .H265)
+    assert !has_video_picture(t_annex_b([[0x40, 1, 0x0c], t_hevc_sps(), [0x44, 1, 0xc0]]), .H265)
+    assert !has_video_picture(T_AV1_SEQUENCE, .Av1)
+    assert has_video_picture([0x32u8, 1, 0], .Av1)
+}

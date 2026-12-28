@@ -1,0 +1,206 @@
+/// What the bundle does with input it can and cannot send, from `nvst.rs` and `nvst_budget_tests.rs`.
+namespace transport
+
+/// The bundle's input side with a connection that nobody answers, so that messages wait.
+linear struct InputRig { d: Delivery, input: BundleInput, rtc: webrtc.Rtc }
+
+priv fn input_rig() -> InputRig needs { Live } fails { UdpError, std.json.Bad, NvstConfigError, webrtc.RtcError } {
+    let rtc = webrtc.RtcConfig.new().build(std.perf.now_ns())?
+    let d = delivery(1) catch { e => { rtc.free(); fail e } }
+    d.worker.set_input_ready(true)
+    let input = BundleInput.new(d.worker)
+    InputRig { d: move d, input: move input, rtc: move rtc }
+}
+
+fn InputRig.release(move r: InputRig) needs { Live } {
+    let InputRig { d, input, rtc } = move r
+    input.release()
+    rtc.free()
+    d.release()
+}
+
+/// True while the session goes on.
+fn InputRig.submit(mut r: InputRig, bytes: [u8], move reply: Option<InputReply>) -> bool needs { protocol.log.LogSink } {
+    (try r.input.submit(r.d.worker, mut r.rtc, bytes, move reply)).is_ok()
+}
+
+fn InputRig.ready(r: InputRig) -> bool { r.d.worker.input_ready.with({ flag => flag.load(.Acquire) }) }
+
+fn InputRig.reported_loss(r: InputRig) -> bool { r.d.events.try_recv() is .Ok(event) && event is .InputUnavailable { .. } }
+
+fn InputRig.silent(r: InputRig) -> bool { r.d.events.try_recv() is .Err(_) }
+
+priv fn press() -> Vec<u8> { input_event(INPUT_KEY_UP, 18) }
+
+test "input that has to wait keeps the session and is sent later" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for (kind, length, waits) in [(3u32, 18u64, true), (4, 18, true), (8, 18, true), (9, 18, true), (10, 22, true), (5, 26, false), (7, 22, false)] {
+            let r = input_rig()?
+            defer r.release()
+            assert r.submit(input_event(kind, length), .None)
+            assert r.ready() && r.silent()
+            let written: u64 = 0
+            assert (try r.input.delivery.flush({ _ => written += 1; .Sent })).is_ok()
+            assert written == (if waits { 1 } else { 0 })
+        }
+    }
+}
+
+test "input on a closed connection ends the session and answers the sender" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        for packet in [press(), input_event(7, 22)] {
+            let r = input_rig()?
+            defer r.release()
+            r.rtc.disconnect()
+            let answers = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move answers)
+            assert !r.submit(packet, .Some(InputReply { sink: answers.sink() }))
+            assert answers.try_recv() == .Ok(false)
+            assert !r.ready() && r.reported_loss()
+        }
+    }
+}
+
+test "malformed input ends the session without a write" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let r = input_rig()?
+        defer r.release()
+        assert !r.submit([4, 0, 0, 0], .None)
+        assert !r.ready() && r.reported_loss()
+        assert r.input.delivery.is_empty()
+    }
+}
+
+test "exhausted pending input ends the session even with a waiting sender" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let r = input_rig()?
+        defer r.release()
+        for _ in 0..256 { assert r.submit(press(), .None) }
+        let answers = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move answers)
+        assert !r.submit(press(), .Some(InputReply { sink: answers.sink() }))
+        assert answers.try_recv() == .Ok(false)
+        assert !r.ready() && r.reported_loss()
+    }
+}
+
+fn InputRig.warn(r: InputRig) { r.d.worker.feedback.with({ mut f => f.idle_warning_active = true }) }
+
+fn InputRig.warned(r: InputRig) -> bool { r.d.worker.feedback.with({ mut f => f.idle_warning_active }) }
+
+/// Sends `bytes` over a channel that takes everything.
+priv fn NvstInputDelivery.write_through(mut d: NvstInputDelivery, w: ReceiverWorker, bytes: [u8]) -> bool {
+    let codec = NvstInputCodec {}
+    let done = try d.submit(mut codec, bytes, 1, { message =>
+        w.note_user_input(message, .Sent)
+        .Sent
+    })
+    done.is_ok()
+}
+
+priv fn NvstInputDelivery.flush_through(mut d: NvstInputDelivery, w: ReceiverWorker) -> bool {
+    let done = try d.flush({ message =>
+        w.note_user_input(message, .Sent)
+        .Sent
+    })
+    done.is_ok()
+}
+
+priv fn NvstInputDelivery.write_text_through(mut d: NvstInputDelivery, w: ReceiverWorker, move text: protocol.text_input.UnicodeText) -> bool {
+    let done = try d.submit_text(move text, 1, { message =>
+        w.note_user_input(message, .Sent)
+        .Sent
+    })
+    done.is_ok()
+}
+
+test "deferred input clears idle warning only when it is written and only once" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let r = input_rig()?
+        defer r.release()
+        r.warn()
+        let answers = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move answers)
+        assert r.submit(press(), .Some(InputReply { sink: answers.sink() }))
+        assert answers.try_recv() == .Ok(true)
+        assert r.warned() && r.silent()
+        assert r.input.delivery.flush_through(r.d.worker) && !r.warned()
+        assert r.d.events.try_recv() == .Ok(.UserInput)
+        assert r.input.delivery.write_through(r.d.worker, press()) && r.silent()
+    }
+}
+
+test "heartbeat empty gamepad and nonmeaningful success do not clear idle warning" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let r = input_rig()?
+        defer r.release()
+        r.warn()
+        for (kind, length) in [(2u32, 4u64), (12, 38), (13, 6), (19, 5)] {
+            assert r.input.delivery.write_through(r.d.worker, input_event(kind, length))
+            assert r.warned() && r.silent()
+        }
+    }
+}
+
+test "typed unicode wire success clears idle warning but cancelled text does not" {
+    provide { webrtc.Native, Native, std.os.Libc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, protocol.log.LogSink } {
+        let r = input_rig()?
+        defer r.release()
+        let slot = protocol.text_input.TextInputSlot.new()
+        defer slot.release()
+        r.warn()
+        let text = slot.submit(std.bytes.of_str("é世界")) catch { _ => { assert false; return } }
+        assert r.input.delivery.write_text_through(r.d.worker, text.share()) && !r.warned()
+        assert r.d.events.try_recv() == .Ok(.UserInput) && r.silent()
+        r.warn()
+        slot.cancel()
+        let written = false
+        let cancelled = try r.input.delivery.submit_text(move text, 1, { _ => written = true; .Sent })
+        assert cancelled.is_ok() && !written && r.warned()
+    }
+}
+
+priv fn CommandReceiver.next_command(r: CommandReceiver) -> Option<UdpReceiverCommand> {
+    match move r.try_recv() { .Command { command } => .Some(move command), .Empty | .Disconnected => .None }
+}
+
+/// Whether the next command carries the input `bytes`.
+priv fn CommandReceiver.next_is_input(r: CommandReceiver, bytes: [u8]) -> bool {
+    let .Some(command) = move r.next_command() else { return false }
+    let same = command is .SendInput { bytes: got, .. } && got.view_of().eq(bytes)
+    command.release()
+    same
+}
+
+test "typed text queue preserves order reservation and readiness" {
+    provide { protocol.log.LogSink } {
+        let (commands, receiver) = command_queue()
+        let control = NvstUdpReceiverControl { commands: move commands, input_ready: Shared.new_atomic(false), microphone: Shared.new_mutex(MicrophoneQueue.new(false)) }
+        defer control.release()
+        let slot = protocol.text_input.TextInputSlot.new()
+        defer slot.release()
+        let early: Option<protocol.text_input.UnicodeText> = try slot.submit(std.bytes.of_str("paste"))
+        if move early is .Some(text) { assert (try control.queue_text(move text, 42)) == .Err(.InputNotReady) } else { assert false }
+        assert !receiver.next_is_input([])
+        control.input_ready.with({ flag => flag.store(true, .Release) })
+        assert (try control.queue_input([1, 2])).is_ok()
+        let pasted: Option<protocol.text_input.UnicodeText> = try slot.submit(std.bytes.of_str("世界"))
+        if move pasted is .Some(text) { assert (try control.queue_text(move text, 42)).is_ok() } else { assert false }
+        assert (try control.queue_input([3, 4])).is_ok()
+        let again: Option<protocol.text_input.UnicodeText> = try slot.submit(std.bytes.of_str("again"))
+        if move again is .Some(text) { text.release(); assert false }
+        assert receiver.next_is_input([1, 2])
+        if move receiver.next_command() is .Some(command) {
+            assert command is .SendText { text, timestamp_us } && timestamp_us == 42 && text.with_text({ t => t == "世界" }) && !text.is_cancelled()
+            slot.cancel()
+            assert command is .SendText { text, .. } && text.is_cancelled()
+            command.release()
+        } else { assert false }
+        assert receiver.next_is_input([3, 4])
+        receiver.release()
+        let late: Option<protocol.text_input.UnicodeText> = try slot.submit(std.bytes.of_str("paste"))
+        if move late is .Some(text) { assert (try control.queue_text(move text, 42)) == .Err(.Closed) } else { assert false }
+        let free: Option<protocol.text_input.UnicodeText> = try slot.submit(std.bytes.of_str("released"))
+        if move free is .Some(text) { text.release() } else { assert false }
+    }
+}

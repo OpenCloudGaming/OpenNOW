@@ -1,0 +1,292 @@
+/// The streamer's window on Windows. Media Foundation decodes, Direct3D draws and WASAPI plays, all on one
+/// thread of `platform_windows`; this hands that thread the stream and the window.
+namespace platform
+
+/// The backend that the session's threads feed, which the main thread may replace. Release every share.
+linear struct WindowsBridge {
+    /// At most one.
+    backend: Shared<std.sync.Mutex<Vec<platform_windows.WindowsBackend>>>
+    /// The rest of the session is decoded by OpenH264.
+    software: Shared<std.sync.Atomic<bool>>
+    /// Frames are dropped until the next keyframe.
+    desynced: Shared<std.sync.Atomic<bool>>
+    /// The stream that a keyframe is asked for.
+    mid: Shared<std.sync.Mutex<str>>
+}
+
+fn WindowsBridge.new() -> WindowsBridge {
+    WindowsBridge {
+        backend: Shared.new_mutex(Vec.new_linear<platform_windows.WindowsBackend>()), software: Shared.new_atomic<bool>(false)
+        desynced: Shared.new_atomic<bool>(true), mid: Shared.new_mutex<str>("video")
+    }
+}
+
+fn WindowsBridge.share(b: WindowsBridge) -> WindowsBridge {
+    WindowsBridge { backend: b.backend.share(), software: b.software.share(), desynced: b.desynced.share(), mid: b.mid.share() }
+}
+
+fn WindowsBridge.release(move b: WindowsBridge) needs { platform_windows.Host } {
+    let WindowsBridge { backend, software, desynced, mid } = move b
+    Shared.release_mutex_with(move backend) { move last => last.drain_with { move old => old.release() } }
+    Shared.release_atomic(move software)
+    Shared.release_atomic(move desynced)
+    Shared.release_mutex(move mid)
+}
+
+fn WindowsBridge.current(b: WindowsBridge) -> Option<platform_windows.WindowsBackend> { b.backend.with_mutex { held => if held.is_empty_linear() { .None } else { .Some(held[0].share()) } } }
+
+/// Feeds `next` from now on. Whatever it is, it needs a keyframe first.
+fn WindowsBridge.replace(b: WindowsBridge, move next: Vec<platform_windows.WindowsBackend>) needs { platform_windows.Host } {
+    b.set_desynced(true)
+    let old = b.backend.with_mutex { mut held => std.mem.replace(mut held, move next) }
+    old.drain_with { move last => last.release() }
+}
+
+fn WindowsBridge.uses_software(b: WindowsBridge) -> bool { b.software.with { flag => flag.load(.Acquire) } }
+
+fn WindowsBridge.go_on_in_software(b: WindowsBridge) { b.software.with { flag => flag.store(true, .Release) } }
+
+fn WindowsBridge.is_desynced(b: WindowsBridge) -> bool { b.desynced.with { flag => flag.load(.Acquire) } }
+
+fn WindowsBridge.set_desynced(b: WindowsBridge, desynced: bool) { b.desynced.with { flag => flag.store(desynced, .Release) } }
+
+fn WindowsBridge.mid(b: WindowsBridge) -> str { b.mid.with_mutex { mid => mid.clone() } }
+
+/// Media Foundation gives AV1 pictures to Direct3D 11, and taking them through Direct3D 12 would cost a wait per
+/// frame. So AV1 only goes there when `d3d12` is asked for by name.
+fn windows_graphics_api(codec: MediaVideoCodec, allows_12: bool, allows_11: bool, has_12: bool) -> platform_windows.WindowsGraphicsApi {
+    if allows_12 && (!allows_11 || codec != .Av1 && has_12) { .D3d12 } else { .D3d11 }
+}
+
+/// How reports name the ways Windows can show a session.
+fn windows_backend_name(api: platform_windows.WindowsGraphicsApi, mode: platform_windows.WindowsDecoderMode) -> str {
+    if mode == .Software { return "Media Foundation software/D3D11/WASAPI" }
+    match api { .D3d12 => "Media Foundation hardware/D3D11-on-12/D3D12/WASAPI", .D3d11 => "Media Foundation hardware/D3D11/WASAPI" }
+}
+
+priv fn windows_subsystem_name(subsystem: platform_windows.Subsystem) -> str {
+    match subsystem { .VideoDecode => "video-decode", .VideoPresentation => "video-presentation", .Audio => "audio" }
+}
+
+/// Where the picture goes in the shell's window. Without a place it stays hidden.
+fn windows_target(surface: Option<protocol.RenderSurface>) -> platform_windows.SurfaceTarget fails { MediaError } {
+    let hidden = platform_windows.OwnedWindow { parent: .None, bounds: platform_windows.Bounds { x: 0, y: 0, width: 2, height: 2 }, visible: false }
+    let .Some(wanted) = surface else { return .Owned(hidden) }
+    let .Some(rect) = wanted.rect else { return .Owned(hidden) }
+    if !wanted.visible { return .Owned(hidden) }
+    let .Some(handle) = wanted.window_handle else { fail MediaError { message: "visible native surface is missing the shell window handle" } }
+    let bounds = platform_windows.Bounds { x: rect.x, y: rect.y, width: std.num.max(rect.width, 2), height: std.num.max(rect.height, 2) }
+    .Owned(platform_windows.OwnedWindow { parent: platform_windows.WindowHandle.new(parse_window_handle(handle)?.to_i64()), bounds, visible: true })
+}
+
+linear struct WindowsOutput {
+    backend: platform_windows.WindowsBackend
+    api: platform_windows.WindowsGraphicsApi
+    mode: platform_windows.WindowsDecoderMode
+    bridge: WindowsBridge
+    output: OutputBuffers
+    /// SDL's window, only when the environment asks for one. It adds the player's input to the picture.
+    surface: Vec<StreamSurface>
+    stream: Extent
+}
+
+fn WindowsOutput.open(
+    output: OutputBuffers, settings: WindowSettings, stream: MediaStreamConfig, device: str, bridge: WindowsBridge, api: platform_windows.WindowsGraphicsApi
+    mode: platform_windows.WindowsDecoderMode,
+) -> WindowsOutput needs { StreamHost } fails { MediaError } {
+    if device != "" { fail MediaError { message: "Fixed audio output selection requires the embedded Windows stream view or SDL software output" } }
+    let surface = open_system_window(settings, 0, stream.shortcuts, output.captured_input, "external SDL video window")?
+    match move (try start_backend(output, stream, surface, api, mode)) {
+        .Ok(backend) => {
+            let known = Vec.new_linear<platform_windows.WindowsBackend>()
+            known.push_linear(backend.share())
+            bridge.replace(move known)
+            WindowsOutput {
+                backend: move backend, api, mode, bridge: bridge.share(), output: output.share(), surface: move surface, stream: Extent { width: stream.width, height: stream.height }
+            }
+        }
+        .Err(e) => {
+            surface.drain_with { move old => old.release() }
+            fail e
+        }
+    }
+}
+
+/// The part that needs the window but must not keep it.
+priv fn start_backend(output: OutputBuffers, stream: MediaStreamConfig, surface: Vec<StreamSurface>, api: platform_windows.WindowsGraphicsApi, mode: platform_windows.WindowsDecoderMode) -> platform_windows.WindowsBackend needs { StreamHost } fails { MediaError } {
+    let target = if surface.is_empty_linear() { windows_target(.None)? } else { surface[0].windows_target()? }
+    let config = platform_windows.BackendConfig {
+        video: windows_video_format(stream), audio: STEREO, surface: target
+        // Ten packets of 20 ms: as much as the player ever keeps waiting.
+        video_queue_capacity: platform_windows.ADAPTIVE_VIDEO_QUEUE_CAPACITY, audio_queue_capacity: 10
+    }
+    platform_windows.WindowsBackend.start_for_mode(api, mode, config, output.muted.share()) catch { e => fail MediaError { message: e.message() } }
+}
+
+priv const STEREO: platform_windows.AudioFormat = platform_windows.AudioFormat { sample_rate: 48_000, channels: 2 }
+
+/// SDL's window as the one to draw in.
+priv fn StreamSurface.windows_target(s: StreamSurface) -> platform_windows.SurfaceTarget needs { StreamHost } fails { MediaError } {
+    if s.window.native() is .Windows { window } && platform_windows.WindowHandle.new(window.to_i64()) is .Some(hwnd) { return .Existing(platform_windows.ExistingWindow { hwnd }) }
+    fail MediaError { message: "external SDL window returned an empty HWND" }
+}
+
+fn WindowsOutput.release(move o: WindowsOutput) needs { StreamHost } {
+    let WindowsOutput { backend, bridge, output, surface, .. } = move o
+    bridge.replace(Vec.new_linear<platform_windows.WindowsBackend>())
+    if !surface.is_empty_linear() {
+        surface[0].hide()
+        surface[0].window.forward_input(output)
+    }
+    // It draws in the window, so it ends first.
+    backend.stop()
+    backend.release()
+    surface.drain_with { move old => old.release() }
+    bridge.release()
+    output.release()
+}
+
+fn WindowsOutput.place(mut o: WindowsOutput, surface: protocol.RenderSurface) needs { StreamHost } fails { MediaError } {
+    let target = if o.surface.is_empty_linear() { windows_target(.Some(surface.clone()))? } else {
+        if surface.visible && surface.rect.is_some() && surface.window_handle.is_none() { fail MediaError { message: "visible Windows stream surface is missing the Qt window handle" } }
+        let _ = o.surface[0].place(surface)?
+        o.surface[0].windows_target()?
+    }
+    o.backend.set_surface(target) catch { e => fail MediaError { message: e.message() } }
+}
+
+fn WindowsOutput.set_paused(mut o: WindowsOutput, paused: bool) needs { StreamHost } fails { MediaError } {
+    if !o.surface.is_empty_linear() { o.surface[0].set_paused(paused) }
+    o.backend.set_paused(paused) catch { e => fail MediaError { message: e.message() } }
+}
+
+/// Handles the window's events and one of the backend's.
+fn WindowsOutput.pump(mut o: WindowsOutput) -> WindowEvent needs { StreamHost } fails { MediaError } {
+    if !o.surface.is_empty_linear() { o.surface[0].pump(o.stream, o.output) }
+    let .Some(event) = o.backend.try_event() else { return .Quiet }
+    o.explain(event)?
+}
+
+/// What the backend's `event` means for the session.
+priv fn WindowsOutput.explain(o: WindowsOutput, event: platform_windows.BackendEvent) -> WindowEvent fails { MediaError } {
+    match event {
+        .FirstFramePresented => .Shown(windows_backend_name(o.api, o.mode))
+        .KeyFrameRequired => {
+            o.bridge.set_desynced(true)
+            .Report(.RequestKeyframe { mid: o.bridge.mid(), reason: "D3D11 decoder recovery requires a fresh keyframe" })
+        }
+        .DeviceLost { subsystem, message } => .Report(.DeviceLost { subsystem: windows_subsystem_name(subsystem), recovered: false, message: .Some(message.clone()) })
+        .DeviceRecovered { subsystem } => .Report(.DeviceLost { subsystem: windows_subsystem_name(subsystem), recovered: true, message: .None })
+        .QueueOverflow { subsystem } => {
+            if subsystem == .VideoDecode { o.bridge.set_desynced(true) }
+            .Report(.QueueDropped { media: windows_subsystem_name(subsystem), count: 1 })
+        }
+        .Fatal { error } => if o.mode == .Hardware { .HardwareFailed(error.message()) } else { fail MediaError { message: error.message() } }
+        .StateChanged { .. } | .VideoFormatChanged { .. } => .Quiet
+    }
+}
+
+fn WindowsOutput.update_cursor(mut o: WindowsOutput, message: [u8]) needs { StreamHost } { if !o.surface.is_empty_linear() { o.surface[0].update_cursor(message, o.stream) } }
+
+fn WindowsOutput.toggle_pointer_lock(mut o: WindowsOutput) needs { StreamHost } fails { MediaError } {
+    if o.surface.is_empty_linear() { fail MediaError { message: NO_WINDOW_CONTROL.clone() } }
+    o.surface[0].toggle_pointer_lock()
+}
+
+const NO_WINDOW_CONTROL: str = "Runtime controls require the external stream window"
+
+/// One thread's way to the backend.
+linear struct WindowsFeed {
+    pipeline: MediaPipeline
+    bridge: WindowsBridge
+}
+
+fn WindowsFeed.release(move f: WindowsFeed) needs { MediaHost } {
+    let WindowsFeed { pipeline, bridge } = move f
+    pipeline.release()
+    bridge.release()
+}
+
+priv fn WindowsFeed.desync(f: WindowsFeed, mid: str, move reason: str) {
+    f.bridge.set_desynced(true)
+    if f.pipeline.claim_keyframe_request() { f.pipeline.report(.RequestKeyframe { mid: mid.clone(), reason }) }
+}
+
+/// Answers the first frame that software has to decode, when it should go on.
+fn WindowsFeed.run_video(f: WindowsFeed) -> Option<EncodedFrame> needs { MediaHost } {
+    let p = f.pipeline
+    let clock = AdaptiveSampleClock.new(p.stream.fps)
+    while p.video.pop() is .Some(frame) {
+        if p.is_paused() { continue }
+        if f.bridge.uses_software() { return .Some(frame) }
+        f.offer(frame, mut clock)
+    }
+    .None
+}
+
+fn WindowsFeed.offer(f: WindowsFeed, frame: EncodedFrame, mut clock: AdaptiveSampleClock) needs { MediaHost } {
+    if f.bridge.is_desynced() && !frame.keyframe { return }
+    let .Some(backend) = f.bridge.current() else { return f.desync(frame.mid, "D3D11 backend is unavailable") }
+    f.submit(backend, frame, mut clock)
+    backend.release()
+}
+
+priv fn WindowsFeed.submit(f: WindowsFeed, backend: platform_windows.WindowsBackend, frame: EncodedFrame, mut clock: AdaptiveSampleClock) needs { MediaHost } {
+    let .Some((codec, name)) = frame.codec.windows_codec() else { return }
+    f.bridge.mid.with_mutex { mut mid => mid = frame.mid.clone() }
+    let timestamp_100ns = media_timestamp_100ns(frame.timestamp, frame.clock_rate_hz)
+    let duration_100ns = clock.observe(timestamp_100ns)
+    let result = try backend.submit_video(platform_windows.EncodedVideoFrame {
+        codec, data: frame.data.clone(), timestamp_100ns, duration_100ns, key_frame: frame.keyframe, reset_decoder: frame.keyframe && f.bridge.is_desynced()
+    })
+    f.settle(frame, name, result)
+}
+
+/// Records how the backend took `frame`.
+fn WindowsFeed.settle(f: WindowsFeed, frame: EncodedFrame, name: str, result: Result<platform_windows.PushOutcome, platform_windows.BackendError>) needs { std.sys.Clock } {
+    let p = f.pipeline
+    match result {
+        .Ok(.Paused) => ()
+        .Ok(.Queued) => f.accept(frame)
+        .Ok(.Backpressured) => {
+            p.report(.QueueDropped { media: "d3d11-video", count: 1 })
+            f.desync(frame.mid, "D3D11 input queue kept its keyframe under backpressure")
+        }
+        .Ok(.DroppedOldest) => {
+            p.report(.QueueDropped { media: "d3d11-video", count: platform_windows.ADAPTIVE_VIDEO_QUEUE_CAPACITY + if frame.keyframe { 0 } else { 1 } })
+            // The queue then holds only this frame. A keyframe is a fresh start; anything else is useless.
+            if frame.keyframe { f.accept(frame) } else { f.desync(frame.mid, "D3D11 input queue overflow") }
+        }
+        .Err(e) => {
+            p.report(.DecoderError { codec: name.clone(), message: e.message() })
+            f.desync(frame.mid, "D3D11 decoder rejected an access unit")
+        }
+    }
+}
+
+priv fn WindowsFeed.accept(f: WindowsFeed, frame: EncodedFrame) needs { std.sys.Clock } {
+    f.pipeline.report(frame.accepted())
+    if !frame.keyframe { return }
+    f.bridge.set_desynced(false)
+    f.pipeline.allow_keyframe_request()
+}
+
+/// Decodes the sound and gives it to WASAPI, or to SDL once the session goes on in software.
+fn WindowsFeed.run_sound(f: WindowsFeed, opus: OpusLibrary, move decoder: OpusDecoder) needs { MediaHost } {
+    f.pipeline.decode_sound(opus, move decoder, .None, { samples => f.play(samples) })
+}
+
+priv fn WindowsFeed.play(f: WindowsFeed, samples: [f32]) needs { MediaHost } {
+    let p = f.pipeline
+    if !f.bridge.uses_software() && f.bridge.current() is .Some(backend) {
+        let result = try backend.submit_audio(platform_windows.PcmFrame { samples: samples.to_vec(), format: STEREO })
+        backend.release()
+        match result {
+            .Ok(.DroppedOldest) => p.report(.QueueDropped { media: "wasapi", count: 1 })
+            .Ok(_) => ()
+            .Err(e) => p.report(.DecoderError { codec: "opus", message: e.message() })
+        }
+        return
+    }
+    p.buffer_sound(samples)
+}

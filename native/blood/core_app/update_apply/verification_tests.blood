@@ -1,0 +1,167 @@
+namespace core_app.update_apply
+
+priv fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+priv fn signing_seed(byte: u8) -> Vec<u8> { Vec.filled(32, byte) }
+
+priv fn verifying_key(byte: u8) -> VerifyingKey needs { base.crypto.Native } fails { core_app.Failure, base.crypto.InvalidPoint } {
+    decode_verifying_key(base64(base.crypto.ed25519_public(signing_seed(byte))?))?
+}
+
+priv fn resign(mut manifest: UpdateManifest, byte: u8) needs { base.crypto.Native } fails { base.crypto.InvalidPoint } {
+    manifest.signature = base64(base.crypto.ed25519_sign(signing_seed(byte), signature_payload(manifest))?)
+}
+
+/// A manifest for `bytes`, signed with the seed of 91s that the Rust tests use.
+priv fn signed_manifest(asset: str, bytes: [u8]) -> UpdateManifest needs { base.crypto.Native } fails { base.crypto.InvalidPoint } {
+    let manifest = UpdateManifest {
+        schema_version: 1
+        version: "1.2.3"
+        asset: asset.clone()
+        size: bytes.len()
+        sha256: base.crypto.sha256_hex(bytes)
+        signature: ""
+    }
+    resign(mut manifest, 91)?
+    manifest
+}
+
+priv fn rejects(manifest: UpdateManifest, key: VerifyingKey, message: str) -> bool needs { base.crypto.Native } {
+    match try verify_manifest(manifest, key) { .Ok(_) => false, .Err(e) => e.message == message }
+}
+
+test "signature rejects tampering, wrong key and invalid schema" {
+    provide { base.crypto.Native } {
+        let manifest = signed_manifest("OpenNOW.zip", "valid package")?
+        let key = verifying_key(91)?
+        verify_manifest(manifest, key)?
+        assert rejects(manifest, verifying_key(90)?, "Update manifest signature is invalid")
+        assert rejects(UpdateManifest { version: "1.2.4", ..manifest.clone() }, key, "Update manifest signature is invalid")
+        assert rejects(UpdateManifest { size: 14, ..manifest.clone() }, key, "Update manifest signature is invalid")
+        assert rejects(UpdateManifest { asset: "Other.zip", ..manifest.clone() }, key, "Update manifest signature is invalid")
+        assert rejects(UpdateManifest { schema_version: 2, ..manifest.clone() }, key, "Signed update metadata fields are invalid")
+    }
+}
+
+test "manifest fields are bounded even when they are signed" {
+    provide { base.crypto.Native } {
+        let good = signed_manifest("OpenNOW.zip", "valid package")?
+        let key = verifying_key(91)?
+        let bad: Vec<UpdateManifest> = [
+            UpdateManifest { version: "vv1.2.3", ..good.clone() }
+            UpdateManifest { version: "1.2", ..good.clone() }
+            UpdateManifest { asset: "../OpenNOW.zip", ..good.clone() }
+            UpdateManifest { asset: "a..zip", ..good.clone() }
+            UpdateManifest { asset: "", ..good.clone() }
+            UpdateManifest { size: 0, ..good.clone() }
+            UpdateManifest { size: MAXIMUM_UPDATE_BYTES + 1, ..good.clone() }
+            UpdateManifest { sha256: "ab", ..good.clone() }
+            UpdateManifest { sha256: "g".repeat(64), ..good.clone() }
+        ]
+        for m in bad {
+            let signed = m.clone()
+            resign(mut signed, 91)?
+            assert rejects(signed, key, "Signed update metadata fields are invalid")
+        }
+        let largest = UpdateManifest { version: "v1.2.3", size: MAXIMUM_UPDATE_BYTES, ..good.clone() }
+        resign(mut largest, 91)?
+        verify_manifest(largest, key)?
+    }
+}
+
+test "keys and signatures must be exact base64 of the right length" {
+    provide { base.crypto.Native } {
+        let manifest = signed_manifest("OpenNOW.zip", "valid package")?
+        let key = verifying_key(91)?
+        let bare = manifest.signature[..86].clone()
+        assert rejects(UpdateManifest { signature: bare, ..manifest.clone() }, key, "Update signature is not valid base64")
+        assert rejects(UpdateManifest { signature: " ${manifest.signature}", ..manifest.clone() }, key, "Update signature is not valid base64")
+        assert rejects(UpdateManifest { signature: "", ..manifest.clone() }, key, "Update signature has the wrong length")
+        assert rejects(UpdateManifest { signature: "AAAA", ..manifest.clone() }, key, "Update signature has the wrong length")
+        assert key_error("!") == "Pinned update signing key is not valid base64"
+        assert key_error("AAAA") == "Pinned update signing key has the wrong length"
+        let off_curve: Vec<u8> = Vec.filled(32, 0)
+        off_curve[0] = 2
+        assert key_error(base64(off_curve)) == "Pinned update signing key is invalid"
+    }
+}
+
+priv fn key_error(encoded: str) -> str {
+    match try decode_verifying_key(encoded) { .Ok(_) => "accepted", .Err(e) => e.message.clone() }
+}
+
+test "a build without a pinned key refuses every update" {
+    provide { base.crypto.Native } {
+        let text = manifest_text(signed_manifest("OpenNOW.zip", "valid package")?)
+        for key in ["", " \n"] {
+            assert match try verify_signed_manifest_with(text, key) {
+                .Ok(_) => false
+                .Err(e) => e.message == "This build has no pinned update signing key"
+            }
+        }
+        for key in ["not a key", "AAAA"] { assert (try verify_signed_manifest_with(text, key)).is_err() }
+        let good = base64(base.crypto.ed25519_public(signing_seed(91))?)
+        assert verify_signed_manifest_with(text, good)?.version == "1.2.3"
+        let large = "$text${" ".repeat(MAXIMUM_MANIFEST_BYTES)}"
+        assert match try verify_signed_manifest_with(large, good) {
+            .Ok(_) => false
+            .Err(e) => e.message == "Update manifest exceeds its size limit"
+        }
+    }
+}
+
+priv fn manifest_text(m: UpdateManifest) -> str {
+    "{\"schemaVersion\":${m.schema_version},\"version\":\"${m.version}\",\"asset\":\"${m.asset}\",\"size\":${m.size},\"sha256\":\"${m.sha256}\",\"signature\":\"${m.signature}\"}"
+}
+
+priv fn manifest_error(text: str) -> str {
+    match try parse_manifest(text) { .Ok(_) => "accepted", .Err(e) => "$e" }
+}
+
+test "a manifest with repeated, unknown, missing or mistyped fields is refused" {
+    assert manifest_error("[1,\"1.2.3\",\"a\",5,\"b\",\"c\"]") == "accepted"
+    assert manifest_error("{\"version\":\"1\",\"version\":\"2\"}") == "duplicate field `version` at line 1 column 24"
+    assert manifest_error("{\"extra\":1}").starts_with("unknown field `extra`, expected one of `schemaVersion`, `version`")
+    assert manifest_error("{}") == "missing field `schemaVersion` at line 1 column 2"
+    assert manifest_error("{\"size\":-1}") == "invalid value: integer `-1`, expected u64 at line 1 column 10"
+    assert manifest_error("{\"schemaVersion\":4294967296}") == "invalid value: integer `4294967296`, expected u32 at line 1 column 27"
+    assert manifest_error("{\"version\":7}") == "invalid type: integer `7`, expected a string at line 1 column 12"
+    assert manifest_error("[1]") == "invalid length 1, expected struct UpdateManifest with 6 elements at line 1 column 3"
+    assert manifest_error("") == "EOF while parsing a value at line 1 column 0"
+}
+
+test "package verification rejects tampering and wrong filename" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let directory = std.r#test.TempDir.with_prefix("package")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let manifest = signed_manifest("OpenNOW.zip", "valid package")?
+        let package = join(directory.path(), "OpenNOW.zip")
+        std.sys.write_text(package, "valid package")?
+        verify_package(package, manifest)?
+        std.sys.write_text(package, "evil! package")?
+        assert package_error(package, manifest).contains("SHA256")
+        std.sys.write_text(package, "short")?
+        assert package_error(package, manifest).contains("size or file type")
+        let other = join(directory.path(), "Other.zip")
+        std.sys.write_text(other, "valid package")?
+        assert package_error(other, manifest).contains("name does not match")
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "package verification rejects a symlink" {
+    provide { std.sys.Host, base.crypto.Native } {
+        let directory = std.r#test.TempDir.with_prefix("package")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let manifest = signed_manifest("OpenNOW.zip", "valid package")?
+        let package = join(directory.path(), "OpenNOW.zip")
+        let other = join(directory.path(), "Other.zip")
+        std.sys.write_text(other, "valid package")?
+        std.sys.Fs.symlink(other, package)?
+        assert package_error(package, manifest).contains("size or file type")
+    }
+}
+
+priv fn package_error(path: str, manifest: UpdateManifest) -> str needs { std.sys.Fs, base.crypto.Native } {
+    match try verify_package(path, manifest) { .Ok(_) => "accepted", .Err(e) => e.message.clone() }
+}

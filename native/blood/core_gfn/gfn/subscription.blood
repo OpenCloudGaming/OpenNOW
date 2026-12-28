@@ -1,0 +1,132 @@
+/// The account's membership: play time, entitled resolutions and add-ons.
+namespace core_gfn.gfn
+
+pub fn GfnService.subscription(s: GfnService, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    s.accounts.authenticated_read({ view => try current_subscription(s, view, settings) })?
+}
+
+priv fn current_subscription(s: GfnService, view: AccountView, settings: core_app.json.Value) -> core_app.json.Value needs { ServiceWork } fails { ServiceError } {
+    let client = s.client_for(settings)?
+    defer base.http.Client.release(move client)
+    let vpc = s.vpc_id(client, view, settings, false)?
+    let request = base.http.Request.get(s.endpoints.subscription)
+    request.query("serviceName", "gfn_pc")
+    request.query("languageCode", "en_US")
+    request.query("vpcId", vpc)
+    request.query("userId", view.session.user.user_id)
+    let steam_deck = settings.index("identifyAsSteamDeck").as_bool() ?? false
+    for (name, value) in lcars_headers(view.session.tokens.service_token(), "NATIVE", "NVIDIA-CLASSIC", steam_deck)? { request.header(name, value) }
+    let response = client.send(request) catch { e => fail ServiceError.network("Subscription request failed", e) }
+    if !response.is_success() { fail refused("Subscription request failed", move response) }
+    let data = json_body("Invalid subscription response", move response)?
+    s.accounts.check_scope(view)?
+    core_app.json.Object.new().with("subscription", subscription_value(data, vpc)).into_value()
+}
+
+priv fn hours(minutes: Option<f64>) -> core_app.json.Value { match minutes { .Some(m) => core_app.json.f64(m / 60.0), .None => .Null } }
+
+/// `data`, NVIDIA's answer, as the app shows it.
+priv fn subscription_value(data: core_app.json.Value, vpc: str) -> core_app.json.Value {
+    let allotted = number_value(data.index("allottedTimeInMinutes")) ?? 0.0
+    let purchased = number_value(data.index("purchasedTimeInMinutes")) ?? 0.0
+    let rolled = number_value(data.index("rolledOverTimeInMinutes")) ?? 0.0
+    let total = number_value(data.index("totalTimeInMinutes")) ?? allotted + purchased + rolled
+    let remaining = number_value(data.index("remainingTimeInMinutes"))
+    let used: Option<f64> = match remaining { .Some(left) => .Some(if total - left > 0.0 { total - left } else { 0.0 }), .None => .None }
+    let tier = data.index("membershipTier").str_or("")
+    let membership: core_app.json.Value = if core_services.text.trim(tier).is_empty() { .Null } else { core_app.json.string(tier) }
+    let notices = data.index("notifications")
+    let state = data.index("currentSubscriptionState")
+    core_app.json.Object.new()
+        .with("membershipTier", move membership)
+        .with("subscriptionType", data.index("type").to_value())
+        .with("subscriptionSubType", data.index("subType").to_value())
+        .with("allottedHours", hours(.Some(allotted)))
+        .with("purchasedHours", hours(.Some(purchased)))
+        .with("rolledOverHours", hours(.Some(rolled)))
+        .with("usedHours", hours(used))
+        .with("remainingHours", hours(remaining))
+        .with("totalHours", hours(.Some(total)))
+        .with("firstEntitlementStartDateTime", data.index("firstEntitlementStartDateTime").to_value())
+        .with("serverRegionId", core_app.json.string(vpc))
+        .with("currentSpanStartDateTime", data.index("currentSpanStartDateTime").to_value())
+        .with("currentSpanEndDateTime", data.index("currentSpanEndDateTime").to_value())
+        .with("notifyUserWhenTimeRemainingInMinutes", notices.index("notifyUserWhenTimeRemainingInMinutes").to_value())
+        .with("notifyUserOnSessionWhenRemainingTimeInMinutes", notices.index("notifyUserOnSessionWhenRemainingTimeInMinutes").to_value())
+        .with("state", state.index("state").to_value())
+        .with("isGamePlayAllowed", state.index("isGamePlayAllowed").to_value())
+        .with("isUnlimited", core_app.json.bool(data.index("subType").is_str("UNLIMITED")))
+        .with("entitledResolutions", entitled_resolutions(data))
+        .with("storageAddon", storage_addon(data))
+        .with("dlssOverrides", core_gfn.dlss.entitlements(data))
+        .into_value()
+}
+
+/// The entitled resolutions, largest and fastest first.
+priv fn entitled_resolutions(data: core_app.json.Value) -> core_app.json.Value {
+    let found: Vec<core_app.json.Value> = []
+    if data.index("features").index("resolutions").as_array() is .Some(listed) {
+        for entry in listed.view_of() {
+            if !entry.index("isEntitled").is_true() { continue }
+            found.push(core_app.json.Object.new()
+                .with("width", entry.index("widthInPixels").to_value())
+                .with("height", entry.index("heightInPixels").to_value())
+                .with("fps", entry.index("framesPerSecond").to_value())
+                .into_value())
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..found.len() { order.push(i) }
+    order.sort_by { a, b =>
+        for key in ["width", "height", "fps"] {
+            let ahead = compare_sizes(found[b].index(key).as_i64(), found[a].index(key).as_i64())
+            if !(ahead is .Equal) { return ahead }
+        }
+        a.cmp(b)
+    }
+    let sorted: Vec<core_app.json.Value> = []
+    for i in order { sorted.push(found[i].clone()) }
+    core_app.json.array(move sorted)
+}
+
+/// No size comes before any size.
+priv fn compare_sizes(a: Option<i64>, b: Option<i64>) -> Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.Some(_), .None) => .Greater
+        (.None, .Some(_)) => .Less
+        (.None, .None) => .Equal
+    }
+}
+
+/// The active permanent storage add-on, or null.
+priv fn storage_addon(data: core_app.json.Value) -> core_app.json.Value {
+    let .Some(addons) = data.index("addons").as_array() else { return .Null }
+    for addon in addons.view_of() {
+        if !addon.index("type").is_str("STORAGE") || !addon.index("subType").is_str("PERMANENT_STORAGE") || !addon.index("status").is_str("OK") { continue }
+        return core_app.json.Object.new()
+            .with("type", core_app.json.string("PERMANENT_STORAGE"))
+            .with("sizeGb", gigabytes(addon_attribute(addon, "TOTAL_STORAGE_SIZE_IN_GB")))
+            .with("usedGb", gigabytes(addon_attribute(addon, "USED_STORAGE_SIZE_IN_GB")))
+            .with("regionName", core_app.json.opt_string(addon_attribute(addon, "STORAGE_METRO_REGION_NAME")))
+            .with("regionCode", core_app.json.opt_string(addon_attribute(addon, "STORAGE_METRO_REGION")))
+            .into_value()
+    }
+    .Null
+}
+
+/// The text of the first attribute called `key`.
+priv fn addon_attribute(addon: core_app.json.Value, key: str) -> Option<str> {
+    let .Some(attributes) = addon.index("attributes").as_array() else { return .None }
+    for attribute in attributes.view_of() {
+        if attribute.index("key").is_str(key) {
+            return match attribute.index("textValue").as_str() { .Some(text) => .Some(text.to_owned()), .None => .None }
+        }
+    }
+    .None
+}
+
+priv fn gigabytes(text: Option<str>) -> core_app.json.Value {
+    let size: Option<f64> = match text { .Some(digits) => parse_f64(digits), .None => .None }
+    match size { .Some(gb) => core_app.json.f64(gb), .None => .Null }
+}

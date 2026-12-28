@@ -1,0 +1,295 @@
+namespace core_gfn.gfn
+
+const NO_GAME: str = r#"{"data":{"apps":{"items":[]}}}"#
+const ADDON: str = r#"{"type":"STORAGE","subType":"PERMANENT_STORAGE","status":"OK","attributes":[{"key":"TOTAL_STORAGE_SIZE_IN_GB","textValue":"512"}]}"#
+const STORES: str = r#"{"data":{"appStoreDefinitions":[{"store":"STEAM","label":"Steam","features":[],"accountLinkingMetadata":{"isRequired":false,"isSupported":true,"supportedVariantIds":[]}}]}}"#
+const LINKED_STORES: str = r#"{"data":{"appStoreDefinitions":[{"store":"STEAM","label":"Steam","features":[],"accountLinkingMetadata":{"isRequired":true,"isSupported":true,"supportedVariantIds":["12345"]}}]}}"#
+const GENRES: str = r#"{"data":{"genreDefinitions":[]}}"#
+const STORE_PASSES: str = r#"{"data":{"subscriptionDefinitions":[]}}"#
+const STEAM_USER: str = r#"{"data":{"userAccount":{"storesData":[{"store":"STEAM","accountLinkingData":null}],"subscriptions":[]}}}"#
+
+priv fn platform_client(id: str, title: str, store: str, variant_id: str, status: str) -> str {
+    "{\"id\":\"$id\",\"title\":\"$title\",\"images\":{\"HERO_IMAGE\":[{\"url\":\"https://cdn.example.invalid/$id.jpg\",\"width\":1920,\"height\":1080}]},\"variants\":[{\"appStore\":\"$store\",\"id\":\"$variant_id\",\"gfn\":{\"status\":\"$status\"}}],\"gfn\":{\"playType\":\"PLATFORM_CLIENT\"}}"
+}
+
+priv fn steam_client(status: str) -> str { platform_client("platform-steam", "Steam", "STEAM", "12345", status) }
+
+priv fn store_apps(items: [str]) -> str {
+    let listed: Vec<str> = []
+    for item in items { listed.push(item.clone()) }
+    "{\"data\":{\"apps\":{\"items\":[${std.text.join(listed, ",")}]}}}"
+}
+
+priv fn membership(addons: str, playable: bool) -> str {
+    "{\"allottedTimeInMinutes\":600.0,\"purchasedTimeInMinutes\":0.0,\"rolledOverTimeInMinutes\":0.0,\"totalTimeInMinutes\":600.0,\"remainingTimeInMinutes\":500.0,\"membershipTier\":\"ULTIMATE\",\"type\":\"SUBSCRIPTION\",\"subType\":\"UNLIMITED\",\"addons\":[$addons],\"features\":{\"resolutions\":[{\"isEntitled\":true,\"widthInPixels\":1920,\"heightInPixels\":1080,\"framesPerSecond\":60}]},\"currentSubscriptionState\":{\"state\":\"ACTIVE\",\"isGamePlayAllowed\":$playable},\"notifications\":{\"notifyUserWhenTimeRemainingInMinutes\":15,\"notifyUserOnSessionWhenRemainingTimeInMinutes\":5},\"firstEntitlementStartDateTime\":\"2026-01-01T00:00:00Z\",\"currentSpanStartDateTime\":\"2026-01-01T00:00:00Z\",\"currentSpanEndDateTime\":\"2026-02-01T00:00:00Z\"}"
+}
+
+priv fn detail_game(playability: str) -> str {
+    "{\"data\":{\"apps\":{\"items\":[{\"id\":\"platform-steam\",\"title\":\"Steam\",\"gfn\":{\"playabilityState\":\"$playability\"},\"variants\":[{\"id\":\"12345\",\"appStore\":\"STEAM\",\"gfn\":{\"status\":\"AVAILABLE\",\"library\":{\"status\":\"MANUAL\",\"selected\":true,\"playStatus\":\"PLAYABLE\"}}}]}]}}}"
+}
+
+/// The replies for an inspection that finds a store client: `client`, the membership, the stores and
+/// the exact game.
+priv fn inspected(client: str, subscription: str, stores: str, user: str, status: u16, detail: str) -> Vec<(u16, str)> {
+    [(200, VPC), (200, store_apps([client.clone()])), (200, subscription.clone()), (200, stores.clone()), (200, GENRES), (200, STORE_PASSES), (200, user.clone()), (status, detail.clone())]
+}
+
+/// The first store client's inspection against `replies`; every reply must be used.
+priv fn inspect_with(replies: Vec<(u16, str)>, target: Option<(str, str)>) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } fails { base.http.Error, std.sys.IoError } {
+    let rig = open_rig()?
+    defer close_rig(move rig)
+    rig.s.endpoints.account_linking = "${rig.server.url()}/graphql"
+    let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.store_launch_inspect(js("{}"), target, js("{}")))] }
+    assert requests.len() == replies.len()
+    results[0].clone()
+}
+
+priv fn status_of(result: core_app.json.Value) -> str { result.index("decision").index("status").str_or("").clone() }
+
+test "store launch discovers the eligible steam client and carries the exact target" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        rig.s.endpoints.account_linking = "${rig.server.url()}/graphql"
+        let replies = inspected(steam_client("AVAILABLE"), membership(ADDON, true), STORES, STEAM_USER, 200, detail_game("PLAYABLE"))
+        replies[1] = (200, store_apps([steam_client("AVAILABLE"), platform_client("platform-epic", "Epic", "EPIC", "999", "AVAILABLE")]))
+        let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.store_launch_inspect(js("{}"), .None, js("{}")))] }
+        assert requests.len() == 8
+        assert requests[0].starts_with("GET /v2/serverInfo ")
+        let query = query_of(requests[1])
+        assert query.contains("PLATFORM_CLIENT") && query.contains("appStore") && query.contains("HERO_IMAGE") && query.contains("filters")
+        assert !query.contains("appIds")
+        assert requests[2].starts_with("GET /subscription")
+        assert sent_json(requests[7]).index("variables").index("ids").to_value().to_text() == r#"["platform-steam"]"#
+        let result = results[0]
+        assert result.index("store").is_str("STEAM")
+        assert result.index("appId").is_str("platform-steam")
+        assert result.index("variantId").is_str("12345")
+        assert result.index("game").index("id").is_str("platform-steam")
+        assert result.index("game").index("title").is_str("Steam")
+        assert status_of(result) == "ready"
+        assert result.index("catalogRevision").as_u64() == .Some(0)
+        assert result.index("freshness").is_str("fresh")
+        assert result.index("scope").index("userId").is_str("account-a")
+    }
+}
+
+test "store launch requires the persistent storage addon" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let result = inspect_with(inspected(steam_client("AVAILABLE"), membership("", true), STORES, STEAM_USER, 200, detail_game("PLAYABLE")), .None)?
+        assert status_of(result) == "subscription_required"
+        assert result.index("appId").is_str("platform-steam")
+    }
+}
+
+test "store launch ephemeral only storage does not authorize the store launch" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let ephemeral = r#"{"allottedTimeInMinutes":600.0,"membershipTier":"ULTIMATE","type":"SUBSCRIPTION","subType":"UNLIMITED","addons":[{"type":"STORAGE","subType":"EPHEMERAL_STORAGE","status":"OK"}],"features":{"resolutions":[]},"currentSubscriptionState":{"state":"ACTIVE","isGamePlayAllowed":true},"notifications":{}}"#
+        assert status_of(inspect_with(inspected(steam_client("AVAILABLE"), ephemeral, STORES, STEAM_USER, 200, detail_game("PLAYABLE")), .None)?) == "subscription_required"
+    }
+}
+
+test "store launch reports unavailable without an eligible steam variant" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let result = inspect_with([(200, VPC), (200, store_apps([platform_client("platform-epic", "Epic", "EPIC", "999", "AVAILABLE")])), (200, membership(ADDON, true))], .None)?
+        assert status_of(result) == "unavailable"
+        assert result.index("appId").is_null() && result.index("variantId").is_null() && result.index("game").is_null()
+    }
+}
+
+test "store launch reports unavailable without platform clients" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        assert status_of(inspect_with([(200, VPC), (200, NO_GAME), (200, membership(ADDON, true))], .None)?) == "unavailable"
+    }
+}
+
+test "store launch rejects unsupported stores and non boolean intent" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let (requests, results) = serve(rig.server, []) { =>
+            [settled(try rig.s.store_launch_inspect(js(r#"{"store":"EPIC"}"#), .None, js("{}"))), settled(try rig.s.store_launch_inspect(js(r#"{"store":7}"#), .None, js("{}")))]
+        }
+        assert requests.is_empty()
+        assert failed_with(results[0], "invalid_params") && failed_with(results[1], "invalid_params")
+        match (try core_gfn.gfn.store_launch.store_launch_intent(js(r#"{"storeLaunch":"yes"}"#))) { .Ok(_) => assert false, .Err(e) => assert e.code == "invalid_params" }
+        assert !core_gfn.gfn.store_launch.store_launch_intent(js("{}"))?
+        assert !core_gfn.gfn.store_launch.store_launch_intent(js(r#"{"storeLaunch":false}"#))?
+        assert core_gfn.gfn.store_launch.store_launch_intent(js(r#"{"storeLaunch":true}"#))?
+    }
+}
+
+test "store launch enforces variant readiness from the discovery source" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let result = inspect_with(inspected(steam_client("PATCHING"), membership(ADDON, true), STORES, STEAM_USER, 200, NO_GAME), .None)?
+        assert status_of(result) == "patching"
+        assert result.index("variantId").is_str("12345")
+    }
+}
+
+test "store launch reports unconfirmed readiness when the status is missing" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let client = r#"{"id":"platform-steam","title":"Steam","images":{},"variants":[{"appStore":"STEAM","id":"12345","gfn":{}}],"gfn":{"playType":"PLATFORM_CLIENT"}}"#
+        assert status_of(inspect_with(inspected(client, membership(ADDON, true), STORES, STEAM_USER, 200, NO_GAME), .None)?) == "metadata_unconfirmed"
+    }
+}
+
+test "store launch falls back to discovery metadata when the exact game is not browsable" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let result = inspect_with(inspected(steam_client("AVAILABLE"), membership(ADDON, true), STORES, STEAM_USER, 200, NO_GAME), .None)?
+        assert status_of(result) == "ready"
+        assert result.index("appId").is_str("platform-steam") && result.index("variantId").is_str("12345")
+    }
+}
+
+test "store launch blocks explicit unplayability from the exact resolution" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        assert status_of(inspect_with(inspected(steam_client("AVAILABLE"), membership(ADDON, true), STORES, STEAM_USER, 200, detail_game("UNPLAYABLE_DUE_TO_UPGRADE")), .None)?) == "subscription_required"
+    }
+}
+
+test "store launch requires a linked store account when the store requires it" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let unlinked = r#"{"data":{"userAccount":{"storesData":[],"subscriptions":[]}}}"#
+        assert status_of(inspect_with(inspected(steam_client("AVAILABLE"), membership(ADDON, true), LINKED_STORES, unlinked, 200, detail_game("PLAYABLE")), .None)?) == "link_required"
+    }
+}
+
+test "targeted store launch requires the exact platform client and variant" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let result = inspect_with([(200, VPC), (200, store_apps([steam_client("AVAILABLE")])), (200, membership(ADDON, true))], .Some(("platform-epic", "999")))?
+        assert status_of(result) == "metadata_unconfirmed"
+        assert result.index("appId").is_str("platform-epic") && result.index("variantId").is_str("999")
+        assert result.index("game").is_null()
+    }
+}
+
+test "store launch requires an identifier and the supported store for the exact variant" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        assert status_of(inspect_with(inspected(platform_client("platform-steam", "Steam", "STEAM", "not-numeric", "AVAILABLE"), membership(ADDON, true), STORES, STEAM_USER, 200, NO_GAME), .None)?) == "metadata_unconfirmed"
+    }
+}
+
+/// An inspection during which the account context changes while the membership is read.
+priv fn inspection_after_a_change(server: base.fixture.Server, s: GfnService) -> core_app.json.Value needs { ServiceWork, std.tasks.Tasks } {
+    let (_, results) = serve_during(server, [(200, VPC), (200, store_apps([steam_client("AVAILABLE")])), (200, membership(ADDON, true))], { i => if i == 2 { s.accounts.state.with { a => a.generation += 1 } } }) { =>
+        [settled(try s.store_launch_inspect(js("{}"), .None, js("{}")))]
+    }
+    results[0].clone()
+}
+
+test "store launch rejects a changed membership context" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        assert failed_with(inspection_after_a_change(rig.server, rig.s), "stale_account")
+    }
+}
+
+test "store launch preserves explicit gameplay denial without a membership tier" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let result = inspect_with(inspected(steam_client("AVAILABLE"), membership(ADDON, false), STORES, STEAM_USER, 200, NO_GAME), .None)?
+        assert status_of(result) == "subscription_required"
+        assert result.index("appId").is_str("platform-steam")
+    }
+}
+
+test "store launch propagates detail failures that are not missing games" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        assert failed_with(inspect_with(inspected(steam_client("AVAILABLE"), membership(ADDON, true), STORES, STEAM_USER, 503, "{}"), .None)?, "upstream_error")
+    }
+}
+
+test "subscription reports missing remaining playtime as unknown" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        let missing = membership("", true).replace("\"remainingTimeInMinutes\":500.0,", "")
+        let (requests, results) = serve(rig.server, [(200, VPC), (200, membership("", true)), (200, missing)]) { => [settled(try rig.s.subscription(js("{}"))), settled(try rig.s.subscription(js("{}")))] }
+        assert requests.len() == 3
+        let known = results[0].index("subscription")
+        assert known.index("remainingHours").as_f64() == .Some(500.0 / 60.0)
+        assert known.index("usedHours").as_f64() == .Some(100.0 / 60.0)
+        let unknown = results[1].index("subscription")
+        assert unknown.index("remainingHours").is_null() && unknown.index("usedHours").is_null()
+        assert unknown.index("totalHours").as_f64() == .Some(10.0)
+    }
+}
+
+priv fn premium_app(playability: str) -> str {
+    parent_app("MANUAL", true, false).replace("\"gfn\":{\"playabilityState\":\"PLAYABLE\"}", "\"gfn\":{\"playabilityState\":\"$playability\",\"minimumMembershipTierLabel\":\"Premium\"}")
+}
+
+const CONNECTED: str = r#"{"data":{"userAccount":{"storesData":[{"store":"STEAM","isConnected":true,"status":"connected"}],"subscriptions":[]}}}"#
+
+test "account playability decides premium launches without the membership service" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        let rig = open_rig()?
+        defer close_rig(move rig)
+        rig.s.endpoints.account_linking = "${rig.server.url()}/graphql"
+        let replies: Vec<(u16, str)> = [(200, VPC), read(premium_app("UNPLAYABLE_DUE_TO_UPGRADE")), (200, STORES), (200, GENRES), (200, STORE_PASSES), (200, CONNECTED)]
+        let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.catalog_launch_inspect(js(r#"{"appId":"parent-app","variantId":"123"}"#), js("{}")))] }
+        assert requests.len() == 6
+        for request in requests { assert !request.starts_with("GET /subscription") }
+        assert status_of(results[0]) == "subscription_required"
+        assert results[0].index("appId").is_str("parent-app") && results[0].index("variantId").is_str("123")
+    }
+}
+
+test "playable premium launches still require a confirmed membership" {
+    let memory = core_app.keyring.Memory.new()
+    defer core_app.keyring.Memory.release(move memory)
+    provide { Bench, core_app.keyring.Keyring.Memory(memory.share()) } {
+        for (status, body, code, decision) in [
+            (404u16, "{}", "upstream_error", ""),
+            (500u16, "{}", "upstream_error", ""),
+            (200u16, r#"{"membershipTier":"FREE"}"#, "", "subscription_required"),
+            (200u16, r#"{"membershipTier":"ULTIMATE","currentSubscriptionState":{"isGamePlayAllowed":true}}"#, "", "ready"),
+        ] {
+            let rig = open_rig()?
+            defer close_rig(move rig)
+            rig.s.endpoints.account_linking = "${rig.server.url()}/graphql"
+            let replies: Vec<(u16, str)> = [(200, VPC), read(premium_app("PLAYABLE")), (200, STORES), (200, GENRES), (200, STORE_PASSES), (200, CONNECTED), (status, body.clone())]
+            let (requests, results) = serve(rig.server, replies) { => [settled(try rig.s.catalog_launch_inspect(js(r#"{"appId":"parent-app","variantId":"123"}"#), js("{}")))] }
+            assert requests.len() == 7
+            for i in 0..7u64 { assert requests[i].starts_with("GET /subscription?") == (i == 6) }
+            if code.is_empty() { assert status_of(results[0]) == decision } else { assert failed_with(results[0], code) && results[0].index("message").str_or("").contains("$status") }
+        }
+    }
+}

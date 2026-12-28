@@ -1,0 +1,120 @@
+namespace core_services.diagnostics
+
+priv fn json(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+test "native runtime evidence allowlists, bounds and redacts probe results" {
+    let evidence = native_runtime_evidence(json(r#"{
+        "protocolVersion": 8, "supportsVideoDecode": false, "supportsVideoPresent": "yes",
+        "sessionId": "private-session", "accessToken": "private-access",
+        "videoBackends": [{
+            "backend": "v4l2", "platform": "linux", "available": false,
+            "devicePath": "/home/alice/device", "unknown": "private-extra",
+            "reason": "HEVC topology probe failed path=/home/alice/private Authorization: Bearer abc123 token=xyz password: hunter2 https://example.com user@example.com",
+            "codecs": [{"codec": "h265", "available": false,
+                "reason": "MEDIA_IOC_G_TOPOLOGY failed", "secret": "private-codec"},
+                {"codec": "private-unknown-codec", "available": true}]
+        }, {"backend": "private-unknown-backend", "available": true}]
+    }"#))
+    assert evidence.index("supportsVideoDecode").as_bool() == .Some(false)
+    assert evidence.get("supportsVideoPresent").is_none()
+    assert evidence.index("videoBackends").len() == 1
+    let backend = evidence.index("videoBackends").index_at(0)
+    assert backend.index("available").as_bool() == .Some(false)
+    assert backend.index("codecs").to_value()
+        == json(r#"[{"codec":"h265", "available":false, "reason":"MEDIA_IOC_G_TOPOLOGY failed"}]"#)
+    let rendered = evidence.to_text()
+    assert rendered.contains("HEVC topology probe failed")
+    for sensitive in ["private", "alice", "abc123", "xyz", "hunter2", "example.com"] {
+        assert !rendered.contains(sensitive)
+    }
+    assert native_runtime_evidence(.Null) == json(r#"{"videoBackends":[]}"#)
+}
+
+test "native runtime evidence bounds oversized probe results" {
+    let codec = "{\"codec\":\"h265\",\"available\":\"true\",\"reason\":\"${"y".repeat(10000)}\"}"
+    let codecs = "$codec,".repeat(99)
+    let backend = "{\"backend\":\"v4l2\",\"reason\":\"${"x".repeat(10000)}\",\"codecs\":[$codecs$codec]}"
+    let backends = "$backend,".repeat(19)
+    let evidence = native_runtime_evidence(json("{\"protocolVersion\":18446744073709551615,\"videoBackends\":[$backends$backend]}"))
+    assert evidence.get("protocolVersion").is_none()
+    assert evidence.index("videoBackends").len() == 16
+    let first = evidence.index("videoBackends").index_at(0)
+    assert first.index("reason").str_or("").len() <= 483
+    assert first.index("codecs").len() == 8
+    assert first.index("codecs").index_at(0).index("available").get().is_none()
+}
+
+test "graphics adapters keep only their name, state and known codecs" {
+    let indexed = native_runtime_evidence(json(r#"{
+        "videoBackends":[],
+        "graphicsAdapters":[
+            {"name":"NVIDIA GeForce MX110","active":true,"codecs":[],"h265Main10":false,
+                "reason":"no supported hardware decoder profile","luid":"private-luid"},
+            {"name":"Intel(R) HD Graphics 620 path=/home/alice/gpu","active":false,
+                "codecs":["h264","h265","private-codec"],"h265Main10":true}
+        ]
+    }"#))
+    let adapters = indexed.index("graphicsAdapters")
+    assert adapters.index_at(0).index("codecs").to_value() == json("[]")
+    assert adapters.index_at(1).index("codecs").to_value() == json(r#"["h264","h265"]"#)
+    assert adapters.index_at(1).index("h265Main10").is_true()
+    let rendered = indexed.to_text()
+    assert rendered.contains("NVIDIA GeForce MX110")
+    for sensitive in ["private-luid", "alice", "private-codec"] { assert !rendered.contains(sensitive) }
+}
+
+test "stream endpoint evidence excludes endpoint and credential values" {
+    let descriptor = r#"{"usage":"14","appLevelProtocol":6,"protocol":1,"port":48322,"ip":"private-host",
+        "resourcePath":"rtsps://user:private-password@private-host:48322/private-path?token=private-token"}"#
+    let descriptors = "$descriptor,".repeat(19)
+    let evidence = stream_endpoint_evidence(json("{\"sessionId\":\"private-session\",\"transportMode\":\"webrtc\",\"signalingUrl\":\"wss://private-host/nvst/?token=private-token\",\"connectionInfo\":[$descriptors$descriptor]}"))
+    assert evidence.index("connectionCount").as_u64() == .Some(20)
+    assert evidence.index("connections").len() == 16
+    let first = evidence.index("connections").index_at(0)
+    assert first.index("resourceKind").is_str("rtsps")
+    assert first.index("appLevelProtocol").as_u64() == .Some(6)
+    assert first.index("usage").as_u64() == .Some(14)
+    assert evidence.index("signalingPort").as_u64() == .Some(443)
+    assert !evidence.to_text().contains("private")
+    let invalid = stream_endpoint_evidence(json(r#"{"transportMode":"private-token",
+        "connectionInfo":[{"usage":"private-token","port":99999999,"resourcePath":"private-token"}]}"#))
+    assert invalid.index("connections").index_at(0).index("port").is_null()
+    assert !invalid.to_text().contains("private")
+}
+
+test "stream profile evidence preserves only codec and color fields" {
+    let evidence = stream_profile_evidence(json(r#"{
+        "sessionId":"private-session", "accessToken":"private-token",
+        "negotiatedStreamProfile":{"codec":"H265", "codecSource":"request", "colorQuality":"10bit_420", "enableHdr":true},
+        "requestedStreamingFeatures":{"codec":"2", "bitDepth":1, "chromaFormat":0, "token":"private-token"},
+        "finalizedStreamingFeatures":{"bitDepth":null, "chromaFormat":1, "password":"private-password"}
+    }"#))
+    assert evidence.to_text() == r#"{"codec":"H265","codecSource":"request","colorQuality":"10bit_420","enableHdr":true,"finalizedStreamingFeatures":{"bitDepth":null,"chromaFormat":1},"requestedStreamingFeatures":{"bitDepth":1,"chromaFormat":0,"codec":2}}"#
+    let invalid = stream_profile_evidence(json(r#"{
+        "negotiatedStreamProfile":{"codec":"private-token", "codecSource":"private-token", "colorQuality":"private-token", "enableHdr":"private-token"},
+        "requestedStreamingFeatures":{"codec":"private-token","bitDepth":{},"chromaFormat":["private-token"]}
+    }"#))
+    for field in ["codec", "codecSource", "colorQuality", "enableHdr"] { assert invalid.index(field).is_null() }
+    assert !invalid.to_text().contains("private")
+}
+
+test "embedded drop evidence preserves only bounded typed counters" {
+    let evidence = embedded_drop_evidence(json(r#"{
+        "embeddedStream": {"drops": {
+            "videoDropCount": 7, "audioDiscardedMs": 50.5,
+            "audioPacketDropCount": 2, "callbackDropCount": 3,
+            "otherQueueDropCount": 1, "token": "must-not-be-exported"
+        }},
+        "lastSessionReport": {"drops": {
+            "videoDropCount": -1, "audioDiscardedMs": "50",
+            "audioPacketDropCount": 1.5, "callbackDropCount": 1e100,
+            "otherQueueDropCount": null
+        }, "sessionId": "must-not-be-exported"}
+    }"#))
+    assert evidence.index("embeddedStream").index("drops").to_value() == json(r#"{
+        "videoDropCount": 7, "audioDiscardedMs": 50.5, "audioPacketDropCount": 2,
+        "callbackDropCount": 3, "otherQueueDropCount": 1
+    }"#)
+    assert evidence.index("lastSessionReport").to_value() == json(r#"{"drops": {}}"#)
+    assert embedded_drop_evidence(json("{}")) == json("{}")
+}

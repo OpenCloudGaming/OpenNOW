@@ -1,0 +1,210 @@
+namespace engine.session
+
+fn report(epoch: u64, submissions: u64, outputs: u64, in_flight: u64, at: std.time.Instant) -> platform.DecodeTimingsReport {
+    platform.DecodeTimingsReport {
+        call: .None, residence: .None, call_window_samples: 0, residence_window_samples: 0
+        submissions_total: submissions, outputs_total: outputs, output_calls_total: outputs, last_submission_at: .Some(at)
+        last_output_at: if outputs > 0 { .Some(at) } else { .None }, in_flight, oldest_in_flight_at: if in_flight > 0 { .Some(at) } else { .None }
+        epoch, epoch_started_at: .Some(at), unmatched_outputs: 0, unmatched_submissions: 0
+    }
+}
+
+priv fn accepted(bytes: u32, keyframe: bool) -> platform.MediaFeedback needs { std.sys.Clock } {
+    .VideoFrameAccepted { frame_index: .Some(72), timestamp: 90_000, clock_rate_hz: 90_000, accepted_at: engine.time.now(), bytes, keyframe }
+}
+
+priv fn number(value: std.json.Value, key: str) -> f64 {
+    let .Some(field) = value.get_view(key) else { return -1.0 }
+    field.as_f64() ?? -1.0
+}
+
+test "decoder and device reports become typed messages" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        for item in [
+            platform.MediaFeedback.RequestKeyframe { mid: "nvst-video-0", reason: "decoder reference loss" }
+            platform.MediaFeedback.AudioDecoderError { message: "corrupted stream", consecutive: 3 }
+            platform.MediaFeedback.AudioUnavailable { backend: "ALSA", reason: "audio output was lost", rejected: 0 }
+            platform.MediaFeedback.DeviceLost { subsystem: "ALSA", recovered: false, message: .Some("Alsa device was lost") }
+            platform.MediaFeedback.DeviceLost { subsystem: "D3D11", recovered: true, message: .None }
+            platform.MediaFeedback.PlaybackStarted { backend: "Vulkan" }
+            platform.MediaFeedback.BackendFallback { from: "Vulkan", to: "VAAPI", reason: "no queue" }
+            platform.MediaFeedback.DecoderError { codec: "H264", message: "bad unit" }
+            platform.MediaFeedback.OutputError { message: "lost surface" }
+        ] { st.receive(b.scope, item) }
+        assert b.lines() == [
+            r#"{"event":"keyframe-request","level":"info","message":"Requested an NVST video keyframe: decoder reference loss","reason":"decoder reference loss","type":"log"}"#
+            r#"{"codec":"opus","consecutive":3,"event":"decoder-error","level":"warn","message":"Opus decoder error: corrupted stream","type":"log"}"#
+            r#"{"backend":"ALSA","event":"audio-unavailable","level":"warn","message":"Audio is unavailable for the rest of this session: audio output was lost","rejectedPackets":0,"type":"log"}"#
+            r#"{"event":"device-state","level":"warn","message":"Alsa device was lost","recovered":false,"subsystem":"ALSA","type":"log"}"#
+            r#"{"event":"device-state","level":"info","message":"D3D11 device recovered","recovered":true,"subsystem":"D3D11","type":"log"}"#
+            r#"{"backend":"Vulkan","event":"first-frame","message":"Vulkan presented the first NVST video frame","status":"streaming","type":"status"}"#
+            r#"{"event":"backend-fallback","fromBackend":"Vulkan","level":"warn","message":"Vulkan startup failed; using VAAPI: no queue","reason":"no queue","toBackend":"VAAPI","type":"log"}"#
+            r#"{"code":"media-decode-error","codec":"H264","event":"decoder-error","message":"H264 decoder error: bad unit","type":"error"}"#
+            r#"{"code":"media-output-error","event":"output-error","message":"lost surface","type":"error"}"#
+        ]
+        assert b.probe.counts() == (1, 0, 0)
+    }
+    b.release()
+}
+
+test "the decoded color is reported for this session only" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        b.scope.lifecycle.with({ mut current => current.generation = 6 })
+        st.receive(b.scope, .ColorFormatChanged { requested: .TenBit444, actual: .TenBit420 })
+        assert b.drain().is_empty()
+        b.scope.lifecycle.with({ mut current => current.generation = 7 })
+        st.receive(b.scope, .ColorFormatChanged { requested: .TenBit444, actual: .TenBit420 })
+        st.receive(b.scope, .ColorFormatChanged { requested: .TenBit444, actual: .TenBit444 })
+        assert b.lines() == [
+            r#"{"actualColorQuality":"10bit_420","event":"color-format-changed","level":"warn","message":"The decoded video color format differs from the requested format","requestedColorQuality":"10bit_444","sessionId":"nvst-recovery","source":"decoder","type":"log"}"#
+            r#"{"actualColorQuality":"10bit_444","event":"color-format-changed","level":"info","message":"The decoded video color format matches the requested format","requestedColorQuality":"10bit_444","sessionId":"nvst-recovery","source":"decoder","type":"log"}"#
+        ]
+        assert b.probe.counts() == (0, 0, 0)
+    }
+    b.release()
+}
+
+test "an accepted keyframe is acknowledged and restores the recovery budget" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        st.recovery_attempts = 1
+        st.receive(b.scope, accepted(1024, false))
+        assert st.recovery_attempts == 1
+        st.receive(b.scope, accepted(2048, true))
+        assert st.recovery_attempts == 0
+        assert b.probe.with({ mut seen => seen.acknowledged.clone() }) == [(72, 1024), (72, 2048)]
+        st.recovery_attempts = 1
+        let unit = transport.EncodedVideoAccessUnit {
+            codec: .H264, timestamp: 1, frame_index: 1, first_stream_packet_index: 1, frame_type: .None, sender_timing: .None
+            keyframe: true, contiguous: true, bytes: [0, 0, 0, 1, 0x65]
+        }
+        assert !st.forward(b.scope, .Frame { frame: unit })
+        assert st.recovery_attempts == 1
+    }
+    b.release()
+}
+
+test "telemetry gives each window its own rates and keeps unmeasured values null" {
+    for ping in [Option<f64>.None, Option.Some(0.0), Option.Some(25.5)] {
+        let b = bench(0, Seen { ping_ms: ping })?
+        provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+            let st = feedback(true)
+            st.window_started = ago(1000)
+            st.receive(b.scope, accepted(125_000, false))
+            let first = b.drain()[0].clone()
+            assert said(first, "type") == "telemetry"
+            assert number(first, "framesPerSecond") > 0.0
+            assert number(first, "bitrateMbps") > 0.8 && number(first, "bitrateMbps") <= 1.0
+            assert shown(first, "peakBitrateMbps") == shown(first, "bitrateMbps")
+            assert shown(first, "pingMs") == (match ping { .Some(n) => std.json.encode(std.json.Value.from_f64(n)), .None => "null" })
+            for key in ["frameStageTimings", "decodeTimeMs", "decoderResidenceMs", "decodeTimings", "jitterMs", "packetLossPercent", "receiveBitrateMbps"] { assert shown(first, key) == "null" }
+            st.window_started = ago(1000)
+            st.receive(b.scope, .DecodeTimings(report(0, 2, 1, 0, engine.time.now())))
+            let second = b.drain()[0].clone()
+            assert shown(second, "framesPerSecond") == "0.0" && shown(second, "bitrateMbps") == "0.0"
+            st.receive(b.scope, .DecodeTimings(report(0, 2, 1, 0, engine.time.now())))
+            assert b.drain().is_empty()
+        }
+        b.release()
+    }
+}
+
+test "the receive rate follows the socket counter through idle and reset" {
+    let b = bench(0, Seen { socket_bytes: .Some(50_000) })?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        st.previous_socket_bytes = 50_000
+        for (bytes, window_ms, low, high) in [
+            (300_000u64, 2000i64, 0.97f64, 1.0f64)
+            (550_000u64, 1000i64, 1.94, 2.0)
+            (550_000u64, 1000i64, 0.0, 0.0)
+            (100u64, 1000i64, -1.0, -1.0)
+            (125_100u64, 1000i64, 0.97, 1.0)
+        ] {
+            b.probe.with({ mut seen => seen.socket_bytes = .Some(bytes) })
+            st.window_started = ago(window_ms)
+            st.flush_telemetry(b.scope)
+            let rate = number(b.drain()[0], "receiveBitrateMbps")
+            assert rate >= low && rate <= high
+        }
+    }
+    b.release()
+}
+
+test "telemetry carries the decoder's totals and measured stages" {
+    let stages = transport.FrameStageTimings {
+        delivery_to_admission: .Some(transport.StageSummary { p50_ms: 3.5, p95_ms: 8.25, max_ms: 11.0 })
+        admission_to_control_queue: .Some(transport.StageSummary { p50_ms: 1.5, p95_ms: 4.0, max_ms: 6.0 })
+        delivery_window_samples: 42, ack_window_samples: 40, assembled_frames_total: 900, admitted_frames_total: 897, queued_ack_frames_total: 896
+        pending_deliveries: 2, unmatched_deliveries: 1, unmatched_admissions: 3
+    }
+    let b = bench(0, Seen { stages: .Some(stages) })?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        let timings = report(0, 4096, 4090, 0, engine.time.now())
+        timings.call = .Some(platform.DecodeStageTimings { p50_us: 2_400, p95_us: 5_000, max_us: 7_500 })
+        timings.residence = .Some(platform.DecodeStageTimings { p50_us: 9_000, p95_us: 14_000, max_us: 21_000 })
+        timings.call_window_samples = 256
+        timings.unmatched_outputs = 1
+        timings.unmatched_submissions = 2
+        st.receive(b.scope, .DecodeTimings(timings))
+        assert b.drain().is_empty()
+        st.window_started = ago(1000)
+        st.receive(b.scope, accepted(125_000, false))
+        let sent = b.drain()[0].clone()
+        assert shown(sent, "decodeTimeMs") == "2.4" && shown(sent, "decoderResidenceMs") == "9.0"
+        assert shown(sent, "decodeTimings") == r#"{"call":{"max":7.5,"p50":2.4,"p95":5.0},"callWindowSamples":256,"epoch":0,"inFlight":0,"outputCallsTotal":4090,"outputsTotal":4090,"residence":{"max":21.0,"p50":9.0,"p95":14.0},"residenceWindowSamples":0,"submissionsTotal":4096,"unmatchedOutputs":1,"unmatchedSubmissions":2}"#
+        assert shown(sent, "frameStageTimings") == r#"{"ackWindowSamples":40,"admissionToControlQueueMs":{"max":6.0,"p50":1.5,"p95":4.0},"admittedFramesTotal":897,"assembledFramesTotal":900,"assembledToControlQueueMs":null,"deliveryToAdmissionMs":{"max":11.0,"p50":3.5,"p95":8.25},"deliveryWindowSamples":42,"pendingDeliveries":2,"queuedAckFramesTotal":896,"undeliveredFramesTotal":0,"unmatchedAdmissions":3,"unmatchedDeliveries":1}"#
+    }
+    b.release()
+    assert frame_stage_timings(.None) == .Null
+}
+
+test "a decoder hung on its first frame still shows in telemetry" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        st.window_started = ago(1000)
+        st.receive(b.scope, .DecodeTimings(report(3, 1, 0, 1, engine.time.now())))
+        let sent = b.drain()[0].clone()
+        assert shown(sent, "decodeTimings.submissionsTotal") == "1" && shown(sent, "decodeTimings.outputsTotal") == "0"
+        assert shown(sent, "decodeTimings.inFlight") == "1" && shown(sent, "decodeTimings.epoch") == "3"
+        assert shown(sent, "decodeTimeMs") == "null" && shown(sent, "framesPerSecond") == "0.0" && shown(sent, "peakBitrateMbps") == "0.0"
+    }
+    b.release()
+}
+
+test "log summaries of telemetry and keyframe requests hold no private text" {
+    let b = bench(0, Seen {})?
+    provide { Quiet, SessionLink.Fake(b.probe.share()) } {
+        let st = feedback(true)
+        st.start_id = "private-start-id"
+        for (assembled, submissions, outputs, in_flight, epoch) in [(100u64, 98u64, 97u64, 1u64, 2u64), (300, 200, 97, 103, 2), (1, 1, 0, 1, 3)] {
+            b.probe.with({ mut seen => seen.stages = .Some(transport.FrameStageTimings { assembled_frames_total: assembled }) })
+            st.window_started = engine.time.now()
+            st.receive(b.scope, .DecodeTimings(report(epoch, submissions, outputs, in_flight, engine.time.now())))
+            st.window_started = ago(1000)
+            st.flush_telemetry(b.scope)
+            let summary = protocol.log.message_summary(b.drain()[0])
+            for field in [
+                "frameStageTimings.assembledFramesTotal=$assembled", "decodeTimings.submissionsTotal=$submissions"
+                "decodeTimings.outputsTotal=$outputs", "decodeTimings.inFlight=$in_flight", "decodeTimings.epoch=$epoch"
+            ] { assert " $summary ".contains(" $field ") }
+            assert !summary.contains("private-start-id")
+        }
+        for (reason, expected) in [
+            ("embedded Linux decoder queue overflow", " reasonCode=decoder-queue-overflow")
+            ("Linux decoder requires a fresh keyframe", " reasonCode=decoder-reference-required")
+            ("private session token https://private.example", "")
+        ] {
+            st.receive(b.scope, .RequestKeyframe { mid: "private-media-id", reason: reason.clone() })
+            assert protocol.log.message_summary(b.drain()[0]) == "type=log event=keyframe-request$expected"
+        }
+    }
+    b.release()
+}

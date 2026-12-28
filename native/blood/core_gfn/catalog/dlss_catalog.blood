@@ -1,0 +1,250 @@
+/// Downloading the DLSS games list and keeping it in memory, the other half of `gfn/dlss_support.rs`.
+namespace core_gfn.gfn.dlss_support
+
+pub const LIST_URL: str = "https://www.nvidia.com/content/dam/en-zz/Solutions/geforce/news/nvidia-rtx-games-engines-apps/dlss-rt-games-apps-overrides.json"
+const TTL_MS: u64 = 86_400_000
+const RETRY_MS: u64 = 60_000
+const FIRST_LOAD_WAIT_NS: u64 = 1_500_000_000
+const FETCH_TIMEOUT_SECONDS: i64 = 15
+const CHUNK_BYTES: u64 = 65_536
+const FETCH_FAILED: str = "DLSS games list fetch failed"
+
+priv struct LoadState {
+    index: Option<Shared<DlssIndex>>
+    expires_at: u64
+    retry_at: u64
+    loading: bool
+    first_wait_claimed: bool
+}
+
+/// What the catalog and its download thread both reach.
+priv struct Loading {
+    state: Mutex<LoadState>
+    /// Set once the first load of the process has ended, well or badly.
+    first_attempt: std.sync.WaitFlag
+    stopping: std.sync.WaitFlag
+}
+
+/// The list in memory and its refresh in the background. A catalog request never waits for a
+/// download, except the first one of the process, and that only for 1.5 seconds.
+///
+/// Rust leaves its download thread behind at exit. Here [[DlssCatalog.release]] stops and joins it.
+pub struct DlssCatalog {
+    priv client: base.http.Client
+    priv url: str
+    priv cache: Shared<core_gfn.store_cache.StoreCache>
+    priv shared: Shared<Loading>
+    priv worker: Mutex<Option<std.sys.Thread<()>>>
+}
+
+priv struct Job {
+    client: base.http.Client
+    url: str
+    scope_value: core_app.json.Value
+    cache: Shared<core_gfn.store_cache.StoreCache>
+    shared: Shared<Loading>
+}
+
+pub fn DlssCatalog.new(move client: base.http.Client, url: str, move cache: Shared<core_gfn.store_cache.StoreCache>) -> DlssCatalog {
+    DlssCatalog {
+        client: move client
+        url: url.clone()
+        cache: move cache
+        shared: Shared.new(Loading {
+            state: Mutex.new(LoadState { index: .None, expires_at: 0, retry_at: 0, loading: false, first_wait_claimed: false })
+            first_attempt: std.sync.WaitFlag.new()
+            stopping: std.sync.WaitFlag.new()
+        })
+        worker: Mutex.new<Option<std.sys.Thread<()>>>(.None)
+    }
+}
+
+pub fn DlssCatalog.release(move catalog: DlssCatalog) needs { base.net.Online } {
+    let DlssCatalog { client, cache, shared, worker, .. } = move catalog
+    shared.with { s => s.stopping.notify_all() }
+    join(Mutex.into_inner(move worker))
+    base.http.Client.release(move client)
+    release_cache(move cache)
+    release_loading(move shared)
+}
+
+priv fn join(move worker: Option<std.sys.Thread<()>>) {
+    match move worker { .Some(thread) => std.sys.Thread.join(move thread), .None => () }
+}
+
+priv fn release_cache(move cache: Shared<core_gfn.store_cache.StoreCache>) {
+    Shared.release_with(move cache) { move c => core_gfn.store_cache.StoreCache.release(move c) }
+}
+
+priv fn release_loading(move shared: Shared<Loading>) {
+    Shared.release_with(move shared) { move loading =>
+        let Loading { state, first_attempt, stopping } = move loading
+        let LoadState { index, .. } = Mutex.into_inner(move state)
+        release_index(move index)
+        std.sync.WaitFlag.close(move first_attempt)
+        std.sync.WaitFlag.close(move stopping)
+    }
+}
+
+pub fn release_index(move index: Option<Shared<DlssIndex>>) {
+    match move index { .Some(held) => Shared.release(move held), .None => () }
+}
+
+priv fn job_release(move job: Job) needs { base.net.Online } {
+    let Job { client, cache, shared, .. } = move job
+    base.http.Client.release(move client)
+    release_cache(move cache)
+    release_loading(move shared)
+}
+
+/// Rust's `annotate_dlss`: sets `dlss` on every game in a response, or leaves the key out while there
+/// is no list.
+pub fn DlssCatalog.annotate(catalog: DlssCatalog, mut response: core_app.json.Value, settings: core_app.json.Value) needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match move catalog.index(settings) {
+        .Some(index) => {
+            index.with { list => annotate(mut response, .Some(list)) }
+            Shared.release(move index)
+        }
+        .None => annotate(mut response, .None)
+    }
+}
+
+/// The list as it is known now, starting a download when it is missing or old. Release it with
+/// [[release_index]].
+pub fn DlssCatalog.index(catalog: DlssCatalog, settings: core_app.json.Value) -> Option<Shared<DlssIndex>> needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let now = core_gfn.gfn.now_ms()
+    let due = catalog.shared.with { s =>
+        s.state.with { mut state =>
+            let wanted = !state.loading && now >= state.retry_at && (state.index.is_none() || now >= state.expires_at)
+            if wanted { state.loading = true }
+            wanted
+        }
+    }
+    if due && !catalog.start_load(settings) { settle(catalog.shared, .None, now) }
+    catalog.shared.with { s =>
+        let waits = s.state.with { mut state =>
+            let first = state.index.is_none() && !s.first_attempt.is_set() && !state.first_wait_claimed
+            if first { state.first_wait_claimed = true }
+            first
+        }
+        if waits { let _ = s.first_attempt.wait_timeout(FIRST_LOAD_WAIT_NS) }
+        s.state.with { state => match state.index { .Some(index) => .Some(index.share()), .None => .None } }
+    }
+}
+
+/// Starts the download thread; false when it cannot run.
+priv fn DlssCatalog.start_load(catalog: DlssCatalog, settings: core_app.json.Value) -> bool needs { base.net.Online, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let route = match try core_app.proxy.config_from_settings(settings) {
+        .Ok(.Some(config)) => config.cache_scope.clone()
+        .Ok(.None) => "direct"
+        .Err(_) => return false
+    }
+    let client = match move (try core_app.proxy.client_for_settings(catalog.client, settings)) { .Ok(c) => c, .Err(_) => return false }
+    let job = Job {
+        client: move client
+        url: catalog.url.clone()
+        scope_value: core_app.json.array([core_app.json.string("dlss-games-v1"), core_app.json.string(catalog.url), core_app.json.string(route)])
+        cache: catalog.cache.share()
+        shared: catalog.shared.share()
+    }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("dlss-games-list") }, { move job => load(move job) }) {
+        .Ok(thread) => {
+            let held: Option<std.sys.Thread<()>> = .Some(move thread)
+            catalog.worker.with { mut worker => std.mem.swap(mut worker, mut held) }
+            // The earlier thread has already said it is done, so this wait is short.
+            join(move held)
+            true
+        }
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refused
+            job_release(move arg)
+            false
+        }
+    }
+}
+
+/// A loaded list and the time it expires.
+priv struct Loaded { index: Shared<DlssIndex>, expires_at: u64 }
+
+priv fn load(move job: Job) needs { base.net.Online, std.sys.Fs, std.sys.Stdio } {
+    match move (try load_list(job)) {
+        .Ok(found) => {
+            settle(job.shared, .Some(found), core_gfn.gfn.now_ms())
+            let Loaded { index, .. } = move found
+            Shared.release(move index)
+        }
+        .Err(error) => {
+            if !is_stopping(job) { std.sys.Stdio.eprintln("dlss games list: unavailable (${error.code})") }
+            settle(job.shared, .None, core_gfn.gfn.now_ms())
+        }
+    }
+    job_release(move job)
+}
+
+priv fn is_stopping(job: Job) -> bool { job.shared.with { s => s.stopping.is_set() } }
+
+/// Records the end of a load. Without a current list the next try waits a minute.
+priv fn settle(shared: Shared<Loading>, loaded: Option<view Loaded>, now: u64) {
+    shared.with { s =>
+        release_index(s.state.with { mut state =>
+            let old: Option<Shared<DlssIndex>> = match loaded {
+                .Some(found) => {
+                    state.expires_at = found.expires_at
+                    std.mem.replace(mut state.index, .Some(found.index.share()))
+                }
+                .None => .None
+            }
+            if state.expires_at <= now { state.retry_at = now.saturating_add(RETRY_MS) }
+            state.loading = false
+            old
+        })
+        s.first_attempt.notify_all()
+    }
+}
+
+priv fn load_list(job: Job) -> Loaded needs { base.net.Online, std.sys.Fs, std.sys.Stdio } fails { core_gfn.gfn.ServiceError } {
+    let policy = core_gfn.store_cache.CachePolicy { ttl_ms: TTL_MS, allow_stale: true }
+    let key = core_app.json.array([core_app.json.string("dlss-games")])
+    let outcome = provide { core_app.requests.Current.Detached } {
+        job.cache.with { cache =>
+            try cache.load_with_policy(job.scope_value, key, false, policy) { => try fetch_list(job) }
+        }
+    }
+    let value = match move outcome { .Ok(found) => found, .Err(error) => fail error }
+    if value.index("error").index("code").as_str() is .Some(code) { std.sys.Stdio.eprintln("dlss games list: refresh failed ($code)") }
+    let .Some(rows) = rows_from_value(value.index("rows")) else { fail invalid_list("no cached rows") }
+    if rows.len() > MAX_ROWS { fail invalid_list("more than 5,000 rows") }
+    Loaded { index: Shared.new(DlssIndex.from_rows(rows)), expires_at: value.index("expiresAt").as_u64() ?? 0 }
+}
+
+priv fn fetch_list(job: Job) -> core_app.json.Value needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let request = base.http.Request.get(job.url)
+    request.header("accept", "application/json")
+    request.timeout(std.time.seconds(FETCH_TIMEOUT_SECONDS))
+    let response = job.client.send_until(request, { => is_stopping(job) }) catch {
+        e => fail if is_stopping(job) { stopped() } else { core_gfn.gfn.ServiceError.network(FETCH_FAILED, e) }
+    }
+    if !response.is_success() { fail core_gfn.gfn.refused(FETCH_FAILED, move response) }
+    if (response.content_length() ?? 0) > MAX_LIST_BYTES {
+        base.http.Response.release(move response)
+        fail invalid_list("larger than 4 MiB")
+    }
+    let body = std.bytes.Bytes.new()
+    let read = try {
+        while body.len() <= MAX_LIST_BYTES { if response.read(mut body, CHUNK_BYTES, { => is_stopping(job) })? == 0 { break } }
+    }
+    base.http.Response.release(move response)
+    if read is .Err(_) {
+        if is_stopping(job) { fail stopped() }
+        fail invalid_list("the download was interrupted")
+    }
+    let rows = parse_list(body)?
+    core_app.json.Object.new()
+        .with("metadataKind", core_app.json.string("dlssGames"))
+        .with("rows", rows_to_value(rows))
+        .with("source", core_app.json.string(SOURCE))
+        .into_value()
+}
+
+/// Ends a load without a stale answer or a saved error.
+priv fn stopped() -> core_gfn.gfn.ServiceError { core_gfn.gfn.ServiceError.new("cancelled", "Request cancelled") }

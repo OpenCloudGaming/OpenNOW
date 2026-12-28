@@ -1,0 +1,86 @@
+namespace platform_linux
+
+priv fn gpu(vendor_id: u32, device_type: i32) -> vk.PhysicalDeviceProperties {
+    vk.PhysicalDeviceProperties { vendor_id, device_type }
+}
+
+priv fn family(queue_flags: u32, queue_count: u32) -> vk.QueueFamilyProperties {
+    vk.QueueFamilyProperties { queue_flags, queue_count }
+}
+
+priv const GRAPHICS_COMPUTE: u32 = vk.QUEUE_GRAPHICS_BIT | vk.QUEUE_COMPUTE_BIT
+
+test "video decode requires a decode queue family" {
+    let graphics = family(GRAPHICS_COMPUTE, 1)
+    let decode = family(vk.QUEUE_VIDEO_DECODE_BIT_KHR, 1)
+    assert !has_video_decode_queue([])
+    assert !has_video_decode_queue([graphics])
+    assert has_video_decode_queue([graphics, decode])
+}
+
+test "hardware only device policy accepts graphics only gpus but not cpu devices" {
+    for kind in [vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, vk.PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU] {
+        assert physical_device_allowed(kind)
+    }
+    for kind in [vk.PHYSICAL_DEVICE_TYPE_CPU, vk.PHYSICAL_DEVICE_TYPE_OTHER] {
+        assert physical_device_allowed(kind) == !HARDWARE_ONLY
+    }
+}
+
+test "scoring prioritizes a capable discrete gpu" {
+    let none = VulkanDevicePreferences {}
+    let intel = score_physical_device_with_preferences(0, gpu(0x8086, vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU), [family(GRAPHICS_COMPUTE, 1)], none)
+    let nvidia = score_physical_device_with_preferences(1, gpu(0x10de, vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), [
+        family(GRAPHICS_COMPUTE | vk.QUEUE_TRANSFER_BIT, 8),
+        family(vk.QUEUE_VIDEO_DECODE_BIT_KHR, 1),
+    ], none)
+    assert intel == -4_000
+    assert nvidia == 7_200
+}
+
+test "scoring respects user overrides" {
+    let intel = gpu(0x8086, vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+    let queues = [family(GRAPHICS_COMPUTE, 2)]
+    let base = score_physical_device_with_preferences(0, intel, queues, VulkanDevicePreferences {})
+    let vendor = score_physical_device_with_preferences(0, intel, queues, VulkanDevicePreferences { vendor_id: .Some(0x8086) })
+    let index = score_physical_device_with_preferences(0, intel, queues, VulkanDevicePreferences { device_index: .Some(0) })
+    let prime = score_physical_device_with_preferences(0, intel, queues, VulkanDevicePreferences { nv_prime: true, dri_prime: true })
+    assert base == 3_000
+    assert vendor == base + 50_000 && index == base + 100_000 && prime == base
+}
+
+test "a device without graphics or a spare queue is ranked down" {
+    let none = VulkanDevicePreferences {}
+    assert score_physical_device_with_preferences(0, gpu(0x10de, vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), [family(vk.QUEUE_COMPUTE_BIT, 4)], none) == -47_000
+    assert score_physical_device_with_preferences(0, gpu(0, vk.PHYSICAL_DEVICE_TYPE_CPU), [family(vk.QUEUE_GRAPHICS_BIT, 1)], none) == -6_000
+    assert score_physical_device_with_preferences(0, gpu(0, vk.PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU), [family(vk.QUEUE_GRAPHICS_BIT, 1), family(vk.QUEUE_COMPUTE_BIT | vk.QUEUE_VIDEO_DECODE_BIT_KHR, 1)], none) == 4_200
+}
+
+test "preferences parse as Rust parses them" {
+    let p = VulkanDevicePreferences.parse(.Some("\u{a0} +7\n"), .Some(" 0X10dE "), .Some(" 1 "), .Some("1"))
+    assert p.device_index == .Some(7) && p.vendor_id == .Some(0x10de) && p.nv_prime && p.dri_prime
+    let limits = VulkanDevicePreferences.parse(.Some("18446744073709551615"), .Some("4294967295"), .None, .None)
+    assert limits.device_index == .Some(std.u64.MAX) && limits.vendor_id == .Some(std.u32.MAX)
+    let hex = VulkanDevicePreferences.parse(.None, .Some("0x+ffffffff"), .None, .None)
+    assert hex.vendor_id == .Some(std.u32.MAX)
+    for bad in ["", " ", "+", "-1", "1 2", "1_0", "0x", "0x+", "0xg", "a", "4294967296", "0x100000000", "99999999999999999999"] {
+        assert VulkanDevicePreferences.parse(.None, .Some(bad.clone()), .Some("01"), .Some("true")).vendor_id is .None
+    }
+    for bad in ["", "-1", "0x1", "18446744073709551616", "é"] {
+        let p = VulkanDevicePreferences.parse(.Some(bad.clone()), .None, .Some("01"), .Some("true"))
+        assert p.device_index is .None && !p.nv_prime && !p.dri_prime
+    }
+}
+
+test "scoring takes its preferences from the environment" {
+    provide { std.Unsafe } { provide { sys.C } {
+        let card = gpu(0x10de, vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+        let queues = [family(GRAPHICS_COMPUTE, 2)]
+        let from_env = VulkanDevicePreferences.from_env()
+        let wanted = VulkanDevicePreferences.parse(
+            sys.env(c"OPENNOW_VK_DEVICE_INDEX"), sys.env(c"OPENNOW_VK_VENDOR_ID"),
+            sys.env(c"__NV_PRIME_RENDER_OFFLOAD"), sys.env(c"DRI_PRIME"))
+        assert from_env.device_index == wanted.device_index && from_env.vendor_id == wanted.vendor_id
+        assert score_physical_device(3, card, queues) == score_physical_device_with_preferences(3, card, queues, wanted)
+    } }
+}

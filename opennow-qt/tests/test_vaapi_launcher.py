@@ -155,6 +155,10 @@ class VaapiLauncherTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "libva-drm.so.2 must not shadow"):
                 verify_apprun(appdir)
             (appdir / "usr/lib/libva-drm.so.2").unlink()
+            (appdir / "usr/lib/libglib-2.0.so.0").write_text("older\n")
+            with self.assertRaisesRegex(ValueError, "libglib-2.0.so.0 must not replace"):
+                verify_apprun(appdir)
+            (appdir / "usr/lib/libglib-2.0.so.0").unlink()
             deployed.write_text("outdated hook\n")
             with self.assertRaisesRegex(ValueError, "missing or stale"):
                 verify_apprun(appdir)

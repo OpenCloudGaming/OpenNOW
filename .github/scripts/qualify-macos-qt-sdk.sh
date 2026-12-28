@@ -185,7 +185,7 @@ cargo test --manifest-path native/opennow-streamer/Cargo.toml --locked --jobs "$
   -p opennow-streamer-protocol -p opennow-streamer-ffi -p opennow-awdl-helper
 
 cmake -S opennow-qt -B "$build" -G Ninja "${target[@]}" -DCMAKE_BUILD_TYPE=Release \
-  -DOPENNOW_RUST_TARGET="$rust_target" -DQt6_DIR="$qt/lib/cmake/Qt6" -DSDL3_DIR="$sdl/lib/cmake/SDL3" \
+  -DOPENNOW_BLOOD_BACKEND=OFF -DOPENNOW_RUST_TARGET="$rust_target" -DQt6_DIR="$qt/lib/cmake/Qt6" -DSDL3_DIR="$sdl/lib/cmake/SDL3" \
   "-DCMAKE_PREFIX_PATH=$qt;$sdl" -DOPENNOW_MACOS_ADHOC_SIGN=ON
 "$python" "$audit" app-cache "$build/CMakeCache.txt" "$qt" "$sdl"
 cmake --build "$build" --parallel "$jobs"

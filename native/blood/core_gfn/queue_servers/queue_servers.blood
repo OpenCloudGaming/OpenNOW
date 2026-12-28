@@ -1,0 +1,52 @@
+namespace core_gfn.queue_servers
+
+const QUEUE_URL: str = "https://api.printedwaste.com/gfn/queue/"
+const MAPPING_URL: str = "https://remote.printedwaste.com/config/GFN_SERVERID_TO_REGION_MAPPING"
+const PROBE_WORKERS: u64 = 32
+
+/// The request as a forked thread sees it. `Current.Of` borrows its token, which a fork cannot.
+priv layer Child(move token: core_app.requests.Cancellation): core_app.requests.Current {
+    defer core_app.requests.Cancellation.release(move token)
+    fn cancelled() -> bool { token.cancelled() }
+    fn pause(duration_ns: u64) { let _ = try token.sleep(duration_ns) }
+    fn token() -> core_app.requests.Cancellation { token.share() }
+}
+
+/// The answer to `queue.servers.list`: NVIDIA's zones with their queues and measured pings. Nothing is
+/// kept between calls. Without the mapping the zones go by their ids.
+pub fn list() -> core_app.json.Value needs { base.net.Online, std.tasks.Tasks, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    list_from(QUEUE_URL, MAPPING_URL)?
+}
+
+priv fn list_from(queue_url: str, mapping_url: str) -> core_app.json.Value needs { base.net.Online, std.tasks.Tasks, core_app.requests.Current } fails { core_gfn.gfn.ServiceError } {
+    core_app.requests.check()?
+    let request = core_app.requests.current()
+    defer core_app.requests.Cancellation.release(move request)
+    scope {
+        let naming = fork { provide { Child(request.share()) } { try fetch(mapping_url) } }
+        let queue = try fetch(queue_url)
+        let mapping: core_app.json.Value = match std.tasks.Task.join_ok(move naming) { .Ok(found) => found, .Err(_) => .Null }
+        core_app.requests.check()?
+        let now = std.sys.Clock.wall().ns
+        if now < 0 { fail queue_error("System clock is invalid") }
+        let answer = try rank(queue?, mapping, (now / 1_000_000_000).to_u64(), { urls => measure_all(urls, request) })
+        core_app.requests.check()?
+        answer?
+    }
+}
+
+/// One ping per URL, 32 at a time; the ones a cancellation left out are `None`.
+priv fn measure_all(urls: Vec<str>, request: core_app.requests.Cancellation) -> Vec<Option<u64>> needs { base.net.Online, std.tasks.Tasks } {
+    let pings: Vec<Option<u64>> = []
+    while pings.len() < urls.len() {
+        let batch = urls.slice(pings.len(), std.num.min(pings.len() + PROBE_WORKERS, urls.len()))
+        scope {
+            let probes: Vec<std.tasks.Task<Option<u64>, std.tasks.NoError>> = []
+            for url in batch {
+                probes.push_linear(fork { provide { Child(request.share()) } { core_app.network.measure_queue_region(url) } })
+            }
+            Vec.drain_with(move probes) { move probe => pings.push(std.tasks.Task.join_ok(move probe)) }
+        }
+    }
+    pings
+}

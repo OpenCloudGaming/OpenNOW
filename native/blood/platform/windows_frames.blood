@@ -1,0 +1,253 @@
+/// The Windows decoder, which runs on Qt's own Direct3D device and so is started and drained by Qt's render
+/// thread. What the media threads publish is a promise of a picture, which drawing then collects.
+namespace platform
+
+priv linear struct D3d11Running {
+    context: GraphicsContext
+    producer: platform_windows.D3d11FrameProducer
+}
+
+/// A picture that a draw has taken but not recorded.
+priv linear struct D3d11Selected {
+    id: u64
+    frame: platform_windows.D3d11Frame
+}
+
+linear struct D3d11Decoder {
+    format: platform_windows.VideoFormat
+    /// Empty until Qt first draws, and after a reset.
+    running: Vec<D3d11Running>
+    selected: Vec<D3d11Selected>
+    next_id: u64 = 1
+    ready: std.sync.Sink<()>
+    keyframe_required: bool = false
+    first_frame_recorded: bool = false
+    reported: Option<platform_windows.VideoPixelFormat> = .None
+}
+
+fn MediaColorQuality.windows_pixel_format(q: MediaColorQuality) -> platform_windows.VideoPixelFormat {
+    match q { .EightBit420 => .Nv12, .TenBit420 => .P010, .EightBit444 => .Ayuv, .TenBit444 => .Y410 }
+}
+
+fn windows_color_quality(format: platform_windows.VideoPixelFormat) -> MediaColorQuality {
+    match format { .Nv12 => .EightBit420, .P010 => .TenBit420, .Ayuv => .EightBit444, .Y410 => .TenBit444 }
+}
+
+fn windows_video_format(stream: MediaStreamConfig) -> platform_windows.VideoFormat {
+    platform_windows.VideoFormat {
+        codec: match stream.codec { .H264 => .H264, .H265 => .H265, .Av1 => .Av1 }
+        width: stream.width, height: stream.height, frame_rate_numerator: std.num.max(stream.fps, 1), frame_rate_denominator: 1
+        average_bitrate: std.num.max(stream.bitrate_bps, 1), pixel_format: stream.color_quality.windows_pixel_format()
+        chroma_format: if stream.color_quality.is_444() { .Cs444 } else { .Cs420 }, chroma_siting: .Left, full_range: false
+        transfer_function: if stream.hdr { .Pq } else { .Sdr }, color_primaries: if stream.hdr { .Bt2020 } else { .Bt709 }
+        color_matrix: if stream.hdr { .Bt2020 } else { .Bt709 }
+    }
+}
+
+fn D3d11Decoder.take_keyframe_required(mut d: D3d11Decoder) -> bool { std.mem.replace(mut d.keyframe_required, false) }
+
+/// True once per session, for its first picture on the screen.
+fn D3d11Decoder.take_first_recorded(mut d: D3d11Decoder, succeeded: bool) -> bool { succeeded && !std.mem.replace(mut d.first_frame_recorded, true) }
+
+priv fn release_selected(move old: D3d11Selected) needs { GraphicsHost } {
+    let D3d11Selected { frame, .. } = move old
+    if std.os.target() is .Windows { frame.release() } else { foreign(move frame) }
+}
+
+priv fn release_running(move old: D3d11Running) needs { GraphicsHost } {
+    let D3d11Running { producer, .. } = move old
+    if std.os.target() is .Windows { producer.release() } else { foreign(move producer) }
+}
+
+/// The decoder and what waits for it. Its identity is what Qt's scene graph keeps for a session.
+linear struct D3d11Core {
+    id: u64
+    decoder: Shared<std.sync.Mutex<D3d11Decoder>>
+    submission: Shared<std.sync.Mutex<D3d11Submission>>
+}
+
+/// `ready` is signalled for each decoded picture.
+fn D3d11Core.new(stream: MediaStreamConfig, move ready: std.sync.Sink<()>) -> D3d11Core {
+    D3d11Core {
+        id: std.sync.next_unique_id(), submission: Shared.new_mutex(D3d11Submission.new())
+        decoder: Shared.new_mutex(D3d11Decoder { format: windows_video_format(stream), running: Vec.new_linear<D3d11Running>(), selected: Vec.new_linear<D3d11Selected>(), ready: move ready })
+    }
+}
+
+fn D3d11Core.share(c: D3d11Core) -> D3d11Core { D3d11Core { id: c.id, decoder: c.decoder.share(), submission: c.submission.share() } }
+
+fn D3d11Core.release(move c: D3d11Core) needs { GraphicsHost } {
+    let D3d11Core { decoder, submission, .. } = move c
+    Shared.release_mutex_with(move decoder) { move last =>
+        let D3d11Decoder { running, selected, ready, .. } = move last
+        selected.drain_with { move old => release_selected(move old) }
+        running.drain_with { move old => release_running(move old) }
+        std.sync.Sink.release(move ready)
+    }
+    Shared.release_mutex_with(move submission) { move last => last.release() }
+}
+
+/// Lets go of the decoder and its pictures. Qt's next draw starts another.
+fn D3d11Core.reset(c: D3d11Core) needs { GraphicsHost } { c.decoder.with_mutex { mut decoder => decoder.reset(c.submission) } }
+
+/// Lets go for good, or until Qt has a new device. The next decoder then needs a keyframe.
+fn D3d11Core.retire(c: D3d11Core) needs { GraphicsHost } {
+    c.decoder.with_mutex { mut decoder =>
+        decoder.reset(c.submission)
+        decoder.keyframe_required = true
+    }
+}
+
+fn D3d11Core.push(c: D3d11Core, move frame: platform_windows.EncodedVideoFrame) -> D3d11Admit fails { platform_windows.BackendError } {
+    let admitted = c.submission.with_mutex { mut waiting => try waiting.push(move frame) }
+    admitted?
+}
+
+/// The submission lets go first: a frame that arrives meanwhile must wait for the next decoder, not meet
+/// the closed queue of this one.
+priv fn D3d11Decoder.reset(mut d: D3d11Decoder, submission: Shared<std.sync.Mutex<D3d11Submission>>) needs { GraphicsHost } {
+    std.mem.replace(mut d.selected, Vec.new_linear<D3d11Selected>()).drain_with { move old => release_selected(move old) }
+    submission.with_mutex { mut waiting => waiting.reset() }
+    std.mem.replace(mut d.running, Vec.new_linear<D3d11Running>()).drain_with { move old => release_running(move old) }
+    d.keyframe_required = false
+}
+
+priv struct D3d11Picture { id: u64, width: u32, height: u32, presentation_time_ns: u64 }
+
+/// Takes the newest picture, starting the decoder on `context` if it runs on another device or not at all.
+priv fn D3d11Decoder.select(mut d: D3d11Decoder, submission: Shared<std.sync.Mutex<D3d11Submission>>, context: GraphicsContext) -> D3d11Picture needs { GraphicsHost } fails { GraphicsFrameError } {
+    if context.api != .D3d11 { fail .Failed("an embedded Windows frame requires a D3D11 graphics context") }
+    if d.running.len() == 0 || d.running[0].context != context { d.start(submission, context)? }
+    while d.running[0].producer.try_event() is .Some(event) {
+        if event is .KeyFrameRequired | .DeviceLost { subsystem: .VideoDecode, .. } { d.keyframe_required = true }
+    }
+    let newest = d.running[0].producer.acquire_latest() catch { e => fail .Failed(e.message()) }
+    let .Some(frame) = move newest else { fail .NotReady }
+    let id = d.next_id
+    d.next_id += 1
+    let picture = D3d11Picture { id, width: frame.format().width, height: frame.format().height, presentation_time_ns: frame.presentation_time_ns() }
+    d.selected.push_linear(D3d11Selected { id, frame: move frame })
+    picture
+}
+
+priv fn D3d11Decoder.start(mut d: D3d11Decoder, submission: Shared<std.sync.Mutex<D3d11Submission>>, context: GraphicsContext) needs { GraphicsHost } fails { GraphicsFrameError } {
+    if d.running.len() != 0 {
+        d.reset(submission)
+        d.keyframe_required = true
+    }
+    let adopted = platform_windows.AdoptedD3d11Context { device: context.device, immediate_context: context.queue }
+    let pair = platform_windows.D3d11FrameProducer.new(adopted, d.format, .Hardware, d.ready.share()) catch { e => fail .Failed(e.message()) }
+    let (producer, submitter) = move pair
+    let installed = submission.with_mutex { mut waiting => try waiting.install(move submitter) }
+    match installed {
+        .Ok(dropped) => if dropped != 0 { d.keyframe_required = true },
+        .Err(e) => {
+            producer.release()
+            fail .Failed(e.message())
+        }
+    }
+    d.running.push_linear(D3d11Running { context, producer: move producer })
+}
+
+priv fn D3d11Decoder.take_selected(mut d: D3d11Decoder, id: u64) -> Option<platform_windows.D3d11Frame> {
+    for at in 0..d.selected.len() {
+        if d.selected[at].id == id {
+            match move (try d.selected.swap_remove(at)) {
+                .Ok(found) => {
+                    let D3d11Selected { frame, .. } = move found
+                    return .Some(move frame)
+                }
+                .Err(_) => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// What a session publishes on Windows. `selected` is the picture a draw has taken for it.
+pub linear struct WindowsFrame {
+    priv core: D3d11Core
+    priv video: VideoQueue
+    priv feedback: std.sync.Sink<MediaFeedback>
+    priv mid: str
+    priv info: GraphicsFrameInfo
+    priv selected: Option<u64>
+}
+
+fn WindowsFrame.release(move f: WindowsFrame) needs { GraphicsHost } {
+    let WindowsFrame { core, video, feedback, selected, .. } = move f
+    if selected is .Some(id) {
+        let left = core.decoder.with_mutex { mut decoder => decoder.take_selected(id) }
+        if move left is .Some(frame) { if std.os.target() is .Windows { frame.release() } else { foreign(move frame) } }
+    }
+    core.release()
+    video.release()
+    std.sync.Sink.release(move feedback)
+}
+
+priv fn WindowsFrame.report_loss(f: WindowsFrame) needs { GraphicsHost } {
+    invalidate_windows_video(f.video, f.feedback, f.mid, "embedded D3D11 decoder lost references or graphics device")
+    let _ = f.feedback.try_send(.QueueDropped { media: "d3d11-decode", count: 1 })
+}
+
+/// Drops what is queued or in flight and asks for a keyframe. The hold keeps the deltas that follow from each
+/// asking for another.
+fn invalidate_windows_video(video: VideoQueue, feedback: std.sync.Sink<MediaFeedback>, mid: str, move reason: str) needs { GraphicsHost } {
+    video.clear()
+    video.hold_keyframe_request()
+    protocol.log.log_async("WARN", "video-reference", reason)
+    let _ = feedback.try_send(.RequestKeyframe { mid: mid.clone(), reason })
+}
+
+/// Collects the newest picture for a draw, on the render thread.
+fn WindowsFrame.acquire(mut f: WindowsFrame, context: GraphicsContext) needs { GraphicsHost } fails { GraphicsFrameError } {
+    let (found, lost) = f.core.decoder.with_mutex { mut decoder => (try decoder.select(f.core.submission, context), decoder.take_keyframe_required()) }
+    if lost { f.report_loss() }
+    let picture = found?
+    f.selected = .Some(picture.id)
+    f.info = GraphicsFrameInfo { width: picture.width, height: picture.height, sequence: f.info.sequence, presentation_time_ns: picture.presentation_time_ns }
+}
+
+/// Everything one drawing changed, to be reported without holding the decoder.
+priv struct D3d11Drawing {
+    result: Result<platform_windows.D3d11RecordedFrame, GraphicsFrameError>
+    first: bool
+    lost: bool
+    change: Option<MediaFeedback>
+}
+
+priv fn D3d11Decoder.draw(mut d: D3d11Decoder, id: u64, context: GraphicsContext, frame_slot: u32) -> D3d11Drawing needs { GraphicsHost } {
+    let taken = d.take_selected(id)
+    let .Some(frame) = move taken else { return D3d11Drawing { result: .Err(.NotReady), first: false, lost: false, change: .None } }
+    let actual = frame.format().pixel_format
+    let result: Result<platform_windows.D3d11RecordedFrame, GraphicsFrameError> = match try frame.record(platform_windows.AdoptedD3d11Context { device: context.device, immediate_context: context.queue }, frame_slot) {
+        .Ok(recorded) => .Ok(recorded),
+        .Err(e) => .Err(.Failed(e.message())),
+    }
+    frame.release()
+    let change: Option<MediaFeedback> = .None
+    if result.is_ok() { change = d.color_change(actual) }
+    D3d11Drawing { first: d.take_first_recorded(result.is_ok()), lost: d.take_keyframe_required(), result, change }
+}
+
+fn D3d11Decoder.color_change(mut d: D3d11Decoder, actual: platform_windows.VideoPixelFormat) -> Option<MediaFeedback> {
+    if d.reported == .Some(actual) { return .None }
+    d.reported = .Some(actual)
+    .Some(.ColorFormatChanged { requested: windows_color_quality(d.format.pixel_format), actual: windows_color_quality(actual) })
+}
+
+fn WindowsFrame.record(f: WindowsFrame, context: GraphicsContext, command: GraphicsRecordCommand) -> GraphicsRecordedFrame needs { GraphicsHost } fails { GraphicsFrameError } {
+    let .Some(id) = f.selected else { fail .NotReady }
+    let D3d11Drawing { result, first, lost, change } = f.core.decoder.with_mutex { mut decoder => decoder.draw(id, context, command.frame_slot) }
+    if first { let _ = f.feedback.try_send(.PlaybackStarted { backend: "D3D11/Qt" }) }
+    if change is .Some(report) { let _ = f.feedback.try_send(report) }
+    if lost { f.report_loss() }
+    let recorded = result?
+    GraphicsRecordedFrame {
+        resource: recorded.texture, resource_view: 0
+        texture_format: match recorded.texture_format { .Rgba8 => .Rgba8, .Rgb10A2 => .Rgb10A2 }
+        color_space: match recorded.color_space { .Sdr709 => .Sdr709, .Pq2020 => .Pq2020, .Hlg2020 => .Hlg2020 }
+        width: recorded.width, height: recorded.height, frame_slot: recorded.frame_slot, generation: recorded.generation
+        presentation_time_ns: recorded.presentation_time_ns
+    }
+}

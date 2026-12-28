@@ -1,0 +1,172 @@
+namespace engine.webrtc
+
+const ANSWER: str = "v=0\r\na=ice-ufrag:local\r\na=ice-pwd:local-password\r\na=fingerprint:sha-256 AA:BB\r\n"
+const STREAM: AnswerStream = AnswerStream { width: 1920, height: 1080, fps: 60, bitrate_bps: 50000000, bit_depth: 8 }
+
+priv fn has_line(sdp: str, line: str) -> bool { "\n$sdp".contains("\n$line\n") }
+
+test "answer uses local credentials and echoes input masks" {
+    let offer = "a=ice-ufrag:remote\na=ri.partialReliableThresholdMs:44\na=ri.hidDeviceMask:0xffffffff\na=ri.enablePartiallyReliableTransferHid:128\na=ri.enablePartiallyReliableTransferGamepad:3\n"
+    let sdp = nvst_answer(offer, ANSWER, STREAM)?
+    for expected in [
+        "a=general.iceUserNameFragment:local", "a=general.icePassword:local-password"
+        "a=general.dtlsFingerprint:AA:BB", "a=ri.partialReliableThresholdMs:44"
+        "a=ri.hidDeviceMask:4294967295", "a=ri.enablePartiallyReliableTransferHid:128"
+        "a=ri.enablePartiallyReliableTransferGamepad:3", "a=video.bitDepth:8", "a=video.dynamicRangeMode:0"
+    ] { assert has_line(sdp, expected) }
+    assert !sdp.contains("remote")
+    assert !sdp.contains("m=mic")
+}
+
+test "hevc main10 sdr answer preserves 1920x1200 at 60 fps" {
+    let sdp = nvst_answer("", ANSWER, AnswerStream { width: 1920, height: 1200, fps: 60, bitrate_bps: 50000000, bit_depth: 10 })?
+    for expected in [
+        "a=video.clientViewportWd:1920", "a=video.clientViewportHt:1200", "a=video.maxFPS:60", "a=video.bitDepth:10"
+        "a=video.dynamicRangeMode:0", "a=video.framePacing.pid.minTargetFrameTimeUs:15833"
+    ] { assert has_line(sdp, expected) }
+    assert sdp.split("a=video.bitDepth:").len() == 2
+}
+
+test "missing credentials and invalid input limits are rejected" {
+    assert (try nvst_answer("", "v=0", STREAM)).is_err()
+    assert (try partial_reliability("a=ri.partialReliableThresholdMs:65536")).is_err()
+    assert (try partial_reliability("a=ri.partialReliableThresholdMs:0")).is_err()
+    assert partial_reliability("")? == 30
+}
+
+priv fn session(url: str, more: str) -> protocol.Session fails { std.json.Bad } {
+    let text = "{\"session\":{\"sessionId\":\"seat/one\",\"serverIp\":\"192.0.2.1\",\"signalingUrl\":\"$url\"$more},\"settings\":{},\"shortcuts\":{}}"
+    protocol.SessionContext.parse(std.bytes.of_str(text).view_of())?.session.clone()
+}
+
+test "sign in normalizes path query and reconnect" {
+    assert sign_in_url(session("wss://example.test/nvst/?old=ignored", "")?, "peer one")? == "wss://example.test/nvst/sign_in?peer_id=peer%20one&version=3.0&peer_role=1&pairing_id=seat%2Fone"
+    assert sign_in_url(session("wss://example.test/nvst/sign_in", ",\"signalingReconnect\":true")?, "peer")? == "wss://example.test/nvst/sign_in?peer_id=peer&version=3.0&peer_role=1&pairing_id=seat%2Fone&reconnect=1"
+    assert sign_in_url(session("wss://example.test", "")?, "peer")? == "wss://example.test/sign_in?peer_id=peer&version=3.0&peer_role=1&pairing_id=seat%2Fone"
+}
+
+test "signaling rejects insecure and credential urls" {
+    for url in [
+        "http://example.test/nvst/", "ws://example.test/nvst/", "ws://127.0.0.1/nvst/"
+        "wss://user:password@example.test/nvst/", "wss://example.test/nvst/#fragment"
+    ] { assert (try sign_in_url(session(url, "")?, "peer")).is_err() }
+    assert signed_in_url(session("ws://127.0.0.1:81/nvst", "")?, "peer", true)?.starts_with("ws://127.0.0.1:81/nvst/sign_in?")
+    assert (try signed_in_url(session("ws://example.test/nvst", "")?, "peer", true)).is_err()
+}
+
+priv fn replies(r: Received) -> str {
+    let out = ""
+    for reply in r.replies { out.push(std.json.encode(reply)) }
+    out
+}
+
+test "peer info ack heartbeat and nested answer match wire contract" {
+    let p = Protocol.new("peer-local")
+    assert std.json.encode(p.peer_info(1920, 1080)) == r#"{"ackid":1,"peer_info":{"browser":"Chrome","browserVersion":"131.0.0.0","connected":true,"id":0,"name":"peer-local","peer_role":1,"resolution":"1920x1080","signalingVersion":"3.0","version":3}}"#
+    assert p.receive(r#"{"ackid":1,"peer_info":{"id":7,"name":"peer-local"}}"#)?.replies.is_empty()
+    let beat = p.receive(r#"{"ackid":2,"hb":1}"#)?
+    assert replies(beat) == r#"{"ack":2}{"hb":1}"#
+    assert beat.incoming.is_none()
+    let offer = p.receive(r#"{"peer_msg":{"from":9,"to":7,"msg":"{\"sdp\":\"v=0\\r\\n\",\"type\":\"offer\"}"},"ackid":3}"#)?
+    assert replies(offer) == r#"{"ack":3}"#
+    assert offer.incoming == .Some(.Offer { sdp: "v=0\r\n" })
+    let payload = protocol.parse_value(r#"{"type":"answer","sdp":"local","nvstSdp":"attributes"}"#)?
+    assert std.json.encode(p.peer_message(payload)) == r#"{"ackid":2,"peer_msg":{"from":7,"msg":"{\"nvstSdp\":\"attributes\",\"sdp\":\"local\",\"type\":\"answer\"}","to":9}}"#
+}
+
+priv fn candidate(sdp_mid: Option<str>, line: Option<u16>) -> Option<Incoming> {
+    .Some(.Candidate { candidate: RemoteCandidate {
+        candidate: "candidate:1", sdp_mid: sdp_mid.clone(), sdp_m_line_index: line, username_fragment: .None
+    } })
+}
+
+test "candidate defaults and terminal messages are parsed" {
+    let p = Protocol.new("peer")
+    assert p.receive(r#"{"peer_msg":{"from":1,"msg":"{\"candidate\":\"candidate:1\"}"}}"#)?.incoming == candidate(.None, .Some(0))
+    assert p.receive(r#"{"peer_msg":{"msg":"{\"candidate\":\"candidate:1\",\"sdpMid\":\"0\"}"}}"#)?.incoming == candidate(.Some("0"), .None)
+    assert (try p.receive(r#"{"peer_msg":{"msg":"{\"candidate\":\"candidate:1\",\"sdpMLineIndex\":65536}"}}"#)).is_err()
+    assert p.receive(r#"{"error":"peerRemoved"}"#)?.incoming == .Some(.Closed { detail: "peer-removed" })
+    assert p.receive(r#"{"peer_msg":{"msg":"BYE"}}"#)?.incoming == .Some(.Closed { detail: "bye" })
+    assert (try p.receive(r#"{"error":"denied"}"#)).is_err()
+    assert (try p.receive("not JSON")).is_err()
+    let long: Vec<u8> = Vec.filled(MAX_SIGNALING_BYTES + 1, 'x')
+    assert (try p.receive(std.text.from_utf8_lossy(long.view_of()))).is_err()
+}
+
+priv fn sec(n: u64) -> std.time.Instant { std.time.Instant { ns: n * 1000000000 } }
+
+priv fn code(r: Result<bool, Failure>) -> str {
+    match r {
+        .Ok(asked) => if asked { "keyframe" } else { "ok" }
+        .Err(f) => f.code.clone()
+    }
+}
+
+test "video progress requires presentation" {
+    let p = Progress.new(sec(100), .None)
+    assert code(try p.poll(sec(119))) == "ok"
+    assert code(try p.poll(sec(120))) == "webrtc-video-startup-timeout"
+}
+
+test "stalled decoder gets one keyframe then terminal error" {
+    let p = Progress.new(sec(100), .Some(0))
+    p.presented(sec(100))
+    assert code(try p.poll(sec(108))) == "keyframe"
+    assert code(try p.poll(sec(109))) == "ok"
+    assert code(try p.poll(sec(112))) == "webrtc-video-stalled"
+    p.decoded(sec(112))
+    assert code(try p.poll(sec(112))) == "ok"
+}
+
+test "published decoded output remains healthy for ninety seconds" {
+    let p = Progress.new(sec(100), .Some(1000))
+    p.presented(sec(100))
+    for second in 1..91 {
+        p.observe_published(.Some(1000 + second * 60), sec(100 + second))
+        assert code(try p.poll(sec(100 + second))) == "ok"
+    }
+    assert code(try p.poll(sec(198))) == "keyframe"
+    assert code(try p.poll(sec(202))) == "webrtc-video-stalled"
+}
+
+test "published output does not replace first presentation or count prior sessions" {
+    let p = Progress.new(sec(100), .Some(1000))
+    p.observe_published(.Some(1000), sec(101))
+    assert p.last_decoded.is_none()
+    for second in 2..20 { p.observe_published(.Some(1000 + second), sec(100 + second)) }
+    assert !p.has_presented
+    assert code(try p.poll(sec(120))) == "webrtc-video-startup-timeout"
+}
+
+test "an unchanged published count does not refresh decoded health" {
+    let p = Progress.new(sec(100), .Some(100))
+    p.presented(sec(100))
+    for second in 1..13 {
+        p.observe_published(.Some(100), sec(100 + second))
+        let expected = if second == 12 { "webrtc-video-stalled" } else if second == 8 { "keyframe" } else { "ok" }
+        assert code(try p.poll(sec(100 + second))) == expected
+    }
+}
+
+test "missing output observer does not invent a decode stall after presentation" {
+    let p = Progress.new(sec(100), .None)
+    p.presented(sec(100))
+    for second in 1..91 {
+        p.observe_published(.None, sec(100 + second))
+        assert code(try p.poll(sec(100 + second))) == "ok"
+    }
+}
+
+test "explicit decode timings drive health without a graphics publisher" {
+    let p = Progress.new(sec(100), .None)
+    p.presented(sec(100))
+    p.observe_timings(.Some(sec(99)))
+    assert p.last_decoded == .Some(sec(100))
+    for second in 1..91 {
+        p.observe_timings(.Some(sec(100 + second)))
+        p.observe_published(.None, sec(100 + second))
+        assert code(try p.poll(sec(100 + second))) == "ok"
+    }
+    assert code(try p.poll(sec(198))) == "keyframe"
+    assert code(try p.poll(sec(202))) == "webrtc-video-stalled"
+}

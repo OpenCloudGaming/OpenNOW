@@ -1,0 +1,10 @@
+[package]
+name = "hid-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+opennow-streamer-hid = { path = "../../../opennow-streamer/crates/opennow-streamer-hid" }

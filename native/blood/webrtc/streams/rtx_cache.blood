@@ -1,0 +1,99 @@
+namespace webrtc.streams
+
+priv struct CachedPacket { seq_no: u64, at: u64, packet: webrtc.rtp.RtpPacket }
+
+/// Sent packets that may be asked for again, by sequence number. It grows up to `max_count` slots and
+/// forgets packets older than `max_age`. Mirrors `str0m::streams::{rtx_cache, rtx_cache_buf}`; the
+/// lookup by size is left out because only padding probes used it.
+pub struct RtxCache {
+    priv slots: Vec<Option<CachedPacket>>
+    priv max_age: u64
+    priv max_count: u64
+    priv last_seq_no: Option<u64>
+    priv next_evict: Option<u64>
+    priv last_timeout: u64
+}
+
+pub fn RtxCache.new(max_count: u64, max_age: u64) -> RtxCache {
+    RtxCache { slots: empty_slots(10), max_age, max_count, last_seq_no: .None, next_evict: .None, last_timeout: 0 }
+}
+
+priv fn empty_slots(n: u64) -> Vec<Option<CachedPacket>> {
+    let v = Vec.with_capacity<Option<CachedPacket>>(n)
+    for _i in 0..n { v.push(.None) }
+    v
+}
+
+pub fn RtxCache.last_cached_seq_no(c: RtxCache) -> Option<webrtc.rtp.SeqNo> {
+    let .Some(seq) = c.last_seq_no else { return .None }
+    .Some(webrtc.rtp.SeqNo.new(seq))
+}
+
+pub fn RtxCache.cache_sent_packet(mut c: RtxCache, move packet: webrtc.rtp.RtpPacket, now: u64) {
+    let seq_no = packet.seq_no.value
+    c.push(seq_no, now, move packet)
+    c.evict(now)
+}
+
+priv fn RtxCache.push(mut c: RtxCache, seq_no: u64, now: u64, move packet: webrtc.rtp.RtpPacket) {
+    if now < c.last_timeout { return }
+    let next_evict = c.next_evict ?? seq_no
+    c.next_evict = .Some(next_evict)
+    if seq_no < next_evict { return }
+    if c.slots[seq_no % c.slots.len()] is .Some(old) {
+        if old.seq_no != seq_no { c.grow() }
+    }
+    c.last_seq_no = .Some(seq_no)
+    let at = seq_no % c.slots.len()
+    c.slots[at] = .Some(CachedPacket { seq_no, at: now, packet })
+}
+
+/// The slot that holds a packet, for [[RtxCache.packet]].
+pub fn RtxCache.find(c: RtxCache, seq_no: webrtc.rtp.SeqNo) -> Option<u64> {
+    let slot = seq_no.value % c.slots.len()
+    if c.slots[slot] is .Some(e) {
+        if e.seq_no == seq_no.value { return .Some(slot) }
+    }
+    .None
+}
+
+/// The packet in a slot from [[RtxCache.find]].
+pub fn RtxCache.packet(c: RtxCache, slot: u64) -> Option<view webrtc.rtp.RtpPacket> {
+    match c.slots[slot] { .Some(e) => .Some(e.packet), .None => .None }
+}
+
+priv fn RtxCache.evict(mut c: RtxCache, now: u64) {
+    if now < c.last_timeout { return }
+    c.last_timeout = now
+    let .Some(start) = c.next_evict else { return }
+    let seq_no = start
+    let len = c.slots.len()
+    while seq_no < start + len {
+        let fresh = false
+        if c.slots[seq_no % len] is .Some(e) { fresh = webrtc.since(now, e.at) <= c.max_age }
+        if fresh { break }
+        c.slots[seq_no % len] = .None
+        seq_no += 1
+    }
+    c.next_evict = .Some(seq_no)
+}
+
+priv fn RtxCache.grow(mut c: RtxCache) {
+    let len = c.slots.len()
+    if len >= c.max_count { return }
+    let new_len = std.num.max(std.num.min(c.max_count, len * 133 / 100), len + 1)
+    let old = std.mem.replace(mut c.slots, empty_slots(new_len))
+    for slot in move old {
+        if move slot is .Some(e) {
+            let at = e.seq_no % new_len
+            c.slots[at] = .Some(move e)
+        }
+    }
+}
+
+pub fn RtxCache.clear(mut c: RtxCache) {
+    for i in 0..c.slots.len() { c.slots[i] = .None }
+    c.last_seq_no = .None
+    c.next_evict = .None
+    c.last_timeout = 0
+}

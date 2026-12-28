@@ -1,0 +1,237 @@
+/// `tests/region_proxy_cli.rs` at the level of `ping_regions`, with the environment passed in.
+namespace core_app.network
+
+priv enum Role { Origin(Option<str>), Proxy(u16), Stall }
+
+/// A server that answers any number of HEAD requests until `stop`, recording their first lines.
+priv struct Site { listener: std.os.Fd, port: u16, role: Role, requests: Mutex<Vec<str>>, stop: std.sync.WaitFlag }
+
+priv fn open_site(role: Role) -> Site needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    Site { listener: move listener, port, role: role.clone(), requests: Mutex.new([]), stop: std.sync.WaitFlag.new() }
+}
+
+priv fn close_site(move site: Site) needs { std.sys.Net } {
+    let Site { listener, requests, .. } = move site
+    std.sys.Net.close_quiet(move listener)
+    let _ = Mutex.into_inner(move requests)
+}
+
+priv fn probe_url(site: Site) -> str { "http://127.0.0.1:${site.port}/probe" }
+
+priv fn proxy_url(site: Site) -> str { "http://localhost:${site.port}" }
+
+priv fn seen(site: Site) -> Vec<str> { site.requests.with { lines => lines.clone() } }
+
+/// One request head, or `None` once the peer closed or the site stops.
+priv fn read_head(connection: std.os.Fd, site: Site) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let bytes = std.bytes.Bytes.new()
+    while !site.stop.is_set() {
+        match try std.sys.Net.recv_upto(connection, mut bytes, 1) {
+            .Ok(0) => return .None
+            .Ok(_) => {
+                let text = std.text.from_utf8_lossy(bytes)
+                if text.ends_with("\r\n\r\n") { return .Some(text) }
+            }
+            .Err(error) => {
+                if !(error.kind is .WouldBlock) { return .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    .None
+}
+
+priv fn site_reply(site: Site, head: str) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    match site.role {
+        .Origin(location) => {
+            let status = if location.is_some() { "302 Found" } else { "503 Unavailable" }
+            let target = match location { .Some(url) => "Location: $url\r\n", .None => "" }
+            .Some("HTTP/1.1 $status\r\n${target}Content-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+        }
+        .Proxy(port) => {
+            let .Ok(target) = try std.url.parse(head.split(" ")[1]) else { return .None }
+            let .Ok(upstream) = move try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { return .None }
+            defer std.sys.Net.close_quiet(move upstream)
+            let _ = try std.sys.Net.send(upstream, "HEAD ${target.path} HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+            let _ = try std.sys.Net.set_nonblocking(upstream, true)
+            read_head(upstream, site)
+        }
+        .Stall => .Some("")
+    }
+}
+
+priv fn serve_site(site: Site) needs { std.sys.Net, std.sys.Clock } {
+    while !site.stop.is_set() {
+        match move try std.sys.Net.accept_nonblocking(site.listener) {
+            .Ok(connection) => {
+                loop {
+                    let .Some(head) = read_head(connection, site) else { break }
+                    site.requests.with { lines => lines.push(head[..head.find("\r\n") ?? 0].clone()) }
+                    let .Some(reply) = site_reply(site, head) else { break }
+                    if !reply.is_empty() { if (try std.sys.Net.send(connection, reply)).is_err() { break } }
+                }
+                std.sys.Net.close_quiet(move connection)
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+const ORIGIN: u64 = 0
+const PROXY: u64 = 1
+const FALLBACK: u64 = 2
+
+/// An origin, a session proxy and a proxy only the environment names. Both proxies lead to the origin.
+priv fn open_sites(origin: Role, stalled: bool) -> Vec<Site> needs { std.sys.Net } fails { std.sys.IoError } {
+    let first = open_site(origin)?
+    let port = first.port
+    let sites = Vec.new_linear<Site>()
+    sites.push_linear(move first)
+    for role in [if stalled { Role.Stall } else { Role.Proxy(port) }, Role.Proxy(port)] {
+        match move try open_site(role) {
+            .Ok(site) => sites.push_linear(move site)
+            .Err(error) => {
+                close_sites(move sites)
+                fail error.clone()
+            }
+        }
+    }
+    sites
+}
+
+priv fn close_sites(move sites: Vec<Site>) needs { std.sys.Net } { Vec.drain_with(move sites) { move site => close_site(move site) } }
+
+priv fn session(url: str) -> core_app.json.Value {
+    core_app.json.Object.new().with("sessionProxyEnabled", core_app.json.bool(true)).with("sessionProxyUrl", core_app.json.string(url)).into_value()
+}
+
+priv fn ping_or_text(params: core_app.json.Value, settings: core_app.json.Value) -> Result<core_app.json.Value, str> needs { base.net.Online, std.sys.Env, std.sys.Threads, std.tasks.Tasks } {
+    try { .Ok(ping(params, settings)?) } catch {
+        core_app.Failure { message } => .Err(message.clone())
+        std.sys.IoError { .. } => .Err("no lookup threads")
+    }
+}
+
+/// The result of pinging `url` with `variables` as the environment, while the sites serve.
+priv fn ping_through(url: str, settings: core_app.json.Value, variables: Vec<(str, str)>, sites: Vec<Site>) -> Result<core_app.json.Value, str> needs { base.net.Online, std.sys.Threads, std.tasks.Tasks } {
+    let .Ok(environment) = try std.sys.EnvMap.from(variables) else { return .Err("invalid environment") }
+    scope {
+        let serving: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..sites.len_linear() { serving.push_linear(fork { serve_site(sites.view_linear()[i]) }) }
+        let outcome = provide { std.sys.Env = std.sys.Env.Fixed(move environment) } { ping_or_text(regions_of(url), settings) }
+        for i in 0..sites.len_linear() { sites.view_linear()[i].stop.notify_all() }
+        Vec.drain_with(move serving) { move task => std.tasks.Task.join_ok(move task) }
+        match outcome {
+            .Ok(value) => .Ok(value.index("results").index_at(0).to_value())
+            .Err(error) => .Err(error.clone())
+        }
+    }
+}
+
+priv fn measured(outcome: Result<core_app.json.Value, str>) -> bool {
+    match outcome { .Ok(value) => value.index("pingMs").as_u64().is_some(), .Err(_) => false }
+}
+
+test "an explicit proxy wins over the environment and NO_PROXY without looking the origin up" {
+    provide { Offline } {
+        let sites = open_sites(.Origin(.None), false)?
+        defer close_sites(move sites)
+        let url = "http://region.invalid:${sites.view_linear()[ORIGIN].port}/probe"
+        let outcome = ping_through(url, session(proxy_url(sites.view_linear()[PROXY])), [("HTTP_PROXY", proxy_url(sites.view_linear()[FALLBACK])), ("NO_PROXY", "*")], sites)
+        assert measured(outcome)
+        let asked = seen(sites.view_linear()[PROXY])
+        assert asked.len() == 4
+        for line in asked { assert line == "HEAD $url HTTP/1.1" }
+        assert seen(sites.view_linear()[FALLBACK]).is_empty()
+        assert seen(sites.view_linear()[ORIGIN]).len() == 4
+    }
+}
+
+/// Pings the origin with only the environment naming a proxy; returns the requests that proxy got.
+priv fn environment_requests(settings: core_app.json.Value, bypass: str) -> u64 needs { base.net.Online, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sites = open_sites(.Origin(.None), false)?
+    defer close_sites(move sites)
+    let outcome = ping_through(probe_url(sites.view_linear()[ORIGIN]), settings, [("http_proxy", proxy_url(sites.view_linear()[FALLBACK])), ("no_proxy", bypass.clone())], sites)
+    assert measured(outcome)
+    assert seen(sites.view_linear()[ORIGIN]).len() == 4
+    seen(sites.view_linear()[FALLBACK]).len()
+}
+
+test "an absent or disabled proxy uses the environment and ignores a stale invalid URL" {
+    provide { Offline } {
+        assert environment_requests(core_app.json.literal(r#"{}"#), "")? == 4
+        assert environment_requests(core_app.json.literal(r#"{"sessionProxyEnabled":false,"sessionProxyUrl":"invalid"}"#), "")? == 4
+    }
+}
+
+test "the environment's NO_PROXY is honoured" {
+    provide { Offline } { assert environment_requests(core_app.json.literal(r#"{}"#), "127.0.0.1")? == 0 }
+}
+
+test "an invalid enabled proxy never falls back or shows credentials" {
+    provide { Offline } {
+        for url in ["ftp://private-user:private-secret@localhost:21", "", "http://private-user:private-secret@localhost:invalid"] {
+            let sites = open_sites(.Origin(.None), false)?
+            let outcome = ping_through(probe_url(sites.view_linear()[ORIGIN]), session(url), [("HTTP_PROXY", proxy_url(sites.view_linear()[FALLBACK]))], sites)
+            let reached = seen(sites.view_linear()[ORIGIN]).len() + seen(sites.view_linear()[FALLBACK]).len()
+            close_sites(move sites)
+            match outcome {
+                .Ok(_) => assert false
+                .Err(message) => assert message.starts_with("Invalid session proxy URL.") && !message.contains("private")
+            }
+            assert reached == 0
+        }
+    }
+}
+
+test "a failed authenticated proxy is bounded, does not fall back and shows no credentials" {
+    provide { Offline } {
+        let sites = open_sites(.Origin(.None), false)?
+        defer close_sites(move sites)
+        // Listens without ever accepting.
+        let silent = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move silent)
+        let port = std.sys.Net.local_port(silent)?
+        let started = std.sys.Clock.now()
+        let outcome = ping_through(probe_url(sites.view_linear()[ORIGIN]), session("http://private-user:private-secret@localhost:$port"), [("HTTP_PROXY", proxy_url(sites.view_linear()[FALLBACK]))], sites)
+        assert std.sys.Clock.now() - started < 5000 * MS
+        let .Ok(result) = outcome else { assert false; return }
+        assert result.index("pingMs").is_null()
+        assert result.index("error").is_str("HTTPS warm-up request failed")
+        assert !result.to_text().contains("private")
+        assert seen(sites.view_linear()[FALLBACK]).is_empty() && seen(sites.view_linear()[ORIGIN]).is_empty()
+    }
+}
+
+test "a stalled proxy is bounded and the environment's works once it is off" {
+    provide { Offline } {
+        let sites = open_sites(.Origin(.None), true)?
+        let started = std.sys.Clock.now()
+        let outcome = ping_through("http://region.invalid/probe", session(proxy_url(sites.view_linear()[PROXY])), [("HTTP_PROXY", proxy_url(sites.view_linear()[FALLBACK]))], sites)
+        let taken = std.sys.Clock.now() - started
+        let counts = [seen(sites.view_linear()[PROXY]).len(), seen(sites.view_linear()[FALLBACK]).len(), seen(sites.view_linear()[ORIGIN]).len()]
+        close_sites(move sites)
+        assert taken < 5000 * MS
+        let .Ok(result) = outcome else { assert false; return }
+        assert result.index("error").is_str("HTTPS warm-up request failed")
+        assert counts == [1, 0, 0]
+        assert environment_requests(core_app.json.literal(r#"{"sessionProxyEnabled":false}"#), "")? == 4
+    }
+}
+
+test "proxied redirects are measured without following the location" {
+    provide { Offline } {
+        let destination = open_sites(.Origin(.None), false)?
+        defer close_sites(move destination)
+        let sites = open_sites(.Origin(.Some(probe_url(destination.view_linear()[ORIGIN]))), false)?
+        defer close_sites(move sites)
+        let outcome = ping_through(probe_url(sites.view_linear()[ORIGIN]), session(proxy_url(sites.view_linear()[PROXY])), [], sites)
+        assert measured(outcome)
+        assert seen(sites.view_linear()[PROXY]).len() == 4
+        assert seen(sites.view_linear()[ORIGIN]).len() == 4
+        assert seen(destination.view_linear()[ORIGIN]).is_empty()
+    }
+}

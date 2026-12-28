@@ -1,0 +1,388 @@
+/// Header, reorder, FEC and assembly tests from `nvst.rs` and `nvst_recovery_tests.rs`.
+namespace transport
+
+priv const ALL_FLAGS: u8 = FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA
+
+priv fn build_plaintext_rtp(sequence: u16, flags: u8, frame_index: u32, media: [u8]) -> Vec<u8> {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(b"\x90\xe0")
+    packet.push_u16_be(sequence)
+    packet.push_u32_be(0x0102_0304)
+    packet.push_u32_be(0x1122_3344)
+    packet.push_u16_be(GS_VIDEO_EXTENSION_PROFILE)
+    packet.push_u16_be(4)
+    packet.push_u32_le(sequence.to_u32() << 8)
+    packet.push_u32_le(frame_index)
+    packet.push_byte(flags)
+    for _ in 0..7 { packet.push_byte(0) }
+    packet.push_bytes(media)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn rtp_packet(index: u64, flags: u8, frame_index: u32, media: [u8]) -> RtpPacket fails { RtpParseError } {
+    let plaintext = build_plaintext_rtp(index.to_u16(), flags, frame_index, media)
+    RtpPacket { index, header: RtpHeader.parse(plaintext)?, plaintext: move plaintext, origin: .Authenticated }
+}
+
+priv fn video_header(stream_packet_index: u32, frame_index: u32, flags: u8) -> NvVideoPacket {
+    NvVideoPacket { stream_packet_index, frame_index, flags, fec_current_block: 0, fec_last_block: 0, is_fec: false }
+}
+
+priv fn parse_error(packet: [u8]) -> Option<RtpParseError> {
+    try {
+        let _ = RtpHeader.parse(packet)?
+        .None
+    } catch { error => .Some(error) }
+}
+
+priv fn push_shard(mut reorder: FecReorderBuffer, index: u64, data: u64, parity: u64, at: u64) -> ReorderResult fails { RtpParseError } {
+    let frame = (index / (data + parity)).to_u32()
+    let layout = FecPacketLayout {
+        frame_index: frame
+        block_index: 0
+        last_block_index: 0
+        shard_index: index % (data + parity)
+        data_shards: data
+        parity_shards: parity
+    }
+    reorder.push(rtp_packet(index, FLAG_SOF, frame, b"\x55")?, layout, at)
+}
+
+priv fn indices(result: ReorderResult) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for packet in result.ready { out.push(packet.index) }
+    out
+}
+
+priv fn range(first: u64, last: u64) -> Option<PacketRange> { .Some(PacketRange { first, last }) }
+
+test "parses rtp extensions and padding after srtp unprotect" {
+    let packet: Vec<u8> = b"\xb0\x60\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\xbe\xde\x00\x01\xaa\xbb\xcc\xdd\x01\x02\x03\x04\x02\x02"
+    let header = RtpHeader.parse(packet)?
+    assert header.payload_offset == 20
+    assert header.payload(packet)?.eq(b"\x01\x02\x03\x04")
+}
+
+test "gs extension requires exactly four words" {
+    let exact = build_plaintext_rtp(1, FLAG_SOF, 7, b"\x00\x00\x01\x65")
+    assert parse_error(exact) is .None
+    let truncated = exact.clone()
+    truncated[15] = 5
+    assert parse_error(truncated) == .Some(.InvalidExtensionLength)
+    let oversized = exact.slice(0, 32)
+    oversized[15] = 5
+    oversized.push_bytes(b"\x00\x00\x00\x00\x00\x00\x01\x65")
+    assert parse_error(oversized) == .Some(.InvalidExtensionLength)
+}
+
+test "parses the wire stream packet index as a 24 bit value" {
+    let packet = build_plaintext_rtp(1, ALL_FLAGS, 7, [])
+    packet.put_u32_le(16, 0x12_3456 << 8)
+    let header = RtpHeader.parse(packet)?
+    let video = NvVideoPacket.parse(header)?
+    assert video.stream_packet_index == 0x12_3456
+    assert video.frame_index == 7
+    assert !video.is_fec
+    assert header.payload(packet)?.len() == 0
+}
+
+test "classifies fec packets from the extension group coordinates" {
+    let packet = build_plaintext_rtp(3, FLAG_CONTAINS_PIC_DATA, 7, b"\xaa")
+    packet.put_u32_le(28, 0x00c0_3420)
+    assert NvVideoPacket.parse(RtpHeader.parse(packet)?)?.is_fec
+    packet.put_u32_le(28, 0x00c0_2420)
+    assert !NvVideoPacket.parse(RtpHeader.parse(packet)?)?.is_fec
+}
+
+test "strips the gamestream frame header before annex b video" {
+    let assembler = VideoAccessUnitAssembler.new(.H264, 4096)
+    let payload = b"\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00\x01\x67\xaa\x00\x00\x00\x01\x68\xbb\x00\x00\x01\x65\xcc"
+    let unit = assembler.push(video_header(1, 9, ALL_FLAGS), 90_000, payload)?
+    assert unit is .Some(frame) && frame.keyframe && frame.bytes.view_of().eq(payload[7..])
+}
+
+test "assembles h265 annex b and detects irap keyframes" {
+    let assembler = VideoAccessUnitAssembler.new(.H265, 4096)
+    let payload = b"\x01\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\x26\x01\xaa"
+    let unit = assembler.push(video_header(1, 10, ALL_FLAGS), 90_000, payload)?
+    assert unit is .Some(frame) && frame.codec == .H265 && frame.keyframe && frame.bytes.view_of().eq(payload[8..])
+}
+
+test "assembles av1 payload after the gamestream frame header" {
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+    let unit = assembler.push(video_header(1, 11, ALL_FLAGS), 90_000, b"\x01\x00\x00\x02\x0b\x00\x00\x00\x12\x34\x56")?
+    assert unit is .Some(frame) && frame.keyframe && frame.bytes.view_of().eq(b"\x12\x34\x56")
+}
+
+priv fn extended_av1(advertised: u8, media: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.filled(GFN_EXTENDED_FRAME_HEADER_BYTES, 0)
+    payload[0] = 0x81
+    payload[3] = 2
+    payload[16] = advertised
+    payload.push_bytes(media)
+    payload
+}
+
+test "strips the gfn cloud extended av1 frame header" {
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+    // A temporal-unit length byte is not necessarily a valid OBU header.
+    let unit = assembler.push(video_header(1, 12, ALL_FLAGS), 90_000, extended_av1(3, b"\x81\x01\x12"))?
+    assert unit is .Some(frame) && frame.keyframe && frame.bytes.view_of().eq(b"\x81\x01\x12")
+}
+
+test "trims gfn cloud av1 padding to the advertised access unit size" {
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+    let unit = assembler.push(video_header(1, 13, ALL_FLAGS), 90_000, extended_av1(5, b"\x12\x00\x32\x01\xaa\x00\x00\x00"))?
+    assert unit is .Some(frame) && frame.keyframe && frame.bytes.view_of().eq(b"\x12\x00\x32\x01\xaa")
+}
+
+test "trims av1 fec padding from the final packet" {
+    let assembler = VideoAccessUnitAssembler.new(.Av1, 4096)
+    let first = assembler.push(video_header(1, 12, FLAG_SOF | FLAG_CONTAINS_PIC_DATA), 90_000, b"\x01\x00\x00\x02\x03\x00\x00\x00\x12\x00")?
+    assert first is .None
+    let unit = assembler.push(video_header(2, 12, FLAG_EOF | FLAG_CONTAINS_PIC_DATA), 90_000, b"\x32\x01\xaa\x00\x00\x00\x00")?
+    assert unit is .Some(frame) && frame.keyframe && frame.bytes.view_of().eq(b"\x12\x00\x32\x01\xaa")
+}
+
+test "annex b scanner returns the earliest mixed width start code" {
+    assert find_annex_b_start_code(b"\x00\x00\x01\x67\x00\x00\x00\x01\x68", 0) == .Some(StartCode { at: 0, len: 3 })
+    assert find_annex_b_start_code(b"\x00\x00\x00\x01\x67\x00\x00\x01\x68", 0) == .Some(StartCode { at: 0, len: 4 })
+}
+
+test "strips a terminal access unit delimiter before decoder submission" {
+    let trailing: Vec<u8> = b"\x00\x00\x00\x01\x65\xaa\x00\x00\x00\x01\x09\xf0"
+    strip_trailing_access_unit_delimiter(.H264, mut trailing)
+    assert trailing.view_of().eq(b"\x00\x00\x00\x01\x65\xaa")
+    let leading: Vec<u8> = b"\x00\x00\x00\x01\x09\xf0\x00\x00\x01\x61\xbb"
+    strip_trailing_access_unit_delimiter(.H264, mut leading)
+    assert leading.len() == 11
+}
+
+test "annex b terminal start code does not panic" {
+    let codecs: [NvstVideoCodec; 2] = [.H264, .H265]
+    for codec in codecs {
+        for wide in [false, true] {
+            let bytes: Vec<u8> = b"\x00\x00\x01\x61\xaa"
+            if wide { bytes.push(0) }
+            bytes.push_bytes(b"\x00\x00\x01")
+            let expected = bytes.clone()
+            strip_trailing_access_unit_delimiter(codec, mut bytes)
+            assert bytes.view_of().eq(expected)
+            assert !video_access_unit_is_keyframe(codec, bytes, false)
+        }
+    }
+}
+
+test "assembles a single packet frame without the picture data flag" {
+    let assembler = VideoAccessUnitAssembler.new(.H264, 4096)
+    let unit = assembler.push(video_header(25, 12, FLAG_SOF | FLAG_EOF), 90_000, b"\x01\x08\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x61\xaa")?
+    assert unit is .Some(frame) && frame.bytes.view_of().eq(b"\x00\x00\x00\x01\x61\xaa")
+}
+
+test "rejects a start packet without nearby annex b video" {
+    let assembler = VideoAccessUnitAssembler.new(.H264, 4096)
+    let payload: Vec<u8> = Vec.filled(MAX_GS_FRAME_HEADER_BYTES + 8, 0x81)
+    let reason: Option<NvstDropReason> = try {
+        let _ = assembler.push(video_header(1, 9, ALL_FLAGS), 90_000, payload)?
+        .None
+    } catch { error => .Some(error) }
+    assert reason == .Some(.MissingAnnexBStartCode)
+}
+
+test "the reorder queue drains a buffered successor on a timer" {
+    let reorder = RtpReorderBuffer.new(64)
+    assert indices(reorder.push(rtp_packet(0, FLAG_SOF, 10, b"\x65")?, 0)) == [0]
+    let waiting = reorder.push(rtp_packet(2, FLAG_SOF, 12, b"\x41")?, 0)
+    assert waiting.ready.is_empty() && waiting.nack == range(1, 1)
+    assert reorder.poll_deadline(REORDER_DEQUEUE_TIMEOUT_NS - 1).recovery is .None
+    let expired = reorder.poll_deadline(REORDER_DEQUEUE_TIMEOUT_NS)
+    assert expired.recovery == range(1, 1)
+    assert indices(expired) == [2]
+    assert reorder.poll_deadline(REORDER_DEQUEUE_TIMEOUT_NS).recovery is .None
+}
+
+test "fec timer expiry drains complete successors without another packet" {
+    let reorder = FecReorderBuffer.new(48)
+    assert push_shard(mut reorder, 0, 2, 0, 0)?.ready.is_empty()
+    assert push_shard(mut reorder, 2, 2, 0, 0)?.nack == range(1, 1)
+    assert push_shard(mut reorder, 3, 2, 0, 0)?.ready.is_empty()
+    assert reorder.poll_deadline(REORDER_DEQUEUE_TIMEOUT_NS - 1).ready.is_empty()
+    let result = reorder.poll_deadline(REORDER_DEQUEUE_TIMEOUT_NS)
+    assert result.recovery == range(1, 1)
+    assert indices(result) == [2, 3]
+    assert reorder.blocks.is_empty()
+}
+
+test "fec holes wait from the packet that revealed them" {
+    let ms: u64 = 1_000_000
+    let reorder = FecReorderBuffer.new(48)
+    // One data and one parity packet per block; blocks 1 and 3 are lost whole.
+    assert indices(push_shard(mut reorder, 0, 1, 1, 0)?) == [0]
+    assert push_shard(mut reorder, 4, 1, 1, 0)?.nack == range(2, 3)
+    let second_hole = push_shard(mut reorder, 8, 1, 1, 10 * ms)?
+    assert second_hole.later_nacks == [PacketRange { first: 6, last: 7 }]
+    assert second_hole.ready.is_empty()
+
+    let at = REORDER_DEQUEUE_TIMEOUT_NS
+    let first = reorder.poll_deadline(at)
+    assert first.recovery == range(2, 3)
+    assert indices(first) == [4]
+    let waiting = reorder.poll_deadline(at + 10 * ms - 1)
+    assert waiting.recovery is .None
+    assert waiting.nack == range(6, 7)
+    // The second hole was revealed 10 ms after the first and ends 10 ms after it, not 52.
+    let second = reorder.poll_deadline(at + 10 * ms)
+    assert second.recovery == range(6, 7)
+    assert indices(second) == [8]
+    assert reorder.blocks.is_empty()
+}
+
+test "a block that fills a hole does not restart the wait" {
+    let reorder = FecReorderBuffer.new(48)
+    // Two data packets and one parity packet per block: block `n` starts at index `3n`.
+    let _ = push_shard(mut reorder, 0, 2, 1, 0)?
+    assert push_shard(mut reorder, 1, 2, 1, 0)?.ready.len() == 2
+    // Block 1 is lost whole, then one of its packets is retransmitted 40 ms later.
+    let _ = push_shard(mut reorder, 6, 2, 1, 0)?
+    assert push_shard(mut reorder, 7, 2, 1, 0)?.nack == range(3, 5)
+    let partial = push_shard(mut reorder, 3, 2, 1, 40_000_000)?
+    assert partial.nack == range(4, 4)
+    assert partial.recovery is .None
+    assert reorder.poll_deadline(REORDER_DEQUEUE_TIMEOUT_NS - 1).recovery is .None
+    let expired = reorder.poll_deadline(REORDER_DEQUEUE_TIMEOUT_NS)
+    assert expired.recovery == range(4, 4)
+    assert expired.ready.len() == 2
+}
+
+test "a stalled block requests every run it needs at once" {
+    let reorder = FecReorderBuffer.new(48)
+    // Six data packets and two parity packets per block: block `n` starts at index `8n`.
+    // Block 0 keeps data 0 and 3: it is four packets short, in two separate runs.
+    let _ = push_shard(mut reorder, 0, 6, 2, 0)?
+    let _ = push_shard(mut reorder, 3, 6, 2, 0)?
+    // Block 1 keeps data 8, 11, 12, 13 and one parity packet: one more packet completes it.
+    let late = push_shard(mut reorder, 8, 6, 2, 0)?
+    assert late.later_nacks == [PacketRange { first: 1, last: 2 }, PacketRange { first: 4, last: 5 }]
+    for index in 11..15 { assert push_shard(mut reorder, index, 6, 2, 0)?.later_nacks.is_empty() }
+    assert push_shard(mut reorder, 16, 6, 2, 0)?.later_nacks == [PacketRange { first: 9, last: 10 }]
+}
+
+test "nvst cauchy fec reconstructs multiple missing data shards" {
+    let data: Vec<Vec<u8>> = []
+    for shard in 0..5 {
+        let bytes: Vec<u8> = []
+        for byte in 0..97 { bytes.push((shard * 41 + byte * 17).to_u8()) }
+        data.push(move bytes)
+    }
+    let shards: Vec<Option<Vec<u8>>> = []
+    for shard in data { shards.push(.Some(shard.clone())) }
+    for parity_index in 0..2 {
+        let parity: Vec<u8> = Vec.filled(97, 0)
+        for data_index in 0..5 {
+            gf256_axpy(mut parity.slice_mut(0, 97), data[data_index], nvst_cauchy_coefficient(data_index, parity_index, 2) ?? 0)
+        }
+        shards.push(.Some(move parity))
+    }
+    shards[1] = .None
+    shards[3] = .None
+    reconstruct_nvst_cauchy_data(mut shards, 5, 2, 97)?
+    assert shards[1] is .Some(first) && first.view_of().eq(data[1])
+    assert shards[3] is .Some(second) && second.view_of().eq(data[3])
+}
+
+priv fn raw_packet(index: u64, plaintext: Vec<u8>) -> RtpPacket fails { RtpParseError } {
+    RtpPacket { index, header: RtpHeader.parse(plaintext)?, plaintext: plaintext.clone(), origin: .Authenticated }
+}
+
+/// A data packet that carries its place in its FEC block. The coded words begin at byte 28.
+priv fn fec_data_packet(sequence: u16, flags: u8, frame_index: u32, blocks: u8, fec_word: u32, media: [u8]) -> Vec<u8> {
+    let packet = build_plaintext_rtp(sequence, flags, frame_index, media)
+    packet[27] = blocks
+    packet.put_u32_le(28, fec_word)
+    packet
+}
+
+/// The place of one packet in a block of `data` packets and `parity` repair packets.
+priv fn fec_place(frame_index: u32, block_index: u8, last_block_index: u8, shard_index: u64, data: u64, parity: u64) -> FecPacketLayout {
+    FecPacketLayout { frame_index, block_index, last_block_index, shard_index, data_shards: data, parity_shards: parity }
+}
+
+test "fec block reconstructs a missing shard inside a multiblock frame" {
+    let base: u64 = 4_000
+    // Block 1 of 0..=2, so neither its first nor its last packet carries the frame's start or end mark.
+    let data: Vec<Vec<u8>> = []
+    for at in 0..3 {
+        let media: Vec<u8> = Vec.filled(32, at.to_u8())
+        data.push(fec_data_packet((base + at).to_u16(), FLAG_CONTAINS_PIC_DATA, 77, (2 << 6) | (1 << 4), (33 << 4) | (at.to_u32() << 12) | (3 << 22), media))
+    }
+    let expected = data[1].clone()
+    let parity: Vec<u8> = Vec.filled(expected.len(), 0)
+    for at in 0..3 { gf256_axpy(mut parity.slice_mut(0, expected.len()), data[at], nvst_cauchy_coefficient(at, 0, 1) ?? 0) }
+    parity.copy_from_slice(0, data[0], 0, 16)
+    parity.put_u16_be(2, (base + 3).to_u16())
+    // The server's own FEC words are not always recoverable, so nothing may depend on them.
+    parity.put_u32_le(28, 0xa5a5_a5a5)
+    data.push(move parity)
+
+    let block = FecBlock.new(fec_place(77, 1, 2, 0, 3, 1), base, 0)
+    for at in [0u64, 2, 3] { assert block.insert(fec_place(77, 1, 2, at, 3, 1), raw_packet(base + at, data[at])?) is .None }
+    assert block.has_enough_shards()
+    let repaired: Vec<RtpPacket> = []
+    assert FecBlock.finish(move block, expected.len(), mut repaired)? == 1
+    assert repaired.len() == 3
+    assert repaired[1].index == base + 1
+    let bytes = repaired[1].plaintext.view_of()
+    assert bytes[..28].eq(expected.view_of()[..28])
+    assert !bytes[28..32].eq(expected.view_of()[28..32])
+    assert bytes[32..].eq(expected.view_of()[32..])
+
+    let reorder = FecReorderBuffer.new(expected.len() - NVST_FEC_RTP_HEADER_ALLOWANCE)
+    assert reorder.push(raw_packet(base, data[0])?, fec_place(77, 1, 2, 0, 3, 1), 0).ready.is_empty()
+    assert reorder.push(raw_packet(base + 1, data[1])?, fec_place(77, 1, 2, 1, 3, 1), 0).ready.is_empty()
+    assert reorder.push(raw_packet(base + 2, data[2])?, fec_place(77, 1, 2, 2, 3, 1), 0).ready.len() == 3
+    let late = reorder.push(raw_packet(base + 3, data[3])?, fec_place(77, 1, 2, 3, 3, 1), 0)
+    assert late.ready.is_empty() && late.recovery is .None
+}
+
+test "fec block reconstructs single data shard from parity only" {
+    let base: u64 = 17_392
+    let data = fec_data_packet(base.to_u16(), ALL_FLAGS, 1_466, 0, 40 | (1 << 22) | (2 << 26), b"\x00\x00\x00\x01\x65\x88\x84\x21")
+    assert data.len() == 40
+    let parity: Vec<u8> = Vec.filled(40, 0)
+    gf256_axpy(mut parity.slice_mut(0, 40), data, nvst_cauchy_coefficient(0, 0, 2) ?? 0)
+    parity.copy_from_slice(0, data, 0, 16)
+    parity.put_u16_be(2, base.to_u16() + 1)
+    let block = FecBlock.new(fec_place(1_466, 0, 0, 0, 1, 2), base, 0)
+    assert block.insert(fec_place(1_466, 0, 0, 1, 1, 2), raw_packet(base + 1, parity)?) is .None
+    assert block.has_enough_shards()
+    let repaired: Vec<RtpPacket> = []
+    assert FecBlock.finish(move block, 40, mut repaired)? == 1
+    assert repaired.len() == 1 && repaired[0].index == base
+    assert repaired[0].header.sequence_number == base.to_u16()
+    assert repaired[0].plaintext.view_of()[16..].eq(data.view_of()[16..])
+}
+
+test "fec reorder retains following blocks while a retransmission is pending" {
+    let reorder = FecReorderBuffer.new(48)
+    assert reorder.push(rtp_packet(100, 0, 7, [])?, fec_place(7, 0, 1, 0, 2, 1), 0).ready.is_empty()
+    let successor = reorder.push(rtp_packet(103, 0, 7, [])?, fec_place(7, 1, 1, 0, 2, 1), NS_PER_MS)
+    assert successor.nack == range(101, 101)
+    assert successor.ready.is_empty() && successor.recovery is .None
+    let retransmitted = reorder.push(rtp_packet(101, 0, 7, [])?, fec_place(7, 0, 1, 1, 2, 1), 20 * NS_PER_MS)
+    assert indices(retransmitted) == [100, 101]
+    assert retransmitted.recovery is .None
+    assert reorder.blocks.len() == 1
+}
+
+test "reorder gap uses mjolnir dequeue deadline instead of filling the window" {
+    let reorder = RtpReorderBuffer.new(DEFAULT_REORDER_WINDOW)
+    assert indices(reorder.push(rtp_packet(1, 0, 1, [])?, 0)) == [1]
+    let waiting = reorder.push(rtp_packet(3, 0, 3, [])?, NS_PER_MS)
+    assert waiting.nack == range(2, 2) && waiting.ready.is_empty() && waiting.recovery is .None
+    let still = reorder.push(rtp_packet(4, 0, 4, [])?, REORDER_DEQUEUE_TIMEOUT_NS)
+    assert still.nack == range(2, 2) && still.ready.is_empty() && still.recovery is .None
+    let recovered = reorder.push(rtp_packet(5, 0, 5, [])?, NS_PER_MS + REORDER_DEQUEUE_TIMEOUT_NS)
+    assert recovered.recovery == range(2, 2)
+    assert indices(recovered) == [3, 4, 5]
+    assert recovered.nack is .None
+}

@@ -1,0 +1,170 @@
+/// Requests to CloudMatch, and the error text for each way one can fail.
+namespace core_gfn.cloudmatch
+
+/// Why a response body could not be used as JSON.
+priv enum BodyFailure {
+    Transport(base.http.Error)
+    /// It arrived whole and is not JSON.
+    NotJson
+}
+
+priv struct Reply {
+    status: u16
+    payload: Result<core_app.json.Value, BodyFailure>
+}
+
+priv fn is_success(status: u16) -> bool { status >= 200 && status <= 299 }
+
+priv fn request_to(method: str, url: std.url.Url, headers: Vec<(str, str)>) -> base.http.Request {
+    let request = base.http.Request.new(method, url.text)
+    for header in headers { request.header(header.0, header.1) }
+    request
+}
+
+/// A request that got no answer. reqwest names the address it was for.
+priv fn unanswered(context: str, url: std.url.Url, e: base.http.Error) -> core_gfn.gfn.ServiceError {
+    network(context, "${e.message()} for url (${url.text})")
+}
+
+priv fn read_reply(move response: base.http.Response) -> Reply needs { base.net.Online } {
+    let status = response.status
+    let payload: Result<core_app.json.Value, BodyFailure> = match try base.http.Response.bytes(move response) {
+        .Ok(bytes) => match try core_app.json.parse(bytes) { .Ok(value) => .Ok(value.clone()), .Err(_) => .Err(.NotJson) }
+        .Err(e) => .Err(.Transport(e.clone()))
+    }
+    Reply { status, payload }
+}
+
+priv fn checked_reply(context: str, move reply: Reply, allow_not_paused: bool) -> core_app.json.Value fails { core_gfn.gfn.ServiceError } {
+    let Reply { status, payload } = move reply
+    let told: Result<core_app.json.Value, str> = match move payload {
+        .Ok(value) => .Ok(value)
+        .Err(.Transport(e)) => .Err(e.message())
+        .Err(.NotJson) => .Err("error decoding response body")
+    }
+    validate_cloudmatch_response(context, status, move told, allow_not_paused)?
+}
+
+/// The error for a response with a refusing status.
+priv fn refused(context: str, move response: base.http.Response) -> core_gfn.gfn.ServiceError needs { base.net.Online } {
+    let reply = read_reply(move response)
+    match reply.payload {
+        .Ok(payload) => cloudmatch_http_error(context, reply.status, .Some(payload))
+        .Err(_) => cloudmatch_http_error(context, reply.status, .None)
+    }
+}
+
+/// Accepts an ended session: 404, 204, or a success whose body, if any, reports none.
+priv fn validate_delete_response(context: str, move response: base.http.Response) -> () needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let status = response.status
+    if status == 404 || status == 204 {
+        base.http.Response.release(move response)
+        return
+    }
+    if !is_success(status) { fail refused(context, move response) }
+    let bytes = match try base.http.Response.bytes(move response) { .Ok(all) => all.clone(), .Err(e) => fail network(context, e.message()) }
+    if bytes.is_empty() { return }
+    let payload = core_app.json.parse(bytes) catch { _ => fail upstream("Invalid session deletion response") }
+    if payload.get("requestStatus").is_some() { let _ = validate_cloudmatch_response(context, status, .Ok(move payload), false)? }
+}
+
+priv fn delete_session(client: base.http.Client, url: std.url.Url, headers: Vec<(str, str)>) -> () needs { base.net.Online } fails { core_gfn.gfn.ServiceError } {
+    let request = request_to("DELETE", url, headers)
+    request.timeout(std.time.seconds(8))
+    let response = client.send(request) catch { e => fail unanswered("Allocation cleanup failed", url, e) }
+    validate_delete_response("Allocation cleanup failed", move response)?
+}
+
+priv fn failure_kind(e: base.http.Error) -> FailureKind { if e.is_timeout() { .Timeout } else { .Transient } }
+
+/// An answer that arrived whole and is not JSON is final; a body cut short is a transport failure.
+priv fn body_failure_kind(failure: BodyFailure) -> FailureKind {
+    match failure { .Transport(e) => failure_kind(e), .NotJson => .Final }
+}
+
+priv fn timed(timeout_ns: u64) -> std.time.Duration { std.time.nanos(timeout_ns) }
+
+priv fn fetch_server_info(client: base.http.Client, url: std.url.Url, headers: Vec<(str, str)>, timeout_ns: u64) -> Result<core_app.json.Value, RegionFailure> needs { base.net.Online } {
+    let context = "Region discovery failed"
+    let request = request_to("GET", url, headers)
+    request.timeout(timed(timeout_ns))
+    match move (try client.send(request)) {
+        .Err(e) => .Err(RegionFailure { error: unanswered(context, url, e), kind: failure_kind(e) })
+        .Ok(response) => {
+            let status = response.status
+            if !is_success(status) { return .Err(RegionFailure { error: refused(context, move response), kind: http_failure_kind(status) }) }
+            let Reply { payload, .. } = read_reply(move response)
+            match move payload {
+                .Err(failure) => .Err(RegionFailure { error: network("Invalid region response", "error decoding response body"), kind: body_failure_kind(failure) })
+                .Ok(body) => {
+                    let refused_body = body.get("requestStatus").is_some() && !wire_is(request_status(body).index("statusCode"), 1)
+                    if !body.index("metaData").is_array() || refused_body { .Err(final_failure(upstream("Invalid region response"))) } else { .Ok(body) }
+                }
+            }
+        }
+    }
+}
+
+priv fn fetch_region_sessions(client: base.http.Client, url: std.url.Url, headers: Vec<(str, str)>, server: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure> needs { base.net.Online } {
+    let context = "Active-session discovery failed"
+    let request = request_to("GET", url, headers)
+    request.timeout(timed(timeout_ns))
+    match move (try client.send(request)) {
+        .Err(e) => .Err(RegionFailure { error: unanswered(context, url, e), kind: failure_kind(e) })
+        .Ok(response) => {
+            let reply = read_reply(move response)
+            let kind: FailureKind = if !is_success(reply.status) { http_failure_kind(reply.status) } else { match reply.payload { .Ok(_) => .Final, .Err(failure) => body_failure_kind(failure) } }
+            match move (try checked_reply(context, move reply, false)) {
+                .Err(e) => .Err(RegionFailure { error: move e, kind })
+                .Ok(payload) => region_sessions(payload, server)
+            }
+        }
+    }
+}
+
+priv fn region_sessions(payload: core_app.json.Value, server: std.url.Url) -> Result<Vec<core_app.json.Value>, RegionFailure> {
+    if !payload.index("sessions").is_array() { return .Err(final_failure(upstream("Invalid active-session response"))) }
+    let sessions: Vec<core_app.json.Value> = []
+    for session in items_of(payload, "sessions") {
+        if wire_is(session.index("status"), 7) { continue }
+        match remote_session_info(session, server) {
+            .Some(info) => sessions.push(info.clone())
+            .None => return .Err(final_failure(upstream("Invalid active-session entry")))
+        }
+    }
+    .Ok(sessions)
+}
+
+/// How one account's requests reach a region.
+priv struct RegionLink {
+    client: base.http.Client
+    headers: Vec<(str, str)>
+    test_control_base: Option<std.url.Url>
+}
+
+/// Asks the regions `bases[place]` for each of `places`, a few at a time and none past the deadline.
+priv fn fetch_regions(link: RegionLink, bases: [std.url.Url], places: [u64], deadline: u64, request_timeout: u64) -> Vec<Result<Vec<core_app.json.Value>, RegionFailure>> needs { base.net.Online, core_app.requests.Current, std.tasks.Tasks } {
+    let request = core_app.requests.current()
+    let results = std.tasks.for_n_bounded(places.len(), DISCOVERY_CONCURRENCY) { position =>
+        match move (try time_for_region(request, deadline, request_timeout)) {
+            .Ok(timeout) => fetch_region(link, bases[places[position]], timeout)
+            .Err(e) => .Err(final_failure(move e))
+        }
+    }
+    core_app.requests.Cancellation.release(move request)
+    results
+}
+
+priv fn fetch_region(link: RegionLink, server: std.url.Url, timeout_ns: u64) -> Result<Vec<core_app.json.Value>, RegionFailure> needs { base.net.Online } {
+    match try server.resolve("v2/session") {
+        .Ok(url) => fetch_region_sessions(link.client, redirected(link.test_control_base, url), link.headers, server, timeout_ns)
+        .Err(_) => .Err(final_failure(invalid("Invalid active-session URL")))
+    }
+}
+
+/// `url` itself, or the same path on a test's local server.
+priv fn redirected(test_control_base: Option<std.url.Url>, url: std.url.Url) -> std.url.Url {
+    let .Some(local) = test_control_base else { return url.clone() }
+    let target = if url.query is .Some(query) { "${url.path}?$query" } else { url.path.clone() }
+    local.resolve(target) ?? url.clone()
+}

@@ -1,0 +1,10 @@
+/// Port of opennow-streamer-protocol.
+Package {
+    name: "protocol"
+    entry: "protocol.parity.main"
+    ffi: Ffi {
+        symbols: ["on_log_*"]
+        common: Link { c_sources: ["c/log_sink.c"] }
+        linux: Link { ld_flags: ["-pthread"] }
+    }
+}

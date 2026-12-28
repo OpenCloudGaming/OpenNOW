@@ -1,0 +1,13 @@
+[package]
+name = "vaapi-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cros-codecs = { package = "cros-codecs-extended", path = "../../../../opennow-streamer/vendor/cros-codecs-extended", features = ["vaapi"] }
+libc = "0.2"
+thiserror = "2"
+

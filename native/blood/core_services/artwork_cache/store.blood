@@ -1,0 +1,219 @@
+/// The cached files and the index of when each was last used.
+namespace core_services.artwork_cache
+
+const INDEX_FLUSH_INTERVAL_NS: u64 = 60_000_000_000
+
+@derive(Copy)
+priv struct CacheEntry {
+    extension: Extension
+    size_bytes: u64
+    last_access_ms: u64
+}
+
+@derive(Copy, Eq)
+priv enum Extension { Jpg, Png, Webp, Gif, Avif }
+
+priv fn extension_name(e: Extension) -> str {
+    match e { .Jpg => "jpg", .Png => "png", .Webp => "webp", .Gif => "gif", .Avif => "avif" }
+}
+
+priv fn extension_named(name: str) -> Option<Extension> {
+    match name { "jpg" => .Some(.Jpg), "png" => .Some(.Png), "webp" => .Some(.Webp), "gif" => .Some(.Gif), "avif" => .Some(.Avif), _ => .None }
+}
+
+priv struct Index {
+    entries: std.BTreeMap<str, CacheEntry>
+    dirty: bool
+    /// The monotonic time of the last write.
+    last_flush: u64
+}
+
+priv struct CachedObject {
+    file_url: str
+    file_path: str
+    /// Changes whenever the file is replaced.
+    revision: str
+}
+
+priv struct Store {
+    /// False when the directory could not be made, which leaves the store empty.
+    enabled: bool
+    objects_dir: str
+    index_path: str
+    limits: Limits
+    index: Mutex<Index>
+}
+
+/// Opens the store in `root`, forgetting files that are gone and deleting ones that do not belong.
+priv fn open_store(root: str, limits: Limits) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let objects_dir = core_services.files.join(root, "objects")
+    let index_path = core_services.files.join(root, "index.json")
+    let index = Index { entries: std.BTreeMap.new(), dirty: false, last_flush: std.sys.Clock.now() }
+    let made = try std.sys.Fs.make_dir_all(objects_dir)
+    if made is .Err(e) { std.sys.Stdio.eprintln("artwork cache: storage initialization failed: ${core_app.io_text(e)}") }
+    let enabled = made.is_ok()
+    if enabled { reconcile(objects_dir, index_path, limits, mut index) }
+    Store { enabled, objects_dir, index_path, limits, index: Mutex.new(move index) }
+}
+
+priv fn reconcile(objects_dir: str, index_path: str, limits: Limits, mut index: Index) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let used = load_index(index_path)
+    if (try std.sys.Fs.list_lossless(objects_dir)) is .Ok(listing) {
+        for entry in listing.entries {
+            let path = core_services.files.join(objects_dir, entry.name)
+            let .Some((key, extension)) = parse_object_name(entry.name) else {
+                let _ = try core_app.files.remove_file(path)
+                continue
+            }
+            let read: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+            let .Some(metadata) = read else { continue }
+            if !(metadata.kind is .File) || metadata.len > limits.max_object_bytes {
+                let _ = try core_app.files.remove_file(path)
+                continue
+            }
+            let last_access_ms = std.num.max(used.index(key).index("lastAccessMs").as_u64() ?? 0, modified_ms(metadata))
+            index.entries.insert(key, CacheEntry { extension, size_bytes: metadata.len, last_access_ms })
+        }
+    }
+    let _ = prune(objects_dir, limits, mut index, 0, 0)
+    index.dirty = true
+    persist(index_path, mut index)
+}
+
+priv fn release_store(move s: Store) {
+    let Store { enabled: _, objects_dir: _, index_path: _, limits: _, index } = move s
+    let _ = Mutex.into_inner(move index)
+}
+
+/// The file for `key`, unless it is missing or damaged, or its revision is the one a decoder rejected.
+/// A late rejection of an older revision leaves its replacement alone.
+priv fn lookup(s: Store, key: str, rejected_revision: Option<str>) -> Option<CachedObject>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    s.index.with { mut index =>
+        let entry = index.entries.get_cloned(key)?
+        let path = object_path(s.objects_dir, key, entry.extension)
+        let read: Option<std.sys.Stat> = try core_services.files.metadata(path)
+        let metadata = read ?? std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+        let intact = metadata.kind is .File && metadata.len == entry.size_bytes && metadata.len <= s.limits.max_object_bytes
+        let revision = object_revision(metadata)
+        index.dirty = true
+        if !intact || (rejected_revision ?? "") == revision {
+            let _ = index.entries.remove(key)
+            if intact { let _ = try core_app.files.remove_file(path) }
+            return .None
+        }
+        index.entries.insert(key.clone(), CacheEntry { last_access_ms: core_services.now_ms(), ..entry })
+        persist_when_due(s, mut index)
+        .Some(CachedObject { file_url: core_services.files.file_url(path)?, file_path: path, revision })
+    }
+}
+
+/// Moves a finished download into place, making room for it first. `.None` when that fails.
+priv fn keep(s: Store, key: str, extension: str, temporary: str, size_bytes: u64) -> Option<CachedObject>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let kind = extension_named(extension)?
+    s.index.with { mut index =>
+        if !prune(s.objects_dir, s.limits, mut index, size_bytes, 1) { return .None }
+        let path = object_path(s.objects_dir, key, kind)
+        let read: Option<std.sys.Stat> = try core_services.files.metadata(temporary)
+        let revision = object_revision(read?)
+        if (try std.sys.Fs.rename(temporary, path)).is_err() { return .None }
+        index.entries.insert(key.clone(), CacheEntry { extension: kind, size_bytes, last_access_ms: core_services.now_ms() })
+        index.dirty = true
+        // The files are durable, and opening the store reads them again, so a burst of downloads
+        // need not write the index for each.
+        persist_when_due(s, mut index)
+        .Some(CachedObject { file_url: core_services.files.file_url(path)?, file_path: path, revision })
+    }
+}
+
+priv fn flush(s: Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } { s.index.with { mut index => persist(s.index_path, mut index) } }
+
+priv fn temporary_path(s: Store, key: str) -> str needs { base.crypto.Native } {
+    core_services.files.join(s.objects_dir, ".$key-${std.text.fmt_hex_u64(base.crypto.random_u64(), 16)}.part")
+}
+
+priv fn object_path(objects_dir: str, key: str, extension: Extension) -> str {
+    core_services.files.join(objects_dir, "$key.${extension_name(extension)}")
+}
+
+priv fn parse_object_name(name: str) -> Option<(str, Extension)> {
+    if name.len() < 65 || name.byte(64) != '.' { return .None }
+    for i in 0..64 { if !std.text.is_ascii_hexdigit(name.byte(i)) { return .None } }
+    let extension = extension_named(name[65..].clone())?
+    .Some((name[..64].clone(), extension))
+}
+
+priv fn object_revision(metadata: std.sys.Stat) -> str { "${std.num.max(metadata.modified.ns, 0)}-${metadata.len}" }
+
+priv fn modified_ms(metadata: std.sys.Stat) -> u64 { std.num.max(metadata.modified.ns / 1_000_000, 0).to_u64() }
+
+/// Deletes the least recently used files until this much more fits. Answers whether it does.
+priv fn prune(objects_dir: str, limits: Limits, mut index: Index, incoming_bytes: u64, incoming_entries: u64) -> bool needs { std.sys.Fs } {
+    let total: u64 = 0
+    let oldest: Vec<(u64, str)> = []
+    for (key, entry) in index.entries.entries_cloned() {
+        total += entry.size_bytes
+        oldest.push((entry.last_access_ms, key.clone()))
+    }
+    oldest.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    for (_, key) in oldest {
+        if total + incoming_bytes <= limits.max_bytes && index.entries.len() + incoming_entries <= limits.max_entries { break }
+        let .Some(entry) = index.entries.get_cloned(key) else { continue }
+        let path = object_path(objects_dir, key, entry.extension)
+        if (try core_app.files.remove_file(path)).is_ok() || !core_app.files.exists(path) {
+            let _ = index.entries.remove(key)
+            total -= entry.size_bytes
+        }
+    }
+    total + incoming_bytes <= limits.max_bytes && index.entries.len() + incoming_entries <= limits.max_entries
+}
+
+/// The `entries` of the saved index or of its backup, or `null`.
+priv fn load_index(path: str) -> core_app.json.Value needs { std.sys.Fs } {
+    for candidate in [path.clone(), "$path.backup"] {
+        let read: Option<Vec<u8>> = try std.sys.Fs.read(candidate)
+        let parsed: Option<core_app.json.Value> = try core_app.json.parse(read ?? [])
+        let index = parsed ?? .Null
+        if is_index(index) { return index.index("entries").to_value() }
+    }
+    .Null
+}
+
+priv fn is_index(index: core_app.json.Value) -> bool {
+    if index.index("version").as_u64() != .Some(CACHE_VERSION) || !index.index("entries").is_object() { return false }
+    let entries = index.index("entries").to_value().into_object() ?? core_app.json.Object.new()
+    for i in 0..entries.len() {
+        let entry = entries.value_at(i)
+        if !entry.index("extension").is_string() || entry.index("sizeBytes").as_u64().is_none() || entry.index("lastAccessMs").as_u64().is_none() { return false }
+    }
+    true
+}
+
+priv fn persist_when_due(s: Store, mut index: Index) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if std.sys.Clock.now() - index.last_flush >= INDEX_FLUSH_INTERVAL_NS { persist(s.index_path, mut index) }
+}
+
+priv fn persist(path: str, mut index: Index) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !index.dirty { return }
+    try {
+        write_index(path, index)?
+        index.dirty = false
+        index.last_flush = std.sys.Clock.now()
+    } catch { e => std.sys.Stdio.eprintln("artwork cache: index write failed: ${core_app.io_text(e)}") }
+}
+
+priv fn write_index(path: str, index: Index) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = core_app.json.Object.new()
+    for (key, entry) in index.entries.entries_cloned() {
+        entries.put(key, core_app.json.Object.new()
+            .with("extension", core_app.json.string(extension_name(entry.extension)))
+            .with("sizeBytes", core_app.json.u64(entry.size_bytes))
+            .with("lastAccessMs", core_app.json.u64(entry.last_access_ms))
+            .into_value())
+    }
+    let document = core_app.json.Object.new().with("version", core_app.json.u64(CACHE_VERSION)).with("entries", entries.into_value()).into_value()
+    let temporary = "$path.tmp"
+    core_app.files.write_synced(temporary, 0o666, document.to_vec())?
+    std.sys.Fs.rename(temporary, path)?
+}

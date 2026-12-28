@@ -1,0 +1,55 @@
+namespace webrtc.rtp
+
+priv const NOW: u64 = 1_766_683_284_123_456_789
+
+priv fn round_trip(exts: ExtensionMap, ev: ExtensionValues, two_byte: bool) -> ExtensionValues {
+    let buf: Vec<u8> = Vec.filled(64, 0)
+    assert exts.needs_two_byte_form() == two_byte
+    let _ = write_extensions(exts, mut buf, 0, ev, two_byte)
+    let back = ExtensionValues {}
+    parse_extensions(exts, buf, two_byte, mut back)
+    back
+}
+
+priv fn send_time_error(id: u8) -> u64 {
+    let exts = ExtensionMap.empty()
+    exts.set(id, .AbsoluteSendTime)
+    let back = round_trip(exts, ExtensionValues { abs_send_time: .Some(NOW) }, id > 14)
+    back.update_absolute_send_time(NOW + 50 * webrtc.NS_PER_MS)
+    let t = back.abs_send_time ?? 0
+    if t > NOW { t - NOW } else { NOW - t }
+}
+
+test "abs send time" { assert send_time_error(4) < webrtc.NS_PER_MS }
+test "abs send time two byte form" { assert send_time_error(16) < webrtc.NS_PER_MS }
+
+priv fn capture_time(id: u8, clock_offset: Option<i64>) -> bool {
+    let exts = ExtensionMap.empty()
+    exts.set(id, .AbsoluteCaptureTime)
+    let back = round_trip(exts, ExtensionValues { abs_capture_time: .Some(AbsCaptureTime { capture_time: NOW, clock_offset }) }, id > 14)
+    let .Some(t) = back.abs_capture_time else { return false }
+    let off = if t.capture_time > NOW { t.capture_time - NOW } else { NOW - t.capture_time }
+    off < webrtc.NS_PER_MS && t.clock_offset == clock_offset
+}
+
+test "abs capture time short form" { assert capture_time(5, .None) }
+test "abs capture time extended form" { assert capture_time(5, .Some(123456789)) }
+test "abs capture time two byte form" { assert capture_time(16, .Some(-987654321)) }
+
+test "playout delay" {
+    let exts = ExtensionMap.empty()
+    exts.set(2, .PlayoutDelay)
+    let min = webrtc.media.MediaTime.from_hundredths(100)
+    let max = webrtc.media.MediaTime.from_hundredths(200)
+    let back = round_trip(exts, ExtensionValues { play_delay_min: .Some(min), play_delay_max: .Some(max) }, false)
+    assert back.play_delay_min == .Some(min) && back.play_delay_max == .Some(max)
+}
+
+test "an id without a value is skipped in the one byte form" {
+    let exts = ExtensionMap.empty()
+    exts.set(1, .RtpMid)
+    exts.set(2, .VideoContentType)
+    let ev = ExtensionValues { mid: .Some(webrtc.media.Mid.from_str("")), video_content_type: .Some(1) }
+    let back = round_trip(exts, ev, false)
+    assert back.mid.is_none() && back.video_content_type == .Some(1)
+}

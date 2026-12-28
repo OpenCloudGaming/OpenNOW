@@ -120,7 +120,7 @@ impl VulkanCopyPool {
                 Error::unavailable(Subsystem::Vulkan, "snapshot copy queue family is invalid")
             })?
             .min_image_transfer_granularity;
-        let queue = unsafe { device.get_device_queue(queue_family, queue_index) };
+        let queue = crate::vulkan_device::device_queue(&device, queue_family, queue_index)?;
         let command_pool = unsafe {
             device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()

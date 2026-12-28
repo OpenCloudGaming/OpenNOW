@@ -1,0 +1,53 @@
+namespace platform_linux
+
+@target(os: "linux")
+@c_fn("opennow_linux_test_owner_release")
+priv fn count_release(context: u64) {
+    provide { sys.C } {
+        sys.store_u64(context, sys.load_u64(context) + 1)
+    }
+}
+
+priv extern service OwnerTestSymbols {
+    @c_symbol("opennow_linux_test_owner_release")
+    fn count_release() -> std.ffi.CFn<fn(u64)>;
+}
+
+test "a shared owner is released once, by its last holder" {
+    provide { std.Unsafe } { provide { Host, OwnerTestSymbols } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let counter = s.put_u64s([0])
+        let first = FrameOwner.native(counter, OwnerTestSymbols.count_release().raw())
+        let second = first.share()
+        first.release()
+        assert sys.load_u64(counter) == 0
+        assert second.context() == counter
+        second.release()
+        assert sys.load_u64(counter) == 1
+        FrameOwner.Nothing.release()
+    } }
+}
+
+priv fn bump(address: u64) -> u64 needs { Host } {
+    sys.store_u64(address, sys.load_u64(address) + 1)
+    std.sys.Clock.now()
+}
+
+priv fn on_thread(address: u64) -> bool needs { Host } fails { std.sys.IoError } {
+    let started = std.sys.Thread.spawn<u64, u64>(address) { move a => bump(a) }
+    match move started {
+        .Ok(thread) => std.sys.Thread.join(move thread) > 0,
+        .Err(e) => fail e.error,
+    }
+}
+
+test "a worker thread can use Host" {
+    provide { std.Unsafe } { provide { Host } {
+        let s = sys.Scratch.new()
+        defer s.release()
+        let cell = s.put_u64s([0])
+        assert on_thread(cell)?
+        assert sys.load_u64(cell) == 1
+    } }
+}

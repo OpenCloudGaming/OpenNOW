@@ -1,0 +1,214 @@
+namespace platform_windows
+
+@derive(Copy, Eq, Show)
+pub enum PushOutcome {
+    Queued
+    DroppedOldest
+    /// The incoming delta was dropped because the full queue holds a keyframe. Clearing that keyframe
+    /// for one more delta would leave the decoder waiting for a reference it just lost.
+    Backpressured
+    Paused
+}
+
+/// How one compressed frame enters a bounded decode queue.
+@derive(Copy, Eq, Show)
+pub enum CompressedAdmit {
+    Append
+    ReplaceWithKeyframe { dropped: u64 }
+    PreserveQueuedKeyframe
+    DiscardChain { dropped: u64 }
+}
+
+/// A full queue keeps a keyframe it already holds, unless a new keyframe replaces the stale chain.
+/// Without a keyframe the whole queue goes, because every delta left depends on a lost frame.
+pub fn admit_compressed_frame(
+    len: u64, capacity: u64, incoming_is_keyframe: bool, queue_has_keyframe: bool,
+) -> CompressedAdmit {
+    if len < capacity { return .Append }
+    if incoming_is_keyframe { return .ReplaceWithKeyframe { dropped: len } }
+    if queue_has_keyframe { return .PreserveQueuedKeyframe }
+    .DiscardChain { dropped: len + 1 }
+}
+
+/// Whether a queue dropped a delta. Every later delta depends on it, so none may enter until a
+/// keyframe arrives.
+@derive(Copy, Eq, Show)
+pub enum ReferenceGap {
+    Intact
+    /// The keyframe before the gap is still queued. A replacement requested now would evict it, so a
+    /// slow decoder would ask for one keyframe per arriving frame.
+    BehindQueuedKeyframe
+    KeyframeRequested
+}
+
+@derive(Copy, Eq, Show)
+pub enum GapAdmit { Admit, Discard, DiscardAndRequestKeyframe }
+
+pub fn ReferenceGap.admit(
+    mut g: ReferenceGap, incoming_is_keyframe: bool, queue_has_keyframe: () -> bool,
+) -> GapAdmit {
+    if incoming_is_keyframe {
+        g = .Intact
+        return .Admit
+    }
+    match g {
+        .Intact => .Admit
+        .KeyframeRequested => .Discard
+        .BehindQueuedKeyframe => {
+            if queue_has_keyframe() { return .Discard }
+            g = .KeyframeRequested
+            .DiscardAndRequestKeyframe
+        }
+    }
+}
+
+pub fn ReferenceGap.record(mut g: ReferenceGap, admitted: CompressedAdmit) {
+    match admitted {
+        .PreserveQueuedKeyframe => { g = .BehindQueuedKeyframe }
+        .DiscardChain(_) => { g = .KeyframeRequested }
+        .Append | .ReplaceWithKeyframe(_) => {}
+    }
+}
+
+struct QueueState<T> { values: std.VecDeque<T>, closed: bool }
+
+/// A handle to a bounded queue between any number of producers and one consumer thread. Each thread
+/// holds its own [[BoundedQueue.share]]. `bell` holds a permit after a change the consumer may be
+/// waiting for.
+pub linear struct BoundedQueue<T> {
+    priv capacity: u64
+    priv state: std.sync.Shared<std.sync.Mutex<QueueState<T>>>
+    priv bell: std.sync.Shared<std.sync.Semaphore>
+}
+
+pub fn BoundedQueue.new<T: std.Storable + std.Portable>(capacity: u64) -> BoundedQueue<T> requires capacity > 0 {
+    BoundedQueue<T> {
+        capacity
+        state: std.sync.Shared.new_mutex(QueueState<T> { values: std.VecDeque.new<T>(), closed: false })
+        bell: std.sync.Shared.new(std.sync.Semaphore.new(0))
+    }
+}
+
+pub fn BoundedQueue.share<T: std.Storable + std.Portable>(q: BoundedQueue<T>) -> BoundedQueue<T> {
+    BoundedQueue<T> { capacity: q.capacity, state: q.state.share(), bell: q.bell.share() }
+}
+
+pub fn BoundedQueue.release<T: std.Storable + std.Portable>(move q: BoundedQueue<T>) {
+    let BoundedQueue { state, bell, .. } = move q
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release(move bell)
+}
+
+priv fn BoundedQueue.ring<T: std.Storable + std.Portable>(q: BoundedQueue<T>) {
+    q.bell.with { bell => if bell.available_permits() == 0 { bell.release(1) } }
+}
+
+priv fn QueueState.push<T: std.Storable + std.Portable>(mut s: QueueState<T>, capacity: u64, move value: T) -> Option<PushOutcome> {
+    if s.closed { return .None }
+    let full = s.values.len() == capacity
+    if full { let _ = s.values.pop_front() }
+    s.values.push_back(move value)
+    .Some(if full { PushOutcome.DroppedOldest } else { PushOutcome.Queued })
+}
+
+priv fn QueueState.push_compressed<T: std.Storable + std.Portable>(
+    mut s: QueueState<T>, capacity: u64, move value: T, incoming_is_keyframe: bool, queue_has_keyframe: bool,
+) -> Option<PushOutcome> {
+    if s.closed { return .None }
+    match admit_compressed_frame(s.values.len(), capacity, incoming_is_keyframe, queue_has_keyframe) {
+        .Append => {
+            s.values.push_back(move value)
+            .Some(.Queued)
+        }
+        .ReplaceWithKeyframe(_) => {
+            s.values.clear()
+            s.values.push_back(move value)
+            .Some(.DroppedOldest)
+        }
+        .PreserveQueuedKeyframe => .Some(.Backpressured)
+        .DiscardChain(_) => {
+            s.values.clear()
+            .Some(.DroppedOldest)
+        }
+    }
+}
+
+/// Adds `value`, dropping the oldest one when full. A closed queue drops `value` and returns None.
+pub fn BoundedQueue.push<T: std.Storable + std.Portable>(q: BoundedQueue<T>, move value: T) -> Option<PushOutcome> {
+    let outcome = q.state.with_mutex { mut s => s.push(q.capacity, move value) }
+    if outcome is .Some(_) { q.ring() }
+    outcome
+}
+
+/// Adds compressed video without breaking the reference chain: see [[admit_compressed_frame]].
+/// A closed queue drops `value` and returns None.
+pub fn BoundedQueue.push_or_clear_on_overflow<T: std.Storable + std.Portable>(
+    q: BoundedQueue<T>, move value: T, incoming_is_keyframe: bool, queued_is_keyframe: T -> bool,
+) -> Option<PushOutcome> {
+    let outcome = q.state.with_mutex { mut s =>
+        let has_keyframe = holds(s.values, queued_is_keyframe)
+        s.push_compressed(q.capacity, move value, incoming_is_keyframe, has_keyframe)
+    }
+    if outcome is .Some(_) { q.ring() }
+    outcome
+}
+
+priv fn holds<T>(values: std.VecDeque<T>, matches: T -> bool) -> bool {
+    for i in 0..values.len() { if values.get(i) is .Some(value) { if matches(value) { return true } } }
+    false
+}
+
+pub fn BoundedQueue.try_pop<T: std.Storable + std.Portable>(q: BoundedQueue<T>) -> Option<T> {
+    q.state.with_mutex { mut s => s.values.pop_front() }
+}
+
+/// Waits up to `timeout_ns` for a value. A closed queue answers None at once.
+pub fn BoundedQueue.pop_timeout<T: std.Storable + std.Portable>(q: BoundedQueue<T>, timeout_ns: u64) -> Option<T>
+    needs { std.sys.Clock } {
+    let _ = q.wait_until(timeout_ns, true)
+    q.try_pop()
+}
+
+/// Waits for input, for the queue to close, or for the next output poll, and says whether input is
+/// queued. A decoder that cannot take input sleeps until the poll even while frames arrive, so a full
+/// queue never makes it spin.
+pub fn BoundedQueue.wait_for_decoder<T: std.Storable + std.Portable>(q: BoundedQueue<T>, timeout_ns: u64, accepts_input: bool) -> bool
+    needs { std.sys.Clock } {
+    q.wait_until(timeout_ns, accepts_input)
+}
+
+priv fn BoundedQueue.wait_until<T: std.Storable + std.Portable>(q: BoundedQueue<T>, timeout_ns: u64, wake_on_input: bool) -> bool
+    needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        let (queued, closed) = q.state.with_mutex { mut s => (s.values.len() > 0, s.closed) }
+        let elapsed = std.sys.Clock.now() - started
+        if closed || (queued && wake_on_input) || elapsed >= timeout_ns { return queued }
+        let _ = q.bell.with { bell => bell.acquire_timeout(1, std.time.nanos(timeout_ns - elapsed)) }
+    }
+}
+
+pub fn BoundedQueue.clear<T: std.Storable + std.Portable>(q: BoundedQueue<T>) {
+    q.state.with_mutex { mut s => s.values.clear() }
+}
+
+pub fn BoundedQueue.any<T: std.Storable + std.Portable>(q: BoundedQueue<T>, matches: T -> bool) -> bool {
+    q.state.with_mutex { mut s => holds(s.values, matches) }
+}
+
+pub fn BoundedQueue.len<T: std.Storable + std.Portable>(q: BoundedQueue<T>) -> u64 {
+    q.state.with_mutex { mut s => s.values.len() }
+}
+
+/// Drops what is queued, refuses later pushes and wakes the consumer.
+pub fn BoundedQueue.close<T: std.Storable + std.Portable>(q: BoundedQueue<T>) {
+    q.state.with_mutex { mut s =>
+        s.closed = true
+        s.values.clear()
+    }
+    q.ring()
+}
+
+pub fn BoundedQueue.is_closed<T: std.Storable + std.Portable>(q: BoundedQueue<T>) -> bool {
+    q.state.with_mutex { mut s => s.closed }
+}

@@ -1,0 +1,373 @@
+/// The plain RTP reorder buffer and the FEC block reorder buffer.
+namespace transport
+
+pub const REORDER_DEQUEUE_TIMEOUT_NS: u64 = 52_000_000
+pub const MAX_REORDER_WINDOW: u64 = 2048
+pub const MAX_PENDING_FEC_BLOCKS: u64 = 128
+pub const NVST_FEC_RTP_HEADER_ALLOWANCE: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub struct PacketRange {
+    pub first: u64
+    pub last: u64
+}
+
+pub struct ReorderResult {
+    pub ready: Vec<RtpPacket> = []
+    pub nack: Option<PacketRange> = .None
+    /// Gaps behind the head of the FEC queue.
+    pub later_nacks: Vec<PacketRange> = []
+    pub recovery: Option<PacketRange> = .None
+    pub dropped: Option<NvstDropReason> = .None
+    pub fec_repaired: u64 = 0
+}
+
+priv fn sub_or_zero(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub struct RtpReorderBuffer {
+    next_index: Option<u64>
+    packets: std.BTreeMap<u64, RtpPacket>
+    max_packets: u64
+    gap_wait: Option<(u64, u64)>
+}
+
+pub fn RtpReorderBuffer.new(max_packets: u64) -> RtpReorderBuffer {
+    RtpReorderBuffer { next_index: .None, packets: std.BTreeMap.new(), max_packets, gap_wait: .None }
+}
+
+pub fn RtpReorderBuffer.push(mut b: RtpReorderBuffer, move packet: RtpPacket, now: u64) -> ReorderResult {
+    let index = packet.index
+    let next_index = b.next_index ?? index
+    b.next_index = .Some(next_index)
+    if index < next_index { return ReorderResult { dropped: .Some(.StaleRtpPacket { index }) } }
+    if b.packets.contains(index) { return ReorderResult { dropped: .Some(.DuplicateRtpPacket { index }) } }
+    let recovery: Option<PacketRange> = .None
+    if b.packets.is_empty() && index - next_index >= b.max_packets {
+        recovery = .Some(PacketRange { first: next_index, last: index - 1 })
+        b.next_index = .Some(index)
+        b.gap_wait = .None
+    }
+    b.packets.insert(index, move packet)
+    b.drain(now, recovery)
+}
+
+pub fn RtpReorderBuffer.poll_deadline(mut b: RtpReorderBuffer, now: u64) -> ReorderResult {
+    b.drain(now, .None)
+}
+
+/// `std.BTreeMap` has no borrowing "first key", so the head is popped and put back when it has to
+/// keep waiting. That moves the packet; it never copies its bytes.
+pub fn RtpReorderBuffer.drain(mut b: RtpReorderBuffer, now: u64, started_recovery: Option<PacketRange>) -> ReorderResult {
+    let result = ReorderResult { recovery: started_recovery }
+    while true {
+        let .Some(head) = b.packets.pop_first() else {
+            b.gap_wait = .None
+            break
+        }
+        let (first_available, packet) = move head
+        let expected = b.next_index ?? first_available
+        if first_available == expected {
+            result.ready.push(move packet)
+            b.next_index = .Some(expected + 1)
+            continue
+        }
+        b.packets.insert(first_available, move packet)
+        result.nack = .Some(PacketRange { first: expected, last: first_available - 1 })
+        let gap_started = now
+        if b.gap_wait is .Some(wait) && wait.0 == expected { gap_started = wait.1 }
+        else { b.gap_wait = .Some((expected, now)) }
+        let exceeded = first_available - expected >= b.max_packets || b.packets.len() >= b.max_packets
+        let timed_out = webrtc.since(now, gap_started) >= REORDER_DEQUEUE_TIMEOUT_NS
+        if !exceeded && !timed_out { break }
+        result.recovery = .Some(PacketRange { first: expected, last: first_available - 1 })
+        result.ready.clear()
+        b.next_index = .Some(first_available)
+        b.gap_wait = .None
+        result.nack = .None
+    }
+    result
+}
+
+pub struct FecBlock {
+    pub layout: FecPacketLayout
+    pub base_index: u64
+    pub shards: Vec<Option<RtpPacket>>
+    repair_failed: bool
+    arrived_at: u64
+    stalled_since: Option<u64>
+}
+
+pub fn FecBlock.new(layout: FecPacketLayout, packet_index: u64, now: u64) -> FecBlock {
+    let total = layout.data_shards + layout.parity_shards
+    let shards: Vec<Option<RtpPacket>> = Vec.with_capacity(total)
+    for _ in 0..total { shards.push(.None) }
+    FecBlock {
+        layout
+        base_index: sub_or_zero(packet_index, layout.shard_index)
+        shards
+        repair_failed: false
+        arrived_at: now
+        stalled_since: .None
+    }
+}
+
+priv fn block_matches(b: FecBlock, layout: FecPacketLayout, packet_index: u64) -> bool {
+    b.layout.frame_index == layout.frame_index
+        && b.layout.block_index == layout.block_index
+        && b.layout.last_block_index == layout.last_block_index
+        && b.layout.data_shards == layout.data_shards
+        && b.layout.parity_shards == layout.parity_shards
+        && b.base_index == sub_or_zero(packet_index, layout.shard_index)
+}
+
+priv fn missing_data_range(b: FecBlock) -> Option<PacketRange> {
+    let found: Option<PacketRange> = .None
+    for shard in 0..b.layout.data_shards {
+        if b.shards[shard] is .None {
+            let index = b.base_index + shard
+            let first = if found is .Some(range) { range.first } else { index }
+            found = .Some(PacketRange { first, last: index })
+        }
+    }
+    found
+}
+
+priv fn first_missing_data_run(b: FecBlock) -> Option<PacketRange> {
+    for shard in 0..b.layout.data_shards {
+        if b.shards[shard] is .None {
+            let end = shard + 1
+            while end < b.layout.data_shards && b.shards[end] is .None { end += 1 }
+            return .Some(PacketRange { first: b.base_index + shard, last: b.base_index + end - 1 })
+        }
+    }
+    .None
+}
+
+/// The leading missing data runs that, once retransmitted, let the block be reconstructed.
+priv fn missing_runs_to_complete(b: FecBlock, mut runs: Vec<PacketRange>) {
+    let shortfall = sub_or_zero(b.layout.data_shards, present_shards(b))
+    let start = runs.len()
+    for shard in 0..b.layout.data_shards {
+        if b.shards[shard] is .Some(_) { continue }
+        let index = b.base_index + shard
+        let n = runs.len()
+        if n > start && runs[n - 1].last + 1 == index {
+            runs[n - 1].last = index
+        } else if shortfall == 0 {
+            break
+        } else {
+            runs.push(PacketRange { first: index, last: index })
+        }
+        shortfall = sub_or_zero(shortfall, 1)
+    }
+}
+
+priv fn present_shards(b: FecBlock) -> u64 {
+    let present: u64 = 0
+    for shard in b.shards {
+        if shard is .Some(_) { present += 1 }
+    }
+    present
+}
+
+pub fn FecBlock.insert(mut b: FecBlock, layout: FecPacketLayout, move packet: RtpPacket) -> Option<NvstDropReason> {
+    if b.shards[layout.shard_index] is .Some(_) { return .Some(.DuplicateRtpPacket { index: packet.index }) }
+    b.shards[layout.shard_index] = .Some(move packet)
+    b.repair_failed = false
+    .None
+}
+
+pub fn FecBlock.has_enough_shards(b: FecBlock) -> bool { present_shards(b) >= b.layout.data_shards }
+
+/// Moves the data packets into `ready`, rebuilding missing ones first. Returns how many were
+/// rebuilt.
+pub fn FecBlock.finish(move b: FecBlock, shard_len: u64, mut ready: Vec<RtpPacket>) -> u64 fails { NvstDropReason } {
+    let missing_data: u64 = 0
+    for shard in 0..b.layout.data_shards {
+        if b.shards[shard] is .None { missing_data += 1 }
+    }
+    if missing_data > 0 {
+        let recovered = recover_data(b, shard_len)?
+        for item in move recovered {
+            let shard = item.index - b.base_index
+            b.shards[shard] = .Some(item)
+        }
+    }
+    for shard in 0..b.layout.data_shards {
+        if std.mem.take(mut b.shards[shard]) is .Some(packet) { ready.push(packet) }
+    }
+    missing_data
+}
+
+priv fn recover_data(b: FecBlock, shard_len: u64) -> Vec<RtpPacket> fails { NvstDropReason } {
+    let template: Option<u64> = .None
+    for i in 0..b.shards.len() {
+        if b.shards[i] is .Some(packet) {
+            if packet.plaintext.len() > shard_len { fail .Unsupported(.FecRepair) }
+            if template is .None { template = .Some(i) }
+        }
+    }
+    let .Some(template_at) = template else { fail .Unsupported(.FecRepair) }
+    let .Some(template_packet) = b.shards[template_at] else { fail .Unsupported(.FecRepair) }
+
+    let shard_bytes: Vec<Option<Vec<u8>>> = Vec.with_capacity(b.shards.len())
+    for shard in b.shards {
+        if shard is .Some(packet) {
+            let bytes = packet.plaintext.clone()
+            bytes.resize_u8(shard_len, 0)
+            shard_bytes.push(.Some(bytes))
+        } else {
+            shard_bytes.push(.None)
+        }
+    }
+    reconstruct_nvst_cauchy_data(mut shard_bytes, b.layout.data_shards, b.layout.parity_shards, shard_len)?
+
+    let payload_offset = template_packet.header.payload_offset
+    if payload_offset < NV_VIDEO_PACKET_LEN { fail .MalformedRtp(.InvalidExtensionLength) }
+    let extension_start = payload_offset - NV_VIDEO_PACKET_LEN
+    let recovered: Vec<RtpPacket> = []
+    for index in 0..b.layout.data_shards {
+        if b.shards[index] is .Some(_) { continue }
+        let .Some(plaintext) = std.mem.take(mut shard_bytes[index]) else { fail .Unsupported(.FecRepair) }
+        if plaintext.len() < extension_start + NV_VIDEO_PACKET_LEN { fail .MalformedRtp(.InvalidExtensionLength) }
+        let packet_index = b.base_index + index
+        plaintext.copy_from_slice(0, template_packet.plaintext, 0, extension_start)
+        plaintext.put_u16_be(2, packet_index.to_u16())
+        plaintext.put_u32_le(extension_start + 4, b.layout.frame_index)
+        plaintext[extension_start + 11] = (b.layout.last_block_index << 6) | (b.layout.block_index << 4)
+        let header = try { RtpHeader.parse(plaintext)? } catch { error => fail .MalformedRtp(error) }
+        let .Some(extension) = header.gs_video_header else { fail .MalformedRtp(.MissingNvVideoHeader) }
+        let flags = extension[8] & 0x0f
+        if flags & ~(FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA) != 0 { fail .Unsupported(.FecRepair) }
+        recovered.push(RtpPacket { index: packet_index, header, plaintext: move plaintext, origin: .RecoveredData })
+    }
+    recovered
+}
+
+/// Rust keys pending blocks in a `BTreeMap` and uses `range_mut` and borrowing first/last lookups,
+/// which `std.BTreeMap` does not have. Blocks stay in a Vec sorted by base index instead.
+pub struct FecReorderBuffer {
+    pub blocks: Vec<FecBlock>
+    completed_through: Option<u64>
+    pub shard_len: u64
+    /// Lines for stderr that the caller has not taken yet.
+    pub notes: Vec<str> = []
+}
+
+pub fn FecReorderBuffer.new(video_packet_size: u64) -> FecReorderBuffer {
+    FecReorderBuffer { blocks: [], completed_through: .None, shard_len: video_packet_size + NVST_FEC_RTP_HEADER_ALLOWANCE }
+}
+
+/// `at` is at most the length, so the insert cannot fail.
+priv fn FecReorderBuffer.insert_block(mut b: FecReorderBuffer, at: u64, move block: FecBlock) {
+    try { b.blocks.insert(at, move block)? } catch { std.NotFound {} => { assert at <= b.blocks.len() } }
+}
+
+/// The first position whose block starts at or after `base`.
+priv fn block_position(b: FecReorderBuffer, base: u64) -> u64 {
+    let at = b.blocks.len()
+    while at > 0 && b.blocks[at - 1].base_index >= base { at -= 1 }
+    at
+}
+
+pub fn FecReorderBuffer.push(mut b: FecReorderBuffer, move packet: RtpPacket, layout: FecPacketLayout, now: u64) -> ReorderResult {
+    let packet_base = sub_or_zero(packet.index, layout.shard_index)
+    if b.completed_through is .Some(completed) && packet.index < completed { return ReorderResult {} }
+    let at = block_position(b, packet_base)
+    let created = at == b.blocks.len() || b.blocks[at].base_index != packet_base
+    if created {
+        let block = FecBlock.new(layout, packet.index, now)
+        if at == b.blocks.len() { b.blocks.push(move block) } else { b.insert_block(at, move block) }
+    }
+    if !block_matches(b.blocks[at], layout, packet.index) { return ReorderResult { dropped: .Some(.Unsupported(.FecRepair)) } }
+    let dropped = b.blocks[at].insert(layout, move packet)
+    if dropped is .Some(_) { return ReorderResult { dropped } }
+    let later_nacks: Vec<PacketRange> = if created { b.start_gap_waits(at, now) } else { [] }
+    let result = b.poll_deadline(now)
+    result.later_nacks = later_nacks
+    result
+}
+
+/// A packet from a new block proves that what earlier blocks lack was lost, not delayed.
+pub fn FecReorderBuffer.start_gap_waits(mut b: FecReorderBuffer, new_at: u64, now: u64) -> Vec<PacketRange> {
+    let nacks: Vec<PacketRange> = []
+    let new_base = b.blocks[new_at].base_index
+    let expected = b.completed_through
+    for i in 0..new_at {
+        if b.blocks[i].stalled_since is .None {
+            b.blocks[i].stalled_since = .Some(now)
+            missing_runs_to_complete(b.blocks[i], mut nacks)
+        }
+        expected = .Some(b.blocks[i].base_index + b.blocks[i].shards.len())
+    }
+    if expected is .Some(end) && new_base > end && new_base - end < MAX_REORDER_WINDOW {
+        nacks.push(PacketRange { first: end, last: new_base - 1 })
+    }
+    if new_at + 1 < b.blocks.len() {
+        let overtaken_at = b.blocks[new_at + 1].arrived_at
+        for i in new_at + 2..b.blocks.len() { overtaken_at = std.num.min(overtaken_at, b.blocks[i].arrived_at) }
+        b.blocks[new_at].arrived_at = overtaken_at
+        b.blocks[new_at].stalled_since = .Some(overtaken_at)
+    }
+    nacks
+}
+
+/// Reports at most one discontinuity per call, after the packets completed ahead of it.
+pub fn FecReorderBuffer.poll_deadline(mut b: FecReorderBuffer, now: u64) -> ReorderResult {
+    let result = ReorderResult {}
+    while !b.blocks.is_empty() {
+        let base = b.blocks[0].base_index
+        if b.completed_through is .Some(expected) && base > expected {
+            if webrtc.since(now, b.blocks[0].arrived_at) < REORDER_DEQUEUE_TIMEOUT_NS
+                && base - expected < MAX_REORDER_WINDOW
+                && b.blocks.len() < MAX_PENDING_FEC_BLOCKS {
+                result.nack = .Some(PacketRange { first: expected, last: base - 1 })
+                break
+            }
+            if result.recovery is .Some(_) || !result.ready.is_empty() { break }
+            result.recovery = .Some(PacketRange { first: expected, last: base - 1 })
+            b.completed_through = .Some(base)
+            continue
+        }
+
+        if b.blocks[0].has_enough_shards() && !b.blocks[0].repair_failed {
+            let .Some(completed) = b.blocks.try_remove(0) else { break }
+            let completed_through = base + completed.shards.len()
+            // Only reconstruction can fail, so only a damaged block needs a backup.
+            let repair_backup: Option<FecBlock> = if missing_data_range(completed) is .Some(_) { .Some(completed.clone()) } else { .None }
+            let repaired = try FecBlock.finish(move completed, b.shard_len, mut result.ready)
+            let reason = match repaired {
+                .Ok(count) => {
+                    result.fec_repaired += count
+                    b.completed_through = .Some(completed_through)
+                    continue
+                }
+                .Err(e) => e
+            }
+            let .Some(pending) = repair_backup else { break }
+            pending.repair_failed = true
+            pending.stalled_since = .Some(now)
+            result.nack = first_missing_data_run(pending)
+            if result.nack is .Some(missing) {
+                let l = pending.layout
+                b.notes.push("NVST FEC reconstruction deferred to NACK: frame=${l.frame_index} block=${l.block_index}/${l.last_block_index} data=${l.data_shards} parity=${l.parity_shards} missing=${missing.first}..=${missing.last} reason=$reason")
+            }
+            b.insert_block(0, move pending)
+            break
+        }
+
+        let .Some(stalled_since) = b.blocks[0].stalled_since else { break }
+        let block_span = b.blocks[b.blocks.len() - 1].base_index - base
+        if webrtc.since(now, stalled_since) < REORDER_DEQUEUE_TIMEOUT_NS
+            && block_span < MAX_REORDER_WINDOW
+            && b.blocks.len() < MAX_PENDING_FEC_BLOCKS {
+            result.nack = first_missing_data_run(b.blocks[0])
+            break
+        }
+        if result.recovery is .Some(_) || !result.ready.is_empty() { break }
+        result.recovery = missing_data_range(b.blocks[0])
+        b.completed_through = .Some(base + b.blocks[0].shards.len())
+        let _ = b.blocks.try_remove(0)
+    }
+    result
+}

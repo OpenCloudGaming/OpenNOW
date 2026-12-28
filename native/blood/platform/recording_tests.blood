@@ -1,0 +1,369 @@
+namespace platform
+
+/// What a Matroska file holds, read back without the writer's help.
+struct TFile {
+    codecs: Vec<str>
+    privates: Vec<Vec<u8>>
+    packets: Vec<TPacket>
+    /// Every cue, as track, time and whether a block of that track and time is where it points.
+    cues: Vec<(u64, u64, bool)>
+}
+
+struct TPacket {
+    track: u64
+    ms: u64
+    keyframe: bool
+    data: Vec<u8>
+}
+
+@derive(Copy)
+priv struct TElement {
+    id: u32
+    from: u64
+    to: u64
+}
+
+priv fn t_element(data: [u8], at: u64, end: u64) -> TElement {
+    let id_width = std.u8.leading_zeros(data[at]).to_u64() + 1
+    let id: u32 = 0
+    for index in 0..id_width { id = (id << 8) | data[at + index].to_u32() }
+    let size_at = at + id_width
+    let width = std.u8.leading_zeros(data[size_at]).to_u64() + 1
+    let size: u64 = data[size_at].to_u64() & ((1u64 << (8 - width)) - 1)
+    for index in 1..width { size = (size << 8) | data[size_at + index].to_u64() }
+    let from = size_at + width
+    TElement { id, from, to: if width == 1 && size == 0x7f { end } else { from + size } }
+}
+
+priv fn t_uint(data: [u8], e: TElement) -> u64 {
+    let value: u64 = 0
+    for at in e.from..e.to { value = (value << 8) | data[at].to_u64() }
+    value
+}
+
+/// The children of a master element. A cluster of unknown size ends at the next top-level element.
+priv fn t_children(data: [u8], from: u64, to: u64) -> Vec<TElement> {
+    let out: Vec<TElement> = []
+    let at = from
+    while at < to {
+        let e = t_element(data, at, to)
+        if e.id == 0x1f43_b675 {
+            let end = e.from
+            while end < to {
+                let child = t_element(data, end, to)
+                if child.id == 0x1f43_b675 || child.id == 0x1c53_bb6b { break }
+                end = child.to
+            }
+            e.to = end
+        }
+        at = e.to
+        out.push(e)
+    }
+    out
+}
+
+fn t_read_mkv(data: [u8]) -> TFile {
+    let file = TFile { codecs: [], privates: [], packets: [], cues: [] }
+    let top = t_children(data, 0, data.len)
+    assert top.len() == 2 && top[0].id == 0x1a45_dfa3 && top[1].id == 0x1853_8067
+    let segment = top[1].from
+    for e in t_children(data, segment, data.len) {
+        if e.id == 0x1654_ae6b { for t in t_children(data, e.from, e.to) { if t.id == 0xae { read_track(data, t, mut file) } } }
+        if e.id == 0x1f43_b675 {
+            let start: u64 = 0
+            for c in t_children(data, e.from, e.to) {
+                if c.id == 0xe7 { start = t_uint(data, c) }
+                if c.id == 0xa3 { file.packets.push(t_block(data, c, start)) }
+            }
+        }
+        if e.id == 0x1c53_bb6b { for p in t_children(data, e.from, e.to) { if p.id == 0xbb { read_cue(data, segment, p, mut file) } } }
+        if e.id == 0x1549_a966 || e.id == 0x1654_ae6b || e.id == 0x1c53_bb6b {
+            assert data[e.from] == 0xbf && data[e.from + 1] == 0x84
+            let sum = std.hash.crc32(data[e.from + 6..e.to])
+            for at in 0..4u64 { assert data[e.from + 2 + at].to_u64() == (sum.to_u64() >> (at * 8)) & 0xff }
+        }
+    }
+    file
+}
+
+priv fn t_block(data: [u8], e: TElement, start: u64) -> TPacket {
+    let offset = (data[e.from + 1].to_u64() << 8) | data[e.from + 2].to_u64()
+    TPacket { track: data[e.from].to_u64() & 0x7f, ms: start + offset, keyframe: data[e.from + 3] == 0x80, data: data[e.from + 4..e.to].to_vec() }
+}
+
+priv fn read_track(data: [u8], t: TElement, mut file: TFile) {
+    let codec_private: Vec<u8> = []
+    for e in t_children(data, t.from, t.to) {
+        if e.id == 0x86 { file.codecs.push(std.bytes.to_str(data[e.from..e.to]) ?? "") }
+        if e.id == 0x63a2 { codec_private = data[e.from..e.to].to_vec() }
+    }
+    file.privates.push(move codec_private)
+}
+
+priv fn read_cue(data: [u8], segment: u64, point: TElement, mut file: TFile) {
+    let ms: u64 = 0
+    for e in t_children(data, point.from, point.to) {
+        if e.id == 0xb3 { ms = t_uint(data, e) }
+        if e.id != 0xb7 { continue }
+        let track: u64 = 0
+        let cluster: u64 = 0
+        let block: u64 = 0
+        for c in t_children(data, e.from, e.to) {
+            if c.id == 0xf7 { track = t_uint(data, c) }
+            if c.id == 0xf1 { cluster = t_uint(data, c) }
+            if c.id == 0xf0 { block = t_uint(data, c) }
+        }
+        let opened = t_element(data, segment + cluster, data.len)
+        let start = t_uint(data, t_element(data, opened.from, data.len))
+        let found = t_block(data, t_element(data, opened.from + block, data.len), start)
+        file.cues.push((track, ms, opened.id == 0x1f43_b675 && found.track == track && found.ms == ms))
+    }
+}
+
+priv fn t_frame(move codec: MediaCodec, move data: Vec<u8>, timestamp: u64, keyframe: bool) -> EncodedFrame {
+    let audio = codec is .Opus(_)
+    EncodedFrame {
+        mid: if audio { "audio" } else { "video" }, codec, data, frame_index: if audio { .None } else { .Some(1) }, timestamp
+        clock_rate_hz: if audio { 48_000 } else { 90_000 }, keyframe, contiguous: true, ssrc: .None
+    }
+}
+
+priv fn t_video(timestamp: u64) -> EncodedFrame { t_frame(.H264, t_h264_keyframe(), timestamp, true) }
+
+priv fn t_broken(timestamp: u64) -> EncodedFrame {
+    let frame = t_video(timestamp)
+    frame.contiguous = false
+    frame
+}
+
+priv fn t_sound(timestamp: u64) -> EncodedFrame { t_frame(.Opus { channels: 2 }, [0x80, 1, 2, 3], timestamp, false) }
+
+priv fn listing(directory: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = (std.sys.Fs.list(directory) ?? []).map({ e => e.name.clone() })
+    names.sort()
+    names
+}
+
+/// Records `frames`, then a complete ending.
+priv fn t_record(
+    path: str, codec: MediaVideoCodec, frames: Vec<EncodedFrame>,
+) -> ManualRecordingSummary needs { RecordingFiles, std.sys.Fs } fails { RecordingError } {
+    let tap = RecordingTap.new()
+    defer RecordingTap.release(move tap)
+    let receiver = tap.subscribe()?
+    for frame in frames { tap.publish(frame) }
+    tap.close(.Complete)
+    let stream = MediaStreamConfig.new()
+    stream.codec = codec
+    record_matroska(path, stream, move receiver)?
+}
+
+priv fn t_replay(frames: Vec<EncodedFrame>) -> ReplayTap needs { std.sys.Clock } {
+    let tap = ReplayTap.new(Shared.new_atomic<u64>(0))
+    tap.start(protocol.ReplayBufferConfig { enabled: true, duration_secs: 30, memory_bytes: 1_000_000 })
+    for frame in frames { tap.publish(frame) }
+    tap
+}
+
+priv fn t_header_bytes() -> u64 {
+    mkv_header(
+        MkvVideo { codec_id: "V_MPEG4/ISO/AVC", codec_private: repack_h264(t_h264_keyframe()).config, width: 1920, height: 1080, clock_rate: 90_000 }, 2,
+    ).bytes.len()
+}
+
+/// A disk that fails at one step: the second packet, the finished index or the rename.
+priv layer Failing(step: str): RecordingFiles needs { std.sys.Fs, std.os.Libc, Rename } {
+    fn create(path: str) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, .CreateNew)? }
+    fn append(file: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if step == "packet" && std.sys.Fs.size(file)? > t_header_bytes() { fail std.sys.io(.WouldBlock, "") }
+        std.sys.Fs.write_all(file, bytes)?
+    }
+    fn overwrite(file: std.os.Fd, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        if step == "index" { fail std.sys.io(.WouldBlock, "") }
+        overwrite_all(file, at, bytes)?
+    }
+    fn close(move file: std.os.Fd) { std.os.close_quiet(move file) }
+    fn publish(part: str, output: str) fails { std.sys.IoError } { fail std.sys.io(.Exists, "") }
+    fn publish_link(part: str, output: str) fails { std.sys.IoError } { fail std.sys.io(.Exists, "") }
+}
+
+test "a recording holds both tracks and an index that points at its blocks" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-recording", { dir =>
+            let output = "$dir/capture.mkv"
+            let late = t_frame(.H264, [0, 0, 0, 1, 0x41, 0x9a, 0x22], 91_500, false)
+            let summary = t_record(output, .H264, [t_video(90_000), t_sound(48_000), late, t_video(90_000 + 6 * 90_000)])?
+            assert summary.media == RecordingSummary { path: output.clone(), video_packets: 3, audio_packets: 1 }
+            assert summary.completion == .Complete
+            assert listing(dir) == ["capture.mkv"]
+            let file = t_read_mkv(std.sys.Fs.read(output)?)
+            assert file.codecs == ["V_MPEG4/ISO/AVC", "A_OPUS"]
+            assert file.privates == [repack_h264(t_h264_keyframe()).config, opus_head(2)]
+            assert file.packets.map({ p => (p.track, p.ms, p.keyframe) }) == [(1u64, 0u64, true), (2, 0, true), (1, 16, false), (1, 6_000, true)]
+            assert file.packets[0].data == repack_h264(t_h264_keyframe()).packet
+            assert file.packets[1].data == [0x80u8, 1, 2, 3]
+            assert file.cues == [(1u64, 0u64, true), (2, 0, true), (1, 6_000, true)]
+        })?
+    }
+}
+
+test "a discontinuity saves only what came before it" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-recording", { dir =>
+            let output = "$dir/cut.mkv"
+            let summary = t_record(output, .H264, [t_video(90_000), t_sound(48_000), t_broken(93_000), t_video(96_000)])?
+            assert summary.completion == .Cut { reason: .Discontinuity }
+            assert t_read_mkv(std.sys.Fs.read(output)?).packets.len() == 2
+            assert listing(dir) == ["cut.mkv"]
+        })?
+    }
+}
+
+test "seven hours of recording keep their time through timestamp wraps" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-recording", { dir =>
+            let output = "$dir/long.mkv"
+            let frames: Vec<EncodedFrame> = []
+            for step in 0..=210u64 { frames.push(t_video((0xf000_0000 + step * 120 * 90_000) & 0xffff_ffff)) }
+            let summary = t_record(output, .H264, frames)?
+            assert summary.media.video_packets == 211
+            let file = t_read_mkv(std.sys.Fs.read(output)?)
+            for step in 0..=210u64 { assert file.packets[step].ms == step * 120_000 }
+            assert file.cues.len() == 211
+        })?
+    }
+}
+
+test "a start without a decodable picture leaves no file" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-recording", { dir =>
+            let hevc = t_annex_b([[0x40, 1, 0x0c], t_hevc_sps(), [0x44, 1, 0xc0]])
+            let av1 = T_AV1_SEQUENCE.to_vec()
+            let starts: Vec<(MediaVideoCodec, Vec<EncodedFrame>)> = [
+                (.H264, [])
+                (.H264, [t_broken(90_000)])
+                (.H264, [t_frame(.H264, [0, 0, 1, 0x41, 1], 90_000, false)])
+                (.H264, [t_frame(.H264, [], 90_000, true)])
+                (.H264, [t_frame(.H264, t_h264_keyframe()[..18].to_vec(), 90_000, true)])
+                (.H264, [t_frame(.H264, [0, 0, 1, 0x65, 1], 90_000, true)])
+                (.H265, [t_frame(.H265, hevc, 90_000, true)])
+                (.Av1, [t_frame(.Av1, av1, 90_000, true)])
+            ]
+            for (codec, frames) in starts { assert (try t_record("$dir/empty.mkv", codec, frames)).is_err() }
+            assert listing(dir).is_empty()
+        })?
+    }
+}
+
+test "a recording that never started says how its source ended" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-recording", { dir =>
+            let failed = (try t_record("$dir/empty.mkv", .H264, [])).err()
+            let .Some(error) = failed else { assert false; return }
+            assert error.message == "recording ended before a decodable video keyframe arrived"
+            assert error.completion == .Some(.Complete)
+            let broken = (try t_record("$dir/empty.mkv", .H264, [t_broken(1)])).err()
+            let .Some(error) = broken else { assert false; return }
+            assert error.message == "recording stopped because the video stream was discontinuous"
+            assert error.completion == .Some(.Cut { reason: .Discontinuity })
+        })?
+    }
+}
+
+test "a failed write, index or rename never leaves a file behind" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        for (step, reason) in [
+            ("packet", "failed to write Matroska packet: Resource")
+            ("index", "failed to finalize Matroska recording: Resource")
+            ("rename", "failed to publish completed recording: File exists")
+        ] {
+            std.r#test.with_temp_dir("opennow-recording", { dir =>
+                provide { Failing(step) } {
+                    let failed = (try t_record("$dir/lost.mkv", .H264, [t_video(90_000), t_video(93_000)])).err()
+                    assert (failed.map({ move e => e.message.starts_with(reason) }) ?? false)
+                }
+                assert listing(dir).is_empty()
+            })?
+        }
+    }
+}
+
+test "existing files are never replaced or removed" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-recording", { dir =>
+            std.sys.Fs.write("$dir/taken.mkv", b"existing".to_vec())?
+            std.sys.Fs.write("$dir/.busy.mkv.part", b"another writer".to_vec())?
+            assert (try t_record("$dir/taken.mkv", .H264, [t_video(1)])).is_err()
+            assert (try t_record("$dir/busy.mkv", .H264, [t_video(1)])).is_err()
+            assert (try RecordingFiles.publish("$dir/.busy.mkv.part", "$dir/taken.mkv")).is_err()
+            assert (try RecordingFiles.publish_link("$dir/.busy.mkv.part", "$dir/taken.mkv")).is_err()
+            assert std.sys.Fs.read("$dir/taken.mkv")? == b"existing".to_vec()
+            assert std.sys.Fs.read("$dir/.busy.mkv.part")? == b"another writer".to_vec()
+            assert listing(dir) == [".busy.mkv.part", "taken.mkv"]
+        })?
+    }
+}
+
+test "only an absolute mkv path in an existing directory is accepted" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        for path in ["capture.mkv", "/tmp/capture.mp4", "/tmp/.mkv", "/no/such/place/capture.mkv", "/tmp/capture.mkv/"] {
+            assert (try t_record(path, .H264, [t_video(1)])).is_err()
+        }
+    }
+}
+
+test "a clip keeps the offset between its tracks and replaces nothing" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-replay", { dir =>
+            let never = Shared.new_atomic<bool>(false)
+            defer Shared.release_atomic(move never)
+            let output = "$dir/clip.mkv"
+            let tap = t_replay([t_video(9_000_000), t_frame(.H264, [0, 0, 0, 1, 0x41, 0x9a, 0x22], 9_018_000, false)])
+            defer ReplayTap.release(move tap)
+            let summary = record_replay_matroska(output, MediaStreamConfig.new(), tap.snapshot()?, never)?
+            assert summary == RecordingSummary { path: output.clone(), video_packets: 2, audio_packets: 0 }
+            assert t_read_mkv(std.sys.Fs.read(output)?).packets.map({ p => p.ms }) == [0u64, 200]
+            tap.publish(t_video(9_036_000))
+            assert (try record_replay_matroska(output, MediaStreamConfig.new(), tap.snapshot()?, never)).is_err()
+            assert listing(dir) == ["clip.mkv"]
+        })?
+    }
+}
+
+test "a cancelled clip leaves no file" {
+    provide { std.sys.Host, std.os.Libc, Rename, DiskFiles } {
+        std.r#test.with_temp_dir("opennow-replay", { dir =>
+            for by_session in [true, false] {
+                let cancelled = Shared.new_atomic<bool>(!by_session)
+                defer Shared.release_atomic(move cancelled)
+                let tap = t_replay([t_video(1)])
+                defer ReplayTap.release(move tap)
+                let snapshot = tap.snapshot()?
+                if by_session { tap.stop() }
+                let failed = (try record_replay_matroska("$dir/clip.mkv", MediaStreamConfig.new(), move snapshot, cancelled)).err()
+                assert (failed.map({ move e => e.message == "clip export cancelled" }) ?? false)
+            }
+            assert listing(dir).is_empty()
+        })?
+    }
+}
+
+test "timestamps count from the first and late ones do not rebase" {
+    for base in [0u64, 0xf000_0000, 0xffff_ffff + 100] {
+        let clock = TrackClock {}
+        for minute in 0..=420u64 {
+            let elapsed = minute * 60 * 90_000
+            let timestamp = if base <= 0xffff_ffff { (base + elapsed) & 0xffff_ffff } else { base + elapsed }
+            assert clock.pts(timestamp) == elapsed
+            assert clock.pts(timestamp.saturating_sub(1)) == elapsed
+        }
+    }
+    let clock = TrackClock {}
+    assert clock.pts(0xffff_ffff - 10) == 0
+    assert clock.pts(20) == 31
+    assert clock.pts(0xffff_ffff - 5) == 31
+    assert clock.pts(51) == 62
+    assert timestamp_delta(100, 90) == 0
+    assert timestamp_delta(20, 0xffff_ffff - 5) == 0
+    assert timestamp_delta(std.u64.MAX - 20, std.u64.MAX) == 20
+}

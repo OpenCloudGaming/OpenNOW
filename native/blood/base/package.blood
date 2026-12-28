@@ -1,0 +1,35 @@
+/// Shared OpenSSL 3 bindings, HTTP client and WebSocket client for every OpenNOW Blood package.
+/// See README.md for how to call it.
+Package {
+    name: "base"
+    entry: "base.parity.main"
+    ffi: Ffi {
+        symbols: [
+            "BN_*"
+            "CRYPTO_memcmp"
+            "EC_*"
+            "ERR_*"
+            "EVP_*"
+            "HMAC*"
+            "RAND_bytes"
+            "BIO_*"
+            "OPENSSL_sk_*"
+            "ASN1_*"
+            "PEM_*"
+            "X509V3_*"
+            "SSL_*"
+            "TLS_*"
+            "X509_*"
+            "OBJ_NAME_*"
+            "RegGetValueW"
+            "SCDynamicStoreCopyProxies"
+            "CF*"
+            "tzset"
+            "pthread_self"
+            "pthread_detach"
+        ]
+        linux: Link { libs: ["ssl", "crypto"], ld_flags: ["-Lvendor/lib"] }
+        macos: Link { libs: ["ssl", "crypto"], frameworks: ["CoreFoundation", "SystemConfiguration"], ld_flags: ["-Lvendor/lib"] }
+        windows: Link { libs: ["libssl", "libcrypto", "advapi32", "crypt32", "user32", "ws2_32"], ld_flags: ["-Lvendor/lib"] }
+    }
+}

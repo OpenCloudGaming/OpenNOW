@@ -1,0 +1,169 @@
+namespace platform_macos
+
+priv extern service OpusLab {
+    fn encoder(sample_rate: i32, channels: i32, application: i32, mut error: i32) -> Option<Ref> = "opus_encoder_create";
+    fn encode(encoder: Ref, @ptr pcm: [f32], frame_size: i32, @ptr mut packet: [u8], capacity: i32) -> i32 = "opus_encode_float";
+    fn destroy(encoder: Ref) = "opus_encoder_destroy";
+}
+
+priv shareable extern service Memory {
+    fn address(@ptr mut to: [f32], @ptr from: [f32], bytes: u64) -> u64 = "memmove";
+}
+
+test "the PCM ring holds the configured time and refuses an empty one" {
+    assert pcm_capacity(AudioFormat { sample_rate: 48_000, channels: 2 }, 80)? == 7_680
+    assert pcm_capacity(AudioFormat { sample_rate: 8_000, channels: 1 }, 1)? == 8
+    let empty: Result<u64, FormatError> = try pcm_capacity(AudioFormat { sample_rate: 48_000, channels: 2 }, 0)
+    assert empty == .Err(.QueueTooLarge)
+}
+
+/// Asks for `frames` stereo frames in a buffer of 1,200 samples that starts out filled with 9.
+priv fn render_once(context: RenderContext, frames: u32) -> (u64, Vec<f32>) needs { Pcm, Memory } {
+    let output: Vec<f32> = Vec.filled(1_200, 9.0)
+    let same: Vec<f32> = Vec.filled(1, 9.0)
+    let data = Memory.address(mut output, same, 0)
+    let read = fill_buffer(context, AudioBuffers { count: 1, channels: 2, bytes: 4_800, data }, frames)
+    (read, output)
+}
+
+test "the audio callback plays what is there, then silence, and counts what was missing" {
+    provide { Pcm, Memory } {
+        let muted = Shared.new_atomic(false)
+        defer Shared.release_atomic(move muted)
+        let ring = Shared.new(PcmRing.new(2_000))
+        defer Shared.release(move ring)
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let context = RenderContext { muted: muted.share(), ring: ring.share(), telemetry: telemetry.share(), channels: 2 }
+        defer RenderContext.release(move context)
+        let sound: Vec<f32> = []
+        for i in 0u64..1_100 { sound.push(i.to_f32()) }
+
+        assert ring.with { r => r.push(sound) } == 1_100
+        let (read, played) = render_once(context, 600)
+        assert read == 1_100 && played[0] == 0.0 && played[511] == 511.0 && played[512] == 512.0 && played[1_099] == 1_099.0
+        for i in 1_100u64..1_200 { assert played[i] == 0.0 }
+        assert telemetry.stats().pcm_underrun_frames == 50
+
+        assert ring.with { r => r.push(sound) } == 1_100
+        muted.with { value => value.store(true, .Release) }
+        let (consumed, silent) = render_once(context, 400)
+        assert consumed == 800
+        for i in 0u64..800 { assert silent[i] == 0.0 }
+        assert silent[800] == 9.0
+        muted.with { value => value.store(false, .Release) }
+        assert telemetry.stats().pcm_underrun_frames == 50
+
+        let (rest, live) = render_once(context, 150)
+        assert rest == 300 && live[0] == 800.0 && live[299] == 1_099.0
+        let (none, _) = render_once(context, 10)
+        assert none == 0 && telemetry.stats().pcm_underrun_frames == 60
+    }
+}
+
+/// One 20 ms stereo packet of a 440 Hz tone.
+priv fn tone_packet() -> Vec<u8> needs { OpusLab } {
+    let error: i32 = 0
+    let encoder = must(OpusLab.encoder(48_000, 2, 2049, mut error))
+    let pcm: Vec<f32> = []
+    for i in 0u64..960 {
+        let level = std.f32.sin(i.to_f32() * 6.283_185 * 440.0 / 48_000.0) * 0.5
+        pcm.push(level)
+        pcm.push(level)
+    }
+    let packet: Vec<u8> = Vec.filled(1_275, 0)
+    let length = OpusLab.encode(encoder, pcm, 960, mut packet, 1_275)
+    OpusLab.destroy(encoder)
+    assert length > 0
+    packet.truncate(length.to_u64())
+    packet
+}
+
+@target(os: "macos")
+test "Opus packets decode into the ring and damaged ones are counted" {
+    provide { OpusSys, OpusLab, std.sys.Threads.Live } {
+        let error: i32 = 0
+        let decoder = must(OpusSys.create(48_000, 2, mut error))
+        let packets: BoundedQueue<Vec<u8>> = BoundedQueue.new(8)
+        defer BoundedQueue.release(move packets)
+        let ring = Shared.new(PcmRing.new(1_920 * 2 + 100))
+        defer Shared.release(move ring)
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let packet = tone_packet()
+        for _ in 0..3 { let _ = packets.push_drop_oldest(packet.clone()) }
+        let _ = packets.push_drop_oldest([0xff, 0xff])
+        packets.close()
+        let job = DecodeJob { decoder, channels: 2, packets: packets.share(), ring: ring.share(), telemetry: telemetry.share() }
+        match move std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move job => decode_packets(move job) }) {
+            .Ok(worker) => std.sys.Thread.join(move worker)
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move refused
+                DecodeJob.release(move arg)
+                assert false
+            }
+        }
+        let stats = telemetry.stats()
+        assert stats.opus_decode_errors == 1 && stats.pcm_samples_dropped == 1_820
+        let sound: Vec<f32> = Vec.filled(3_940, 0.0)
+        assert ring.with { r => r.pop_into(mut sound) } == 3_940
+        let loudest: f32 = 0.0
+        for sample in sound { loudest = std.f32.max(loudest, std.f32.abs(sample)) }
+        assert loudest > 0.3 && loudest < 0.8
+        assert telemetry.failures.fatal_failure().is_none()
+    }
+}
+
+@target(os: "macos")
+test "audio devices are listed by a stable id that resolves again" {
+    provide { AudioObjects, Cf, ColorKeys, std.sys.Host } {
+        let devices = audio_output_devices()?
+        std.sys.Stdio.eprintln("audio output devices: ${devices.len()}")
+        for device in devices {
+            assert device.id.starts_with(AUDIO_OUTPUT_DEVICE_PREFIX) && !device.name.is_empty()
+            let _ = resolve_output_device(device.id)?
+        }
+        let missing: Result<u32, BackendError> = try resolve_output_device("coreaudio:opennow-no-such-device")
+        assert missing == .Err(.AudioOutputDeviceUnavailable("coreaudio:opennow-no-such-device"))
+    }
+}
+
+/// Plays a tone through `device` and returns the counters, pausing and resuming on the way.
+priv fn play_tone(device: Option<str>) -> BackendStats needs { AudioHost, OpusLab, std.sys.Clock } fails { BackendError } {
+    let muted = Shared.new_atomic(true)
+    defer Shared.release_atomic(move muted)
+    let telemetry = Telemetry.new()
+    defer Telemetry.release(move telemetry)
+    let pipeline = AudioPipeline.start(AudioFormat { sample_rate: 48_000, channels: 2 }, device, muted, 16, 80, telemetry)?
+    defer AudioPipeline.stop(move pipeline)
+    let packet = tone_packet()
+    for _ in 0..4 { let _ = pipeline.submit(packet.clone()) }
+    std.sys.Clock.sleep(std.time.millis(200))
+    pipeline.set_paused(true)?
+    pipeline.set_paused(false)?
+    for _ in 0..4 { let _ = pipeline.submit(packet.clone()) }
+    std.sys.Clock.sleep(std.time.millis(200))
+    telemetry.stats()
+}
+
+@target(os: "macos")
+test "the output unit pulls decoded sound, pauses, resumes and stops" {
+    provide { AudioUnits, AudioObjects, Cf, ColorKeys, OpusSys, OpusLab, std.sys.Host, std.sys.Threads.Live } {
+        let devices = audio_output_devices()?
+        let targets: Vec<Option<str>> = [.None]
+        if devices.len() > 0 { targets.push(.Some(devices[0].id.clone())) }
+        for target in targets {
+            let played: Result<BackendStats, BackendError> = try play_tone(target.clone())
+            match played {
+                .Ok(stats) => {
+                    std.sys.Stdio.eprintln("audio on ${target ?? "the default device"}: ${stats.pcm_underrun_frames} missing frames")
+                    assert stats.pcm_underrun_frames > 0 && stats.opus_decode_errors == 0
+                }
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("no audio output: ${error.message()}")
+                    assert devices.len() == 0
+                }
+            }
+        }
+    }
+}

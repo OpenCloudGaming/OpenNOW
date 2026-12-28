@@ -1,0 +1,87 @@
+namespace core_gfn.dlss
+
+priv fn parsed(text: str) -> core_app.json.Value { core_app.json.literal(text) }
+
+/// `normalize` of a document standing on its own.
+priv fn normalized(text: str) -> core_app.json.Value {
+    let settings = core_app.json.Object.new().with(SETTING, parsed(text)).into_value()
+    normalize(settings.index(SETTING))
+}
+
+test "defaults leave every feature to the game" {
+    assert normalized("null") == default_overrides()
+    assert session_request(parsed("{}"))
+        == parsed(r#"{"srMode":0,"srModel":0,"srScale":100,"rrModel":0,"fgMode":0,"fgModel":0}"#)
+}
+
+test "fixed sr modes carry the official input resolution" {
+    let cases: Vec<(i64, i64)> = [(0, 100), (1, 50), (2, 58), (3, 67), (4, 33), (5, 100)]
+    for (mode, scale) in cases {
+        let value = normalized("{\"srModel\":1,\"srMode\":$mode,\"srScale\":90}")
+        assert value.index("srMode").as_i64() == .Some(mode)
+        assert value.index("srScale").as_i64() == .Some(scale)
+    }
+}
+
+test "custom sr scale is clamped and defaults to 75" {
+    let cases: Vec<(str, i64)> = [(",\"srScale\":12", 33), (",\"srScale\":140", 100), (",\"srScale\":64.0", 64), ("", 75)]
+    for (scale, want) in cases {
+        assert normalized("{\"srModel\":1,\"srMode\":6$scale}").index("srScale").as_i64() == .Some(want)
+    }
+}
+
+test "a model left to the game leaves its mode to the game" {
+    assert normalized(r#"{"srModel":0,"srMode":2,"fgModel":0,"fgMode":1,"fgMultiplier":4}"#) == default_overrides()
+}
+
+test "multiplier exists only for dynamic frame generation" {
+    let dynamic = parsed(r#"{"dlssOverrides":{"fgModel":1,"fgMode":1,"fgMultiplier":4}}"#)
+    assert session_request(dynamic).index("fgMultiplier").as_i64() == .Some(4)
+    let invalid = normalized(r#"{"fgModel":1,"fgMode":1,"fgMultiplier":2}"#)
+    assert invalid.index("fgMultiplier").as_i64() == .Some(3)
+    let fixed = normalized(r#"{"fgModel":1,"fgMode":2,"fgMultiplier":4}"#)
+    assert fixed.index("fgMode").as_i64() == .Some(0)
+    assert fixed.index("fgMultiplier").as_i64() == .Some(0)
+    let settings = core_app.json.Object.new().with(SETTING, move fixed).into_value()
+    assert session_request(settings).get("fgMultiplier").is_none()
+}
+
+test "unknown enum values fall back to the game" {
+    assert normalized(r#"{"srModel":15,"srMode":7,"rrModel":8,"fgModel":4,"fgMode":"1","srScale":"58"}"#)
+        == default_overrides()
+}
+
+test "the screenshot configuration reaches the wire" {
+    let settings = parsed(r#"{"dlssOverrides":{"srMode":2,"srModel":1,"srScale":10,"rrModel":1,"fgMode":1,"fgModel":1,"fgMultiplier":3}}"#)
+    assert session_request(settings)
+        == parsed(r#"{"srMode":2,"srModel":1,"srScale":58,"rrModel":1,"fgMode":1,"fgModel":1,"fgMultiplier":3}"#)
+}
+
+test "entitlements follow the official feature and upsell readers" {
+    let subscription = parsed(r#"{
+        "features":{"features":[
+            {"key":"SUPPORTED_DLSS_OVERRIDE_SR","textValue":"true"},
+            {"key":"SUPPORTED_DLSS_OVERRIDE_FG","textValue":"[\"DYNAMIC\"]"},
+            {"key":"SUPPORTED_DLSS_OVERRIDE_RR","textValue":"false"},
+            {"key":"SUPPORTED_DLSS_FG_MULTIPLIERS","textValue":"[{\"value\":\"3X\",\"isEntitled\":true},{\"value\":\"4X\",\"isEntitled\":true},{\"value\":\"5X\",\"isEntitled\":false}]"}
+        ]},
+        "upsells":[
+            {"key":"SUPPORT_DLSS_OVERRIDE_RR","booleanValue":true},
+            {"key":"SUPPORT_DLSS_OVERRIDE_FG","booleanValue":false}
+        ]
+    }"#)
+    assert entitlements(subscription) == parsed(r#"{
+        "superResolution":{"entitled":true,"upsell":false},
+        "frameGeneration":{"entitled":true,"upsell":false},
+        "rayReconstruction":{"entitled":false,"upsell":true},
+        "frameGenerationMultipliers":[3,4]
+    }"#)
+}
+
+test "multiplier set values and missing features are read" {
+    let subscription = parsed(r#"{"features":{"features":[{"key":"SUPPORTED_DLSS_FG_MULTIPLIERS","setValue":["3X","4X","5X","6X"]}]}}"#)
+    let read = entitlements(subscription)
+    assert read.index("frameGenerationMultipliers").to_value() == parsed("[3,4,5,6]")
+    assert read.index("superResolution").to_value() == parsed(r#"{"entitled":false,"upsell":false}"#)
+    assert entitlements(parsed("{}")).index("frameGenerationMultipliers").to_value() == parsed("[]")
+}

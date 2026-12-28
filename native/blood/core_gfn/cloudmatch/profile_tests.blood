@@ -1,0 +1,230 @@
+namespace core_gfn.cloudmatch
+
+priv fn prepared(session: core_app.json.Value, capabilities: str, settings: str) -> core_app.json.Value fails { core_gfn.streamer.StreamerError } {
+    let params = core_app.json.empty_object()
+    params.set("session", session.clone())
+    params.set("runtimeCapabilities", json(capabilities))
+    core_gfn.streamer.StreamerService.prepare_embedded(params, json(settings))?
+}
+
+const MAC_HDR: str = r#"{"protocolVersion":8,"nativeHdrSupported":true,"videoBackends":[{"backend":"videotoolbox","platform":"macos","available":true,"codecs":[{"codec":"h265","available":true,"hdrSupported":true,"colorQualities":["10bit_420"],"hdrColorQualities":["10bit_420"]}]}]}"#
+
+test "same seat partial finalized color preserves components, not preferences" {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
+        let capabilities = r#"{"protocolVersion":8,"videoBackends":[{"backend":"vaapi","platform":"linux","available":true,"codecs":[{"codec":"h265","available":true,"colorQualities":["8bit_420","10bit_420","10bit_444"]}]}]}"#
+        for (color, depth, chroma, bits) in [("8bit_420", "0", "0", "8"), ("10bit_420", "1", "0", "10"), ("10bit_444", "1", "1", "10")] {
+            let body = body_for("{}", filled(r#"{"codec":"h265","colorQuality":"@"}"#, [color]))
+            assert at(body, "$FEATURES/bitDepth") == depth
+            assert at(body, "$FEATURES/chromaFormat") == chroma
+            let previous = info_for(filled(r#"{"sessionId":"seat","status":2,"sdrHdrMode":1,"finalizedStreamingFeatures":{"codec":2,"bitDepth":@,"chromaFormat":@}}"#, [depth, chroma]))?
+            let partial = preserved(info(r#"{"sessionId":"seat","status":2}"#)?, previous)
+            assert at(partial, "$PROFILE/colorQuality") == "\"$color\""
+            assert at(partial, "$PROFILE/enableHdr") == "true"
+            let sdr = partial.clone()
+            set_member(mut sdr, "negotiatedStreamProfile", "enableHdr", core_app.json.bool(false))
+            let ready = prepared(sdr, capabilities, r#"{"codec":"h265","colorQuality":"8bit_420"}"#)?
+            assert at(ready, "/context/settings/colorQuality") == "\"$color\""
+            assert at(ready, "/context/session/negotiatedStreamProfile/colorQuality") == "\"$color\""
+            let downgrade = preserved(info(r#"{"sessionId":"seat","status":2,"sdrHdrMode":0,"finalizedStreamingFeatures":{"bitDepth":0}}"#)?, previous)
+            assert at(downgrade, "$PROFILE/bitDepth") == "8"
+            assert at(downgrade, "$PROFILE/chromaFormat") == chroma
+            assert at(downgrade, "$PROFILE/enableHdr") == "false"
+            let chroma_only = preserved(info(r#"{"sessionId":"seat","status":2,"finalizedStreamingFeatures":{"chromaFormat":0}}"#)?, previous)
+            assert at(chroma_only, "$PROFILE/chromaFormat") == "0"
+            assert at(chroma_only, "$PROFILE/bitDepth") == bits
+            let invalid = preserved(info(r#"{"sessionId":"seat","status":2,"finalizedStreamingFeatures":{"bitDepth":99}}"#)?, previous)
+            assert at(invalid, "$PROFILE/colorQuality") == "null"
+            let other = preserved(info(r#"{"sessionId":"other","status":2}"#)?, previous)
+            assert at(other, "$PROFILE/colorQuality") == "null"
+        }
+    }
+}
+
+test "HDR downgrade follows the same session through polls and resume" {
+    let created = info(r#"{"sessionId":"seat","status":2,"sdrHdrMode":0}"#)?
+    assert at(created, "/hdrDowngrade") == "null" && at(created, "/catalogAppId") == "null"
+    created.set("hdrDowngrade", core_app.json.string("game-unsupported"))
+    created.set("catalogAppId", core_app.json.string("doom-eternal"))
+    let polled = preserved(info(r#"{"sessionId":"seat","status":2,"sdrHdrMode":0}"#)?, created)
+    assert at(polled, "/hdrDowngrade") == "\"game-unsupported\""
+    assert at(polled, "/catalogAppId") == "\"doom-eternal\""
+    assert at(polled, "$PROFILE/enableHdr") == "false"
+    let other = preserved(info(r#"{"sessionId":"other","status":2,"sdrHdrMode":0}"#)?, created)
+    assert at(other, "/hdrDowngrade") == "null" && at(other, "/catalogAppId") == "null"
+}
+
+test "accepted HDR mode survives resume and explicit SDR fallback wins" {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
+        let session = json(r#"{"sessionId":"hdr-seat","status":2,"sessionRequestData":{"sdrHdrMode":1,"clientRequestMonitorSettings":[{"sdrHdrMode":1}]},"finalizedStreamingFeatures":{"codec":2,"bitDepth":1,"chromaFormat":0}}"#)
+        for (mode, settings) in [("1", r#"{"enableHdr":false}"#), ("0", r#"{"enableHdr":true,"nativeHdrSupported":true}"#)] {
+            if mode == "0" { session.set("sdrHdrMode", core_app.json.i64(0)) }
+            assert at(info_for(session)?, "$PROFILE/enableHdr") == (if mode == "1" { "true" } else { "false" })
+            let resumed = build_resume_body("123", session, json(settings), "device")
+            assert at(resumed, "/sessionRequestData/sdrHdrMode") == mode
+            assert !has(resumed, "/sessionRequestData/clientRequestMonitorSettings")
+            assert !has(resumed, FEATURES)
+        }
+        assert accepted_hdr_mode(json("{}")) == .None
+        assert accepted_hdr_mode(json(r#"{"sdrHdrMode":2}"#)) == .Some(0)
+    }
+}
+
+test "resume claims paused and live seats but only polls transitions" {
+    for status in [2i64, 3, 4, 5] { assert session_requires_resume(status)? }
+    for status in [1i64, 6] { assert !session_requires_resume(status)? }
+    for status in [0i64, 7, 8, -1] { assert (try session_requires_resume(status)).is_err() }
+    assert session_phase(4) == "paused" && session_phase(5) == "paused" && session_phase(6) == "resuming"
+}
+
+test "resume discovery keeps paused and resuming seats" {
+    let base = trusted_cloudmatch_base(DEFAULT_STREAMING_BASE)?
+    for status in 0..=8i64 {
+        let number = "$status"
+        match remote_session_info(filled(r#"{"sessionId":"seat","status":@}"#, [number]), base) {
+            .Some(found) => {
+                assert status >= 1 && status <= 6
+                assert at(found, "/status") == "$status"
+                assert at(found, "/phase") == "\"${session_phase(status)}\""
+            }
+            .None => assert status < 1 || status > 6
+        }
+    }
+}
+
+test "resume poll preserves paused progress and stops on terminal states" {
+    for (status, pending, phase) in [("4", "true", "resuming"), ("5", "true", "resuming"), ("0", "false", "failed"), ("7", "false", "finished"), ("8", "false", "failed")] {
+        let progress = filled(r#"{"status":@,"resumePending":true,"rtspsEndpoints":["rtsps://example.invalid:322"]}"#, [status])
+        mark_resume_progress(mut progress)
+        assert at(progress, "/resumePending") == pending
+        assert at(progress, "/phase") == "\"$phase\""
+    }
+}
+
+test "resume waits for fresh ready status and native endpoints" {
+    for status in [1i64, 6, 2, 3] {
+        let (number, phase) = ("$status", session_phase(status))
+        let progress = filled(r#"{"status":@,"phase":"@","rtspsEndpoints":[]}"#, [number, phase])
+        mark_resume_progress(mut progress)
+        assert at(progress, "/resumePending") == "true"
+        assert at(progress, "/phase") == "\"resuming\""
+    }
+    for status in [2i64, 3] {
+        let (number, phase) = ("$status", session_phase(status))
+        let progress = filled(r#"{"status":@,"phase":"@","rtspsEndpoints":["rtsps://example.invalid:48010"]}"#, [number, phase])
+        mark_resume_progress(mut progress)
+        assert at(progress, "/resumePending") == "false"
+        assert at(progress, "/phase") == "\"${session_phase(status)}\""
+    }
+}
+
+test "direct resume poll retains regional discovery endpoint" {
+    let .Some(direct) = trusted_learned_server_base("80.84.160.10") else { fail error("test", "untrusted") }
+    let payload = json(r#"{"session":{"sessionId":"resumed-seat","status":2,"connectionInfo":[{"usage":14,"ip":"80.84.160.10"},{"usage":16,"ip":"80.84.160.10","port":322}]}}"#)
+    let found = session_info(payload, direct, "np-sof-01.cloudmatchbeta.nvidiagrid.net", "123", "device")?
+    assert at(found, "/streamingBaseUrl") == "\"https://80.84.160.10\""
+    assert at(found, "/serverIp") == "\"80.84.160.10\""
+    assert at(found, "/rtspsEndpoints/0") == "\"rtsps://80.84.160.10:322\""
+    assert (try trusted_cloudmatch_base(direct.text)).is_ok()
+}
+
+test "negotiated profile carries the session dynamic quality policy" {
+    for (features, mode) in [
+        ("", "null")
+        (r#","sessionRequestData":{"requestedStreamingFeatures":{"dynamicStreamingMode":1}}"#, "1")
+        (r#","sessionRequestData":{"requestedStreamingFeatures":{"dynamicStreamingMode":1}},"finalizedStreamingFeatures":{"dynamicStreamingMode":0}"#, "0")
+        (r#","finalizedStreamingFeatures":{"dynamicStreamingMode":3}"#, "3")
+        (r#","sessionRequestData":{"requestedStreamingFeatures":{"dynamicStreamingMode":7}}"#, "null")
+    ] { assert at(info_for(filled(r#"{"sessionId":"seat","status":2@}"#, [features]))?, "$PROFILE/dynamicStreamingMode") == mode }
+}
+
+test "omitted codec keeps the client-selected codec through HDR preparation" {
+    provide { std.sys.Host, base.crypto.Native, base.net.SystemSettings } {
+        assert !has(body("{}", r#"{"codec":"h265","colorQuality":"10bit_420","enableHdr":true,"nativeHdrSupported":true}"#), "$FEATURES/codec")
+        let initial = info(r#"{"sessionId":"omitted-codec","status":1,"sdrHdrMode":1}"#)?
+        assert at(initial, "$PROFILE/codec") == "null"
+        for status in ["2", "3"] {
+            let ready = info_for(filled(r#"{"sessionId":"omitted-codec","status":@,"sdrHdrMode":1,"finalizedStreamingFeatures":{"bitDepth":1,"chromaFormat":0}}"#, [status]))?
+            assert at(ready, "$PROFILE/codec") == "null"
+            let kept = preserved(move ready, initial)
+            assert at(kept, "$PROFILE/codec") == "null"
+            let context = prepared(kept, MAC_HDR, r#"{"codec":"h265","colorQuality":"10bit_420","enableHdr":true}"#)?
+            assert at(context, "/context/settings/codec") == "\"H265\""
+            assert at(context, "/context/settings/enableHdr") == "true"
+        }
+    }
+}
+
+test "codec inheritance never crosses sessions or overrides reported values" {
+    let previous = json(r#"{"sessionId":"same-seat","negotiatedStreamProfile":{"codec":"H265","codecSource":"request"}}"#)
+    let different = preserved(info(r#"{"sessionId":"other-seat","status":2}"#)?, previous)
+    assert at(different, "$PROFILE/codec") == "null"
+    for reported in ["null", "\"unsupported\"", "\"H264\"", "\"AV1\""] {
+        let before = info_for(filled(r#"{"sessionId":"same-seat","status":2,"negotiatedStreamProfile":{"codec":@}}"#, [reported]))?
+        let after = preserved(before.clone(), previous)
+        assert after == before
+        assert at(after, "$PROFILE/codecSource") == "\"server\""
+    }
+    for value in ["null", "0", "99"] {
+        let found = preserved(info_for(filled(r#"{"sessionId":"same-seat","status":2,"finalizedStreamingFeatures":{"codec":@}}"#, [value]))?, previous)
+        assert at(found, "$PROFILE/codec") == "null"
+        assert at(found, "$PROFILE/codecSource") == "\"server\""
+    }
+}
+
+test "reported codec survives later partial responses without reverting to request" {
+    let request = json(r#"{"sessionId":"same-seat","negotiatedStreamProfile":{"codec":"H265","codecSource":"request"}}"#)
+    let direct_poll = preserved(info(r#"{"sessionId":"same-seat","status":2,"negotiatedStreamProfile":{"codec":"AV1"}}"#)?, request)
+    let direct = info(r#"{"sessionId":"same-seat","status":2,"finalizedStreamingFeatures":{"bitDepth":1,"chromaFormat":0}}"#)?
+    let latest = preserved(preserved(move direct, direct_poll), request)
+    assert at(latest, "$PROFILE/codec") == "\"AV1\""
+    assert at(latest, "$PROFILE/codecSource") == "\"server\""
+    assert at(latest, "$PROFILE/colorQuality") == "\"10bit_420\""
+}
+
+test "queue position prefers seat setup info and skips empty containers" {
+    assert queue_position(json(r#"{"queuePosition":96,"seatSetupInfo":{"queuePosition":13}}"#)) == .Some(13)
+    assert queue_position(json(r#"{"queuePosition":0,"seatSetupInfo":{"queuePosition":0},"sessionProgress":{"queuePosition":7}}"#)) == .Some(7)
+    assert queue_position(json(r#"{"seatSetupInfo":{"queuePosition":0}}"#)) == .None
+}
+
+test "nested negotiated codec reaches HDR preparation" {
+    for status in ["2", "3"] {
+        for codec in ["H265", "HEVC", "hevc"] {
+            let found = info_for(filled(r#"{"sessionId":"nested-codec","status":@,"sdrHdrMode":1,"negotiatedStreamProfile":{"codec":"@"},"finalizedStreamingFeatures":{"bitDepth":1,"chromaFormat":0}}"#, [status, codec]))?
+            assert at(found, "$PROFILE/codec") == "\"H265\""
+            assert at(found, "$PROFILE/colorQuality") == "\"10bit_420\""
+            let context = prepared(found, MAC_HDR, r#"{"codec":"h264","colorQuality":"8bit_420","enableHdr":false}"#)?
+            assert at(context, "/context/settings/codec") == "\"H265\""
+            assert at(context, "/context/settings/enableHdr") == "true"
+        }
+    }
+}
+
+test "nested negotiated codec overrides feature hints without guessing" {
+    for (codec, expected) in [("\"H264\"", "\"H264\""), ("\"avc\"", "\"H264\""), ("\"AV1\"", "\"AV1\""), ("\"unsupported\"", "null"), ("2", "null"), ("\"\"", "null"), ("null", "null")] {
+        let found = info_for(filled(r#"{"sessionId":"nested-codec","status":2,"sdrHdrMode":1,"negotiatedStreamProfile":{"codec":@},"sessionRequestData":{"requestedStreamingFeatures":{"codec":2}},"finalizedStreamingFeatures":{"codec":2,"bitDepth":1,"chromaFormat":0}}"#, [codec]))?
+        assert at(found, "$PROFILE/codec") == expected
+    }
+}
+
+test "partial finalized features preserve returned session color fields" {
+    let template = r#"{"sessionId":"color-seat","status":2,"sdrHdrMode":@,"sessionRequestData":{"clientRequestMonitorSettings":[{"widthInPixels":2560,"heightInPixels":1440}],"requestedStreamingFeatures":{"codec":2,"bitDepth":1,"chromaFormat":0}},"finalizedStreamingFeatures":@}"#
+    for finalized in ["{}", r#"{"maxBitrateKbps":50000}"#, r#"{"codec":2}"#] {
+        let found = info_for(filled(template, ["1", finalized]))?
+        assert at(found, "$PROFILE/codec") == "\"H265\""
+        assert at(found, "$PROFILE/colorQuality") == "\"10bit_420\""
+        assert at(found, "$PROFILE/enableHdr") == "true"
+    }
+    let fuller = info_for(filled(template, ["0", r#"{"chromaFormat":1}"#]))?
+    assert at(fuller, "$PROFILE/colorQuality") == "\"10bit_444\""
+    assert at(fuller, "$PROFILE/enableHdr") == "false"
+    assert at(info_for(filled(template, ["0", r#"{"bitDepth":0}"#]))?, "$PROFILE/colorQuality") == "\"8bit_420\""
+    assert at(info_for(filled(template, ["0", r#"{"bitDepth":null}"#]))?, "$PROFILE/colorQuality") == "null"
+}
+
+test "CloudMatch chroma enums are not NVST chroma format IDs" {
+    let monitor = json(r#"{"m":{}}"#)
+    for (chroma, expected) in [("0", "\"10bit_420\""), ("1", "\"10bit_444\""), ("2", "null"), ("3", "null")] {
+        assert at(negotiated_profile(monitor.index("m"), filled(r#"{"bitDepth":1,"chromaFormat":@}"#, [chroma])), "/colorQuality") == expected
+    }
+}

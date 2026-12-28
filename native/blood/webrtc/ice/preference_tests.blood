@@ -1,0 +1,42 @@
+namespace webrtc.ice
+
+priv struct Case { name: str, candidate: webrtc.Candidate, first: u32 }
+
+priv fn on(ip: str) -> std.sys.SocketAddr { std.sys.SocketAddr.parse_ip(ip, 1234) ?? std.sys.SocketAddr.unspecified(0) }
+
+test "local preference of every kind and ip version" {
+    let v4 = on("192.168.1.1")
+    let v6 = on("2001:db8::1")
+    let cases = [
+        Case { name: "host v4", candidate: webrtc.Candidate.host(v4, .Udp)?, first: 65534 },
+        Case { name: "host v6", candidate: webrtc.Candidate.host(v6, .Udp)?, first: 65535 },
+        Case { name: "srflx v4", candidate: webrtc.Candidate.server_reflexive(on("203.0.113.1"), v4, .Udp)?, first: 32766 },
+        Case { name: "srflx v6", candidate: webrtc.Candidate.server_reflexive(on("2001:db8::100"), v6, .Udp)?, first: 32767 },
+        Case { name: "prflx v4", candidate: candidate(.PeerReflexive, on("198.51.100.1"), v4, v4, .Udp), first: 49150 },
+        Case { name: "prflx v6", candidate: candidate(.PeerReflexive, on("2001:db8::200"), v6, v6, .Udp), first: 49151 },
+        Case { name: "relay v4", candidate: webrtc.Candidate.relayed(on("192.0.2.1"), v4, .Udp)?, first: 16382 },
+        Case { name: "relay v6", candidate: webrtc.Candidate.relayed(on("2001:db8::300"), v6, .Udp)?, first: 16383 },
+        Case { name: "relay v4 over v6", candidate: webrtc.Candidate.relayed(on("192.0.2.1"), v6, .Udp)?, first: 15382 },
+        Case { name: "relay v6 over v4", candidate: webrtc.Candidate.relayed(on("2001:db8::300"), v4, .Udp)?, first: 15383 },
+    ]
+    for c in cases {
+        for n in 0..4 { std.test.assert_eq(c.name, default_local_preference(c.candidate, n), c.first - 2 * n.to_u32()) }
+    }
+}
+
+test "candidate type ordering" {
+    let v4 = on("192.168.1.1")
+    let v6 = on("2001:db8::1")
+    let above: Vec<u32> = []
+    for kind in [webrtc.CandidateKind.Host, .PeerReflexive, .ServerReflexive, .Relayed] {
+        let p4 = default_local_preference(candidate(kind, v4, v4, v4, .Udp), 0)
+        let p6 = default_local_preference(candidate(kind, v6, v6, v6, .Udp), 0)
+        assert p6 == p4 + 1
+        assert p4 % 2 == 0
+        if above.len() == 2 {
+            assert p4 < above[0]
+            assert p6 < above[1]
+        }
+        above = [p4, p6]
+    }
+}
