@@ -1,0 +1,384 @@
+/// `app_to_game` and `complete_games` from `gfn/catalog.rs`, with the feature and patch-state
+/// readers from `gfn.rs`, `gfn/catalog_actions.rs` and `catalog_types.rs`. Object members are added
+/// in key order, which is how `serde_json::Value` prints them.
+namespace catalog
+
+@derive(Show)
+pub struct ServiceError {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid_response(message: str) -> ServiceError {
+    ServiceError { code: "invalid_upstream_response", message: message.clone() }
+}
+
+priv fn invalid_metadata() -> ServiceError {
+    invalid_response("Catalog metadata is missing, invalid, or exceeds its size limit")
+}
+
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
+
+/// `key` seeds the maps keyed by server-chosen ids, as Rust's `RandomState` does.
+pub fn games_from_response(bytes: [u8], key: std.crypto.SipKey) -> Vec<std.json.Value> fails { ServiceError } {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        fail ServiceError { code: "catalog_response_too_large", message: "Catalog response exceeds the receive budget" }
+    }
+    let payload = try { parse(bytes)? } catch {
+        std.json.Bad { .. } => fail invalid_response("Catalog response is not valid JSON")
+        UnpairedSurrogate {} => fail invalid_response("Catalog response is not valid JSON")
+        NumberOutOfRange {} => fail invalid_response("Catalog response is not valid JSON")
+    }
+    if field(root(payload), "errors") is .Some(errors) && errors is .List(items) && items.len() > 0 {
+        fail ServiceError { code: "graphql_error", message: "The catalog query returned GraphQL errors" }
+    }
+    complete_games(field(field(field(root(payload), "data"), "apps"), "items"), key)?
+}
+
+pub fn complete_games(items: Option<view std.json.Value>, key: std.crypto.SipKey) -> Vec<std.json.Value> fails { ServiceError } {
+    let .Some(list) = items else { fail invalid_response("Catalog response has no games array") }
+    let games: Vec<std.json.Value> = []
+    let ids: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    match list {
+        .List(apps) => {
+            for i in 0..apps.len() { add_app(apps[i], key, mut games, mut ids)? }
+        }
+        _ => fail invalid_response("Catalog response has no games array")
+    }
+    games
+}
+
+priv fn add_app(app: std.json.Value, key: std.crypto.SipKey, mut games: Vec<std.json.Value>, mut ids: std.SecureMap<str, u64>) fails { ServiceError } {
+    if !has_valid_variants(app) { fail invalid_metadata() }
+    let .Some(game) = app_to_game(app, key) else { fail invalid_response("Catalog page contains an invalid game identity") }
+    let id = text_of(field(root(game), "id")) ?? ""
+    if ids.get_cloned(id) is .Some(index) {
+        games[index] = merge_games(games[index], game)
+    } else {
+        ids.insert(id.to_owned(), games.len())
+        games.push(move game)
+    }
+}
+
+priv fn has_valid_variants(app: std.json.Value) -> bool {
+    let .Some(list) = app.get_view("variants") else { return false }
+    match list {
+        .List(variants) => {
+            if variants.len() == 0 || variants.len() > 128 { return false }
+            for i in 0..variants.len() {
+                let id = text_of(field(root(variants[i]), "id")) ?? ""
+                if id.is_empty() || id.len() > 256 { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// A game listed twice keeps the later entry, with the variants of both.
+priv fn merge_games(existing: std.json.Value, game: std.json.Value) -> std.json.Value {
+    let variants = list_items(field(root(existing), "variants"))
+    let added = list_items(field(root(game), "variants"))
+    let selected_at = if field(root(game), "selectedVariantIndex") is .Some(value) { value.as_u64() ?? 0 } else { 0 }
+    let selected = variant_id(added[selected_at]).to_owned()
+    for variant in added {
+        let known = position_of(variants, variant_id(variant))
+        if known is .Some(index) { variants[index] = variant.clone() } else { variants.push(variant.clone()) }
+    }
+    let stores: buf<std.json.Value> = std.buf.new()
+    let in_library = false
+    for variant in variants {
+        stores.push(owned(field(root(variant), "store")))
+        if is_true(field(root(variant), "inLibrary")) { in_library = true }
+    }
+    let merged = replace_field(game.clone(), "selectedVariantIndex", std.json.Value.from_u64(position_of(variants, selected) ?? 0))
+    merged = replace_field(move merged, "availableStores", .List { items: stores })
+    merged = replace_field(move merged, "isInLibrary", .Bool(in_library))
+    replace_field(move merged, "variants", .List { items: variants.items })
+}
+
+priv fn list_items(value: Option<view std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .Some(list) && list is .List(items) {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn variant_id(variant: std.json.Value) -> view str from { variant } {
+    let .Some(id) = variant.get_view("id") else { return "" }
+    match id {
+        .Str(text) => text
+        _ => ""
+    }
+}
+
+priv fn position_of(variants: Vec<std.json.Value>, id: str) -> Option<u64> {
+    for i in 0..variants.len() {
+        if variant_id(variants[i]) == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn feature_enabled(feature: std.json.Value, key: str) -> bool {
+    if (text_of(feature.get_view("key")) ?? "") != key { return false }
+    let .Some(value) = feature.get_view("value") else { return false }
+    match value {
+        .Bool(on) => on
+        .Str(text) => std.text.eq_ignore_ascii_case(text, "true")
+        _ => false
+    }
+}
+
+/// `gfn_feature_enabled` and `GameFeature::from_variant_features`: the features are a list of
+/// entries or one bare entry.
+priv fn any_feature(features: Option<view std.json.Value>, holds: std.json.Value -> bool) -> bool {
+    let .Some(value) = features else { return false }
+    match value {
+        .List(items) => {
+            for i in 0..items.len() {
+                if holds(items[i]) { return true }
+            }
+            false
+        }
+        .Object { .. } => holds(value)
+        _ => false
+    }
+}
+
+priv fn names_hdr_version(feature: std.json.Value) -> bool {
+    if (text_of(feature.get_view("key")) ?? "") != "SUPPORTED_HDR_VERSION" { return false }
+    holds_text(feature.get_view("value")) || holds_text(feature.get_view("values"))
+}
+
+priv fn holds_text(value: Option<view std.json.Value>) -> bool {
+    let .Some(found) = value else { return false }
+    match found {
+        .Str(text) => !text.is_empty()
+        .List(items) => {
+            for i in 0..items.len() {
+                if items[i] is .Str(text) && !text.is_empty() { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn game_features(features: Option<view std.json.Value>) -> std.json.Value {
+    let .Some(value) = features else { return .Null }
+    if !(value is .List { .. } | .Object { .. }) { return .Null }
+    let names: Vec<str> = []
+    if any_feature(features, { f => feature_enabled(f, "RTX_ENABLED") }) { names.push("rtx") }
+    if any_feature(features, { f => feature_enabled(f, "HDR_ENABLED") || names_hdr_version(f) }) { names.push("hdr") }
+    if any_feature(features, { f => feature_enabled(f, "REFLEX_ENABLED") }) { names.push("reflex") }
+    string_list(names)
+}
+
+@derive(Copy)
+struct NotPatchDetails {}
+
+/// A field of `PatchDetails`: absent and null both read as null, any other wrong type refuses the
+/// whole value.
+priv fn patch_text(value: Option<view std.json.Value>) -> std.json.Value fails { NotPatchDetails } {
+    let .Some(found) = value else { return .Null }
+    match found {
+        .Null => .Null
+        .Str(text) => .Str(text.clone())
+        _ => fail NotPatchDetails {}
+    }
+}
+
+priv fn patch_float(value: Option<view std.json.Value>) -> std.json.Value fails { NotPatchDetails } {
+    let .Some(found) = value else { return .Null }
+    match found {
+        .Null => .Null
+        .Number(number) => .Number(std.json.Number { text: float_text(std.num.parse_f64(number.text) ?? 0.0) })
+        _ => fail NotPatchDetails {}
+    }
+}
+
+priv fn patch_member(details: std.json.Value, name: str, at: u64) -> Option<view std.json.Value> from { details } {
+    if details is .List { .. } { details.at_view(at) } else { details.get_view(name) }
+}
+
+/// serde's internally tagged `PatchDetails` round trip. serde also reads the enum from an array of
+/// the tag and then every field in order; an unknown tag comes back as `Unknown`.
+priv fn patch_details(value: Option<view std.json.Value>) -> std.json.Value fails { NotPatchDetails } {
+    let .Some(details) = value else { fail NotPatchDetails {} }
+    let .Some(tag) = text_of(patch_member(details, "__typename", 0)) else { fail NotPatchDetails {} }
+    let auto = tag == "VariantGfnAutoPatchingMetadata"
+    let manual = tag == "VariantGfnManualPatchingMetadata"
+    let maintenance = tag == "VariantGfnMaintenanceMetadata"
+    let expected: u64 = if auto { 6 } else if manual { 4 } else if maintenance { 2 } else { 1 }
+    if details is .List(items) && items.len() != expected { fail NotPatchDetails {} }
+    let object = std.json.object()
+    if !auto && !manual && !maintenance {
+        put(mut object, "__typename", .Str("Unknown"))
+        return object.finish()
+    }
+    put(mut object, "__typename", .Str(tag.to_owned()))
+    if auto || manual { put(mut object, "endTime", patch_text(patch_member(details, "endTime", 3))?) }
+    if auto {
+        put(mut object, "etaPredictionType", patch_text(patch_member(details, "etaPredictionType", 5))?)
+        put(mut object, "historicalEtaMins", patch_float(patch_member(details, "historicalEtaMins", 4))?)
+    }
+    if auto || manual { put(mut object, "startTime", patch_text(patch_member(details, "startTime", 2))?) }
+    put(mut object, "subType", patch_text(patch_member(details, "subType", 1))?)
+    object.finish()
+}
+
+priv fn variant_value(variant: std.json.Value) -> Option<std.json.Value> {
+    let .Some(id) = text_of(variant.get_view("id")) else { return .None }
+    let gfn = variant.get_view("gfn")
+    let library = field(gfn, "library")
+    let features = field(gfn, "features")
+    let status = text_of(field(library, "status"))
+    let status_name = status ?? ""
+    let in_library = status_name == "MANUAL" || status_name == "PLATFORM_SYNC" || status_name == "IN_LIBRARY"
+    let subscription = field(library, "subscription")
+    let controls = variant.get_view("supportedControls")
+    let store = text_of(variant.get_view("appStore")) ?? "Unknown"
+
+    let object = std.json.object()
+    object.keys.reserve(18)
+    object.values.reserve(18)
+    put(mut object, "features", game_features(features))
+    put(mut object, "gfnStatus", owned(field(gfn, "status")))
+    put(mut object, "id", .Str(id.to_owned()))
+    put(mut object, "inLibrary", .Bool(in_library))
+    put(mut object, "installed", owned(field(library, "installed")))
+    put(mut object, "lastPlayedDate", owned(field(library, "lastPlayedDate")))
+    put(mut object, "librarySelected", owned(field(library, "selected")))
+    put(mut object, "libraryStatus", if status is .Some(name) { .Str(name.to_owned()) } else { .Null })
+    put(mut object, "paymentModels", owned(variant.get_view("paymentModels")))
+    put(mut object, "playStatus", owned(field(library, "playStatus")))
+    put(mut object, "stateDetails", try { patch_details(field(gfn, "stateDetails"))? } catch { NotPatchDetails {} => .Null })
+    put(mut object, "store", .Str(store.to_owned()))
+    put(mut object, "storeUrl", owned(variant.get_view("storeUrl")))
+    put(mut object, "subscription", if (text_of(subscription) ?? "") == "NONE" { .Null } else { owned(subscription) })
+    put(mut object, "subscriptions", owned(variant.get_view("subscriptions")))
+    put(mut object, "supportedControls", if controls is .Some(list) && list is .List { .. } { list.to_owned() } else { .List { items: std.buf.new() } })
+    put(mut object, "supportedLanguages", owned(field(gfn, "supportedLanguages")))
+    put(mut object, "supportsInGameSettingsPersistence", .Bool(any_feature(features, { f => feature_enabled(f, "IN_GAME_SETTINGS_PERSISTENCE_ENABLED") })))
+    .Some(object.finish())
+}
+
+/// The variants of an app, first of each id only.
+priv fn app_variants(app: std.json.Value, key: std.crypto.SipKey) -> Vec<std.json.Value> {
+    let variants: Vec<std.json.Value> = []
+    let seen: std.SecureMap<str, ()> = std.SecureMap.with_key(key)
+    if app.get_view("variants") is .Some(list) && list is .List(items) {
+        for i in 0..items.len() {
+            let .Some(variant) = variant_value(items[i]) else { continue }
+            let id = variant_id(variant)
+            if seen.contains(id) { continue }
+            seen.insert(id.to_owned(), ())
+            variants.push(move variant)
+        }
+    }
+    variants
+}
+
+priv fn selected_variant(variants: Vec<std.json.Value>) -> u64 {
+    for name in ["librarySelected", "inLibrary"] {
+        for i in 0..variants.len() {
+            if is_true(variants[i].get_view(name)) { return i }
+        }
+    }
+    0
+}
+
+/// The id a launch needs is numeric: the selected variant's, else any variant's, else the app's.
+priv fn launch_id(variants: Vec<std.json.Value>, selected: u64, id: view str) -> Option<str> {
+    if all_ascii_digits(variant_id(variants[selected])) { return .Some(variant_id(variants[selected]).to_owned()) }
+    for variant in variants {
+        if all_ascii_digits(variant_id(variant)) { return .Some(variant_id(variant).to_owned()) }
+    }
+    if all_ascii_digits(id) { .Some(id.to_owned()) } else { .None }
+}
+
+priv fn requires_paid_membership(tier: Option<view std.json.Value>) -> bool {
+    let .Some(label) = text_of(tier) else { return false }
+    let name = trim(label).to_owned()
+    !name.is_empty() && !std.text.ascii_lower_str(name).starts_with("free")
+}
+
+pub fn app_to_game(app: std.json.Value, key: std.crypto.SipKey) -> Option<std.json.Value> {
+    let id = text_of(app.get_view("id")) ?? ""
+    if id.is_empty() || id.len() > 256 { return .None }
+    let title = trim(text_of(app.get_view("title")) ?? "")
+    if title.is_empty() { return .None }
+    let variants = app_variants(app, key)
+    if variants.is_empty() { return .None }
+    let selected = selected_variant(variants)
+
+    let stores: Vec<str> = []
+    let in_library = false
+    let last_played: Option<str> = .None
+    for variant in variants {
+        stores.push((text_of(variant.get_view("store")) ?? "").to_owned())
+        if is_true(variant.get_view("inLibrary")) { in_library = true }
+        if last_played is .None && text_of(variant.get_view("lastPlayedDate")) is .Some(date) { last_played = .Some(date.to_owned()) }
+    }
+    let genres = string_array(app.get_view("genres"))
+    let controls = string_array(app.get_view("supportedControls"))
+    let images = app.get_view("images")
+    let box_art = first_image(images, ["GAME_BOX_ART"], 900)
+    let image: Option<str> = if box_art is .Some(url) { .Some(url.clone()) } else { first_image(images, ["KEY_IMAGE", "KEY_ART", "HERO_IMAGE", "TV_BANNER"], 900) }
+    let hero = first_image(images, ["MARQUEE_HERO_IMAGE", "HERO_IMAGE", "TV_BANNER", "FEATURE_IMAGE", "KEY_IMAGE", "KEY_ART"], 1920)
+    let key_art = first_image(images, ["KEY_ART", "KEY_IMAGE"], 900)
+    let screenshots = image_values(field(images, "SCREENSHOTS"), 1200)
+    let publisher = text_of(app.get_view("publisherName"))
+    let developer = text_of(app.get_view("developerName"))
+
+    let words = title.to_owned()
+    for name in [publisher, developer] {
+        if name is .Some(text) {
+            words.push(" ")
+            words.push(text)
+        }
+    }
+    for list in [stores.view_of(), genres.view_of()] {
+        for word in list {
+            words.push(" ")
+            words.push(word)
+        }
+    }
+    let gfn = app.get_view("gfn")
+    let tier = field(gfn, "minimumMembershipTierLabel")
+
+    let object = std.json.object()
+    object.keys.reserve(29)
+    object.values.reserve(29)
+    put(mut object, "availableStores", string_list(stores))
+    put(mut object, "boxArtUrl", string_or_null(box_art))
+    put(mut object, "campaignIds", owned(field(app.get_view("itemMetadata"), "campaignIds")))
+    put(mut object, "catalogSkuStrings", owned(field(gfn, "catalogSkuStrings")))
+    put(mut object, "description", owned(app.get_view("shortDescription")))
+    put(mut object, "developerName", if developer is .Some(name) { .Str(name.to_owned()) } else { .Null })
+    put(mut object, "favorited", owned(field(app.get_view("library"), "favorited")))
+    put(mut object, "genres", string_list(genres))
+    put(mut object, "heroImageUrl", string_or_null(hero))
+    put(mut object, "id", .Str(id.to_owned()))
+    put(mut object, "imageUrl", string_or_null(image))
+    put(mut object, "isInLibrary", .Bool(in_library))
+    put(mut object, "keyArtUrl", string_or_null(key_art))
+    put(mut object, "lastPlayed", string_or_null(last_played))
+    put(mut object, "launchAppId", string_or_null(launch_id(variants, selected, id)))
+    put(mut object, "membershipTierLabel", owned(tier))
+    put(mut object, "paymentModels", owned(field(app.get_view("computedValues"), "paymentModels")))
+    put(mut object, "playType", owned(field(gfn, "playType")))
+    put(mut object, "playabilityState", owned(field(gfn, "playabilityState")))
+    put(mut object, "publisherName", if publisher is .Some(name) { .Str(name.to_owned()) } else { .Null })
+    put(mut object, "requiresPaidMembership", .Bool(requires_paid_membership(tier)))
+    put(mut object, "screenshotUrl", if screenshots.is_empty() { .Null } else { .Str(screenshots[0].clone()) })
+    put(mut object, "screenshotUrls", string_list(screenshots))
+    put(mut object, "searchText", .Str(to_lowercase(words)))
+    put(mut object, "selectedVariantIndex", std.json.Value.from_u64(selected))
+    put(mut object, "supportedControls", string_list(controls))
+    put(mut object, "title", .Str(title.to_owned()))
+    put(mut object, "uuid", .Str(id.to_owned()))
+    put(mut object, "variants", .List { items: variants.items.clone() })
+    .Some(object.finish())
+}

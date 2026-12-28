@@ -1,0 +1,38 @@
+[package]
+name = "blood-port-bench"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Its own workspace: nothing in the shipping Cargo or CMake build refers to this crate.
+[workspace]
+
+[features]
+# Benchmark variant only: the two spots where the Blood port's source differs in shape from the
+# shipped Rust (compile-time GF(256) tables, start-code scan testing two zeros first), in Rust.
+same-shape = []
+
+[[bin]]
+name = "nvst"
+path = "src/nvst.rs"
+
+[[bin]]
+name = "catalog"
+path = "src/catalog.rs"
+
+[[bin]]
+name = "generate"
+path = "src/generate.rs"
+
+# Same versions as native/opennow-core/Cargo.lock.
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
+url = "=2.5.9"
+
+# Same as native/opennow-core and native/opennow-streamer.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

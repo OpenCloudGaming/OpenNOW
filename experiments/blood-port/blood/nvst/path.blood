@@ -1,0 +1,115 @@
+/// One datagram in, zero or more events out: the media half of `NvstVideoReceiver`
+/// (`process_datagram` after SRTP, `consume_fec_result`, `consume_reorder_result`). Feedback, RFI and
+/// frame-progress bookkeeping are not part of the slice. `rust/src/nvst.rs` has the same driver.
+namespace nvst
+
+pub enum Event {
+    Frame { unit: AccessUnit }
+    Dropped { reason: DropReason }
+    Recovery { range: PacketRange }
+    Nack { range: PacketRange }
+}
+
+pub struct VideoPath {
+    reorder: RtpReorderBuffer
+    fec_reorder: FecReorderBuffer
+    assembler: Assembler
+    last_stream_packet_index: Option<u32>
+    pub fec_repaired: u64
+}
+
+pub fn VideoPath.new(codec: VideoCodec, video_packet_size: u64, reorder_window: u64, max_access_unit_bytes: u64) -> VideoPath {
+    VideoPath {
+        reorder: RtpReorderBuffer.new(reorder_window)
+        fec_reorder: FecReorderBuffer.new(video_packet_size)
+        assembler: Assembler.new(codec, max_access_unit_bytes)
+        last_stream_packet_index: .None
+        fec_repaired: 0
+    }
+}
+
+pub fn VideoPath.push(mut p: VideoPath, index: u64, datagram: [u8], now: u64, mut events: Vec<Event>) {
+    let header = try { RtpHeader.parse(datagram)? } catch {
+        error => {
+            events.push(.Dropped(.MalformedRtp(error)))
+            return
+        }
+    }
+    let packet = RtpPacket { index, header, plaintext: datagram.to_vec(), origin: .Authenticated }
+    if FecPacketLayout.from_header(header) is .Some(layout) {
+        let result = p.fec_reorder.push(move packet, layout, now)
+        if layout.shard_index < layout.data_shards && result.dropped is .Some(reason) && reason is .FecRepair {
+            invalidate_picture(mut p)
+        }
+        consume_fec_result(mut p, move result, now, mut events)
+    } else {
+        let result = p.reorder.push(move packet, now)
+        consume_reorder_result(mut p, move result, mut events)
+    }
+}
+
+pub fn VideoPath.poll(mut p: VideoPath, now: u64, mut events: Vec<Event>) {
+    let plain = p.reorder.poll_deadline(now)
+    consume_reorder_result(mut p, move plain, mut events)
+    let fec = p.fec_reorder.poll_deadline(now)
+    consume_fec_result(mut p, move fec, now, mut events)
+}
+
+priv fn invalidate_picture(mut p: VideoPath) {
+    p.assembler.reset()
+    p.last_stream_packet_index = .None
+}
+
+priv fn consume_fec_result(mut p: VideoPath, move first: ReorderResult, now: u64, mut events: Vec<Event>) {
+    let result = move first
+    while true {
+        let progressed = result.recovery is .Some(_) || !result.ready.is_empty()
+        consume_reorder_result(mut p, move result, mut events)
+        if !progressed { return }
+        result = p.fec_reorder.poll_deadline(now)
+    }
+}
+
+priv fn consume_reorder_result(mut p: VideoPath, move result: ReorderResult, mut events: Vec<Event>) {
+    p.fec_repaired += result.fec_repaired
+    if result.nack is .Some(range) { events.push(.Nack(range)) }
+    for range in result.later_nacks { events.push(.Nack(range)) }
+    if result.dropped is .Some(reason) { events.push(.Dropped(reason)) }
+    if result.recovery is .Some(range) {
+        invalidate_picture(mut p)
+        events.push(.Recovery(range))
+    }
+    for packet in result.ready { deliver(mut p, packet, mut events) }
+}
+
+priv fn deliver(mut p: VideoPath, packet: RtpPacket, mut events: Vec<Event>) {
+    let unit = try { assemble(mut p, packet, mut events)? } catch {
+        reason => {
+            invalidate_picture(mut p)
+            events.push(.Dropped(reason))
+            return
+        }
+    }
+    if move unit is .Some(frame) { events.push(.Frame(frame)) }
+}
+
+priv fn assemble(mut p: VideoPath, packet: RtpPacket, mut events: Vec<Event>) -> Option<AccessUnit> fails { DropReason } {
+    let media = try { packet.header.payload(packet.plaintext)? } catch { error => fail .MalformedRtp(error) }
+    let video = try { NvVideoPacket.parse(packet.header)? } catch { error => fail .MalformedRtp(error) }
+    if packet.origin is .RecoveredData { video.is_fec = false }
+    if video.is_fec {
+        events.push(.Dropped(.FecRepair))
+        return .None
+    }
+    let start = video.is_start_of_frame()
+    if start && p.assembler.current_frame is .Some(current) && current != video.frame_index {
+        invalidate_picture(mut p)
+        events.push(.Dropped(.FrameDiscontinuity))
+    }
+    let continuation = !start && p.assembler.current_frame is .Some(frame) && frame == video.frame_index
+    if continuation && p.last_stream_packet_index is .Some(last) {
+        if last.wrapping_add(1) & STREAM_PACKET_INDEX_MASK != video.stream_packet_index { fail .FrameDiscontinuity }
+    }
+    p.last_stream_packet_index = .Some(video.stream_packet_index)
+    p.assembler.push(video, packet.header.timestamp, media)?
+}

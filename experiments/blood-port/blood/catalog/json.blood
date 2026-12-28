@@ -1,0 +1,270 @@
+/// `serde_json::Value` semantics on top of `std.json.Value`: keys sorted with the last duplicate
+/// winning, numbers held as `u64`, `i64` or `f64` rather than as text, and a missing field reading
+/// as null.
+namespace catalog
+
+@derive(Copy)
+pub struct NumberOutOfRange {}
+@derive(Copy)
+pub struct UnpairedSurrogate {}
+
+pub fn root(v: std.json.Value) -> Option<view std.json.Value> from { v } { .Some(v) }
+
+pub fn field(v: Option<view std.json.Value>, key: str) -> Option<view std.json.Value> from { v } {
+    if v is .Some(value) { value.get_view(key) } else { .None }
+}
+
+pub fn text_of(v: Option<view std.json.Value>) -> Option<view str> from { v } {
+    if v is .Some(value) { value.as_str_view() } else { .None }
+}
+
+pub fn is_true(v: Option<view std.json.Value>) -> bool {
+    if v is .Some(value) { value is .Bool(true) } else { false }
+}
+
+pub fn owned(v: Option<view std.json.Value>) -> std.json.Value {
+    if v is .Some(value) { value.to_owned() } else { .Null }
+}
+
+pub fn string_or_null(text: Option<str>) -> std.json.Value {
+    if text is .Some(value) { .Str(value.clone()) } else { .Null }
+}
+
+pub fn string_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    out.reserve(items.len())
+    for item in items { out.push(.Str(item.clone())) }
+    .List { items: out }
+}
+
+/// `std.json.ObjectBuilder.push` clones the value; this moves it.
+pub fn put(mut object: std.json.ObjectBuilder, key: str, move value: std.json.Value) {
+    object.keys.push(key.clone())
+    object.values.push(move value)
+}
+
+/// `match` cannot change a payload in place, so the object is taken apart and rebuilt around the
+/// same two buffers.
+pub fn replace_field(move object: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    match move object {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    values[i] = move value
+                    break
+                }
+            }
+            .Object { keys, values }
+        }
+        other => other
+    }
+}
+
+/// `serde_json::from_slice::<Value>`.
+pub fn parse(bytes: [u8]) -> std.json.Value fails { std.json.Bad, NumberOutOfRange, UnpairedSurrogate } {
+    let value = std.json.decode_value_bytes(bytes, MAX_NESTING)?
+    if has_unpaired_surrogate(bytes) { fail UnpairedSurrogate {} }
+    canonical(move value)?
+}
+
+/// `std.json.Value` has no way to refuse a lone `\u` surrogate: it reads one as U+FFFD, where
+/// `serde_json` refuses the document. `bytes` is already known to be valid JSON.
+priv fn has_unpaired_surrogate(bytes: [u8]) -> bool {
+    let at = next_backslash(bytes, 0)
+    while at < bytes.len() {
+        let unit = escaped_unit(bytes, at)
+        if unit >= 0xd800 && unit < 0xe000 {
+            if unit >= 0xdc00 { return true }
+            let low = escaped_unit(bytes, at + 6)
+            if low < 0xdc00 || low >= 0xe000 { return true }
+            at += 6
+        }
+        at = next_backslash(bytes, at + (if unit == 0 { 2 } else { 6 }))
+    }
+    false
+}
+
+priv fn next_backslash(bytes: [u8], from: u64) -> u64 { std.bytes.find_byte(bytes, from, bytes.len(), '\\') }
+
+/// The code unit of the `\uXXXX` at `at`, or 0 for any other escape or none.
+priv fn escaped_unit(bytes: [u8], at: u64) -> u32 {
+    if bytes.len() - at < 6 || bytes[at] != '\\' || bytes[at + 1] != 'u' { return 0 }
+    let unit: u32 = 0
+    for i in at + 2..at + 6 {
+        let c = bytes[i] | 0x20
+        unit = unit * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u32()
+    }
+    unit
+}
+
+/// `serde_json` refuses the 128th nested container.
+const MAX_NESTING: u64 = 127
+
+priv fn canonical(move v: std.json.Value) -> std.json.Value fails { NumberOutOfRange } {
+    match move v {
+        .List { items } => {
+            canonical_items(mut items)?
+            .List { items }
+        }
+        .Object { keys, values } => {
+            canonical_items(mut values)?
+            sort_members(mut keys, mut values)
+            .Object { keys, values }
+        }
+        .Number { value } => .Number(std.json.Number { text: number_text(value.text)? })
+        other => other
+    }
+}
+
+priv fn canonical_items(mut items: buf<std.json.Value>) fails { NumberOutOfRange } {
+    for i in 0..items.len() {
+        if items[i] is .Object { .. } | .List { .. } | .Number { .. } {
+            items[i] = canonical(std.mem.replace(mut items[i], .Null))?
+        }
+    }
+}
+
+/// Above this many members the quadratic insertion sort gives way to `sort_large`.
+const INSERTION_LIMIT: u64 = 64
+
+priv fn sort_members(mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    let n = keys.len()
+    if n > INSERTION_LIMIT {
+        sort_large(mut keys, mut values)
+        return
+    }
+    let duplicates = false
+    for i in 1..n {
+        let at = i
+        while at > 0 && keys[at] < keys[at - 1] {
+            keys.swap(at, at - 1)
+            values.swap(at, at - 1)
+            at -= 1
+        }
+        if at > 0 && keys[at] == keys[at - 1] { duplicates = true }
+    }
+    if duplicates { drop_duplicates(mut keys, mut values) }
+}
+
+priv fn sort_large(mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    let order: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by { a, b => keys[a].cmp(keys[b]).then(a.cmp(b)) }
+    let sorted_keys: buf<str> = std.buf.new()
+    let sorted_values: buf<std.json.Value> = std.buf.new()
+    sorted_keys.reserve(order.len())
+    sorted_values.reserve(order.len())
+    for i in order {
+        sorted_keys.push(std.mem.replace(mut keys[i], ""))
+        sorted_values.push(std.mem.replace(mut values[i], .Null))
+    }
+    keys = sorted_keys
+    values = sorted_values
+    drop_duplicates(mut keys, mut values)
+}
+
+/// Keeps the last of each run of equal keys; the sorts above are stable.
+priv fn drop_duplicates(mut keys: buf<str>, mut values: buf<std.json.Value>) {
+    let kept: u64 = 0
+    for i in 0..keys.len() {
+        if i + 1 < keys.len() && keys[i] == keys[i + 1] { continue }
+        if kept != i {
+            keys.swap(kept, i)
+            values.swap(kept, i)
+        }
+        kept += 1
+    }
+    keys.truncate(kept)
+    values.truncate(kept)
+}
+
+pub fn float_text(x: f64) -> str { std.json.encode(x) }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// How `serde_json` 1 reads and rewrites a number without `float_roundtrip`: integers that fit stay
+/// exact; everything else goes through a truncated 64-bit significand and one power of ten, which
+/// can be one unit in the last place away from the nearest `f64`. `text` already matches JSON's
+/// number grammar.
+priv fn number_text(text: str) -> str fails { NumberOutOfRange } {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let positive = bytes[0] != '-'
+    if positive && n <= 19 {
+        let at: u64 = 0
+        while at < n && is_digit(bytes[at]) { at += 1 }
+        if at == n { return text.clone() }
+    }
+    let at: u64 = if positive { 0 } else { 1 }
+    let significand: u64 = 0
+    let truncated = false
+    let exponent: i64 = 0
+    while at < n && is_digit(bytes[at]) {
+        if truncated || !fits(significand, bytes[at]) {
+            truncated = true
+            exponent += 1
+        } else {
+            significand = significand * 10 + (bytes[at] - '0').to_u64()
+        }
+        at += 1
+    }
+    if at == n && !truncated {
+        if positive { return text.clone() }
+        if significand != 0 && significand <= 0x8000_0000_0000_0000 { return text.clone() }
+        return float_text(-significand.to_f64())
+    }
+    if at < n && bytes[at] == '.' {
+        at += 1
+        // As in `serde_json`, a digit dropped from the integer part does not stop a small enough
+        // fraction digit from being appended.
+        truncated = false
+        while at < n && is_digit(bytes[at]) {
+            if !truncated && fits(significand, bytes[at]) {
+                significand = significand * 10 + (bytes[at] - '0').to_u64()
+                exponent -= 1
+            } else {
+                truncated = true
+            }
+            at += 1
+        }
+    }
+    if at < n {
+        at += 1
+        let negative = bytes[at] == '-'
+        if negative || bytes[at] == '+' { at += 1 }
+        let written: i64 = 0
+        while at < n {
+            written = written * 10 + (bytes[at] - '0').to_i64()
+            if written > 0x7fff_ffff {
+                if significand != 0 && !negative { fail NumberOutOfRange {} }
+                return if positive { "0.0" } else { "-0.0" }
+            }
+            at += 1
+        }
+        exponent = if negative { exponent - written } else { exponent + written }
+    }
+    let x = scaled(significand, exponent)?
+    float_text(if positive { x } else { -x })
+}
+
+priv fn fits(significand: u64, digit: u8) -> bool {
+    let limit = std.u64.MAX / 10
+    significand < limit || (significand == limit && (digit - '0').to_u64() <= std.u64.MAX % 10)
+}
+
+priv fn scaled(significand: u64, exponent: i64) -> f64 fails { NumberOutOfRange } {
+    let x = significand.to_f64()
+    let left = exponent
+    while left < -308 || left > 308 {
+        if x == 0.0 { return x }
+        if left > 0 { fail NumberOutOfRange {} }
+        x = x / 1e308
+        left += 308
+    }
+    if left < 0 { return x / power_of_ten(-left) }
+    let product = x * power_of_ten(left)
+    if !product.is_finite() { fail NumberOutOfRange {} }
+    product
+}
+
+priv fn power_of_ten(exponent: i64) -> f64 { std.num.parse_f64("1e$exponent") ?? 1.0 }

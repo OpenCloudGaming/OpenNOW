@@ -1,0 +1,53 @@
+/// `catalog parity CASES` prints one line per length-prefixed document; `catalog bench JSON N` times
+/// N passes over one document, then the JSON parse on its own.
+namespace catalog.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno, catalog.ServiceError } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: catalog parity CASES | catalog bench JSON N")
+        return 2
+    }
+    let bytes = std.sys.Fs.read(args[1])?
+    let key = std.crypto.SipKey.random()?
+    if args[0] == "parity" {
+        std.sys.Stdio.write_out(parity(bytes, key))?
+        return 0
+    }
+    let samples = std.num.parse_u64(args[2])?
+    for _ in 0..samples {
+        let line = bench_pass(bytes, key)?
+        std.sys.Stdio.write_out(line)?
+    }
+    0
+}
+
+fn parity(bytes: [u8], key: std.crypto.SipKey) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = at + 4
+        at = start + std.bytes.load_u32_le(bytes, at).to_u64()
+        let line = try { std.json.encode(catalog.games_from_response(bytes[start..at], key)?) } catch {
+            error => "error ${error.code}: ${error.message}"
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out
+}
+
+fn bench_pass(bytes: [u8], key: std.crypto.SipKey) -> str fails { catalog.ServiceError } {
+    let start = std.perf.now_ns()
+    let size: u64 = 0
+    {
+        let games = catalog.games_from_response(bytes, key)?
+        size = std.json.encode(games).len().black_box()
+    }
+    let elapsed = std.perf.now_ns() - start
+    let parse_start = std.perf.now_ns()
+    { let _ = parse_kind(bytes).black_box() }
+    "$elapsed $size ${std.perf.now_ns() - parse_start}\n"
+}
+
+fn parse_kind(bytes: [u8]) -> bool { (catalog.parse(bytes) ?? .Null).is_object() }
