@@ -1183,10 +1183,11 @@ fn a_sent_nack_does_not_authorize_an_unauthenticated_fec_shard() {
     ));
 
     // Match the requested slot and the host's retransmission payload type.
-    let [_, original] = typed_fec_frame(2, 1, 0x41);
-    let mut reply = original.clone();
+    let [_, mut reply] = typed_fec_frame(2, 1, 0x41);
     reply[1] = 106;
     reply.resize(stream.receiver.fec_reorder.shard_len, 0);
+    let authenticated = stream.receiver.authenticated_packets;
+    let last_authenticated = stream.receiver.last_authenticated_packet;
     let events = stream
         .receiver
         .process_datagram(peer(), &reply, stream.origin + ms(10));
@@ -1197,11 +1198,15 @@ fn a_sent_nack_does_not_authorize_an_unauthenticated_fec_shard() {
         )]
     ));
     assert_eq!(stream.receiver.recovered_retransmissions, 0);
+    assert_eq!(stream.receiver.authenticated_packets, authenticated);
+    assert_eq!(stream.receiver.last_authenticated_packet, last_authenticated);
+    assert!(stream.feedback.pending_nacks.lock().unwrap().contains_key(&7));
 
-    // The authenticated packet must still be able to repair the same gap.
+    // Protect the same shard with SRTP. It must still repair the gap.
     assert_eq!(
-        stream.frames(original, ms(11)),
+        stream.frames(reply, ms(11)),
         [(2, false, true), (3, false, true)]
     );
     assert_eq!(stream.receiver.recovered_retransmissions, 1);
+    assert!(stream.feedback.pending_nacks.lock().unwrap().is_empty());
 }
