@@ -431,8 +431,11 @@ internal class StreamLivenessWatchdog(
             reset()
             return StreamLivenessAction.RestartTransport(stalledMs)
         }
-        // Avoid more large keyframes during the extension until packet delivery improves.
-        if (stalledMs >= restartAfterMs && lossBlockingFrames) return StreamLivenessAction.None
+        // Try one keyframe, then avoid piling more large frames onto a path still
+        // delivering only fragments. A clean sample resumes normal retry timing.
+        if (lossBlockingFrames && bytesAdvancing && (recoveringVideo || stalledMs >= restartAfterMs)) {
+            return StreamLivenessAction.None
+        }
         val keyframeDue = lastKeyframeRequestAtMs == Long.MIN_VALUE ||
             nowMs - lastKeyframeRequestAtMs >= keyframeIntervalMs
         if (stalledMs >= keyframeAfterMs && keyframeDue) {

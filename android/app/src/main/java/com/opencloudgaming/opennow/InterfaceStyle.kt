@@ -1,5 +1,6 @@
 package com.opencloudgaming.opennow
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -56,6 +57,21 @@ internal fun panelShape(material: Int = 24) = RoundedCornerShape(when (LocalInte
     InterfaceStyle.LiquidGlass -> 30.dp
 })
 
+/** A single cached stroke for surfaces that already supply their own clipping and fill. */
+@Composable
+internal fun glassRim(prominent: Boolean = false, opacity: Float = 1f): BorderStroke {
+    val simple = LocalLightweightUi.current && !prominent
+    return remember(simple, prominent, opacity) {
+        if (simple) return@remember BorderStroke(1.dp, Color.White.copy(alpha = .11f * opacity))
+        fun white(alpha: Int) = Color.White.copy(alpha = alpha / 255f * opacity)
+        val bright = white(if (prominent) 0x48 else 0x30)
+        BorderStroke(1.dp, Brush.linearGradient(
+            0f to bright, .24f to white(0x16), .52f to white(0x09),
+            .83f to white(0x18), 1f to bright,
+        ))
+    }
+}
+
 /** Draw the edge and reflection separately from the translucent fill, keeping text fully opaque. */
 @Composable
 internal fun Modifier.glassEdge(
@@ -64,18 +80,8 @@ internal fun Modifier.glassEdge(
     prominent: Boolean = false,
 ): Modifier {
     if (!enabled) return this
-    val light = LocalLightweightUi.current
-    if (light && !prominent) return border(1.dp, Color.White.copy(alpha = .11f), shape).clip(shape)
-    // Opposing highlights follow the contour, with darker side edges and a fine inner lip.
-    val rim = remember(prominent) {
-        val bright = if (prominent) Color(0x48ffffff) else Color(0x30ffffff)
-        Brush.linearGradient(
-            0f to bright, .24f to Color(0x16ffffff), .52f to Color(0x09ffffff),
-            .83f to Color(0x18ffffff), 1f to bright,
-        )
-    }
-    val edge = border(1.dp, rim, shape).clip(shape)
-    if (light) return edge
+    val edge = border(glassRim(prominent), shape).clip(shape)
+    if (LocalLightweightUi.current) return edge
     return edge.drawWithCache {
         val sheen = Brush.verticalGradient(
             0f to Color(0x10ffffff), .08f to Color(0x06ffffff), .5f to Color.Transparent,
@@ -93,6 +99,13 @@ internal fun Modifier.glassEdge(
             drawOutline(outline, lip, style = stroke)
         }
     }
+}
+
+/** Match the grouped settings cards on scrollable panes without tinting individual rows. */
+@Composable
+internal fun Modifier.glassSectionPanel(): Modifier {
+    if (!glassEnabled) return this
+    return glassEdge(panelShape()).background(MaterialTheme.colorScheme.surfaceVariant)
 }
 
 @Composable

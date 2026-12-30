@@ -10,6 +10,8 @@ internal class CodecBufferProgress {
     private val textureReleases = AtomicLong()
     private val discarded = AtomicLong()
     private val superseded = AtomicLong()
+    private val textureWaits = AtomicLong()
+    private val rescuedTextures = AtomicLong()
     private val lastReportAtMs = AtomicLong(Long.MIN_VALUE)
 
     // Codec reconfiguration can abandon old inputs. Keep lifetime diagnostics but only use
@@ -18,6 +20,16 @@ internal class CodecBufferProgress {
     private fun pendingInputs() = inputs.get() - outputs.get() + configs.get()
     fun codecStarting() { pendingAtStart = pendingInputs() }
     fun hasPendingInput() = pendingInputs() > pendingAtStart
+    fun textureHandoffBudgetMs(fps: Int): Int {
+        // Avoid holding an output with multiple later frames in the decoder. At
+        // 60/120 Hz cap the requested wait at roughly one eighth of a frame.
+        if (pendingInputs() - pendingAtStart > 1L || fps !in 1..120) return 0
+        return minOf(2, 125 / fps)
+    }
+    fun textureHandoff(submitted: Boolean) {
+        textureWaits.incrementAndGet()
+        if (submitted) rescuedTextures.incrementAndGet()
+    }
     fun textureSuperseded() { superseded.incrementAndGet() }
     fun inputQueued() { inputs.incrementAndGet() }
     fun outputDequeued(codecConfig: Boolean) {
@@ -34,8 +46,10 @@ internal class CodecBufferProgress {
         if (!lastReportAtMs.compareAndSet(previous, nowMs)) return null
         // A rendered release submits to SurfaceTexture; it does not prove display presentation.
         // Discarded buffers can include codec configuration, reported separately.
+        val waits = textureWaits.get()
+        val handoffs = if (waits == 0L) "" else " textureWaits=$waits rescuedTextures=${rescuedTextures.get()}"
         return "inputBuffers=${inputs.get()} outputBuffers=${outputs.get()} " +
             "codecConfigBuffers=${configs.get()} textureSubmissions=${textureReleases.get()} " +
-            "discardedOutputBuffers=${discarded.get()} supersededTextures=${superseded.get()}"
+            "discardedOutputBuffers=${discarded.get()} supersededTextures=${superseded.get()}$handoffs"
     }
 }

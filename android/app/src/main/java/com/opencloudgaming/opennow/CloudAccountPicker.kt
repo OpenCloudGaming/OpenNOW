@@ -44,7 +44,8 @@ private val AccountHexagon = GenericShape { size, _ ->
 internal fun CloudAccountPicker(state: OpenNowUiState, onDismiss: () -> Unit, onSwitch: (SavedAccount) -> Unit) {
     val current = state.activeCloudAccount
     Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(28.dp), color = ProfileMenuContainerColor) {
+        val shape = RoundedCornerShape(28.dp)
+        Surface(modifier = Modifier.glassEdge(shape), shape = shape, color = ProfileMenuContainerColor) {
             Column(Modifier.widthIn(max = 342.dp).verticalScroll(rememberScrollState()).padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(stringResource(R.string.account_switch_title), style = MaterialTheme.typography.titleMedium, color = TextPrimary)

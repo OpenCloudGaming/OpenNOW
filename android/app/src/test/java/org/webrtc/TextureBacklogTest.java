@@ -20,6 +20,8 @@ public class TextureBacklogTest {
   private int flags(int index) { return index == 3 ? specialFlags : 0; }
   private int superseded;
   private boolean backlog = true;
+  private int handoffBudgetMs;
+  private final List<Boolean> handoffs = new ArrayList<>();
 
   private MediaCodecWrapper decoder() throws Exception {
     MediaCodecWrapper delegate = (MediaCodecWrapper) Proxy.newProxyInstance(
@@ -56,6 +58,8 @@ public class TextureBacklogTest {
           @Override public void started(String name, OpenNowMediaCodecTuning.ParameterSetter setter) {}
           @Override public boolean checkTextureBacklog() { return backlog; }
           @Override public void textureSuperseded() { superseded++; }
+          @Override public int textureHandoffBudgetMs() { return handoffBudgetMs; }
+          @Override public void textureHandoff(boolean submitted) { handoffs.add(submitted); }
         });
     return factory.createByCodecName("test");
   }
@@ -135,5 +139,62 @@ public class TextureBacklogTest {
       deliver(codec, 4);
       assertTrue(skipped.isEmpty());
     }
+  }
+
+  private void collide(MediaCodecWrapper codec, int index, boolean slotCleared) {
+    MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+    info.size = 64;
+    info.flags = flags(index);
+    Object metadataLock = new Object();
+    synchronized (metadataLock) {
+      OpenNowMediaCodecTuning.awaitTextureSlot(codec, metadataLock, info);
+    }
+    codec.releaseOutputBuffer(index, slotCleared);
+  }
+
+  @Test public void stalledTextureGetsOnlyOneWaitUntilNextSuccessfulSubmission() throws Exception {
+    MediaCodecWrapper codec = decoder();
+    handoffBudgetMs = 1;
+    codec.releaseOutputBuffer(1, true);
+    collide(codec, 2, false);
+    for (int index = 3; index <= 30; index++) collide(codec, index, false);
+    assertEquals(List.of(false), handoffs);
+    codec.releaseOutputBuffer(31, true);
+    collide(codec, 32, true);
+    collide(codec, 33, true);
+    assertEquals(List.of(false, true, true), handoffs);
+    assertEquals(List.of(1, 31, 32, 33), rendered);
+    assertEquals(29, skipped.size());
+  }
+
+  @Test public void bypassesDisabledHandoffsSpecialBuffersAndFirstPictureAfterFlush() throws Exception {
+    MediaCodecWrapper codec = decoder();
+    codec.releaseOutputBuffer(1, true);
+    collide(codec, 2, false);
+    handoffBudgetMs = 1;
+    specialFlags = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
+    collide(codec, 3, false);
+    codec.flush();
+    collide(codec, 4, false);
+    assertTrue(handoffs.isEmpty());
+    codec.releaseOutputBuffer(5, true);
+    collide(codec, 6, true);
+    assertEquals(List.of(true), handoffs);
+  }
+
+  @Test public void interruptedHandoffPreservesInterruptAndOutputOwnership() throws Exception {
+    MediaCodecWrapper codec = decoder();
+    codec.releaseOutputBuffer(1, true);
+    handoffBudgetMs = 1;
+    Thread.currentThread().interrupt();
+    try {
+      collide(codec, 2, false);
+      assertTrue(Thread.currentThread().isInterrupted());
+    } finally {
+      Thread.interrupted();
+    }
+    assertEquals(List.of(1), rendered);
+    assertEquals(List.of(2), skipped);
+    assertEquals(List.of(false), handoffs);
   }
 }

@@ -10,9 +10,7 @@ import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.automirrored.outlined.AddToHomeScreen
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +60,7 @@ internal fun GameDetailsActionsMenu(
                 modifier = Modifier
                     .size(48.dp)
                     .onFocusChanged { focused = it.isFocused }
+                    .glassEdge(CircleShape, glassEnabled && !focused && !LocalAbsoluteCinemaEffects.current)
                     .background(Color.Black.copy(alpha = 0.58f), CircleShape)
                     .then(when {
                         focused -> Modifier.border(2.dp, accent, CircleShape)
@@ -72,7 +71,7 @@ internal fun GameDetailsActionsMenu(
                 Icon(Icons.Filled.MoreHoriz, contentDescription = label, tint = TextPrimary)
             }
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        OpenNowDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             if (onChooseLayout != null) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.game_touch_layouts)) },
@@ -128,7 +127,7 @@ internal fun GameDetailsActionsMenu(
         }
     }
     if (confirmOpen && removeLabel != null && onRemove != null) {
-        AlertDialog(
+        OpenNowAlertDialog(
             onDismissRequest = { confirmOpen = false },
             title = { Text(stringResource(R.string.store_remove_confirm_title)) },
             text = { Text(removeConfirmationText ?: removeLabel) },

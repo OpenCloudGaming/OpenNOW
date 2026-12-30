@@ -158,6 +158,9 @@ class LowLatencyVideoDecoder(
 
                     override fun checkTextureBacklog() = preferLatestTexture && bufferProgress.hasPendingInput()
                     override fun textureSuperseded() = bufferProgress.textureSuperseded()
+                    override fun textureHandoffBudgetMs() =
+                        if (tuningEnabled) bufferProgress.textureHandoffBudgetMs(requestedFps) else 0
+                    override fun textureHandoff(submitted: Boolean) = bufferProgress.textureHandoff(submitted)
                     override fun inputQueued() = bufferProgress.inputQueued()
                     override fun outputDequeued(codecConfig: Boolean) = bufferProgress.outputDequeued(codecConfig)
                     override fun outputReleased(render: Boolean) {

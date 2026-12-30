@@ -11,6 +11,15 @@ import org.webrtc.PeerConnection
 
 class StreamSignalingFailureTest {
     @Test
+    fun checkingIsNotYetAConnectedMediaTransport() {
+        val connected = setOf(PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED)
+        for (state in PeerConnection.IceConnectionState.values()) {
+            assertEquals(state in connected, state.isMediaConnected())
+        }
+        assertFalse(null.isMediaConnected())
+    }
+
+    @Test
     fun onlyEstablishedMediaWithPersistentIceLossNeedsResume() {
         for (ice in PeerConnection.IceConnectionState.values()) {
             assertFalse(shouldResumeWebRtcAttachment(false, ice))

@@ -8,10 +8,13 @@ internal object StreamNetworkAdaptation {
 
     fun dynamicResolutionControl(settings: StreamSettings): Int = dynamicStreamingMode(settings)
 
-    // Native RTSP starts at the selected ceiling, matching the native streamer. Its
-    // bandwidth feedback is independent of WebRTC's ramp from a quarter-rate start.
-    fun nvstBitrateRange(settings: StreamSettings): StreamBitrateRange =
-        bitrateRange(settings).let { it.copy(initialKbps = it.maximumKbps) }
+    // Fixed NVST sessions start at the selected ceiling. With adaptation enabled,
+    // let bandwidth feedback ramp up from the same bounded start as WebRTC.
+    fun nvstBitrateRange(settings: StreamSettings): StreamBitrateRange {
+        val range = bitrateRange(settings)
+        return if (settings.experimentalDynamicNetworkAdjustment) range
+            else range.copy(initialKbps = range.maximumKbps)
+    }
 
     fun bitrateRange(settings: StreamSettings): StreamBitrateRange {
         val standard = bitrateRange(settings.maxBitrateMbps)

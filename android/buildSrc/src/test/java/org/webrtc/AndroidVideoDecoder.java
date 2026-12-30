@@ -47,9 +47,34 @@ public class AndroidVideoDecoder {
     public SurfaceTextureHelper getHelper() { return surfaceTextureHelper; }
 
     private final MediaCodecWrapper codec = new MediaCodecWrapper();
+    private final Object renderedTextureMetadataLock = new Object();
+    private DecodedTextureMetadata renderedTextureMetadata;
+    public int submissions;
+    public int discards;
+    public int consumedIndex;
+
+    public static final class DecodedTextureMetadata {
+        public final int index;
+        public DecodedTextureMetadata(int index) { this.index = index; }
+    }
 
     public void deliverTextureFrame(int index, android.media.MediaCodec.BufferInfo info, int rotation, Integer time) {
-        surfaceTextureHelper.setTextureSize(1376, 640);
-        surfaceTextureHelper.setFrameRotation(rotation);
+        synchronized (renderedTextureMetadataLock) {
+            if (renderedTextureMetadata != null) {
+                discards++;
+                return;
+            }
+            surfaceTextureHelper.setTextureSize(1376, 640);
+            surfaceTextureHelper.setFrameRotation(rotation);
+            renderedTextureMetadata = new DecodedTextureMetadata(index);
+            submissions++;
+        }
+    }
+
+    public void onFrame(VideoFrame frame) {
+        synchronized (renderedTextureMetadataLock) {
+            consumedIndex = renderedTextureMetadata.index;
+            renderedTextureMetadata = null;
+        }
     }
 }

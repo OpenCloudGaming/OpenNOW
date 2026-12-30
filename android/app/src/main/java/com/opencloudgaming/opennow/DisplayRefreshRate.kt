@@ -1,5 +1,7 @@
 package com.opencloudgaming.opennow
 
+import android.os.Build
+import android.view.Surface
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -9,6 +11,18 @@ internal data class DisplayRefreshMode(
     val physicalWidth: Int,
     val physicalHeight: Int,
 )
+
+/** The window mode alone can leave a 120 Hz panel rendering its video layer at 60 Hz.
+ * Only vote on a new video surface. Never force a non-seamless display switch. */
+internal fun Surface.requestStreamFrameRate(fps: Int) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || fps <= 60 || !isValid) return
+    try {
+        setFrameRate(normalizedStreamDisplayFps(fps), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+    } catch (error: RuntimeException) {
+        // The holder can go away during a decoder fallback or a display change.
+        NativeInputDiagnostics.addRetained("video-frame-rate", "Surface FPS hint rejected: ${error.javaClass.simpleName}")
+    }
+}
 
 internal object DisplayRefreshDiagnostics {
     @Volatile

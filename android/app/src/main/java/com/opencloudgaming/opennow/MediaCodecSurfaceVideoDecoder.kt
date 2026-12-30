@@ -5,6 +5,7 @@ import android.media.MediaFormat
 import android.os.SystemClock
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.view.Surface
 import android.util.LongSparseArray
 import org.webrtc.EncodedImage
@@ -102,7 +103,14 @@ internal class MediaCodecSurfaceVideoDecoder(
             callback = decodeCallback
             failureReason = null
             needsKeyFrame = true
-            callbackThread = HandlerThread("OpenNOW-surface-codec").also { it.start() }
+            // Match the EGL display worker: delayed callbacks hold both input and
+            // output slots. Some devices restrict priority changes for apps.
+            callbackThread = object : HandlerThread("OpenNOW-surface-codec") {
+                override fun onLooperPrepared() {
+                    try { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+                    catch (_: SecurityException) { /* Keep the default priority. */ }
+                }
+            }.also { it.start() }
             running = true
         }
         return VideoCodecStatus.OK
@@ -177,7 +185,10 @@ internal class MediaCodecSurfaceVideoDecoder(
         }
 
         override fun onOutputBufferAvailable(decoder: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-            val delivery = synchronized(lock) {
+            val decoded: VideoFrame
+            val decodeTimeMs: Int
+            val sink: VideoDecoder.Callback?
+            synchronized(lock) {
                 if (!isCurrentCodec(decoder, codecGeneration)) return
                 try {
                     outputCallbackCount++
@@ -191,7 +202,8 @@ internal class MediaCodecSurfaceVideoDecoder(
                         decoder.releaseOutputBuffer(index, false)
                         return
                     }
-                    queuePolicy.outputProduced(SystemClock.elapsedRealtime())
+                    val nowMs = SystemClock.elapsedRealtime()
+                    queuePolicy.outputProduced(nowMs)
                     outputCount++
                     val buffer = MediaCodecSurfaceBuffer(outputWidth, outputHeight) { render ->
                         synchronized(lock) {
@@ -213,21 +225,22 @@ internal class MediaCodecSurfaceVideoDecoder(
                             }
                         }
                     }
-                    Triple(VideoFrame(buffer, frame.rotation, frame.timestampNs),
-                        (SystemClock.elapsedRealtime() - frame.queuedAtMs).toInt(), callback)
+                    decoded = VideoFrame(buffer, frame.rotation, frame.timestampNs)
+                    decodeTimeMs = (nowMs - frame.queuedAtMs).toInt()
+                    sink = callback
                 } catch (error: Exception) {
                     failLocked("output callback", error)
                     return
                 }
             }
             // Do not call WebRTC under the codec lock: rendering/dropped-frame release returns slots.
-            try { delivery.third?.onDecodedFrame(delivery.first, delivery.second, null) }
+            try { sink?.onDecodedFrame(decoded, decodeTimeMs, null) }
             catch (error: Exception) {
                 synchronized(lock) {
                     if (isCurrentCodec(decoder, codecGeneration)) failLocked("frame delivery", error)
                 }
             }
-            finally { delivery.first.release() }
+            finally { decoded.release() }
         }
 
         override fun onOutputFormatChanged(decoder: MediaCodec, format: MediaFormat) {
@@ -287,9 +300,8 @@ internal class MediaCodecSurfaceVideoDecoder(
 
     private fun queueInputLocked(decoder: MediaCodec, index: Int, source: ByteBuffer, info: FrameInfo) {
         val input = decoder.getInputBuffer(index) ?: error("Missing surface codec input buffer")
-        input.clear()
-        require(info.size <= input.remaining()) { "Encoded frame exceeds codec buffer bytes=${info.size} capacity=${input.remaining()}" }
-        input.put(source.duplicate())
+        require(info.size <= input.capacity()) { "Encoded frame exceeds codec buffer bytes=${info.size} capacity=${input.capacity()}" }
+        input.copySurfaceInput(source)
         nextPtsUs = maxOf(nextPtsUs + 1, info.timestampNs / 1000)
         frames.append(nextPtsUs, info)
         decoder.queueInputBuffer(index, 0, info.size, nextPtsUs, 0)

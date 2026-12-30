@@ -7,6 +7,35 @@ import org.junit.Test
 
 class StreamLivenessWatchdogTest {
     @Test
+    fun sustainedLossAllowsOneRequestThenRetriesOnCleanDeliveryForPhoneAndTv() {
+        for (tv in listOf(false, true)) {
+            val watchdog = newStreamLivenessWatchdog(tv)
+            val gate = StreamPacketLossRecoveryGate()
+            val healthy = StreamRuntimeStats(
+                pingMs = 200, packetsLostDelta = 0, packetsReceivedDelta = 200, receivedFps = 60,
+            )
+            val loss = healthy.copy(packetsLostDelta = 10, packetsReceivedDelta = 190, receivedFps = 0)
+            watchdog.markConnected(0)
+            fun sample(second: Int, stats: StreamRuntimeStats, frames: Long): StreamLivenessAction {
+                gate.observe(stats, recoveryEligible = true)
+                return watchdog.observe(second * 1000L, second * 1024L, frames, true, gate.lossBlockingFrames)
+            }
+            for (second in 1..15) {
+                assertEquals(StreamLivenessAction.None, sample(second, healthy, second * 60L))
+            }
+            for (second in 16..27) {
+                val action = sample(second, loss, 900)
+                if (second == 20) assertEquals(StreamLivenessAction.RequestKeyframe(5_000L, 1), action)
+                else assertEquals(StreamLivenessAction.None, action)
+            }
+            assertEquals(StreamLivenessAction.RequestKeyframe(13_000L, 2), sample(28, healthy.copy(receivedFps = 0), 900))
+            assertEquals(StreamLivenessAction.None, sample(29, healthy, 960))
+            assertFalse(watchdog.recoveringVideo)
+            assertFalse(watchdog.waitingForLossRecovery)
+        }
+    }
+
+    @Test
     fun tvKeepsConnectedPeerThroughLossAndRequestsCleanFrameWhenDeliveryImproves() {
         val watchdog = newStreamLivenessWatchdog(androidTvProfile = true)
         val gate = StreamPacketLossRecoveryGate()

@@ -23,6 +23,8 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
     private int threadConstructors;
     private int helperInitializations;
     private int textureGuards;
+    private int handoffChecks;
+    private int handoffSignals;
     private int contextComparisons;
 
     public WebRtcTextureDelivery(ClassVisitor next, String owner) {
@@ -49,6 +51,20 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
             return next;
         }
         return new MethodVisitor(ASM9, next) {
+            private boolean enteringMetadataLock;
+            private boolean insideMetadataLock;
+
+            @Override
+            public void visitInsn(int opcode) {
+                if (opcode == MONITORENTER) {
+                    insideMetadataLock = enteringMetadataLock;
+                    enteringMetadataLock = false;
+                } else if (opcode == MONITOREXIT) {
+                    insideMetadataLock = false;
+                }
+                super.visitInsn(opcode);
+            }
+
             @Override
             public void visitCode() {
                 super.visitCode();
@@ -73,6 +89,37 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
             @Override
             public void visitFieldInsn(int opcode, String target, String field, String descriptor) {
                 super.visitFieldInsn(opcode, target, field, descriptor);
+                if (owner.equals(DECODER) && target.equals(DECODER)) {
+                    if (opcode == GETFIELD && field.equals("renderedTextureMetadataLock")
+                            && descriptor.equals("Ljava/lang/Object;")) enteringMetadataLock = true;
+                    if (insideMetadataLock && field.equals("renderedTextureMetadata")
+                            && descriptor.equals("Lorg/webrtc/AndroidVideoDecoder$DecodedTextureMetadata;")) {
+                        if (opcode == GETFIELD && name.equals("deliverTextureFrame")) {
+                            // Leave the normal null path alone. On contention, reload the
+                            // metadata after the callback has had a chance to clear it.
+                            handoffChecks++;
+                            Label ready = new Label();
+                            super.visitInsn(DUP);
+                            super.visitJumpInsn(IFNULL, ready);
+                            super.visitInsn(POP);
+                            super.visitVarInsn(ALOAD, 0);
+                            super.visitFieldInsn(GETFIELD, DECODER, "codec", "Lorg/webrtc/MediaCodecWrapper;");
+                            loadMetadataLock();
+                            super.visitVarInsn(ALOAD, 2);
+                            super.visitMethodInsn(INVOKESTATIC, "org/webrtc/OpenNowMediaCodecTuning",
+                                    "awaitTextureSlot",
+                                    "(Lorg/webrtc/MediaCodecWrapper;Ljava/lang/Object;Landroid/media/MediaCodec$BufferInfo;)V", false);
+                            super.visitVarInsn(ALOAD, 0);
+                            super.visitFieldInsn(GETFIELD, target, field, descriptor);
+                            super.visitLabel(ready);
+                        } else if (opcode == PUTFIELD && name.equals("onFrame")
+                                && desc.equals("(Lorg/webrtc/VideoFrame;)V")) {
+                            handoffSignals++;
+                            loadMetadataLock();
+                            super.visitMethodInsn(INVOKEVIRTUAL, "java/lang/Object", "notifyAll", "()V", false);
+                        }
+                    }
+                }
                 if (owner.equals(DECODER) && name.equals("initDecode")
                         && desc.equals("(Lorg/webrtc/VideoDecoder$Settings;Lorg/webrtc/VideoDecoder$Callback;)Lorg/webrtc/VideoCodecStatus;")
                         && opcode == PUTFIELD && target.equals(DECODER)
@@ -90,6 +137,11 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
                     super.visitInsn(ARETURN);
                     super.visitLabel(ready);
                 }
+            }
+
+            private void loadMetadataLock() {
+                super.visitVarInsn(ALOAD, 0);
+                super.visitFieldInsn(GETFIELD, DECODER, "renderedTextureMetadataLock", "Ljava/lang/Object;");
             }
 
             @Override
@@ -142,6 +194,8 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
     public void visitEnd() {
         if (threadConstructors != (owner.equals(EGL_THREAD) || owner.equals(TEXTURE_HELPER) ? 1 : 0)
                 || textureGuards != (owner.equals(DECODER) ? 1 : 0)
+                || handoffChecks != (owner.equals(DECODER) ? 1 : 0)
+                || handoffSignals != (owner.equals(DECODER) ? 1 : 0)
                 || helperInitializations != (owner.equals(DECODER) ? 1 : 0)
                 || contextComparisons != (owner.equals(EGL14_CONNECTION) ? 1 : 0)
                 || ((owner.equals(TEXTURE_HELPER) || owner.equals(DECODER))
@@ -150,6 +204,7 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
                     + owner + " size=" + sizeMethods + " rotation=" + rotationMethods
                     + " threadConstructors=" + threadConstructors
                     + " textureGuards=" + textureGuards
+                    + " handoffChecks=" + handoffChecks + " handoffSignals=" + handoffSignals
                     + " helperInitializations=" + helperInitializations
                     + " contextComparisons=" + contextComparisons);
         }

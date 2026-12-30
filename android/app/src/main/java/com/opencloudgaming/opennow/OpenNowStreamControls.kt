@@ -11,6 +11,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -54,7 +56,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ButtonDefaults
@@ -133,6 +134,57 @@ import com.opencloudgaming.opennow.ui.theme.OpenNowSpacing
 import com.opencloudgaming.opennow.ui.theme.tint
 import kotlin.math.roundToInt
 
+// Keep the contrast-tested panel fills over live video. The rim uses Surface's own
+// border, so there is no extra clipped layer, backdrop capture or animation.
+@Composable
+internal fun streamPanelBorder(hairline: Boolean = false): BorderStroke? = when {
+    glassEnabled -> glassRim(prominent = true)
+    hairline -> BorderStroke(1.dp, OpenNowPalette.PanelHairline)
+    else -> null
+}
+
+@Composable
+internal fun streamPanelShape(radius: Dp = OpenNowRadius.lg + 2.dp) =
+    RoundedCornerShape(if (glassEnabled) OpenNowRadius.xl else radius)
+
+/** The controls and exit card share a single static fill. Surface clips the content
+ * and draws the rim, so the lightweight stream path needs no blur or second layer. */
+@Composable
+internal fun StreamPanelSurface(
+    modifier: Modifier,
+    elevation: Dp,
+    expanded: Boolean = false,
+    content: @Composable (Modifier) -> Unit,
+) {
+    val glass = !expanded && glassEnabled
+    Surface(
+        modifier = modifier,
+        shape = if (expanded) RoundedCornerShape(0.dp) else streamPanelShape(),
+        color = when {
+            expanded -> MaterialTheme.colorScheme.background
+            glass -> Color.Transparent
+            else -> OpenNowPalette.PanelOverVideo
+        },
+        contentColor = if (expanded) MaterialTheme.colorScheme.onBackground else TextPrimary,
+        border = if (expanded) null else streamPanelBorder(hairline = true),
+        tonalElevation = if (expanded) 0.dp else elevation,
+    ) {
+        val fill = if (glass) {
+            val gradient = remember {
+                Brush.verticalGradient(
+                    0f to Color(0xfa263542),
+                    .14f to Color(0xf51b2731),
+                    .58f to OpenNowPalette.PanelOverVideo,
+                    .92f to Color(0xf5131b21),
+                    1f to Color(0xf51d2830),
+                )
+            }
+            Modifier.background(gradient)
+        } else Modifier
+        content(fill)
+    }
+}
+
 @Composable
 internal fun ActiveSessionDecisionScreen(
     state: OpenNowUiState,
@@ -152,7 +204,8 @@ internal fun ActiveSessionDecisionScreen(
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth().widthIn(max = 560.dp),
-            shape = RoundedCornerShape(18.dp),
+            shape = streamPanelShape(18.dp),
+            border = streamPanelBorder(),
             color = PanelAlt.copy(alpha = 0.96f),
             contentColor = TextPrimary,
             tonalElevation = 4.dp,
@@ -398,7 +451,8 @@ private fun StreamGuideCard(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(20.dp),
+        shape = streamPanelShape(20.dp),
+        border = streamPanelBorder(),
         color = Panel.copy(alpha = 0.96f),
         contentColor = TextPrimary,
         tonalElevation = 8.dp,
@@ -450,7 +504,8 @@ private fun StreamGuideDoneCallout(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
+        shape = streamPanelShape(18.dp),
+        border = streamPanelBorder(),
         color = Panel.copy(alpha = 0.9f),
         tonalElevation = 6.dp,
     ) {
@@ -489,7 +544,7 @@ internal fun PhysicalControllerTouchControlsDialog(
     onOk: () -> Unit,
     onUndo: () -> Unit,
 ) {
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onOk,
         title = { Text(stringResource(R.string.stream_controller_detected)) },
         text = {
@@ -551,7 +606,7 @@ internal fun StreamInputModeSwitchDialog(
         StreamInputModePrompt.SwitchToKeyboardMouse -> R.string.stream_input_stay_native_touch
         StreamInputModePrompt.SwitchToNativeTouch -> R.string.stream_input_keep_keyboard_mouse
     }
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(title)) },
         text = {
@@ -582,7 +637,7 @@ internal fun StreamLaunchInputModeDialog(
     onDismiss: () -> Unit,
 ) {
     var rememberForGame by rememberSaveable { mutableStateOf(false) }
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.stream_input_choose_at_launch_title)) },
         text = {
@@ -1279,68 +1334,67 @@ internal fun StreamPanelFrame(
         delay(120)
         runCatching { doneFocusRequester.requestFocus() }
     }
-    Surface(
-        modifier = Modifier
-            .then(if (expandedPanel) Modifier.fillMaxSize() else Modifier.padding(if (compactHeight) 6.dp else 14.dp).fillMaxWidth(0.96f).fillMaxHeight(if (compactHeight) 0.96f else 0.88f))
-            .streamTouchPassthrough(PASSTHROUGH_ID_PANEL),
-        shape = RoundedCornerShape(if (expandedPanel) 0.dp else OpenNowRadius.lg + 2.dp),
-        color = if (expandedPanel) MaterialTheme.colorScheme.background else OpenNowPalette.PanelOverVideo,
-        contentColor = if (expandedPanel) MaterialTheme.colorScheme.onBackground else TextPrimary,
-        border = if (expandedPanel) null else BorderStroke(1.dp, OpenNowPalette.PanelHairline),
-        tonalElevation = if (expandedPanel) 0.dp else 6.dp,
-    ) {
-        // The expanded panel is a full app screen. Keep controller focus available in both styles.
-        CompositionLocalProvider(
-            LocalControlRowStyle provides if (expandedPanel) {
-                ControlRowStyle.settings().copy(focusable = true, showFocusRing = true)
-            } else {
-                ControlRowStyle.stream().let { style ->
-                    if (compactHeight) style.copy(verticalPadding = 6.dp, horizontalPadding = 12.dp) else style
-                }
-            },
-            LocalControlSectionStyle provides if (expandedPanel) ControlSectionStyle.settings() else ControlSectionStyle.stream(),
-        ) {
-        Column(
-            Modifier.fillMaxSize().then(
-                if (expandedPanel) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier,
-            ),
-        ) {
-        // The header stays outside the scrolling area so every focused sub-page keeps navigation
-        // and session actions visible while its settings scroll independently.
-        if (page != StreamControlsPage.TouchControls || touchPage == null) StreamPanelHeader(
-            page = page,
-            gameTitle = gameTitle,
-            status = status,
-            highlightDone = highlightDone,
-            focusRequester = doneFocusRequester,
-            onBack = onBack,
-            expandedPanel = expandedPanel,
-            onExpandToggle = { expandedPanel = !expandedPanel },
-            onClose = onClose,
-            onButtonTone = onButtonTone,
-        )
-        AnimatedContent(
-            targetState = page,
-            transitionSpec = { streamPanelPageTransition(initialState, targetState, reduceMotion) },
-            label = "stream-controls-page",
-        ) { currentPage ->
-        if (currentPage == StreamControlsPage.TouchControls && touchPage != null) {
-            touchPage(expandedPanel) { expandedPanel = !expandedPanel }
-        } else {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) },
-            contentPadding = PaddingValues(if (compactHeight) 8.dp else 12.dp),
-            verticalArrangement = Arrangement.spacedBy(if (compactHeight) 8.dp else 12.dp),
-        ) {
-            items(currentPage, compactHeight)
-        }
-        } // Non-touch page
-        } // AnimatedContent
-        } // Column
-        } // CompositionLocalProvider
-    } // Surface
+    // Keep the native touch exclusion fixed across page transitions, even when a
+    // short list needs less room. The header keeps its position as pages change.
+    val bounds = if (expandedPanel) Modifier.fillMaxSize() else Modifier
+        .padding(if (compactHeight) 6.dp else 14.dp)
+        .fillMaxWidth(0.96f)
+        .fillMaxHeight(if (compactHeight) 0.96f else 0.88f)
+    val pageSize = if (glassEnabled && !expandedPanel) Modifier.fillMaxWidth() else Modifier.fillMaxSize()
+    Box(bounds.streamTouchPassthrough(PASSTHROUGH_ID_PANEL)) {
+        StreamPanelSurface(pageSize, elevation = 6.dp, expanded = expandedPanel) { fill ->
+            // The expanded panel is a full app screen. Keep controller focus available in both styles.
+            CompositionLocalProvider(
+                LocalControlRowStyle provides if (expandedPanel) {
+                    ControlRowStyle.settings().copy(focusable = true, showFocusRing = true)
+                } else {
+                    ControlRowStyle.stream().let { style ->
+                        if (compactHeight) style.copy(verticalPadding = 6.dp, horizontalPadding = 12.dp) else style
+                    }
+                },
+                LocalControlSectionStyle provides if (expandedPanel) ControlSectionStyle.settings() else ControlSectionStyle.stream(),
+            ) {
+                Column(
+                    fill.then(pageSize).then(
+                        if (expandedPanel) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier,
+                    ),
+                ) {
+                    // The header stays outside the scrolling area so every focused sub-page keeps navigation
+                    // and session actions visible while its settings scroll independently.
+                    if (page != StreamControlsPage.TouchControls || touchPage == null) StreamPanelHeader(
+                        page = page,
+                        gameTitle = gameTitle,
+                        status = status,
+                        highlightDone = highlightDone,
+                        focusRequester = doneFocusRequester,
+                        onBack = onBack,
+                        expandedPanel = expandedPanel,
+                        onExpandToggle = { expandedPanel = !expandedPanel },
+                        onClose = onClose,
+                        onButtonTone = onButtonTone,
+                    )
+                    AnimatedContent(
+                        targetState = page,
+                        transitionSpec = { streamPanelPageTransition(initialState, targetState, reduceMotion) },
+                        label = "stream-controls-page",
+                    ) { currentPage ->
+                        if (currentPage == StreamControlsPage.TouchControls && touchPage != null) {
+                            touchPage(expandedPanel) { expandedPanel = !expandedPanel }
+                        } else {
+                            LazyColumn(
+                                modifier = pageSize
+                                    .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) },
+                                contentPadding = PaddingValues(if (compactHeight) 8.dp else 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(if (compactHeight) 8.dp else 12.dp),
+                            ) {
+                                items(currentPage, compactHeight)
+                            }
+                        } // Non-touch page
+                    } // AnimatedContent
+                } // Column
+            } // CompositionLocalProvider
+        } // StreamPanelSurface
+    } // Native touch bounds
     DisposableEffect(Unit) {
         onDispose {
             NativeStreamInputRouter.clearStreamPanelTouchPassthroughBounds()
@@ -1749,7 +1803,8 @@ private fun streamPanelPageTransition(
     reduceMotion: Boolean,
 ): ContentTransform {
     if (reduceMotion) {
-        return fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+        // Zero-duration fades alone leave the default spring running between unequal page heights.
+        return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
     }
     val forward = from == StreamControlsPage.Main && to != StreamControlsPage.Main
     val duration = OpenNowMotion.DurationStandard
@@ -2613,7 +2668,7 @@ private fun StreamBugReporter(
     }
 
     if (confirmationOpen) {
-        AlertDialog(
+        OpenNowAlertDialog(
             onDismissRequest = { confirmationOpen = false },
             modifier = if (landscapeLayout) {
                 Modifier.widthIn(max = 760.dp).fillMaxWidth(0.82f)

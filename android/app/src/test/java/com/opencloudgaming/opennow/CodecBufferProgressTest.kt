@@ -61,4 +61,32 @@ class CodecBufferProgressTest {
         assertEquals("inputBuffers=10000 outputBuffers=10000 codecConfigBuffers=0 " +
             "textureSubmissions=10000 discardedOutputBuffers=0 supersededTextures=0", progress.report(0))
     }
+
+    @Test fun textureHandoffRespectsFrameBudgetAndBackpressure() {
+        val progress = CodecBufferProgress()
+        assertEquals(0, progress.textureHandoffBudgetMs(0))
+        assertEquals(2, progress.textureHandoffBudgetMs(30))
+        assertEquals(2, progress.textureHandoffBudgetMs(60))
+        assertEquals(1, progress.textureHandoffBudgetMs(90))
+        assertEquals(1, progress.textureHandoffBudgetMs(120))
+        assertEquals(0, progress.textureHandoffBudgetMs(240))
+        progress.inputQueued()
+        assertEquals(2, progress.textureHandoffBudgetMs(60))
+        progress.inputQueued()
+        assertEquals(0, progress.textureHandoffBudgetMs(60))
+        progress.outputDequeued(codecConfig = true)
+        assertEquals(0, progress.textureHandoffBudgetMs(60))
+        progress.codecStarting()
+        assertEquals(2, progress.textureHandoffBudgetMs(60))
+    }
+
+    @Test fun reportsHandoffAttemptsAndSubmissionsSeparatelyFromDiscards() {
+        val progress = CodecBufferProgress()
+        progress.textureHandoff(submitted = true)
+        progress.outputReleased(render = true)
+        progress.textureHandoff(submitted = false)
+        progress.outputReleased(render = false)
+        assertTrue(progress.report(0)!!.endsWith("textureSubmissions=1 discardedOutputBuffers=1 " +
+            "supersededTextures=0 textureWaits=2 rescuedTextures=1"))
+    }
 }

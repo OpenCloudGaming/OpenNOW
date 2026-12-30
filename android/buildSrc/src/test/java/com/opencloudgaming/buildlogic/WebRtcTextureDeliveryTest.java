@@ -4,6 +4,9 @@ import android.os.HandlerThread;
 import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.junit.Before;
 import org.junit.Test;
 import org.objectweb.asm.ClassReader;
@@ -13,6 +16,8 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.webrtc.VideoCodecStatus;
 import org.webrtc.VideoDecoder;
+import org.webrtc.OpenNowMediaCodecTuning;
+import org.webrtc.VideoFrame;
 import static org.junit.Assert.*;
 
 public class WebRtcTextureDeliveryTest {
@@ -67,8 +72,46 @@ public class WebRtcTextureDeliveryTest {
         var info = new android.media.MediaCodec.BufferInfo();
         deliver.invoke(instance, 7, info, 90, 16);
         assertEquals(List.of(), requests());
-        for (int i = 0; i < 60; i++) deliver.invoke(instance, 8, info, 0, 16);
+        for (int i = 0; i < 60; i++) {
+            deliver.invoke(instance, 8, info, 0, 16);
+            decoder.getMethod("onFrame", VideoFrame.class).invoke(instance, new VideoFrame());
+        }
+        assertEquals(60, decoder.getField("submissions").get(instance));
         assertEquals(List.of("size:1376x640", "rotation:0"), requests());
+    }
+
+    @Test
+    public void busyTextureHandoffPreservesMetadataAndWakesBeforeTimeout() throws Exception {
+        Class<?> decoder = instrument(WebRtcTextureDelivery.DECODER);
+        Object instance = decoder.getConstructor().newInstance();
+        decoder.getMethod("initDecode", VideoDecoder.Settings.class, VideoDecoder.Callback.class)
+                .invoke(instance, new VideoDecoder.Settings(1376, 640), new VideoDecoder.Callback() {});
+        var deliver = decoder.getMethod("deliverTextureFrame", int.class, android.media.MediaCodec.BufferInfo.class,
+                int.class, Integer.class);
+        var consume = decoder.getMethod("onFrame", VideoFrame.class);
+        var info = new android.media.MediaCodec.BufferInfo();
+        deliver.invoke(instance, 1, info, 0, 16);
+        // Unavailable slot after a failed handoff must leave the prior metadata in place.
+        deliver.invoke(instance, 2, info, 90, 16);
+        assertEquals(1, decoder.getField("discards").get(instance));
+        var waiting = new CountDownLatch(1);
+        var output = new FutureTask<>(() -> deliver.invoke(instance, 3, info, 180, 16));
+        OpenNowMediaCodecTuning.waiting = waiting;
+        try {
+            new Thread(output).start();
+            assertTrue(waiting.await(2, TimeUnit.SECONDS));
+            consume.invoke(instance, new VideoFrame());
+            output.get(2, TimeUnit.SECONDS);
+            assertEquals(1, decoder.getField("consumedIndex").get(instance));
+            assertEquals(2, decoder.getField("submissions").get(instance));
+            consume.invoke(instance, new VideoFrame());
+            assertEquals(3, decoder.getField("consumedIndex").get(instance));
+            helper = decoder.getMethod("getHelper").invoke(instance);
+            assertEquals(List.of("size:1376x640", "rotation:0", "rotation:180"), requests());
+        } finally {
+            OpenNowMediaCodecTuning.waiting = null;
+            output.cancel(true);
+        }
     }
 
     @Test

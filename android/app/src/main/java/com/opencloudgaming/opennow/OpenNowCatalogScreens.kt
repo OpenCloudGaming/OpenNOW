@@ -203,6 +203,7 @@ import java.util.Locale
 import java.util.Date
 import java.util.TimeZone
 import java.text.DateFormat
+import com.opencloudgaming.opennow.ui.theme.LocalReduceForegroundMotion
 import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
 import com.opencloudgaming.opennow.ui.theme.OpenNowMotion
 import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
@@ -655,6 +656,8 @@ internal fun LibraryScreen(
                     modifier = Modifier.padding(horizontal = OpenNowSpacing.ScreenEdge),
                 )
                 CatalogAdPrivacyOptions(catalogAdAccess)
+                val gridModifier = Modifier.weight(1f).glassSectionPanel()
+                val gridTopInset = if (glassEnabled) OpenNowSpacing.md else OpenNowSpacing.xs
                 if (state.loadingGames && state.libraryGames.isEmpty()) {
                     if (!showSearch && state.libraryFilterIds.isEmpty()) {
                         CatalogTopAdRow(catalogAdAccess, AppPage.Library, Modifier.padding(horizontal = OpenNowSpacing.ScreenEdge))
@@ -662,8 +665,8 @@ internal fun LibraryScreen(
                     LibraryGridSkeleton(
                         settings = state.settings,
                         tvProfile = tvProfile,
-                        topContentPadding = OpenNowSpacing.xs,
-                        modifier = Modifier.weight(1f),
+                        topContentPadding = gridTopInset,
+                        modifier = gridModifier,
                     )
                 } else {
                     GameGrid(
@@ -682,12 +685,9 @@ internal fun LibraryScreen(
                             shelfHeader = localAppsHeaderFocusRequester,
                             topBar = topBarFocusRequester,
                         ),
-                        modifier = Modifier.weight(1f),
+                        modifier = gridModifier,
                         gridState = gridState,
-                        // Everything above already ends on the Column's 8dp gap, so the grid adds a
-                        // hairline rather than its full 12dp inset: those two stacked were the
-                        // paragraph-sized hole between the filter row and the first row of posters.
-                        topContentPadding = OpenNowSpacing.xs,
+                        topContentPadding = gridTopInset,
                         catalogAdAccess = catalogAdAccess.takeIf { !showSearch && state.libraryFilterIds.isEmpty() },
                         emptyContent = {
                             val hasSearch = state.librarySearch.isNotBlank()
@@ -3410,6 +3410,10 @@ internal fun AnimatedLaunchOverlay(
     enterFromTop: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    if (LocalReduceForegroundMotion.current) {
+        Box(modifier) { content() }
+        return
+    }
     val visibleState = remember {
         MutableTransitionState(false).apply {
             targetState = true

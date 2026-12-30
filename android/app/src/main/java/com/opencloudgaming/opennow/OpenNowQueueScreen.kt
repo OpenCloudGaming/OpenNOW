@@ -1265,11 +1265,11 @@ internal fun MinimizedQueueDock(
     val queuePosition = activeQueuePosition(state)
     val visibleQueuePosition = rememberStableQueuePosition(state.queueLaunchId, queuePosition)
     val queueCopy = queueLaunchStatusText(state, visibleQueuePosition)
+    val shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
     Surface(
-        modifier = modifier
-            .fillMaxWidth(),
-        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
-        color = Panel.copy(alpha = 0.98f),
+        modifier = modifier.fillMaxWidth().glassSurface(shape),
+        shape = shape,
+        color = if (glassEnabled) Color.Transparent else Panel.copy(alpha = 0.98f),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {

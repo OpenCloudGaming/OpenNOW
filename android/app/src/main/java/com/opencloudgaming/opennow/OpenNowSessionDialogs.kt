@@ -37,7 +37,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -98,7 +97,7 @@ internal fun SessionReportDialog(
     val configuration = LocalConfiguration.current
     val landscapeLayout = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     var dontShowAgain by rememberSaveable(report.gameTitle, report.durationSeconds) { mutableStateOf(false) }
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = { onDismiss(dontShowAgain) },
         modifier = if (landscapeLayout) {
             Modifier.widthIn(max = 960.dp).fillMaxWidth(0.94f)
@@ -572,7 +571,7 @@ internal fun CompletedSessionBugReportDialog(
     }
 
     if (confirmationOpen) {
-        AlertDialog(
+        OpenNowAlertDialog(
             onDismissRequest = { confirmationOpen = false },
             title = { Text(stringResource(R.string.bug_report_confirm_title)) },
             text = {
@@ -700,7 +699,7 @@ internal fun DiagnosticShareDialog(
         }
     }
     when {
-        share.uploading -> AlertDialog(
+        share.uploading -> OpenNowAlertDialog(
             onDismissRequest = {},
             title = { Text(stringResource(R.string.diagnostics_preparing_title)) },
             text = {
@@ -713,7 +712,7 @@ internal fun DiagnosticShareDialog(
         )
         share.pasteUrl != null -> {
             val qrCode = remember(share.pasteUrl) { QrCode.encodeText(share.pasteUrl) }
-            AlertDialog(
+            OpenNowAlertDialog(
                 onDismissRequest = onDismiss,
                 title = { Text(stringResource(if (state.androidTvProfile) R.string.diagnostics_scan_title else R.string.diagnostics_copied_title)) },
                 text = {
@@ -742,7 +741,7 @@ internal fun DiagnosticShareDialog(
                 confirmButton = { Button(onClick = onDismiss) { Text(stringResource(R.string.stream_panel_done)) } },
             )
         }
-        else -> AlertDialog(
+        else -> OpenNowAlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(stringResource(R.string.diagnostics_create_title)) },
             text = {
@@ -768,7 +767,7 @@ internal fun AndroidUpdatePromptDialog(
     val version = update.availableVersionName?.let { "Version $it" }
         ?: update.availableVersionCode?.let { "Build $it" }
         ?: "A new build"
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (update.status == AndroidUpdateStatus.Downloaded) "Update ready" else "OpenNOW update available") },
         text = {
@@ -843,7 +842,7 @@ internal fun MembershipRequirementDialog(
     onContinue: () -> Unit,
 ) {
     BackHandler(onBack = onCancel)
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onCancel,
         title = {
             Text(
@@ -887,7 +886,7 @@ internal fun GfnMembershipActivationDialog(
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
@@ -917,7 +916,7 @@ internal fun BatteryOptimizationQueueDialog(
     onCancel: () -> Unit,
 ) {
     BackHandler(onBack = onCancel)
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.battery_queue_prompt_title), fontWeight = FontWeight.Bold) },
         text = {
@@ -943,7 +942,7 @@ internal fun LaunchRecoveryDialog(
     onDismiss: () -> Unit,
 ) {
     BackHandler(onBack = onDismiss)
-    AlertDialog(
+    OpenNowAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.launch_recovery_title), fontWeight = FontWeight.Bold) },
         text = {

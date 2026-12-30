@@ -26,6 +26,8 @@ public final class OpenNowMediaCodecTuning {
     default void initializationCleanupFailed(String codecName, RuntimeException error) {}
     default boolean checkTextureBacklog() { return false; }
     default void textureSuperseded() {}
+    default int textureHandoffBudgetMs() { return 0; }
+    default void textureHandoff(boolean submitted) {}
     default void inputQueued() {}
     default void outputDequeued(boolean codecConfig) {}
     default void outputReleased(boolean render) {}
@@ -58,6 +60,12 @@ public final class OpenNowMediaCodecTuning {
     return codec instanceof TunedCodec && ((TunedCodec) codec).dropSupersededTexture(index, info);
   }
 
+  // Called only when WebRTC is about to discard a picture because the prior metadata
+  // is still pending. wait() releases the metadata lock so onFrame can consume it.
+  static void awaitTextureSlot(MediaCodecWrapper codec, Object lock, MediaCodec.BufferInfo info) {
+    if (codec instanceof TunedCodec) ((TunedCodec) codec).awaitTextureSlot(lock, info);
+  }
+
   private static final class TunedCodec implements MediaCodecWrapper {
     private final MediaCodecWrapper delegate;
     private final String name;
@@ -71,6 +79,8 @@ public final class OpenNowMediaCodecTuning {
     private int skipped;
     private boolean submittedTexture;
     private boolean pollRejected;
+    private boolean triedHandoff;
+    private boolean awaitingRelease;
 
     TunedCodec(MediaCodecWrapper delegate, String name, Tuning tuning) {
       this.delegate = delegate;
@@ -118,6 +128,8 @@ public final class OpenNowMediaCodecTuning {
       nextIndex = MediaCodec.INFO_TRY_AGAIN_LATER;
       skipped = 0;
       submittedTexture = false;
+      triedHandoff = false;
+      awaitingRelease = false;
     }
     @Override public void stop() { delegate.stop(); }
     @Override public void release() {
@@ -179,9 +191,33 @@ public final class OpenNowMediaCodecTuning {
           | MediaCodec.BUFFER_FLAG_END_OF_STREAM | MediaCodec.BUFFER_FLAG_PARTIAL_FRAME)) == 0;
     }
 
+    private void awaitTextureSlot(Object lock, MediaCodec.BufferInfo info) {
+      // At most one short wait per submitted texture. If the renderer stalls,
+      // subsequent outputs drain normally until a new submission succeeds.
+      if (!submittedTexture || triedHandoff || nextIndex != MediaCodec.INFO_TRY_AGAIN_LATER
+          || !isPicture(info)) return;
+      int budgetMs = tuning.textureHandoffBudgetMs();
+      if (budgetMs <= 0) return;
+      triedHandoff = true;
+      awaitingRelease = true;
+      try {
+        lock.wait(Math.min(2, budgetMs));
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      }
+      // No retry loop: even after a spurious wakeup, WebRTC's original metadata
+      // check decides whether to submit this picture or release it without render.
+    }
+
     @Override public void releaseOutputBuffer(int index, boolean render) {
+      boolean handoff = awaitingRelease;
+      awaitingRelease = false;
       delegate.releaseOutputBuffer(index, render);
-      if (render) submittedTexture = true;
+      if (render) {
+        submittedTexture = true;
+        triedHandoff = false;
+      }
+      if (handoff) tuning.textureHandoff(render);
       tuning.outputReleased(render);
     }
     @Override public MediaFormat getInputFormat() { return delegate.getInputFormat(); }

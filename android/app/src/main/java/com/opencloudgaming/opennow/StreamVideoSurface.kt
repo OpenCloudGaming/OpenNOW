@@ -67,6 +67,10 @@ internal enum class StreamVideoScale { Fit, Stretch, Crop }
 class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirectSdr: Boolean = false) : FrameLayout(context), VideoSink {
     private val sdr = if (hdr) null else object : SurfaceViewRenderer(context) {
         override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            // WebRTC applies the holder size synchronously. Switching to a layout-sized
+            // surface while the child still has its old fit bounds can leave Android 14
+            // clipping the new buffer to the old width. Change both in the same layout.
+            applyHardwareScaler()
             val frame = decodedSize
             if (stretchToFit && frame != null) {
                 // WebRTC derives its EGL crop from these layout arguments. Give it the full
@@ -93,6 +97,7 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     private var videoScale = StreamVideoScale.Fit
     internal val stretchToFit get() = videoScale == StreamVideoScale.Stretch
     private var hardwareScalerRequested = false
+    private var hardwareScalerActive = false
     private var firstFrame = true
     @Volatile private var recordingSink: VideoSink? = null
 
@@ -229,9 +234,16 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
 
     fun setEnableHardwareScaler(enabled: Boolean) {
         hardwareScalerRequested = enabled
+        applyHardwareScaler()
+    }
+
+    private fun applyHardwareScaler() {
+        val enabled = hardwareScalerRequested && !stretchToFit
+        if (hardwareScalerActive == enabled) return
+        hardwareScalerActive = enabled
         // WebRTC sizes fixed buffers for a center crop. Stretch needs the entire picture
         // at the destination aspect, so draw into a layout-sized EGL buffer in that mode.
-        sdr?.setEnableHardwareScaler(enabled && !stretchToFit)
+        sdr?.setEnableHardwareScaler(enabled)
     }
 
     fun setMirror(mirror: Boolean) { sdr?.setMirror(mirror) }
@@ -244,7 +256,6 @@ class StreamVideoSurface(context: Context, private val hdr: Boolean, preferDirec
     internal fun updateVideoScale(scale: StreamVideoScale) {
         if (videoScale == scale) return
         videoScale = scale
-        if (hardwareScalerRequested) sdr?.setEnableHardwareScaler(!stretchToFit)
         sdr?.requestLayout()
         requestLayout()
     }

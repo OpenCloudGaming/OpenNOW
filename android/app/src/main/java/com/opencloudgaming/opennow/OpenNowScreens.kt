@@ -125,7 +125,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedButton
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -2336,6 +2335,7 @@ private fun TopBarRefreshButton(
     val shape = RoundedCornerShape(14.dp)
     Box {
         Surface(
+            modifier = Modifier.glassEdge(shape),
             shape = shape,
             color = Color.White.copy(alpha = 0.1f),
             tonalElevation = 0.dp,
@@ -2448,7 +2448,7 @@ internal fun TopBarProfileMenu(
                 secondaryTint = if (LocalAbsoluteCinemaEffects.current) LocalActiveSelectionSecondaryColor.current else Color.White,
             )
         }
-        DropdownMenu(
+        OpenNowDropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             modifier = Modifier
@@ -2601,6 +2601,7 @@ private fun TopStatusDetails(
                 .height(TopBarCompactControlHeight)
                 .onFocusChanged { focused = it.isFocused }
                 .focusMoveHaptics()
+                .glassEdge(shape, glassEnabled && !focused)
                 .semantics { contentDescription = "Open Stream settings: $summary" }
                 .clickable(onClick = onOpenStreamSettings)
                 .then(
@@ -2634,13 +2635,15 @@ private fun TopBarMusicButton(control: TopBarMusicControl) {
         control.playing -> "Music playing"
         else -> "Music ready"
     }
+    val shape = RoundedCornerShape(999.dp)
     Surface(
         modifier = Modifier
             .width(38.dp)
             .height(TopBarCompactControlHeight)
+            .glassEdge(shape)
             .semantics { contentDescription = description }
             .clickable(onClick = control.onToggle),
-        shape = RoundedCornerShape(999.dp),
+        shape = shape,
         color = if (control.muted) OpenNowPalette.ErrorContainer.copy(alpha = 0.92f) else PanelAlt.copy(alpha = 0.78f),
         tonalElevation = 0.dp,
     ) {
@@ -2733,10 +2736,12 @@ internal fun NativeSearchField(
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
             .putExtra(RecognizerIntent.EXTRA_PROMPT, placeholder)
     }
+    // The bottom search capsule already draws its own glass.
+    val shape = RoundedCornerShape(28.dp)
     Surface(
-        modifier = modifier.height(56.dp),
-        shape = RoundedCornerShape(28.dp),
-        color = if (embedded) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        modifier = modifier.height(56.dp).then(if (embedded) Modifier else Modifier.glassSurface(shape)),
+        shape = shape,
+        color = if (embedded || glassEnabled) Color.Transparent else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
         tonalElevation = 2.dp,
     ) {
         Row(

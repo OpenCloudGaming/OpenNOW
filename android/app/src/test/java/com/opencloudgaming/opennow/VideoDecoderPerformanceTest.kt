@@ -3,6 +3,7 @@ package com.opencloudgaming.opennow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.webrtc.EncodedImage
@@ -46,6 +47,29 @@ class VideoDecoderPerformanceTest {
     }
 
     @Test
+    fun lowFpsTvHardwareUsesStartupCleanupWithoutTuning() {
+        val hardware = fakeDecoder()
+        for (fps in listOf(30, 59)) {
+            val guarded = protectLowFpsTvDecoder(hardware, hardware, fps, androidTv = true)
+            assertTrue(guarded is LowLatencyVideoDecoder)
+            assertEquals("test+opennow-untuned", guarded?.implementationName)
+        }
+    }
+
+    @Test
+    fun lowFpsTvCleanupLeavesPhonesFallbacksAndSixtyFpsBypassAlone() {
+        val hardware = fakeDecoder()
+        val fallback = fakeDecoder()
+        assertSame(hardware, protectLowFpsTvDecoder(hardware, hardware, 30, androidTv = false))
+        assertSame(fallback, protectLowFpsTvDecoder(fallback, hardware, 30, androidTv = true))
+        assertSame(fallback, protectLowFpsTvDecoder(fallback, null, 30, androidTv = true))
+        assertNull(protectLowFpsTvDecoder(null, null, 30, androidTv = true))
+        for (fps in listOf(60, 120, 240)) {
+            assertSame(hardware, protectLowFpsTvDecoder(hardware, hardware, fps, androidTv = true))
+        }
+    }
+
+    @Test
     fun mediaTekSiblingSelectionRespectsAvailabilityAndUntunedRetry() {
         for (type in listOf("avc", "hevc", "av1")) {
             val base = "c2.mtk.$type.decoder"
@@ -71,33 +95,46 @@ class VideoDecoderPerformanceTest {
     @Test
     fun mediaTekStandardLowLatencyRequiresAdvertisedSupportAtSixtyFps() {
         assertTrue(
-            shouldEnableMediaTekStandardLowLatency(
+            shouldEnableStandardLowLatency(
                 decoderImplementationName = "c2.mtk.avc.decoder",
                 requestedFps = 60,
                 featureAdvertised = true,
             ),
         )
         assertFalse(
-            shouldEnableMediaTekStandardLowLatency(
+            shouldEnableStandardLowLatency(
                 decoderImplementationName = "c2.mtk.avc.decoder",
                 requestedFps = 30,
                 featureAdvertised = true,
             ),
         )
         assertFalse(
-            shouldEnableMediaTekStandardLowLatency(
+            shouldEnableStandardLowLatency(
                 decoderImplementationName = "c2.mtk.hevc.decoder",
                 requestedFps = 60,
                 featureAdvertised = false,
             ),
         )
         assertFalse(
-            shouldEnableMediaTekStandardLowLatency(
+            shouldEnableStandardLowLatency(
                 decoderImplementationName = "c2.qti.avc.decoder",
                 requestedFps = 60,
                 featureAdvertised = true,
             ),
         )
+    }
+
+    @Test
+    fun onlyAdvertisedExynosAvcAndHevcGetThePlatformHint() {
+        for (name in listOf("c2.exynos.h264.decoder", "C2.EXYNOS.HEVC.DECODER")) {
+            assertTrue(shouldEnableStandardLowLatency(name, 60, true))
+            assertTrue(shouldEnableStandardLowLatency(name, 120, true))
+            assertFalse(shouldEnableStandardLowLatency(name, 30, true))
+            assertFalse(shouldEnableStandardLowLatency(name, 60, false))
+        }
+        assertFalse(shouldEnableStandardLowLatency("c2.exynos.av1.decoder", 60, true))
+        assertFalse(shouldEnableStandardLowLatency("c2.exynos.h264.decoder.secure", 60, true))
+        assertFalse(shouldEnableStandardLowLatency(null, 60, true))
     }
 
     @Test

@@ -428,10 +428,11 @@ internal fun ControlSection(
         content()
     }
     if (style.usesCard) {
+        val shape = RoundedCornerShape(SETTINGS_ROW_RADIUS)
         Card(
-            modifier = modifier.fillMaxWidth(),
+            modifier = modifier.fillMaxWidth().glassEdge(shape),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(SETTINGS_ROW_RADIUS),
+            shape = shape,
         ) {
             Column(
                 Modifier.fillMaxWidth().padding(14.dp),

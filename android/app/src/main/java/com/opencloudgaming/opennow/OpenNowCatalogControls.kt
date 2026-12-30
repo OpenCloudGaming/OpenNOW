@@ -44,14 +44,11 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -165,7 +162,7 @@ internal fun SortPicker(
             cornerRadius = 999.dp,
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        OpenNowDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             labels.forEach { option ->
                 DropdownMenuItem(
                     text = {
@@ -285,10 +282,7 @@ internal fun FilterMenu(
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
         if (expanded) {
-            val dialogShape = RoundedCornerShape(28.dp)
-            AlertDialog(
-                modifier = Modifier.glassSurface(dialogShape),
-                containerColor = if (glassEnabled) Color(0x9920272e) else AlertDialogDefaults.containerColor,
+            OpenNowAlertDialog(
                 onDismissRequest = { expanded = false },
                 title = {
                     Text(
@@ -405,10 +399,7 @@ internal fun CatalogSortFilterMenu(
             cinemaEffectEnabled = LocalAbsoluteCinemaEverywhere.current,
         )
         if (expanded) {
-            val dialogShape = RoundedCornerShape(28.dp)
-            AlertDialog(
-                modifier = Modifier.glassSurface(dialogShape),
-                containerColor = if (glassEnabled) Color(0x9920272e) else AlertDialogDefaults.containerColor,
+            OpenNowAlertDialog(
                 onDismissRequest = { expanded = false },
                 title = {
                     Text(
@@ -631,7 +622,7 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
     }
 
     pendingHigherPingLaunch?.let { zoneId ->
-        AlertDialog(
+        OpenNowAlertDialog(
             onDismissRequest = {
                 dismissHigherPingWarning = false
                 pendingHigherPingLaunch = null
@@ -1109,7 +1100,7 @@ internal fun ProviderPicker(
                 Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
             },
         )
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        OpenNowDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             providers.forEach { provider ->
                 DropdownMenuItem(
                     text = { Text(provider.displayName) },

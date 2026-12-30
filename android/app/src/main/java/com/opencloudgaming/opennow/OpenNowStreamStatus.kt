@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ButtonDefaults
@@ -81,7 +80,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -100,6 +101,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -148,7 +150,7 @@ internal fun StreamKeyboardBar(
         // imePadding on the parent keeps this single compact row directly above the system IME.
         shape = RoundedCornerShape(topStart = OpenNowRadius.lg, topEnd = OpenNowRadius.lg),
         color = OpenNowPalette.PanelOverVideo,
-        border = BorderStroke(1.dp, OpenNowPalette.PanelHairline),
+        border = streamPanelBorder(hairline = true),
         tonalElevation = 8.dp,
     ) {
         Row(
@@ -221,7 +223,7 @@ internal fun StreamKeyboardBar(
         }
     }
     if (clearConfirmationOpen) {
-        AlertDialog(
+        OpenNowAlertDialog(
             onDismissRequest = { clearConfirmationOpen = false },
             title = { Text(stringResource(R.string.stream_keyboard_clear_confirm_title)) },
             text = {
@@ -288,8 +290,10 @@ internal fun StreamStatsPill(
     appearance: OverlayAppearance = OverlayAppearance(),
     preview: Boolean = false,
 ) {
-    val visibleMetrics = metrics.forDevice(rememberDeviceHasBattery())
-    if (visibleMetrics.enabledCount() == 0 && !keyboardButtonEnabled && onTouchControlsToggle == null) return
+    val hasBattery = rememberDeviceHasBattery()
+    val visibleMetrics = remember(metrics, hasBattery) { metrics.forDevice(hasBattery) }
+    val hasMetrics = remember(visibleMetrics) { visibleMetrics.enabledCount() != 0 }
+    if (!hasMetrics && !keyboardButtonEnabled && onTouchControlsToggle == null) return
     val detailed = style == StreamStatsStyle.Detailed
     val vertical = style == StreamStatsStyle.Vertical
     val badge = style == StreamStatsStyle.Badge
@@ -322,17 +326,21 @@ internal fun StreamStatsPill(
         }
     }
     val typography = MaterialTheme.typography
-    val text = typography.labelSmall.copy(
-        fontSize = typography.labelSmall.fontSize * appearance.textScale,
-        lineHeight = typography.labelSmall.lineHeight * appearance.textScale,
-        shadow = if (appearance.shadow) Shadow(Color.Black, androidx.compose.ui.geometry.Offset(1f, 2f), 4f) else null,
-    )
-    MaterialTheme(typography = typography.copy(labelSmall = text)) {
+    // Incoming stats change frequently, but the HUD font and shadow usually stay fixed.
+    val overlayTypography = remember(typography, appearance.textScale, appearance.shadow) {
+        typography.copy(labelSmall = typography.labelSmall.copy(
+            fontSize = typography.labelSmall.fontSize * appearance.textScale,
+            lineHeight = typography.labelSmall.lineHeight * appearance.textScale,
+            shadow = if (appearance.shadow) Shadow(Color.Black, androidx.compose.ui.geometry.Offset(1f, 2f), 4f) else null,
+        ))
+    }
+    MaterialTheme(typography = overlayTypography) {
         Surface(
             modifier = modifier.alpha(appearance.opacity).padding(if (badge) 4.dp else OpenNowSpacing.sm)
                 .widthIn(max = if (detailed) 300.dp else 720.dp),
             shape = RoundedCornerShape(if (badge) 8.dp else if (compact && !metrics.hasDlss) 20.dp else OpenNowRadius.lg),
             color = Panel.copy(alpha = backgroundAlpha),
+            border = if (glassEnabled && backgroundAlpha > 0f) glassRim(opacity = backgroundAlpha) else null,
             tonalElevation = 0.dp,
         ) {
             Column(Modifier.padding(horizontal = if (badge) 6.dp else OpenNowSpacing.md,
@@ -939,7 +947,8 @@ internal fun InitialStreamConnectionOverlay(
             modifier = Modifier
                 .fillMaxWidth(cardWidthFraction)
                 .widthIn(max = 560.dp),
-            shape = RoundedCornerShape(22.dp),
+            shape = streamPanelShape(22.dp),
+            border = streamPanelBorder(),
             color = Panel.copy(alpha = 0.96f),
             contentColor = TextPrimary,
             tonalElevation = 10.dp,
@@ -999,8 +1008,7 @@ internal fun StreamExitConfirmation(
 ) {
     val keepPlayingFocusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        delay(80)
-        runCatching { keepPlayingFocusRequester.requestFocus() }
+        requestFocusWithRetry(keepPlayingFocusRequester)
     }
     val scrimInteraction = remember { MutableInteractionSource() }
     Box(
@@ -1010,8 +1018,8 @@ internal fun StreamExitConfirmation(
             // "Exit Stream" also lands in the game underneath.
             .streamTouchPassthrough(PASSTHROUGH_ID_EXIT, inflate = 0.dp)
             .background(OpenNowPalette.StreamScrim)
-            // indication = null: a full-screen ripple is wrong, and without its own interaction
-            // source the scrim competes with the two buttons for D-pad focus.
+            // Outside taps still dismiss. The scrim must never take focus from a TV action.
+            .focusProperties { canFocus = false }
             .clickable(
                 interactionSource = scrimInteraction,
                 indication = null,
@@ -1019,21 +1027,15 @@ internal fun StreamExitConfirmation(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
+        StreamPanelSurface(
             modifier = modifier
                 .padding(OpenNowSpacing.xl)
-                .fillMaxWidth()
-                // Unbounded fillMaxWidth made this enormous on a tablet or TV.
-                .widthIn(max = 440.dp),
-            // Same radius as the controls panel, so the two overlays read as one family.
-            shape = RoundedCornerShape(OpenNowRadius.lg + 2.dp),
-            color = OpenNowPalette.PanelOverVideo,
-            contentColor = TextPrimary,
-            border = BorderStroke(1.dp, OpenNowPalette.PanelHairline),
-            tonalElevation = 8.dp,
-        ) {
+                .widthIn(max = 440.dp)
+                .fillMaxWidth(),
+            elevation = 8.dp,
+        ) { fill ->
             Column(
-                Modifier.padding(OpenNowSpacing.lg + 2.dp),
+                fill.verticalScroll(rememberScrollState()).padding(OpenNowSpacing.lg + 2.dp),
                 verticalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
             ) {
                 Text(
@@ -1049,25 +1051,37 @@ internal fun StreamExitConfirmation(
                     color = TextMuted,
                     style = MaterialTheme.typography.bodySmall,
                 )
+                // Let translated labels wrap without constraining their intrinsic height.
+                val actionPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                val showFocus = LocalControllerFocusEnabled.current
+                var keepFocused by remember { mutableStateOf(false) }
+                var exitFocused by remember { mutableStateOf(false) }
+                val focusRing = BorderStroke(2.dp, TextPrimary)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.md),
-                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().lockedFocusGroup(),
                 ) {
                     OutlinedButton(
                         onClick = onKeepPlaying,
                         modifier = Modifier
                             .weight(1f)
-                            .focusRequester(keepPlayingFocusRequester),
-                    ) { Text(stringResource(R.string.stream_exit_keep_playing), maxLines = 1) }
+                            .focusRequester(keepPlayingFocusRequester)
+                            .onFocusChanged { keepFocused = it.isFocused },
+                        border = if (showFocus && keepFocused) focusRing else ButtonDefaults.outlinedButtonBorder(),
+                        contentPadding = actionPadding,
+                    ) { Text(stringResource(R.string.stream_exit_keep_playing), Modifier.fillMaxWidth(), textAlign = TextAlign.Center) }
                     Button(
                         onClick = onExit,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).onFocusChanged { exitFocused = it.isFocused },
+                        border = if (showFocus && exitFocused) focusRing else null,
+                        contentPadding = actionPadding,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = OpenNowPalette.AccentSwitchRed,
                             contentColor = OpenNowPalette.OnAccent,
                         ),
                     ) {
-                        Text(stringResource(R.string.stream_exit_confirm), maxLines = 1)
+                        Text(stringResource(R.string.stream_exit_confirm), Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                     }
                 }
             }

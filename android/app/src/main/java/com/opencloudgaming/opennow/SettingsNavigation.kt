@@ -202,7 +202,10 @@ internal fun SettingsNavigation(
             }
         }
         Column(
-            modifier = if (rail) Modifier.weight(1f).verticalScroll(rememberScrollState())
+            modifier = if (rail) Modifier.weight(1f)
+                .glassSectionPanel()
+                .verticalScroll(rememberScrollState())
+                .padding(if (glassEnabled) 6.dp else 0.dp)
                 .padding(bottom = 16.dp) else Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(if (rail) 6.dp else 14.dp),
         ) {

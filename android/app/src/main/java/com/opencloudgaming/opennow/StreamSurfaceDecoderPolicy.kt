@@ -66,7 +66,7 @@ internal fun sdrSurfaceDecoderConfiguration(
     val useStandard = if (name == preferredName) {
         standardLowLatency
     } else {
-        shouldEnableMediaTekStandardLowLatency(name, fps, supportsStandardLowLatencyDecoder(name, mime))
+        shouldEnableStandardLowLatency(name, fps, supportsStandardLowLatencyDecoder(name, mime))
     }
     val format = MediaFormat.createVideoFormat(mime, width, height).apply {
         // Stream FPS is not capped to the display rate. 120/240/360 retain their exact hint.

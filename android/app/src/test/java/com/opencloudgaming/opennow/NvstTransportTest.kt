@@ -7,7 +7,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NvstTransportTest {
-    @Test fun nativeBitrateStartsAtSelectedCeilingAndPreservesCustomFloor() {
+    @Test fun nativeBitrateRampsOnlyForDynamicSessionsAndPreservesCustomFloor() {
         val session = SessionInfo("seat", 2, serverIp = "", signalingServer = "", signalingUrl = "")
         for (resolution in listOf("2560x1440", "3840x2160")) {
             for (custom in listOf(false, true)) {
@@ -16,13 +16,16 @@ class NvstTransportTest {
                     experimentalDynamicMinimumBitrateMbps = 60)
                 val context = OpenNowJson.parseToJsonElement(nvstSessionContext(session, settings)).jsonObject
                 val policy = context.getValue("settings").jsonObject.getValue("networkAdaptation").jsonObject
-                assertEquals(100_000, policy.getValue("initialBitrateKbps").jsonPrimitive.int)
+                assertEquals(if (custom) 60_000 else 100_000, policy.getValue("initialBitrateKbps").jsonPrimitive.int)
                 assertEquals(if (custom) 60_000 else 5_000, policy.getValue("minimumBitrateKbps").jsonPrimitive.int)
                 assertEquals(if (custom) 1 else 0, policy.getValue("dynamicStreamingMode").jsonPrimitive.int)
                 // WebRTC retains its independent startup ramp.
                 if (!custom) assertEquals(25_000, StreamNetworkAdaptation.bitrateRange(settings).initialKbps)
             }
         }
+        val ramp = StreamNetworkAdaptation.nvstBitrateRange(StreamSettings(maxBitrateMbps = 100,
+            experimentalDynamicNetworkAdjustment = true, experimentalDynamicMinimumBitrateMbps = 2))
+        assertEquals(StreamBitrateRange(2_000, 25_000, 100_000), ramp)
         val clamped = StreamNetworkAdaptation.nvstBitrateRange(StreamSettings(maxBitrateMbps = 3,
             experimentalDynamicNetworkAdjustment = true, experimentalDynamicMinimumBitrateMbps = 60))
         assertEquals(StreamBitrateRange(3_000, 3_000, 3_000), clamped)

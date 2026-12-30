@@ -18,7 +18,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -285,7 +284,7 @@ internal fun ChoiceMenuRow(
                     verticalInset = 4.dp,
                 )
             }
-            DropdownMenu(expanded = enabled && expanded, onDismissRequest = { expanded = false }) {
+            OpenNowDropdownMenu(expanded = enabled && expanded, onDismissRequest = { expanded = false }) {
                 val initialFocus = remember { FocusRequester() }
                 val selected = options.firstOrNull {
                     it.enabled && (if (selectedValue == null) it.label == selectedLabel else it.value == selectedValue)
