@@ -3993,7 +3993,8 @@
     "resolutionSuperUltrawide": "32:9 SUPERULTRAPANORAMICZNY",
     "superUltrawide": "Superultrapanoramiczny",
     "dropdownPick": "ENTER  Wybierz",
-    "dropdownCancel": "ESC  Anuluj"
+    "dropdownCancel": "ESC  Anuluj",
+    "privacy": "Prywatność"
   },
   "shortcutEditor": {
     "s_n_is_already_used_by_n": "Skrót %1 jest już przypisany do działania %2.",
@@ -4245,7 +4246,8 @@
     "exactStreamSizeUpDownToBrowseAToPick": "Dokładna rozdzielczość strumienia · góra/dół: przeglądaj, A: wybierz",
     "keyboardBindingsForStreamControlsForReferenceOnlyOnA": "Przypisania klawiszy do sterowania strumieniem, tylko do wglądu. Jeśli używasz kontrolera, korzystaj z działań opisanych w tym przewodniku. Przypisania możesz zmienić w ustawieniach poza sesją.",
     "savesToMedia": "Zapis w sekcji Multimedia",
-    "showOnStream": "Pokaż na strumieniu"
+    "showOnStream": "Pokaż na strumieniu",
+    "notNow": "Nie teraz"
   },
   "gameModeLaunch": {
     "startingGameMode": "Uruchamianie trybu gry",
@@ -4513,6 +4515,7 @@
     "copied": "Skopiowano",
     "copyErrorCode": "Skopiuj kod błędu",
     "errorCodeCopied": "Skopiowano kod błędu",
-    "copyCode": "Skopiuj kod"
+    "copyCode": "Skopiuj kod",
+    "dismiss": "Zamknij"
   }
 }
