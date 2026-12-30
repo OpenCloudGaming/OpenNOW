@@ -2,12 +2,15 @@ package com.opencloudgaming.opennow.xbox
 
 import com.opencloudgaming.opennow.gameMembershipRequirement
 import com.opencloudgaming.opennow.hasPremiumMembershipMarker
+import com.opencloudgaming.opennow.isGameInLibrary
+import com.opencloudgaming.opennow.xbox.api.XCloudApiClient
 import com.opencloudgaming.opennow.xbox.api.XCloudApiClient.ProductMeta
 import com.opencloudgaming.opennow.xbox.api.XboxTitleEntry
 import com.opencloudgaming.opennow.xbox.api.mergeXboxTitles
 import com.opencloudgaming.opennow.xbox.api.xboxAccountTitles
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -17,6 +20,31 @@ class XboxCatalogTest {
         description = null, longDescription = null, screenshots = emptyList(), rating = null,
         cloudId = id, programs = programs.toSet(),
     )
+
+    @Test fun myGamesUsesCurrentAccountFlagsAndKeepsRecentTrialsInTheStoreOnly() {
+        val api = XCloudApiClient()
+        val catalog = api.extractTitleEntries(JSONObject("""{"results":[
+            {"titleId":"trial","details":{"productId":"T","hasEntitlement":false,"canAddToLibrary":true}},
+            {"titleId":"owned","details":{"productId":"A","hasEntitlement":true}},
+            {"titleId":"old","details":{"productId":"B"}},
+            {"titleId":"library","details":{"productId":"B","hasEntitlement":false,"inLibrary":true}},
+            {"titleId":"other","libraryStatus":"InLibrary","details":{"productId":"C"}},
+            {"titleId":"absent","details":{"productId":"D","libraryStatus":"NotInLibrary"}}
+        ]}"""))
+        val history = api.extractTitleEntries(JSONObject("""{"results":[
+            {"titleId":"expired","details":{"productId":"t","hasEntitlement":true}},
+            {"titleId":"gone","inLibrary":true,"details":{"productId":"G"}},
+            {"titleId":"stale","details":{"productId":"b","inLibrary":false}}
+        ]}"""))
+        val account = xboxAccountTitles(catalog, history)
+        val titles = mergeXboxTitles(account, emptySet(), account.keys.associateWith { product(it, "BYOG") })
+        assertEquals(listOf("trial", "gone", "library"), titles.filter { it.isRecent }.map { it.titleId })
+        assertEquals(listOf("B", "A", "C"), titles.filter { isGameInLibrary(it.asGame()) }.map { it.productId })
+        assertEquals(listOf("T", "G", "D"), titles.filter { it.premium }.map { it.productId })
+
+        val customized = titles.map { it.asGame(added = setOf("xbox:T"), removed = setOf("xbox:B")) }
+        assertEquals(listOf("xbox:T", "xbox:A", "xbox:C"), customized.filter(::isGameInLibrary).map { it.id })
+    }
 
     @Test fun historyPinsGamesButCurrentAccountControlsLaunchAndAccess() {
         val current = XboxTitleEntry("new", "Z", false)
@@ -30,7 +58,8 @@ class XboxCatalogTest {
         assertEquals(listOf("new", "owned", "B"), titles.map { it.titleId })
         assertTrue(titles.first().isRecent)
         assertEquals(listOf(true, false, true), titles.map { it.premium })
-        val game = titles.first().asGame(inLibrary = true)
+        val game = titles.first().asGame(added = setOf("xbox:Z"))
+        assertTrue(isGameInLibrary(game))
         assertTrue(game.hasPremiumMembershipMarker())
         assertNull(gameMembershipRequirement(game, null, null))
     }

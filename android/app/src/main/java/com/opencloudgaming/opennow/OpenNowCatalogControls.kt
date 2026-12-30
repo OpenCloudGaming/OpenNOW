@@ -1214,12 +1214,11 @@ internal fun UrlImage(
 }
 
 @Composable
-internal fun LoadingShimmer(modifier: Modifier = Modifier) {
+internal fun LoadingShimmer(modifier: Modifier = Modifier, baseColor: Color = OpenNowPalette.ShimmerBase) {
     // Use the shared grid animation when available; the local fallback only runs while an
     // individual image placeholder is actually composed.
     // Using nullable avoids treating 0f (a valid animation start value) as "not provided".
     val animateLoading = LocalImageLoadingAnimationsEnabled.current && !LocalReduceMotion.current
-    val baseColor = OpenNowPalette.ShimmerBase
     if (!animateLoading) {
         Spacer(modifier = modifier.background(baseColor))
         return

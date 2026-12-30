@@ -172,10 +172,11 @@ internal fun SpaceUiScreen(
     val reduceMotion = LocalReduceForegroundMotion.current
     val context = LocalContext.current
     var backdropUrl by remember { mutableStateOf(game?.let { gameTvBannerImageUrl(context, it) }) }
-    LaunchedEffect(game?.id, reduceMotion, expanded) {
+    val lightweightTv = state.androidTvProfile && LocalLightweightUi.current
+    LaunchedEffect(game?.id, reduceMotion, expanded, lightweightTv) {
         if (expanded) { backdropUrl = null; return@LaunchedEffect }
         // Let fast D-pad traversal settle before starting another full-width artwork request.
-        if (!reduceMotion) delay(100)
+        if (lightweightTv) delay(250) else if (!reduceMotion) delay(100)
         backdropUrl = game?.let { gameTvBannerImageUrl(context, it) }
     }
     val family = rememberPhysicalControllerFamily(enabled = true)
@@ -278,6 +279,7 @@ internal fun SpaceUiScreen(
                 else SpaceNavigationTabs(state.page, pages, false, navigationRequester, onNavigate, Modifier.weight(1f), settingsEntryRequester,
                     iconsOnly = iconNavigation)
                 queueContent(compactQueue)
+                CloudPlaytimeLabel(state)
                 if (state.page != AppPage.Settings) {
                     SpaceControl(stringResource(R.string.nav_search), horizontalPadding = 12.dp, onClick = { searchOpen = !searchOpen }) {
                         Icon(Icons.Outlined.Search, null, Modifier.size(20.dp))

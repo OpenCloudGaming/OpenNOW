@@ -49,8 +49,10 @@ data class PartnerPresentation(
     val signingIn: Boolean = false,
     val signInProgress: Int? = null,
     val xboxRouting: XboxRouting = XboxRouting(),
+    val cloudPlaytime: CloudPlaytime? = null,
     val error: Int? = null,
     val store: List<GameInfo> = emptyList(),
+    val newlyAddedGames: List<GameInfo> = emptyList(),
     val library: List<GameInfo> = emptyList(),
     val search: String = "",
     val loading: Boolean = false,
@@ -76,6 +78,7 @@ internal interface PartnerIntegration {
     fun switchAway()
     fun signOut()
     fun refresh()
+    fun retryFailedCatalog() = Unit
     fun search(query: String)
     fun updateStreamSettings(settings: StreamSettings)
     fun selectGame(game: GameInfo?)
@@ -91,6 +94,9 @@ internal interface PartnerIntegration {
     fun releaseInput()
 
     @Composable
+    fun LaunchDialogs() = Unit
+
+    @Composable
     fun Stream(state: OpenNowUiState, viewModel: OpenNowViewModel)
 }
 
@@ -103,6 +109,7 @@ internal fun OpenNowUiState.withPartnerPresentation(partner: PartnerPresentation
         )
     }
 
+    val xbox = partner.account?.providerCode == XBOX_PROVIDER_CODE
     val streaming = partner.streamStatus != "idle"
     val minimized = partner.streamStatus == "queue" && partner.launch?.minimized == true
     return copy(
@@ -111,7 +118,7 @@ internal fun OpenNowUiState.withPartnerPresentation(partner: PartnerPresentation
         savedAccounts = savedAccounts + listOfNotNull(partner.account),
         page = if (streaming && !minimized) AppPage.Stream else page,
         settings = partner.configuredStreamSettings?.let { configured ->
-            val stream = if (partner.account?.providerCode == XBOX_PROVIDER_CODE) {
+            val stream = if (xbox) {
                 configured.withRecordingOptionsFrom(settings.stream)
             } else configured
             settings.copy(stream = stream, streamPreset = StreamPreset.Custom)
@@ -122,8 +129,11 @@ internal fun OpenNowUiState.withPartnerPresentation(partner: PartnerPresentation
         connectorActionStore = null,
         regions = emptyList(),
         games = partner.store,
-        newlyAddedGames = emptyList(),
+        newlyAddedGames = partner.newlyAddedGames,
         libraryGames = partner.library,
+        // A saved launcher filter (e.g. Steam) can otherwise hide every Xbox game.
+        libraryFilterIds = if (xbox) xboxLibraryFilterIds else libraryFilterIds,
+        librarySearch = if (xbox) xboxLibrarySearch else librarySearch,
         queuedGameKeys = emptyList(),
         dismissedContinuePlaying = emptyMap(),
         catalogResult = CatalogBrowseResult(partner.store, searchQuery = partner.search),

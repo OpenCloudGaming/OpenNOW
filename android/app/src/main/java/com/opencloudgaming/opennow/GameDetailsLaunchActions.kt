@@ -3,6 +3,12 @@ package com.opencloudgaming.opennow
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 
+internal fun GameInfo.detailsPlayLabel(): Int = when {
+    xboxFreeOffer && partnerCode == XBOX_PROVIDER_CODE -> R.string.xbox_get_free_game
+    requiresMembershipUpgrade() -> R.string.catalog_upgrade_to_play
+    else -> R.string.action_play
+}
+
 /** One launch gate for every game-details presentation, including the experimental console hub. */
 @Composable
 internal fun rememberGameDetailsLaunchActions(

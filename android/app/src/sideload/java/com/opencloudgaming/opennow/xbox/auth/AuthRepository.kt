@@ -58,17 +58,25 @@ internal fun XboxRouting.cloudLoginRequest(offering: String) = Request.Builder()
     .header("x-gssv-client", "XboxComBrowser")
     .apply { country.address?.let { header("X-Forwarded-For", it) } }
 
-internal data class XCloudSessionAuth(
+internal enum class XboxService(val audience: String) {
+    ContentAccess("http://mp.microsoft.com/"),
+    Collections("http://licensing.xboxlive.com"),
+}
+
+internal class XCloudSessionAuth(
     val routing: XboxRouting,
     val gsToken: String,
     val host: String,
     val regions: List<CloudRegion>,
     val expiresAtMs: Long,
+    val offering: String,
+    val authorization: (XboxService) -> String,
 )
 
 internal class AuthRepository(context: Context, private val diagnostics: PartnerDiagnostics) {
     companion object {
         private const val XBOX_LIVE = "http://xboxlive.com"
+        private const val STREAMING = "http://gssv.xboxlive.com/"
         private const val CLIENT_ID = "1f907974-e22b-4810-a9de-d9647380c97e"
         private const val SCOPE = "xboxlive.signin openid profile offline_access"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -84,6 +92,16 @@ internal class AuthRepository(context: Context, private val diagnostics: Partner
         set(value) { prefs.edit().putBoolean("active", value).apply() }
 
     fun hasSavedRefreshToken() = prefs.contains("refresh")
+
+    // The UI's "xbox:me" ID is shared by every login. Scope cached ownership to the saved
+    // credentials without storing a token or an Xbox identifier in the catalog.
+    fun catalogScope(): String? {
+        if (!hasSavedRefreshToken()) return null
+        return prefs.getString("catalogScope", null) ?: "xbox:${java.util.UUID.randomUUID()}".also {
+            prefs.edit().putString("catalogScope", it).apply()
+        }
+    }
+
     fun gamertag() = prefs.getString("tag", null)?.takeIf { it.isNotBlank() }
     fun gamerpic() = prefs.getString("gamerpic", null)
     private fun refreshToken(): String? {
@@ -284,15 +302,15 @@ internal class AuthRepository(context: Context, private val diagnostics: Partner
             runCatching { fetchProfile(userToken) }.getOrNull()
         }
         step = "xsts"
-        val streamingToken = authorize(userToken, "http://gssv.xboxlive.com/")
+        val streamingToken = authorize(userToken, STREAMING)
         val token = streamingToken.getString("Token")
         val result = try {
             step = "xgpuweb"
-            requestGsToken(token, "xgpuweb", routing)
+            requestGsToken(token, "xgpuweb", routing, userToken)
         } catch (error: IOException) {
             fallback(error)
             step = "xgpuwebf2p"
-            requestGsToken(token, "xgpuwebf2p", routing)
+            requestGsToken(token, "xgpuwebf2p", routing, userToken)
         }
         val identity = profile.await()
         coroutineContext.ensureActive()
@@ -321,7 +339,7 @@ internal class AuthRepository(context: Context, private val diagnostics: Partner
             .post(xstsPayload.toString().toRequestBody(JSON_MEDIA))
             .build()
         return http.newCall(xstsReq).apply {
-            if (audience == XBOX_LIVE) timeout().timeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            if (audience != STREAMING) timeout().timeout(5, java.util.concurrent.TimeUnit.SECONDS)
         }.execute().use { resp ->
             if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, resp.peekBody(16_384L).string())
             JSONObject(resp.body.string())
@@ -332,10 +350,10 @@ internal class AuthRepository(context: Context, private val diagnostics: Partner
         val web = authorize(userToken, XBOX_LIVE)
         val claims = web.userClaims()
         val fallback = XboxProfile(claims?.gamertag(), null)
-        val hash = claims?.optString("uhs")?.takeIf { it.isNotBlank() } ?: return fallback
+        val header = web.xblHeader() ?: return fallback
         val req = Request.Builder()
             .url("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag,GameDisplayName,GameDisplayPicRaw")
-            .header("Authorization", "XBL3.0 x=$hash;${web.getString("Token")}")
+            .header("Authorization", header)
             .header("x-xbl-contract-version", "3")
             .header("Accept", "application/json")
             .build()
@@ -355,7 +373,7 @@ internal class AuthRepository(context: Context, private val diagnostics: Partner
         }.getOrDefault(fallback)
     }
 
-    private fun requestGsToken(xstsToken: String, offering: String, routing: XboxRouting): XCloudSessionAuth {
+    private fun requestGsToken(xstsToken: String, offering: String, routing: XboxRouting, userToken: String): XCloudSessionAuth {
         val payload = JSONObject().apply {
             put("token", xstsToken)
             put("offeringId", offering)
@@ -392,12 +410,23 @@ internal class AuthRepository(context: Context, private val diagnostics: Partner
             return XCloudSessionAuth(
                 routing = routing,
                 gsToken = gsToken,
+                offering = offering,
+                // Keep service-specific tokens out of storage and off the sign-in critical path.
+                authorization = { service ->
+                    authorize(userToken, service.audience).xblHeader()
+                        ?: throw IOException("Missing Xbox service authorization")
+                },
                 host = chosenHost,
                 regions = regions,
                 expiresAtMs = System.currentTimeMillis() + durationSec * 1000L,
             )
         }
     }
+}
+
+private fun JSONObject.xblHeader(): String? {
+    val hash = userClaims()?.optString("uhs")?.takeIf { it.isNotBlank() } ?: return null
+    return "XBL3.0 x=$hash;${getString("Token")}"
 }
 
 private fun JSONObject.userClaims() = optJSONObject("DisplayClaims")?.optJSONArray("xui")?.optJSONObject(0)

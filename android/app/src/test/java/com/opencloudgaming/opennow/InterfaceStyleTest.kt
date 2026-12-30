@@ -5,6 +5,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class InterfaceStyleTest {
+    @Test fun lowMemoryTvsUseStaticFocusAndFasterTvsKeepNavigationAnimations() {
+        val gib = 1024L * 1024 * 1024
+        assertEquals(true, needsLightweightUi(false, 2 * gib, false, androidTv = true))
+        assertEquals(true, needsLightweightUi(true, 4 * gib, true, androidTv = true))
+        assertEquals(false, needsLightweightUi(false, 4 * gib, false, androidTv = true))
+        assertEquals(false, needsLightweightUi(false, 6 * gib, true, androidTv = true))
+    }
+
     @Test fun lowMemoryAnd32BitRuntimesAvoidExpensiveEffects() {
         val gib = 1024L * 1024 * 1024
         assertEquals(true, needsLightweightUi(false, 4 * gib, true))

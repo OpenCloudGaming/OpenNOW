@@ -30,8 +30,13 @@ object OpenNowMotion {
 val LocalReduceMotion = staticCompositionLocalOf { false }
 
 /**
- * User/system motion preference for foreground feedback such as controller focus and loading
- * indicators. Capability-based background throttling must not freeze these small indicators
- * on constrained TV devices.
+ * Foreground feedback follows the user/system preference except during streaming and on
+ * constrained TVs, where a persistent focus animation can keep the GPU busy even at idle.
+ * Keep focus visible and progress readable when motion is reduced.
  */
 val LocalReduceForegroundMotion = staticCompositionLocalOf { false }
+
+/** Loading feedback remains animated when only navigation effects are too expensive. */
+internal val LocalReduceProgressMotion = androidx.compose.runtime.compositionLocalWithComputedDefaultOf {
+    LocalReduceForegroundMotion.currentValue
+}

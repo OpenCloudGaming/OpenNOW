@@ -46,8 +46,10 @@ public class AndroidVideoDecoder {
     public VideoDecoder.Callback getCallback() { return callback; }
     public SurfaceTextureHelper getHelper() { return surfaceTextureHelper; }
 
-    public void deliverTextureFrame(SurfaceTextureHelper helper, int width, int height, int rotation) {
-        helper.setTextureSize(width, height);
-        helper.setFrameRotation(rotation);
+    private final MediaCodecWrapper codec = new MediaCodecWrapper();
+
+    public void deliverTextureFrame(int index, android.media.MediaCodec.BufferInfo info, int rotation, Integer time) {
+        surfaceTextureHelper.setTextureSize(1376, 640);
+        surfaceTextureHelper.setFrameRotation(rotation);
     }
 }

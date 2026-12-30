@@ -59,10 +59,15 @@ public class WebRtcTextureDeliveryTest {
     public void decoderActuallyUsesOptimizedEntryPoints() throws Exception {
         Class<?> decoder = instrument(WebRtcTextureDelivery.DECODER);
         Object instance = decoder.getConstructor().newInstance();
-        for (int i = 0; i < 60; i++) {
-            decoder.getMethod("deliverTextureFrame", type, int.class, int.class, int.class)
-                    .invoke(instance, helper, 1376, 640, 0);
-        }
+        decoder.getMethod("initDecode", VideoDecoder.Settings.class, VideoDecoder.Callback.class)
+                .invoke(instance, new VideoDecoder.Settings(1376, 640), new VideoDecoder.Callback() {});
+        helper = decoder.getMethod("getHelper").invoke(instance);
+        var deliver = decoder.getMethod("deliverTextureFrame", int.class, android.media.MediaCodec.BufferInfo.class,
+                int.class, Integer.class);
+        var info = new android.media.MediaCodec.BufferInfo();
+        deliver.invoke(instance, 7, info, 90, 16);
+        assertEquals(List.of(), requests());
+        for (int i = 0; i < 60; i++) deliver.invoke(instance, 8, info, 0, 16);
         assertEquals(List.of("size:1376x640", "rotation:0"), requests());
     }
 

@@ -10,15 +10,22 @@ import com.opencloudgaming.opennow.R
 import com.opencloudgaming.opennow.xbox.api.CloudTitle
 import com.opencloudgaming.opennow.xbox.api.XCloudApiClient
 import com.opencloudgaming.opennow.xbox.api.withXboxQueue
+import com.opencloudgaming.opennow.xbox.api.fetchFreeXboxOffer
+import com.opencloudgaming.opennow.xbox.api.fetchOwnedXboxGames
+import com.opencloudgaming.opennow.xbox.api.fetchXboxPlaytime
+import com.opencloudgaming.opennow.xbox.auth.XCloudSessionAuth
 import com.opencloudgaming.opennow.xbox.auth.AuthRepository
 import com.opencloudgaming.opennow.xbox.auth.XboxAuthAttempt
 import com.opencloudgaming.opennow.xbox.auth.XboxRegionUnavailable
+import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 
-internal fun CloudTitle.asGame(inLibrary: Boolean): GameInfo {
+internal fun CloudTitle.asGame(added: Set<String> = emptySet(), removed: Set<String> = emptySet()): GameInfo {
     val key = XBOX_GAME_PREFIX + productId
+    val inLibrary = key in added || (owned && key !in removed)
     return GameInfo(
         id = key, uuid = key, launchAppId = titleId, title = name,
         imageUrl = imageUrl.ifBlank { null }, genres = genres, tvBannerUrl = banner,
@@ -27,6 +34,10 @@ internal fun CloudTitle.asGame(inLibrary: Boolean): GameInfo {
         searchText = "$name $publisher Xbox".lowercase(),
         availableStores = listOf("XBOX"), isInLibrary = inLibrary,
         variants = listOf(GameVariant(key, "XBOX", librarySelected = inLibrary,
+            supportedControls = buildList {
+                if ("nativetouch" in inputTypes) add(SUPPORTED_CONTROL_TOUCHSCREEN)
+                if ("mkb" in inputTypes) add("MKB")
+            },
             libraryStatus = if (inLibrary) "IN_LIBRARY" else null)),
     )
 }
@@ -36,6 +47,28 @@ internal fun xboxSettings(settings: StreamSettings) = StreamSettings(
     maxBitrateMbps = settings.maxBitrateMbps.coerceIn(1, 150),
     colorQuality = ColorQuality.EightBit420,
 )
+
+@kotlinx.serialization.Serializable
+internal data class XboxCatalogSnapshot(
+    val titles: List<CloudTitle>,
+    val region: String,
+    val country: String,
+) {
+    fun matches(routing: XboxRouting) = region == routing.region.code && country == routing.country.code
+}
+
+private fun regionError(error: Exception): Int? = when {
+    error is XboxHttpFailure && error.invalidCountry -> R.string.xbox_invalid_country
+    error is XboxRegionUnavailable -> R.string.xbox_region_failed
+    else -> null
+}
+
+internal fun xboxCatalogError(error: Exception, hasGames: Boolean): Int? =
+    regionError(error) ?: when {
+        error is XboxHttpFailure && error.status == 403 -> R.string.xbox_access_denied
+        hasGames && error is IOException && isTransientXboxFailure(error) -> null
+        else -> R.string.boosteroid_catalog_failed
+    }
 
 internal class XboxController(
     application: Application,
@@ -49,13 +82,23 @@ internal class XboxController(
     private val auth = AuthRepository(application, diagnostics)
     private val prefs = application.getSharedPreferences("opennow_xbox_library", 0)
     private val api by lazy { XCloudApiClient() }
+    private val catalogCache = (application as OpenNowApplication).catalogCacheStore
+    private val offline = (application as OpenNowApplication).catalogConnectivity.offline
+    private var catalogRetryPending = false
+    private var catalogScope: String? = null
+    private var heroIndices = emptyList<Int>()
     private var loginJob: Job? = null
     private var libraryJob: Job? = null
+    private var playtimeJob: Job? = null
     private var detailsJob: Job? = null
     private val details = android.util.LruCache<String, XCloudApiClient.ProductMeta>(32)
     private var streamJob: Job? = null
     private var clearing: Job? = null
     private var games = emptyList<GameInfo>()
+    // Manual library pins and removals never establish or revoke a license.
+    private var ownedIds = emptySet<String>()
+    private var freeOfferId: String? = null
+    private var claim by mutableStateOf<XboxGameClaim?>(null)
     private var host: String? = null
     private var routing = savedRouting()
 
@@ -72,7 +115,20 @@ internal class XboxController(
     override fun selectXboxRouting(routing: XboxRouting) {
         if (busy) return
         libraryJob?.cancel()
+        playtimeJob?.cancel()
         host = null
+        if (this.routing != routing) {
+            detailsJob?.cancel()
+            freeOfferId = null
+            ownedIds = emptySet()
+            claim = null
+            games = emptyList()
+            heroIndices = emptyList()
+            presentation.update {
+                it.copy(store = emptyList(), library = emptyList(), newlyAddedGames = emptyList(),
+                    selectedGame = null, cloudPlaytime = null)
+            }
+        }
         this.routing = routing
         if (active) saveRouting(routing)
         presentation.update { it.copy(xboxRouting = routing) }
@@ -81,6 +137,11 @@ internal class XboxController(
     private var launch by mutableStateOf<XboxLaunch?>(null)
 
     init {
+        scope.launch {
+            offline.drop(1).collect { disconnected ->
+                if (!disconnected) retryFailedCatalog()
+            }
+        }
         if (auth.hasSavedRefreshToken()) {
             restore(auth.active)
             if (active) refresh()
@@ -104,12 +165,6 @@ internal class XboxController(
             active = selected, account = account(), xboxRouting = routing,
             configuredStreamSettings = xboxSettings(settings),
         )
-    }
-
-    private fun regionError(error: Exception): Int? = when {
-        error is XboxHttpFailure && error.invalidCountry -> R.string.xbox_invalid_country
-        error is XboxRegionUnavailable -> R.string.xbox_region_failed
-        else -> null
     }
 
     override fun signInOrSwitch() {
@@ -164,9 +219,13 @@ internal class XboxController(
 
     override fun switchAway() {
         if (streamJob != null) return
+        catalogRetryPending = false
         cancelSignIn()
         detailsJob?.cancel()
         libraryJob?.cancel()
+        playtimeJob?.cancel()
+        freeOfferId = null
+        claim = null
         auth.active = false
         presentation.update { it.copy(active = false, selectedGame = null, loading = false, error = null) }
     }
@@ -174,35 +233,92 @@ internal class XboxController(
     override fun signOut() {
         if (streamJob != null) return
         switchAway()
+        ownedIds = emptySet()
         games = emptyList()
+        heroIndices = emptyList()
+        val previousScope = catalogScope ?: auth.catalogScope()
+        catalogScope = null
         host = null
         routing = XboxRouting()
         prefs.edit().clear().apply()
         presentation.value = PartnerPresentation()
-        clearing = scope.launch { auth.clearAuth() }
+        clearing = scope.launch {
+            auth.clearAuth()
+            if (previousScope != null) withContext(Dispatchers.IO) { catalogCache.removePartnerCatalog(previousScope) }
+        }
+    }
+
+    override fun retryFailedCatalog() {
+        if (!catalogRetryPending || !active || busy || libraryJob?.isActive == true || offline.value) return
+        diagnostics.event("retrying failed catalog")
+        refresh()
     }
 
     override fun refresh() {
         if (!active || busy) return
+        catalogRetryPending = false
         libraryJob?.cancel()
+        playtimeJob?.cancel()
         presentation.update { it.copy(loading = true, error = null) }
         libraryJob = scope.launch {
             var authorized = false
             try {
-                val session = auth.credentials(routing)
+                val cacheKey = auth.catalogScope()
+                catalogScope = cacheKey
+                val route = routing
+                if (games.isEmpty() && cacheKey != null) {
+                    val cached = withContext(Dispatchers.IO) {
+                        catalogCache.loadPartnerCatalog(cacheKey, XboxCatalogSnapshot.serializer())
+                    }
+                    if (cached != null && cached.matches(route)) {
+                        publishTitles(cached.titles, pendingCollection = true)
+                        diagnostics.event("catalog restored titles=${games.size}")
+                    }
+                } else if (games.isNotEmpty()) {
+                    publish(pendingCollection = true)
+                }
+                val session = auth.credentials(route)
                 authorized = true
                 presentation.update { it.copy(account = account()) }
-                val catalog = api.fetchTitles(session.host, session.gsToken)
+                refreshPlaytime(session)
+                val owned = async {
+                    optionalAccountData("collections") { fetchOwnedXboxGames(session) }
+                }
+                val pinned = prefs.getStringSet("added", emptySet()).orEmpty()
+                    .mapTo(mutableSetOf()) { it.removePrefix(XBOX_GAME_PREFIX) }
+                val coldStart = games.isEmpty()
+                val catalog = api.fetchTitles(session.host, session.gsToken, pinned, allowPublicFallback = coldStart)
                 host = catalog.host.takeIf { session.routing.region == XboxRegion.Auto }
-                val added = prefs.getStringSet("added", emptySet()).orEmpty()
-                val removed = prefs.getStringSet("removed", emptySet()).orEmpty()
-                games = withContext(Dispatchers.Default) {
-                    catalog.titles.map {
-                        val key = XBOX_GAME_PREFIX + it.productId
-                        it.asGame(key in added || ((it.isRecent || it.entitled) && key !in removed))
+                suspend fun saveSnapshot(titles: List<CloudTitle>) {
+                    if (cacheKey == null) return
+                    withContext(Dispatchers.IO) {
+                        val snapshot = XboxCatalogSnapshot(titles, route.region.code, route.country.code)
+                        catalogCache.savePartnerCatalog(cacheKey, snapshot, XboxCatalogSnapshot.serializer())
                     }
                 }
-                publish()
+                // Publish the Store without waiting for a large collection to finish paging.
+                val published = !owned.isCompleted && coldStart
+                if (published) {
+                    publishTitles(catalog.titles, pendingCollection = true)
+                    // The user may start a game (and cancel this job) before ownership arrives.
+                    saveSnapshot(catalog.titles)
+                }
+                val ids = owned.await()
+                if (!coldStart && ids == null && games.any { it.isInLibrary }) {
+                    // A failed collection request is not evidence that the library was emptied.
+                    catalogRetryPending = true
+                    presentation.update { it.copy(loading = false) }
+                    return@launch
+                }
+                val titles = api.withOwnedGames(catalog.titles, ids.orEmpty())
+                if (published && titles === catalog.titles) {
+                    presentation.update { it.copy(loading = false) }
+                } else {
+                    publishTitles(titles)
+                }
+                // Do not replace a complete snapshot with an incomplete collection on transient failure.
+                if ((!published || titles !== catalog.titles) && (coldStart || ids != null)) saveSnapshot(titles)
+                diagnostics.event("catalog refreshed titles=${titles.size}")
             } catch (e: CancellationException) {
                 throw e
             } catch (error: Exception) {
@@ -212,16 +328,52 @@ internal class XboxController(
                     signOut()
                     presentation.update { it.copy(error = R.string.boosteroid_sign_in_expired) }
                 } else {
-                    val message = regionError(error) ?: R.string.boosteroid_catalog_failed
-                    presentation.update { it.copy(loading = false, error = message) }
+                    catalogRetryPending = error is IOException && isTransientXboxFailure(error)
+                    val message = xboxCatalogError(error, games.isNotEmpty())
+                    presentation.update { it.copy(loading = false, error = message ?: it.error) }
                 }
             }
         }
     }
 
-    private fun publish() {
+    private suspend fun publishTitles(titles: List<CloudTitle>, pendingCollection: Boolean = false) {
+        val added = prefs.getStringSet("added", emptySet()).orEmpty()
+        val removed = prefs.getStringSet("removed", emptySet()).orEmpty()
+        val (mapped, featured, owned) = withContext(Dispatchers.Default) {
+            val indices = titles.indices.filter { titles[it].newlyAddedRank != null }
+                .sortedBy { titles[it].newlyAddedRank }
+            val ownedProducts = titles.mapNotNullTo(hashSetOf()) { if (it.owned) it.productId else null }
+            Triple(titles.map { it.asGame(added, removed) }, indices, ownedProducts)
+        }
+        ownedIds = owned
+        games = mapped
+        heroIndices = featured
+        publish(pendingCollection)
+    }
+
+    private suspend fun <T> optionalAccountData(step: String, load: suspend () -> T): T? = try {
+        load()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (error: Exception) {
+        currentCoroutineContext().ensureActive()
+        diagnostics.failure(step, error)
+        null
+    }
+
+    private fun refreshPlaytime(session: XCloudSessionAuth? = null) {
+        playtimeJob?.cancel()
+        playtimeJob = scope.launch {
+            val balance = optionalAccountData("playtime") { fetchXboxPlaytime(session ?: auth.credentials(routing)) }
+            ensureActive()
+            presentation.update { it.copy(cloudPlaytime = balance) }
+        }
+    }
+
+    private fun publish(pendingCollection: Boolean = false) {
         presentation.update { state ->
-            state.copy(store = filtered(state.search), library = games.filter { it.isInLibrary }, loading = false,
+            state.copy(store = filtered(state.search), library = games.filter { it.isInLibrary }, loading = pendingCollection,
+                newlyAddedGames = heroIndices.map(games::get),
                 selectedGame = state.selectedGame?.let { old -> games.find { it.id == old.id }?.withDetails() })
         }
     }
@@ -235,8 +387,10 @@ internal class XboxController(
     }
 
     private fun GameInfo.withDetails(): GameInfo {
-        val meta = details[id] ?: return this
+        val offer = id == freeOfferId && id.removePrefix(XBOX_GAME_PREFIX) !in ownedIds
+        val meta = details[id] ?: return copy(xboxFreeOffer = offer)
         return copy(
+            xboxFreeOffer = offer,
             description = meta.description, longDescription = meta.longDescription,
             tvBannerUrl = meta.banner ?: tvBannerUrl ?: meta.screenshots.firstOrNull(), screenshotUrls = meta.screenshots,
             contentRatings = listOfNotNull(meta.rating),
@@ -245,15 +399,28 @@ internal class XboxController(
 
     override fun selectGame(game: GameInfo?) {
         detailsJob?.cancel()
+        freeOfferId = null
         val selected = game?.let { requested -> games.find { it.id == requested.id } }
         presentation.update { it.copy(selectedGame = selected?.withDetails()) }
-        if (selected == null || details[selected.id] != null) return
+        if (selected == null) return
+        val productId = selected.id.removePrefix(XBOX_GAME_PREFIX)
+        fun updateDetails() = presentation.update { screen ->
+            if (screen.selectedGame?.id != selected.id) screen
+            else screen.copy(selectedGame = screen.selectedGame.withDetails())
+        }
         detailsJob = scope.launch {
-            val meta = api.details(selected.id.removePrefix(XBOX_GAME_PREFIX)) ?: return@launch
-            details.put(selected.id, meta)
-            presentation.update { screen ->
-                if (screen.selectedGame?.id != selected.id) screen
-                else screen.copy(selectedGame = screen.selectedGame.withDetails())
+            if (productId !in ownedIds) launch {
+                if (optionalAccountData("store_offer") { fetchFreeXboxOffer(productId) } == true) {
+                    ensureActive()
+                    freeOfferId = selected.id
+                    updateDetails()
+                }
+            }
+            if (details[selected.id] == null) {
+                val meta = api.details(productId) ?: return@launch
+                ensureActive()
+                details.put(selected.id, meta)
+                updateDetails()
             }
         }
     }
@@ -264,10 +431,18 @@ internal class XboxController(
         val remove = if (installed) "removed" else "added"
         prefs.edit().putStringSet(add, prefs.getStringSet(add, emptySet()).orEmpty() + game.id)
             .putStringSet(remove, prefs.getStringSet(remove, emptySet()).orEmpty() - game.id).apply()
+        updateLibraryGame(game.id, installed)
+    }
+
+    private fun updateLibraryGame(id: String, installed: Boolean) {
         games = games.map {
-            if (it.id != game.id) it else it.copy(isInLibrary = installed, variants = it.variants.map { v ->
-                v.copy(librarySelected = installed, libraryStatus = if (installed) "IN_LIBRARY" else null)
-            })
+            if (it.id != id) it else it.copy(
+                isInLibrary = installed,
+                partnerPremiumMarker = it.partnerPremiumMarker && id.removePrefix(XBOX_GAME_PREFIX) !in ownedIds,
+                variants = it.variants.map { variant ->
+                    variant.copy(librarySelected = installed, libraryStatus = if (installed) "IN_LIBRARY" else null)
+                },
+            )
         }
         publish()
     }
@@ -281,13 +456,54 @@ internal class XboxController(
     }
 
     override fun play(game: GameInfo, settings: StreamSettings) {
-        if (!active || busy) return
+        if (!active || busy || claim != null) return
         val title = games.firstOrNull { it.id == game.id } ?: return
+        val productId = title.id.removePrefix(XBOX_GAME_PREFIX)
+        if (game.xboxFreeOffer && productId !in ownedIds) {
+            claim = XboxGameClaim(title, productId, settings)
+            return
+        }
+        startGame(title, settings, allowClaim = true)
+    }
+
+    @Composable
+    override fun LaunchDialogs() {
+        val pending = claim ?: return
+        fun launchGame(verified: Boolean) {
+            if (claim !== pending || !active || busy) return
+            claim = null
+            val id = pending.game.id
+            if (verified) {
+                // A catalog fetched before checkout must not replace this fresh result.
+                libraryJob?.cancel()
+                ownedIds = ownedIds + pending.productId
+                updateLibraryGame(id, id !in prefs.getStringSet("removed", emptySet()).orEmpty())
+            }
+            val title = games.firstOrNull { it.id == id } ?: return
+            startGame(title, pending.settings, allowClaim = false)
+        }
+        key(pending) {
+            XboxGameClaimDialog(
+                claim = pending,
+                library = {
+                    optionalAccountData("claim_ownership") {
+                        fetchOwnedXboxGames(auth.credentials(routing), untilProductId = pending.productId)
+                    }
+                },
+                onVerified = { launchGame(verified = true) },
+                onPlayAnyway = { launchGame(verified = false) },
+                onDismiss = { if (claim === pending) claim = null },
+            )
+        }
+    }
+
+    private fun startGame(title: GameInfo, settings: StreamSettings, allowClaim: Boolean) {
         val titleId = title.launchAppId ?: return
         val config = xboxSettings(settings)
         val (width, height) = streamResolutionPixels(config)
         detailsJob?.cancel()
         libraryJob?.cancel()
+        playtimeJob?.cancel()
         val gameLaunch = PartnerLaunch(title.withDetails())
         presentation.update {
             it.copy(selectedGame = null, loading = false, streamStatus = "queue", streamSettings = config, launch = gameLaunch)
@@ -342,9 +558,21 @@ internal class XboxController(
                 throw e
             } catch (error: Exception) {
                 step?.let { diagnostics.failure(it, error) }
-                failure = failure ?: regionError(error) ?: R.string.boosteroid_launch_failed
+                ensureActive()
+                // Quick play can skip details or beat the offer lookup. Only offer recovery
+                // for a rejected launch, never for a region, transport or decoder failure.
+                val productId = title.id.removePrefix(XBOX_GAME_PREFIX)
+                if (allowClaim && productId !in ownedIds && shouldCheckXboxOffer(step, error) &&
+                    optionalAccountData("store_offer") { fetchFreeXboxOffer(productId) } == true
+                ) {
+                    ensureActive()
+                    claim = XboxGameClaim(title, productId, settings)
+                } else {
+                    failure = failure ?: regionError(error) ?: R.string.boosteroid_launch_failed
+                }
             } finally {
                 streamJob = null
+                if (active && auth.hasSavedRefreshToken()) refreshPlaytime()
                 presentation.update { it.copy(streamStatus = "idle", launch = null, streamSettings = null, error = failure ?: it.error) }
                 if (!auth.hasSavedRefreshToken()) {
                     signOut()

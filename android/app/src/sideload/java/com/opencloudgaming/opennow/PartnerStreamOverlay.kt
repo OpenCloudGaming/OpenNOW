@@ -37,6 +37,10 @@ internal fun BoxScope.PartnerStreamOverlay(
     onExit: () -> Unit,
     controllerMouse: (() -> Unit)? = null,
     capture: StreamCaptureActions? = null,
+    keyboardAvailable: Boolean = !gameKey.startsWith(XBOX_GAME_PREFIX),
+    nativeTouch: Boolean = false,
+    setNativeTouch: ((Boolean) -> Unit)? = null,
+    timerRow: (@Composable () -> Unit)? = null,
 ) {
     val openMenu by rememberUpdatedState {
         if (overlay == null) {
@@ -58,10 +62,11 @@ internal fun BoxScope.PartnerStreamOverlay(
     }
     SideEffect { NativeStreamInputRouter.setStreamUiActive(overlay != null) }
     val xbox = gameKey.startsWith(XBOX_GAME_PREFIX)
-    val available = remember(xbox, tv) {
-        StreamStatusItem.entries.filter {
+    val statusItems = availableStreamStatusItems()
+    val available = remember(xbox, tv, keyboardAvailable, statusItems) {
+        statusItems.filter {
             when (it) {
-                StreamStatusItem.Keyboard -> !xbox
+                StreamStatusItem.Keyboard -> keyboardAvailable
                 StreamStatusItem.TouchControls -> !tv
                 StreamStatusItem.Latency -> xbox
                 StreamStatusItem.Server, StreamStatusItem.PacketLoss, StreamStatusItem.DlssFrameGeneration,
@@ -98,7 +103,7 @@ internal fun BoxScope.PartnerStreamOverlay(
                 streamStats = stats, streamSettings = stream, style = settings.streamStatsStyle,
                 metrics = metrics, sessionStartBatteryPercent = battery, sessionStartedAtMs = started,
                 sessionNowMs = now, backgroundAlpha = settings.streamStatsBackgroundAlpha(), serverLocation = null,
-                keyboardButtonEnabled = !xbox && !settings.hideStreamButtons,
+                keyboardButtonEnabled = keyboardAvailable && !settings.hideStreamButtons,
                 onKeyboardOpen = { if (!moving) show(PartnerOverlay.Keyboard) },
                 touchControlsHidden = !touchVisible,
                 onTouchControlsToggle = if (!tv && settings.showTouchControlsStatusButton) {
@@ -142,7 +147,15 @@ internal fun BoxScope.PartnerStreamOverlay(
                         ControlSwitchRow(label = stringResource(R.string.common_visible), checked = touchVisible,
                             onCheckedChange = { tone(); setTouchVisible(it) })
                     }
-                    item {
+                    if (setNativeTouch != null) item {
+                        ControlSwitchRow(label = stringResource(R.string.stream_input_use_native_touch),
+                            checked = nativeTouch, onCheckedChange = {
+                                tone()
+                                setNativeTouch(it)
+                                if (it && !touchVisible) setTouchVisible(true)
+                            })
+                    }
+                    if (!nativeTouch) item {
                         ControlActionRow(label = stringResource(R.string.controls_edit_layout),
                             actionLabel = stringResource(R.string.action_open), onClick = {
                                 tone()
@@ -150,13 +163,14 @@ internal fun BoxScope.PartnerStreamOverlay(
                                 show(PartnerOverlay.EditTouch)
                             })
                     }
-                    item {
+                    if (!nativeTouch) item {
                         val layouts = settings.gameTouchLayouts[gameKey]
                         val touch = settings.touchSettingsFor(layouts?.selected)
                         GameTouchLayoutPicker(gameKey, gameTitle, layouts, touch, !xbox && touch.keyboardModeEnabled, viewModel)
                     }
                 }
                 StreamControlsPage.Main -> {
+                    if (timerRow != null) item { timerRow() }
                     if (capture != null) item { StreamCaptureButtons(capture, tone) }
                     item {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(OpenNowSpacing.sm)) {
@@ -170,10 +184,16 @@ internal fun BoxScope.PartnerStreamOverlay(
                             StreamExitButton(Modifier.weight(1f)) { tone(); show(PartnerOverlay.ConfirmExit) }
                         }
                     }
+                    if (xbox && keyboardAvailable) item {
+                        ControlActionRow(label = stringResource(R.string.stream_panel_keyboard),
+                            actionLabel = stringResource(R.string.action_open),
+                            onClick = { tone(); show(PartnerOverlay.Keyboard) })
+                    }
                     if (!tv) item {
                         ControlNavigationRow(label = stringResource(R.string.controls_title),
                             onClick = { tone(); page = StreamControlsPage.TouchControls },
-                            value = onOffLabel(touchVisible))
+                            value = if (nativeTouch && touchVisible) stringResource(R.string.stream_input_use_native_touch)
+                                else onOffLabel(touchVisible))
                     }
                     item {
                         ControlSection(stringResource(R.string.stream_panel_section_display)) {

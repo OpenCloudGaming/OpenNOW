@@ -1,5 +1,9 @@
 package com.opencloudgaming.opennow.xbox.input
 
+import com.opencloudgaming.opennow.InputEncoder
+import com.opencloudgaming.opennow.TOUCH_COORDINATE_MAX
+import com.opencloudgaming.opennow.TouchPhase
+import com.opencloudgaming.opennow.TouchRecord
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
@@ -48,6 +52,8 @@ object InputPacketSerializer {
     const val REPORT_NONE = 0
     const val REPORT_METADATA = 1
     const val REPORT_GAMEPAD = 2
+    const val REPORT_POINTER = 4
+    const val REPORT_KEYBOARD = 64
     const val REPORT_CLIENT_METADATA = 8
     const val REPORT_SERVER_METADATA = 16
     const val REPORT_VIBRATION = 128
@@ -68,6 +74,71 @@ object InputPacketSerializer {
     const val BTN_LEFT_THUMB = 16384
     const val BTN_RIGHT_THUMB = 32768
 
+    // v8 outbound packets share a 14-byte header. The server only sends the report mask.
+    private fun packet(type: Int, sequence: Int, timestampMs: Double, payloadBytes: Int): ByteBuffer =
+        ByteBuffer.allocate(14 + payloadBytes).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(type.toShort()).putInt(sequence).putDouble(timestampMs)
+
+    internal fun parseServerDimensions(bytes: ByteArray): Pair<Int, Int>? {
+        if (bytes.size < 10 || bytes[0].toInt() and REPORT_SERVER_METADATA == 0) return null
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val height = buf.getInt(2)
+        val width = buf.getInt(6)
+        if (width !in 1..65535 || height !in 1..65535) return null
+        return width to height
+    }
+
+    internal fun buildPointerPacket(
+        sequence: Int, timestampMs: Double, records: List<TouchRecord>, width: Int, height: Int,
+        contacts: Array<TouchRecord?>? = null,
+    ): ByteArray {
+        val buf = packet(REPORT_POINTER, sequence, timestampMs, 2 + records.size * 20)
+        buf.put(1) // one simultaneous sample
+        buf.put(records.size.toByte())
+        fun pixel(value: Int, size: Int) =
+            (value * (size.toFloat() / TOUCH_COORDINATE_MAX)).roundToInt().coerceIn(0, size - 1)
+        for (event in records) {
+            // System cancellation has no position. Avoid dragging the finger to (0, 0) on release.
+            val record = if (event.phase == TouchPhase.CANCEL) contacts?.get(event.slot) ?: event else event
+            val action = when (event.phase) {
+                TouchPhase.DOWN -> 1
+                TouchPhase.MOVE -> 3
+                else -> 2 // Xbox has no separate cancel. Always release the contact.
+            }
+            contacts?.set(event.slot, if (action == 2) null else record)
+            buf.putShort((record.radiusY * 2).coerceIn(1, 65535).toShort())
+            buf.putShort((record.radiusX * 2).coerceIn(1, 65535).toShort())
+            buf.put(if (action == 2) 0 else 127) // default pointer pressure
+            buf.putShort(0) // twist
+            buf.putInt(record.slot + 1)
+            buf.putInt(pixel(record.x, width))
+            buf.putInt(pixel(record.y, height))
+            buf.put(action.toByte())
+        }
+        return buf.array()
+    }
+
+    internal fun buildKeyboardPacket(
+        sequence: Int, timestampMs: Double, keys: List<InputEncoder.TextKeySpec>,
+    ): ByteArray {
+        val count = 2 * (keys.size + keys.count { it.shift })
+        require(count in 1..255)
+        val buf = packet(REPORT_KEYBOARD, sequence, timestampMs, 1 + count * 3)
+        buf.put(count.toByte())
+        fun key(code: Int, pressed: Boolean) {
+            buf.put(2) // VKey
+            buf.put(if (pressed) 1 else 0)
+            buf.put(code.toByte())
+        }
+        for (spec in keys) {
+            if (spec.shift) key(0xa0, true)
+            key(spec.keycode, true)
+            key(spec.keycode, false)
+            if (spec.shift) key(0xa0, false)
+        }
+        return buf.array()
+    }
+
     /**
      * 15-byte ClientMetadata packet sent once when the `input` DataChannel opens.
      */
@@ -76,10 +147,7 @@ object InputPacketSerializer {
         timestampMs: Double,
         maxTouchpoints: Int = 0,
     ): ByteArray {
-        val buf = ByteBuffer.allocate(15).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putShort(REPORT_CLIENT_METADATA.toShort())
-        buf.putInt(sequence)
-        buf.putDouble(timestampMs)
+        val buf = packet(REPORT_CLIENT_METADATA, sequence, timestampMs, 1)
         buf.put(maxTouchpoints.toByte())
         return buf.array()
     }
@@ -92,11 +160,7 @@ object InputPacketSerializer {
         timestampMs: Double,
         frame: GamepadFrame,
     ): ByteArray {
-        val buf = ByteBuffer.allocate(14 + 1 + 23).order(ByteOrder.LITTLE_ENDIAN)
-        // 14-byte header
-        buf.putShort(REPORT_GAMEPAD.toShort())
-        buf.putInt(sequence)
-        buf.putDouble(timestampMs)
+        val buf = packet(REPORT_GAMEPAD, sequence, timestampMs, 1 + 23)
 
         // 1-byte gamepad frame count
         buf.put(1.toByte())

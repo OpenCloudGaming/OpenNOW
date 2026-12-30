@@ -24,6 +24,8 @@ import com.opencloudgaming.opennow.ui.controls.LocalControlSectionStyle
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
 
@@ -98,12 +100,22 @@ internal fun Modifier.spaceSafeContent(insets: WindowInsets = WindowInsets.displ
 @Composable
 internal fun SpaceSceneBackdrop(url: String?) {
     val reduceMotion = LocalReduceMotion.current
-    Box(Modifier.fillMaxSize().clipToBounds().background(SpaceInk)) {
-        Crossfade(url, animationSpec = tween(if (reduceMotion) 0 else if (LocalSpaceFastNavigation.current) 80 else 480), label = "space-scene") { image ->
-            if (image != null) UrlImage(image, Modifier.fillMaxSize().spaceArtworkArrival(image))
+    val lightweightTv = LocalLightweightUi.current && LocalTvLoadingProfile.current
+    // Cache the composited image and scrims while the remote moves focus or the spinner rotates.
+    val backdrop = if (lightweightTv && url != null) Modifier.graphicsLayer {
+        compositingStrategy = CompositingStrategy.Offscreen
+    } else Modifier
+    Box(Modifier.fillMaxSize().then(backdrop).clipToBounds().background(SpaceInk)) {
+        if (lightweightTv) {
+            if (url != null) UrlImage(url, Modifier.fillMaxSize())
+        } else {
+            Crossfade(url, animationSpec = tween(if (reduceMotion) 0 else if (LocalSpaceFastNavigation.current) 80 else 480), label = "space-scene") { image ->
+                if (image != null) UrlImage(image, Modifier.fillMaxSize().spaceArtworkArrival(image))
+            }
         }
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(SpaceInk.copy(alpha = .96f), SpaceInk.copy(alpha = .28f)))))
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(SpaceInk.copy(alpha = .36f), Color.Transparent, SpaceInk))))
+        if (lightweightTv) return@Box
         // Cached, static lighting gives unillustrated screens the same depth as game hubs.
         // No blur, particles, timers, or per-frame background work on phone/TV GPUs.
         Box(Modifier.fillMaxSize().drawWithCache {

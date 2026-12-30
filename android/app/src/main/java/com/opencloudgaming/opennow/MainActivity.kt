@@ -61,6 +61,7 @@ class MainActivity : ComponentActivity() {
     private var spaceUiAppearanceActive = false
     private var defaultLightStatusBars = false
     private var defaultLightNavigationBars = false
+    private val androidTvProfile by lazy { isAndroidTvProfile(this) }
     private var streamDisplayRefreshActive = false
     private var streamDisplayRefreshFps = 60
     private var streamSystemUiEnforcerJob: Job? = null
@@ -765,6 +766,7 @@ class MainActivity : ComponentActivity() {
                 supportedModes = supportedModes,
                 currentMode = currentMode,
                 requestedFps = requestedFps,
+                androidTvProfile = androidTvProfile,
             )
         } else {
             null

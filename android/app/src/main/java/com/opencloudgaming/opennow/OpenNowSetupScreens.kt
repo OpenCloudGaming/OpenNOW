@@ -1283,7 +1283,7 @@ private fun SetupPlayStep(
                         title = stringResource(R.string.stream_statusbar_items),
                         value = stringResource(
                             R.string.setup_play_status_items_selected,
-                            StreamStatusItem.entries.count { it.enabledIn(settings) },
+                            availableStreamStatusItems().count { it.enabledIn(settings) },
                         ),
                     )
                     SetupStreamStatusItems(
@@ -1608,7 +1608,7 @@ private val previewDlssStats = DlssRuntimeStats(
 @Composable
 private fun SetupFakeStatusLine(settings: AppSettings, expanded: Boolean) {
     val metrics = settings.streamStatsMetrics
-    val enabledItems = StreamStatusItem.entries.filter { it.enabledIn(settings) }
+    val enabledItems = availableStreamStatusItems().filter { it.enabledIn(settings) }
     val values = enabledItems.mapNotNull { item -> item.previewValueRes?.let { stringResource(it) } }
     val keyboardEnabled = StreamStatusItem.Keyboard.enabledIn(settings)
     val detailed = settings.streamStatsStyle == StreamStatsStyle.Detailed || settings.streamStatsStyle == StreamStatsStyle.Vertical
@@ -1776,7 +1776,7 @@ private fun SetupStreamStatusItems(
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalArrangement = Arrangement.spacedBy(gap),
         ) {
-            StreamStatusItem.entries.forEach { item ->
+            availableStreamStatusItems().forEach { item ->
                 val enabled = item.enabledIn(settings)
                 Surface(
                     modifier = Modifier

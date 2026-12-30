@@ -112,7 +112,8 @@ private fun SampleMonitor(settings: AppSettings, modifier: Modifier) {
 internal fun OverlaySettings(settings: AppSettings, search: String, update: (AppSettings) -> Unit) {
     var positioning by remember { mutableStateOf(false) }
     val appearance = settings.overlay
-    val enabled = StreamStatusItem.entries.any { it.enabledIn(settings) }
+    val available = availableStreamStatusItems()
+    val enabled = available.any { it.enabledIn(settings) }
     fun customize(next: OverlayAppearance) = update(settings.copy(overlay = next))
     if (positioning) {
         var draft by remember { mutableStateOf(settings) }
@@ -195,7 +196,7 @@ internal fun OverlaySettings(settings: AppSettings, search: String, update: (App
     }
     val primary = listOf(StreamStatusItem.Fps, StreamStatusItem.Ping, StreamStatusItem.PacketLoss,
         StreamStatusItem.Latency, StreamStatusItem.Bitrate, StreamStatusItem.Playtime)
-    val items = primary + (StreamStatusItem.entries - primary.toSet())
+    val items = primary + (available - primary.toSet())
     val labels = items.map { stringResource(it.labelRes) }
     SearchableSettingsSection(search, stringResource(R.string.overlay_metrics), "overlay", "stats", "fps", "dec", "jitter", *labels.toTypedArray()) {
         items.forEachIndexed { index, item ->

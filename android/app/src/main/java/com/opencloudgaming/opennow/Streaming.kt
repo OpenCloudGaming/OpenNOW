@@ -233,6 +233,8 @@ internal fun usesPlayStationRumbleCompatibility(
 internal fun virtualStickAxis(value: Float): Float =
     if (value.isFinite()) value.coerceIn(-1f, 1f) else 0f
 
+enum class StreamLossTrigger { Signaling, IceDisconnected, IceFailed, Nvst }
+
 class NativeStreamClient(
     context: Context,
     private val lowLatencyGameAudio: Boolean,
@@ -242,6 +244,7 @@ class NativeStreamClient(
     private val onFirstVideoFrameRendered: () -> Unit = {},
     private val onStats: (StreamRuntimeStats) -> Unit = {},
     private val onControllerMouseAssistChanged: (Boolean) -> Unit = {},
+    private val onStreamLoss: (String, StreamLossTrigger) -> Unit = { _, _ -> },
 ) : TouchOverlayInput {
     private val appContext = context.applicationContext
     private val wifiPerformance = StreamWifiPerformanceLock(appContext)
@@ -630,6 +633,7 @@ class NativeStreamClient(
                 OpenNowVideoDecoderFactory(
                     sharedContext = eglBase.eglBaseContext,
                     nativeLowLatencyDecoderEnabled = lowLatencyEnabled,
+                    androidTv = initialAndroidTvProfile,
                     requestedFps = { settings.fps },
                     hdrEnabled = { settings.hdrEnabled },
                     decoderSurface = { renderer?.decoderTarget },
@@ -2535,6 +2539,7 @@ class NativeStreamClient(
                                 } else if (nvstAttachmentRequiresResume(detail)) {
                                     requestSessionRecovery(detail, StreamSessionRecoveryMode.ResumeNvstAttachment)
                                 } else {
+                                    reportStreamLoss(StreamLossTrigger.Nvst)
                                     scheduleTransportReconnect("NVST attachment failed", SIGNALING_RECONNECT_DELAY_MS, generation)
                                 }
                             }
@@ -2665,10 +2670,16 @@ class NativeStreamClient(
         }
     }
 
+    private fun reportStreamLoss(trigger: StreamLossTrigger) {
+        if (!transportHasStableMedia || sessionRecoveryRequested) return
+        onStreamLoss(session?.sessionId ?: return, trigger)
+    }
+
     private fun handleSignalingFailure(reason: String, generation: Int) {
         val disposition = signalingFailureDisposition(reason)
         recordStreamDiagnostic("signaling failure disposition=$disposition reason=$reason")
         if (shouldPreserveMediaAfterSignalingFailure(disposition, lastIceState)) {
+            reportStreamLoss(StreamLossTrigger.Signaling)
             recordStreamDiagnostic("preserving active media transport ICE=${lastIceState?.name}")
             return
         }
@@ -3200,10 +3211,12 @@ class NativeStreamClient(
                     emitState("Streaming")
                 }
                 PeerConnection.IceConnectionState.DISCONNECTED -> {
+                    reportStreamLoss(StreamLossTrigger.IceDisconnected)
                     emitState("ICE_DISCONNECTED")
                     scheduleTransportReconnect("ICE disconnected", ICE_DISCONNECTED_GRACE_MS, generation)
                 }
                 PeerConnection.IceConnectionState.FAILED -> {
+                    reportStreamLoss(StreamLossTrigger.IceFailed)
                     emitState("ICE_FAILED")
                     scheduleTransportReconnect("ICE failed", ICE_FAILED_RECONNECT_DELAY_MS, generation)
                 }

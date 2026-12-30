@@ -128,7 +128,7 @@ internal fun SpaceGameHub(
                                         }
                                         Row(Modifier.fillMaxWidth().testTag("space-hub-actions"),
                                             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            SpaceControl(stringResource(if (game.requiresMembershipUpgrade()) R.string.catalog_upgrade_to_play else R.string.action_play),
+                                            SpaceControl(stringResource(game.detailsPlayLabel()),
                                                 Modifier.focusRequester(playRequester).spaceDetailsHeroAction().focusProperties { down = descriptionRequester }
                                                     .testTag("space-hub-play"), filled = true, minHeight = 52.dp,
                                                 onClick = { launch(GameDetailsLaunchAction.Play) })

@@ -3,6 +3,7 @@ package com.opencloudgaming.opennow
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import com.opencloudgaming.opennow.xbox.XboxKeyboardBar
 import com.opencloudgaming.opennow.xbox.XboxKeyboardDialog
 import com.opencloudgaming.opennow.xbox.input.XboxKeyboard
 import org.json.JSONObject
@@ -30,6 +31,20 @@ class XboxKeyboardInstrumentedTest {
             assertEquals("TransactionComplete", reply.getString("type"))
             assertEquals("a", reply.getString("id"))
             assertEquals("玉🎮xy", JSONObject(reply.getString("content")).getString("Text"))
+        }
+    }
+
+    @Test fun manualKeyboardSendsKeystrokesWithoutOpeningAnXboxTransaction() {
+        val sent = mutableListOf<List<InputEncoder.TextKeySpec>>()
+        compose.setContent {
+            XboxKeyboardBar(androidx.compose.ui.Modifier, send = { sent.add(it) }, close = {})
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextReplacement("Hi!")
+        field.performImeAction()
+        compose.runOnIdle {
+            assertEquals(listOf(72, 73, 49, 13), sent.single().map { it.keycode })
+            assertEquals(listOf(true, false, true, false), sent.single().map { it.shift })
         }
     }
 

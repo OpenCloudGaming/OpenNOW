@@ -3063,6 +3063,9 @@
                 "rightOffsetYDp": {
                     "type": "number"
                 },
+                "mouseTapToClick": {
+                    "type": "boolean"
+                },
                 "mouseDirectClick": {
                     "type": "boolean"
                 },

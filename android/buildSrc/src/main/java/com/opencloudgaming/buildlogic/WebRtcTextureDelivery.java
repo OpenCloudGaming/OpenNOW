@@ -22,6 +22,7 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
     private int rotationMethods;
     private int threadConstructors;
     private int helperInitializations;
+    private int textureGuards;
     private int contextComparisons;
 
     public WebRtcTextureDelivery(ClassVisitor next, String owner) {
@@ -48,6 +49,27 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
             return next;
         }
         return new MethodVisitor(ASM9, next) {
+            @Override
+            public void visitCode() {
+                super.visitCode();
+                if (owner.equals(DECODER) && name.equals("deliverTextureFrame")
+                        && desc.equals("(ILandroid/media/MediaCodec$BufferInfo;ILjava/lang/Integer;)V")) {
+                    // Before the metadata lock, while this output is still owned by the decoder.
+                    textureGuards++;
+                    Label deliver = new Label();
+                    super.visitVarInsn(ALOAD, 0);
+                    super.visitFieldInsn(GETFIELD, DECODER, "codec", "Lorg/webrtc/MediaCodecWrapper;");
+                    super.visitVarInsn(ILOAD, 1);
+                    super.visitVarInsn(ALOAD, 2);
+                    super.visitMethodInsn(INVOKESTATIC, "org/webrtc/OpenNowMediaCodecTuning",
+                            "dropSupersededTexture",
+                            "(Lorg/webrtc/MediaCodecWrapper;ILandroid/media/MediaCodec$BufferInfo;)Z", false);
+                    super.visitJumpInsn(IFEQ, deliver);
+                    super.visitInsn(RETURN);
+                    super.visitLabel(deliver);
+                }
+            }
+
             @Override
             public void visitFieldInsn(int opcode, String target, String field, String descriptor) {
                 super.visitFieldInsn(opcode, target, field, descriptor);
@@ -119,6 +141,7 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
     @Override
     public void visitEnd() {
         if (threadConstructors != (owner.equals(EGL_THREAD) || owner.equals(TEXTURE_HELPER) ? 1 : 0)
+                || textureGuards != (owner.equals(DECODER) ? 1 : 0)
                 || helperInitializations != (owner.equals(DECODER) ? 1 : 0)
                 || contextComparisons != (owner.equals(EGL14_CONNECTION) ? 1 : 0)
                 || ((owner.equals(TEXTURE_HELPER) || owner.equals(DECODER))
@@ -126,6 +149,7 @@ public final class WebRtcTextureDelivery extends ClassVisitor implements Opcodes
             throw new IllegalStateException("WebRTC texture API changed; review texture delivery tuning: "
                     + owner + " size=" + sizeMethods + " rotation=" + rotationMethods
                     + " threadConstructors=" + threadConstructors
+                    + " textureGuards=" + textureGuards
                     + " helperInitializations=" + helperInitializations
                     + " contextComparisons=" + contextComparisons);
         }

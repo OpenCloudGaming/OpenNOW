@@ -66,11 +66,8 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 import android.os.PowerManager
-import android.os.BatteryManager
-import android.os.Build
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.Uri
 import android.provider.Settings
 import androidx.compose.runtime.LaunchedEffect
@@ -1945,26 +1942,6 @@ internal fun DebugLogsPanel(state: OpenNowUiState, viewModel: OpenNowViewModel) 
 internal fun rememberDeviceHasBattery(): Boolean {
     val appContext = LocalContext.current.applicationContext
     return remember(appContext) { deviceHasBattery(appContext) }
-}
-
-internal fun shouldShowBatteryOptimization(explicitBatteryPresent: Boolean?): Boolean =
-    explicitBatteryPresent != false
-
-internal fun deviceHasBattery(context: Context): Boolean {
-    val batteryStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        context.registerReceiver(
-            null,
-            IntentFilter(Intent.ACTION_BATTERY_CHANGED),
-            Context.RECEIVER_NOT_EXPORTED,
-        )
-    } else {
-        @Suppress("DEPRECATION")
-        context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-    }
-    val explicitBatteryPresent = batteryStatus
-        ?.takeIf { it.hasExtra(BatteryManager.EXTRA_PRESENT) }
-        ?.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
-    return shouldShowBatteryOptimization(explicitBatteryPresent)
 }
 
 internal fun isIgnoringBatteryOptimizations(context: Context): Boolean {

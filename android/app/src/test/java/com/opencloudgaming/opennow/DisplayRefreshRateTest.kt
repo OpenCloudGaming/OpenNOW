@@ -166,6 +166,24 @@ class DisplayRefreshRateTest {
         assertEquals(2, selected?.id)
     }
 
+    @Test
+    fun tvKeepsIts60HzOutputFor30And60Fps() {
+        val modes = listOf(mode(41, 59.94f), mode(42, 60f), mode(44, 29.97f), mode(45, 30f))
+        for (fps in listOf(30, 60)) {
+            assertEquals(42, selectStreamDisplayMode(modes, modes[1], fps, androidTvProfile = true)?.id)
+            assertEquals(41, selectStreamDisplayMode(modes, modes[0], fps, androidTvProfile = true)?.id)
+            assertEquals(42, selectStreamDisplayMode(modes, modes[2], fps, androidTvProfile = true)?.id)
+        }
+        assertEquals(44, selectStreamDisplayMode(modes, modes[1], 30)?.id)
+    }
+
+    @Test
+    fun tvDoesNotDropResolutionOrOverrideHighFpsToGet60Hz() {
+        val modes = listOf(mode(1, 60f), mode(2, 30f, 3840, 2160))
+        assertEquals(2, selectStreamDisplayMode(modes, modes.last(), 30, androidTvProfile = true)?.id)
+        assertEquals(3, selectStreamDisplayMode(modes + mode(3, 120f), modes.first(), 120, androidTvProfile = true)?.id)
+    }
+
     private fun mode(
         id: Int,
         refreshRate: Float,

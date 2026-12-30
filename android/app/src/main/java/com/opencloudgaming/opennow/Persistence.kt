@@ -29,11 +29,14 @@ private const val KEY_SPACE_UI_ENABLE_CONFIRMED = "space_ui_enable_confirmed"
 private const val KEY_AUTH = "auth"
 private const val KEY_DEVICE_ID = "gfn_device_id"
 private const val KEY_CATALOG_CACHE_PREFIX = "catalog_cache_"
+private const val PARTNER_CACHE_PREFIX = "partner_catalog_"
 private const val KEY_ANDROID_UPDATE_DISMISSED_NOTICE = "android_update_dismissed_notice"
 private const val KEY_QUEUED_GAME_KEYS = "queued_game_keys"
 private const val KEY_CONTINUE_PLAYING_DISMISSALS = "continue_playing_dismissals"
 private const val KEY_GAME_INPUT_MODE_PREFIX = "game_input_mode_"
 private const val CATALOG_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
+// Partner snapshots are always refreshed on launch. Keep the last successful list across outages.
+private const val PARTNER_CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 
 /**
  * Largest compressed catalogue entry worth retaining on disk.
@@ -653,16 +656,38 @@ private fun clearLegacyCatalogCache(context: Context) {
 class CatalogCacheStore private constructor(
     private val cacheDirectory: File,
     clearLegacyCache: () -> Unit,
+    private val now: () -> Long = System::currentTimeMillis,
 ) {
     constructor(context: Context) : this(
         cacheDirectory = File(context.applicationContext.cacheDir, CATALOG_CACHE_DIRECTORY_NAME),
         clearLegacyCache = { clearLegacyCatalogCache(context.applicationContext) },
     )
 
-    internal constructor(cacheDirectory: File) : this(cacheDirectory, {})
+    internal constructor(cacheDirectory: File, now: () -> Long = System::currentTimeMillis) :
+        this(cacheDirectory, {}, now)
 
     init {
         clearLegacyCache()
+    }
+
+    @Synchronized
+    internal fun <T> loadPartnerCatalog(scope: String, serializer: kotlinx.serialization.KSerializer<T>): T? {
+        val key = key("partner", scope)
+        // Older APKs kept the snapshot among the short-lived GFN queries.
+        return load(key, serializer, PARTNER_CACHE_PREFIX) ?: load(key, serializer)
+    }
+
+    internal fun <T> savePartnerCatalog(scope: String, catalog: T, serializer: kotlinx.serialization.KSerializer<T>) {
+        save(key("partner", scope), catalog, serializer, partner = true)
+    }
+
+    @Synchronized
+    internal fun removePartnerCatalog(scope: String) {
+        for (prefix in listOf(PARTNER_CACHE_PREFIX, KEY_CATALOG_CACHE_PREFIX)) {
+            val file = cacheFile(key("partner", scope), prefix)
+            recoverInterruptedReplacement(file)
+            file.delete()
+        }
     }
 
     fun loadMainGames(userId: String, providerStreamingBaseUrl: String): List<GameInfo>? =
@@ -703,8 +728,10 @@ class CatalogCacheStore private constructor(
     }
 
     @Synchronized
-    fun clear(): Int {
-        val files = cacheDirectory.listFiles()?.filter { it.isFile }.orEmpty()
+    fun clear(includePartners: Boolean = true): Int {
+        val files = cacheDirectory.listFiles()?.filter {
+            it.isFile && (includePartners || !it.name.startsWith(PARTNER_CACHE_PREFIX))
+        }.orEmpty()
         files.forEach(File::delete)
         return files.size
     }
@@ -726,8 +753,12 @@ class CatalogCacheStore private constructor(
      * decoded it, so reading a large catalogue held the string, the tree, and the result at once.
      */
     @Synchronized
-    private fun <T> load(key: String, serializer: kotlinx.serialization.KSerializer<T>): T? {
-        val file = cacheFile(key)
+    private fun <T> load(
+        key: String,
+        serializer: kotlinx.serialization.KSerializer<T>,
+        prefix: String = KEY_CATALOG_CACHE_PREFIX,
+    ): T? {
+        val file = cacheFile(key, prefix)
         recoverInterruptedReplacement(file)
         if (!file.isFile || file.length() <= 0L) return null
         return runCatching {
@@ -735,7 +766,7 @@ class CatalogCacheStore private constructor(
                 reader.readText()
             }
             val entry = OpenNowJson.decodeFromString(CachedCatalogEntry.serializer(serializer), raw)
-            if (System.currentTimeMillis() > entry.expiresAt) {
+            if (now() > entry.expiresAt) {
                 file.delete()
                 null
             } else {
@@ -770,18 +801,25 @@ class CatalogCacheStore private constructor(
      * being served for a query that now returns much more.
      */
     @Synchronized
-    private fun <T> save(key: String, data: T, serializer: kotlinx.serialization.KSerializer<T>) {
+    private fun <T> save(
+        key: String,
+        data: T,
+        serializer: kotlinx.serialization.KSerializer<T>,
+        partner: Boolean = false,
+    ) {
         cacheDirectory.mkdirs()
-        val target = cacheFile(key)
+        val prefix = if (partner) PARTNER_CACHE_PREFIX else KEY_CATALOG_CACHE_PREFIX
+        val ttl = if (partner) PARTNER_CACHE_TTL_MS else CATALOG_CACHE_TTL_MS
+        val target = cacheFile(key, prefix)
         recoverInterruptedReplacement(target)
         val staged = File(cacheDirectory, "${target.name}.stage")
         staged.delete()
-        val entry = CachedCatalogEntry(System.currentTimeMillis() + CATALOG_CACHE_TTL_MS, data)
+        val entry = CachedCatalogEntry(now() + ttl, data)
         val payload = runCatching {
             OpenNowJson.encodeToString(CachedCatalogEntry.serializer(serializer), entry)
         }.getOrNull()
         if (payload == null) {
-            target.delete()
+            if (!partner) target.delete()
             return
         }
         val wrote = runCatching {
@@ -791,34 +829,34 @@ class CatalogCacheStore private constructor(
         }.isSuccess
         if (!wrote || staged.length() > MAX_COMPRESSED_CATALOG_CACHE_BYTES) {
             staged.delete()
-            target.delete()
+            if (!partner) target.delete()
             return
         }
         replaceCacheFile(staged, target)
-        if (target.isFile) pruneCacheFiles(target)
+        if (target.isFile) pruneCacheFiles(target, prefix, ttl, if (partner) 2 else MAX_CATALOG_CACHE_FILES)
     }
 
-    private fun pruneCacheFiles(keep: File) {
+    private fun pruneCacheFiles(keep: File, prefix: String, ttl: Long, limit: Int) {
         val cacheFiles = cacheDirectory.listFiles()
-            ?.filter { it.isFile && it.name.startsWith(KEY_CATALOG_CACHE_PREFIX) && it.name.endsWith(".json.gz") }
+            ?.filter { it.isFile && it.name.startsWith(prefix) && it.name.endsWith(".json.gz") }
             .orEmpty()
-        val oldestUsefulWrite = System.currentTimeMillis() - CATALOG_CACHE_TTL_MS
+        val oldestUsefulWrite = now() - ttl
         cacheFiles.filter { it != keep && it.lastModified() < oldestUsefulWrite }.forEach(File::delete)
         cacheFiles.asSequence()
             .filter { it.isFile && it != keep }
             .sortedByDescending(File::lastModified)
-            .drop(MAX_CATALOG_CACHE_FILES - 1)
+            .drop(limit - 1)
             .forEach(File::delete)
     }
 
     private fun key(vararg parts: String): String =
         parts.joinToString("|") { it.trim() }
 
-    private fun cacheFile(key: String): File = File(cacheDirectory, "${storageKey(key)}.json.gz")
+    private fun cacheFile(key: String, prefix: String): File = File(cacheDirectory, "$prefix${storageKey(key)}.json.gz")
 
     private fun storageKey(key: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray())
-        return KEY_CATALOG_CACHE_PREFIX + digest.joinToString("") { "%02x".format(it) }
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun recoverInterruptedReplacement(target: File) {

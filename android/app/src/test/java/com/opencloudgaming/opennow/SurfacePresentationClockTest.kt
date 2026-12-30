@@ -5,6 +5,37 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SurfacePresentationClockTest {
+    @Test fun tvPacingOnlyAppliesToAmlogicWebRtcAt60Fps() {
+        val name = "c2.amlogic.avc.decoder"
+        assertEquals(SurfacePresentationMode.TvCadence, webRtcSurfaceMode(true, name, 60))
+        assertEquals(SurfacePresentationMode.Immediate, webRtcSurfaceMode(false, name, 60))
+        assertEquals(SurfacePresentationMode.Immediate, webRtcSurfaceMode(true, "c2.mtk.avc.decoder", 60))
+        for (rate in listOf(30, 90, 120, 240)) {
+            assertEquals(SurfacePresentationMode.Immediate, webRtcSurfaceMode(true, name, rate))
+        }
+    }
+
+    @Test fun tvSmoothsUnevenCallbacksAndDoesNotAccumulateLatencyOnBurstsOrPauses() {
+        val clock = SurfacePresentationClock(60, SurfacePresentationMode.TvCadence)
+        val frame = 1_000_000_000L / 60
+        val start = 2_000_000_000L
+        val jitter = listOf(0L, 6L, -5L, 8L, -4L, 2L, -6L)
+        jitter.forEachIndexed { i, ms ->
+            val now = start + frame * i + ms * 1_000_000L
+            assertEquals(start + (i + 1) * frame, clock.next(now, now))
+        }
+        val burst = start + 7 * frame
+        repeat(100) {
+            val scheduled = clock.next(burst + it, burst)
+            assertTrue(scheduled in burst..(burst + 2 * frame))
+        }
+        val resumed = start + 4_000_000_000L
+        assertEquals(resumed + frame, clock.next(resumed, resumed))
+        assertEquals(resumed + 100 + frame, clock.next(0, resumed + 100))
+        clock.reset()
+        assertEquals(resumed + 200 + frame, clock.next(100, resumed + 200))
+    }
+
     @Test fun webRtcPacedFramesDoNotGainAnotherFrameOfPresentationDelay() {
         for (fps in listOf(30, 60, 120, 240, 360)) {
             val clock = SurfacePresentationClock(fps, SurfacePresentationMode.Immediate)

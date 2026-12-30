@@ -372,6 +372,7 @@ internal fun StreamScreen(
                 streamState = it.reason
                 viewModel.recoverStreamSession(it)
             },
+            onStreamLoss = viewModel::probeStreamLoss,
             onFirstVideoFrameRendered = {
                 viewModel.markStreamVideoRecovered()
                 markInitialVideoFrameRendered()

@@ -28,6 +28,7 @@ class OpenNowApplication : Application(), SingletonImageLoader.Factory {
     private val diagnosticsReady = CompletableDeferred<Unit>()
     @Volatile private var artworkImageLoader: ImageLoader? = null
     internal val catalogConnectivity = CatalogConnectivity()
+    internal val catalogCacheStore by lazy { CatalogCacheStore(this) }
     internal val httpClient by lazy(::defaultHttpClient)
     internal val serverInfoRepository by lazy { GfnServerInfoRepository(httpClient) }
     internal val bugReportReplies by lazy { BugReportReplyNotifications(this) }

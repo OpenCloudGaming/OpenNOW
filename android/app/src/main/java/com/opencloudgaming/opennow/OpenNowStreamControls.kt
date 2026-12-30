@@ -862,6 +862,7 @@ internal fun StreamControlsPanel(
     onClose: () -> Unit,
 ) {
     var page by remember { mutableStateOf(StreamControlsPage.Main) }
+    val statusItems = availableStreamStatusItems()
     var advancedControlsVisible by rememberSaveable { mutableStateOf(false) }
     StreamPanelFrame(
         gameTitle, status, page, onBack = { page = StreamControlsPage.Main },
@@ -908,6 +909,7 @@ internal fun StreamControlsPanel(
     ) { currentPage, compactHeight ->
             when (currentPage) {
                 StreamControlsPage.StatusBar -> statusBarPageItems(
+                    availableItems = statusItems,
                     settings = settings,
                     statsVisible = statsVisible,
                     statusBarDragging = statusBarDragging,
@@ -2729,7 +2731,7 @@ internal fun LazyListScope.statusBarPageItems(
     onStatsBackgroundEnabledChange: (Boolean) -> Unit,
     onStatsBackgroundOpacityChange: (Float) -> Unit,
     onButtonTone: () -> Unit,
-    availableItems: List<StreamStatusItem> = StreamStatusItem.entries,
+    availableItems: List<StreamStatusItem>,
 ) {
     item {
         ControlSwitchRow(

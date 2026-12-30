@@ -43,6 +43,7 @@ internal fun selectStreamDisplayMode(
     supportedModes: List<DisplayRefreshMode>,
     currentMode: DisplayRefreshMode?,
     requestedFps: Int,
+    androidTvProfile: Boolean = false,
 ): DisplayRefreshMode? {
     if (supportedModes.isEmpty()) return null
     val target = requestedFps.coerceIn(MIN_STREAM_DISPLAY_FPS, MAX_STREAM_DISPLAY_FPS).toFloat()
@@ -55,6 +56,13 @@ internal fun selectStreamDisplayMode(
     val cadenceMatched = candidates.filter { mode ->
         mode.refreshRate + STREAM_REFRESH_TOLERANCE_FPS >= target &&
             streamCadenceError(mode.refreshRate, target) <= STREAM_CADENCE_TOLERANCE
+    }
+    // TV mode switches can blank HDMI and double the input/display interval for 30 FPS.
+    // Both 30 and 60 FPS fit the normal 60 Hz TV output at the current resolution.
+    if (androidTvProfile && (target == 30f || target == 60f)) {
+        val tvModes = cadenceMatched.filter { abs(it.refreshRate - 60f) <= STREAM_REFRESH_TOLERANCE_FPS }
+        tvModes.firstOrNull { it.id == currentMode?.id }?.let { return it }
+        tvModes.minByOrNull { abs(it.refreshRate - 60f) }?.let { return it }
     }
     // Prefer one display refresh per stream frame when available. Retaining 120 Hz for a
     // 60 FPS texture stream lets small arrival-time variations alternate between 8/25 ms

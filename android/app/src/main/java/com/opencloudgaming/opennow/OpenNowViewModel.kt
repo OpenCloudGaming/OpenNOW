@@ -81,16 +81,31 @@ internal fun manuallySelectedServerForReport(
     configuredRegion: String,
 ): Boolean = !streamingBaseUrlOverride.isNullOrBlank() || configuredRegion.isNotBlank()
 
-/** Keeps the exact old-session GET visible after its full JSON payload rotates out. */
+/** Signaling EOF, ICE disconnect and ICE failure can all describe one interruption. */
+internal class StreamLossProbeGate {
+    private var lastSessionId: String? = null
+    private var lastProbeMs = 0L
+
+    fun tryAcquire(state: OpenNowUiState, sessionId: String, nowMs: Long): Boolean {
+        if (state.streamStatus != "streaming" || state.streamSession?.sessionId != sessionId || sessionId.isBlank()) return false
+        if (lastSessionId == sessionId && nowMs - lastProbeMs < 15_000L) return false
+        lastSessionId = sessionId
+        lastProbeMs = nowMs
+        return true
+    }
+}
+
+/** Keep both observations visible even when periodic snapshots omit HTTP bodies. */
 internal fun recoverySessionProbeDebugSummary(response: GfnSessionDiagnosticResponse): String? {
-    if (!response.operation.startsWith("session.recovery.probe")) return null
+    val early = response.operation.startsWith("session.loss.probe.")
+    if (!early && !response.operation.startsWith("session.recovery.probe")) return null
     val payload = runCatching { OpenNowJson.parseToJsonElement(response.responseBody).jsonObject }.getOrNull()
     val requestStatus = payload?.get("requestStatus") as? JsonObject
     val session = payload?.get("session") as? JsonObject
     fun JsonObject?.intValue(key: String): Int? =
-        this?.get(key)?.jsonPrimitive?.intOrNull
+        (this?.get(key) as? JsonPrimitive)?.intOrNull
     fun JsonObject?.stringValue(key: String): String? =
-        this?.get(key)?.jsonPrimitive?.contentOrNull
+        (this?.get(key) as? JsonPrimitive)?.contentOrNull?.let(::sanitizeDiagnosticText)?.take(96)
     val sessionId = response.url.toHttpUrlOrNull()
         ?.pathSegments
         ?.lastOrNull()
@@ -98,7 +113,7 @@ internal fun recoverySessionProbeDebugSummary(response: GfnSessionDiagnosticResp
         ?.let(::shortDebugId)
         .orEmpty()
     return buildString {
-        append("Old session GET")
+        append(if (early) "Stream loss GET" else "Old session GET")
         if (sessionId.isNotBlank()) append(" session=$sessionId")
         append(" source=${response.operation}")
         append(" http=${response.statusCode}")
@@ -107,6 +122,12 @@ internal fun recoverySessionProbeDebugSummary(response: GfnSessionDiagnosticResp
         append(" unifiedError=${requestStatus.stringValue("unifiedErrorCode").orEmpty().ifBlank { "unknown" }}")
         append(" sessionStatus=${session.intValue("status") ?: "unknown"}")
         append(" sessionError=${session.intValue("errorCode") ?: "unknown"}")
+        val seat = session?.get("seatSetupInfo") as? JsonObject
+        seat.intValue("seatSetupStep")?.let { append(" seat=$it") }
+        session.intValue("userIdleWarningTimeoutInMs")?.let { append(" idleWarningMs=$it") }
+        for (key in listOf("terminationReason", "endReason", "disconnectReason", "errorDescription", "statusDescription")) {
+            session.stringValue(key)?.takeIf { it.isNotBlank() }?.let { append(" $key=$it") }
+        }
     }
 }
 
@@ -313,6 +334,8 @@ data class OpenNowUiState(
     val catalogResult: CatalogBrowseResult = CatalogBrowseResult(emptyList()),
     val catalogSearch: String = "",
     val librarySearch: String = "",
+    val xboxLibrarySearch: String = "",
+    val xboxLibraryFilterIds: List<String> = emptyList(),
     val catalogSortId: String = DEFAULT_CATALOG_SORT_ID,
     val catalogFilterIds: List<String> = emptyList(),
     val libraryFilterIds: List<String> = emptyList(),
@@ -556,7 +579,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     private val catalogRepository = GfnCatalogRepository(http, serverInfoRepository) {
         gfnLocaleForAndroidLanguageTag(currentAndroidAppLocale(getApplication()).effectiveLanguageTag)
     }
-    private val catalogCacheStore = CatalogCacheStore(application)
+    private val catalogCacheStore = openNowApplication.catalogCacheStore
     private val queuedGameStore = QueuedGameStore(application)
     private val gameInputModeStore = GameInputModeStore(application)
     private val continuePlayingDismissalStore = ContinuePlayingDismissalStore(application)
@@ -615,6 +638,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     private val settingsDiagnosticTapTracker = RapidTapTracker()
     private val loginIconTapTracker = RapidTapTracker()
     private val streamSessionRecoveryTracker = StreamSessionRecoveryTracker()
+    private val streamLossProbeGate = StreamLossProbeGate()
     private val nvstAttachmentResumeGate = NvstAttachmentResumeGate()
 
     private val initialAuthSession = authStore.activeSession()
@@ -1180,6 +1204,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
      * the app is the natural moment to repair both.
      */
     fun onAppForegrounded() {
+        // The underlying GFN state can remain signed in while Xbox owns the visible Store.
+        partner?.retryFailedCatalog()
         val snapshot = state.value
         if (snapshot.authSession == null) return
         // A fresh visit re-arms the ladder that the last run of failures exhausted.
@@ -1989,11 +2015,17 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun signOutCloudAccount() {
         if (!canSwitchCloudAccount()) return
+        if (partner?.providerCode == XBOX_PROVIDER_CODE) clearXboxLibraryQuery()
         partner?.signOut() ?: logout()
+    }
+
+    private fun clearXboxLibraryQuery() {
+        _state.update { it.copy(xboxLibrarySearch = "", xboxLibraryFilterIds = emptyList()) }
     }
 
     internal fun signOutAllCloudAccounts() {
         if (!canSwitchCloudAccount()) return
+        clearXboxLibraryQuery()
         partners.forEach { it.signOut() }
         logoutAll()
     }
@@ -2011,6 +2043,11 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     internal fun dispatchPartnerMotion(event: MotionEvent): Boolean = partner?.dispatchMotion(event) == true
 
     internal fun releasePartnerInput() { partner?.releaseInput() }
+
+    @Composable
+    internal fun PartnerLaunchDialogs() {
+        partner?.LaunchDialogs()
+    }
 
     @Composable
     internal fun PartnerStream(state: OpenNowUiState) {
@@ -2372,22 +2409,24 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setLibrarySearch(query: String) {
-        _state.update { it.copy(librarySearch = query) }
+        val xbox = partner?.providerCode == XBOX_PROVIDER_CODE
+        _state.update { if (xbox) it.copy(xboxLibrarySearch = query) else it.copy(librarySearch = query) }
     }
 
     fun toggleLibraryFilter(filterId: String) {
-        val nextFilters = state.value.libraryFilterIds.let { current ->
-            if (filterId in current) current - filterId else current + filterId
-        }
-        _state.update {
-            it.copy(libraryFilterIds = nextFilters)
-        }
-        settingsStore.update { it.copy(libraryFilterIds = nextFilters) }
+        val current = if (partner?.providerCode == XBOX_PROVIDER_CODE) state.value.xboxLibraryFilterIds else state.value.libraryFilterIds
+        setLibraryFilters(if (filterId in current) current - filterId else current + filterId)
     }
 
-    fun clearLibraryFilters() {
-        _state.update { it.copy(libraryFilterIds = emptyList()) }
-        settingsStore.update { it.copy(libraryFilterIds = emptyList()) }
+    fun clearLibraryFilters() = setLibraryFilters(emptyList())
+
+    private fun setLibraryFilters(filters: List<String>) {
+        if (partner?.providerCode == XBOX_PROVIDER_CODE) {
+            _state.update { it.copy(xboxLibraryFilterIds = filters) }
+            return
+        }
+        _state.update { it.copy(libraryFilterIds = filters) }
+        settingsStore.update { it.copy(libraryFilterIds = filters) }
     }
 
     fun setLibrarySort(sortId: String) {
@@ -2506,7 +2545,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             if (removedCount > 0) {
                 // Cached main/catalog pages also carry ownership flags. Reusing any of them
                 // after the mutation can put the removed game straight back into Library.
-                runCatching { withContext(Dispatchers.IO) { catalogCacheStore.clear() } }
+                runCatching { withContext(Dispatchers.IO) { catalogCacheStore.clear(includePartners = false) } }
                     .onFailure { error -> recordDebugEvent("catalog", "Library cache invalidation failed error=${error.debugMessage()}") }
             }
             if (removalError == null) {
@@ -2794,7 +2833,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 ),
                 Toast.LENGTH_SHORT,
             ).show()
-            state.value.authSession?.let { refreshAfterAuth(it) }
+            val activePartner = partner
+            if (activePartner != null) activePartner.refresh() else state.value.authSession?.let { refreshAfterAuth(it) }
         }
     }
 
@@ -3769,6 +3809,9 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
             refreshActiveSession()
+            if (auth != null && session != null && state.value.authSession.isSameAuthAccount(auth)) {
+                refreshSubscription(auth)
+            }
             recordDebugEvent("stream", "Stream state reset returnPage=$returnPage")
         }
     }
@@ -4481,6 +4524,38 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // Independent of launchJob. An early response can still be ready while the server is
+    // winding down, so only the fresh recovery GET may decide whether to reattach.
+    internal fun probeStreamLoss(sessionId: String, trigger: StreamLossTrigger) {
+        val snapshot = state.value
+        val session = snapshot.streamSession ?: return
+        val auth = snapshot.authSession ?: return
+        if (!streamLossProbeGate.tryAcquire(snapshot, sessionId, SystemClock.elapsedRealtime())) return
+        val settings = snapshot.activeStreamSettings ?: effectiveStreamSettings()
+        val base = session.streamingBaseUrl ?: effectiveStreamingBaseUrl(auth)
+        val now = System.currentTimeMillis()
+        val limit = smartSessionLimitFor(snapshot.subscriptionInfo, auth.user.membershipTier, auth.provider.code)
+        val elapsed = session.timerStartedAtMs?.let { sessionElapsedSeconds(it, now) }
+        val stats = latestStreamRuntimeStats?.takeIf { it.sessionId == sessionId }
+        recordDebugEvent(
+            "recovery",
+            "Stream loss GET started session=${session.shortDebugId()} trigger=$trigger priorStatus=${session.status} " +
+                "tier=${limit.tierLabel} elapsedSec=${elapsed ?: "unknown"} estimatedLimitSec=${limit.duration.inWholeSeconds} " +
+                "lastSample=${stats?.debugSummary(now) ?: "none"}",
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                sessionRepository.probeStreamLoss(
+                    auth.tokens.idToken ?: auth.tokens.accessToken, session, base, settings, trigger,
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                recordDebugEvent("recovery", "Stream loss GET failed session=${session.shortDebugId()} trigger=$trigger error=${error.debugMessage()}")
+            }
+        }
+    }
+
     fun recoverStreamSession(request: StreamSessionRecoveryRequest) {
         if (state.value.streamStatus == "stopping") return
         val reason = request.reason
@@ -5089,6 +5164,27 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         const val TV_LAYOUT_PROFILE_VERSION = 1
     }
 
+    private fun refreshSubscription(session: AuthSession): Job {
+        val token = session.tokens.idToken ?: session.tokens.accessToken
+        return viewModelScope.launch {
+            val sub = withContext(Dispatchers.IO) {
+                runCatching {
+                    val vpcId = catalogRepository.getVpcId(token, session.provider.streamingServiceUrl)
+                    subscriptionRepository.fetchSubscription(token, session.user.userId, vpcId)
+                }.getOrNull()
+            }
+            persistSubscriptionTier(session, sub)
+            _state.update { current ->
+                if (!current.authSession.isSameAuthAccount(session)) return@update current
+                current.copy(
+                    authSession = current.authSession?.withSubscriptionTier(sub),
+                    savedAccounts = savedAccountsSnapshot(),
+                    subscriptionInfo = sub ?: current.subscriptionInfo ?: SubscriptionInfo(membershipTier = ""),
+                )
+            }
+        }.also { activeSubscriptionJob = it }
+    }
+
     private suspend fun refreshAfterAuth(session: AuthSession, keepRefreshVisibleWithCache: Boolean = false) {
         catalogLoadAttempted = true
         catalogLoadFailed = false
@@ -5190,24 +5286,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
-        val subscriptionJob = viewModelScope.launch {
-            val sub = withContext(Dispatchers.IO) {
-                runCatching {
-                    val vpcId = catalogRepository.getVpcId(token, session.provider.streamingServiceUrl)
-                    subscriptionRepository.fetchSubscription(token, session.user.userId, vpcId)
-                }.getOrNull()
-            }
-            persistSubscriptionTier(session, sub)
-            _state.update { current ->
-                if (!current.authSession.isSameAuthAccount(session)) return@update current
-                current.copy(
-                    authSession = current.authSession?.withSubscriptionTier(sub),
-                    savedAccounts = savedAccountsSnapshot(),
-                    subscriptionInfo = sub ?: SubscriptionInfo(membershipTier = ""),
-                )
-            }
-        }
-        activeSubscriptionJob = subscriptionJob
+        val subscriptionJob = refreshSubscription(session)
         val accountConnectorsJob = viewModelScope.launch {
             _state.update { it.copy(loadingAccountConnectors = true) }
             val connectors = withContext(Dispatchers.IO) {

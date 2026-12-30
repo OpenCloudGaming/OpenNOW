@@ -14,6 +14,39 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GfnRecoveryInstrumentedTest {
+    @Test fun firstLossReadsTheExactAllocationWithoutChangingRecovery() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val diagnostics = mutableListOf<GfnSessionDiagnosticResponse>()
+        var calls = 0
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("GET", request.method)
+            assertEquals("https://192.0.2.1/v2/session/running", request.url.toString())
+            assertEquals("client", request.header("nv-client-id"))
+            assertEquals("fixture-device", request.header("x-device-id"))
+            val status = if (++calls == 1) 3 else 7
+            val body = """{"requestStatus":{"statusCode":1},"session":{"sessionId":"running","status":$status,"errorCode":1}}"""
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("Fixture").body(body.toResponseBody()).build()
+        }.build()
+        val repository = GfnSessionRepository(AuthStore(context), http, diagnosticsSink = { diagnostics.add(it) })
+        val base = "https://prod.cloudmatchbeta.nvidiagrid.net"
+        val session = SessionInfo(
+            "running", 2, serverIp = "192.0.2.1", signalingServer = "host", signalingUrl = "wss://host/",
+            clientId = "client", deviceId = "fixture-device", streamingBaseUrl = base,
+        )
+        repository.probeStreamLoss("fixture", session, base, StreamSettings(), StreamLossTrigger.Signaling)
+        assertEquals(1, calls)
+        assertTrue(recoverySessionProbeDebugSummary(diagnostics.single())!!.contains("sessionStatus=3"))
+        val recovered = repository.pollSession(
+            "fixture", base, session.serverIp, session.zone, session.sessionId, session.clientId, session.deviceId,
+            StreamSettings(), "session.recovery.probe",
+        )
+        assertEquals(2, calls)
+        assertEquals(7, recovered.status)
+        assertTrue(recoverySessionProbeDebugSummary(diagnostics.last())!!.contains("sessionStatus=7"))
+    }
+
     @Test fun readyWebRtcProbeRetainsIdentityAndRejectsUnsuccessfulHttpResponses() {
         val context = object : ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
             override fun getApplicationContext(): Context = this

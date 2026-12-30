@@ -194,6 +194,25 @@ enum class AndroidThermalStatus(val logValue: String) {
     Shutdown("shutdown"),
 }
 
+internal fun shouldShowBatteryOptimization(explicitBatteryPresent: Boolean?): Boolean =
+    explicitBatteryPresent != false
+
+internal fun deviceHasBattery(context: Context): Boolean =
+    shouldShowBatteryOptimization(batteryStatusIntent(context).explicitBatteryPresent())
+
+private fun Intent?.explicitBatteryPresent(): Boolean? =
+    this?.takeIf { it.hasExtra(BatteryManager.EXTRA_PRESENT) }?.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
+
+private fun batteryStatusIntent(context: Context): Intent? {
+    val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.registerReceiver(null, filter, Context.RECEIVER_NOT_EXPORTED)
+    } else {
+        @Suppress("DEPRECATION")
+        context.registerReceiver(null, filter)
+    }
+}
+
 internal object AndroidRuntimeDiagnostics {
     fun batteryPercent(context: Context): Int? = readBattery(context.applicationContext).percent
 
@@ -228,12 +247,9 @@ internal object AndroidRuntimeDiagnostics {
     }
 
     private fun readBattery(context: Context): BatteryDiagnostics {
-        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED), Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        }
+        val intent = batteryStatusIntent(context)
+        // Mains-powered devices can report a synthetic 50% level and AC power.
+        if (intent.explicitBatteryPresent() == false) return BatteryDiagnostics(null, false, null)
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
         val percent = if (level >= 0 && scale > 0) {

@@ -21,6 +21,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.test.platform.app.InstrumentationRegistry
@@ -324,10 +326,12 @@ class StreamVideoSurfaceInstrumentedTest {
         }
         try {
             val inset = 24
+            val touches = mutableListOf<TouchRecord>()
+            val fingers = NativeTouchDispatcher { touches.addAll(it) }
             compose.setContent {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Box(Modifier.size(200.dp, 90.dp).background(androidx.compose.ui.graphics.Color.Black)) {
-                        XboxVideoSurface(surface, fit.value, WindowInsets(left = inset))
+                        XboxVideoSurface(surface, fit.value, WindowInsets(left = inset), fingers)
                     }
                 }
             }
@@ -351,6 +355,19 @@ class StreamVideoSurfaceInstrumentedTest {
                 }
             }
             checkEdges(XboxScreenFit.Fit, sides = false, ends = true)
+            compose.onRoot().performTouchInput {
+                down(0, Offset(centerX.toFloat(), centerY.toFloat()))
+                down(1, Offset(centerX + 20f, centerY + 10f))
+                moveBy(0, Offset(10f, 0f))
+                up(1)
+                up(0)
+            }
+            compose.runOnIdle {
+                assertEquals(listOf(0, 1), touches.filter { it.phase == TouchPhase.DOWN }.map { it.slot })
+                assertEquals(listOf(1, 0), touches.filter { it.phase == TouchPhase.UP }.map { it.slot })
+                assertTrue(touches.any { it.phase == TouchPhase.MOVE })
+                assertTrue(touches.first().x in 32368..33168)
+            }
             checkEdges(XboxScreenFit.Stretch, sides = true, ends = true)
             checkEdges(XboxScreenFit.Fill, sides = true, ends = false)
             checkEdges(XboxScreenFit.NoMargins, sides = true, ends = true)

@@ -1,22 +1,26 @@
 package com.opencloudgaming.opennow.xbox.api
 
 import android.util.Log
+import com.opencloudgaming.opennow.xbox.XboxHttp
 import com.opencloudgaming.opennow.xbox.XboxHttpFailure
 import com.opencloudgaming.opennow.xbox.retryXboxRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 
+@kotlinx.serialization.Serializable
 data class CloudTitle(
     val titleId: String,
     val productId: String,
@@ -24,10 +28,12 @@ data class CloudTitle(
     val imageUrl: String = "",
     val isRecent: Boolean = false,
     val publisher: String = "",
-    val entitled: Boolean = false,
+    val owned: Boolean = false,
     val premium: Boolean = false,
     val genres: List<String> = emptyList(),
     val banner: String? = null,
+    val inputTypes: Set<String> = emptySet(),
+    val newlyAddedRank: Int? = null,
 )
 
 data class CloudCatalog(val host: String, val titles: List<CloudTitle>)
@@ -43,13 +49,11 @@ data class RemoteIceCandidate(
     val sdpMLineIndex: Int,
 )
 
-class XCloudApiClient {
+class XCloudApiClient(private val http: OkHttpClient = XboxHttp) {
     companion object {
         private const val TAG = "XCloudApi"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
-
-    private val http = com.opencloudgaming.opennow.xbox.XboxHttp
 
     private val metadataSlots = Semaphore(4)
 
@@ -67,31 +71,72 @@ class XCloudApiClient {
     suspend fun fetchTitles(
         host: String,
         gsToken: String,
+        pinned: Set<String> = emptySet(),
+        allowPublicFallback: Boolean = false,
     ): CloudCatalog = withContext(Dispatchers.IO) {
-        val shelf = async { fetchCloudShelf() }
-        var lastFailure: Exception? = null
+        val shelf = async {
+            fetchCloudShelf("v3?id=29a81209-df6f-41fd-a528-2ae6b91f719c&subscriptionContext=none&platformContext=PC")
+        }
+        val recentlyAdded = async { fetchCloudShelf("v2?id=06323672-b8c8-43cc-b0de-32d5a9834749") }
+        // Only high hydration carries wide hero artwork. Cover a few extra IDs for non-cloud
+        // editions or games already featured on a personal rail.
+        val heroMetadata = async {
+            val ids = recentlyAdded.await().take(10)
+            if (ids.isEmpty()) emptyMap() else metadataSlots.withPermit {
+                resolveProductMetaBatch(ids, "US", "en-US", "RemoteHighSapphire0")
+            }
+        }
+        var firstFailure: Exception? = null
+        var hadAccountResponse = false
+        var account = emptyMap<String, XboxTitleEntry>()
+        var selectedHost = host
         for (candidate in libraryHostCandidates(host)) {
-            val account = try {
-                fetchAccountTitles(candidate, gsToken)
+            ensureActive()
+            try {
+                account = fetchAccountTitles(candidate, gsToken)
+                hadAccountResponse = true
+                if (account.isNotEmpty()) {
+                    selectedHost = candidate
+                    break
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                lastFailure = e
-                continue
+                if (firstFailure == null) firstFailure = e
             }
-            if (account.isEmpty()) continue
-            val publicIds = shelf.await()
-            val metadata = resolveProductMetaFast((account.keys + publicIds).toList())
-            return@withContext CloudCatalog(candidate, mergeXboxTitles(account, publicIds, metadata))
         }
-        throw lastFailure ?: IOException("The account title list was empty.")
+        // Some offerings return no account titles. A public catalog can still resolve pinned
+        // games by product ID, but never establishes ownership.
+        val recent = recentlyAdded.await()
+        val publicIds = shelf.await() + recent
+        if (!hadAccountResponse && firstFailure != null) {
+            // A region DNS failure should not blank the first launch if the Game Pass feed works.
+            // Keep a warm catalog intact and propagate access errors to the account UI.
+            val transient = firstFailure is java.net.UnknownHostException ||
+                firstFailure is java.net.SocketTimeoutException
+            if (!allowPublicFallback || !transient || publicIds.isEmpty()) throw firstFailure
+        }
+        val metadata = resolveProductMetaFast((account.keys + pinned + publicIds).toList())
+        val titles = mergeXboxTitles(
+            account, publicIds, metadata + heroMetadata.await(), pinned = pinned, newlyAdded = recent,
+        )
+        if (titles.isEmpty()) throw firstFailure ?: IOException("The Xbox title list was empty.")
+        CloudCatalog(selectedHost, titles)
     }
 
+    internal suspend fun withOwnedGames(titles: List<CloudTitle>, owned: Set<String>): List<CloudTitle> =
+        withContext(Dispatchers.IO) {
+            if (owned.isEmpty()) return@withContext titles
+            val missing = owned - titles.mapTo(hashSetOf()) { it.productId }
+            val metadata = resolveProductMetaFast(missing.toList())
+            val extra = mergeXboxTitles(emptyMap(), emptySet(), metadata, ownedIds = missing)
+            applyXboxOwnership(titles, owned, extra)
+        }
+
     // Optional public Game Pass list. Never send the user's streaming token here.
-    private fun fetchCloudShelf(): Set<String> = try {
+    private fun fetchCloudShelf(query: String): Set<String> = try {
         val request = Request.Builder()
-            .url("https://catalog.gamepass.com/sigls/v3?id=29a81209-df6f-41fd-a528-2ae6b91f719c" +
-                "&market=US&language=en-US&subscriptionContext=none&platformContext=PC")
+            .url("https://catalog.gamepass.com/sigls/$query&market=US&language=en-US")
             .build()
         http.newCall(request).apply { timeout().timeout(5, java.util.concurrent.TimeUnit.SECONDS) }
             .execute().use { response ->
@@ -112,10 +157,10 @@ class XCloudApiClient {
 
     private suspend fun fetchAccountTitles(host: String, gsToken: String) = coroutineScope {
         val history = async {
-            runCatching { extractTitleEntries(getJson("https://$host/v2/titles/mru?mr=25", gsToken)) }
+            runCatching { extractTitleEntries(getJson("https://$host/v2/titles/mru?mr=25", gsToken, timeoutSeconds = 4)) }
                 .getOrDefault(emptyList())
         }
-        val catalog = extractTitleEntries(getJson("https://$host/v2/titles", gsToken))
+        val catalog = extractTitleEntries(getJson("https://$host/v2/titles", gsToken, timeoutSeconds = 6))
         xboxAccountTitles(catalog, history.await())
     }
 
@@ -131,27 +176,44 @@ class XCloudApiClient {
         val cloudId: String? = null,
         val programs: Set<String> = emptySet(),
         val rating: String?,
+        val inputTypes: Set<String> = emptySet(),
     )
 
-    // Load the larger response only when the player opens a title.
+    // Outside the hero, request high hydration only when the player opens a title.
     internal suspend fun details(productId: String): ProductMeta? =
         resolveProductMetaBatch(listOf(productId), "US", "en-US", "RemoteHighSapphire0")[productId]
 
 
-    private fun extractTitleEntries(raw: JSONObject?): List<XboxTitleEntry> {
-        val arr = raw?.optJSONArray("results") ?: return emptyList()
+    internal fun extractTitleEntries(raw: JSONObject): List<XboxTitleEntry> {
+        val arr = raw.optJSONArray("results") ?: return emptyList()
         val out = mutableListOf<XboxTitleEntry>()
         for (i in 0 until arr.length()) {
-            val item = arr.getJSONObject(i)
-            val titleId = item.optString("titleId", "")
-            val details = item.optJSONObject("details")
-            val productId = details?.optString("productId", "").orEmpty()
+            val item = arr.optJSONObject(i) ?: continue
+            val titleId = (item.opt("titleId") as? String)?.trim() ?: continue
+            val details = item.optJSONObject("details") ?: continue
+            val productId = (details.opt("productId") as? String)?.trim() ?: continue
             if (titleId.isNotBlank() && productId.isNotBlank()) {
-                val entitled = details?.optBoolean("hasEntitlement", item.optBoolean("hasEntitlement")) == true
-                out.add(XboxTitleEntry(titleId, productId.uppercase(), entitled))
+                val entitled = details.optBoolean("hasEntitlement", item.optBoolean("hasEntitlement"))
+                val inLibrary = details.libraryMembership() ?: item.libraryMembership() ?: false
+                out.add(XboxTitleEntry(titleId, productId.uppercase(), entitled,
+                    inLibrary = inLibrary, inputTypes = xboxInputTypes(details)))
             }
         }
         return out
+    }
+
+    private fun JSONObject.libraryMembership(): Boolean? {
+        for (key in keys()) {
+            // A capability like canAddToLibrary isn't evidence of membership.
+            if (!key.equals("inLibrary", true) && !key.equals("isInLibrary", true) &&
+                !key.equals("libraryStatus", true) && !key.equals("library", true)
+            ) continue
+            when (optString(key).trim().lowercase()) {
+                "true", "library", "inlibrary", "in_library" -> return true
+                "false", "notinlibrary", "not_in_library" -> return false
+            }
+        }
+        return null
     }
 
     /**
@@ -184,11 +246,15 @@ class XCloudApiClient {
         val meta = mutableMapOf<String, ProductMeta>()
         val payload = JSONObject().put("Products", JSONArray(chunk))
         val req = Request.Builder()
-            .url("https://catalog.gamepass.com/products?market=$market&language=$language&hydration=$hydration")
+            .url("https://catalog.gamepass.com/v3/products?market=$market&language=$language&hydration=$hydration")
+            .header("Accept", "application/json")
+            .header("MS-CV", "0")
+            .header("Calling-App-Name", "Xbox Cloud Gaming Web")
+            .header("Calling-App-Version", "24.17.63")
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
         runCatching {
-            http.newCall(req).execute().use { resp ->
+            http.newCall(req).apply { timeout().timeout(8, java.util.concurrent.TimeUnit.SECONDS) }.execute().use { resp ->
                 if (resp.isSuccessful) {
                     val json = JSONObject(resp.body.string())
                     val products = json.optJSONObject("Products") ?: return@use
@@ -202,6 +268,7 @@ class XCloudApiClient {
                         meta[pid.uppercase()] = ProductMeta(
                             cloudId = p.optString("XCloudTitleId", "").trim().takeUnless { it.isEmpty() || it == "null" },
                             programs = xboxPrograms(p.optJSONObject("XCloudOfferings")),
+                            inputTypes = xboxWebInputTypes(p.optJSONObject("XCloudOfferings")),
                             title = p.optString("ProductTitle", "").ifBlank { pid },
                             imageUrl = xboxPoster(artwork("Image_Poster"), artwork("Image_Tile")),
                             publisher = p.optString("PublisherName", ""),
@@ -439,7 +506,7 @@ class XCloudApiClient {
         }.getOrDefault(false)
     }
 
-    private fun getJson(url: String, gsToken: String): JSONObject {
+    private fun getJson(url: String, gsToken: String, timeoutSeconds: Long? = null): JSONObject {
         val req = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $gsToken")
@@ -448,7 +515,9 @@ class XCloudApiClient {
             .header("Content-Type", "application/json")
             .get()
             .build()
-        http.newCall(req).execute().use { resp ->
+        http.newCall(req).apply {
+            if (timeoutSeconds != null) timeout().timeout(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+        }.execute().use { resp ->
             val txt = resp.body.string()
             if (!resp.isSuccessful) throw XboxHttpFailure(resp.code, txt)
             return if (txt.isBlank()) JSONObject() else JSONObject(txt)

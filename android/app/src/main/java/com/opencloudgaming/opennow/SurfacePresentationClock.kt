@@ -2,10 +2,17 @@ package com.opencloudgaming.opennow
 
 internal enum class SurfacePresentationMode {
     Immediate,
+    TvCadence,
     MediaCadence,
 }
 
-/** WebRTC paces its sink callbacks; a direct NVST decoder needs its own bounded media clock. */
+/** Amlogic direct output on Android TV can coalesce two WebRTC callbacks in one refresh. */
+internal fun webRtcSurfaceMode(androidTv: Boolean, decoderName: String, fps: Int): SurfacePresentationMode =
+    if (androidTv && fps == 60 && decoderName.startsWith("c2.amlogic.", ignoreCase = true)) {
+        SurfacePresentationMode.TvCadence
+    } else SurfacePresentationMode.Immediate
+
+/** WebRTC normally paces its sink callbacks. Direct NVST follows the source media clock. */
 internal class SurfacePresentationClock(
     fps: Int,
     private val mode: SurfacePresentationMode = SurfacePresentationMode.MediaCadence,
@@ -18,6 +25,17 @@ internal class SurfacePresentationClock(
     fun next(mediaNs: Long, nowNs: Long): Long {
         if (mode == SurfacePresentationMode.Immediate) return nowNs
         val previous = lastMediaNs
+        if (mode == SurfacePresentationMode.TvCadence) {
+            // Timestamp the buffer instead of sleeping with a decoder slot held. Keep one
+            // refresh of jitter tolerance and never accumulate more than two on a burst.
+            val next = localAnchorNs + frameNs
+            localAnchorNs = when {
+                previous == null || mediaNs < previous || next < nowNs - frameNs -> nowNs + frameNs
+                else -> next.coerceIn(nowNs, nowNs + 2 * frameNs)
+            }
+            lastMediaNs = mediaNs
+            return localAnchorNs
+        }
         val target = localAnchorNs + (mediaNs - mediaAnchorNs)
         // One frame of headroom absorbs callback jitter. A pause or a backward timestamp
         // starts a fresh timeline rather than building a queue.

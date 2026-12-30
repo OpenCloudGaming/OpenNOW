@@ -198,8 +198,7 @@ internal class MediaCodecSurfaceVideoDecoder(
                             if (!isCurrentCodec(decoder, codecGeneration)) false
                             else try {
                                 val present = render && failureReason == null && surface() === outputSurface && outputSurface?.surface?.isValid == true
-                                // WebRTC has already paced sink delivery. Only direct NVST
-                                // callbacks need an additional media clock for SurfaceView.
+                                // The selected clock returns immediately, even for a future presentation.
                                 if (present) decoder.releaseOutputBuffer(index,
                                     presentationClock.next(frame.timestampNs, System.nanoTime()))
                                 else decoder.releaseOutputBuffer(index, false)

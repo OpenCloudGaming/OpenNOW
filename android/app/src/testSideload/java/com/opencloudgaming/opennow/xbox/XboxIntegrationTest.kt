@@ -12,18 +12,18 @@ class XboxIntegrationTest {
     private val title = CloudTitle("launch", "product", "Example", publisher = "Publisher")
 
     @Test fun titleIdsAndLayoutsAreProviderScoped() {
-        val game = title.asGame(true)
+        val game = title.copy(owned = true).asGame()
         assertEquals("xbox:product", gameTrackingKey(game))
         assertEquals("xbox:product", game.touchLayoutKey())
         assertEquals("launch", game.launchAppId)
         assertTrue(game.isPartnerGame)
         assertFalse(game.isBoosteroidGame)
         assertTrue(isOwnedGameVariant(game.variants.single()))
-        assertFalse(isGameInLibrary(title.asGame(false)))
+        assertFalse(isGameInLibrary(title.asGame()))
     }
 
     @Test fun sharedShellKeepsOtherAccountsButOnlyShowsXboxGames() {
-        val game = title.asGame(true)
+        val game = title.copy(owned = true).asGame()
         val base = OpenNowUiState(savedAccounts = listOf(SavedAccount("same", "GFN")))
         val screen = base.withPartners(arrayOf(
             PartnerPresentation(account = other),

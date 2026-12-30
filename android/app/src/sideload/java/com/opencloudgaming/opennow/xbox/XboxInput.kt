@@ -57,7 +57,7 @@ internal class XboxInput(openMenu: () -> Unit) : TouchOverlayInput {
         pad.setVirtualState(frame, immediate = false)
     }
 
-    // Xbox's gamepad channel has no keyboard or mouse reports.
+    // This overlay owns the gamepad. Keyboard input is sent separately on supported titles.
     override fun setVirtualKeyboardKeyFromSource(keyCode: Int, sourceId: String, pressed: Boolean) = Unit
     override fun setVirtualMouseButtonFromSource(button: Int, sourceId: String, pressed: Boolean) = false
 }

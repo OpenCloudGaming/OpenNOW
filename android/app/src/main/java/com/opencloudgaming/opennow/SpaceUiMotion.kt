@@ -47,17 +47,21 @@ internal fun rememberSpaceInteraction(focused: Boolean, tile: Boolean = false, e
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
     val engaged = enabled && (focused || hovered)
+    if (reduceMotion) {
+        val frame = if (tile || !showFocusOutline) Modifier
+            else Modifier.spaceFocusFrame(engaged, cornerRadius, hovered = enabled && hovered)
+        return SpaceInteraction(source, enabled && hovered, rememberUpdatedState(if (engaged) 1f else 0f), frame)
+    }
     val emphasis = animateFloatAsState(if (engaged) 1f else 0f,
-        tween(if (reduceMotion) 0 else if (fast) 55 else 180), label = "space-emphasis")
+        tween(if (fast) 55 else 180), label = "space-emphasis")
     val scale = animateFloatAsState(when {
-        reduceMotion -> 1f
         enabled && pressed -> .97f
         engaged && tile -> 1.045f
         engaged -> 1.015f
         else -> 1f
-    }, tween(if (reduceMotion) 0 else if (fast) 45 else if (pressed) 80 else 180, easing = FastOutSlowInEasing), label = "space-scale")
+    }, tween(if (fast) 45 else if (pressed) 80 else 180, easing = FastOutSlowInEasing), label = "space-scale")
     val lift = with(LocalDensity.current) { (if (tile) 3.dp else 0.dp).toPx() }
-    val liftEnabled = !reduceMotion && !pressed
+    val liftEnabled = !pressed
     val usesLayer = !tile || remember(scale, emphasis, liftEnabled) {
         derivedStateOf { scale.value != 1f || (liftEnabled && emphasis.value != 0f) }
     }.value
@@ -115,13 +119,12 @@ internal fun Modifier.spaceAnimatedSurface(emphasis: State<Float>, shape: Shape,
 /** Finite entrance on navigation/selection, cancelled immediately by the next navigation. */
 @Composable
 internal fun Modifier.spaceArrival(key: Any?, delayMillis: Int = 0): Modifier {
-    val reduceMotion = LocalReduceForegroundMotion.current
+    if (LocalReduceForegroundMotion.current) return this
     val fast = LocalSpaceFastNavigation.current
-    val progress = remember(key) { Animatable(if (reduceMotion) 1f else if (fast) .8f else 0f) }
+    val progress = remember(key) { Animatable(if (fast) .8f else 0f) }
     val distance = with(LocalDensity.current) { 24.dp.toPx() }
-    LaunchedEffect(progress, reduceMotion, fast) {
-        if (reduceMotion) progress.snapTo(1f)
-        else progress.animateTo(1f, tween(if (fast) 65 else 400,
+    LaunchedEffect(progress, fast) {
+        progress.animateTo(1f, tween(if (fast) 65 else 400,
             delayMillis = if (fast || progress.value > 0f) 0 else delayMillis, easing = FastOutSlowInEasing))
     }
     return graphicsLayer {
@@ -139,8 +142,9 @@ internal fun Modifier.spaceFocusFrame(active: Boolean, radius: Dp, hovered: Bool
         androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
     val reduced = LocalReduceForegroundMotion.current
     val fast = LocalSpaceFastNavigation.current
-    val reveal = animateFloatAsState(if (engaged) 1f else 0f,
-        if (reduced) tween(0) else if (fast) tween(55) else androidx.compose.animation.core.spring(dampingRatio = .68f, stiffness = 420f),
+    val reveal = if (reduced) rememberUpdatedState(if (engaged) 1f else 0f)
+    else animateFloatAsState(if (engaged) 1f else 0f,
+        if (fast) tween(55) else androidx.compose.animation.core.spring(dampingRatio = .68f, stiffness = 420f),
         label = "space-frame-arrival")
     val light = if (engaged && !reduced && !fast) {
         val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "space-focus-light")

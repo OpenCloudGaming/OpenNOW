@@ -3,6 +3,12 @@ package com.opencloudgaming.opennow.xbox.webrtc
 import android.content.Context
 import android.media.AudioAttributes
 import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.opencloudgaming.opennow.InputEncoder
+import com.opencloudgaming.opennow.TouchRecord
+import com.opencloudgaming.opennow.xbox.XboxPlaytime
 import com.opencloudgaming.opennow.StreamCaptureController
 import com.opencloudgaming.opennow.StreamSettings
 import com.opencloudgaming.opennow.StreamVideoSurface
@@ -65,6 +71,8 @@ class XCloudWebRtcClient(
     private val renderer: StreamVideoSurface,
     private val inputHandler: GamepadInputHandler,
     private val settings: StreamSettings,
+    private val touchSupported: Boolean = false,
+    private val initialTouchEnabled: Boolean = false,
     private val rumbleEnabled: Boolean = true,
     private val isHudEnabled: () -> Boolean,
     private val onStats: (StreamStats) -> Unit,
@@ -79,6 +87,13 @@ class XCloudWebRtcClient(
     private var peerConnection: PeerConnection? = null
     private var chat: DataChannel? = null
     private var channels: ControlAndMessageChannels? = null
+    internal var playtime by mutableStateOf<XboxPlaytime?>(null)
+        private set
+
+    internal fun setTouchEnabled(enabled: Boolean) = channels?.setTouchEnabled(enabled)
+    internal fun sendTouch(records: List<TouchRecord>) = !closed.get() && channels?.sendTouch(records) == true
+    internal fun sendKeys(keys: List<InputEncoder.TextKeySpec>) = !closed.get() && channels?.sendKeys(keys) == true
+
     internal val keyboard = XboxKeyboard { channels?.sendKeyboardReply(it) }
     private var audioDeviceModule: JavaAudioDeviceModule? = null
     // Serialize sink changes with disposal, away from input dispatch and WebRTC callbacks.
@@ -184,6 +199,13 @@ class XCloudWebRtcClient(
             width = width,
             height = height,
             inputHandler = inputHandler,
+            touchSupported = touchSupported,
+            initialTouchEnabled = initialTouchEnabled,
+            onPlaytime = { time ->
+                scope.launch(Dispatchers.Main) {
+                    if (!closed.get()) playtime = time.takeIf { it.seconds >= 0 }
+                }
+            },
             onKeyboard = { id, content ->
                 scope.launch(Dispatchers.Main) {
                     if (!closed.get()) keyboard.receive(id, content)

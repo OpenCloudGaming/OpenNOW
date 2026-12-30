@@ -16,6 +16,8 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.graphics.asAndroidBitmap
 import com.opencloudgaming.opennow.xbox.XboxGamepad
 import com.opencloudgaming.opennow.xbox.XboxInput
+import com.opencloudgaming.opennow.xbox.XboxPlaytime
+import com.opencloudgaming.opennow.xbox.XboxTimeRow
 import org.junit.Rule
 import org.junit.Test
 
@@ -521,6 +523,37 @@ class ExpressiveSectionsInstrumentedTest {
             val frame = input.pad.snapshot()
             check(!frame.a && frame.leftTrigger == 0f && frame.leftThumbY == 0f && frame.rightThumbX == 0f) { frame }
         }
+    }
+
+    @Test fun xboxMenuShowsServerTimeAndCanSwitchToTheGamepad() {
+        val model = compose.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(compose.activity)[OpenNowViewModel::class.java]
+        }
+        val settings = AppSettings()
+        val overlay = androidx.compose.runtime.mutableStateOf<PartnerOverlay?>(PartnerOverlay.Menu)
+        val native = androidx.compose.runtime.mutableStateOf(true)
+        compose.setContent {
+            OpenNowTheme(settings, false) {
+                Box(Modifier.fillMaxSize()) {
+                    PartnerStreamOverlay(
+                        "xbox:test", "Test Game", settings, settings.stream, false, StreamRuntimeStats(), model,
+                        overlay.value, show = { overlay.value = it }, touchVisible = true, setTouchVisible = {},
+                        setMuted = {}, openProviderMenu = {}, onExit = {}, keyboardAvailable = true,
+                        nativeTouch = native.value, setNativeTouch = { native.value = it },
+                        timerRow = { XboxTimeRow(XboxPlaytime(345, false, 0)) },
+                    )
+                }
+            }
+        }
+        fun label(id: Int) = compose.onNodeWithText(compose.activity.getString(id))
+        compose.onNodeWithText(compose.activity.getString(R.string.xbox_playtime_paused, "5:45")).assertIsDisplayed()
+        label(R.string.stream_panel_keyboard).assertExists()
+        capture("xbox-native-menu")
+        label(R.string.controls_title).performScrollTo().performClick()
+        label(R.string.controls_edit_layout).assertDoesNotExist()
+        label(R.string.stream_input_use_native_touch).performClick()
+        label(R.string.controls_edit_layout).assertExists()
+        compose.runOnIdle { check(!native.value) }
     }
 
     @Test fun partnerMenuSupportsSharedActionsAndFiltersProviderControls() {

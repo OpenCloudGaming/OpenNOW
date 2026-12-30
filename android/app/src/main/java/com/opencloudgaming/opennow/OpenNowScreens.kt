@@ -300,6 +300,7 @@ import com.opencloudgaming.opennow.ui.controls.LocalControlRowStyle
 import com.opencloudgaming.opennow.ui.controls.LocalControlSectionStyle
 import com.opencloudgaming.opennow.ui.theme.LocalReduceMotion
 import com.opencloudgaming.opennow.ui.theme.LocalReduceForegroundMotion
+import com.opencloudgaming.opennow.ui.theme.LocalReduceProgressMotion
 import com.opencloudgaming.opennow.ui.theme.OpenNowMotion
 import com.opencloudgaming.opennow.ui.theme.OpenNowPalette
 import com.opencloudgaming.opennow.ui.theme.OpenNowRadius
@@ -460,6 +461,7 @@ fun OpenNowTheme(
     physicalControllerConnected: Boolean,
     runtimeCodecReport: RuntimeCodecReport? = null,
     prioritizeStream: Boolean = false,
+    androidTvProfile: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -503,11 +505,11 @@ fun OpenNowTheme(
             )
         }
     }
-    val lowRamDevice = remember(context) {
+    val lowRamDevice = remember(context, androidTvProfile) {
         val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memory = ActivityManager.MemoryInfo()
         runCatching { manager?.getMemoryInfo(memory) }
-        needsLightweightUi(manager?.isLowRamDevice == true, memory.totalMem, android.os.Process.is64Bit())
+        needsLightweightUi(manager?.isLowRamDevice == true, memory.totalMem, android.os.Process.is64Bit(), androidTvProfile)
     }
     val automaticallyReduceMotion = shouldAutomaticallyReduceUiMotion(
         lowPowerGpuProfile = runtimeCodecReport?.lowPowerGpuProfile == true,
@@ -515,8 +517,8 @@ fun OpenNowTheme(
         lowRamDevice = lowRamDevice,
     )
     // Honour the system switch, the app preference, and the existing runtime capability probe.
-    // Constrained devices keep a calm background while essential foreground feedback follows
-    // the explicit user/system preference.
+    // A TV remote leaves a control focused indefinitely. On limited TV hardware,
+    // keep focus feedback static so it does not redraw the entire scene while idle.
     val userOrSystemReduceMotion = remember(settings.controllerBackgroundAnimations, context) {
         val systemScale = runCatching {
             Settings.Global.getFloat(
@@ -540,7 +542,8 @@ fun OpenNowTheme(
         LocalInterfaceStyle provides settings.interfaceStyle,
         LocalLightweightUi provides lightweight,
         LocalReduceMotion provides reduceMotion,
-        LocalReduceForegroundMotion provides (userOrSystemReduceMotion || prioritizeStream),
+        LocalReduceForegroundMotion provides (userOrSystemReduceMotion || prioritizeStream || (androidTvProfile && lowRamDevice)),
+        LocalReduceProgressMotion provides userOrSystemReduceMotion,
         LocalOpenNowHaptics provides openNowHaptics,
         LocalActiveSelectionColor provides selectionEffectStyle.color,
         LocalActiveSelectionSecondaryColor provides selectionEffectStyle.secondaryColor,
@@ -577,8 +580,11 @@ fun OpenNowTheme(
 }
 
 // UI-only policy. Do not change codec selection or negotiated stream quality.
-internal fun needsLightweightUi(lowRam: Boolean, totalBytes: Long, is64Bit: Boolean): Boolean =
-    lowRam || !is64Bit || totalBytes in 1L..(4L * 1024 * 1024 * 1024)
+internal fun needsLightweightUi(lowRam: Boolean, totalBytes: Long, is64Bit: Boolean, androidTv: Boolean = false): Boolean =
+    if (androidTv) {
+        // A 32-bit TV OS alone does not imply a slow GPU. Use the TV memory budget for focus effects.
+        lowRam || totalBytes in 1L..LOW_POWER_TV_MEMORY_LIMIT_BYTES || (totalBytes <= 0 && !is64Bit)
+    } else lowRam || !is64Bit || totalBytes in 1L..(4L * 1024 * 1024 * 1024)
 
 internal fun prioritizeStreamRendering(status: String): Boolean =
     status != "idle" && status != "queue"
@@ -822,6 +828,7 @@ private fun OpenNowAppContent(
         physicalControllerConnected = physicalControllerConnected,
         runtimeCodecReport = state.codecReport,
         prioritizeStream = prioritizeStreamRendering(state.streamStatus),
+        androidTvProfile = state.androidTvProfile,
     ) {
         val controllerLink by viewModel.controllerLink.collectAsStateWithLifecycle()
         controllerLink?.let { link ->
@@ -907,6 +914,7 @@ private fun OpenNowAppContent(
                             },
                         )
                     }
+                    if (state.partner.active) viewModel.PartnerLaunchDialogs()
                     state.partner.error?.let { message ->
                         if (message == R.string.xbox_invalid_country || message == R.string.xbox_region_failed) {
                             XboxRegionDialog(message, state.partner.xboxRouting, viewModel::selectXboxRouting, viewModel::dismissPartnerError)
@@ -1489,7 +1497,6 @@ internal fun MainShell(
                                     showChromeScrim = portraitChrome,
                                 ) {
                                     if (storeControlsInTopBar) {
-                                        Spacer(Modifier.weight(1f))
                                         val filterOptions = rememberCatalogFilterOptions(
                                             remember(state.catalogResult.filterGroups) {
                                                 catalogVisibleFilterGroups(state.catalogResult.filterGroups)
@@ -1520,7 +1527,6 @@ internal fun MainShell(
                                         val libraryFilterOptions = remember(IdentityKey(orderedLibraryGames), touchFilterLabel, state.settings.demoMode) {
                                             libraryStoreFilterOptions(orderedLibraryGames, touchFilterLabel, state.settings.demoMode)
                                         }
-                                        Spacer(Modifier.weight(1f))
                                         CatalogSortFilterMenu(
                                             sortOptions = librarySortOptions(),
                                             selectedSortId = state.librarySortId,
@@ -2291,12 +2297,13 @@ private fun TopStatusBar(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Measure the actions first so a long stream summary cannot push them offscreen.
                 if (state.settings.nerdMode) {
-                    TopStatusDetails(state, onOpenStreamSettings)
+                    TopStatusDetails(state, onOpenStreamSettings, Modifier.weight(1f))
+                } else {
+                    Spacer(Modifier.weight(1f))
+                    CloudPlaytimeLabel(state)
                 }
-                // Mobile catalogue controls include their own weighted spacer. Keeping them last
-                // makes the merged filter button occupy the slot immediately before Music, or the
-                // Music slot itself when music controls are disabled.
                 content()
             }
             if (musicControl.visible) {
@@ -2574,17 +2581,23 @@ private fun ProfileDropdownMenuItem(
 private fun TopStatusDetails(
     state: OpenNowUiState,
     onOpenStreamSettings: () -> Unit,
+    modifier: Modifier,
 ) {
     val stream = state.activeStreamSettings ?: state.settings.stream
-    val summary = streamStatusSummary(stream)
+    val display = listOf(formatTopBarResolution(stream.resolution), stream.aspectRatio)
+        .filter { it.isNotBlank() }.joinToString(" • ")
+    val encoding = "${stream.codec.name} • ${stream.fps} FPS"
+    val summary = "$display • $encoding"
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(999.dp)
     Row(
+        modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Surface(
             modifier = Modifier
+                .weight(1f, fill = false)
                 .height(TopBarCompactControlHeight)
                 .onFocusChanged { focused = it.isFocused }
                 .focusMoveHaptics()
@@ -2597,16 +2610,20 @@ private fun TopStatusDetails(
             color = if (focused) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else PanelAlt.copy(alpha = 0.9f),
             tonalElevation = 0.dp,
         ) {
-            Box(Modifier.fillMaxHeight().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+            BoxWithConstraints(Modifier.fillMaxHeight().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+                val compact = maxWidth < 220.dp * LocalDensity.current.fontScale
                 Text(
-                    summary,
+                    if (compact) "${display.replace(" × ", "×")}\n$encoding" else summary,
                     color = TextMuted,
                     style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 14.sp,
+                    maxLines = if (compact) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+        CloudPlaytimeLabel(state)
     }
 }
 
@@ -2678,14 +2695,6 @@ private fun MusicBars(playing: Boolean, modifier: Modifier = Modifier) {
         }
     }
 }
-
-private fun streamStatusSummary(stream: StreamSettings): String =
-    listOf(
-        formatTopBarResolution(stream.resolution),
-        stream.aspectRatio,
-        stream.codec.name,
-        "${stream.fps} FPS",
-    ).filter { it.isNotBlank() }.joinToString(" • ")
 
 private fun formatTopBarResolution(resolution: String): String {
     val parts = resolution.lowercase(Locale.US).split("x", limit = 2)

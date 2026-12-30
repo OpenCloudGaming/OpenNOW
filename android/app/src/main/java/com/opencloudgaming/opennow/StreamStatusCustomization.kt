@@ -1,6 +1,18 @@
 package com.opencloudgaming.opennow
 
 import androidx.annotation.StringRes
+import androidx.compose.runtime.Composable
+
+private val batterylessStatusItems = StreamStatusItem.entries.filterNot {
+    it == StreamStatusItem.Battery || it == StreamStatusItem.SessionBattery
+}
+
+@Composable
+internal fun availableStreamStatusItems(): List<StreamStatusItem> =
+    if (rememberDeviceHasBattery()) StreamStatusItem.entries else batterylessStatusItems
+
+internal fun StreamStatsMetrics.forDevice(hasBattery: Boolean): StreamStatsMetrics =
+    if (hasBattery || (!battery && !sessionBattery)) this else copy(battery = false, sessionBattery = false)
 
 internal const val DEFAULT_STREAM_STATS_BACKGROUND_OPACITY = 0.60f
 

@@ -3,6 +3,11 @@ package com.opencloudgaming.opennow.xbox.input
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import com.opencloudgaming.opennow.InputEncoder
+import com.opencloudgaming.opennow.MAX_CONCURRENT_TOUCHES
+import com.opencloudgaming.opennow.TouchPhase
+import com.opencloudgaming.opennow.TouchRecord
+import com.opencloudgaming.opennow.xbox.XboxPlaytime
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.DataChannel
@@ -13,6 +18,7 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Coordinates xCloud's `message`, `control`, and `input` WebRTC DataChannels:
@@ -21,10 +27,13 @@ import java.util.concurrent.atomic.AtomicInteger
  *    and enables event-driven binary `input` dispatch (0ms delay on button presses, 8ms coalesce
  *    on analog stick moves, 500ms keepalive when idle).
  */
-class ControlAndMessageChannels(
+internal class ControlAndMessageChannels(
     private val width: Int,
     private val height: Int,
     private val inputHandler: GamepadInputHandler,
+    private val touchSupported: Boolean,
+    initialTouchEnabled: Boolean,
+    private val onPlaytime: (XboxPlaytime) -> Unit,
     private val onKeyboard: (String, String?) -> Unit,
     private val analogMinIntervalMs: Long = 8L, // max 125 Hz analog sends, 0ms delay on buttons
     private val rumbleEnabled: Boolean = true,
@@ -55,6 +64,13 @@ class ControlAndMessageChannels(
     private var handshakeDone = false
     @Volatile
     private var inputStarted = false
+
+    @Volatile private var touchEnabled = initialTouchEnabled
+    @Volatile private var serverDimensions = width to height
+    // Never hold this lock while sending to WebRTC. UI input only waits for queue bookkeeping.
+    private val enqueueLock = Any()
+    private val contacts = arrayOfNulls<TouchRecord>(MAX_CONCURRENT_TOUCHES)
+    private var pendingMove: AtomicReference<List<TouchRecord>?>? = null
 
     fun attachMessageChannel(dc: DataChannel) {
         messageChannel = dc
@@ -103,12 +119,58 @@ class ControlAndMessageChannels(
                 if (!buffer.binary) return
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
+                InputPacketSerializer.parseServerDimensions(bytes)?.let { serverDimensions = it }
                 val vib = InputPacketSerializer.parseVibrationPacket(bytes)
                 if (vib != null && rumbleEnabled) {
                     rumbleController.handleVibration(vib)
                 }
             }
         })
+    }
+
+    fun setTouchEnabled(enabled: Boolean) = synchronized(enqueueLock) {
+        if (!touchSupported || enabled == touchEnabled || scheduler.isShutdown) return
+        touchEnabled = enabled
+        if (handshakeDone) scheduler.execute { synchronized(this) { sendTouchConfig() } }
+    }
+
+    private fun sendTouchConfig() {
+        if (scheduler.isShutdown) return
+        sendText(messageChannel, generateMessage(
+            "/streaming/characteristics/touchinputenabledchanged",
+            JSONObject().put("touchInputEnabled", touchEnabled),
+        ))
+    }
+
+    fun sendTouch(records: List<TouchRecord>): Boolean = synchronized(enqueueLock) {
+        if (!touchEnabled || !inputStarted || scheduler.isShutdown || records.isEmpty()) return false
+        // Bound the move backlog. A press or release must follow the last sample for the old slots.
+        if (records.first().phase == TouchPhase.MOVE) {
+            val previous = pendingMove
+            if (previous != null && previous.getAndUpdate { if (it != null) records else null } != null) return true
+            val batch = AtomicReference<List<TouchRecord>?>(records)
+            pendingMove = batch
+            scheduler.execute { batch.getAndSet(null)?.let(::transmitTouch) }
+        } else {
+            pendingMove = null
+            scheduler.execute { transmitTouch(records) }
+        }
+        return true
+    }
+
+    private fun transmitTouch(records: List<TouchRecord>) = transmit { sequence, timestamp ->
+        val (w, h) = serverDimensions
+        InputPacketSerializer.buildPointerPacket(sequence, timestamp, records, w, h, contacts)
+    }
+
+    fun sendKeys(keys: List<InputEncoder.TextKeySpec>): Boolean = synchronized(enqueueLock) {
+        if (!inputStarted || scheduler.isShutdown) return false
+        scheduler.execute {
+            for (batch in keys.chunked(32)) {
+                transmit { sequence, timestamp -> InputPacketSerializer.buildKeyboardPacket(sequence, timestamp, batch) }
+            }
+        }
+        return true
     }
 
     fun sendKeyboardReply(reply: String) = sendText(messageChannel, reply)
@@ -144,7 +206,11 @@ class ControlAndMessageChannels(
         inputHandler.setStateChangeListener(null)
         keepaliveFuture?.cancel(true)
         rumbleController.close()
-        scheduler.shutdownNow()
+        synchronized(enqueueLock) {
+            inputStarted = false
+            pendingMove = null
+            scheduler.shutdownNow()
+        }
         // The peer owns the native transport. Drop the Java references after dispatch stops.
         listOfNotNull(messageChannel, controlChannel, inputChannel).forEach { channel ->
             runCatching { channel.dispose() }
@@ -178,8 +244,11 @@ class ControlAndMessageChannels(
                 }
                 "SenderCancel" -> onKeyboard(json.optString("id"), null)
                 "TransactionStart", "Message" -> {
-                    if (json.optString("target") == "/streaming/systemUi/messages/ShowVirtualKeyboard") {
-                        onKeyboard(json.optString("id"), json.optString("content", "{}"))
+                    when (json.optString("target")) {
+                        "/streaming/systemUi/messages/ShowVirtualKeyboard" ->
+                            onKeyboard(json.optString("id"), json.optString("content", "{}"))
+                        "/streaming/systemUi/messages/ShowGameTimeNotification" ->
+                            XboxPlaytime.parse(json.optString("content"), SystemClock.elapsedRealtime())?.let(onPlaytime)
                     }
                 }
                 else -> Log.d(TAG, "Message channel: ${json.optString("type")} ${json.optString("target")}")
@@ -218,7 +287,7 @@ class ControlAndMessageChannels(
                 "/streaming/systemUi/configuration",
                 JSONObject().apply {
                     put("version", JSONArray().put(0).put(2).put(0))
-                    put("systemUis", JSONArray().put(10)) // ShowVirtualKeyboard
+                    put("systemUis", JSONArray().put(10).put(42)) // ShowVirtualKeyboard, ShowGameTimeNotification
                 },
             ),
         )
@@ -236,13 +305,7 @@ class ControlAndMessageChannels(
                 JSONObject().put("orientation", 0),
             ),
         )
-        sendText(
-            dc,
-            generateMessage(
-                "/streaming/characteristics/touchinputenabledchanged",
-                JSONObject().put("touchInputEnabled", false),
-            ),
-        )
+        sendTouchConfig()
         sendText(
             dc,
             generateMessage(
@@ -273,15 +336,14 @@ class ControlAndMessageChannels(
         if (inputStarted) return
         val dc = inputChannel ?: return
         if (dc.state() != DataChannel.State.OPEN) return
-        inputStarted = true
-
         // 1. Send ClientMetadata packet first
         val metaBytes = InputPacketSerializer.buildClientMetadataPacket(
             sequence = sequence.incrementAndGet(),
             timestampMs = inputHandler.uptimeMs(),
-            maxTouchpoints = 0,
+            maxTouchpoints = if (touchSupported) MAX_CONCURRENT_TOUCHES else 0,
         )
         sendBinary(dc, metaBytes)
+        inputStarted = true
         Log.i(TAG, "Sent input ClientMetadata — event-driven gamepad dispatch active (0ms button / ${analogMinIntervalMs}ms analog)")
 
         // 2. Event-driven immediate dispatch (0ms latency on button presses, 8ms coalesce on stick moves)
@@ -311,18 +373,16 @@ class ControlAndMessageChannels(
         }, KEEPALIVE_INTERVAL_MS, KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
-    @Synchronized
-    private fun transmitFrame(frame: GamepadFrame) {
+    private fun transmitFrame(frame: GamepadFrame) = transmit { sequence, timestamp ->
+        InputPacketSerializer.buildGamepadPacket(sequence, timestamp, frame)
+    }
+
+    private inline fun transmit(packet: (Int, Double) -> ByteArray) = synchronized(this) {
         if (scheduler.isShutdown) return
         val ch = inputChannel ?: return
         if (ch.state() != DataChannel.State.OPEN) return
         lastSendElapsedMs = SystemClock.elapsedRealtime()
-        val pkt = InputPacketSerializer.buildGamepadPacket(
-            sequence = sequence.incrementAndGet(),
-            timestampMs = inputHandler.uptimeMs(),
-            frame = frame,
-        )
-        sendBinary(ch, pkt)
+        sendBinary(ch, packet(sequence.incrementAndGet(), inputHandler.uptimeMs()))
     }
 
     private fun generateMessage(target: String, content: JSONObject): String {

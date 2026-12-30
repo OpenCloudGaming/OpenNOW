@@ -25,10 +25,19 @@ unbounded queue would trade stutter for increasing input-to-display latency.
   `THREAD_PRIORITY_DISPLAY` (-4). Other SurfaceTextureHelper users, including
   camera capture, retain their default thread priority. Audio scheduling is
   unchanged.
+- On the tuned 60 FPS WebRTC texture path for `c2.mtk.avc.decoder`, a burst
+  can otherwise submit the oldest decoded picture and discard fresher ones
+  while the texture is busy. After the first submission, if another input
+  is outstanding, the decoder checks for an already decoded successor with
+  a zero timeout before entering the texture metadata lock. It skips the
+  current picture only for a valid picture with a later timestamp. The next
+  WebRTC iteration consumes that output and its own frame metadata. A format
+  change stays in sequence. After three consecutive skips the next picture
+  goes through normal delivery even under continuous load.
 
-Frame ownership, EGL locking, GPU synchronization, frame dropping, codec choice,
-resolution, FPS, and output-path selection remain upstream/user controlled.
-There are no extra frame copies or buffers. The transform fails the build if
+There is at most one prefetched output index and no pixel copy. This keeps
+WebRTC's single pending texture, EGL locking, GPU synchronization, codec choice,
+resolution, FPS, and output-path selection intact. The transform fails the build if
 the expected setters or HandlerThread constructors change; review it when
 upgrading WebRTC, and remove it if upstream supplies equivalent behavior.
 
@@ -47,7 +56,8 @@ For a device comparison, keep the game scene, codec, resolution, FPS, bitrate,
 network, and video output unchanged. Compare the previous build with the tuned
 build for several minutes, including touch/controller input and resolution
 changes. Examine received/decoded FPS and deltas of `outputBuffers`,
-`textureSubmissions`, and `discardedOutputBuffers`. Texture submissions are not
+`textureSubmissions`, and `discardedOutputBuffers`. The subset
+`supersededTextures` counts outputs skipped for a fresher picture. Texture submissions are not
 proof of physical display presentation. Repeat with Direct (MediaCodec) as a
 separate control if texture drops persist.
 

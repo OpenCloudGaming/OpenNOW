@@ -7,6 +7,39 @@ import org.junit.Test
 
 class StreamSessionRecoveryTrackerTest {
     @Test
+    fun firstLossIgnoresStaleCallbacksAndCoalescesSignalingAndIceFailures() {
+        val gate = StreamLossProbeGate()
+        val session = SessionInfo("a", 2, serverIp = "host", signalingServer = "host", signalingUrl = "wss://host/")
+        val live = OpenNowUiState(streamStatus = "streaming", streamSession = session)
+        assertFalse(gate.tryAcquire(live.copy(streamStatus = "stopping"), "a", 0))
+        assertFalse(gate.tryAcquire(live.copy(streamStatus = "connecting"), "a", 0))
+        assertFalse(gate.tryAcquire(live, "old", 0))
+        assertTrue(gate.tryAcquire(live, "a", 0))
+        assertFalse(gate.tryAcquire(live, "a", 2_000))
+        assertFalse(gate.tryAcquire(live, "a", 10_000))
+        assertTrue(gate.tryAcquire(live, "a", 15_000))
+        assertTrue(gate.tryAcquire(live.copy(streamSession = session.copy(sessionId = "b")), "b", 15_001))
+    }
+
+    @Test
+    fun firstLossSummaryRetainsProviderEvidenceWithoutCopyingTheBody() {
+        val response = GfnSessionDiagnosticResponse(
+            operation = "session.loss.probe.Signaling", method = "GET",
+            url = "https://stream.example/v2/session/1234567890abcdef", statusCode = 200, requestBody = "",
+            responseBody = """{"requestStatus":{"statusCode":1,"unifiedErrorCode":0},
+                "session":{"status":7,"errorCode":1,"seatSetupInfo":{"seatSetupStep":4},
+                "userIdleWarningTimeoutInMs":0,"terminationReason":"TEST_REASON",
+                "errorDescription":{},"sessionRequestData":{"token":"private"}}}""",
+        )
+        val summary = requireNotNull(recoverySessionProbeDebugSummary(response))
+        assertTrue(summary.startsWith("Stream loss GET"))
+        assertTrue(summary.contains("sessionStatus=7 sessionError=1 seat=4 idleWarningMs=0 terminationReason=TEST_REASON"))
+        assertFalse(summary.contains("private"))
+        assertFalse(summary.contains("1234567890abcdef"))
+        assertEquals(null, recoverySessionProbeDebugSummary(response.copy(operation = "session.poll")))
+    }
+
+    @Test
     fun recoveryAttemptsAreTrackedPerSession() {
         val tracker = StreamSessionRecoveryTracker()
 

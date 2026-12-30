@@ -2843,7 +2843,8 @@ class GfnSubscriptionRepository(
         val purchased = data.double("purchasedTimeInMinutes") ?: 0.0
         val rolled = data.double("rolledOverTimeInMinutes") ?: 0.0
         val total = data.double("totalTimeInMinutes") ?: (allotted + purchased + rolled)
-        val remaining = data.double("remainingTimeInMinutes") ?: 0.0
+        val reportedRemaining = data.double("remainingTimeInMinutes")
+        val remaining = reportedRemaining ?: 0.0
         val resolutions = data.obj("features")?.arr("resolutions")?.mapNotNull { raw ->
             val obj = raw.asObject() ?: return@mapNotNull null
             EntitledResolution(
@@ -2866,6 +2867,7 @@ class GfnSubscriptionRepository(
             rolledOverHours = rolled / 60.0,
             usedHours = max(total - remaining, 0.0) / 60.0,
             remainingHours = remaining / 60.0,
+            hasRemainingTime = reportedRemaining != null && reportedRemaining >= 0.0,
             totalHours = total / 60.0,
             state = data.obj("currentSubscriptionState")?.string("state"),
             // Free memberships can omit currentSubscriptionState entirely. MES also exposes
@@ -3238,6 +3240,48 @@ class GfnSessionRepository(
         return toSessionInfo(zone, base, payload, clientId, deviceId)
     }
 
+    private suspend fun getSessionResponse(
+        client: OkHttpClient,
+        base: String,
+        sessionId: String,
+        token: String,
+        clientId: String,
+        deviceId: String,
+        operation: String,
+    ): Pair<Int, String> {
+        val request = Request.Builder()
+            .url("$base/v2/session/$sessionId")
+            .headers(cloudMatchHeaders(token, clientId, deviceId, includeOrigin = false, streamingBaseUrl = base, isAndroidTv = isAndroidTv))
+            .build()
+        val response = client.awaitText(request)
+        recordDiagnosticResponse(operation, request, response.first, response.second)
+        return response
+    }
+
+    // Observe the first loss without resolving endpoints, updating the transport cache or resuming.
+    internal suspend fun probeStreamLoss(
+        token: String,
+        session: SessionInfo,
+        streamingBaseUrl: String,
+        settings: StreamSettings,
+        trigger: StreamLossTrigger,
+    ) {
+        val base = resolvePollStopBase(session.zone, streamingBaseUrl, session.serverIp)
+        val client = sessionPollClient(Uri.parse(base).host.orEmpty(), settings).newBuilder()
+            .callTimeout(3, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+        getSessionResponse(
+            client, base, session.sessionId, token,
+            session.clientId ?: UUID.randomUUID().toString(),
+            session.deviceId ?: authStore.stableDeviceId(),
+            "session.loss.probe.$trigger",
+        )
+    }
+
+    private fun sessionPollClient(host: String, settings: StreamSettings): OkHttpClient =
+        if (isZoneHostname(host)) sessionProxyHttpClient(settings, http) else http
+
     suspend fun pollSession(
         token: String,
         streamingBaseUrl: String?,
@@ -3253,13 +3297,9 @@ class GfnSessionRepository(
         val did = deviceId ?: authStore.stableDeviceId()
         val base = resolvePollStopBase(zone, streamingBaseUrl, serverIp)
         val host = Uri.parse(base).host.orEmpty()
-        val requestHttp = if (isZoneHostname(host)) sessionProxyHttpClient(settings, http) else http
-        val request = Request.Builder()
-            .url("$base/v2/session/$sessionId")
-            .headers(cloudMatchHeaders(token, cid, did, includeOrigin = false, streamingBaseUrl = base, isAndroidTv = isAndroidTv))
-            .build()
-        val (code, text) = requestHttp.awaitText(request)
-        recordDiagnosticResponse(diagnosticOperation, request, code, text)
+        val (code, text) = getSessionResponse(
+            sessionPollClient(host, settings), base, sessionId, token, cid, did, diagnosticOperation,
+        )
         if (code == 401) throw GfnQueueUnauthorizedException()
         val payload = OpenNowJson.parseToJsonElement(text).jsonObject
         // Keep provider errors typed, but never accept a ready payload from an HTTP failure.
@@ -3269,12 +3309,9 @@ class GfnSessionRepository(
         val realServer = streamingServerIp(payload)
         if (isZoneHostname(host) && realServer != null && !isZoneHostname(realServer) && READY_SESSION_STATUSES.contains(payload.obj("session")?.int("status"))) {
             val directBase = "https://$realServer"
-            val directRequest = Request.Builder()
-                .url("$directBase/v2/session/$sessionId")
-                .headers(cloudMatchHeaders(token, cid, did, includeOrigin = false, streamingBaseUrl = directBase, isAndroidTv = isAndroidTv))
-                .build()
-            val (code, directText) = http.awaitText(directRequest)
-            recordDiagnosticResponse("$diagnosticOperation.direct", directRequest, code, directText)
+            val (code, directText) = getSessionResponse(
+                http, directBase, sessionId, token, cid, did, "$diagnosticOperation.direct",
+            )
             if (code in 200..299) {
                 val directPayload = OpenNowJson.parseToJsonElement(directText).jsonObject
                 if (directPayload.obj("requestStatus")?.int("statusCode") == 1) {

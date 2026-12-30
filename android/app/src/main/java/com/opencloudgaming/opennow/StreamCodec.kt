@@ -359,6 +359,7 @@ internal class OpenNowVideoDecoderFactory(
     private val hdrEnabled: () -> Boolean = { false },
     private val decoderSurface: () -> DecoderSurfaceTarget? = { null },
     private val directJavaDecode: Boolean = false,
+    private val androidTv: Boolean = false,
     private val directSdrEnabled: () -> Boolean = { false },
     private val requestTextureOutput: (String) -> Unit = {},
 ) : VideoDecoderFactory {
@@ -458,6 +459,8 @@ internal class OpenNowVideoDecoderFactory(
                 standardLowLatencyEnabled = standardLowLatencyEnabled && !tuningRejected,
                 tuningEnabled = !tuningRejected,
                 preferredCodecName = preferredName.takeIf { it != hardwareDecoderImplementation },
+                preferLatestTexture = !directJavaDecode && !tuningRejected && codec == VideoCodec.H264 &&
+                    exactRequestedFps == 60 && preferredName.equals("c2.mtk.avc.decoder", ignoreCase = true),
             )
             // Recover before either transport abandons a working media connection. WebRTC
             // also reinitializes decoders, so retain the untuned choice across that lifecycle.
@@ -485,8 +488,10 @@ internal class OpenNowVideoDecoderFactory(
             requestTextureOutput("no approved hardware surface decoder")
             return textureDecoder
         }
+        val sdrMode = if (directJavaDecode) surfacePresentationMode
+            else webRtcSurfaceMode(androidTv, preferredName ?: hardwareDecoderImplementation, exactRequestedFps)
         val surfaceDecoder = MediaCodecSurfaceVideoDecoder(exactRequestedFps, decoderSurface,
-            hdr = false, presentationMode = surfacePresentationMode) { width, height, rate ->
+            hdr = false, presentationMode = sdrMode) { width, height, rate ->
             sdrSurfaceDecoderConfiguration(codec, hardwareDecoderImplementation,
                 preferredName ?: hardwareDecoderImplementation, width, height, rate,
                 tuneSelectedDecoder && !tuningRejected, nativeLowLatencyDecoderEnabled && !tuningRejected,

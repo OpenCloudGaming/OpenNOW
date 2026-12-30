@@ -6,6 +6,15 @@ import org.junit.Test
 class StreamStatusBatteryTest {
 
     @Test
+    fun batterylessDeviceHidesBothReadingsWithoutChangingPreferences() {
+        val saved = StreamStatsMetrics(sessionBattery = true)
+        assertEquals(saved.copy(battery = false, sessionBattery = false), saved.forDevice(hasBattery = false))
+        assertEquals(saved, saved.forDevice(hasBattery = true))
+        val onlyBattery = saved.copy(fps = false, ping = false, connection = false)
+        assertEquals(0, onlyBattery.forDevice(hasBattery = false).enabledCount())
+    }
+
+    @Test
     fun unknownBatteryUsesTheUnknownIcon() {
         assertEquals(StreamBatteryLevel.Unknown, streamBatteryLevel(null))
     }

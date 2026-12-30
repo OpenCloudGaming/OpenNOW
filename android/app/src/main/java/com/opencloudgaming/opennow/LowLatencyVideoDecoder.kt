@@ -30,6 +30,7 @@ class LowLatencyVideoDecoder(
     private val standardLowLatencyEnabled: Boolean = false,
     private val tuningEnabled: Boolean = true,
     private val preferredCodecName: String? = null,
+    private val preferLatestTexture: Boolean = false,
 ) : VideoDecoder {
 
     private var patched = false
@@ -125,6 +126,7 @@ class LowLatencyVideoDecoder(
                         preferredCodecName ?: originalName
 
                     override fun configure(codecName: String, format: MediaFormat) {
+                        bufferProgress.codecStarting()
                         if (allwinnerHevc) {
                             allwinnerOutputIsPadded = false
                             allwinnerConfiguredFor720p = format.intOrNull(MediaFormat.KEY_WIDTH) == HD_WIDTH &&
@@ -154,6 +156,8 @@ class LowLatencyVideoDecoder(
                         initializationCleanupFailed = true
                     }
 
+                    override fun checkTextureBacklog() = preferLatestTexture && bufferProgress.hasPendingInput()
+                    override fun textureSuperseded() = bufferProgress.textureSuperseded()
                     override fun inputQueued() = bufferProgress.inputQueued()
                     override fun outputDequeued(codecConfig: Boolean) = bufferProgress.outputDequeued(codecConfig)
                     override fun outputReleased(render: Boolean) {

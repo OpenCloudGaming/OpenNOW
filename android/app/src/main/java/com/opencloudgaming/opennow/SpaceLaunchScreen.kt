@@ -23,6 +23,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.opencloudgaming.opennow.ui.theme.LocalReduceForegroundMotion
+import com.opencloudgaming.opennow.ui.theme.LocalReduceProgressMotion
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun SpaceLaunchScreen(state: OpenNowUiState, status: String, onMinimize: () -> Unit, onCancel: () -> Unit,
@@ -78,8 +81,21 @@ private fun SpaceLaunchStatusProgress(connectingProgress: (() -> Float)?) {
     if (connectingProgress != null) {
         CircularProgressIndicator(progress = connectingProgress, modifier = modifier, color = SpaceWhite,
             trackColor = SpaceWhite.copy(alpha = .12f), strokeWidth = 2.dp)
-    } else if (LocalReduceForegroundMotion.current || !LocalWindowInfo.current.isWindowFocused) {
+    } else if (LocalReduceProgressMotion.current || !LocalWindowInfo.current.isWindowFocused) {
         CircularProgressIndicator(progress = { .72f }, modifier = modifier, color = SpaceWhite,
+            trackColor = SpaceWhite.copy(alpha = .12f), strokeWidth = 2.dp)
+    } else if (LocalLightweightUi.current) {
+        // Rotate a fixed arc on its own layer. Only this layer needs to observe the clock.
+        val rotation = remember { mutableFloatStateOf(0f) }
+        LaunchedEffect(Unit) {
+            while (true) {
+                rotation.floatValue = (android.os.SystemClock.uptimeMillis() % 1_200L) * .3f
+                delay(66L)
+            }
+        }
+        CircularProgressIndicator(progress = { .72f }, modifier = modifier.graphicsLayer {
+            rotationZ = rotation.floatValue
+        }, color = SpaceWhite,
             trackColor = SpaceWhite.copy(alpha = .12f), strokeWidth = 2.dp)
     } else {
         CircularProgressIndicator(modifier = modifier, color = SpaceWhite,

@@ -288,14 +288,15 @@ internal fun StreamStatsPill(
     appearance: OverlayAppearance = OverlayAppearance(),
     preview: Boolean = false,
 ) {
-    if (metrics.enabledCount() == 0 && !keyboardButtonEnabled && onTouchControlsToggle == null) return
+    val visibleMetrics = metrics.forDevice(rememberDeviceHasBattery())
+    if (visibleMetrics.enabledCount() == 0 && !keyboardButtonEnabled && onTouchControlsToggle == null) return
     val detailed = style == StreamStatsStyle.Detailed
     val vertical = style == StreamStatsStyle.Vertical
     val badge = style == StreamStatsStyle.Badge
     val compact = !vertical && !detailed
     val deviceStatus = if (preview) CompactStreamDeviceStatus(
         batteryPercent = 78, networkKind = AndroidNetworkKind.Wifi, networkBars = 4, wifiName = "Wi-Fi",
-    ) else rememberCompactStreamDeviceStatus(includeWifiName = metrics.wifiSsid)
+    ) else rememberCompactStreamDeviceStatus(visibleMetrics)
     val touchControlsButton: @Composable () -> Unit = {
         if (onTouchControlsToggle != null) {
             StreamStatusButton(
@@ -340,7 +341,7 @@ internal fun StreamStatsPill(
                 val items: @Composable (Modifier) -> Unit = { itemModifier ->
                     if (compact) touchControlsButton()
                     StreamStatsMetricItems(
-                        streamStats, streamSettings, metrics, deviceStatus, sessionStartBatteryPercent,
+                        streamStats, streamSettings, visibleMetrics, deviceStatus, sessionStartBatteryPercent,
                         sessionStartedAtMs, sessionNowMs, serverLocation, appearance, badge, itemModifier,
                     )
                     if (!compact) touchControlsButton()
@@ -668,21 +669,25 @@ internal fun rememberSessionStartBatteryPercent(sessionId: String?): Int? {
 }
 
 @Composable
-private fun rememberCompactStreamDeviceStatus(includeWifiName: Boolean): CompactStreamDeviceStatus {
+private fun rememberCompactStreamDeviceStatus(metrics: StreamStatsMetrics): CompactStreamDeviceStatus {
+    val includeWifiName = metrics.wifiSsid
+    val includeBattery = metrics.battery || metrics.sessionBattery
+    if (!includeBattery && !metrics.connection && !includeWifiName) return remember { CompactStreamDeviceStatus() }
     val context = LocalContext.current
     val appContext = remember(context) { context.applicationContext }
-    var status by remember(appContext, includeWifiName) { mutableStateOf(CompactStreamDeviceStatus()) }
-    LaunchedEffect(appContext, includeWifiName) {
+    var status by remember(appContext, includeWifiName, includeBattery) { mutableStateOf(CompactStreamDeviceStatus()) }
+    LaunchedEffect(appContext, includeWifiName, includeBattery) {
         while (true) {
-            status = withContext(Dispatchers.IO) { readCompactStreamDeviceStatus(appContext, includeWifiName) }
+            status = withContext(Dispatchers.IO) { readCompactStreamDeviceStatus(appContext, includeWifiName, includeBattery) }
             delay(COMPACT_STREAM_DEVICE_STATUS_REFRESH_MS)
         }
     }
     return status
 }
 
-private fun readCompactStreamDeviceStatus(context: Context, includeWifiName: Boolean): CompactStreamDeviceStatus {
-    val diagnostics = AndroidRuntimeDiagnostics.snapshot(context)
+private fun readCompactStreamDeviceStatus(context: Context, includeWifiName: Boolean, includeBattery: Boolean): CompactStreamDeviceStatus {
+    val diagnostics = if (includeBattery) AndroidRuntimeDiagnostics.snapshot(context)
+        else AndroidRuntimeDiagnostics.networkSnapshot(context)
     return CompactStreamDeviceStatus(
         batteryPercent = diagnostics.batteryPercent,
         batteryCharging = diagnostics.batteryCharging,

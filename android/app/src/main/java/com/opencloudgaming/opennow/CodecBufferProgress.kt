@@ -9,8 +9,16 @@ internal class CodecBufferProgress {
     private val configs = AtomicLong()
     private val textureReleases = AtomicLong()
     private val discarded = AtomicLong()
+    private val superseded = AtomicLong()
     private val lastReportAtMs = AtomicLong(Long.MIN_VALUE)
 
+    // Codec reconfiguration can abandon old inputs. Keep lifetime diagnostics but only use
+    // the current codec's inputs as a hint to poll. The codec must confirm a newer picture.
+    private var pendingAtStart = 0L
+    private fun pendingInputs() = inputs.get() - outputs.get() + configs.get()
+    fun codecStarting() { pendingAtStart = pendingInputs() }
+    fun hasPendingInput() = pendingInputs() > pendingAtStart
+    fun textureSuperseded() { superseded.incrementAndGet() }
     fun inputQueued() { inputs.incrementAndGet() }
     fun outputDequeued(codecConfig: Boolean) {
         outputs.incrementAndGet()
@@ -28,6 +36,6 @@ internal class CodecBufferProgress {
         // Discarded buffers can include codec configuration, reported separately.
         return "inputBuffers=${inputs.get()} outputBuffers=${outputs.get()} " +
             "codecConfigBuffers=${configs.get()} textureSubmissions=${textureReleases.get()} " +
-            "discardedOutputBuffers=${discarded.get()}"
+            "discardedOutputBuffers=${discarded.get()} supersededTextures=${superseded.get()}"
     }
 }
