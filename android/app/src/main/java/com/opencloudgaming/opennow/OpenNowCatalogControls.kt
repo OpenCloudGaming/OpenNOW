@@ -603,7 +603,9 @@ internal fun PrintedWasteSelectorContent(state: OpenNowUiState, game: GameInfo, 
         }
     }
     Box(Modifier.fillMaxSize().lockedFocusGroup()) {
-        LaunchSelectorCard(game, stringResource(R.string.catalog_free_tier_routing), modifier, .94f, .82f) { layout ->
+        LaunchSelectorCard(
+            game, stringResource(R.string.catalog_free_tier_routing), modifier, .94f, .82f, opaqueBackground = true,
+        ) { layout ->
             PrintedWasteOptionsColumn(
                 state = state,
                 regionGroups = regionGroups,

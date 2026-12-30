@@ -2,7 +2,6 @@ package com.opencloudgaming.opennow
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -24,12 +23,12 @@ internal fun DlssOverrideSettings(
             subscription.dlssOverrideEntitlements == null -> R.string.settings_dlss_membership_unknown
             else -> R.string.settings_dlss_unavailable
         }
-        DlssSettingsHint(stringResource(status))
+        SettingsSectionText(stringResource(status))
         return
     }
 
     if (entitlements.superResolution) {
-        DlssSettingsHeading(stringResource(R.string.settings_dlss_super_resolution))
+        SettingsSectionText(stringResource(R.string.settings_dlss_super_resolution), heading = true)
         DlssModelPicker(DlssOverrides.superResolutionModels, overrides.srModel) { model ->
             onChange { it.copy(srModel = model) }
         }
@@ -60,13 +59,13 @@ internal fun DlssOverrideSettings(
 
     if (entitlements.frameGeneration) {
         if (entitlements.superResolution) HorizontalDivider()
-        DlssSettingsHeading(stringResource(R.string.settings_dlss_frame_generation))
+        SettingsSectionText(stringResource(R.string.settings_dlss_frame_generation), heading = true)
         DlssModelPicker(DlssOverrides.frameGenerationModels, overrides.fgModel) { model ->
             onChange { it.copy(fgModel = model) }
         }
         val multipliers = entitlements.dynamicMultipliers
         if (multipliers.isEmpty()) {
-            DlssSettingsHint(stringResource(R.string.settings_dlss_dynamic_unavailable))
+            SettingsSectionText(stringResource(R.string.settings_dlss_dynamic_unavailable))
         } else {
             SettingSwitch(
                 label = stringResource(R.string.settings_dlss_dynamic_frame_generation),
@@ -90,13 +89,13 @@ internal fun DlssOverrideSettings(
 
     if (entitlements.rayReconstruction) {
         if (entitlements.superResolution || entitlements.frameGeneration) HorizontalDivider()
-        DlssSettingsHeading(stringResource(R.string.settings_dlss_ray_reconstruction))
+        SettingsSectionText(stringResource(R.string.settings_dlss_ray_reconstruction), heading = true)
         DlssModelPicker(DlssOverrides.rayReconstructionModels, overrides.rrModel) { model ->
             onChange { it.copy(rrModel = model) }
         }
     }
 
-    DlssSettingsHint(stringResource(R.string.settings_dlss_next_session))
+    SettingsSectionText(stringResource(R.string.settings_dlss_next_session))
     SettingsOutlinedButton(
         onClick = { onChange { DlssOverrides() } },
         modifier = Modifier.fillMaxWidth(),
@@ -128,16 +127,6 @@ internal fun dlssModelLabel(model: Int, compact: Boolean = false): String = when
         if (compact) letter else stringResource(R.string.settings_dlss_model_preset_option, letter)
     }
     else -> ""
-}
-
-@Composable
-private fun DlssSettingsHeading(text: String) {
-    Text(text, style = MaterialTheme.typography.titleSmall)
-}
-
-@Composable
-private fun DlssSettingsHint(text: String) {
-    Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 internal val DlssSuperResolutionMode.labelRes: Int

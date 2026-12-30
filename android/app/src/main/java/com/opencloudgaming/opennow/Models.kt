@@ -1746,6 +1746,8 @@ data class GameInfo(
     val selectedVariantIndex: Int = 0,
     val variants: List<GameVariant> = emptyList(),
     val partnerPremiumMarker: Boolean = false,
+    // Xbox account access is independent of the player's local library pins.
+    @kotlinx.serialization.Transient val xboxOwned: Boolean = false,
     @kotlinx.serialization.Transient val xboxFreeOffer: Boolean = false,
 )
 

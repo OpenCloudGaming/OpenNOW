@@ -15,8 +15,10 @@ import org.json.JSONObject
 private val productCode = Regex("[A-Z0-9]{12}")
 private val marketCode = Regex("[A-Z]{2}")
 
+internal fun isXboxProductId(productId: String) = productCode.matches(productId)
+
 internal fun xboxStoreUrl(productId: String): String {
-    require(productCode.matches(productId))
+    require(isXboxProductId(productId))
     return "https://www.xbox.com/games/store/p/$productId"
 }
 
@@ -41,7 +43,7 @@ internal suspend fun fetchFreeXboxOffer(
     market: String = Locale.getDefault().country,
     http: OkHttpClient = XboxHttp,
 ): Boolean = withContext(Dispatchers.IO) {
-    if (!productCode.matches(productId)) return@withContext false
+    if (!isXboxProductId(productId)) return@withContext false
     val country = market.takeIf(marketCode::matches) ?: "US"
     val request = Request.Builder()
         .url("https://storepages.xboxservices.com/api/details/$productId/actions?market=$country&language=en-US&client=Bayside")

@@ -27,7 +27,7 @@ import org.webrtc.VideoDecoder
 import org.webrtc.WrappedNativeVideoDecoder
 
 /**
- * Opt in with -e cadence direct|texture and optionally -e burst true. Supply a one-second
+ * Opt in with -e cadence direct|texture|default and optionally -e burst true. Supply a one-second
  * constant-rate AVC/HEVC MP4 (one GOP, no B frames) in the target app's cache/cadence.mp4.
  * Measures decoder callbacks including texture delivery, not physical panel presentation.
  */
@@ -37,17 +37,25 @@ class StreamCadenceInstrumentedTest {
     @Test fun cadence() {
         val args = InstrumentationRegistry.getArguments()
         val path = args.getString("cadence")
-        assumeTrue(path == "direct" || path == "texture")
-        val direct = path == "direct"
+        assumeTrue(path == "direct" || path == "texture" || path == "default")
         val burst = args.getString("burst").toBoolean()
         val stallMs = args.getString("stallMs")?.toInt() ?: 0
         require(stallMs in 0..500 && !(stallMs > 0 && burst)) { "Select burst or a single 1–500 ms delivery stall" }
         val standard = args.getString("standardLowLatency").toBoolean()
-        val playback = args.getString("playback").toBoolean()
+        val playback = path == "default" || args.getString("playback").toBoolean()
         require(!playback || !standard) { "The playback factory selects its own latency flags" }
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val clip = loadClip(File(context.cacheDir, "cadence.mp4"))
+        val tv = isAndroidTvProfile(context)
+        val direct = if (path == "default") {
+            val settings = firstInstallSettings(BuildConfig.PLAY_STORE_RELEASE, androidTvProfile = tv).stream.copy(
+                resolution = "${clip.width}x${clip.height}",
+                fps = clip.fps,
+                codec = if (clip.mime == "video/avc") VideoCodec.H264 else VideoCodec.H265,
+            )
+            shouldPreferDirectSdrSurface(settings, androidTvProfile = tv)
+        } else path == "direct"
         WebRtcRuntime.ensureInitialized(context)
         val egl = EglBase.create()
         var view: StreamVideoSurface? = null
@@ -77,7 +85,7 @@ class StreamCadenceInstrumentedTest {
                 decoder = checkNotNull(OpenNowVideoDecoderFactory(
                     egl.eglBaseContext,
                     requestedFps = { clip.fps },
-                    androidTv = isAndroidTvProfile(context),
+                    androidTv = tv,
                     decoderSurface = { renderer.decoderTarget },
                     directSdrEnabled = { renderer.prefersDirectSdr },
                     requestTextureOutput = { renderer.requestTextureOutput(it) },

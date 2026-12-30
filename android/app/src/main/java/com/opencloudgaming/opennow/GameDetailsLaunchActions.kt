@@ -4,10 +4,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 
 internal fun GameInfo.detailsPlayLabel(): Int = when {
-    xboxFreeOffer && partnerCode == XBOX_PROVIDER_CODE -> R.string.xbox_get_free_game
+    needsXboxGame -> if (xboxFreeOffer) R.string.xbox_get_free_game else R.string.xbox_get_game
     requiresMembershipUpgrade() -> R.string.catalog_upgrade_to_play
     else -> R.string.action_play
 }
+
+internal fun GameInfo.quickLaunchLabel(): Int =
+    if (needsXboxGame || requiresMembershipUpgrade()) detailsPlayLabel() else R.string.store_selector_play_long_press
 
 /** One launch gate for every game-details presentation, including the experimental console hub. */
 @Composable

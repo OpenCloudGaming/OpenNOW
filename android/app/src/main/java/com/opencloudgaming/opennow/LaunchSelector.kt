@@ -24,6 +24,7 @@ internal fun LaunchSelectorCard(
     modifier: Modifier,
     widthFraction: Float,
     heightFraction: Float,
+    opaqueBackground: Boolean = false,
     options: @Composable (Modifier) -> Unit,
 ) {
     val space = LocalSpaceUiPresentation.current
@@ -32,9 +33,14 @@ internal fun LaunchSelectorCard(
         val size = if (horizontal) Modifier.padding(end = 12.dp).fillMaxSize(.9f)
             else Modifier.fillMaxWidth(widthFraction).fillMaxHeight(heightFraction)
         val shape = if (space) RoundedCornerShape(8.dp) else panelShape(32)
+        val background = when {
+            space -> SpaceInk
+            opaqueBackground && glassEnabled -> MaterialTheme.colorScheme.surface.copy(alpha = 1f)
+            else -> MaterialTheme.colorScheme.surface
+        }
         Card(
             modifier = modifier.align(if (horizontal) Alignment.CenterEnd else Alignment.Center).then(size).glassEdge(shape),
-            colors = CardDefaults.cardColors(containerColor = if (space) SpaceInk else MaterialTheme.colorScheme.surface, contentColor = TextPrimary),
+            colors = CardDefaults.cardColors(containerColor = background, contentColor = TextPrimary),
             shape = shape,
         ) {
             if (horizontal) {

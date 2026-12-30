@@ -143,8 +143,9 @@ internal fun SpaceGameHub(
                                                 removeLabel = removeLabel,
                                                 removeConfirmationText = removeConfirmationText,
                                                 onRemove = onRemove,
+                                                onAddToLibrary = onAddToLibrary,
                                             )
-                                            if (connectedTvName != null) SpaceControl(stringResource(R.string.action_play_on_tv, connectedTvName),
+                                            if (connectedTvName != null && !game.needsXboxGame) SpaceControl(stringResource(R.string.action_play_on_tv, connectedTvName),
                                                 Modifier.spaceDetailsHeroAction(), minHeight = 52.dp, onClick = { launch(GameDetailsLaunchAction.PlayOnTv) })
                                         }
                                     }
@@ -176,9 +177,6 @@ internal fun SpaceGameHub(
                             previousRequester = if (gallery) galleryRequester else playRequester)
                     }
                     SpaceGameDetails(game, defaultVariantId)
-                    onAddToLibrary?.let { add ->
-                        SpaceControl(stringResource(R.string.boosteroid_add_game), onClick = add)
-                    }
                 }
                 if (detailsScroll.canScrollForward) {
                     SpaceScrollCue(Modifier.align(Alignment.BottomEnd).padding(end = 4.dp, bottom = 12.dp))

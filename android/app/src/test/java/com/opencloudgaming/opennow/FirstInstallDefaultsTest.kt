@@ -37,6 +37,31 @@ class FirstInstallDefaultsTest {
         }
     }
 
+    @Test fun televisionStartsWithDirectSdrWithoutChangingSavedVideoOptions() {
+        for (playStore in listOf(false, true)) {
+            val fresh = loadAndroidSettings(null, playStore, androidTvProfile = true)
+            assertEquals(StreamVideoOutput.MediaCodecSurface, fresh.stream.videoOutput)
+            assertEquals(ColorQuality.EightBit420, fresh.stream.colorQuality)
+            val recommended = StreamSettings().applyingStreamPreset(StreamPreset.Recommended)
+                .withUserStreamOptionsFrom(fresh.stream)
+            assertTrue(shouldPreferDirectSdrSurface(recommended, playStore, androidTvProfile = true))
+            for (output in StreamVideoOutput.entries) {
+                val saved = fresh.copy(stream = fresh.stream.copy(
+                    videoOutput = output, colorQuality = ColorQuality.TenBit420,
+                ))
+                val writes = mutableListOf<AppSettings>()
+                val loaded = loadAndroidSettings(OpenNowJson.encodeToString(saved), playStore,
+                    androidTvProfile = true, persistInitialOrMigration = writes::add)
+                assertEquals(output, loaded.stream.videoOutput)
+                assertEquals(ColorQuality.TenBit420, loaded.stream.colorQuality)
+                assertTrue(writes.isEmpty())
+            }
+        }
+        val handheld = firstInstallSettings(playStoreRelease = true, gamingHandheld = true)
+        assertEquals(StreamVideoOutput.WebRtcTexture, handheld.stream.videoOutput)
+        assertEquals(ColorQuality.TenBit420, handheld.stream.colorQuality)
+    }
+
     @Test fun handheldDefaultsArePersistedOnceAndSavedChoicesAlwaysWin() {
         for (playStoreRelease in listOf(false, true)) {
             val writes = mutableListOf<AppSettings>()

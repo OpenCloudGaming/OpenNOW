@@ -1,8 +1,8 @@
 package com.opencloudgaming.opennow
 
 /**
- * Master settings for a new Android installation. Edit [commonFirstInstallSettings] for both
- * distributions, or the two profiles at the bottom for one distribution only.
+ * Master settings for a new Android installation. [defaultStreamVideoOutput] selects the
+ * playback path shared by new installations and the Default option in Video output.
  *
  * These values are read only when no settings have been saved. AppSettings and StreamSettings still
  * provide serialization defaults for older saved files that do not contain newer fields; changing
@@ -16,25 +16,24 @@ internal fun firstInstallSettings(
     playStoreRelease: Boolean,
     androidTvProfile: Boolean = false,
     gamingHandheld: Boolean = false,
-): AppSettings =
-    (if (playStoreRelease) playStoreFirstInstallSettings() else apkFirstInstallSettings())
-        .copy(experimentalSpaceUi = androidTvProfile || gamingHandheld)
+): AppSettings = commonFirstInstallSettings(defaultStreamVideoOutput(playStoreRelease, androidTvProfile))
+    .copy(experimentalSpaceUi = androidTvProfile || gamingHandheld)
 
-// Also resolves "Default" for older saved settings which have no video-output choice yet.
-internal fun defaultStreamVideoOutput(playStoreRelease: Boolean): StreamVideoOutput =
-    if (playStoreRelease) PLAY_STORE_VIDEO_OUTPUT else APK_VIDEO_OUTPUT
+// A TV can lose decoded frames while waiting for the previous EGL texture to be returned.
+// Prefer the direct path for eligible SDR streams. The decoder still checks hardware support.
+internal fun defaultStreamVideoOutput(playStoreRelease: Boolean, androidTvProfile: Boolean): StreamVideoOutput =
+    if (playStoreRelease && !androidTvProfile) StreamVideoOutput.WebRtcTexture else StreamVideoOutput.MediaCodecSurface
 
-private val APK_VIDEO_OUTPUT = StreamVideoOutput.MediaCodecSurface
-private val PLAY_STORE_VIDEO_OUTPUT = StreamVideoOutput.WebRtcTexture
-
-private fun commonFirstInstallSettings(): AppSettings = AppSettings(
+private fun commonFirstInstallSettings(videoOutput: StreamVideoOutput): AppSettings = AppSettings(
     stream = StreamSettings(
         resolution = "1920x1080", // Examples: "1280x720", "1920x1080", "2560x1440".
         aspectRatio = "16:9", // Use an aspect ratio offered by the Stream settings screen.
         fps = 60, // Normalization accepts 30..360; device/provider limits still apply.
         maxBitrateMbps = 75, // 1..150 after normalization.
         codec = VideoCodec.H264, // H264, H265, AV1.
-        colorQuality = ColorQuality.TenBit420, // EightBit420, EightBit444, TenBit420, TenBit444.
+        videoOutput = videoOutput,
+        // Direct SDR needs eight-bit color. Preserve the Play phone and tablet color default.
+        colorQuality = if (videoOutput == StreamVideoOutput.MediaCodecSurface) ColorQuality.EightBit420 else ColorQuality.TenBit420,
         hdrEnabled = false,
         keyboardLayout = "en-US", // Use an offered keyboard-layout code, such as "en-GB".
         gameLanguage = "en_US", // Use an offered game-language code, such as "en_GB".
@@ -61,6 +60,7 @@ private fun commonFirstInstallSettings(): AppSettings = AppSettings(
     liveSelectedOutlines = false,
     absoluteCinemaEffects = false,
     absoluteCinemaEverywhere = false, // Requires absoluteCinemaEffects.
+    autoCheckForUpdates = true,
     localAppsEnabled = false,
     hideServerSelector = false,
     showStatsOnLaunch = true,
@@ -106,23 +106,3 @@ private fun commonFirstInstallSettings(): AppSettings = AppSettings(
     catalogSortDefaultVersion = CATALOG_SORT_DEFAULT_VERSION,
     touchJoystickDefaultVersion = 1,
 )
-
-// Distribution-specific first-install choices; existing saved choices are preserved.
-private fun apkFirstInstallSettings(): AppSettings = commonFirstInstallSettings().let { common ->
-    common.copy(
-        stream = common.stream.copy(
-            videoOutput = APK_VIDEO_OUTPUT, // Direct MediaCodec SurfaceView; unsupported features use textures.
-            colorQuality = ColorQuality.EightBit420, // Direct SDR output requires an eight-bit stream.
-        ),
-        autoCheckForUpdates = true, // true checks the APK update source; false leaves checks manual.
-        localAppsEnabled = false, // APK builds can enable the local-app shelf here.
-    )
-}
-
-private fun playStoreFirstInstallSettings(): AppSettings = commonFirstInstallSettings().let { common ->
-    common.copy(
-        stream = common.stream.copy(videoOutput = PLAY_STORE_VIDEO_OUTPUT), // WebRTC MediaCodec + EGL textures.
-        autoCheckForUpdates = true, // true checks Google Play; APK downloads stay disabled by build policy.
-        localAppsEnabled = false, // Play builds do not ship the local-app launcher.
-    )
-}

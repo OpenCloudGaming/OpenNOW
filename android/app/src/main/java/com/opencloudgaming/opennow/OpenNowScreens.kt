@@ -499,8 +499,11 @@ fun OpenNowTheme(
             )
             InterfaceStyle.LiquidGlass -> base.copy(
                 surface = base.surface.copy(alpha = .82f),
-                surfaceVariant = base.surfaceVariant.copy(alpha = .68f),
+                surfaceVariant = base.surfaceVariant.copy(alpha = .78f),
                 onSurfaceVariant = Color(0xffe0e7ef),
+                surfaceContainerHighest = Color(0xff344049),
+                secondaryContainer = Color(0xff394751),
+                outline = Color(0xff94a5b1),
             )
         }
     }
@@ -2040,9 +2043,9 @@ private fun AppNavigationRailItem(
 ) {
     var focused by remember { mutableStateOf(false) }
     val haptics = LocalOpenNowHaptics.current
-    // Flat rail chrome is fixed; only the animated frame around it follows the accent.
-    val navTint = NavigationSelectionColor
-    val showActiveFrame = selected || focused
+    val glass = glassEnabled
+    val navTint = if (glass) MaterialTheme.colorScheme.primary else NavigationSelectionColor
+    val showActiveFrame = focused || (selected && (!glass || LocalAbsoluteCinemaEffects.current))
     val reduceMotion = LocalReduceMotion.current
     val motionDuration = if (reduceMotion) 0 else OpenNowMotion.DurationStandard
     val contentColor by animateColorAsState(
@@ -2058,7 +2061,11 @@ private fun AppNavigationRailItem(
         label = "navigation-rail-content-color",
     )
     val containerColor by animateColorAsState(
-        targetValue = if (selected && !focused) navTint.copy(alpha = 0.12f) else Color.Transparent,
+        targetValue = when {
+            !selected || focused -> Color.Transparent
+            glass -> glassSelectionFill(navTint)
+            else -> navTint.copy(alpha = 0.12f)
+        },
         animationSpec = tween(
             durationMillis = motionDuration,
             easing = OpenNowMotion.EasingStandard,

@@ -647,7 +647,9 @@ class NativeStreamClient(
 
     fun createRenderer(context: Context, settings: StreamSettings): StreamVideoSurface {
         val vivoTextureOverride = !settings.hdrEnabled && needsVivoY56TextureOutput(settings)
-        val directSdr = shouldPreferDirectSdrSurface(settings, needsTextureOutput = vivoTextureOverride)
+        val directSdr = shouldPreferDirectSdrSurface(
+            settings, needsTextureOutput = vivoTextureOverride, androidTvProfile = initialAndroidTvProfile,
+        )
         return StreamVideoSurface(context, settings.hdrEnabled, directSdr).also { rendererView ->
             renderer?.let { oldRenderer ->
                 releaseRendererInternal(oldRenderer)

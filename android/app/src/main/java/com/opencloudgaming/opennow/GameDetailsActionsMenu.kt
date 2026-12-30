@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.automirrored.outlined.AddToHomeScreen
@@ -42,6 +43,7 @@ internal fun GameDetailsActionsMenu(
     onRemove: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onChooseLayout: (() -> Unit)? = null,
+    onAddToLibrary: (() -> Unit)? = null,
 ) {
     var expanded by remember(game.id) { mutableStateOf(false) }
     var confirmOpen by remember(game.id, removeLabel) { mutableStateOf(false) }
@@ -72,6 +74,16 @@ internal fun GameDetailsActionsMenu(
             }
         }
         OpenNowDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (onAddToLibrary != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.boosteroid_add_game)) },
+                    leadingIcon = { Icon(Icons.Outlined.Add, contentDescription = null) },
+                    onClick = {
+                        expanded = false
+                        onAddToLibrary()
+                    },
+                )
+            }
             if (onChooseLayout != null) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.game_touch_layouts)) },

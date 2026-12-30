@@ -26,9 +26,10 @@ internal fun shouldPreferDirectSdrSurface(
     settings: StreamSettings,
     playStoreRelease: Boolean = BuildConfig.PLAY_STORE_RELEASE,
     needsTextureOutput: Boolean = needsVivoY56TextureOutput(settings),
+    androidTvProfile: Boolean = false,
 ): Boolean {
     val output = if (settings.videoOutput == StreamVideoOutput.Default) {
-        defaultStreamVideoOutput(playStoreRelease)
+        defaultStreamVideoOutput(playStoreRelease, androidTvProfile)
     } else settings.videoOutput
     return output == StreamVideoOutput.MediaCodecSurface && !needsTextureOutput && !settings.hdrEnabled &&
         !settings.usesTenBitStreamProfile() && !streamSharpnessShaderActive(

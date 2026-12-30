@@ -128,6 +128,26 @@ class SettingsNavigationInstrumentedTest {
         compose.runOnIdle { assertEquals(listOf("High"), selections) }
     }
 
+    @Test fun groupedHintKeepsClearanceInRegularAndCompactCards() {
+        val spacing = mutableStateOf(8.dp)
+        compose.setContent {
+            OpenNowTheme(AppSettings().withInterfaceStyle(InterfaceStyle.LiquidGlass), false) {
+                val style = controlSectionStyle().copy(grouped = true, itemSpacing = spacing.value)
+                ControlSection("", modifier = Modifier.testTag("card"), style = style) {
+                    SettingsSectionText("DLSS availability")
+                }
+            }
+        }
+        for (gap in listOf(8.dp, 4.dp)) {
+            compose.runOnIdle { spacing.value = gap }
+            val card = compose.onNodeWithTag("card").fetchSemanticsNode().boundsInRoot
+            val text = compose.onNodeWithText("DLSS availability").fetchSemanticsNode().boundsInRoot
+            val clearance = with(compose.density) { 12.dp.toPx() }
+            assertEquals(clearance, text.top - card.top, 1f)
+            assertEquals(clearance, card.bottom - text.bottom, 1f)
+        }
+    }
+
     @Test fun groupedRowsMeetAtDividersAndReachCardEdges() {
         val clicks = mutableListOf<String>()
         compose.setContent {

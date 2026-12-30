@@ -100,6 +100,8 @@ data class ControlRowStyle(
     val groupInset: Dp? = null,
 ) {
     val grouped: Boolean get() = groupInset != null
+    // The group's half-gap already contributes to the clearance around text.
+    val groupedTextPadding: Dp get() = groupInset?.let { (12.dp - it).coerceAtLeast(0.dp) } ?: 0.dp
 
     companion object {
         /** Settings screen: opaque card-like rows, focus signalled by the ring alone. */
@@ -255,7 +257,7 @@ internal fun Modifier.controlRowSurface(style: ControlRowStyle, showFocus: Boole
 internal fun Modifier.controlRowContainer(style: ControlRowStyle, showFocus: Boolean,
     emphasis: State<Float>? = null): Modifier = controlRowSurface(style, showFocus, emphasis)
     .padding(vertical = style.groupInset ?: 0.dp)
-    .padding(horizontal = style.horizontalPadding, vertical = style.verticalPadding)
+    .padding(horizontal = style.horizontalPadding, vertical = maxOf(style.verticalPadding, style.groupedTextPadding))
 
 /**
  * The leading label block shared by every row: a label, an optional always-visible value line, and

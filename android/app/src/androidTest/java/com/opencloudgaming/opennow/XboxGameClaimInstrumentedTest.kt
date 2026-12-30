@@ -44,6 +44,63 @@ class XboxGameClaimInstrumentedTest {
         compose.runOnIdle { assertEquals(2, clicks) }
     }
 
+    @Test fun libraryPinIsInMoreActionsAndNeverEnablesPlayInEitherLayout() {
+        var space by mutableStateOf(false)
+        var current by mutableStateOf(game.copy(xboxFreeOffer = false))
+        var pins = 0
+        var requests = 0
+        val add = {
+            pins++
+            current = current.copy(isInLibrary = true)
+        }
+        val action: (GameInfo) -> Unit = { assertTrue(it.needsXboxGame); requests++ }
+        compose.setContent {
+            OpenNowTheme(AppSettings(), false) {
+                val onAdd = add.takeUnless { current.isInLibrary }
+                if (space) SpaceGameHub(current, false, null, onPlay = action, onChooseStore = {}, onFavorite = {},
+                    connectedTvName = "Test TV", onPlayOnTv = {}, removeLabel = null, removeConfirmationText = null,
+                    removeEnabled = true, onRemove = null, onAddToLibrary = onAdd, onDismiss = {})
+                else GameDetailsSheet(current, false, null, false, 0.dp, action, {}, {}, "Test TV", {},
+                    onAddToLibrary = onAdd, onDismiss = {})
+            }
+        }
+        for (useSpace in listOf(false, true)) {
+            compose.runOnIdle {
+                space = useSpace
+                current = game.copy(xboxFreeOffer = false)
+            }
+            text(R.string.boosteroid_add_game).assertDoesNotExist()
+            text(R.string.action_play).assertDoesNotExist()
+            text(R.string.xbox_get_game).assertIsDisplayed()
+            compose.onNodeWithContentDescription(compose.activity.getString(R.string.game_more_actions)).performClick()
+            text(R.string.boosteroid_add_game).assertIsDisplayed().performClick()
+            text(R.string.boosteroid_add_game).assertDoesNotExist()
+            text(R.string.action_play).assertDoesNotExist()
+            text(R.string.xbox_get_game).performClick()
+            compose.runOnIdle { current = current.copy(xboxOwned = true) }
+            text(R.string.action_play).assertIsDisplayed()
+            text(R.string.xbox_get_game).assertDoesNotExist()
+        }
+        compose.runOnIdle {
+            assertEquals(2, pins)
+            assertEquals(2, requests)
+        }
+    }
+
+    @Test fun unknownPriceDoesNotPromiseAFreeGameOrAllowUnverifiedPlay() {
+        compose.setContent {
+            OpenNowTheme(AppSettings(), false) {
+                XboxGameClaimDialog(XboxGameClaim(game.copy(xboxFreeOffer = false), id, StreamSettings()),
+                    library = { null }, onVerified = { error("Unexpected launch") }, onDismiss = {})
+            }
+        }
+        text(R.string.xbox_get_game_hint).assertIsDisplayed()
+        text(R.string.xbox_get_free_game_hint).assertDoesNotExist()
+        compose.onNodeWithText("Try playing").assertDoesNotExist()
+        text(R.string.xbox_check_library).performClick()
+        text(R.string.xbox_ownership_unavailable).assertIsDisplayed()
+    }
+
     @Test fun browserResultNeedsVerifiedOwnershipAndRetryDoesNotReopenCheckout() {
         var opened = 0
         val owner = object : ActivityResultRegistryOwner {
@@ -68,7 +125,7 @@ class XboxGameClaimInstrumentedTest {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
                 OpenNowTheme(AppSettings(), false) {
                     XboxGameClaimDialog(claim, library = { if (++checks == 1) null else setOf(id) },
-                        onVerified = { launches++ }, onPlayAnyway = { error("Unexpected play") }, onDismiss = {})
+                        onVerified = { launches++ }, onDismiss = {})
                 }
             }
         }
@@ -88,7 +145,7 @@ class XboxGameClaimInstrumentedTest {
         compose.setContent {
             OpenNowTheme(AppSettings(), false) {
                 XboxGameClaimDialog(claim, library = { error("Unexpected check") },
-                    onVerified = { error("Unexpected launch") }, onPlayAnyway = { error("Unexpected play") },
+                    onVerified = { error("Unexpected launch") },
                     onDismiss = { dismissed = true })
             }
         }

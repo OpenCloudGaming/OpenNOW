@@ -54,8 +54,10 @@ internal val glassEnabled: Boolean
 internal fun panelShape(material: Int = 24) = RoundedCornerShape(when (LocalInterfaceStyle.current) {
     InterfaceStyle.Default -> 14.dp
     InterfaceStyle.Material3 -> material.dp
-    InterfaceStyle.LiquidGlass -> 30.dp
+    InterfaceStyle.LiquidGlass -> 26.dp
 })
+
+internal fun glassSelectionFill(accent: Color) = lerp(PanelAlt, accent, .14f).copy(alpha = .88f)
 
 /** A single cached stroke for surfaces that already supply their own clipping and fill. */
 @Composable
@@ -64,10 +66,9 @@ internal fun glassRim(prominent: Boolean = false, opacity: Float = 1f): BorderSt
     return remember(simple, prominent, opacity) {
         if (simple) return@remember BorderStroke(1.dp, Color.White.copy(alpha = .11f * opacity))
         fun white(alpha: Int) = Color.White.copy(alpha = alpha / 255f * opacity)
-        val bright = white(if (prominent) 0x48 else 0x30)
+        val bright = white(if (prominent) 0x40 else 0x30)
         BorderStroke(1.dp, Brush.linearGradient(
-            0f to bright, .24f to white(0x16), .52f to white(0x09),
-            .83f to white(0x18), 1f to bright,
+            0f to bright, .32f to white(0x1c), .62f to white(0x0e), 1f to white(0x24),
         ))
     }
 }
@@ -83,20 +84,14 @@ internal fun Modifier.glassEdge(
     val edge = border(glassRim(prominent), shape).clip(shape)
     if (LocalLightweightUi.current) return edge
     return edge.drawWithCache {
+        // Keep the reflection near the rim even on tall, scrolling groups.
         val sheen = Brush.verticalGradient(
-            0f to Color(0x10ffffff), .08f to Color(0x06ffffff), .5f to Color.Transparent,
-            .91f to Color(0x03ffffff), 1f to Color(0x0cffffff),
+            listOf(Color(0x0effffff), Color.Transparent),
+            endY = size.height.coerceIn(1f, 64.dp.toPx()),
         )
-        val lip = Brush.verticalGradient(
-            0f to Color(0x20ffffff), .12f to Color.Transparent,
-            .84f to Color.Transparent, 1f to Color(0x16ffffff),
-        )
-        val outline = shape.createOutline(size, layoutDirection, this)
-        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(3.dp.toPx())
         onDrawWithContent {
             drawContent()
             drawRect(sheen)
-            drawOutline(outline, lip, style = stroke)
         }
     }
 }
@@ -114,9 +109,9 @@ internal fun Modifier.glassBackdrop(): Modifier {
     val tint = MaterialTheme.colorScheme.primary
     return drawWithCache {
         val radius = size.maxDimension * .68f
-        val top = Brush.radialGradient(listOf(tint.copy(alpha = .36f), Color.Transparent),
+        val top = Brush.radialGradient(listOf(tint.copy(alpha = .24f), Color.Transparent),
             Offset(size.width * .9f, 0f), radius)
-        val lower = Brush.radialGradient(listOf(Color(0x66477CD7), Color.Transparent),
+        val lower = Brush.radialGradient(listOf(Color(0x48477CD7), Color.Transparent),
             Offset(0f, size.height * .82f), radius)
         onDrawBehind { drawRect(top); drawRect(lower) }
     }

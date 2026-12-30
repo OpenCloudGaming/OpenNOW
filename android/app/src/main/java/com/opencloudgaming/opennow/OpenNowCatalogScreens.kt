@@ -2230,10 +2230,7 @@ private fun StoreComingNextCarousel(
                                 if (featured.requiresMembershipUpgrade()) openMembershipUpgrade(context)
                                 else onChooseStore(featured)
                             },
-                            onLongClickLabel = stringResource(
-                                if (featured.requiresMembershipUpgrade()) R.string.catalog_upgrade_to_play
-                                else R.string.store_selector_play_long_press,
-                            ),
+                            onLongClickLabel = stringResource(featured.quickLaunchLabel()),
                         ),
                     shape = shape,
                     color = Panel,
@@ -2602,10 +2599,7 @@ private fun StoreRailGameCard(
                             if (game.requiresMembershipUpgrade()) openMembershipUpgrade(context)
                             else onChooseStore(game)
                         },
-                        onLongClickLabel = stringResource(
-                            if (game.requiresMembershipUpgrade()) R.string.catalog_upgrade_to_play
-                            else R.string.store_selector_play_long_press,
-                        ),
+                        onLongClickLabel = stringResource(game.quickLaunchLabel()),
                     ),
                 shape = shape,
                 color = OpenNowPalette.ImagePlaceholder,
@@ -3190,10 +3184,7 @@ private fun GameCard(
                                 if (game.requiresMembershipUpgrade()) openMembershipUpgrade(context)
                                 else onChooseStore(game)
                             },
-                            onLongClickLabel = stringResource(
-                                if (game.requiresMembershipUpgrade()) R.string.catalog_upgrade_to_play
-                                else R.string.store_selector_play_long_press,
-                            ),
+                            onLongClickLabel = stringResource(game.quickLaunchLabel()),
                         ),
                 ) {
                     UrlImage(
@@ -3484,6 +3475,7 @@ internal fun GameDetailsSheet(
             removeLabel = removeLabel,
             removeConfirmationText = removeConfirmationText,
             onRemove = onRemove,
+            onAddToLibrary = onAddToLibrary,
             modifier = modifier,
         )
     }
@@ -3704,7 +3696,6 @@ internal fun GameDetailsSheet(
                         defaultVariantId = defaultVariantId,
                         onLaunch = requestLaunch,
                         connectedTvName = connectedTvName,
-                        onAddToLibrary = onAddToLibrary,
                         onDismiss = onDismiss,
                         gameFocusRequester = gameFocusRequester,
                         playFocusRequester = playFocusRequester,
@@ -3719,7 +3710,6 @@ internal fun GameDetailsSheet(
                         defaultVariantId = defaultVariantId,
                         onLaunch = requestLaunch,
                         connectedTvName = connectedTvName,
-                        onAddToLibrary = onAddToLibrary,
                         onDismiss = onDismiss,
                         gameFocusRequester = gameFocusRequester,
                         playFocusRequester = playFocusRequester,
@@ -3763,7 +3753,6 @@ private fun GameDetailsLandscapeContent(
     defaultVariantId: String?,
     onLaunch: (GameDetailsLaunchAction) -> Unit,
     connectedTvName: String?,
-    onAddToLibrary: (() -> Unit)?,
     onDismiss: () -> Unit,
     gameFocusRequester: FocusRequester,
     playFocusRequester: FocusRequester,
@@ -3772,7 +3761,7 @@ private fun GameDetailsLandscapeContent(
 ) {
     val description = gameDescriptionForDetails(game)
     val context = LocalContext.current
-    val upgradeRequired = game.requiresMembershipUpgrade()
+    val canPlay = !game.needsXboxGame && !game.requiresMembershipUpgrade()
     val primaryAction = { onLaunch(GameDetailsLaunchAction.Play) }
     val sideScrollState = rememberScrollState()
     val detailsSpacing = if (shortHeight) 8.dp else 10.dp
@@ -3833,7 +3822,7 @@ private fun GameDetailsLandscapeContent(
                             .width(150.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        connectedTvName?.takeUnless { upgradeRequired }?.let {
+                        connectedTvName?.takeIf { canPlay }?.let {
                             OutlinedButton(
                                 onClick = {
                                     onLaunch(GameDetailsLaunchAction.PlayOnTv)
@@ -3843,13 +3832,10 @@ private fun GameDetailsLandscapeContent(
                                 Text(stringResource(R.string.action_play_on_tv_generic), maxLines = 1)
                             }
                         }
-                        onAddToLibrary?.let { add ->
-                        OutlinedButton(onClick = add) { Text(stringResource(R.string.boosteroid_add_game)) }
-                    }
-                    LongPressPlayButton(
+                        LongPressPlayButton(
                             game = game,
                             onClick = primaryAction,
-                            onLongClick = if (upgradeRequired) null else ({
+                            onLongClick = if (!canPlay) null else ({
                                 onLaunch(GameDetailsLaunchAction.ChooseStore)
                             }),
                             modifier = Modifier
@@ -3924,13 +3910,13 @@ private fun GameDetailsLandscapeContent(
                     LongPressPlayButton(
                         game = game,
                         onClick = primaryAction,
-                        onLongClick = if (upgradeRequired) null else ({
+                        onLongClick = if (!canPlay) null else ({
                             onLaunch(GameDetailsLaunchAction.ChooseStore)
                         }),
                         modifier = Modifier.weight(1f),
                         focusRequester = playFocusRequester,
                     )
-                    connectedTvName?.takeUnless { upgradeRequired }?.let {
+                    connectedTvName?.takeIf { canPlay }?.let {
                         OutlinedButton(
                             onClick = {
                                 onLaunch(GameDetailsLaunchAction.PlayOnTv)
@@ -3979,13 +3965,12 @@ private fun GameDetailsScrollableContent(
     defaultVariantId: String?,
     onLaunch: (GameDetailsLaunchAction) -> Unit,
     connectedTvName: String?,
-    onAddToLibrary: (() -> Unit)?,
     onDismiss: () -> Unit,
     gameFocusRequester: FocusRequester,
     playFocusRequester: FocusRequester,
 ) {
     val context = LocalContext.current
-    val upgradeRequired = game.requiresMembershipUpgrade()
+    val canPlay = !game.needsXboxGame && !game.requiresMembershipUpgrade()
     val primaryAction = { onLaunch(GameDetailsLaunchAction.Play) }
     var gameFocused by remember(game.id) { mutableStateOf(false) }
     val gameImageInteraction = remember(game.id) { MutableInteractionSource() }
@@ -4105,19 +4090,16 @@ private fun GameDetailsScrollableContent(
                     )
                 }
                 actionsMenu(Modifier)
-                onAddToLibrary?.let { add ->
-                    OutlinedButton(onClick = add) { Text(stringResource(R.string.boosteroid_add_game)) }
-                }
                 LongPressPlayButton(
                     game = game,
                     onClick = primaryAction,
-                    onLongClick = if (upgradeRequired) null else ({
+                    onLongClick = if (!canPlay) null else ({
                         onLaunch(GameDetailsLaunchAction.ChooseStore)
                     }),
                     modifier = Modifier.weight(1f),
                     focusRequester = playFocusRequester,
                 )
-                connectedTvName?.takeUnless { upgradeRequired }?.let { tvName ->
+                connectedTvName?.takeIf { canPlay }?.let { tvName ->
                     IconButton(
                         onClick = {
                             onLaunch(GameDetailsLaunchAction.PlayOnTv)
@@ -4199,7 +4181,7 @@ private fun LongPressPlayButton(
     focusRequester: FocusRequester? = null,
 ) {
     val label = game.detailsPlayLabel()
-    val getGame = label == R.string.xbox_get_free_game
+    val getGame = game.needsXboxGame
     val controllerFocusEnabled = LocalControllerFocusEnabled.current
     var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }

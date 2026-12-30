@@ -15,6 +15,7 @@ internal val GameInfo.partnerCode: String?
         id.startsWith(XBOX_GAME_PREFIX) -> XBOX_PROVIDER_CODE
         else -> null
     }
+internal val GameInfo.needsXboxGame get() = partnerCode == XBOX_PROVIDER_CODE && !xboxOwned
 internal val GameInfo.isPartnerGame get() = partnerCode != null
 internal val OpenNowUiState.xboxActive get() = partner.active && partner.account?.providerCode == XBOX_PROVIDER_CODE
 

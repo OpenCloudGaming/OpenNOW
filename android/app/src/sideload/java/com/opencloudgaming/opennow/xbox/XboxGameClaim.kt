@@ -25,10 +25,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 internal class XboxGameClaim(val game: GameInfo, val productId: String, val settings: StreamSettings)
 
-internal fun shouldCheckXboxOffer(step: String?, error: Exception): Boolean =
-    step == "start_session" && error is XboxHttpFailure && !error.invalidCountry &&
-        (error.status == 400 || error.status == 403)
-
 private enum class ClaimStep { Offer, Store, Checking, Missing, Unavailable, NoBrowser }
 
 // A browser return (including RESULT_OK) says nothing about ownership. Allow a short
@@ -49,7 +45,6 @@ internal fun XboxGameClaimDialog(
     claim: XboxGameClaim,
     library: suspend () -> Set<String>?,
     onVerified: () -> Unit,
-    onPlayAnyway: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var step by rememberSaveable(claim.productId) { mutableStateOf(ClaimStep.Offer) }
@@ -77,7 +72,9 @@ internal fun XboxGameClaimDialog(
         icon = if (step == ClaimStep.Checking) ({ CircularProgressIndicator() }) else null,
         text = {
             Text(stringResource(when (step) {
-                ClaimStep.Offer, ClaimStep.Store -> R.string.xbox_get_free_game_hint
+                ClaimStep.Offer, ClaimStep.Store -> if (claim.game.xboxFreeOffer) {
+                    R.string.xbox_get_free_game_hint
+                } else R.string.xbox_get_game_hint
                 ClaimStep.Checking -> R.string.xbox_checking_ownership
                 ClaimStep.Missing -> R.string.xbox_game_not_claimed
                 ClaimStep.Unavailable -> R.string.xbox_ownership_unavailable
@@ -106,11 +103,10 @@ internal fun XboxGameClaimDialog(
         },
         dismissButton = {
             when (step) {
-                ClaimStep.Offer -> TextButton(onClick = onPlayAnyway) { Text(stringResource(R.string.xbox_try_play)) }
                 ClaimStep.Missing -> TextButton(onClick = { step = ClaimStep.Offer }) {
-                    Text(stringResource(R.string.xbox_get_free_game))
+                    Text(stringResource(if (claim.game.xboxFreeOffer) R.string.xbox_get_free_game else R.string.xbox_get_game))
                 }
-                ClaimStep.NoBrowser -> TextButton(onClick = { step = ClaimStep.Checking }) {
+                ClaimStep.Offer, ClaimStep.NoBrowser -> TextButton(onClick = { step = ClaimStep.Checking }) {
                     Text(stringResource(R.string.xbox_check_library))
                 }
                 else -> Unit

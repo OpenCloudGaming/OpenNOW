@@ -929,31 +929,31 @@ private fun QueueStatusPanel(
         }
         return
     }
+    val glass = glassEnabled
     val artwork: @Composable (Modifier) -> Unit = { layout ->
+        val image = layout.aspectRatio(16f / 9f)
         UrlImage(
             gameTvBannerImageUrl(LocalContext.current, game),
-            layout.aspectRatio(16f / 9f).clip(
-                if (horizontal) RoundedCornerShape(28.dp) else groupedRowShape(0, 1)
-            ),
+            when {
+                glass && horizontal -> image.clip(RoundedCornerShape(16.dp))
+                glass -> image // The outer glass clips the banner and status together.
+                horizontal -> image.clip(RoundedCornerShape(28.dp))
+                else -> image.clip(groupedRowShape(0, 1))
+            },
         )
     }
     val status: @Composable (Modifier) -> Unit = { layout ->
         Column(layout, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            val shape = if (horizontal || LocalInterfaceStyle.current != InterfaceStyle.Material3)
-                panelShape(28) else groupedRowShape(1, 1)
-            Surface(
-                modifier = Modifier.fillMaxWidth().glassEdge(shape),
-                shape = shape,
-                color = if (glassEnabled) MaterialTheme.colorScheme.surface else Panel.copy(alpha = .96f),
-                contentColor = TextPrimary,
-            ) {
+            val details: @Composable () -> Unit = {
                 Column(
-                    Modifier.padding(horizontal = 20.dp, vertical = if (horizontal) 14.dp else 20.dp),
+                    if (glass) Modifier.fillMaxWidth()
+                    else Modifier.padding(horizontal = 20.dp, vertical = if (horizontal) 14.dp else 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         game?.title ?: stringResource(R.string.queue_starting_stream),
+                        color = TextPrimary,
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         maxLines = 2,
@@ -961,15 +961,16 @@ private fun QueueStatusPanel(
                         textAlign = TextAlign.Center,
                     )
                     if (queuePosition != null) {
+                        val positionRow = if (glass) Modifier else Modifier.clip(RoundedCornerShape(20.dp))
+                            .background(accentSurface()).padding(horizontal = 16.dp, vertical = 8.dp)
                         Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(accentSurface())
-                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                            Modifier.fillMaxWidth().then(positionRow)
                                 .clearAndSetSemantics { contentDescription = queueCopy },
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(stringResource(R.string.queue_title), style = MaterialTheme.typography.titleMedium,
+                                Text(stringResource(R.string.queue_title), color = TextPrimary, style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold)
                                 Text(stringResource(R.string.queue_live_position), color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     style = MaterialTheme.typography.bodySmall)
@@ -990,16 +991,30 @@ private fun QueueStatusPanel(
                     waitCopy?.let { QueueWaitLabel(it) }
                 }
             }
+            if (glass) details() else Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = if (horizontal) panelShape(28) else groupedRowShape(1, 1),
+                color = Panel.copy(alpha = .96f),
+                contentColor = TextPrimary,
+                content = details,
+            )
             QueueActions(stack = false, onMinimize = onMinimize, onCancel = onCancel)
             error?.let {
                 Text(it, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center)
             }
         }
     }
+    val frame = if (glass) modifier.glassSurface(panelShape()) else modifier
     if (horizontal) {
-        Row(modifier, horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(if (glass) frame.padding(14.dp) else frame,
+            horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
             artwork(Modifier.weight(1f))
             status(Modifier.weight(1f))
+        }
+    } else if (glass) {
+        Column(frame) {
+            artwork(Modifier.fillMaxWidth())
+            status(Modifier.fillMaxWidth().padding(18.dp))
         }
     } else {
         Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1197,12 +1212,16 @@ private fun QueueActions(stack: Boolean, onMinimize: (() -> Unit)?, onCancel: ()
                 Text(stringResource(R.string.action_cancel), maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         } else {
+            val glass = glassEnabled
+            val accent = MaterialTheme.colorScheme.primary
             if (onMinimize != null) FilledTonalButton(
                 onClick = onMinimize,
                 modifier = layout.heightIn(min = height),
                 shapes = ButtonDefaults.shapesFor(height),
+                border = if (glass) glassRim() else null,
                 colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = accentSurface(), contentColor = MaterialTheme.colorScheme.primary,
+                    containerColor = if (glass) glassSelectionFill(accent) else accentSurface(),
+                    contentColor = accent,
                 ),
                 contentPadding = padding,
             ) {
@@ -1212,6 +1231,7 @@ private fun QueueActions(stack: Boolean, onMinimize: (() -> Unit)?, onCancel: ()
                 onClick = onCancel,
                 modifier = layout.heightIn(min = height),
                 shapes = ButtonDefaults.shapesFor(height),
+                border = if (glass) glassRim(prominent = true) else ButtonDefaults.outlinedButtonBorder(enabled = true),
                 contentPadding = padding,
             ) {
                 Text(stringResource(R.string.action_cancel), maxLines = 2, overflow = TextOverflow.Ellipsis)

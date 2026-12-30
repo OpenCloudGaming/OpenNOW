@@ -2,7 +2,6 @@ package com.opencloudgaming.opennow
 
 import android.content.Context
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,7 +60,7 @@ internal fun HdrStreamSetting(
         supported == false -> R.string.settings_hdr_android_handheld_hint
         else -> R.string.settings_hdr_profile
     }
-    Text(stringResource(hint), color = SettingsTextMuted, style = MaterialTheme.typography.bodySmall)
+    SettingsSectionText(stringResource(hint))
     if (confirming && supported == true) {
         AlertDialog(
             onDismissRequest = { confirming = false },

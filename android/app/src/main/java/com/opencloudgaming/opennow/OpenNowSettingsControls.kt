@@ -54,6 +54,7 @@ import com.opencloudgaming.opennow.ui.controls.ControlRowLabels
 import com.opencloudgaming.opennow.ui.controls.ControlSection
 import com.opencloudgaming.opennow.ui.controls.ControlSliderRow
 import com.opencloudgaming.opennow.ui.controls.ControlSwitchRow
+import com.opencloudgaming.opennow.ui.controls.controlRowStyle
 import com.opencloudgaming.opennow.ui.controls.rememberShowControlDescription
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -80,6 +81,16 @@ private fun settingsSearchMatches(searchQuery: String, vararg terms: String): Bo
 @Composable
 private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
     ControlSection(title = title, content = content)
+}
+
+@Composable
+internal fun SettingsSectionText(text: String, heading: Boolean = false) {
+    Text(
+        text,
+        modifier = Modifier.padding(vertical = controlRowStyle().groupedTextPadding),
+        style = if (heading) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodySmall,
+        color = if (heading) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -230,7 +241,7 @@ internal fun ChoiceMenuRow(
     val showDescription = rememberShowControlDescription(label, description)
     BackHandler(enabled = enabled && expanded) { expanded = false }
     val autoLabel = stringResource(R.string.option_auto)
-    val style = com.opencloudgaming.opennow.ui.controls.controlRowStyle()
+    val style = controlRowStyle()
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val displayLabel = selectedLabel.ifBlank { autoLabel }

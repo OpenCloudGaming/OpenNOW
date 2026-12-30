@@ -16,6 +16,21 @@ class StreamSurfaceDecoderPolicyTest {
             playStoreRelease = false))
     }
 
+    @Test fun playStoreTvDefaultUsesDirectOnlyForCompatibleSdr() {
+        val automatic = sdr.copy(videoOutput = StreamVideoOutput.Default)
+        fun direct(settings: StreamSettings) =
+            shouldPreferDirectSdrSurface(settings, playStoreRelease = true, androidTvProfile = true)
+
+        assertTrue(direct(automatic))
+        assertTrue(direct(sdr))
+        assertFalse(direct(automatic.copy(videoOutput = StreamVideoOutput.WebRtcTexture)))
+        assertFalse(direct(automatic.copy(colorQuality = ColorQuality.TenBit420)))
+        assertFalse(direct(automatic.copy(codec = VideoCodec.H265, hdrEnabled = true)))
+        assertFalse(direct(automatic.copy(streamSharpeningEnabled = true)))
+        assertFalse(shouldPreferDirectSdrSurface(automatic, playStoreRelease = true,
+            needsTextureOutput = true, androidTvProfile = true))
+    }
+
     @Test fun vivoY56UsesTexturesForFullHdAnd720pHevc() {
         val fullHd = sdr.copy(resolution = "1920x1080", aspectRatio = "16:9")
         fun affected(settings: StreamSettings, sdk: Int = 35) =

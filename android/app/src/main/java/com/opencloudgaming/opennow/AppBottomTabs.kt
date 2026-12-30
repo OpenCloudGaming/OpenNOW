@@ -192,7 +192,7 @@ private fun BoxScope.GlassTabs(page: AppPage, hasMessage: Boolean, onNavigate: (
                     scaleX = 1f + .07f * lift.value
                     scaleY = 1f + .12f * lift.value
                 }
-                .background(Color.Black.copy(alpha = .40f), CircleShape)
+                .background(glassSelectionFill(tint), CircleShape)
                 .then(if (dragging) Modifier.background(Color.White.copy(alpha = .16f), CircleShape)
                     .border(1.dp, Color.White.copy(alpha = .3f), CircleShape) else Modifier))
         }
@@ -334,8 +334,8 @@ internal fun Modifier.glassSurface(
     val light = LocalLightweightUi.current
     val fill = remember(light) {
         Brush.verticalGradient(listOf(
-            if (light) Color(0xeb303032) else Color(0xb8323234),
-            if (light) Color(0xec202022) else Color(0xc01e1e20),
+            if (light) Color(0xeb293239) else Color(0xc02a333b),
+            if (light) Color(0xec181f25) else Color(0xca151c22),
         ))
     }
     return glassEdge(shape, prominent = prominent)

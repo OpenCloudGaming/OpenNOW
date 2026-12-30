@@ -73,13 +73,30 @@ class XboxStoreTest {
         assertEquals(false, checkXboxClaim(product) { emptySet() })
     }
 
-    @Test fun quickPlayOnlyChecksOffersForLaunchRejections() {
-        assertTrue(shouldCheckXboxOffer("start_session", XboxHttpFailure(403)))
-        assertTrue(shouldCheckXboxOffer("start_session", XboxHttpFailure(400)))
-        assertFalse(shouldCheckXboxOffer("start_session", XboxHttpFailure(403, """{"code":"InvalidCountry"}""")))
-        assertFalse(shouldCheckXboxOffer("start_session", XboxHttpFailure(500)))
-        assertFalse(shouldCheckXboxOffer("provision", XboxHttpFailure(403)))
-        assertFalse(shouldCheckXboxOffer("start_session", java.io.IOException()))
+    @Test fun localPinsCannotUnlockPlayAndLocalRemovalsDoNotRevokeIt() {
+        val title = CloudTitle("title", product, "Game")
+        val key = setOf("xbox:$product")
+        val pinned = title.asGame(added = key)
+        assertTrue(pinned.isInLibrary)
+        assertTrue(pinned.needsXboxGame)
+        assertEquals(R.string.xbox_get_game, pinned.detailsPlayLabel())
+        assertEquals(R.string.xbox_get_game, pinned.quickLaunchLabel())
+        val owned = title.copy(owned = true).asGame(removed = key)
+        assertFalse(owned.isInLibrary)
+        assertFalse(owned.needsXboxGame)
+        assertEquals(R.string.action_play, owned.copy(xboxFreeOffer = true).detailsPlayLabel())
+        assertEquals(R.string.store_selector_play_long_press, owned.quickLaunchLabel())
+    }
+
+    @Test fun cachedLibraryDoesNotGrantAccessBeforeTheAccountResponds() {
+        val title = CloudTitle("title", product, "Game", owned = true)
+        val cached = title.asGame(fromCache = true)
+        assertTrue(cached.isInLibrary)
+        assertTrue(cached.needsXboxGame)
+        assertEquals(R.string.xbox_get_game, cached.detailsPlayLabel())
+        assertEquals(R.string.action_play, title.asGame().detailsPlayLabel())
+        val saved = OpenNowJson.encodeToString(GameInfo.serializer(), title.asGame())
+        assertTrue(OpenNowJson.decodeFromString(GameInfo.serializer(), saved).needsXboxGame)
     }
 
     @Test fun canceledCheckNeverAcceptsALateResult() = runBlocking {

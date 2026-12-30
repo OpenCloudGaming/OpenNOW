@@ -110,6 +110,16 @@ including Android TV tuning, presentation policy and texture fallback. Skip
 `-e standardLowLatency true` in that mode. Check `directActive` in the output
 to see whether a direct request actually stayed on the surface path.
 
+Use `-e cadence default` to exercise the installed build's fresh-install
+output selection for the clip on the target device. This automatically uses
+the playback factory. On Android TV, compare it with `-e cadence texture
+-e playback true` using the same input. Both distributions prefer direct
+output for eligible TV streams. Existing explicit texture choices are kept.
+For an installed app, choose **Settings → Stream → Video → Video output →
+Direct (MediaCodec)** and start or resume the stream. Use eight-bit SDR
+and disable sharpening for this comparison. The app falls back to textures
+when the direct decoder cannot handle the requested format.
+
 Both modes bypass account limits, network delivery and negotiated color
 conversion. Decoder callbacks do not establish display cadence. For a real
 WebRTC session, sample the video SurfaceView layer with
