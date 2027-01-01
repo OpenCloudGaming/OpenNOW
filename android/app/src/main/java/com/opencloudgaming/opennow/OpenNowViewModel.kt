@@ -804,11 +804,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 delay(1_000)
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        FrontendGameFiles.sync(
-                            getApplication(),
-                            Uri.parse(folder),
-                            FrontendGameFiles.filesFor(library, defaultVariantIds),
-                        )
+                        FrontendGameFiles.sync(getApplication(), Uri.parse(folder), library, defaultVariantIds)
                     }.onFailure { recordDebugEvent("library", "Frontend game files failed error=${it.debugMessage()}") }
                 }
             }

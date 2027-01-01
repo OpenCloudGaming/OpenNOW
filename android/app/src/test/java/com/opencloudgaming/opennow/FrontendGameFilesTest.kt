@@ -8,8 +8,8 @@ class FrontendGameFilesTest {
     private fun game(id: String, title: String, vararg variants: GameVariant) =
         GameInfo(id = id, title = title, variants = variants.toList())
 
-    private fun idsByName(library: List<GameInfo>, defaultVariantIds: Map<String, String> = emptyMap()) =
-        FrontendGameFiles.filesFor(library, defaultVariantIds).mapValues { FrontendGameFiles.idIn(it.value) }
+    private fun idsByName(library: List<GameInfo>, defaultVariantIds: Map<String, String> = emptyMap(), currentNames: Map<String, String> = emptyMap()) =
+        FrontendGameFiles.filesFor(library, defaultVariantIds, currentNames).mapValues { FrontendGameFiles.idIn(it.value) }
 
     @Test
     fun eachGameHoldsTheStoreVersionOfTheLibrary() {
@@ -65,12 +65,39 @@ class FrontendGameFilesTest {
         assertEquals(
             mapOf(
                 "Assassin's Creed_ Unity.gfn" to "1",
-                "Rage (2).gfn" to "2",
+                "Rage.gfn" to "2",
                 "RAGE (3).gfn" to "3",
-                "Rage (2) (4).gfn" to "4",
+                "Rage (2).gfn" to "4",
                 "Obduction (2016).gfn" to "5",
             ),
             idsByName(library),
+        )
+    }
+
+    @Test
+    fun aGameKeepsItsFileNameWhenItsTitleChanges() {
+        fun steam(id: String) = GameVariant(id = id, store = "STEAM")
+        val spanish = listOf(game("a", "Pase de amigo", steam("1")), game("b", "Mafia", steam("2")))
+        val english = listOf(game("a", "Friend's Pass", steam("1")), game("b", "Mafia", steam("2")), game("c", "Pase de amigo", steam("3")))
+        val currentNames = idsByName(spanish).entries.associate { (name, id) -> id.orEmpty() to name } + ("9" to "No longer owned.gfn")
+
+        assertEquals(
+            mapOf("Pase de amigo.gfn" to "1", "Mafia.gfn" to "2", "Pase de amigo (3).gfn" to "3"),
+            idsByName(english, currentNames = currentNames),
+        )
+    }
+
+    @Test
+    fun aNewGameNeverTakesTheNameAnotherOneKeeps() {
+        val library = listOf(
+            game("a", "Rage", GameVariant(id = "2", store = "STEAM")),
+            game("b", "RAGE", GameVariant(id = "3", store = "STEAM")),
+            game("c", "Renamed", GameVariant(id = "4", store = "STEAM")),
+        )
+
+        assertEquals(
+            mapOf("RAGE (3).gfn" to "3", "rage.gfn" to "4", "Rage (2).gfn" to "2"),
+            idsByName(library, currentNames = mapOf("4" to "rage.gfn")),
         )
     }
 }

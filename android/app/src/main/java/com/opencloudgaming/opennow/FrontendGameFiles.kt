@@ -18,8 +18,15 @@ internal object FrontendGameFiles {
     private val ONLY_ID = Regex("""\d{1,32}""")
     private const val MAX_FILE_LENGTH = 1024
 
-    /** File names with the contents of each one. */
-    fun filesFor(library: List<GameInfo>, defaultVariantIds: Map<String, String>): Map<String, String> {
+    /**
+     * File names with the contents of each one. A game in [currentNames], by ID, keeps its file name
+     * when its title changes, for example with the language: frontends match artwork by file name.
+     */
+    fun filesFor(
+        library: List<GameInfo>,
+        defaultVariantIds: Map<String, String>,
+        currentNames: Map<String, String> = emptyMap(),
+    ): Map<String, String> {
         val games = library.mapNotNull { game ->
             val variants = launchableGameVariants(game.variants)
             val variant = variants.firstOrNull { it.id == defaultVariantIds[game.id] }
@@ -30,11 +37,11 @@ internal object FrontendGameFiles {
             variant?.id?.takeIf { name.isNotEmpty() && it.isNotEmpty() && it.all(Char::isDigit) }?.let { name to variant }
         }.distinctBy { (_, variant) -> variant.id }
         // Shared storage does not tell upper and lower case apart.
-        val timesUsed = games.groupingBy { (name, _) -> name.lowercase() }.eachCount()
-        val namesWithId = games.map { (name, variant) -> "$name (${variant.id})".lowercase() }.toSet()
+        val taken = games.mapNotNull { (_, variant) -> currentNames[variant.id]?.lowercase() }.toMutableSet()
         return games.associate { (name, variant) ->
-            val unique = timesUsed[name.lowercase()] == 1 && name.lowercase() !in namesWithId
-            (if (unique) name else "$name (${variant.id})") + EXTENSION to contentsFor(variant)
+            val fileName = currentNames[variant.id]
+                ?: generateSequence(name) { "$it (${variant.id})" }.map { it + EXTENSION }.first { taken.add(it.lowercase()) }
+            fileName to contentsFor(variant)
         }
     }
 
@@ -43,16 +50,17 @@ internal object FrontendGameFiles {
         if (variant.store == "STEAM" && variant.storeId != null) append("[steamappid] ${variant.storeId}\n")
     }
 
-    /** Leaves the folder with exactly [files]. Folders and anything without [EXTENSION] are not touched. */
-    fun sync(context: Context, folder: Uri, files: Map<String, String>) {
+    /** Leaves one file per game in the folder. Folders and anything without [EXTENSION] are not touched. */
+    fun sync(context: Context, folder: Uri, library: List<GameInfo>, defaultVariantIds: Map<String, String>) {
         val resolver = context.contentResolver
         val folderId = DocumentsContract.getTreeDocumentId(folder)
         val existing = mutableMapOf<String, Uri>()
-        resolver.query(
+        val listing = resolver.query(
             DocumentsContract.buildChildDocumentsUriUsingTree(folder, folderId),
             arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE),
             null, null, null,
-        )?.use { cursor ->
+        ) ?: error("Could not list the folder")
+        listing.use { cursor ->
             while (cursor.moveToNext()) {
                 val name = cursor.getString(0)
                 if (name.endsWith(EXTENSION) && cursor.getString(2) != Document.MIME_TYPE_DIR) {
@@ -60,11 +68,15 @@ internal object FrontendGameFiles {
                 }
             }
         }
+        val currentContents = existing.mapValues { (_, file) -> read(context, file) }
+        // Of two files for the same game, the shorter name is the original and the other a copy.
+        val currentNames = currentContents.entries.sortedByDescending { it.key.length }
+            .mapNotNull { (name, contents) -> contents?.let(::idIn)?.let { it to name } }.toMap()
+        val files = filesFor(library, defaultVariantIds, currentNames)
         (existing - files.keys).values.forEach { DocumentsContract.deleteDocument(resolver, it) }
         for ((name, contents) in files) {
-            val current = existing[name]
-            if (current != null && read(context, current) == contents) continue
-            val file = current ?: DocumentsContract.createDocument(
+            if (currentContents[name] == contents) continue
+            val file = existing[name] ?: DocumentsContract.createDocument(
                 resolver,
                 DocumentsContract.buildDocumentUriUsingTree(folder, folderId),
                 "application/octet-stream",
