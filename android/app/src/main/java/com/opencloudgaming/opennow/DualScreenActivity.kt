@@ -73,6 +73,14 @@ class DualScreenActivity : ComponentActivity() {
         if (isTopResumedActivity && !hostingPanel) DualScreenBridge.returnFocusToTopScreen()
     }
 
+    override fun onResume() {
+        super.onResume()
+        // onTopResumedActivityChanged does not exist before Android 10.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hostingPanel) {
+            window.decorView.post { DualScreenBridge.returnFocusToTopScreen() }
+        }
+    }
+
     override fun onDestroy() {
         DualScreenBridge.detachDeck(this)
         super.onDestroy()

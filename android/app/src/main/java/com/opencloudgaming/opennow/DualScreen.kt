@@ -286,7 +286,9 @@ object DualScreenBridge {
     internal fun returnFocusToTopScreen() {
         val main = mainDispatcher?.get()?.takeUnless { it.isFinishing || it.isDestroyed } ?: return
         val manager = main.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
-        runCatching { manager.appTasks.first { it.taskInfo?.taskId == main.taskId }.moveToFront() }
+        // taskId only exists since Android 10, persistentId is the same number on every version.
+        @Suppress("DEPRECATION")
+        runCatching { manager.appTasks.first { it.taskInfo?.persistentId == main.taskId }.moveToFront() }
             .onFailure { Log.w(DUAL_SCREEN_LOG_TAG, "Could not return focus to the top screen", it) }
     }
 
