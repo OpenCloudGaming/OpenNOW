@@ -2573,6 +2573,7 @@ class GfnCatalogRepository(
             GameVariant(
                 id = obj.string("id") ?: return@mapNotNull null,
                 store = gameStoreFromVariant(obj, app.string("publisherName")),
+                storeId = obj.string("storeId"),
                 storeUrl = obj.string("storeUrl"),
                 supportedControls = obj.arr("supportedControls")?.mapNotNull { it.asString() }.orEmpty(),
                 librarySelected = library?.boolean("selected"),

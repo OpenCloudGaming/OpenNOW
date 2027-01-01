@@ -28,6 +28,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -658,6 +659,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             current
         }
     }
+    /** Last library read whole from the account. The saved copy shown at startup can be a part of it. */
+    private val accountLibrary = MutableStateFlow<Pair<AuthSession, List<GameInfo>>?>(null)
     private val _state = MutableStateFlow(
         OpenNowUiState(
             page = defaultLaunchAppPage(initialSettings),
@@ -790,6 +793,28 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
         if (appUpdater.state.value.updateChecksSupported) {
             startAndroidUpdateAutoChecks()
+        }
+        viewModelScope.launch {
+            combine(
+                combine(accountLibrary, state.map { it.authSession }) { loaded, session ->
+                    loaded?.takeIf { (account) -> session.isSameAuthAccount(account) }?.second
+                }.distinctUntilChanged { old, new -> old === new },
+                state.map { it.settings }.distinctUntilChangedBy {
+                    val favorites = if (it.frontendGameFilesOnlyFavorites) it.favoriteGameIds else null
+                    listOf(it.frontendGameFilesUri, it.defaultGameVariantIds, favorites)
+                },
+                ::Pair,
+            ).collectLatest { (library, settings) ->
+                val folder = settings.frontendGameFilesUri
+                if (library == null || folder == null) return@collectLatest
+                delay(1_000)
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val games = library.filter { !settings.frontendGameFilesOnlyFavorites || it.id in settings.favoriteGameIds }
+                        FrontendGameFiles.sync(getApplication(), Uri.parse(folder), games, settings.defaultGameVariantIds)
+                    }.onFailure { recordDebugEvent("library", "Frontend game files failed error=${it.debugMessage()}") }
+                }
+            }
         }
         startDiagnosticSnapshotPersistence()
         startStreamDiagnosticCheckpoints()
@@ -3015,6 +3040,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                                 }
                             }
                             _state.update { if (isCurrentScope()) it.copy(libraryGames = library) else it }
+                            if (isCurrentScope()) accountLibrary.value = session to library
                         }
                     } catch (error: CancellationException) {
                         throw error
@@ -3049,6 +3075,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                     _state.update { it.copy(connectorActionStore = null, error = message) }
                 }
         }
+    }
+
+    internal fun setFrontendGameFiles(folder: String?) {
+        settingsStore.update { it.copy(frontendGameFilesUri = folder) }
     }
 
     internal fun setRecordingDirectory(folder: String) {
@@ -4864,6 +4894,21 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             _state.update { it.copy(launchPhase = LOGIN_PHASE_GETTING_TOKENS, error = null) }
             return
         }
+        if (uri?.scheme == "content") {
+            viewModelScope.launch {
+                val id = withContext(Dispatchers.IO) { FrontendGameFiles.launchId(getApplication(), uri) } ?: return@launch
+                // The file is always a GFN game, including when another provider was last open.
+                if (partner != null && !canSwitchCloudAccount()) {
+                    val context = localizedAndroidContext(getApplication())
+                    Toast.makeText(context, R.string.game_shortcut_launch_busy, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                partner?.switchAway()
+                val title = uri.lastPathSegment.orEmpty().substringAfterLast('/').removeSuffix(FrontendGameFiles.EXTENSION)
+                handleExternalLaunchIntent(Intent().putExtra("id", id).putExtra("title", title))
+            }
+            return
+        }
         val id = extractExternalLaunchId(intent)
         if (id.isNullOrBlank()) return
         val allGames = state.value.games + state.value.libraryGames
@@ -4877,6 +4922,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             selectedVariantIndex = 0,
             variants = listOf(GameVariant(id = id, store = "Unknown")),
         )
+        // Each store version has its own ID, so that one leaves nothing to ask.
+        val storeChosen = game.variants.any { it.id == id }
         // Optional one-session video settings from the launcher (see ExternalLaunchSettings).
         // They pass the same membership checks as saved settings, so they never exceed the plan.
         val sessionSettings = ExternalLaunchSettings.fromIntent(intent, state.value.settings.stream)?.let { requested ->
@@ -4887,7 +4934,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 androidTvProfile = androidTvProfile,
             )
         }
-        play(game, streamSettingsOverride = sessionSettings)
+        play(game.withSelectedVariant(id), skipStoreChoice = storeChosen, streamSettingsOverride = sessionSettings)
     }
 
     private fun extractExternalLaunchId(intent: Intent): String? {
@@ -5390,6 +5437,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                                         current
                                     }
                                 }
+                                if (libraryScopeIsCurrent()) accountLibrary.value = session to library
                             }
                     }
                     val providerCatalog = catalogDeferred.await()
