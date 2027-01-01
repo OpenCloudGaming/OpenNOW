@@ -43,7 +43,7 @@ internal fun libraryCatalogQuery(includeAppStore: Boolean): String = """
           library { favorited }
           images { KEY_ART KEY_IMAGE GAME_BOX_ART TV_BANNER HERO_IMAGE MARQUEE_HERO_IMAGE FEATURE_IMAGE GAME_LOGO SCREENSHOTS }
           variants {
-            id ${if (includeAppStore) "appStore" else ""} storeUrl supportedControls paymentModels { __typename } subscriptions
+            id ${if (includeAppStore) "appStore" else ""} storeId storeUrl supportedControls paymentModels { __typename } subscriptions
             gfn {
               status
               features {

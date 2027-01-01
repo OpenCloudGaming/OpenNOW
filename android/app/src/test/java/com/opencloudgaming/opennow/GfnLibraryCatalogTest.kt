@@ -176,6 +176,7 @@ class GfnLibraryCatalogTest {
         assertTrue(query.contains("genres supportedControls"))
         assertTrue(query.contains("VariantGfnAutoPatchingMetadata"))
         assertTrue(query.contains("appStore"))
+        assertTrue(query.contains("storeId"))
         assertFalse(libraryCatalogQuery(false).contains("appStore"))
         assertEquals(query.replace("appStore", ""), libraryCatalogQuery(false))
     }

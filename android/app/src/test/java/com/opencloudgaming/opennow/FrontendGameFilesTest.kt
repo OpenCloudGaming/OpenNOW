@@ -1,11 +1,15 @@
 package com.opencloudgaming.opennow
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class FrontendGameFilesTest {
     private fun game(id: String, title: String, vararg variants: GameVariant) =
         GameInfo(id = id, title = title, variants = variants.toList())
+
+    private fun idsByName(library: List<GameInfo>, defaultVariantIds: Map<String, String> = emptyMap()) =
+        FrontendGameFiles.filesFor(library, defaultVariantIds).mapValues { FrontendGameFiles.idIn(it.value) }
 
     @Test
     fun eachGameHoldsTheStoreVersionOfTheLibrary() {
@@ -13,8 +17,38 @@ class FrontendGameFilesTest {
         val epic = GameVariant(id = "301", store = "EPIC_GAMES_STORE", libraryStatus = "MANUAL", librarySelected = true)
         val library = listOf(game("a", "Thief", steam, epic))
 
-        assertEquals(mapOf("Thief.gfn" to "301"), FrontendGameFiles.filesFor(library, emptyMap()))
-        assertEquals(mapOf("Thief.gfn" to "300"), FrontendGameFiles.filesFor(library, mapOf("a" to "300")))
+        assertEquals(mapOf("Thief.gfn" to "301"), idsByName(library))
+        assertEquals(mapOf("Thief.gfn" to "300"), idsByName(library, mapOf("a" to "300")))
+    }
+
+    @Test
+    fun filesNameTheStoreAndTheSteamAppOnlyForSteam() {
+        val steam = GameVariant(id = "300", store = "STEAM", storeId = "239160")
+        val epic = GameVariant(id = "301", store = "EPIC", storeId = "epic-thief")
+        val noId = GameVariant(id = "302", store = "STEAM")
+        val library = listOf(game("a", "Thief", steam, epic), game("b", "No store ID", noId))
+
+        assertEquals(
+            mapOf(
+                "Thief.gfn" to "# OpenNOW game entry\n[gfn_id] 300\n[store] STEAM\n[steamappid] 239160\n",
+                "No store ID.gfn" to "# OpenNOW game entry\n[gfn_id] 302\n[store] STEAM\n",
+            ),
+            FrontendGameFiles.filesFor(library, mapOf("a" to "300")),
+        )
+        assertEquals(
+            "# OpenNOW game entry\n[gfn_id] 301\n[store] EPIC\n",
+            FrontendGameFiles.filesFor(library, mapOf("a" to "301"))["Thief.gfn"],
+        )
+    }
+
+    @Test
+    fun theLaunchIdIsReadFromEntriesAndFromFilesWithJustTheId() {
+        assertEquals("300", FrontendGameFiles.idIn("# Mine\r\n[steamappid] 239160\r\n[other] x\r\n[gfn_id] 300\r\n"))
+        assertEquals("300", FrontendGameFiles.idIn("300\n"))
+        assertNull(FrontendGameFiles.idIn("[steamappid] 239160\n"))
+        assertNull(FrontendGameFiles.idIn("# [gfn_id] 300\n"))
+        assertNull(FrontendGameFiles.idIn("[gfn_id] 300a\n"))
+        assertNull(FrontendGameFiles.idIn(""))
     }
 
     @Test
@@ -36,7 +70,7 @@ class FrontendGameFilesTest {
                 "Rage (2) (4).gfn" to "4",
                 "Obduction (2016).gfn" to "5",
             ),
-            FrontendGameFiles.filesFor(library, emptyMap()),
+            idsByName(library),
         )
     }
 }
