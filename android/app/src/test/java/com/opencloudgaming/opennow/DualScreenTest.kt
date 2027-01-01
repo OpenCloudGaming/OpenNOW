@@ -102,6 +102,9 @@ class DualScreenTest {
 
         assertEquals(4, selectBottomScreenDisplayId(listOf(main, bottom), knownDualScreenDevice = true))
         assertNull(selectBottomScreenDisplayId(listOf(main, bottom), knownDualScreenDevice = true, appDisplayId = 4))
+        // A docked TV does not take its place.
+        val tv = BottomScreenCandidate(5, Display.STATE_ON, Display.FLAG_PRESENTATION)
+        assertNull(selectBottomScreenDisplayId(listOf(main, bottom, tv), knownDualScreenDevice = true, appDisplayId = 4))
     }
 
     @Test

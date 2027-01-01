@@ -316,12 +316,12 @@ internal fun selectBottomScreenDisplayId(
 ): Int? {
     val usable = candidates.filter {
         it.displayId != Display.DEFAULT_DISPLAY &&
-            it.displayId != appDisplayId &&
             it.state != Display.STATE_OFF &&
             it.flags and Display.FLAG_PRIVATE == 0
     }
-    return usable.filter { it.flags and Display.FLAG_PRESENTATION == 0 }.minByOrNull { it.displayId }?.displayId
-        ?: usable.takeIf { knownDualScreenDevice }?.minByOrNull { it.displayId }?.displayId
+    val bottom = usable.filter { it.flags and Display.FLAG_PRESENTATION == 0 }.minByOrNull { it.displayId }
+        ?: usable.takeIf { knownDualScreenDevice }?.minByOrNull { it.displayId }
+    return bottom?.displayId?.takeIf { it != appDisplayId }
 }
 
 /** Android handhelds that ship with a second built-in screen. Kept narrow on purpose. */
@@ -384,7 +384,11 @@ class DualScreenController(
     fun start() {
         DualScreenBridge.attachMain(activity)
         // Moving the app to the other screen changes its configuration, not the displays.
-        activity.addOnConfigurationChangedListener { refreshDisplay() }
+        activity.addOnConfigurationChangedListener {
+            // The deck closed by the move can be needed again before the guard expires.
+            lastLaunchRequestMs = 0L
+            refreshDisplay()
+        }
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 displayManager.registerDisplayListener(displayListener, mainHandler)
