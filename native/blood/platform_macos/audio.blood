@@ -45,9 +45,10 @@ pub struct AudioRenderCallback {
 }
 
 /// An `AudioBufferList` holding one interleaved buffer.
+/// On 64-bit macOS, `AudioBuffer` is 8-byte aligned, so C inserts 4 bytes of padding after `mNumberBuffers`.
 @derive(Copy)
 @repr(C)
-pub struct AudioBuffers { count: u32 = 0, channels: u32 = 0, bytes: u32 = 0, data: u64 = 0 }
+pub struct AudioBuffers { count: u32 = 0, reserved: u32 = 0, channels: u32 = 0, bytes: u32 = 0, data: u64 = 0 }
 
 pub shareable extern service AudioUnits {
     fn find(after: Option<Ref>, description: AudioComponentDescription) -> Option<Ref> = "AudioComponentFindNext";

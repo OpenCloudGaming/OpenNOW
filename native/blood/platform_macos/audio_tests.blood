@@ -8,6 +8,7 @@ priv extern service OpusLab {
 
 priv shareable extern service Memory {
     fn address(@ptr mut to: [f32], @ptr from: [f32], bytes: u64) -> u64 = "memmove";
+    fn load_buffers(mut out: AudioBuffers, @ptr from: [u32], bytes: u64) = "memcpy";
 }
 
 test "the PCM ring holds the configured time and refuses an empty one" {
@@ -58,6 +59,34 @@ test "the audio callback plays what is there, then silence, and counts what was 
         assert rest == 300 && live[0] == 800.0 && live[299] == 1_099.0
         let (none, _) = render_once(context, 10)
         assert none == 0 && telemetry.stats().pcm_underrun_frames == 60
+    }
+}
+
+test "AudioBuffers matches the 64-bit CoreAudio AudioBufferList layout" {
+    provide { Pcm, Memory } {
+        let muted = Shared.new_atomic(false)
+        defer Shared.release_atomic(move muted)
+        let ring = Shared.new(PcmRing.new(2_000))
+        defer Shared.release(move ring)
+        let telemetry = Telemetry.new()
+        defer Telemetry.release(move telemetry)
+        let context = RenderContext { muted: muted.share(), ring: ring.share(), telemetry: telemetry.share(), channels: 2 }
+        defer RenderContext.release(move context)
+
+        let output: Vec<f32> = Vec.filled(1_200, 9.0)
+        let same: Vec<f32> = Vec.filled(1, 9.0)
+        let data = Memory.address(mut output, same, 0)
+        // CoreAudio's 64-bit AudioBufferList puts 4 bytes of padding after mNumberBuffers
+        // before the 8-byte-aligned AudioBuffer { mNumberChannels, mDataByteSize, mData }.
+        let raw: [u32; 6] = [1, 0xdead_beef, 2, 4_800, (data & 0xffff_ffff).to_u32(), (data >> 32).to_u32()]
+        let buffers = AudioBuffers {}
+        Memory.load_buffers(mut buffers, raw, 24)
+        assert buffers.count == 1 && buffers.channels == 2 && buffers.bytes == 4_800 && buffers.data == data
+
+        let sound: Vec<f32> = [0.25, -0.25, 0.5, -0.5]
+        assert ring.with { r => r.push(sound) } == 4
+        let read = fill_buffer(context, buffers, 2)
+        assert read == 4 && output[0] == 0.25 && output[1] == -0.25 && output[2] == 0.5 && output[3] == -0.5
     }
 }
 
