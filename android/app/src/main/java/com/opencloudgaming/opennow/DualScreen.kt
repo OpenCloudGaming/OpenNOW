@@ -218,7 +218,7 @@ object DualScreenBridge {
     val actions: SharedFlow<DualScreenAction> = _actions.asSharedFlow()
 
     private val _deckReady = MutableStateFlow(false)
-    /** True while the deck activity exists, so top-screen UI may move onto the bottom screen. */
+    /** True while the deck is on screen, so top-screen UI may move onto the bottom screen. */
     val deckReady: StateFlow<Boolean> = _deckReady.asStateFlow()
 
     /** Compose state, read by the deck's composition and written by the top screen's. */
@@ -239,6 +239,11 @@ object DualScreenBridge {
     internal fun attachDeck(activity: Activity) {
         deck = WeakReference(activity)
         _deckReady.value = true
+    }
+
+    /** Another app covers the deck: it keeps running, but a panel hosted there would be out of sight. */
+    internal fun deckCovered(activity: Activity) {
+        if (deck?.get() === activity) _deckReady.value = false
     }
 
     internal fun detachDeck(activity: Activity) {
