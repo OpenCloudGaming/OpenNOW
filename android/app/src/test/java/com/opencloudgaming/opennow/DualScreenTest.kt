@@ -96,6 +96,15 @@ class DualScreenTest {
     }
 
     @Test
+    fun theDeckNeverSharesTheDisplayOfTheAppItself() {
+        val main = BottomScreenCandidate(Display.DEFAULT_DISPLAY, Display.STATE_ON, 0)
+        val bottom = BottomScreenCandidate(4, Display.STATE_ON, 0)
+
+        assertEquals(4, selectBottomScreenDisplayId(listOf(main, bottom), knownDualScreenDevice = true))
+        assertNull(selectBottomScreenDisplayId(listOf(main, bottom), knownDualScreenDevice = true, appDisplayId = 4))
+    }
+
+    @Test
     fun knownDualScreenHandheldsAcceptAPresentationFlaggedBottomPanel() {
         val main = BottomScreenCandidate(Display.DEFAULT_DISPLAY, Display.STATE_ON, 0)
         val bottom = BottomScreenCandidate(1, Display.STATE_ON, Display.FLAG_PRESENTATION)
