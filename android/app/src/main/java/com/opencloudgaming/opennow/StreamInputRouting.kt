@@ -245,8 +245,12 @@ object NativeStreamInputRouter {
     @Volatile
     private var streamMenuShortcut = DEFAULT_ANDROID_STREAM_MENU_SHORTCUT
 
-    fun setStreamMenuShortcut(shortcut: String) {
-        streamMenuShortcut = shortcut
+    private var stickMenuShortcut = true
+
+    fun setStreamMenuShortcuts(keyboard: String = DEFAULT_ANDROID_STREAM_MENU_SHORTCUT, sticks: Boolean = true) {
+        streamMenuShortcut = keyboard
+        if (stickMenuShortcut != sticks) controllerMenuShortcut.releasePending()
+        stickMenuShortcut = sticks
     }
     @Volatile
     private var backAsEscape = false
@@ -271,6 +275,8 @@ object NativeStreamInputRouter {
     private var systemMenuHandler: (() -> Unit)? = null
     @Volatile
     private var controllerKeyboardHandler: (() -> Unit)? = null
+    private val controllerMenuShortcut = ControllerMenuShortcut()
+    private var menuGuideActive = false
     private val controllerKeyboardShortcut = ControllerKeyboardShortcut()
     private val controllerMenuHoldHandler by lazy { Handler(Looper.getMainLooper()) }
     private var toggleControllerMouse: (() -> Unit)? = null
@@ -327,6 +333,7 @@ object NativeStreamInputRouter {
     ) {
         if (client !== next) {
             nativeTouches.cancelAll()
+            controllerMenuShortcut.reset()
             controllerMouseShortcut.reset()
             touchMouseState.reset(touchMouseOutput)
         }
@@ -340,6 +347,7 @@ object NativeStreamInputRouter {
         if (client === next) {
             releaseInputForLifecycle("stream-detached")
             consumedControllerMenuHoldDeviceId = null
+            controllerMenuShortcut.reset()
             controllerKeyboardShortcut.reset()
             client = null
             inputLayout = null
@@ -351,6 +359,7 @@ object NativeStreamInputRouter {
     /** Releases held touch, mouse, and keyboard input when focus or lifecycle changes. */
     fun releaseInputForLifecycle(reason: String) {
         cancelControllerMenuHold(releaseForwardedStart = true)
+        controllerMenuShortcut.releasePending()
         controllerMouseShortcut.reset()
         client?.releasePhysicalInputForLifecycle(reason)
         touchMouseState.reset(touchMouseOutput)
@@ -403,6 +412,7 @@ object NativeStreamInputRouter {
 
     fun setSystemMenuHandler(handler: (() -> Unit)?) {
         if (handler == null) {
+            controllerMenuShortcut.reset()
             cancelControllerMenuHold(releaseForwardedStart = true)
             consumedControllerMenuHoldDeviceId = null
         }
@@ -424,9 +434,13 @@ object NativeStreamInputRouter {
     }
 
 
-    fun setStreamUiActive(active: Boolean) {
-        if (active && !streamUiActive) {
+    fun setStreamUiActive(active: Boolean, menuGuide: Boolean = false) {
+        if (active != streamUiActive || menuGuide != menuGuideActive) {
+            controllerMenuShortcut.releasePending()
             cancelControllerMenuHold(releaseForwardedStart = true)
+        }
+        menuGuideActive = menuGuide
+        if (active && !streamUiActive) {
             controllerMouseShortcut.reset()
             // A system/menu action can open app UI while a native game touch is still held. The
             // host will not receive that finger's eventual UP once UI routing takes over, so cancel
@@ -626,6 +640,7 @@ object NativeStreamInputRouter {
 
     fun dispatchKey(event: KeyEvent): Boolean {
         val controllerInputDevice = event.isControllerInputDevice()
+        if (controllerInputDevice && routeControllerMenuKey(event)) return true
         val toggleMouse = toggleControllerMouse
         if (controllerInputDevice && !streamUiActive && client != null && toggleMouse != null &&
             (event.keyCode == KeyEvent.KEYCODE_BUTTON_SELECT || event.keyCode == KeyEvent.KEYCODE_BUTTON_START)
@@ -661,29 +676,30 @@ object NativeStreamInputRouter {
         if (event.keyCode == KeyEvent.KEYCODE_BUTTON_START && controllerInputDevice) {
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0 &&
-                    shouldTrackControllerStartHold(event.keyCode, controllerInputDevice, streamUiActive)
+                    shouldTrackControllerStartHold(event.keyCode, controllerInputDevice, streamUiActive && !menuGuideActive)
                 ) {
                     consumedControllerMenuHoldDeviceId = null
                     cancelControllerMenuHold()
-                    if (!streamUiActive && systemMenuHandler != null) {
-                        val deviceId = event.deviceId
+                    if (systemMenuHandler != null) {
+                        val down = KeyEvent(event)
+                        val deviceId = down.deviceId
                         val hold = Runnable {
                             controllerMenuHold = null
                             controllerMenuHoldDownEvent = null
                             controllerMenuHoldDeviceId = null
                             val openMenu = systemMenuHandler
-                            if (!streamUiActive && openMenu != null) {
+                            if ((!streamUiActive || menuGuideActive) && openMenu != null) {
                                 consumedControllerMenuHoldDeviceId = deviceId
-                                recordStreamMenuKey(event, "controller-start-hold")
+                                recordStreamMenuKey(down, "controller-start-hold")
                                 // The short press already reached the game. End it before local
                                 // controls take input ownership; the physical UP is consumed below.
-                                client?.dispatchKey(KeyEvent.changeAction(event, KeyEvent.ACTION_UP))
+                                if (!streamUiActive) client?.dispatchKey(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
                                 setStreamUiActive(true)
                                 openMenu()
                             }
                         }
                         controllerMenuHold = hold
-                        controllerMenuHoldDownEvent = event
+                        controllerMenuHoldDownEvent = down.takeUnless { streamUiActive }
                         controllerMenuHoldDeviceId = deviceId
                         controllerMenuHoldHandler.postDelayed(hold, ViewConfiguration.getLongPressTimeout().toLong())
                     }
@@ -801,6 +817,30 @@ object NativeStreamInputRouter {
             return current.dispatchKey(event)
         }
         return current.dispatchKey(event)
+    }
+
+    private fun routeControllerMenuKey(event: KeyEvent): Boolean {
+        val keyCode = GamepadButtonMapping.resolveKeyCode(event.keyCode, event.scanCode, controllerInputDevice = true)
+        if (keyCode != KeyEvent.KEYCODE_BUTTON_THUMBL && keyCode != KeyEvent.KEYCODE_BUTTON_THUMBR) return false
+        val enabled = stickMenuShortcut && systemMenuHandler != null && (!streamUiActive || menuGuideActive)
+        // Android may recycle the original event before the second stick is clicked.
+        val down = if (enabled && !streamUiActive && client != null &&
+            event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
+        ) KeyEvent(event) else null
+        val route = controllerMenuShortcut.route(
+            keyCode, event.deviceId, event.action, event.repeatCount, event.eventTime, enabled,
+            release = { if (down != null) client?.dispatchKey(KeyEvent.changeAction(down, KeyEvent.ACTION_UP)) },
+        )
+        return when (route) {
+            ControllerMenuShortcut.Route.OpenMenu -> {
+                recordStreamMenuKey(event, "controller-l3-r3")
+                setStreamUiActive(true)
+                systemMenuHandler?.invoke()
+                true
+            }
+            ControllerMenuShortcut.Route.Consume -> true
+            ControllerMenuShortcut.Route.Pass -> enabled && menuGuideActive
+        }
     }
 
     internal fun shouldTrackControllerStartHold(

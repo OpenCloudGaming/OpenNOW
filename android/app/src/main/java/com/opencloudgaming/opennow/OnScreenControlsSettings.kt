@@ -66,6 +66,7 @@ internal fun OnScreenControlsSettings(
     onChange: (AndroidTouchSettings) -> Unit,
     onPresetsChange: (List<TouchControlPreset>) -> Unit,
     onBack: () -> Unit,
+    onPresetImport: (TouchControlPreset) -> Unit,
     modifier: Modifier = Modifier,
     livePreview: Boolean = false,
     controlsVisible: Boolean = touch.enabled,
@@ -175,7 +176,7 @@ internal fun OnScreenControlsSettings(
                 // A destination starts at its first row without retaining another settings tree.
                 key(destination) {
                     if (destination == TouchSettingsPage.Community) {
-                        CommunityTouchPresets(presets, onPresetsChange, Modifier.fillMaxSize()
+                        CommunityTouchPresets(presets, onPresetImport, Modifier.fillMaxSize()
                             .onPreviewKeyEvent { handleVerticalDpadFocusMove(it, focusManager) })
                     } else LazyColumn(
                         Modifier.fillMaxSize()
@@ -326,7 +327,7 @@ internal fun OnScreenControlsSettings(
                             TouchSettingsPage.Presets -> {
                                 item {
                                     TouchPresetLibrary(
-                                        presets, onPresetsChange,
+                                        presets, onPresetImport,
                                         onSave = { openPage(TouchSettingsPage.SavePreset) },
                                         onExamples = { openPage(TouchSettingsPage.Examples) },
                                         onCommunity = { openPage(TouchSettingsPage.Community) },

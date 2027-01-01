@@ -91,9 +91,25 @@ internal fun newTouchPreset(
     description = description.filterNot(Char::isISOControl).trim().take(240),
 )
 
-/** Restore the complete layout while keeping the active input preferences. */
+/** Only the saved mode identifies a KB preset. Gamepad presets also contain keyboard buttons. */
 internal fun AndroidTouchSettings.applyingTouchPreset(preset: TouchControlPreset): AndroidTouchSettings =
-    preset.controls.normalizedPresetControls().withInputPreferencesFrom(this)
+    preset.controls.normalizedPresetControls().withInputPreferencesFrom(
+        this,
+        keyboardModeEnabled = keyboardModeEnabled || preset.controls.keyboardModeEnabled,
+    )
+
+/** Save confirmed imports and activate KB layouts in the same settings update. */
+internal fun AppSettings.importingTouchPreset(
+    preset: TouchControlPreset,
+    gameKey: String? = null,
+    gamepadOnly: Boolean = false,
+): AppSettings {
+    if (touchControlPresets.size >= MAX_TOUCH_PRESETS) return this
+    val saved = copy(touchControlPresets = touchControlPresets + preset)
+    if (gamepadOnly || !preset.controls.keyboardModeEnabled) return saved
+    val layoutId = gameTouchLayouts[gameKey]?.selectedId
+    return saved.updateTouchLayout(gameKey, layoutId) { it.applyingTouchPreset(preset) }
+}
 
 /** Built-in gamepad starters keep the existing keyboard mappings and their saved edits. */
 internal fun AndroidTouchSettings.applyingGamepadStarter(preset: TouchControlPreset): AndroidTouchSettings =

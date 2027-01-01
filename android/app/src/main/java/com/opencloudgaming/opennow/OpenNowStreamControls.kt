@@ -354,6 +354,7 @@ internal fun StreamFirstLaunchGuide(
     touchControlsEnabled: Boolean,
     controllerConnected: Boolean,
     streamMenuShortcut: String,
+    stickMenuShortcut: Boolean = true,
     onOpenControls: () -> Unit,
     onSkip: () -> Unit,
 ) {
@@ -384,23 +385,24 @@ internal fun StreamFirstLaunchGuide(
             val keyboardShortcut = streamMenuShortcut.takeUnless {
                 it.equals(DISABLED_ANDROID_STREAM_MENU_SHORTCUT, ignoreCase = true)
             }?.let(::androidKeyboardShortcutDisplay)
-            val controllerHint = if (controllerConnected) "Hold Start on your controller to open controls. " else ""
             StreamGuideEdgeCue(Modifier.align(Alignment.CenterStart))
             StreamGuideCard(
                 stepLabel = "Step 1 of 2",
                 title = "Open the stream menu",
-                body = if (keyboardShortcut == null) {
-                    "${controllerHint}Press Android Back or swipe from the left edge. That opens the menu without exiting the stream."
+                body = if (controllerConnected && stickMenuShortcut) {
+                    "Click both sticks together (L3 + R3) or hold Start to open controls without exiting the stream."
+                } else if (controllerConnected) {
+                    "Hold Start to open controls without exiting the stream."
+                } else if (keyboardShortcut == null) {
+                    "Press Android Back or swipe from the left edge. That opens the menu without exiting the stream."
                 } else {
-                    "${controllerHint}Press Android Back, $keyboardShortcut, or swipe from the left edge. That opens the menu without exiting the stream."
+                    "Press Android Back, $keyboardShortcut, or swipe from the left edge. That opens the menu without exiting the stream."
                 },
                 details = listOf(
                     if (keyboardShortcut == null) {
-                        if (controllerConnected) "Hold Start, press Back, or swipe from the left edge to open controls."
-                        else "Back or the left-edge gesture opens controls."
+                        "Back or the left-edge gesture opens controls."
                     } else {
-                        if (controllerConnected) "Hold Start, press Back or $keyboardShortcut, or swipe from the left edge to open controls."
-                        else "Back, $keyboardShortcut, or the left-edge gesture opens controls."
+                        "Back, $keyboardShortcut, or the left-edge gesture opens controls."
                     },
                     if (touchControlsEnabled) {
                         "Touch controls pause while this guide is up."
@@ -906,6 +908,7 @@ internal fun StreamControlsPanel(
     onPhysicalStickDeadZoneChange: (Float) -> Unit,
     onTouchSettingsChange: (AndroidTouchSettings) -> Unit,
     onTouchPresetsChange: (List<TouchControlPreset>) -> Unit,
+    onPresetImport: (TouchControlPreset) -> Unit,
     onBugReportSubmit: (String, String, String?, AndroidBugReportDetails, List<AndroidBugReportAttachment>) -> Unit,
     onBugReportReset: () -> Unit,
     onBugReportVersionCheck: () -> Unit,
@@ -931,6 +934,7 @@ internal fun StreamControlsPanel(
                 gyroscopeAvailable = gyroscopeAvailable,
                 onChange = onTouchSettingsChange,
                 onPresetsChange = onTouchPresetsChange,
+                onPresetImport = onPresetImport,
                 onBack = { page = StreamControlsPage.Main },
                 livePreview = true,
                 controlsVisible = touchControlsVisible,

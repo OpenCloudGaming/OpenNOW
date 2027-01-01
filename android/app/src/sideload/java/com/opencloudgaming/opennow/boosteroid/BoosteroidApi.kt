@@ -8,6 +8,7 @@ import com.opencloudgaming.opennow.DeviceLoginPrompt
 import com.opencloudgaming.opennow.GameInfo
 import com.opencloudgaming.opennow.GameVariant
 import com.opencloudgaming.opennow.OpenNowJson
+import com.opencloudgaming.opennow.PartnerHttpFailure
 import com.opencloudgaming.opennow.StreamSettings
 import com.opencloudgaming.opennow.SubscriptionInfo
 import com.opencloudgaming.opennow.VideoCodec
@@ -294,7 +295,10 @@ class BoosteroidApiException(
     val statusCode: Int,
     val errorCode: Int?,
     message: String,
-) : IllegalStateException(message)
+) : IllegalStateException(message), PartnerHttpFailure {
+    override val summary: String
+        get() = "http=$statusCode" + (errorCode?.let { " code=$it" } ?: "")
+}
 
 private suspend fun executeBoosteroidRequest(
     http: OkHttpClient,

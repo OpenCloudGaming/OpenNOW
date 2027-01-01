@@ -12,12 +12,12 @@ Open it from Android Studio with **File > Open > `OpenNOW/android`**. Android St
 
 Release and debug builds include `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The `armeabi-v7a` slice supports 32-bit ARM phones and 32-bit Android TV firmware. OpenNOW recommends 720p/30 FPS/12 Mbps for 32-bit processes and memory-constrained TVs, and warns when a custom profile exceeds that recommendation without overriding the user's selection.
 
-## Cloud services in APK builds
+## Cloud services
 
-Direct APKs offer GeForce NOW, Boosteroid and Xbox Cloud Gaming in the same Store, Library
-and Settings screens. Sign in to GeForce NOW first, then use **Settings → Accounts → Add account**
-to connect Boosteroid or Xbox Cloud Gaming. Each service
-keeps separate credentials, catalog and streaming sessions.
+Google Play and direct APK builds both support GeForce NOW and Xbox Cloud Gaming.
+Only direct APKs include Boosteroid. Sign in to GeForce NOW first, then use
+**Settings → Accounts → Add account** to connect another service.
+Each service keeps separate credentials, catalog and streaming sessions.
 
 Select **Xbox** and enter the displayed code on Microsoft's device sign-in page. OpenNOW
 stores a refresh token encrypted with Android Keystore. The Store uses the signed-in Xbox
@@ -27,9 +27,7 @@ during play. Back opens the stream menu. Xbox eligibility and availability are d
 Microsoft. This unofficial client is unaffiliated with Microsoft.
 
 The Xbox transport adapts [open-xCloud](https://github.com/DarkevilPT/open-xCloud).
-See [license notices](app/src/sideload/assets/licenses/open-xCloud-NOTICE.txt).
 
-Google Play bundles omit both additional provider implementations.
 For custom bundle tasks, pass `-Pdistribution=play-store`.
 
 ## Ads and appearance customization

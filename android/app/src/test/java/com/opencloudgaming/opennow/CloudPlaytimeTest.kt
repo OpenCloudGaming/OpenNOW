@@ -17,7 +17,7 @@ class CloudPlaytimeTest {
         assertEquals("0h/115h", label(sub.copy(totalHours = 115.0, remainingHours = 0.0)))
         assertEquals("0.5h/100h", label(sub.copy(remainingHours = 0.5)))
         assertEquals(CloudPlaytime.Unlimited, paid.copy(subscriptionInfo = sub.copy(isUnlimited = true)).cloudPlaytime())
-        assertEquals(CloudPlaytime.Unlimited, paid.copy(subscriptionInfo = SubscriptionInfo("FREE")).cloudPlaytime())
+        assertNull(paid.copy(subscriptionInfo = SubscriptionInfo("FREE", isUnlimited = true)).cloudPlaytime())
         assertNull(paid.copy(subscriptionInfo = null).cloudPlaytime())
         assertNull(paid.copy(authSession = null).cloudPlaytime())
     }
@@ -45,6 +45,8 @@ class CloudPlaytimeTest {
             active = true, account = SavedAccount("id", "Xbox", providerCode = XBOX_PROVIDER_CODE),
             cloudPlaytime = CloudPlaytime.Metered(2.0, 30.0),
         )
+        assertNull(paid.withPartnerPresentation(xbox.copy(cloudPlaytime = CloudPlaytime.Unlimited)).cloudPlaytime())
+        assertNull(paid.withPartnerPresentation(xbox.copy(cloudPlaytime = CloudPlaytime.AdSupported)).cloudPlaytime())
         assertEquals(xbox.cloudPlaytime, paid.withPartnerPresentation(xbox).cloudPlaytime())
         assertNull(paid.withPartnerPresentation(xbox.copy(cloudPlaytime = null)).cloudPlaytime())
         assertNull(paid.withPartnerPresentation(xbox.copy(account = SavedAccount("id", "Boost", providerCode = BOOSTEROID_PROVIDER_CODE))).cloudPlaytime())

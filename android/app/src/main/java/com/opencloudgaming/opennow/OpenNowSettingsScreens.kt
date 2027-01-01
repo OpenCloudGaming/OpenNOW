@@ -423,6 +423,7 @@ internal fun SettingsScreen(
                     }
                 },
                 onPresetsChange = viewModel::updateTouchPresets,
+                onPresetImport = viewModel::importTouchControlPreset,
                 onBack = { selectedCategory = null },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1279,7 +1280,7 @@ private fun SettingsContent(
                 SettingsSectionText(stringResource(R.string.stream_menu_shortcut_description))
                 SettingSwitch(stringResource(R.string.settings_clipboard_paste), settings.clipboardPaste) { enabled -> viewModel.updateSettings(settings.copy(clipboardPaste = enabled)) }
             }
-    CategorySettingsSection(selectedCategory, SettingsCategory.Input, searchQuery, stringResource(R.string.settings_section_physical_input), "input", "physical", "bluetooth", "controller", "gamepad", "keyboard", "dead zone", "swap", "wasd", "arrows") {
+    CategorySettingsSection(selectedCategory, SettingsCategory.Input, searchQuery, stringResource(R.string.settings_section_physical_input), "input", "physical", "bluetooth", "controller", "gamepad", "keyboard", "l3", "r3", "stick", "stream menu", "shortcut", "dead zone", "swap", "wasd", "arrows") {
                 SettingsSectionText(stringResource(R.string.settings_physical_input_description))
                 if (state.androidTvProfile) {
                     SettingSwitch(
@@ -1289,6 +1290,13 @@ private fun SettingsContent(
                     ) { enabled ->
                         viewModel.updateSettings(settings.copy(controllerMouseAutoArmOnTv = enabled))
                     }
+                }
+                SettingSwitch(
+                    label = stringResource(R.string.settings_stick_menu_shortcut),
+                    checked = settings.stickMenuShortcut,
+                    description = stringResource(R.string.settings_stick_menu_shortcut_description),
+                ) { enabled ->
+                    viewModel.updateSettings(settings.copy(stickMenuShortcut = enabled))
                 }
                 SettingSwitch(
                     label = stringResource(R.string.settings_multi_controller),

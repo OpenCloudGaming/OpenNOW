@@ -44,10 +44,11 @@ class CloudCatalogInstrumentedTest {
                 }
             }
         }
-        fun balance(value: String) = compose.onNodeWithContentDescription(
+        fun playtime(value: String) = compose.onNodeWithContentDescription(
             compose.activity.getString(R.string.cloud_playtime_description, value),
-        ).assertIsDisplayed()
-        balance(compose.activity.getString(R.string.cloud_playtime_unlimited))
+        )
+        fun balance(value: String) = playtime(value).assertIsDisplayed()
+        playtime(compose.activity.getString(R.string.cloud_playtime_unlimited)).assertDoesNotExist()
         capture("free-store")
         val advanced = free.copy(
             subscriptionInfo = SubscriptionInfo(membershipTier = "ULTIMATE", remainingHours = 1.0, totalHours = 100.0),
@@ -92,7 +93,7 @@ class CloudCatalogInstrumentedTest {
                 cloudPlaytime = CloudPlaytime.AdSupported,
             ))
         }
-        balance(compose.activity.getString(R.string.cloud_playtime_ads))
+        playtime(compose.activity.getString(R.string.cloud_playtime_ads)).assertDoesNotExist()
         compose.onNodeWithText(compose.activity.getString(R.string.xbox_recently_added_subtitle)).assertIsDisplayed()
         if (compose.activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
             compose.onNodeWithText("New release").assertIsDisplayed()

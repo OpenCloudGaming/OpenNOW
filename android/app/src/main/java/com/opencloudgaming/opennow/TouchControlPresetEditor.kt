@@ -27,7 +27,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun TouchPresetLibrary(
     presets: List<TouchControlPreset>,
-    onChange: (List<TouchControlPreset>) -> Unit,
+    onImport: (TouchControlPreset) -> Unit,
     onSave: () -> Unit,
     onExamples: () -> Unit,
     onCommunity: () -> Unit,
@@ -39,7 +39,7 @@ internal fun TouchPresetLibrary(
     var pending by remember { mutableStateOf<TouchControlPreset?>(null) }
     pending?.let { preset ->
         PresetImportPreview(preset, { pending = null }, canImport = presets.size < MAX_TOUCH_PRESETS) {
-            onChange(presets + preset)
+            onImport(preset)
             pending = null
             Toast.makeText(context, R.string.touch_preset_import_done, Toast.LENGTH_SHORT).show()
         }

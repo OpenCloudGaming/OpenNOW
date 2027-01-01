@@ -747,6 +747,7 @@ data class AppSettings(
     val controllerUiSounds: Boolean = true,
     val controllerMouseEmulation: Boolean = false,
     val holdSelectForMouseMode: Boolean = false,
+    val stickMenuShortcut: Boolean = true,
     /** Automatically enable the right-stick launcher cursor at the start of TV streams. */
     val controllerMouseAutoArmOnTv: Boolean = true,
     /** Capture an external mouse during gameplay so Android system edges cannot steal it. */

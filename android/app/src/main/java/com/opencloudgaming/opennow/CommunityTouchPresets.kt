@@ -35,7 +35,7 @@ private fun controllerApi(): ControllerPresetsApi {
 @Composable
 internal fun CommunityTouchPresets(
     presets: List<TouchControlPreset>,
-    onChange: (List<TouchControlPreset>) -> Unit,
+    onImport: (TouchControlPreset) -> Unit,
     modifier: Modifier = Modifier,
     api: ControllerPresetsApi = controllerApi(),
 ) {
@@ -128,14 +128,14 @@ internal fun CommunityTouchPresets(
             }
         }
     }
-    importing?.let { ControllerLinkDialog(it, presets, onChange, { importing = null }, api) }
+    importing?.let { ControllerLinkDialog(it, presets, onImport, { importing = null }, api) }
 }
 
 @Composable
 internal fun ControllerLinkDialog(
     link: ControllerLink,
     presets: List<TouchControlPreset>,
-    onChange: (List<TouchControlPreset>) -> Unit,
+    onImport: (TouchControlPreset) -> Unit,
     onClose: () -> Unit,
     api: ControllerPresetsApi = controllerApi(),
 ) {
@@ -178,7 +178,7 @@ internal fun ControllerLinkDialog(
     }
     downloaded?.let { preset ->
         PresetImportPreview(preset, onClose, canImport = presets.size < MAX_TOUCH_PRESETS) {
-            onChange(presets + preset)
+            onImport(preset)
             Toast.makeText(context, R.string.touch_preset_import_done, Toast.LENGTH_SHORT).show()
             onClose()
         }

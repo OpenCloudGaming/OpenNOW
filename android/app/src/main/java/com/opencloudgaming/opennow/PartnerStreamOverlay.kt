@@ -49,15 +49,15 @@ internal fun BoxScope.PartnerStreamOverlay(
             show(PartnerOverlay.Menu)
         }
     }
-    DisposableEffect(tv, settings.streamMenuShortcut) {
+    DisposableEffect(tv, settings.streamMenuShortcut, settings.stickMenuShortcut) {
         NativeStreamInputRouter.setAndroidTvProfile(tv)
-        NativeStreamInputRouter.setStreamMenuShortcut(settings.streamMenuShortcut)
+        NativeStreamInputRouter.setStreamMenuShortcuts(settings.streamMenuShortcut, settings.stickMenuShortcut)
         NativeStreamInputRouter.setSystemMenuHandler { openMenu() }
         onDispose {
             NativeStreamInputRouter.setSystemMenuHandler(null)
             NativeStreamInputRouter.setStreamUiActive(false)
             NativeStreamInputRouter.setAndroidTvProfile(false)
-            NativeStreamInputRouter.setStreamMenuShortcut(DEFAULT_ANDROID_STREAM_MENU_SHORTCUT)
+            NativeStreamInputRouter.setStreamMenuShortcuts()
         }
     }
     SideEffect { NativeStreamInputRouter.setStreamUiActive(overlay != null) }

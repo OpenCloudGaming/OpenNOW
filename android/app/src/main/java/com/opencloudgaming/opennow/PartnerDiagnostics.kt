@@ -1,7 +1,5 @@
 package com.opencloudgaming.opennow
 
-import com.opencloudgaming.opennow.boosteroid.BoosteroidApiException
-import com.opencloudgaming.opennow.xbox.XboxHttpFailure
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -11,10 +9,14 @@ import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
 import org.json.JSONException
 
+internal interface PartnerHttpFailure {
+    /** Only allowlisted fields are safe to record. */
+    val summary: String
+}
+
 /** Never pass exception messages, URLs, request bodies, or account data to the timeline. */
 internal fun partnerFailureSummary(error: Throwable): String = when (error) {
-    is XboxHttpFailure -> error.summary
-    is BoosteroidApiException -> "http=${error.statusCode}" + (error.errorCode?.let { " code=$it" } ?: "")
+    is PartnerHttpFailure -> error.summary
     is UnknownHostException -> "reason=dns"
     is ConnectException -> "reason=connection"
     is SSLException -> "reason=tls"

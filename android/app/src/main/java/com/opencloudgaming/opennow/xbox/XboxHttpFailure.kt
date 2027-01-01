@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow.xbox
 
 import com.opencloudgaming.opennow.OpenNowJson
+import com.opencloudgaming.opennow.PartnerHttpFailure
 import java.io.IOException
 import kotlinx.serialization.json.*
 
@@ -12,10 +13,10 @@ private val oauthErrors = setOf(
 )
 
 // Only parse small error envelopes. Free-form provider fields may echo codes or credentials.
-internal class XboxHttpFailure(val status: Int, body: String = "") : IOException("Xbox HTTP $status") {
+internal class XboxHttpFailure(val status: Int, body: String = "") : IOException("Xbox HTTP $status"), PartnerHttpFailure {
     var invalidCountry = false
         private set
-    val summary = buildString {
+    override val summary = buildString {
         append("http=$status")
         if (body.length > 16_384 || body.isBlank()) return@buildString
         val json = runCatching { OpenNowJson.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return@buildString

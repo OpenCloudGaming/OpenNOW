@@ -103,7 +103,7 @@ class ControllerPresetCommunityTest {
         }.build()
         val api = ControllerPresetsApi(client, voterKey = { "a".repeat(64) })
         var presets by mutableStateOf(emptyList<TouchControlPreset>())
-        compose.setContent { MaterialTheme { CommunityTouchPresets(presets, { presets = it }, api = api) } }
+        compose.setContent { MaterialTheme { CommunityTouchPresets(presets, { presets = presets + it }, api = api) } }
         fun await(matcher: SemanticsMatcher) {
             compose.waitUntil(5000) { compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
         }

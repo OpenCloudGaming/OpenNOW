@@ -26,6 +26,35 @@ import org.junit.Test
 class QueuePickerInstrumentedTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test fun onlyUltimateShowsRtx5080OnTheRecommendationAndServerRow() {
+        val now = System.currentTimeMillis()
+        val region = StreamRegion("US Southwest", "https://us-southwest.cloudmatchbeta.nvidiagrid.net/")
+        val zoneId = "NP-LAX-03"
+        var state by mutableStateOf(OpenNowUiState(
+            printedWasteQueue = PrintedWasteQueueSnapshot(
+                mapOf(zoneId to PrintedWasteZone(5, LastUpdated = now / 1000, Region = "US")),
+                now, SystemClock.elapsedRealtime(),
+            ),
+            printedWasteMapping = mapOf(zoneId to PrintedWasteServerMappingEntry(region.name, is5080Server = true)),
+            regions = listOf(region),
+        ))
+        compose.setContent {
+            OpenNowTheme(state.settings, physicalControllerConnected = false) {
+                PrintedWasteSelectorContent(state, GameInfo(id = "test", title = "Test game"), {}, {}, {}, {})
+            }
+        }
+        val labels = compose.onAllNodesWithText("RTX 5080", substring = true)
+        compose.onNode(hasText(region.name) and isSelected()).assertIsDisplayed()
+        labels.assertCountEquals(0)
+        compose.runOnIdle { state = state.copy(subscriptionInfo = SubscriptionInfo("ULTIMATE")) }
+        labels.assertCountEquals(2)
+        for (tier in listOf("PERFORMANCE", "FREE")) {
+            compose.runOnIdle { state = state.copy(subscriptionInfo = SubscriptionInfo(tier)) }
+            labels.assertCountEquals(0)
+            compose.onNode(hasText(region.name) and isSelected()).assertIsDisplayed()
+        }
+    }
+
     @Test fun controllerCanChooseAnotherRegionImmediatelyAfterLoading() {
         val now = System.currentTimeMillis()
         val first = StreamRegion("EU Central", "https://eu-central.cloudmatchbeta.nvidiagrid.net/")

@@ -19,6 +19,7 @@ class SettingsBackupTest {
             favoriteGameIds = listOf("game-1"),
             controllerMouseEmulation = true,
             holdSelectForMouseMode = true,
+            stickMenuShortcut = false,
         ).normalizedForAndroid()
 
         val restored = decodeSettingsBackup(ByteArrayInputStream(encodeSettingsBackup(settings)))

@@ -1,4 +1,28 @@
 {
+  "257": {
+    "version": "3.0.1",
+    "notes": [
+      "This released was aimed heavily at optimizing the app for mobile and TV. The app should now run smoother and faster on all devices. Pixel 9a tested 30% faster.",
+      "Press **L3 + R3** on your controller to open the stream menu (can be disabled in Settings > Input)",
+      "You can now see how much playtime you have left in the top bar",
+      "New Controller lock option so your game doesn't switch to KB & Mouse when you tap between buttons",
+      "You can now turn off Tap to click for Finger Mouse",
+      "You can now search community presets",
+      "KB presets now switch you to keyboard mode when imported",
+      "Fixed sharing large controller layouts",
+      "Native touch fixes",
+      "New option to remove stream warnings under Overlay settings",
+      "Liquid Glass fixes",
+      "Android TV speed improvements",
+      "Frame drop fixes",
+      "Better stream recovery with packet loss",
+      "NVST audio fixes",
+      "NVST connection fixes for MY YES",
+      "**XCloud** Native touch and keyboard support (depends on game)",
+      "You can now record and take screenshots on XCloud",
+      "XCloud library fixes and support for claiming free games"
+    ]
+  },
   "247": {
     "version": "2.9.1",
     "notes": [

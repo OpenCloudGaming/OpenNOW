@@ -31,6 +31,39 @@ class TouchControlPresetsTest {
         assertEquals(NativeTouchMode.Off, loaded.nativeTouchMode)
     }
 
+    @Test fun confirmedKeyboardImportsActivateTheAuthoredLayoutAndKeepLocalInputPreferences() {
+        val jump = KeyboardOverlayButton("jump", "space")
+        val controls = AndroidTouchSettings(keyboardModeEnabled = true, keyboardButtons = listOf(jump))
+            .withOffset("${jump.positionKey()}_landscape", -105f, -85f)
+        val source = newTouchPreset("Keyboard", controls)
+        val current = AndroidTouchSettings(mouseDirectClick = true, mouseButtonDragEnabled = true, mousePad = false)
+        val expected = current.copy(keyboardModeEnabled = true, keyboardButtons = controls.keyboardButtons,
+            offsets = controls.offsets).normalizedTouchControls()
+
+        for (preset in listOf(
+            importTouchPreset(exportTouchPreset(source), fromFile = true)!!,
+            importTouchPreset(source.shareText().text)!!,
+            importCommunityPreset(publicTouchPresetJson(source))!!,
+        )) {
+            val updated = AppSettings(androidTouch = current).importingTouchPreset(preset)
+            assertEquals(listOf(preset), updated.touchControlPresets)
+            assertEquals(expected, updated.androidTouch)
+            assertEquals(expected, current.applyingTouchPreset(updated.touchControlPresets.single()))
+        }
+    }
+
+    @Test fun controllerImportsAndGamepadOnlyScreensOnlyAddToLibrary() {
+        val initial = AppSettings(androidTouch = AndroidTouchSettings(opacity = 0.7f))
+        val controller = newTouchPreset("Controller", AndroidTouchSettings())
+        val keyboard = newTouchPreset("Keyboard", AndroidTouchSettings(keyboardModeEnabled = true))
+        assertTrue(controller.controls.keyboardButtons.isNotEmpty())
+        assertEquals(initial.copy(touchControlPresets = listOf(controller)), initial.importingTouchPreset(controller))
+        assertEquals(initial.copy(touchControlPresets = listOf(keyboard)),
+            initial.importingTouchPreset(keyboard, gamepadOnly = true))
+        val full = initial.copy(touchControlPresets = List(MAX_TOUCH_PRESETS) { controller.copy(id = it.toString()) })
+        assertEquals(full, full.importingTouchPreset(keyboard))
+    }
+
     @Test fun switchingSavedPresetsRestoresEachKeyboardLayout() {
         val endfieldF1 = KeyboardOverlayButton("endfield_f1", "function_f1", layoutIndex = 7)
         val endfieldF2 = KeyboardOverlayButton("endfield_f2", "function_f2", layoutIndex = 8)

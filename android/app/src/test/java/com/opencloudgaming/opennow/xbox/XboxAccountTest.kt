@@ -22,7 +22,8 @@ import org.junit.Test
 
 class XboxAccountTest {
     // Wire fixtures include unrelated pass data, program IDs and reset frequencies.
-    private fun time(hex: String) = decodeXboxPlaytime(("0a0769676e6f726564" + hex).decodeHex().toByteArray())
+    private fun time(hex: String, offering: String = "xgpuweb") =
+        decodeXboxPlaytime(("0a0769676e6f726564" + hex).decodeHex().toByteArray(), offering)
 
     @Test fun sumsPaidTimeSeparatelyFromAdSupportedTime() {
         assertEquals(CloudPlaytime.Metered(1.0, 100.0), time("1a130a026964120d120b080110901c20c0fc152804"))
@@ -31,7 +32,9 @@ class XboxAccountTest {
         ))
         assertEquals(CloudPlaytime.Metered(0.0, 100.0), time("1a1c0a02696412161208080120c0fc152804220a080110880e20880e2804"))
         assertEquals(CloudPlaytime.Metered(0.25, 0.5), time("1a120a026964120c220a080110840720880e2804"))
-        assertEquals(CloudPlaytime.Unlimited, time("1a220a026964121c121a080110ffffffffffffffffff0120ffffffffffffffffff012804"))
+        val unlimited = "1a220a026964121c121a080110ffffffffffffffffff0120ffffffffffffffffff012804"
+        assertEquals(CloudPlaytime.Unlimited, time(unlimited))
+        assertNull(time(unlimited, "xgpuwebf2p"))
         assertNull(time("1a1b0a02696412151213080110feffffffffffffffff0120c0fc152804"))
         assertEquals(CloudPlaytime.AdSupported, time(
             "1a2e0a02696412281204180128011a0418012801221a10ffffffffffffffffff01180120ffffffffffffffffff012801",

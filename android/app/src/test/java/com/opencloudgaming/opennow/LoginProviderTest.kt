@@ -7,7 +7,7 @@ import org.junit.Test
 
 class LoginProviderTest {
     @Test
-    fun xboxRequiresAGeForceAccountAndPartnersAreApkOnly() {
+    fun xboxRequiresGeForceOnBothDistributionsAndBoosteroidIsSideloadOnly() {
         val partnerOnly = OpenNowUiState(
             savedAccounts = listOf(SavedAccount("partner", "Partner", providerCode = BOOSTEROID_PROVIDER_CODE)),
         )
@@ -15,8 +15,8 @@ class LoginProviderTest {
         val linked = partnerOnly.copy(savedAccounts = partnerOnly.savedAccounts + SavedAccount("gfn", "GFN"))
         val options = linked.addAccountProviderOptions()
         assertTrue(defaultProvider() in options)
-        assertEquals(BOOSTEROID_AVAILABLE, xboxLoginProvider in options)
-        assertEquals(BOOSTEROID_AVAILABLE, boosteroidLoginProvider in options)
+        assertTrue(xboxLoginProvider in options)
+        assertEquals(!BuildConfig.PLAY_STORE_RELEASE, boosteroidLoginProvider in options)
     }
 
     @Test

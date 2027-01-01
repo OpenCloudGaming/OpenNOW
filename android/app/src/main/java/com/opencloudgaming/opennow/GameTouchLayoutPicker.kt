@@ -47,6 +47,7 @@ internal fun GameTouchLayoutPicker(
     touchSettings: AndroidTouchSettings,
     keyboardOverlayActive: Boolean,
     viewModel: OpenNowViewModel,
+    onKeyboardLayout: () -> Unit = {},
 ) {
     GameTouchLayoutPicker(
         gameTitle = gameTitle,
@@ -54,7 +55,10 @@ internal fun GameTouchLayoutPicker(
         onSelect = { viewModel.selectGameTouchLayout(gameKey, it) },
         onCreate = { viewModel.createGameTouchLayout(gameKey, it) },
         onDelete = { viewModel.deleteGameTouchLayout(gameKey, it) },
-        onAdd = { name, controls -> viewModel.addGameTouchLayout(gameKey, name, controls) },
+        onAdd = { name, controls ->
+            viewModel.addGameTouchLayout(gameKey, name, controls)
+            if (controls.keyboardModeEnabled) onKeyboardLayout()
+        },
         hudBase = touchSettings.takeIf { keyboardOverlayActive },
     )
 }

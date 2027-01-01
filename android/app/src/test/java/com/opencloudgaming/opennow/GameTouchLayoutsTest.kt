@@ -78,6 +78,26 @@ class GameTouchLayoutsTest {
         assertEquals(emptyMap<String, GameTouchLayouts>(), restored.gameTouchLayouts)
     }
 
+    @Test fun keyboardImportsTargetTheActiveLayoutAndRetainTheirModeWhenShared() {
+        val initial = AppSettings(androidTouch = AndroidTouchSettings(mouseButtonDragEnabled = true))
+            .createGameTouchLayout(firstKey, "Active")
+        val jump = KeyboardOverlayButton("jump", "space")
+        val preset = newTouchPreset("KB", AndroidTouchSettings(keyboardModeEnabled = true, keyboardButtons = listOf(jump)))
+        val updated = initial.importingTouchPreset(preset, firstKey)
+        val active = updated.gameTouchLayouts.getValue(firstKey).selected!!
+        assertEquals(initial.androidTouch.copy(keyboardModeEnabled = true), updated.androidTouch)
+        assertEquals(preset.controls.keyboardButtons, updated.touchSettingsFor(active).keyboardButtons)
+        assertEquals(true, updated.touchSettingsFor(active).mouseButtonDragEnabled)
+
+        val shared = importTouchPreset(active.shareCode().text)!!
+        assertEquals(true, shared.controls.keyboardModeEnabled)
+        assertEquals(false, shared.controls.mouseButtonDragEnabled)
+        val other = AppSettings().addGameTouchLayout(secondKey, shared.name, shared.controls)
+        assertEquals(true, other.androidTouch.keyboardModeEnabled)
+        val xbox = AppSettings().addGameTouchLayout("${XBOX_GAME_PREFIX}42", shared.name, shared.controls)
+        assertEquals(false, xbox.androidTouch.keyboardModeEnabled)
+    }
+
     @Test fun aSharedLayoutKeepsItsButtonsAndPositionsWhenImportedForAnotherGame() {
         val source = AppSettings(androidTouch = AndroidTouchSettings(mouseButtonDragEnabled = true))
             .createGameTouchLayout(firstKey, "Menus")

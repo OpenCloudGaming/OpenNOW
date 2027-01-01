@@ -57,8 +57,8 @@ android {
         // target changes are audited; LAN access is permission-gated at its feature boundary.
         //noinspection EditedTargetSdkVersion
         targetSdk = 37
-        versionCode = 256
-        versionName = "3.0.0"
+        versionCode = 257
+        versionName = "3.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("boolean", "APK_UPDATES_SUPPORTED", (!buildingPlayReleaseBundle).toString())
@@ -102,7 +102,7 @@ android {
     }
 
     sourceSets {
-        // Both the activity and provider implementation are APK-only.
+        // Xbox is shared. Only the sideload distribution includes Boosteroid and launcher integration.
         val distributionSource = if (buildingPlayReleaseBundle) "playBundle" else "sideload"
         listOf("debug", "release").forEach { buildType ->
             getByName(buildType).apply {
@@ -264,7 +264,7 @@ dependencies {
     implementation("io.github.webrtc-sdk:android:150.7871.10")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
-    if (!buildingPlayReleaseBundle) implementation("org.jetbrains.kotlinx:kotlinx-serialization-protobuf:1.13.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-protobuf:1.13.0")
     implementation("org.snakeyaml:snakeyaml-engine:3.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")

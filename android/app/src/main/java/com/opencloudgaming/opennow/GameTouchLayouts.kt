@@ -21,13 +21,16 @@ data class GameTouchLayouts(
 internal fun GameInfo.touchLayoutKey(): String? =
     if (id.startsWith(XBOX_GAME_PREFIX)) id else gameTrackingKey(this).takeIf(String::isNotBlank)?.let { "gfn:$it" }
 
-/** Input routing and the choice of gamepad vs. keyboard stay independent of the layout. */
-internal fun AndroidTouchSettings.withInputPreferencesFrom(input: AndroidTouchSettings): AndroidTouchSettings =
+/** Use the player's input preferences unless a preset explicitly selects the keyboard. */
+internal fun AndroidTouchSettings.withInputPreferencesFrom(
+    input: AndroidTouchSettings,
+    keyboardModeEnabled: Boolean = input.keyboardModeEnabled,
+): AndroidTouchSettings =
     copy(
         enabled = input.enabled,
         mousePad = input.mousePad,
         mouseWithTouchController = input.mouseWithTouchController,
-        keyboardModeEnabled = input.keyboardModeEnabled,
+        keyboardModeEnabled = keyboardModeEnabled,
         mouseTapToClick = input.mouseTapToClick,
         mouseDirectClick = input.mouseDirectClick,
         mouseButtonDragEnabled = input.mouseButtonDragEnabled,
@@ -44,21 +47,29 @@ internal fun AppSettings.createGameTouchLayout(gameKey: String, name: String): A
     return addGameTouchLayout(gameKey, name, touchSettingsFor(profile.selected))
 }
 
-internal fun GameTouchLayout.shareCode(): TouchShareCode =
-    TouchControlPreset(id, name, controls.withInputPreferencesFrom(AndroidTouchSettings())).shareText()
+internal fun GameTouchLayout.shareCode(): TouchShareCode {
+    val shared = controls.withInputPreferencesFrom(AndroidTouchSettings(), keyboardModeEnabled = controls.keyboardModeEnabled)
+    return TouchControlPreset(id, name, shared).shareText()
+}
 
 internal fun AppSettings.addGameTouchLayout(gameKey: String, name: String, controls: AndroidTouchSettings): AppSettings {
     val cleanName = cleanLayoutName(name)
     if (gameKey.isBlank() || cleanName.isEmpty()) return this
     val profile = gameTouchLayouts[gameKey] ?: GameTouchLayouts()
     val layout = GameTouchLayout(UUID.randomUUID().toString(), cleanName, controls.normalizedTouchControls())
-    return withGameTouchLayouts(gameKey, GameTouchLayouts(profile.layouts + layout, layout.id))
+    return withSelectedGameTouchLayout(gameKey, GameTouchLayouts(profile.layouts + layout, layout.id))
+}
+
+private fun AppSettings.withSelectedGameTouchLayout(gameKey: String, profile: GameTouchLayouts): AppSettings {
+    val updated = withGameTouchLayouts(gameKey, profile)
+    if (gameKey.startsWith(XBOX_GAME_PREFIX) || profile.selected?.controls?.keyboardModeEnabled != true) return updated
+    return updated.copy(androidTouch = androidTouch.copy(keyboardModeEnabled = true))
 }
 
 internal fun AppSettings.selectGameTouchLayout(gameKey: String, layoutId: String?): AppSettings {
     val profile = gameTouchLayouts[gameKey] ?: return this
     if (layoutId != null && profile.layouts.none { it.id == layoutId }) return this
-    return withGameTouchLayouts(gameKey, profile.copy(selectedId = layoutId))
+    return withSelectedGameTouchLayout(gameKey, profile.copy(selectedId = layoutId))
 }
 
 internal fun AppSettings.deleteGameTouchLayout(gameKey: String, layoutId: String): AppSettings {

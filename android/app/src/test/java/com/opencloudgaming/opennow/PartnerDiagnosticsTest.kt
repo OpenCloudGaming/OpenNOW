@@ -1,6 +1,5 @@
 package com.opencloudgaming.opennow
 
-import com.opencloudgaming.opennow.boosteroid.BoosteroidApiException
 import com.opencloudgaming.opennow.xbox.XboxHttpFailure
 import com.opencloudgaming.opennow.xbox.auth.XboxAuthAttempt
 import java.io.IOException
@@ -27,7 +26,6 @@ class PartnerDiagnosticsTest {
         for (raw in listOf("SECRET", "a".repeat(20_000), """{"XErr":"SECRET","error":"SECRET","error_codes":["SECRET"]}""")) {
             assertEquals("http=403", partnerFailureSummary(XboxHttpFailure(403, raw)))
         }
-        assertEquals("http=403 code=12", partnerFailureSummary(BoosteroidApiException(403, 12, "SECRET")))
         assertEquals("reason=io", partnerFailureSummary(IOException("SECRET")))
     }
 

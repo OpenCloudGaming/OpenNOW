@@ -1,9 +1,21 @@
 package com.opencloudgaming.opennow
 
+import android.app.Application
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.compose.runtime.Composable
+import com.opencloudgaming.opennow.xbox.XboxController
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+
+internal fun createPartners(
+    application: Application,
+    scope: CoroutineScope,
+    record: PartnerDiagnosticSink,
+): List<PartnerIntegration> = listOfNotNull(
+    createBoosteroidPartner(application, scope, record),
+    XboxController(application, scope, PartnerDiagnostics(XBOX_PROVIDER_CODE, record)),
+)
 
 internal const val XBOX_PROVIDER_CODE = "XBOX"
 internal const val XBOX_GAME_PREFIX = "xbox:"

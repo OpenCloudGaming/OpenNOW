@@ -56,7 +56,7 @@ class OnScreenControlsSettingsInstrumentedTest {
                     presets = emptyList(),
                     gyroscopeAvailable = false,
                     onChange = {},
-                    onPresetsChange = {},
+                    onPresetsChange = {}, onPresetImport = {},
                     onBack = {},
                     livePreview = true,
                     gameLayouts = {
@@ -102,7 +102,8 @@ class OnScreenControlsSettingsInstrumentedTest {
 
     @Test fun gameLayoutPickerImportsSharedControlsIntoTheOpenGame() {
         val gameKey = "gfn:open-game"
-        val code = GameTouchLayout("exported", "Shared HUD", AndroidTouchSettings(opacity = 0.5f)).shareCode().text
+        val code = GameTouchLayout("exported", "Shared HUD",
+            AndroidTouchSettings(keyboardModeEnabled = true, opacity = 0.5f)).shareCode().text
         var settings by mutableStateOf(AppSettings())
         compose.setContent {
             OpenNowTheme(settings, physicalControllerConnected = false) {
@@ -129,6 +130,7 @@ class OnScreenControlsSettingsInstrumentedTest {
             val selected = settings.gameTouchLayouts.getValue(gameKey).selected!!
             assertEquals("Shared HUD", selected.name)
             assertEquals(0.5f, selected.controls.opacity)
+            assertTrue(settings.touchSettingsFor(selected).keyboardModeEnabled)
         }
     }
 
@@ -194,7 +196,7 @@ class OnScreenControlsSettingsInstrumentedTest {
                                 touch = touch, stream = stream,
                                 onTouchMouseSensitivityChange = { stream = stream.copy(touchMouseSensitivity = it) },
                                 presets = emptyList(), gyroscopeAvailable = false,
-                                onChange = { touch = it; onChange(it) }, onPresetsChange = {}, onBack = {},
+                                onChange = { touch = it; onChange(it) }, onPresetsChange = {}, onPresetImport = {}, onBack = {},
                                 controlsVisible = effectiveVisible ?: touch.enabled,
                                 onVisibilityChange = { enabled ->
                                     if (visible != null) effectiveVisible = enabled
@@ -538,6 +540,7 @@ class OnScreenControlsSettingsInstrumentedTest {
                         onPhysicalStickDeadZoneChange = { _ -> },
                         onTouchSettingsChange = { settings = settings.copy(androidTouch = it) },
                         onTouchPresetsChange = { _ -> },
+                        onPresetImport = {},
                         onBugReportSubmit = { _, _, _, _, _ -> },
                         onBugReportReset = { },
                         onBugReportVersionCheck = { },
@@ -630,7 +633,7 @@ class OnScreenControlsSettingsInstrumentedTest {
                             touch = touch, stream = StreamSettings(),
                             onTouchMouseSensitivityChange = {}, presets = emptyList(),
                             gyroscopeAvailable = false, onChange = { touch = it },
-                            onPresetsChange = {}, onBack = {},
+                            onPresetsChange = {}, onPresetImport = {}, onBack = {},
                         )
                     }
                 }

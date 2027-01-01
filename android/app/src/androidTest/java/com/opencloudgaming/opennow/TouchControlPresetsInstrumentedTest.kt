@@ -36,7 +36,8 @@ class TouchControlPresetsInstrumentedTest {
         var touch by mutableStateOf(AndroidTouchSettings().withOffset("aimzone_landscape", -80f, -20f))
         var presets by mutableStateOf(emptyList<TouchControlPreset>())
         compose.setContent { MaterialTheme {
-            OnScreenControlsSettings(touch, StreamSettings(), {}, presets, false, { touch = it }, { presets = it }, {})
+            OnScreenControlsSettings(touch, StreamSettings(), {}, presets, false, { touch = it }, { presets = it }, {},
+                onPresetImport = {})
         } }
         val list = compose.onNode(hasScrollToIndexAction())
         list.performScrollToNode(hasText("Presets and themes"))
@@ -57,12 +58,23 @@ class TouchControlPresetsInstrumentedTest {
         compose.runOnIdle { assertTrue(presets.isEmpty()) }
     }
 
-    @Test fun presetsOpenAsPagesAndCopyPasteDoesNotReplaceActiveControls() {
-        val saved = newTouchPreset("Pocket Arcade", AndroidTouchSettings().withOffset("face_landscape", -90f, -44f))
+    @Test fun controllerPasteKeepsActiveControls() = checkPresetPaste(keyboard = false)
+
+    @Test fun keyboardPasteActivatesOnlyAfterConfirmation() = checkPresetPaste(keyboard = true)
+
+    private fun checkPresetPaste(keyboard: Boolean) {
+        val offsetKey = if (keyboard) "keyboard_stick_landscape" else "face_landscape"
+        val saved = newTouchPreset("Pocket Arcade", AndroidTouchSettings(keyboardModeEnabled = keyboard)
+            .withOffset(offsetKey, -90f, -44f))
         var presets by mutableStateOf(listOf(saved))
         var touch by mutableStateOf(AndroidTouchSettings())
         compose.setContent { MaterialTheme {
-            OnScreenControlsSettings(touch, StreamSettings(), {}, presets, false, { touch = it }, { presets = it }, {})
+            OnScreenControlsSettings(touch, StreamSettings(), {}, presets, false, { touch = it }, { presets = it }, {},
+                onPresetImport = { preset ->
+                    val updated = AppSettings(androidTouch = touch, touchControlPresets = presets).importingTouchPreset(preset)
+                    presets = updated.touchControlPresets
+                    touch = updated.androidTouch
+                })
         } }
         fun open(label: String) {
             compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
@@ -77,12 +89,15 @@ class TouchControlPresetsInstrumentedTest {
         compose.waitUntil(5000) { compose.onAllNodesWithTag("preset-preview").fetchSemanticsNodes().isNotEmpty() }
         compose.runOnIdle { assertEquals(listOf(saved), presets) }
         compose.onNode(hasText("Import") and hasClickAction()).performClick()
+        compose.runOnIdle { assertEquals(AndroidTouchSettings(), touch) }
         compose.onNodeWithText("Import anyway").performClick()
         compose.waitUntil(5000) { presets.size == 2 }
         compose.runOnIdle {
             assertNotEquals(presets.first().id, presets.last().id)
-            assertEquals(-90f, presets.last().controls.getOffset("face_landscape").x, 0f)
-            assertEquals(AndroidTouchSettings(), touch)
+            val imported = presets.last().controls
+            assertEquals(-90f, imported.getOffset(offsetKey).x, 0f)
+            assertEquals(keyboard, touch.keyboardModeEnabled)
+            assertEquals(if (keyboard) imported else AndroidTouchSettings(), touch)
         }
     }
 

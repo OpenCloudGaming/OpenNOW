@@ -372,6 +372,8 @@
     <string name="settings_haptics_output_device">Phone</string>
     <!-- Kept as the source-language fallback until generated translations drop the old key. -->
     <string name="stream_panel_phone_rumble">Phone rumble fallback</string>
+    <string name="settings_stick_menu_shortcut">Open stream menu with L3 + R3</string>
+    <string name="settings_stick_menu_shortcut_description">Click both sticks together to open OpenNOW. Turn this off if your game needs the combo. You can still hold Start.</string>
     <string name="settings_hold_select_mouse">Hold Select to toggle mouse mode</string>
     <string name="settings_hold_select_mouse_description">Hold Select on your controller to move the cursor with the left stick and scroll with the right. Hold again to return to game controls. A short press sends Select on release.</string>
     <string name="stream_controller_mouse_on">Mouse mode on · Left stick moves the cursor</string>

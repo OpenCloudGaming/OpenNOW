@@ -37,11 +37,19 @@ sealed interface CloudPlaytime {
 }
 
 internal fun OpenNowUiState.cloudPlaytime(): CloudPlaytime? {
-    if (partner.active) return partner.cloudPlaytime.takeIf { xboxActive }
+    if (partner.active) {
+        if (!xboxActive) return null
+        return when (val time = partner.cloudPlaytime) {
+            CloudPlaytime.AdSupported -> null
+            CloudPlaytime.Unlimited -> time.takeUnless { partner.account?.membershipTier.equals("FREE", ignoreCase = true) }
+            else -> time
+        }
+    }
     val fallback = authSession?.user?.membershipTier ?: return null
     val sub = subscriptionInfo
     val tier = sub?.membershipTier?.ifBlank { fallback } ?: fallback
-    if (sub?.isUnlimited == true || tier.equals("FREE", ignoreCase = true)) return CloudPlaytime.Unlimited
+    if (tier.equals("FREE", ignoreCase = true)) return null
+    if (sub?.isUnlimited == true) return CloudPlaytime.Unlimited
     // A plan name alone cannot tell us how much time is left.
     if (sub == null || !sub.hasRemainingTime || sub.totalHours <= 0.0) return null
     return CloudPlaytime.Metered(sub.remainingHours.coerceAtLeast(0.0), sub.totalHours)
@@ -51,7 +59,7 @@ internal fun OpenNowUiState.cloudPlaytime(): CloudPlaytime? {
 internal fun CloudPlaytimeLabel(state: OpenNowUiState) {
     val label = when (val time = state.cloudPlaytime() ?: return) {
         CloudPlaytime.Unlimited -> stringResource(R.string.cloud_playtime_unlimited)
-        CloudPlaytime.AdSupported -> stringResource(R.string.cloud_playtime_ads)
+        CloudPlaytime.AdSupported -> return
         is CloudPlaytime.Metered -> time.label()
     }
     val description = stringResource(R.string.cloud_playtime_description, label)

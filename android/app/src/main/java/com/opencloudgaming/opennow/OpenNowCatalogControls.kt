@@ -733,10 +733,11 @@ private fun PrintedWasteOptionsColumn(
                 }
             }
         } else {
+            val hasUltimate = hasUltimateStreamingPlan(state.subscriptionInfo, state.authSession?.user?.membershipTier)
             if (autoLocation == null) {
                 Text(stringResource(R.string.catalog_queue_use_default), color = TextMuted, style = MaterialTheme.typography.bodySmall)
             } else if (showRecommendedCard) {
-                RecommendedPrintedWasteCard(autoLocation)
+                RecommendedPrintedWasteCard(autoLocation, printedWasteLocationDetail(autoLocation, hasUltimate))
             }
             var listFocused by remember { mutableStateOf(false) }
             LazyColumn(
@@ -802,6 +803,7 @@ private fun PrintedWasteOptionsColumn(
                         val isCurrent = location.primary.zoneId == selectedZoneId
                         PrintedWasteLocationRow(
                             location = location,
+                            detail = printedWasteLocationDetail(location, hasUltimate),
                             rowShape = groupedRowShape(index, regionLocations.lastIndex),
                             selected = isCurrent,
                             focused = isCurrent && listFocused,
@@ -850,7 +852,7 @@ private fun PrintedWasteOptionsColumn(
 }
 
 @Composable
-private fun RecommendedPrintedWasteCard(location: PrintedWasteLocation) {
+private fun RecommendedPrintedWasteCard(location: PrintedWasteLocation, detail: String) {
     val zoneOption = location.primary
     val zone = requireNotNull(zoneOption.zone)
     Surface(
@@ -878,7 +880,7 @@ private fun RecommendedPrintedWasteCard(location: PrintedWasteLocation) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    printedWasteLocationDetail(location),
+                    detail,
                     color = TextMuted,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,
@@ -906,10 +908,12 @@ private fun RecommendedPrintedWasteCard(location: PrintedWasteLocation) {
  * about — three Southern California servers behind one row is a different proposition from one.
  */
 @Composable
-private fun printedWasteLocationDetail(location: PrintedWasteLocation): String {
+private fun printedWasteLocationDetail(location: PrintedWasteLocation, hasUltimate: Boolean): String {
     val parts = buildList {
         if (location.region.isNotBlank()) add(location.region)
-        location.gpuTier?.let { add(it.label) }
+        location.gpuTier?.let { tier ->
+            if (tier != PrintedWasteGpuTier.Rtx5080 || hasUltimate) add(tier.label)
+        }
         if (location.alternateCount > 0) {
             add(pluralStringResource(R.plurals.queue_location_servers, location.alternateCount + 1, location.alternateCount + 1))
         }
@@ -920,6 +924,7 @@ private fun printedWasteLocationDetail(location: PrintedWasteLocation): String {
 @Composable
 private fun PrintedWasteLocationRow(
     location: PrintedWasteLocation,
+    detail: String,
     rowShape: RoundedCornerShape,
     selected: Boolean,
     focused: Boolean,
@@ -930,7 +935,6 @@ private fun PrintedWasteLocationRow(
     val space = LocalSpaceUiPresentation.current
     val motion = if (space) rememberSpaceInteraction(focused) else null
     val zoneOption = location.primary
-    val detail = printedWasteLocationDetail(location)
     Box(Modifier.fillMaxWidth()) {
         Surface(
             contentColor = TextPrimary,

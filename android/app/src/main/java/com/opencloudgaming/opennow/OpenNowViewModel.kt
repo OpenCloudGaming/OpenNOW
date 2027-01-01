@@ -2649,6 +2649,12 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         settingsStore.update { it.updateTouchLayout(gameKey, layoutId, transform) }
     }
 
+    internal fun importTouchControlPreset(preset: TouchControlPreset) {
+        val current = state.value
+        val gameKey = if (current.isNativeStreamReady()) current.streamGame?.touchLayoutKey() else null
+        settingsStore.update { it.importingTouchPreset(preset, gameKey, gamepadOnly = current.xboxActive) }
+    }
+
     internal fun updateTouchPresets(presets: List<TouchControlPreset>) {
         settingsStore.update { it.copy(touchControlPresets = presets) }
     }

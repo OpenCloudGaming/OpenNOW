@@ -836,7 +836,7 @@ private fun OpenNowAppContent(
         controllerLink?.let { link ->
             key(link) {
                 ControllerLinkDialog(link, state.settings.touchControlPresets,
-                    viewModel::updateTouchPresets, viewModel::closeControllerLink)
+                    viewModel::importTouchControlPreset, viewModel::closeControllerLink)
             }
         }
         SpaceUiTheme(

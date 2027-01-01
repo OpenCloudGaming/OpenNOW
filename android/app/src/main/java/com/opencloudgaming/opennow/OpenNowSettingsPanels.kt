@@ -937,7 +937,7 @@ private fun AddAccountProviderDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    stringResource(if (BOOSTEROID_AVAILABLE) R.string.cloud_account_select_provider else R.string.settings_select_provider),
+                    stringResource(R.string.cloud_account_select_provider),
                     color = SettingsTextMuted,
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -1400,11 +1400,13 @@ private fun AuthSession.toSavedAccount(): SavedAccount =
 
 internal fun OpenNowUiState.addAccountProviderOptions(): List<LoginProvider> {
     val geforceProviders = (providers + selectedProvider).distinctBy { it.providerIdentityKey() }
-    if (!BOOSTEROID_AVAILABLE) return geforceProviders
     // Partner presentations hide authSession, but retain the saved GeForce NOW accounts.
     val hasGeForce = authSession != null || savedAccounts.any { it.brand == CloudBrand.GeForce }
-    return if (hasGeForce) geforceProviders + listOf(boosteroidLoginProvider, xboxLoginProvider)
-        else geforceProviders + boosteroidLoginProvider
+    return buildList {
+        addAll(geforceProviders)
+        if (BOOSTEROID_AVAILABLE) add(boosteroidLoginProvider)
+        if (hasGeForce) add(xboxLoginProvider)
+    }
 }
 
 private fun List<LoginProvider>.preferredProvider(provider: LoginProvider): LoginProvider =

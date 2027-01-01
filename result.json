@@ -1,0 +1,17 @@
+{
+    "error_string": "Success.",
+    "layer_height": 0.0,
+    "peak_rss_mb": 47.140625,
+    "plate_index": 0,
+    "return_code": 0,
+    "sparse_infill_density": 0.0,
+    "times": {
+        "export_3mf_time": 0,
+        "export_slicedata_time": 0,
+        "export_time": 0,
+        "import_time": 0,
+        "load_slicedata_time": 0,
+        "prepare_time": 3
+    },
+    "wall_loops": 0
+}

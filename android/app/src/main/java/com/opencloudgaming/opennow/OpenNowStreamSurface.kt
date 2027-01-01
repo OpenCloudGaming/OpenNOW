@@ -174,6 +174,10 @@ internal fun StreamScreen(
         keyboardMouseConnected = physicalKeyboardMouseConnected,
     )
     var streamInputMode by remember(session?.sessionId, launchInputMode) { mutableStateOf(launchInputMode) }
+    fun activateImportedKeyboardLayout() {
+        touchControlsHidden = false
+        streamInputMode = StreamInputMode.KeyboardMouse
+    }
     val nativeTouchProvisionedForSession = launchInputMode == StreamInputMode.NativeTouch
     val keyboardModeEnabled = keyboardOverlayEnabledForStream(
         state.settings.androidTouch.keyboardModeEnabled,
@@ -415,7 +419,7 @@ internal fun StreamScreen(
             NativeStreamInputRouter.setSystemMenuHandler(null)
             NativeStreamInputRouter.setSystemBackHandler(null)
             NativeStreamInputRouter.setAndroidTvProfile(false)
-            NativeStreamInputRouter.setStreamMenuShortcut(DEFAULT_ANDROID_STREAM_MENU_SHORTCUT)
+            NativeStreamInputRouter.setStreamMenuShortcuts()
             NativeStreamInputRouter.setBackAsEscape(false)
             NativeStreamInputRouter.setStreamUiActive(false)
             NativeStreamInputRouter.setTouchControllerVisible(false)
@@ -432,7 +436,10 @@ internal fun StreamScreen(
     }
 
     LaunchedEffect(streamReady, streamOverlayOpen, streamGuideOpen, streamGuideStep, touchLayoutEditing) {
-        NativeStreamInputRouter.setStreamUiActive(streamReady && streamOverlayOpen)
+        NativeStreamInputRouter.setStreamUiActive(
+            active = streamReady && streamOverlayOpen,
+            menuGuide = streamReady && streamGuideOpen && streamGuideStep == StreamGuideStep.OpenControls,
+        )
         NativeStreamInputRouter.setSystemMenuHandler {
             openControls("input-shortcut")
         }
@@ -446,8 +453,8 @@ internal fun StreamScreen(
         client.updateControllerMouseAssistAutoArm(tvProfile && state.settings.controllerMouseAutoArmOnTv)
     }
 
-    LaunchedEffect(state.settings.streamMenuShortcut) {
-        NativeStreamInputRouter.setStreamMenuShortcut(state.settings.streamMenuShortcut)
+    LaunchedEffect(state.settings.streamMenuShortcut, state.settings.stickMenuShortcut) {
+        NativeStreamInputRouter.setStreamMenuShortcuts(state.settings.streamMenuShortcut, state.settings.stickMenuShortcut)
     }
 
     LaunchedEffect(streamReady, state.settings.androidBackAsEscape) {
@@ -946,6 +953,7 @@ internal fun StreamScreen(
                         touchControlsEnabled = touchControlsVisible,
                         controllerConnected = physicalControllerConnected,
                         streamMenuShortcut = state.settings.streamMenuShortcut,
+                        stickMenuShortcut = state.settings.stickMenuShortcut,
                         onOpenControls = {
                             playButtonTone()
                             openControls("guide-button")
@@ -1263,6 +1271,10 @@ internal fun StreamScreen(
                         viewModel.updateSettings(state.settings.copy(physicalInput = physicalInput))
                     },
                     onTouchPresetsChange = viewModel::updateTouchPresets,
+                    onPresetImport = { preset ->
+                        viewModel.importTouchControlPreset(preset)
+                        if (preset.controls.keyboardModeEnabled) activateImportedKeyboardLayout()
+                    },
                     onTouchSettingsChange = { touch ->
                         viewModel.updateTouchLayout(gameLayoutKey, activeTouchLayout?.id) { touch }
                     },
@@ -1278,7 +1290,7 @@ internal fun StreamScreen(
                     gameLayouts = if (gameLayoutKey == null || tvProfile) null else ({
                         key(gameLayoutKey) {
                             GameTouchLayoutPicker(gameLayoutKey, game.title, gameLayouts, touchSettings,
-                                keyboardModeEnabled, viewModel)
+                                keyboardModeEnabled, viewModel, onKeyboardLayout = ::activateImportedKeyboardLayout)
                         }
                     }),
                     onClose = {

@@ -37,13 +37,15 @@ private data class TimeBalance(
     @ProtoNumber(4) val limit: Int = 0,
 )
 
-internal fun decodeXboxPlaytime(bytes: ByteArray): CloudPlaytime? {
+internal fun decodeXboxPlaytime(bytes: ByteArray, sessionOffering: String): CloudPlaytime? {
     val account = ProtoBuf.decodeFromByteArray<ContentAccess>(bytes).accounts.values.firstOrNull {
         it.periodic != null || it.purchased != null || it.adSupported != null
     } ?: return null
     val paid = listOfNotNull(account.periodic, account.purchased)
     if (paid.any { it.remaining < -1 || it.limit < -1 }) return null
-    if (paid.any { it.remaining == -1 || it.limit == -1 }) return CloudPlaytime.Unlimited
+    if (paid.any { it.remaining == -1 || it.limit == -1 }) {
+        return CloudPlaytime.Unlimited.takeUnless { sessionOffering == "xgpuwebf2p" }
+    }
     val balances = if (paid.any { it.limit > 0 || it.remaining > 0 }) paid else {
         val ads = account.adSupported ?: return null
         // This account has no metered pool. The session countdown is delivered separately.
@@ -70,7 +72,7 @@ internal suspend fun fetchXboxPlaytime(session: XCloudSessionAuth): CloudPlaytim
             .build()
         return XboxHttp.newCall(request).apply { timeout().timeout(8, TimeUnit.SECONDS) }.execute().use {
             if (!it.isSuccessful) throw XboxHttpFailure(it.code)
-            decodeXboxPlaytime(it.body.bytes())
+            decodeXboxPlaytime(it.body.bytes(), session.offering)
         }
     }
     try {
