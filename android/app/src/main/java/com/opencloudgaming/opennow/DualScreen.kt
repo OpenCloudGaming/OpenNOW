@@ -6,9 +6,13 @@ import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.Display
 import androidx.compose.runtime.Composable
@@ -364,6 +368,8 @@ class DualScreenController(
     private val displayManager = activity.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bottomDisplay = MutableStateFlow(currentBottomDisplayId())
+    private val audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var gameFocus: AudioFocusRequest? = null
     private var launchFailedForDisplay: Int? = null
     private var lastLaunchRequestMs = 0L
 
@@ -394,17 +400,21 @@ class DualScreenController(
                     }.conflate().flowOn(Dispatchers.Default).collect { (snapshot, displayId) ->
                         DualScreenBridge.publish(snapshot)
                         if (displayId != null) showDeck(displayId) else finishDeck()
+                        if (!viewModel.state.value.settings.bottomScreenEnabled) releaseGameFocus()
                     }
                 } finally {
                     displayManager.unregisterDisplayListener(displayListener)
                     // Leaving the foreground hides the deck; returning relaunches it.
                     if (!activity.isChangingConfigurations) finishDeck()
+                    // Asleep it is kept: after waking up it would be too late to ask for it again.
+                    if (activity.getSystemService(PowerManager::class.java).isInteractive) releaseGameFocus()
                 }
             }
         }
     }
 
     fun destroy() {
+        releaseGameFocus()
         DualScreenBridge.detachMain(activity)
     }
 
@@ -430,6 +440,13 @@ class DualScreenController(
         val intent = Intent(activity, DualScreenActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+        // The AYN Thor has a volume per screen and plays an app with an activity on the bottom one, as
+        // the deck is, at that volume. The exception is the app that took the audio focus from the top
+        // screen, and that only counts before the deck opens.
+        gameFocus = gameFocus ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).build())
+            .build()
+            .also(audioManager::requestAudioFocus)
         try {
             activity.startActivity(intent, options.toBundle())
         } catch (error: RuntimeException) {
@@ -444,6 +461,11 @@ class DualScreenController(
 
     private fun finishDeck() {
         DualScreenBridge.runningDeck()?.finish()
+    }
+
+    private fun releaseGameFocus() {
+        gameFocus?.let(audioManager::abandonAudioFocusRequest)
+        gameFocus = null
     }
 
     private fun apply(action: DualScreenAction) {
