@@ -6,9 +6,13 @@ import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.Display
 import androidx.compose.runtime.Composable
@@ -22,6 +26,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -382,6 +387,29 @@ class DualScreenController(
                 try {
                     launch {
                         DualScreenBridge.actions.collect(::apply)
+                    }
+                    if (
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        bottomDisplay.value != null &&
+                        viewModel.state.value.settings.bottomScreenEnabled
+                    ) launch {
+                        // The AYN Thor has a volume per screen and plays an app with an activity on
+                        // the bottom one, as the deck is, at that volume. The exception is the app
+                        // that took the audio focus from the top screen, and that only counts
+                        // before the deck opens: afterwards the request belongs to the bottom one.
+                        val audioManager = activity.getSystemService(AudioManager::class.java)
+                        val gameFocus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).build())
+                            .build()
+                        audioManager.requestAudioFocus(gameFocus)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            // Waking the device up would be too late to ask for it again.
+                            if (activity.getSystemService(PowerManager::class.java).isInteractive) {
+                                audioManager.abandonAudioFocusRequest(gameFocus)
+                            }
+                        }
                     }
                     // The snapshot sorts the whole catalogue for Up next; build it off the main
                     // thread so a busy state stream cannot starve input dispatch.
