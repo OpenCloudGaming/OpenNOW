@@ -13,10 +13,11 @@ internal object FrontendGameFiles {
     const val EXTENSION = ".gfn"
     private val UNSAFE_CHARACTERS = Regex("""[\\/:*?"<>|\p{Cntrl}]""")
     private val TRADEMARKS = Regex("[®™©]")
+    private const val MAX_ID_LENGTH = 32
 
     /** File names with the ID each one holds. */
-    fun filesFor(library: List<GameInfo>, defaultVariantIds: Map<String, String>): Map<String, String> = library
-        .mapNotNull { game ->
+    fun filesFor(library: List<GameInfo>, defaultVariantIds: Map<String, String>): Map<String, String> {
+        val games = library.mapNotNull { game ->
             val variants = launchableGameVariants(game.variants)
             val variant = variants.firstOrNull { it.id == defaultVariantIds[game.id] }
                 ?: variants.firstOrNull { it.librarySelected == true && isOwnedGameVariant(it) }
@@ -24,28 +25,29 @@ internal object FrontendGameFiles {
                 ?: game.variants.getOrNull(game.selectedVariantIndex)
             val name = game.title.replace(TRADEMARKS, "").replace(UNSAFE_CHARACTERS, "_").trim(' ', '.')
             variant?.id?.takeIf { name.isNotEmpty() && it.isNotEmpty() && it.all(Char::isDigit) }?.let { name to it }
-        }
-        .distinctBy { (_, id) -> id }
+        }.distinctBy { (_, id) -> id }
         // Shared storage does not tell upper and lower case apart.
-        .groupBy { (name, _) -> name.lowercase() }
-        .values.flatMap { sameName ->
-            sameName.map { (name, id) -> (if (sameName.size == 1) name else "$name ($id)") + EXTENSION to id }
+        val timesUsed = games.groupingBy { (name, _) -> name.lowercase() }.eachCount()
+        val namesWithId = games.map { (name, id) -> "$name ($id)".lowercase() }.toSet()
+        return games.associate { (name, id) ->
+            val unique = timesUsed[name.lowercase()] == 1 && name.lowercase() !in namesWithId
+            (if (unique) name else "$name ($id)") + EXTENSION to id
         }
-        .toMap()
+    }
 
-    /** Leaves the folder with exactly [files]. Anything without [EXTENSION] is not touched. */
+    /** Leaves the folder with exactly [files]. Folders and anything without [EXTENSION] are not touched. */
     fun sync(context: Context, folder: Uri, files: Map<String, String>) {
         val resolver = context.contentResolver
         val folderId = DocumentsContract.getTreeDocumentId(folder)
         val existing = mutableMapOf<String, Uri>()
         resolver.query(
             DocumentsContract.buildChildDocumentsUriUsingTree(folder, folderId),
-            arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_DOCUMENT_ID),
+            arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE),
             null, null, null,
         )?.use { cursor ->
             while (cursor.moveToNext()) {
                 val name = cursor.getString(0)
-                if (name.endsWith(EXTENSION)) {
+                if (name.endsWith(EXTENSION) && cursor.getString(2) != Document.MIME_TYPE_DIR) {
                     existing[name] = DocumentsContract.buildDocumentUriUsingTree(folder, cursor.getString(1))
                 }
             }
@@ -59,16 +61,16 @@ internal object FrontendGameFiles {
                 DocumentsContract.buildDocumentUriUsingTree(folder, folderId),
                 "application/octet-stream",
                 name,
-            ) ?: continue
-            resolver.openOutputStream(file, "wt")?.use { it.write(id.toByteArray()) }
+            )
+            val output = file?.let { resolver.openOutputStream(it, "wt") } ?: error("Could not write $name")
+            output.use { it.write(id.toByteArray()) }
         }
     }
 
     /** The ID inside a game file, or null when it is not one. */
     fun launchId(context: Context, file: Uri): String? = runCatching {
-        context.contentResolver.openInputStream(file)?.reader()?.use { reader ->
-            val text = CharArray(32)
-            reader.read(text).takeIf { it > 0 }?.let { String(text, 0, it).trim() }
+        context.contentResolver.openInputStream(file)?.bufferedReader()?.use { reader ->
+            generateSequence { reader.read().takeIf { it >= 0 }?.toChar() }.take(MAX_ID_LENGTH + 1).joinToString("").trim()
         }
-    }.getOrNull()?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+    }.getOrNull()?.takeIf { it.length in 1..MAX_ID_LENGTH && it.all(Char::isDigit) }
 }

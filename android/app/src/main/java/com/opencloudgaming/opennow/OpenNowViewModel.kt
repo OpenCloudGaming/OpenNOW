@@ -4888,6 +4888,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         if (uri?.scheme == "content") {
             viewModelScope.launch {
                 val id = withContext(Dispatchers.IO) { FrontendGameFiles.launchId(getApplication(), uri) } ?: return@launch
+                // The file is always a GFN game, including when another provider was last open.
+                if (partner != null && !canSwitchCloudAccount()) {
+                    val context = localizedAndroidContext(getApplication())
+                    Toast.makeText(context, R.string.game_shortcut_launch_busy, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                partner?.switchAway()
                 val title = uri.lastPathSegment.orEmpty().substringAfterLast('/').removeSuffix(FrontendGameFiles.EXTENSION)
                 handleExternalLaunchIntent(Intent().putExtra("id", id).putExtra("title", title))
             }

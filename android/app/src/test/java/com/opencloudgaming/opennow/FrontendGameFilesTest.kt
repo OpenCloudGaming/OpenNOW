@@ -24,10 +24,18 @@ class FrontendGameFilesTest {
             game("b", "Rage", GameVariant(id = "2", store = "STEAM")),
             game("c", "RAGE", GameVariant(id = "3", store = "STEAM")),
             game("d", "No launch ID", GameVariant(id = "not-a-number", store = "STEAM")),
+            game("e", "Rage (2)", GameVariant(id = "4", store = "STEAM")),
+            game("f", "Obduction (2016)", GameVariant(id = "5", store = "STEAM")),
         )
 
         assertEquals(
-            mapOf("Assassin's Creed_ Unity.gfn" to "1", "Rage (2).gfn" to "2", "RAGE (3).gfn" to "3"),
+            mapOf(
+                "Assassin's Creed_ Unity.gfn" to "1",
+                "Rage (2).gfn" to "2",
+                "RAGE (3).gfn" to "3",
+                "Rage (2) (4).gfn" to "4",
+                "Obduction (2016).gfn" to "5",
+            ),
             FrontendGameFiles.filesFor(library, emptyMap()),
         )
     }
