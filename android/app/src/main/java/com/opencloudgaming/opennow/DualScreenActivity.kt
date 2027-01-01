@@ -43,7 +43,6 @@ class DualScreenActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = Unit
         })
-        DualScreenBridge.attachDeck(this)
         lifecycleScope.launch {
             snapshotFlow { DualScreenBridge.hostedContent.value != null }.collect { hosting ->
                 val wasHosting = hostingPanel
@@ -70,6 +69,16 @@ class DualScreenActivity : ComponentActivity() {
     override fun onDestroy() {
         DualScreenBridge.detachDeck(this)
         super.onDestroy()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        DualScreenBridge.attachDeck(this)
+    }
+
+    override fun onStop() {
+        DualScreenBridge.deckCovered(this)
+        super.onStop()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

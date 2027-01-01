@@ -4,6 +4,7 @@ import android.view.Display
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -73,6 +74,20 @@ class DualScreenTest {
         assertEquals(listOf(store), snapshot.catalogFilterGroups)
         assertEquals(listOf("steam"), snapshot.catalogFilterIds)
         assertEquals(LIBRARY_SORT_TITLE, snapshot.librarySortId)
+    }
+
+    @Test
+    fun aPanelThatLeavesTheBottomScreenKeepsTheOneThatReplacedIt() {
+        val streamControls = Any()
+        val storePicker = Any()
+
+        DualScreenBridge.host(streamControls, 1f) {}
+        DualScreenBridge.host(storePicker, 1f) {}
+        DualScreenBridge.release(streamControls)
+        assertSame(storePicker, DualScreenBridge.hostedContent.value?.owner)
+
+        DualScreenBridge.release(storePicker)
+        assertNull(DualScreenBridge.hostedContent.value)
     }
 
     @Test
