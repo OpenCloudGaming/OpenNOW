@@ -521,6 +521,30 @@ class SpaceUiInstrumentedTest {
         compose.onNodeWithTag("space-discover-catalog").assertDoesNotExist()
     }
 
+    @Test fun searchKeepsTheFocusWhileTheCatalogReloads() {
+        var state by mutableStateOf(OpenNowUiState(games = games))
+        compose.setContent {
+            val manager = LocalInputModeManager.current
+            SideEffect { inputModeManager = manager }
+            SpaceUiScreen(state, onNavigate = {}, onSelectGame = {}, onRefresh = {},
+                onSearchChange = { state = state.copy(catalogSearch = it, games = emptyList()) },
+                onResumeSession = {}, inputEnabled = true, settingsContent = {})
+        }
+        focusFirstGame()
+        compose.onNodeWithTag("space-game-1").performKeyInput { pressKey(Key.DirectionDown) }
+        awaitFocused("space-game-1")
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.nav_search)).performClick()
+        val searchField = compose.onNode(hasSetTextAction())
+        compose.waitUntil(5_000) { compose.onAllNodes(hasSetTextAction() and isFocused()).fetchSemanticsNodes().isNotEmpty() }
+
+        searchField.performTextInput("a")
+        compose.waitForIdle()
+        searchField.assertIsFocused()
+        compose.runOnIdle { state = state.copy(games = games) }
+        compose.onNodeWithTag("space-game-1").assertIsDisplayed()
+        searchField.assertIsFocused()
+    }
+
     @Test fun cameraSafeViewportClipsZoomAndArrivalAtEveryFrame() {
         compose.mainClock.autoAdvance = false
         compose.setContent {
