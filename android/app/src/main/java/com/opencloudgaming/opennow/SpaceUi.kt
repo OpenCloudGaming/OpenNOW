@@ -34,8 +34,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -195,8 +195,10 @@ internal fun SpaceUiScreen(
     val adInterval by rememberUpdatedState(ads?.interval)
     val hasLibraryTopAdSlot by rememberUpdatedState(state.page == AppPage.Library && adsAccess?.canShowTopAd(AppPage.Library) == true)
     val windowFocused = LocalWindowInfo.current.isWindowFocused
+    var searchFocused by remember(state.page, expanded) { mutableStateOf(false) }
     LaunchedEffect(state.page, games.isNotEmpty(), inputEnabled, windowFocused, portraitLayout, keyboardNavigation, expanded) {
-        if (inputEnabled && windowFocused && (!portraitLayout || keyboardNavigation)) {
+        // Each new query empties the catalog and fills it again. Taking the focus then closes the keyboard.
+        if (inputEnabled && windowFocused && !searchFocused && (!portraitLayout || keyboardNavigation)) {
             if (searchVisible && state.page != AppPage.Settings && !expanded) {
                 requestFocusWithRetry(searchRequester, initialDelayMs = 0L)
             } else if (games.isNotEmpty() && state.page != AppPage.Settings) {
@@ -302,7 +304,7 @@ internal fun SpaceUiScreen(
                 if (searchVisible) {
                     NativeSearchField(query, onSearchChange, stringResource(R.string.nav_search),
                         searching = state.loadingGames, focusRequester = searchRequester, gamepadImeMode = family != null,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp))
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).onFocusChanged { searchFocused = it.hasFocus })
                 }
                 SpacePortraitCatalog(state, games, game, gridState, selectedRequester,
                     modifier = Modifier.weight(1f).spaceArrival(state.page),
@@ -314,7 +316,7 @@ internal fun SpaceUiScreen(
             } else if (expanded) {
                 if (searchVisible) NativeSearchField(query, onSearchChange, stringResource(R.string.nav_search),
                     searching = state.loadingGames, focusRequester = searchRequester, gamepadImeMode = family != null,
-                    modifier = Modifier.padding(top = 10.dp).fillMaxWidth())
+                    modifier = Modifier.padding(top = 10.dp).fillMaxWidth().onFocusChanged { searchFocused = it.hasFocus })
                 SpaceGameCatalog(games, game?.id, gridState, selectedRequester, compact, state.settings.showPremiumMarker,
                     Modifier.weight(1f), onFocused = { if (library) librarySelectedId = it else storeSelectedId = it }, onSelectGame = onSelectGame,
                     onBack = { setExpanded(false) }, catalogControls = catalogControls,
