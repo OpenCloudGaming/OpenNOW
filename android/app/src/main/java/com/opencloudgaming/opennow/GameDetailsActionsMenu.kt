@@ -11,6 +11,8 @@ import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.automirrored.outlined.AddToHomeScreen
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -44,6 +46,8 @@ internal fun GameDetailsActionsMenu(
     modifier: Modifier = Modifier,
     onChooseLayout: (() -> Unit)? = null,
     onAddToLibrary: (() -> Unit)? = null,
+    hidden: Boolean = false,
+    onToggleHidden: (() -> Unit)? = null,
 ) {
     var expanded by remember(game.id) { mutableStateOf(false) }
     var confirmOpen by remember(game.id, removeLabel) { mutableStateOf(false) }
@@ -119,6 +123,18 @@ internal fun GameDetailsActionsMenu(
                     onFavorite()
                 },
             )
+            if (onToggleHidden != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(if (hidden) R.string.game_show_in_library else R.string.game_hide_from_library)) },
+                    leadingIcon = {
+                        Icon(if (hidden) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff, contentDescription = null)
+                    },
+                    onClick = {
+                        expanded = false
+                        onToggleHidden()
+                    },
+                )
+            }
             if (removeLabel != null && onRemove != null) {
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.game_delete)) },

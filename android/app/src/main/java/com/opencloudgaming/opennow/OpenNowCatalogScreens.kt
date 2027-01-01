@@ -563,13 +563,17 @@ internal fun LibraryScreen(
         )
     }
     val touchFilterLabel = stringResource(R.string.catalog_filter_touch_controls)
-    val filterOptions = remember(IdentityKey(orderedGames), touchFilterLabel, state.settings.demoMode) {
-        libraryStoreFilterOptions(orderedGames, touchFilterLabel, state.settings.demoMode)
+    val hiddenLabel = if (state.settings.hiddenGameIds.isEmpty()) null else stringResource(R.string.library_filter_hidden)
+    val filterOptions = remember(IdentityKey(orderedGames), touchFilterLabel, state.settings.demoMode, hiddenLabel) {
+        libraryStoreFilterOptions(orderedGames, touchFilterLabel, state.settings.demoMode, hiddenLabel)
     }
-    val games = remember(IdentityKey(orderedGames), state.librarySearch, state.libraryFilterIds, state.settings.demoMode) {
+    val games = remember(
+        IdentityKey(orderedGames), state.librarySearch, state.libraryFilterIds, state.settings.demoMode, state.settings.hiddenGameIds,
+    ) {
         val searchTerms = searchTermsFor(state.librarySearch)
         orderedGames.filter { game ->
-            gameMatchesSearch(game, searchTerms) && gameMatchesLibraryFilters(game, state.libraryFilterIds, state.settings.demoMode)
+            gameMatchesSearch(game, searchTerms) &&
+                gameMatchesLibraryFilters(game, state.libraryFilterIds, state.settings.demoMode, state.settings.hiddenGameIds)
         }
     }
     val gridState = rememberLazyGridState()
@@ -835,6 +839,7 @@ internal fun libraryStoreFilterOptions(
     games: List<GameInfo>,
     touchFilterLabel: String = "Touch controls",
     demoMode: Boolean = false,
+    hiddenFilterLabel: String? = null,
 ): List<CatalogFilterOption> {
     val labelsById = linkedMapOf<String, String>()
     games.forEach { game ->
@@ -867,10 +872,26 @@ internal fun libraryStoreFilterOptions(
     } else {
         emptyList()
     }
-    return touchOption + storeOptions
+    val hiddenOption = hiddenFilterLabel?.let { label ->
+        CatalogFilterOption(
+            id = LIBRARY_HIDDEN_FILTER,
+            rawId = LIBRARY_HIDDEN_FILTER,
+            label = label,
+            groupId = LIBRARY_HIDDEN_FILTER,
+            groupLabel = label,
+        )
+    }
+    return touchOption + storeOptions + listOfNotNull(hiddenOption)
 }
 
-internal fun gameMatchesLibraryFilters(game: GameInfo, selectedIds: List<String>, demoMode: Boolean = false): Boolean {
+internal fun gameMatchesLibraryFilters(
+    game: GameInfo,
+    selectedIds: List<String>,
+    demoMode: Boolean = false,
+    hiddenIds: List<String> = emptyList(),
+): Boolean {
+    // With nothing hidden the filter is not offered, so one left on must not empty the Library.
+    if (hiddenIds.isNotEmpty() && (game.id in hiddenIds) != (LIBRARY_HIDDEN_FILTER in selectedIds)) return false
     if (selectedIds.isEmpty()) return true
     if (CATALOG_FILTER_TOUCHSCREEN in selectedIds && !catalogClaimsTouchSupport(game)) return false
     val selectedStoreIds = selectedIds.filter { it.startsWith(LIBRARY_STORE_FILTER_PREFIX) }
@@ -894,6 +915,7 @@ private fun libraryStoreFilterIds(game: GameInfo, demoMode: Boolean): List<Pair<
 }
 
 private const val LIBRARY_STORE_FILTER_PREFIX = "library_store:"
+internal const val LIBRARY_HIDDEN_FILTER = "library_hidden"
 
 @Composable
 private fun ActiveSessionResumeCard(
@@ -3456,6 +3478,8 @@ internal fun GameDetailsSheet(
     removeEnabled: Boolean = true,
     onRemove: (() -> Unit)? = null,
     onAddToLibrary: (() -> Unit)? = null,
+    hidden: Boolean = false,
+    onToggleHidden: (() -> Unit)? = null,
     allowHomeShortcut: Boolean = false,
     onChooseLayout: (() -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -3476,6 +3500,8 @@ internal fun GameDetailsSheet(
             removeConfirmationText = removeConfirmationText,
             onRemove = onRemove,
             onAddToLibrary = onAddToLibrary,
+            hidden = hidden,
+            onToggleHidden = onToggleHidden,
             modifier = modifier,
         )
     }

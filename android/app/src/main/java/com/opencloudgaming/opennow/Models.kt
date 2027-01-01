@@ -778,6 +778,8 @@ data class AppSettings(
     val xboxTouchControls: Boolean? = null,
     val streamPresentationProfileVersion: Int = 0,
     val favoriteGameIds: List<String> = emptyList(),
+    /** Games left out of the Library unless its Hidden filter is on. */
+    val hiddenGameIds: List<String> = emptyList(),
     val defaultGameVariantIds: Map<String, String> = emptyMap(),
     val sessionCounterEnabled: Boolean = true,
     val showSessionReportAfterStream: Boolean = true,

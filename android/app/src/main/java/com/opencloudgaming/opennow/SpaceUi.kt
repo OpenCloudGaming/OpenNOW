@@ -98,7 +98,7 @@ internal fun SpaceUiSettingsToggle(checked: Boolean, onCheckedChange: (Boolean) 
 internal fun spaceUiGames(state: OpenNowUiState): List<GameInfo> = if (state.page == AppPage.Library) {
     val terms = searchTermsFor(state.librarySearch)
     sortLibraryGames(favoriteOrderedGames(state.libraryGames, state.settings.favoriteGameIds), state.librarySortId)
-        .filter { gameMatchesSearch(it, terms) && gameMatchesLibraryFilters(it, state.libraryFilterIds, state.settings.demoMode) }
+        .filter { gameMatchesSearch(it, terms) && gameMatchesLibraryFilters(it, state.libraryFilterIds, state.settings.demoMode, state.settings.hiddenGameIds) }
 } else {
     filterCatalogGamesForLocalControls(state.games.ifEmpty { state.catalogResult.games }, state.catalogFilterIds)
 }
@@ -128,7 +128,7 @@ internal fun SpaceUiScreen(
         ) { spaceUiGames(state) }
         AppPage.Library -> remember(
             IdentityKey(state.libraryGames), state.libraryFilterIds, state.librarySearch, state.librarySortId,
-            state.settings.favoriteGameIds, state.settings.demoMode,
+            state.settings.favoriteGameIds, state.settings.demoMode, state.settings.hiddenGameIds,
         ) { spaceUiGames(state) }
         else -> emptyList()
     }

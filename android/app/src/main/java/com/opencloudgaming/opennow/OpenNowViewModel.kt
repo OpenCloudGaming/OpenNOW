@@ -3144,6 +3144,13 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun toggleHiddenGame(gameId: String) {
+        settingsStore.update {
+            val next = if (gameId in it.hiddenGameIds) it.hiddenGameIds - gameId else it.hiddenGameIds + gameId
+            it.copy(hiddenGameIds = next)
+        }
+    }
+
     fun removeQueuedGame(game: GameInfo) {
         val next = queuedGameStore.remove(gameTrackingKey(game))
         _state.update { it.copy(queuedGameKeys = next) }

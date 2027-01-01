@@ -1360,8 +1360,9 @@ internal fun MainShell(
                                     catalogControls = {
                                         if (state.page == AppPage.Library) {
                                             val touchLabel = stringResource(R.string.catalog_filter_touch_controls)
-                                            val options = remember(IdentityKey(state.libraryGames), touchLabel, state.settings.demoMode) {
-                                                libraryStoreFilterOptions(state.libraryGames, touchLabel, state.settings.demoMode)
+                                            val hiddenLabel = if (state.settings.hiddenGameIds.isEmpty()) null else stringResource(R.string.library_filter_hidden)
+                                            val options = remember(IdentityKey(state.libraryGames), touchLabel, state.settings.demoMode, hiddenLabel) {
+                                                libraryStoreFilterOptions(state.libraryGames, touchLabel, state.settings.demoMode, hiddenLabel)
                                             }
                                             CatalogSortFilterMenu(
                                                 sortOptions = librarySortOptions(),
@@ -1526,8 +1527,9 @@ internal fun MainShell(
                                             )
                                         }
                                         val touchFilterLabel = stringResource(R.string.catalog_filter_touch_controls)
-                                        val libraryFilterOptions = remember(IdentityKey(orderedLibraryGames), touchFilterLabel, state.settings.demoMode) {
-                                            libraryStoreFilterOptions(orderedLibraryGames, touchFilterLabel, state.settings.demoMode)
+                                        val hiddenLabel = if (state.settings.hiddenGameIds.isEmpty()) null else stringResource(R.string.library_filter_hidden)
+                                        val libraryFilterOptions = remember(IdentityKey(orderedLibraryGames), touchFilterLabel, state.settings.demoMode, hiddenLabel) {
+                                            libraryStoreFilterOptions(orderedLibraryGames, touchFilterLabel, state.settings.demoMode, hiddenLabel)
                                         }
                                         CatalogSortFilterMenu(
                                             sortOptions = librarySortOptions(),
@@ -1633,9 +1635,9 @@ internal fun MainShell(
                 }
                 detailsGame?.let { game ->
                     val libraryVariants = game.variants.filter(::isOwnedGameVariant)
+                    val inLibrary = state.libraryGames.any { gameTrackingKey(it) == gameTrackingKey(game) }
                     val libraryRemoval = !state.settings.demoMode && state.page == AppPage.Library &&
-                        state.libraryGames.any { gameTrackingKey(it) == gameTrackingKey(game) } &&
-                        libraryVariants.isNotEmpty()
+                        inLibrary && libraryVariants.isNotEmpty()
                     val removeLabel = when (state.selectedGameRail) {
                         StorePersonalRail.ContinuePlaying -> stringResource(
                             R.string.store_remove_from_continue_playing,
@@ -1673,6 +1675,7 @@ internal fun MainShell(
                     val onAddToLibrary = if (state.partner.active && !isGameInLibrary(game)) {
                         { viewModel.addPartnerLibraryGame(game) }
                     } else null
+                    val onToggleHidden = if (inLibrary) ({ viewModel.toggleHiddenGame(game.id) }) else null
                     val allowHomeShortcut = !tvProfile && !state.settings.demoMode && state.authSession != null &&
                         !state.partner.active && !game.isPartnerGame
                     val layoutKey = game.touchLayoutKey()?.takeUnless { tvProfile }
@@ -1705,6 +1708,8 @@ internal fun MainShell(
                             removeEnabled = state.removingLibraryGameId == null,
                             onRemove = onRemove,
                             onAddToLibrary = onAddToLibrary,
+                            hidden = game.id in state.settings.hiddenGameIds,
+                            onToggleHidden = onToggleHidden,
                             allowHomeShortcut = allowHomeShortcut,
                             onChooseLayout = chooseLayout,
                             onDismiss = viewModel::clearSelectedGame,
@@ -1724,6 +1729,8 @@ internal fun MainShell(
                             removeEnabled = state.removingLibraryGameId == null,
                             onRemove = onRemove,
                             onAddToLibrary = onAddToLibrary,
+                            hidden = game.id in state.settings.hiddenGameIds,
+                            onToggleHidden = onToggleHidden,
                             allowHomeShortcut = allowHomeShortcut,
                             onChooseLayout = chooseLayout,
                             onDismiss = viewModel::clearSelectedGame,
