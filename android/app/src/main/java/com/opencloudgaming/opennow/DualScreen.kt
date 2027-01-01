@@ -306,15 +306,22 @@ internal data class BottomScreenCandidate(val displayId: Int, val state: Int, va
  * docked handheld plugged into a TV never turns into a dual-screen deck. Firmware on the known
  * dual-screen handhelds may still flag its bottom panel as a presentation display; those devices
  * accept it, preferring the lowest id because built-in panels register at boot, before a dock.
+ *
+ * The user can move the app itself to the bottom screen; a deck there would end up behind it.
  */
-internal fun selectBottomScreenDisplayId(candidates: List<BottomScreenCandidate>, knownDualScreenDevice: Boolean): Int? {
+internal fun selectBottomScreenDisplayId(
+    candidates: List<BottomScreenCandidate>,
+    knownDualScreenDevice: Boolean,
+    appDisplayId: Int = Display.DEFAULT_DISPLAY,
+): Int? {
     val usable = candidates.filter {
         it.displayId != Display.DEFAULT_DISPLAY &&
             it.state != Display.STATE_OFF &&
             it.flags and Display.FLAG_PRIVATE == 0
     }
-    return usable.filter { it.flags and Display.FLAG_PRESENTATION == 0 }.minByOrNull { it.displayId }?.displayId
-        ?: usable.takeIf { knownDualScreenDevice }?.minByOrNull { it.displayId }?.displayId
+    val bottom = usable.filter { it.flags and Display.FLAG_PRESENTATION == 0 }.minByOrNull { it.displayId }
+        ?: usable.takeIf { knownDualScreenDevice }?.minByOrNull { it.displayId }
+    return bottom?.displayId?.takeIf { it != appDisplayId }
 }
 
 /** Android handhelds that ship with a second built-in screen. Kept narrow on purpose. */
@@ -339,10 +346,11 @@ private val knownDualScreenDevice: Boolean by lazy {
     isKnownDualScreenDevice(Build.MANUFACTURER, Build.BRAND, Build.MODEL, Build.DEVICE, Build.PRODUCT)
 }
 
-internal fun selectBottomScreenDisplay(displays: Array<Display>): Display? {
+internal fun selectBottomScreenDisplay(displays: Array<Display>, appDisplayId: Int = Display.DEFAULT_DISPLAY): Display? {
     val id = selectBottomScreenDisplayId(
         displays.map { BottomScreenCandidate(it.displayId, it.state, it.flags) },
         knownDualScreenDevice,
+        appDisplayId,
     )
     return displays.firstOrNull { it.displayId == id }
 }
@@ -375,6 +383,12 @@ class DualScreenController(
 
     fun start() {
         DualScreenBridge.attachMain(activity)
+        // Moving the app to the other screen changes its configuration, not the displays.
+        activity.addOnConfigurationChangedListener {
+            // The deck closed by the move can be needed again before the guard expires.
+            lastLaunchRequestMs = 0L
+            refreshDisplay()
+        }
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 displayManager.registerDisplayListener(displayListener, mainHandler)
@@ -412,8 +426,9 @@ class DualScreenController(
         bottomDisplay.value = currentBottomDisplayId()
     }
 
+    @Suppress("DEPRECATION")
     private fun currentBottomDisplayId(): Int? =
-        selectBottomScreenDisplay(displayManager.displays)?.displayId
+        selectBottomScreenDisplay(displayManager.displays, activity.windowManager.defaultDisplay.displayId)?.displayId
 
     private fun showDeck(displayId: Int) {
         val running = DualScreenBridge.runningDeck()
