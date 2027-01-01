@@ -88,6 +88,16 @@ class FrontendGameFilesTest {
     }
 
     @Test
+    fun aGameKeepsItsFileNameWhenItsDefaultStoreChanges() {
+        val steam = GameVariant(id = "3", store = "STEAM")
+        val epic = GameVariant(id = "4", store = "EPIC")
+        val library = listOf(game("a", "Rage", GameVariant(id = "2", store = "STEAM")), game("b", "RAGE", steam, epic))
+        val currentNames = mapOf("2" to "Rage.gfn", "3" to "RAGE (3).gfn")
+
+        assertEquals(mapOf("Rage.gfn" to "2", "RAGE (3).gfn" to "4"), idsByName(library, mapOf("b" to "4"), currentNames))
+    }
+
+    @Test
     fun aNewGameNeverTakesTheNameAnotherOneKeeps() {
         val library = listOf(
             game("a", "Rage", GameVariant(id = "2", store = "STEAM")),

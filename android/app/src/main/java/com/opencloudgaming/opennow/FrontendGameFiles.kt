@@ -20,7 +20,8 @@ internal object FrontendGameFiles {
 
     /**
      * File names with the contents of each one. A game in [currentNames], by ID, keeps its file name
-     * when its title changes, for example with the language: frontends match artwork by file name.
+     * when its title changes, for example with the language, or when its default store does: frontends
+     * match artwork by file name.
      */
     fun filesFor(
         library: List<GameInfo>,
@@ -34,12 +35,13 @@ internal object FrontendGameFiles {
                 ?: variants.firstOrNull(::isOwnedGameVariant)
                 ?: game.variants.getOrNull(game.selectedVariantIndex)
             val name = game.title.replace(TRADEMARKS, "").replace(UNSAFE_CHARACTERS, "_").trim(' ', '.')
-            variant?.id?.takeIf { name.isNotEmpty() && it.isNotEmpty() && it.all(Char::isDigit) }?.let { name to variant }
+            val currentName = (listOfNotNull(variant) + game.variants).firstNotNullOfOrNull { currentNames[it.id] }
+            variant?.takeIf { name.isNotEmpty() && it.id.isNotEmpty() && it.id.all(Char::isDigit) }?.let { Triple(name, it, currentName) }
         }.distinctBy { (_, variant) -> variant.id }
         // Shared storage does not tell upper and lower case apart.
-        val taken = games.mapNotNull { (_, variant) -> currentNames[variant.id]?.lowercase() }.toMutableSet()
-        return games.associate { (name, variant) ->
-            val fileName = currentNames[variant.id]
+        val taken = games.mapNotNull { (_, _, currentName) -> currentName?.lowercase() }.toMutableSet()
+        return games.associate { (name, variant, currentName) ->
+            val fileName = currentName
                 ?: generateSequence(name) { "$it (${variant.id})" }.map { it + EXTENSION }.first { taken.add(it.lowercase()) }
             fileName to contentsFor(variant)
         }
