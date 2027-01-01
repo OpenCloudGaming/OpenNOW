@@ -1710,6 +1710,13 @@ private fun SettingsContent(
                     if (enabled) StreamCaptureDestination.launchFolderPicker(context, frontendGameFilesLauncher)
                     else viewModel.setFrontendGameFiles(null)
                 }
+                if (settings.frontendGameFilesUri != null) {
+                    SettingSwitch(
+                        label = stringResource(R.string.settings_frontend_game_files_favorites),
+                        checked = settings.frontendGameFilesOnlyFavorites,
+                        description = stringResource(R.string.settings_frontend_game_files_favorites_desc),
+                    ) { viewModel.updateSettings(settings.copy(frontendGameFilesOnlyFavorites = it)) }
+                }
             }
     if (selectedCategory == SettingsCategory.Interface && searchQuery.isBlank()) ControlSection("") {
         ControlNavigationRow(

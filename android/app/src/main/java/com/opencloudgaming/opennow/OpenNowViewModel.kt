@@ -28,6 +28,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -796,15 +797,19 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             combine(
                 accountLibrary,
-                state.map { it.settings.frontendGameFilesUri to it.settings.defaultGameVariantIds }.distinctUntilChanged(),
-            ) { library, (folder, defaultVariantIds) ->
-                Triple(library, folder, defaultVariantIds)
-            }.collectLatest { (library, folder, defaultVariantIds) ->
+                state.map { it.settings }.distinctUntilChangedBy {
+                    val favorites = if (it.frontendGameFilesOnlyFavorites) it.favoriteGameIds else null
+                    listOf(it.frontendGameFilesUri, it.defaultGameVariantIds, favorites)
+                },
+                ::Pair,
+            ).collectLatest { (library, settings) ->
+                val folder = settings.frontendGameFilesUri
                 if (library.isEmpty() || folder == null) return@collectLatest
                 delay(1_000)
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        FrontendGameFiles.sync(getApplication(), Uri.parse(folder), library, defaultVariantIds)
+                        val games = library.filter { !settings.frontendGameFilesOnlyFavorites || it.id in settings.favoriteGameIds }
+                        FrontendGameFiles.sync(getApplication(), Uri.parse(folder), games, settings.defaultGameVariantIds)
                     }.onFailure { recordDebugEvent("library", "Frontend game files failed error=${it.debugMessage()}") }
                 }
             }

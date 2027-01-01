@@ -652,6 +652,7 @@ data class AppSettings(
     val recordingDirectoryUri: String? = null,
     /** Folder kept with one file per library game for emulation frontends. */
     val frontendGameFilesUri: String? = null,
+    val frontendGameFilesOnlyFavorites: Boolean = false,
     val streamPreset: StreamPreset = StreamPreset.Recommended,
     val posterSizeScale: Float = 1f,
     val compactGameCards: Boolean = false,

@@ -297,6 +297,8 @@
     <string name="settings_stats_position">Posición de las estadísticas superpuestas</string>
     <string name="settings_frontend_game_files">Archivos de juegos para frontends</string>
     <string name="settings_frontend_game_files_desc">Mantiene un archivo .gfn por cada juego de tu biblioteca en la carpeta que elijas, para que un frontend pueda listarlos y abrirlos. Usa una carpeta solo para esto: se borran los archivos de los juegos que salgan de tu biblioteca.</string>
+    <string name="settings_frontend_game_files_favorites">Solo favoritos</string>
+    <string name="settings_frontend_game_files_favorites_desc">Mantiene solo los archivos de los juegos que guardaste en favoritos. Sin favoritos, la carpeta se queda sin ninguno.</string>
     <string name="settings_hide_server_selector">Ocultar selector de servidor</string>
     <string name="settings_button_press_tones">Sonidos al pulsar botones</string>
     <string name="settings_button_press_tones_desc">Reproduce un tono breve al navegar con el mando y pulsar controles en pantalla.</string>
