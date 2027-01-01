@@ -1,6 +1,7 @@
 package com.opencloudgaming.opennow
 
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -8,6 +9,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.snapshotFlow
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -61,10 +63,14 @@ class DualScreenActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        // Starting this activity moved the bottom display to the front; hand it back.
-        if (!hostingPanel) window.decorView.post { DualScreenBridge.returnFocusToTopScreen() }
+    /**
+     * The deck was just launched, or the app that covered it was closed, and this display became the
+     * focused one. onResume is too early to hand it back: it runs before the focus arrives here.
+     */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (isTopResumedActivity && !hostingPanel) DualScreenBridge.returnFocusToTopScreen()
     }
 
     override fun onDestroy() {

@@ -279,11 +279,14 @@ object DualScreenBridge {
      * its window is focusable, or launching the deck, makes the bottom display the focused one;
      * once the deck is non-focusable again the next controller button has no focused window to go
      * to, which Android reports as "OpenNOW isn't responding" after five seconds.
+     *
+     * ActivityManager.moveTaskToFront is not enough: the task already is at the front of its own
+     * display, and the AYN Thor then leaves the focused display where it was.
      */
     internal fun returnFocusToTopScreen() {
         val main = mainDispatcher?.get()?.takeUnless { it.isFinishing || it.isDestroyed } ?: return
         val manager = main.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
-        runCatching { manager.moveTaskToFront(main.taskId, 0) }
+        runCatching { manager.appTasks.first { it.taskInfo?.taskId == main.taskId }.moveToFront() }
             .onFailure { Log.w(DUAL_SCREEN_LOG_TAG, "Could not return focus to the top screen", it) }
     }
 
