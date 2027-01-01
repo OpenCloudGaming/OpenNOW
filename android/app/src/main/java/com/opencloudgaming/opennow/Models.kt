@@ -650,6 +650,8 @@ data class AppSettings(
     val dlssOverrides: DlssOverrides = DlssOverrides(),
     /** Persisted SAF tree URI used for subsequent stream recordings. */
     val recordingDirectoryUri: String? = null,
+    /** Folder kept with one file per library game for emulation frontends. */
+    val frontendGameFilesUri: String? = null,
     val streamPreset: StreamPreset = StreamPreset.Recommended,
     val posterSizeScale: Float = 1f,
     val compactGameCards: Boolean = false,

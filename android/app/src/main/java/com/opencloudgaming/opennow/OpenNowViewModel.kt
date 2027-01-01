@@ -791,6 +791,25 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         if (appUpdater.state.value.updateChecksSupported) {
             startAndroidUpdateAutoChecks()
         }
+        viewModelScope.launch {
+            state.distinctUntilChanged { old, new ->
+                old.libraryGames === new.libraryGames && old.settings === new.settings
+            }.collectLatest { current ->
+                val folder = current.settings.frontendGameFilesUri ?: return@collectLatest
+                // An empty library also means signed out or not loaded yet.
+                if (current.libraryGames.isEmpty()) return@collectLatest
+                delay(1_000)
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        FrontendGameFiles.sync(
+                            getApplication(),
+                            Uri.parse(folder),
+                            FrontendGameFiles.filesFor(current.libraryGames, current.settings.defaultGameVariantIds),
+                        )
+                    }.onFailure { recordDebugEvent("library", "Frontend game files failed error=${it.debugMessage()}") }
+                }
+            }
+        }
         startDiagnosticSnapshotPersistence()
         startStreamDiagnosticCheckpoints()
         primeCatalogFromCache()
@@ -3045,6 +3064,10 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    internal fun setFrontendGameFiles(folder: String?) {
+        settingsStore.update { it.copy(frontendGameFilesUri = folder) }
+    }
+
     internal fun setRecordingDirectory(folder: String) {
         settingsStore.update { it.copy(recordingDirectoryUri = folder) }
     }
@@ -4858,6 +4881,14 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             _state.update { it.copy(launchPhase = LOGIN_PHASE_GETTING_TOKENS, error = null) }
             return
         }
+        if (uri?.scheme == "content") {
+            viewModelScope.launch {
+                val id = withContext(Dispatchers.IO) { FrontendGameFiles.launchId(getApplication(), uri) } ?: return@launch
+                val title = uri.lastPathSegment.orEmpty().substringAfterLast('/').removeSuffix(FrontendGameFiles.EXTENSION)
+                handleExternalLaunchIntent(Intent().putExtra("id", id).putExtra("title", title))
+            }
+            return
+        }
         val id = extractExternalLaunchId(intent)
         if (id.isNullOrBlank()) return
         val allGames = state.value.games + state.value.libraryGames
@@ -4871,6 +4902,8 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
             selectedVariantIndex = 0,
             variants = listOf(GameVariant(id = id, store = "Unknown")),
         )
+        // Each store version has its own ID, so that one leaves nothing to ask.
+        val storeChosen = game.variants.any { it.id == id }
         // Optional one-session video settings from the launcher (see ExternalLaunchSettings).
         // They pass the same membership checks as saved settings, so they never exceed the plan.
         val sessionSettings = ExternalLaunchSettings.fromIntent(intent, state.value.settings.stream)?.let { requested ->
@@ -4881,7 +4914,7 @@ class OpenNowViewModel(application: Application) : AndroidViewModel(application)
                 androidTvProfile = androidTvProfile,
             )
         }
-        play(game, streamSettingsOverride = sessionSettings)
+        play(game.withSelectedVariant(id), skipStoreChoice = storeChosen, streamSettingsOverride = sessionSettings)
     }
 
     private fun extractExternalLaunchId(intent: Intent): String? {

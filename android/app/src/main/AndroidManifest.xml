@@ -116,6 +116,17 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="opennow" />
             </intent-filter>
+            <!-- Game files opened by a frontend, see FrontendGameFiles. pathSuffix, from Android 12, also matches names with dots. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:host="*"
+                    android:mimeType="application/octet-stream"
+                    android:pathPattern=".*\\.gfn"
+                    android:pathSuffix=".gfn"
+                    android:scheme="content" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

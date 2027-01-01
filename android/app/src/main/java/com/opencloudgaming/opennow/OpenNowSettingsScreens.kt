@@ -709,6 +709,17 @@ private fun SettingsContent(
             }
         }
     }
+    val frontendGameFilesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            if (StreamCaptureDestination.rememberFolder(context, uri)) {
+                viewModel.setFrontendGameFiles(uri.toString())
+            } else {
+                Toast.makeText(context, R.string.stream_record_folder_permission_failed, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     val microphonePermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -1691,6 +1702,14 @@ private fun SettingsContent(
                     viewModel.updateSettings(settings.copy(posterSizeScale = value))
                 }
                 SettingSwitch(stringResource(R.string.settings_hide_server_selector), settings.hideServerSelector) { viewModel.updateSettings(settings.copy(hideServerSelector = it)) }
+                SettingSwitch(
+                    label = stringResource(R.string.settings_frontend_game_files),
+                    checked = settings.frontendGameFilesUri != null,
+                    description = stringResource(R.string.settings_frontend_game_files_desc),
+                ) { enabled ->
+                    if (enabled) StreamCaptureDestination.launchFolderPicker(context, frontendGameFilesLauncher)
+                    else viewModel.setFrontendGameFiles(null)
+                }
             }
     if (selectedCategory == SettingsCategory.Interface && searchQuery.isBlank()) ControlSection("") {
         ControlNavigationRow(

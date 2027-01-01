@@ -764,6 +764,8 @@
     "stream_screenshot_saving": "Saving screenshot…",
     "stream_screenshot_saved": "Screenshot saved to your recording folder.",
     "stream_screenshot_failed": "Could not save the screenshot. Check that video is playing and your recording folder is available.",
+    "settings_frontend_game_files": "Game files for frontends",
+    "settings_frontend_game_files_desc": "Keep one .gfn file per library game in a folder you choose, so a frontend can list and launch them. Use a folder of its own: files of games that leave your library are removed.",
     "stream_record_folder_picker_unavailable": "Could not open the folder picker. Install or enable a system Files app to choose a folder for recordings and screenshots.",
     "settings_recording_microphone": "Include microphone",
     "settings_recording_microphone_desc": "Mix your voice with game audio. When the in-game microphone is enabled, its mute control also mutes your recorded voice. Recording stops when you leave the app.",
