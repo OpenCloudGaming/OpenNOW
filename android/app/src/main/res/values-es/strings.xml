@@ -542,6 +542,7 @@
     <string name="catalog_filter_section">Filtros</string>
     <string name="catalog_filter_controls_group">Controles</string>
     <string name="catalog_filter_touch_controls">Controles táctiles móviles</string>
+    <string name="library_filter_hidden">Ocultos</string>
     <string name="settings_resolution_desc">El número de píxeles que envía el PC en la nube. Las resoluciones más altas se ven más nítidas, pero requieren más capacidad de decodificación, GPU y red.</string>
     <string name="settings_aspect_ratio_desc">Ajusta la forma de la transmisión a la pantalla. Una proporción incorrecta puede añadir barras negras o estiramiento; no acelera el decodificador.</string>
     <string name="settings_stream_preset_desc">«Recomendado» usa la pantalla, la memoria, el número de procesadores, el perfil de Android y los decodificadores WebRTC por hardware verificados de este dispositivo. «Personalizado» mantiene tus elecciones manuales.</string>
@@ -1509,6 +1510,8 @@
     <string name="game_more_actions">Más acciones del juego</string>
     <string name="game_bookmark">Guardar en favoritos</string>
     <string name="game_remove_bookmark">Quitar de favoritos</string>
+    <string name="game_hide_from_library">Ocultar de la biblioteca</string>
+    <string name="game_show_in_library">Volver a mostrar en la biblioteca</string>
     <string name="game_delete">Eliminar</string>
     <string name="game_shortcut_add_to_home_screen">Añadir a la pantalla de inicio</string>
     <string name="game_shortcut_desktop_hint">Si no aparece el icono, permite que OpenNOW cree accesos directos al escritorio en Ajustes y vuelve a intentarlo.</string>

@@ -27,6 +27,23 @@ class CatalogPresentationTest {
     }
 
     @Test
+    fun hiddenGamesOnlyShowWithTheHiddenFilter() {
+        val games = listOf("kept", "hidden").map { id ->
+            GameInfo(id = id, title = id, variants = listOf(GameVariant("$id-steam", "STEAM", libraryStatus = "MANUAL")))
+        }
+        val steamFilter = libraryStoreFilterOptions(games).single().id
+        fun shown(filters: List<String>, hiddenIds: List<String>) =
+            games.filter { gameMatchesLibraryFilters(it, filters, hiddenIds = hiddenIds) }.map { it.id }
+
+        assertEquals(listOf("kept"), shown(emptyList(), listOf("hidden")))
+        assertEquals(listOf("kept"), shown(listOf(steamFilter), listOf("hidden")))
+        assertEquals(listOf("hidden"), shown(listOf(LIBRARY_HIDDEN_FILTER), listOf("hidden")))
+        assertEquals(listOf("hidden"), shown(listOf(LIBRARY_HIDDEN_FILTER, steamFilter), listOf("hidden")))
+        assertEquals(listOf("kept", "hidden"), shown(listOf(LIBRARY_HIDDEN_FILTER), emptyList()))
+        assertEquals(LIBRARY_HIDDEN_FILTER, libraryStoreFilterOptions(games, hiddenFilterLabel = "Hidden").last().id)
+    }
+
+    @Test
     fun touchFilterUsesCatalogControlMetadataInStoreAndLibrary() {
         val touchGame = GameInfo(
             id = "touch",

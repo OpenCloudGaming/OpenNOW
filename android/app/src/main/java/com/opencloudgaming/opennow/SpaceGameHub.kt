@@ -50,6 +50,8 @@ internal fun SpaceGameHub(
     removeEnabled: Boolean,
     onRemove: (() -> Unit)?,
     onAddToLibrary: (() -> Unit)? = null,
+    hidden: Boolean = false,
+    onToggleHidden: (() -> Unit)? = null,
     allowHomeShortcut: Boolean = false,
     onChooseLayout: (() -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -144,6 +146,8 @@ internal fun SpaceGameHub(
                                                 removeConfirmationText = removeConfirmationText,
                                                 onRemove = onRemove,
                                                 onAddToLibrary = onAddToLibrary,
+                                                hidden = hidden,
+                                                onToggleHidden = onToggleHidden,
                                             )
                                             if (connectedTvName != null && !game.needsXboxGame) SpaceControl(stringResource(R.string.action_play_on_tv, connectedTvName),
                                                 Modifier.spaceDetailsHeroAction(), minHeight = 52.dp, onClick = { launch(GameDetailsLaunchAction.PlayOnTv) })
